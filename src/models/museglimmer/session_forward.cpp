@@ -42,13 +42,15 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     const int64_t dma_prefix = m_.kv_host_vmm() ? host_dma_prefix(min_pos) : 0;
     const uint64_t key = ((uint64_t) adapted_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) (dma_prefix >> 14) << 40) |
                          ((uint64_t) head << 8) | (uint64_t) rows;
+    float* out_logits = window_logits(head);
+    if (out_logits == sh_->blog) ++sh_->blog_gen;
     if (m_.cut().split()) {
         // A rejection can rewind the next window. Only trust the prefix before its first write.
         mirrored_ = std::min(mirrored_, min_pos);
         try {
             const bool share = !tree && !positions && !view_ && head > 0 &&
                                share_head_window(rows, pos0, mirrored_, remaining) && prepare_heads(pos0);
-            if (!split_window(rows, head, logits_, key, err, tree, dma_prefix, share) || !check(err)) return false;
+            if (!split_window(rows, head, out_logits, key, err, tree, dma_prefix, share) || !check(err)) return false;
             if (share) mirrored_ = pos0 + rows;
             return true;
         } catch (const std::exception& e) {
@@ -58,13 +60,14 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
-    if (direct_.insert(key).second) {   // a shape's first window runs direct
-        body(rows, head, logits_, tree, dma_prefix);
+    // a shape's first window runs direct, and so does any while a batch holds graph capture
+    if (direct_.insert(key).second || model::batch_capture_held().load(std::memory_order_relaxed)) {
+        body(rows, head, out_logits, tree, dma_prefix);
         return check(err);
     }
     core::CapturedGraph gr;
     if (!gr.begin(stream_, err)) return false;
-    body(rows, head, logits_, tree, dma_prefix);
+    body(rows, head, out_logits, tree, dma_prefix);
     if (!gr.end(stream_, err)) return false;
     if (!gr.launch(stream_, err)) return false;
     graphs_.emplace(key, std::move(gr));
@@ -428,7 +431,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     }
     sampling_ = sp;
     sp.row_offsets = offsets;
-    bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    bk::sample_tokens(head_logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
         return nullptr;

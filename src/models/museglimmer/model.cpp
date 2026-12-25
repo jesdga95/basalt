@@ -631,10 +631,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
+    const int pool_rows = session_logit_rows((int) n_sess, verify_rows());
     const auto one_conv_with = [&](int alloc_slots) {
         return shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), kv_host_vmm_,
                             alloc_slots) +
-               spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows(), kv_host_vmm_);
+               spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), pool_rows, kv_host_vmm_);
     };
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
@@ -642,7 +643,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (kv_auto) {
         const core::KvFloorShape dev = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran);
         const uint64_t workspace = shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), false, 0);
-        const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows());
+        const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), pool_rows);
         if (!device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra + kAutoUncounted, conv, free_b)) {
             // host staging widens the prompt path's planes, which then lend the image encoder more of its region
             kv_host_vmm_ = true;
@@ -889,7 +890,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                       pl.reserve + kAutoUncounted, pl.conv, free_b);
         if (kv_host_vmm) {
             c.reserve = pl.reserve - vision_room(pack, req.vision, drafter) + vision_room(pack, req.vision, drafter, want);
-            c.kv_full = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, true);
+            c.kv_full = kSessionOwn + conv_bytes(g, want, kv, drafter, session_logit_rows((int) n_sess, rows), true);
         }
     }
     const auto need_with = [&](int alloc_slots) {

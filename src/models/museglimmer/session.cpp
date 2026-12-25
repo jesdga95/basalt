@@ -22,7 +22,8 @@ namespace {
 // Shared::init allocates and what attach_bytes counts. A split's later card runs no head.
 template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, bool head = true, bool drafter = false, bool has_stq = false,
-                bool mx8 = false, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false) {
+                bool mx8 = false, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false,
+                int verify_rows = kRows) {
     const bool blog = head && sessions > 1;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
@@ -43,6 +44,9 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, bo
     const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
     s.hraw = head && !reuse ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
+    s.blp = blog && verify_rows > kRows
+                ? f((int64_t) (bk::row_logprobs_scratch_floats(verify_rows, g.n_vocab) + (size_t) verify_rows * bk::kLogprobStride))
+                : nullptr;
     s.io = (int32_t*) a((g.adapter_rank > 0 ? 3 : 2) * R * 4);
     if (g.adapter_rank > 0) {
         s.gu = f(2 * R * g.n_ff);
@@ -109,7 +113,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     {
         Shared s;
         lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, true, use_draft, pack.has_stq, pack.mx8, kv_stage,
-                   slots, text_split);
+                   slots, text_split, rows);
         if (sessions > 1)
             lay_shared(s, g, kRows, 1, count, true, use_draft, pack.has_stq, pack.mx8, 0, 0);   // the side scratch
     }
@@ -119,7 +123,8 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
-    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, use_draft ? &ds : nullptr, g, rows, count);
+    const int own_rows = session_logit_rows(sessions, rows);
+    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, use_draft ? &ds : nullptr, g, own_rows, count);
     return sum;
 }
 
@@ -154,7 +159,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
     const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
     lay_shared(*this, m.geo(), R, main || !head ? m.sessions() : 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
-               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias);
+               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, main ? m.verify_rows() : kRows);
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;
         kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;
@@ -215,7 +220,8 @@ bool Session::init(std::string& err) {
     // while the session holds a conversation. On a split each card's layers from its own pool.
     pooled_.clear();
     pooled_.resize((size_t) m_.cut().cards());
-    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter(), m_.verify_rows()), err);
+    const int own_rows = session_logit_rows(m_.sessions(), m_.verify_rows());
+    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter(), own_rows), err);
     if (!fixed) return false;
     for (int card = 0; card < m_.cut().cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
@@ -284,16 +290,17 @@ bool Session::init(std::string& err) {
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
     }
     logits_ = (float*) fixed;
+    head_logits_ = logits_;
     m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
-    lay_own(pick_, lp_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });
+    lay_own(pick_, lp_, ds_.get(), g_, own_rows, [&](size_t bytes) { return alloc(bytes, ok); });
     if (ds_ && ok) {
         float sc[2 * kTreeNodes];
         std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);
         if (cudaMemcpy(ds_->tree_scale, sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
     }
     if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
-        pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
+        pool_draft_rings(g_, own_rows, fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
                             {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
