@@ -4,8 +4,7 @@
 import argparse, json, sys, time, hashlib, os
 import numpy as np
 from safetensors.numpy import save_file
-from transformers import AutoTokenizer
-from common import chat_family, chat_roles
+from common import chat_family, chat_roles, load_tokenizer, loop_overrides
 
 ap = argparse.ArgumentParser()
 ap.add_argument("corpus"); ap.add_argument("out")
@@ -16,13 +15,15 @@ ap.add_argument("--moe-backend", default=None, help="vLLM moe_backend for a mixt
 ap.add_argument("--model-name", default=None, help="name recorded in the metadata (default: the directory name, BF16)")
 ap.add_argument("--model-sha", default=None, help="checkpoint index hash to record (default: sha256 of the *.safetensors.index.json)")
 ap.add_argument("--limit", type=int, default=None, help="only the first N conversations")
+ap.add_argument("--loops", type=int, default=None, help="vLLM n_recurrent_loops (a model with loops only; default: the checkpoint's)")
+ap.add_argument("--gpu-util", type=float, default=0.92, help="vLLM gpu_memory_utilization")
 args = ap.parse_args()
 if not os.path.isdir(args.model): ap.error(f"--model {args.model}: not a directory")
 if not os.path.isfile(args.corpus): ap.error(f"{args.corpus}: no such corpus file")
 corpus, out, limit, MODEL_DIR = args.corpus, args.out, args.limit, args.model
 CUM_STOP, CAP = 1 - 1e-6, 256
 FAMILY = chat_family(MODEL_DIR)
-tok = AutoTokenizer.from_pretrained(MODEL_DIR, trust_remote_code=FAMILY == "qwen4")  # Qwen4's tokenizer is the checkpoint's own code
+tok = load_tokenizer(MODEL_DIR, FAMILY, trust_remote_code=FAMILY == "qwen4")  # Qwen4's tokenizer is the checkpoint's own code
 roles_of = chat_roles(FAMILY, tok)
 recs = [json.loads(l) for l in open(corpus)][:limit]
 for r in recs:
@@ -33,7 +34,8 @@ import vllm
 from vllm import LLM, SamplingParams
 _kw = dict(moe_backend=args.moe_backend) if args.moe_backend else {}
 if FAMILY == "qwen4": _kw["trust_remote_code"] = True
-llm = LLM(MODEL_DIR, dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, max_num_seqs=64, gpu_memory_utilization=0.92,
+if loop_overrides(MODEL_DIR, args.loops): _kw["hf_overrides"] = loop_overrides(MODEL_DIR, args.loops)
+llm = LLM(MODEL_DIR, dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, max_num_seqs=64, gpu_memory_utilization=args.gpu_util,
           max_num_batched_tokens=4096, enable_prefix_caching=False, max_logprobs=CAP, seed=0, **_kw)
 sp = SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=CAP, detokenize=False)
 
@@ -84,6 +86,9 @@ tensors = dict(tokens=np.concatenate(tokens), roles=np.concatenate(roles), conv_
 sha = hashlib.sha256()
 for fn in sorted(os.listdir(MODEL_DIR)):
     if fn.endswith(".safetensors.index.json"): sha.update(open(os.path.join(MODEL_DIR, fn), "rb").read())
+extra = {}   # recorded only when set, so the references of other models keep their metadata
+if args.loops is not None: extra["loops"] = str(args.loops)
+if args.gpu_util != 0.92: extra["gpu_memory_utilization"] = str(args.gpu_util)
 meta = dict(format="basalt-quality-v2-reference", vllm_version=vllm.__version__, model=args.model_name or os.path.basename(os.path.normpath(MODEL_DIR)) + " (BF16)",
             model_dir=MODEL_DIR, model_index_sha256=args.model_sha or sha.hexdigest(),
             settings=json.dumps(dict(dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, prompt_logprobs=CAP, cum_stop=CUM_STOP, cap=CAP,
@@ -91,7 +96,7 @@ meta = dict(format="basalt-quality-v2-reference", vllm_version=vllm.__version__,
                                      logprobs_mode="raw_logprobs (default)")),
             row_semantics="row i = distribution over token i+1 given tokens 0..i; stored iff roles[i+1]>0",
             roles="0 none(BOS) 1 assistant 2 user/system/template/tool-response", n_convs=str(len(recs)),
-            ids=json.dumps([r["id"] for r in recs]), sources=json.dumps([r["source"] for r in recs]), score_seconds=f"{score_s:.0f}")
+            ids=json.dumps([r["id"] for r in recs]), sources=json.dumps([r["source"] for r in recs]), score_seconds=f"{score_s:.0f}", **extra)
 save_file(tensors, out, metadata=meta)
 n1 = int(sum((r["roles"] == 1).sum() for r in recs)); n2 = int(sum((r["roles"] == 2).sum() for r in recs))
 print(f"EXTRACT_DONE convs={len(recs)} tokens={len(tensors["tokens"])} assistant={n1} other={n2} entries={len(tensors["topk_ids"])} "

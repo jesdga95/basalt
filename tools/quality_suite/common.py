@@ -58,11 +58,33 @@ def token_roles(ids, S, model_id):
 
 
 def chat_family(model_dir):
-    """The chat markup a checkpoint uses, from its config.json model_type: "gemma4" or "qwen4"."""
+    """The chat markup a checkpoint uses, from its config.json model_type: "gemma4", "qwen4" or "dory2"."""
     mt = json.load(open(os.path.join(model_dir, "config.json"))).get("model_type", "")
-    for fam in ("gemma4", "qwen4"):
+    for fam in ("gemma4", "qwen4", "dory2"):
         if mt.startswith(fam): return fam
-    raise SystemExit(f"{model_dir}: model_type {mt!r} has no chat markup in tools/quality_suite (Gemma 4 and Qwen4 do)")
+    raise SystemExit(f"{model_dir}: model_type {mt!r} has no chat markup in tools/quality_suite (Gemma 4, Qwen4 and Dory 2 do)")
+
+
+def load_tokenizer(model_dir, family, trust_remote_code=False):
+    """AutoTokenizer, except for Dory 2: transformers 5.x rejects that config (layer_types), so its tokenizer files load
+    directly: tokenizer.json, the chat template and the special tokens of tokenizer_config.json."""
+    from transformers import AutoTokenizer
+    if family != "dory2": return AutoTokenizer.from_pretrained(model_dir, trust_remote_code=trust_remote_code)
+    from transformers import PreTrainedTokenizerFast
+    tc = json.load(open(os.path.join(model_dir, "tokenizer_config.json")))
+    special = {k: tc[k] for k in ("bos_token", "eos_token", "pad_token", "unk_token") if tc.get(k)}
+    with open(os.path.join(model_dir, "chat_template.jinja")) as f: template = f.read()
+    return PreTrainedTokenizerFast(tokenizer_file=os.path.join(model_dir, "tokenizer.json"), chat_template=template, **special)
+
+
+def loop_overrides(model_dir, loops):
+    """vLLM hf_overrides for --loops N: N recurrent loops, one KV cache per loop.
+    None when --loops is not given. Only a checkpoint with loops (config.json n_recurrent_loops) takes it."""
+    if loops is None: return None
+    if loops < 1: raise SystemExit("--loops must be at least 1")
+    if "n_recurrent_loops" not in json.load(open(os.path.join(model_dir, "config.json"))):
+        raise SystemExit(f"{model_dir}: config.json has no n_recurrent_loops; --loops applies to a model with loops only")
+    return {"n_recurrent_loops": loops, "recurrent_kv_cache_mode": "per_loop"}
 
 
 def qwen4_special_ids(tok):
@@ -70,16 +92,16 @@ def qwen4_special_ids(tok):
     return {k: tok.convert_tokens_to_ids(k) for k in n}
 
 
-def qwen4_roles(ids, S, assistant_id):
-    """Role per token for Qwen4's chat encoding. Assistant span: after "<|im_start|> assistant \n" and the prefilled think
-    block ("<think></think>" with thinking off) up to and including "<|im_end|>"; a tool call ("<tool_call>" ...
-    "</tool_call>") is generated text and the "<|im_end|>" after it is the stop that hands over to the tool. Tool results are
-    their own "<|im_start|>tool" turn, role 2 like the system and user turns and the newline after each "<|im_end|>"."""
+def chatml_roles(ids, S, assistant_at):
+    """Role per token for a ChatML chat encoding (Qwen4, Dory 2). assistant_at(ids, i) returns the index of the first token
+    after an assistant header that starts at i (the header is "<|im_start|>" and the role name and newline), or None.
+    Assistant span: after the header and the prefilled think block ("<think></think>" with thinking off) up to and
+    including "<|im_end|>"."""
     roles = np.full(len(ids), ROLE_OTHER, dtype=np.uint8)
     i, n = 0, len(ids)
     while i < n:
-        if ids[i] == S["<|im_start|>"] and i + 1 < n and ids[i + 1] == assistant_id:
-            j = i + 3  # role name and newline
+        j = assistant_at(ids, i) if ids[i] == S["<|im_start|>"] else None
+        if j is not None:
             if j < n and ids[j] == S["<think>"]:
                 while j < n and ids[j] != S["</think>"]:
                     j += 1
@@ -95,11 +117,30 @@ def qwen4_roles(ids, S, assistant_id):
     return roles
 
 
+def qwen4_roles(ids, S, assistant_id):
+    """Role per token for Qwen4's chat encoding. Assistant span: after "<|im_start|> assistant \n" and the prefilled think
+    block ("<think></think>" with thinking off) up to and including "<|im_end|>"; a tool call ("<tool_call>" ...
+    "</tool_call>") is generated text and the "<|im_end|>" after it is the stop that hands over to the tool. Tool results are
+    their own "<|im_start|>tool" turn, role 2 like the system and user turns and the newline after each "<|im_end|>"."""
+    return chatml_roles(ids, S, lambda ids, i: i + 3 if i + 1 < len(ids) and ids[i + 1] == assistant_id else None)
+
+
+def dory2_roles(ids, S, header):
+    """Role per token for Dory 2's chat template (ChatML, thinking off). The assistant header is "<|im_start|>assistant\n"
+    and its role name is two tokens, so header is the encoded "assistant\n". The assistant span is as for Qwen4; a tool
+    result is a user turn ("<|im_start|>user\n<tool_response>" ... "</tool_response>"), role 2."""
+    h = len(header)
+    return chatml_roles(ids, S, lambda ids, i: i + 1 + h if ids[i + 1:i + 1 + h] == header else None)
+
+
 def chat_roles(family, tok):
-    """roles(ids) for a checkpoint's chat family (token_roles for Gemma 4, qwen4_roles for Qwen4)."""
+    """roles(ids) for a checkpoint's chat family (token_roles for Gemma 4, qwen4_roles for Qwen4, dory2_roles for Dory 2)."""
     if family == "qwen4":
         S, aid = qwen4_special_ids(tok), tok.tokenize_segment("assistant")[0]
         return lambda ids: qwen4_roles(ids, S, aid)
+    if family == "dory2":
+        S, header = qwen4_special_ids(tok), tok.encode("assistant\n", add_special_tokens=False)
+        return lambda ids: dory2_roles(ids, S, header)
     S, model_id = special_ids(tok), tok.encode("model", add_special_tokens=False)[0]
     return lambda ids: token_roles(ids, S, model_id)
 

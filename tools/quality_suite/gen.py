@@ -4,11 +4,11 @@
 DATA_DIR holds the six public datasets (see docs/precision/quality-suite.md). Output: OUT_DIR/corpus.jsonl (corpus_smoke.jsonl
 with --smoke), one conversation per line: {id, source, ids}. Token ids are exact (prompt ids from the chat template +
 generated ids), never re-tokenized. The chat markup follows the checkpoint's family (common.chat_family): Gemma 4's
-chat template, or Qwen4's own encoder (encoding_qwen4.py in the checkpoint) with reasoning effort off."""
+chat template, Qwen4's own encoder (encoding_qwen4.py in the checkpoint) with reasoning effort off, or Dory 2's chat template
+with thinking off."""
 import argparse, glob, gzip, importlib, json, os, random, re, sys, time
 import pandas as pd
-from transformers import AutoTokenizer
-from common import chat_family, qwen4_special_ids, special_ids
+from common import chat_family, load_tokenizer, loop_overrides, qwen4_special_ids, special_ids
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True, help="BF16 checkpoint directory (tokenizer, chat template and weights)")
@@ -19,6 +19,8 @@ ap.add_argument("--offload-gb", type=int, default=0, help="vLLM cpu_offload_gb")
 ap.add_argument("--max-model-len", type=int, default=34000)
 ap.add_argument("--max-seqs", type=int, default=320, help="vLLM max_num_seqs")
 ap.add_argument("--moe-backend", default=None, help="vLLM moe_backend for a mixture-of-experts model (for example triton)")
+ap.add_argument("--loops", type=int, default=None, help="vLLM n_recurrent_loops (a model with loops only; default: the checkpoint's)")
+ap.add_argument("--gpu-util", type=float, default=0.92, help="vLLM gpu_memory_utilization")
 args = ap.parse_args()
 for what, path in (("--model", args.model), ("--data", args.data)):
     if not os.path.isdir(path): ap.error(f"{what} {path}: not a directory")
@@ -26,9 +28,10 @@ os.makedirs(args.out, exist_ok=True)
 MODEL_DIR, D = args.model, args.data
 rng = random.Random(1234)
 FAMILY = chat_family(MODEL_DIR)
-QWEN4 = FAMILY == "qwen4"
-tok = AutoTokenizer.from_pretrained(MODEL_DIR, trust_remote_code=QWEN4)  # Qwen4's tokenizer is the checkpoint's own code
-S = qwen4_special_ids(tok) if QWEN4 else special_ids(tok)
+QWEN4, DORY2 = FAMILY == "qwen4", FAMILY == "dory2"
+CHATML = QWEN4 or DORY2  # the ChatML markup of Qwen4 and Dory 2: <|im_start|>, <|im_end|>, <think></think>, <tool_call>
+tok = load_tokenizer(MODEL_DIR, FAMILY, trust_remote_code=QWEN4)  # Qwen4's tokenizer is the checkpoint's own code
+S = qwen4_special_ids(tok) if CHATML else special_ids(tok)
 N = {"chat": 150, "code": 80, "reason": 60, "multi": 70, "tools": 50, "long": 7}
 SMOKE = args.smoke
 if SMOKE:
@@ -55,6 +58,17 @@ if QWEN4:
         segs = [s for s in encoder.encode([{"role": role, "content": content}], add_generation_prompt=True, reasoning_effort="off")
                 if not s.tag.startswith("sys/")]
         return tok.tokenize_segment("\n", allow_special=True) + [t for s in segs for t in tok.tokenize_segment(s.text, allow_special=s.allow_special)]
+
+if DORY2:
+    # Dory 2's template renders the turns as ChatML text; thinking off, so the empty think block is in the prompt
+    def prompt_ids(messages, tools=None):
+        return enc(tok.apply_chat_template(messages, tools=tools, tokenize=False, add_generation_prompt=True, enable_thinking=False))
+
+    def next_turn(role, content):
+        """The newline after the model's <|im_end|>, then a user turn or a tool result (a user turn in <tool_response>) and the
+        next assistant header with the empty think block, as the template renders them."""
+        body = f"<tool_response>\n{content}\n</tool_response>\n" if role == "tool" else content
+        return enc(f"\n<|im_start|>user\n{body}<|im_end|>\n<|im_start|>assistant\n<think></think>")
 
 convs = []  # {id, source, ids, users: [remaining user texts], tools_info, max_tokens}
 # chat: ultrachat (MIT); about half get a second turn
@@ -129,13 +143,14 @@ if N["long"]:
 from vllm import LLM, SamplingParams
 _kw = dict(moe_backend=args.moe_backend) if args.moe_backend else {}
 if QWEN4: _kw["trust_remote_code"] = True
-llm = LLM(MODEL_DIR, dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, max_num_seqs=args.max_seqs, gpu_memory_utilization=0.92,
+if loop_overrides(MODEL_DIR, args.loops): _kw["hf_overrides"] = loop_overrides(MODEL_DIR, args.loops)
+llm = LLM(MODEL_DIR, dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, max_num_seqs=args.max_seqs, gpu_memory_utilization=args.gpu_util,
           max_num_batched_tokens=4096, enable_prefix_caching=False, seed=0, disable_log_stats=False, **_kw)
-END = S["<|im_end|>"] if QWEN4 else S["<turn|>"]  # end of the assistant turn
-stops = [END] if QWEN4 else [S["<turn|>"], S["<|tool_response>"]]
+END = S["<|im_end|>"] if CHATML else S["<turn|>"]  # end of the assistant turn
+stops = [END] if CHATML else [S["<turn|>"], S["<|tool_response>"]]
 
-def qwen4_next(c, g):
-    """After a Qwen4 assistant turn (ended by <|im_end|>): a tool call gets the dataset's canned result as a tool turn (once;
+def chatml_next(c, g):
+    """After a Qwen4 or Dory 2 assistant turn (ended by <|im_end|>): a tool call gets the dataset's canned result as a tool turn (once;
     a second call ends the conversation), a pending user turn follows, or the conversation is done."""
     if S["<tool_call>"] in g:
         if c.get("tool_resp") is None: c["done"] = True; return
@@ -161,7 +176,7 @@ while True:
         if fin == "stop" and (not g or g[-1] not in stops): g.append(END)
         c["ids"] += g; c["ngen"] += len(g)
         if fin != "stop": c["done"] = True; continue
-        if QWEN4: qwen4_next(c, g); continue
+        if CHATML: chatml_next(c, g); continue
         if g[-1] == S["<|tool_response>"]:
             name = re.search(r"call:([\w.-]+)", tok.decode(g[:-0 or None], skip_special_tokens=False))
             try: v = json.loads(c["tool_resp"])
@@ -190,5 +205,7 @@ gen_s = time.time() - t0
 with open(os.path.join(args.out, "corpus_smoke.jsonl" if SMOKE else "corpus.jsonl"), "w") as f:
     for c in convs:
         f.write(json.dumps(dict(id=c["id"], source=c["source"], ids=c["ids"])) + "\n")
+if args.loops is not None or args.gpu_util != 0.92:   # the settings this corpus was written with (the reference records them too)
+    json.dump(dict(loops=args.loops, gpu_util=args.gpu_util, model=MODEL_DIR), open(os.path.join(args.out, "gen_settings.json"), "w"), indent=1)
 tot = sum(c["ngen"] for c in convs)
 print(f"GEN_DONE convs={len(convs)} generated_tokens={tot} total_tokens={sum(len(c["ids"]) for c in convs)} gen_seconds={gen_s:.0f}")
