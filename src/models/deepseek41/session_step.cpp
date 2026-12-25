@@ -251,6 +251,56 @@ cudaGraphExec_t& Session::head_graph(int il, bool with_prev_tail, int T) {
     return head_g_[far + lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
 }
 
+// lab: LAB_FORESEE: at layer k's experts the learned map is asked for the later layers' heavy ones; when its names are here, those that nobody holds are read, at most LAB_FORESEE_MOST (8) a window,
+// the best scored ones, the nearest layer first. They come behind every read a layer waits for (LabQueueReads::Job::patient).
+bool Session::foresee(int il, int T, void* stream) {
+    if (Foresee::path() == nullptr || !lossy_ || T > kMaxT) return true;
+    if (!see_tried_) {
+        see_tried_ = true;
+        auto s = std::make_unique<Foresee>();
+        if (!s->open((int) g_.n_embd, g_.n_layers * g_.n_expert, err_)) return false;
+        if (m_.card_of(s->layer()) != card_) return fail("LAB_FORESEE: the map's layer does not run on the first card");
+        see_ = std::move(s);
+    }
+    if (!see_) return true;
+    if (il == see_->layer()) {
+        see_->ask(normed_, T, stream);
+        ++seen_[0];
+        return true;
+    }
+    if (il < see_->layer()) return true;
+    const Foresee::Name* names = nullptr;
+    const int n = see_->take(names);
+    if (n < 0) return true;
+    seen_[1] += n, seen_[5] += il > see_->layer() + 4;
+    static const int most = [] { const char* v = std::getenv("LAB_FORESEE_MOST"); return v != nullptr ? std::clamp(std::atoi(v), 1, 24) : 8; }();
+    std::string err;
+    core::ExpertTier* tier[2] = {op_[0]->expert_tier(err), nc_ > 1 ? op_[1]->expert_tier(err) : nullptr};
+    int32_t pick[24];
+    int k = 0;
+    for (int i = 0; i < n && k < most; ++i) {
+        const int l = names[i].id / g_.n_expert, e = names[i].id % g_.n_expert, c = m_.card_of(l);
+        if (l <= il || tier[c] == nullptr) continue;
+        if (tier[c]->at_hand_or_coming(l - m_.tier_lo(c), e)) {
+            tier[c]->keep_for_now(l - m_.tier_lo(c), e, c != card_);
+            continue;
+        }
+        if (l > il + 1) pick[k++] = names[i].id;
+    }
+    seen_[2] += k;
+    std::sort(pick, pick + k);
+    for (int i = 0; i < k; ++i) {
+        const int l = pick[i] / g_.n_expert, c = m_.card_of(l);
+        ToCard there(*this, c);
+        const bool begun = tier[c]->early(l - m_.tier_lo(c), pick[i] % g_.n_expert, nullptr, 0, c == 0 ? 2 : 1);
+        seen_[3] += begun, seen_[4] += begun && c == 0;
+    }
+    if (seen_[0] % 200 == 0)
+        basalt::log::info("basalt deepseek41", "lab foresee: %ld windows; a window %.1f names, %.2f of them not at hand, %.2f reads begun (%.2f for the first card), %.0f%% of the answers late", seen_[0],
+                          (double) seen_[1] / seen_[0], (double) seen_[2] / seen_[0], (double) seen_[3] / seen_[0], (double) seen_[4] / seen_[0], 100.0 * (double) seen_[5] / (double) seen_[0]);
+    return true;
+}
+
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
     return run_graph(head_graph(il, with_prev_tail, T), [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
 }
@@ -379,6 +429,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
+    if (see_) see_->forget();
     if (pos == 0) {
         whole_from_ = 0;
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
@@ -405,7 +456,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
     }
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
-    if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
+    if (split_ && cs_[(size_t) head_].lossy && !see_) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);   // (with LAB_FORESEE at the cut: what was read for it meanwhile counts)
     const bool graphs =
         dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
     fused_ = graphs;
@@ -474,6 +525,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));
             op_[0]->end_window();   // lab: the first card is done: its waiting copies go now, not behind the other card's half
             set_card(head_);
+            if (see_ && lossy_) lossy_->land_reads(), lossy_->publish_held(stream_);
             hand_ghost();
             st = stream_;
             if (far_ && !m_.far()->begin(1, T, stream_)) return fail("deepseek41: the other card's shared experts did not start");
@@ -519,6 +571,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         } else {
             if (!went && !run_head(il, pos, token, tail_pending, T)) return false;
             went = false;
+            if (!foresee(il, T, st)) return false;   // lab
             if (far_ && (il == 0 || (split_ && il == xcut_)) && !m_.far()->start(card_run)) return fail("deepseek41: the other card's shared experts did not start");
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);

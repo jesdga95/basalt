@@ -840,7 +840,14 @@ bool ExpertTier::reads_landed() const {
     return true;
 }
 
-bool ExpertTier::early(int layer, int e, const int32_t* busy, int n_busy) {
+bool ExpertTier::at_hand_or_coming(int layer, int e) const {
+    if (at_hand(layer, e)) return true;
+    for (const auto& b : later_)
+        if (b->layer == layer && b->expert == e) return true;
+    return false;
+}
+
+bool ExpertTier::early(int layer, int e, const int32_t* busy, int n_busy, int patient) {
     const size_t base = (size_t) layer * n_expert_;
     if (later_.empty() || tier_failed_ || at_hand(layer, e)) return false;
     Later* to = nullptr;
@@ -864,8 +871,9 @@ bool ExpertTier::early(int layer, int e, const int32_t* busy, int n_busy) {
     to->job.dst = place_ptr(layer, slot, e);
     to->job.slack = slack_ > 0;
     to->job.low = false;
+    to->job.patient = patient > 0, to->job.near = patient > 1;
     named_[base + e] = 1;
-    stamp_[base + e] = tick_;
+    stamp_[base + e] = tick_ + (patient == 1 ? (uint64_t) n_layers_ : 0);   // (LAB_FORESEE: the second card's part of the window begins later, and must still find it there)
     ++early_reads_;
     later_reads_->push(&to->job);
     return true;
@@ -1109,7 +1117,7 @@ void ExpertTier::learn_hot(int layer, const int32_t* wants, int n, const int32_t
         to->job.off = blob_off_at(w.layer, w.expert), to->job.bytes = blob_bytes_at(w.layer, w.expert);
         to->job.dst = place_ptr(w.layer, slot, w.expert);
         to->job.slack = slack_ > 0;
-        to->job.low = true;
+        to->job.low = true, to->job.patient = to->job.near = false;
         later_reads_->push(&to->job);
     }
 }
@@ -1152,7 +1160,7 @@ void ExpertTier::learn(int layer, const int32_t* wants, int n, const int32_t* id
         to->job.off = blob_off_at(layer, e), to->job.bytes = blob_bytes_at(layer, e);
         to->job.dst = place_ptr(layer, slot, e);
         to->job.slack = slack_ > 0;
-        to->job.low = low;
+        to->job.low = low, to->job.patient = to->job.near = false;
         ++mine;
         later_reads_->push(&to->job);
     }

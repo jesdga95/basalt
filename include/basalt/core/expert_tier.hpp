@@ -357,7 +357,13 @@ public:
     void peek(int layer, const int32_t* ids, int k, Lookup& lk);
     /// Whether every read of the last lookup has landed; reads ahead go on from then.
     bool reads_landed() const;
-    bool early(int layer, int expert, const int32_t* busy = nullptr, int n_busy = 0);
+    bool early(int layer, int expert, const int32_t* busy = nullptr, int n_busy = 0, int patient = 0);
+    /// lab: LAB_FORESEE: the same for a layer further on (`patient` 1; 2: for the layers that run first): the read makes way for every read a layer waits for.
+    bool at_hand_or_coming(int layer, int e) const;
+    void land_reads() { later_land(false); }   ///< what was read ahead and has landed counts from now on
+    /// ... and one that is at hand and will likely be asked for in this window: nothing takes its place before that.
+    /// `ahead`: this store's part of the window has not begun (begin_token), its lookups are still to come.
+    void keep_for_now(int layer, int e, bool ahead) { uint64_t& s = stamp_[(size_t) layer * n_expert_ + e]; s = std::max(s, tick_ + (ahead ? (uint64_t) n_layers_ : 0)); }
     /// lab: LAB_GUESTS=N: N places of the card beside its slots, for experts that RAM holds and a look ahead has named: they are copied
     /// there while a layer waits for the file, and the card computes them instead of the processor when their layer comes. An expert is the
     /// same bytes wherever it stands, so nothing else changes.

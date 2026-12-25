@@ -4,6 +4,7 @@
 // collapse, router, routed and shared experts, expansion. Prefill runs the same path token by token.
 #pragma once
 
+#include "models/deepseek41/foresee.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
@@ -299,6 +300,10 @@ private:
     void lend_tiers(uint64_t need_bytes = 0, uint64_t less_second = 0);   // lab: LAB_NARROW: the second card needs that much less
     uint64_t narrow_less(int tokens) const;
     bool quick_ = false;    // lab: LAB_AUTO
+    std::unique_ptr<Foresee> see_;   // lab: LAB_FORESEE
+    bool see_tried_ = false;
+    long seen_[6] = {};     // windows asked, names, not at hand, reads begun, of them for the first card, answers that came after layer +4
+    bool foresee(int il, int T, void* stream);
     bool wide_ = false;   // lab: the read at work may take every row through all layers
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);

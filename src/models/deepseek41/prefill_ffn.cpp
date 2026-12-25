@@ -482,7 +482,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         std::fwrite(hw.data(), 4, hw.size(), lab);
         std::fflush(lab);
     }
-    // lab: LAB_PTRACE_X names a file; for the layers in LAB_PTRACE_L (3,12,22,32,38) {layer, tokens, n_embd, 2} int32, the ids int32, their weights fp32 and the rows the experts read, fp16
+    // lab: LAB_PTRACE_X names a file; for the layers in LAB_PTRACE_L (3,12,22,32,38) {layer, tokens, n_embd, 2} int32, the ids int32, their weights fp32, a scale fp32 for every row and the rows the experts read, int8
     static std::FILE* const labx = [] { const char* v = std::getenv("LAB_PTRACE_X"); return v != nullptr ? std::fopen(v, "wb") : nullptr; }();
     if (labx != nullptr) {
         static const std::string layers = [] { const char* v = std::getenv("LAB_PTRACE_L"); return "," + std::string(v != nullptr ? v : "3,12,22,32,38") + ","; }();
@@ -492,13 +492,22 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err) ||
                 !stage_ok(cudaMemcpy(hx.data(), x, hx.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
             std::lock_guard<std::mutex> lk(mu);
-            const int32_t head[4] = {il, T, g_.n_embd, 2};
+            const int32_t head[4] = {il, T, g_.n_embd, 3};
             std::fwrite(head, sizeof head, 1, labx);
             std::fwrite(h_ids_, 4, (size_t) T * K, labx);
             std::fwrite(hw.data(), 4, hw.size(), labx);
-            std::vector<_Float16> half(hx.size());
-            for (size_t i = 0; i < half.size(); ++i) half[i] = (_Float16) hx[i];
-            std::fwrite(half.data(), 2, half.size(), labx);
+            // the rows as int8 behind their scales (the largest number of each row is 127 of them)
+            std::vector<int8_t> small(hx.size());
+            std::vector<float> scale((size_t) T);
+            for (int t = 0; t < T; ++t) {
+                const float* const r = hx.data() + (size_t) t * g_.n_embd;
+                float m = 1e-9f;
+                for (int i = 0; i < g_.n_embd; ++i) m = std::max(m, std::fabs(r[i]));
+                scale[(size_t) t] = m / 127.0f;
+                for (int i = 0; i < g_.n_embd; ++i) small[(size_t) t * g_.n_embd + i] = (int8_t) std::lround(r[i] / scale[(size_t) t]);
+            }
+            std::fwrite(scale.data(), 4, scale.size(), labx);
+            std::fwrite(small.data(), 1, small.size(), labx);
             std::fflush(labx);
         }
     }
