@@ -145,7 +145,6 @@ inline void run_prompt_prefill_bench() {
     int32_t* bounds = (int32_t*) alloc((size_t) (kNE + 1) * sizeof(int32_t));
     int32_t* tok = (int32_t*) alloc((size_t) max_pairs * sizeof(int32_t));
     int32_t* dst = (int32_t*) alloc((size_t) max_pairs * sizeof(int32_t));
-    int32_t* exp_sorted = (int32_t*) alloc((size_t) max_pairs * sizeof(int32_t));
     int32_t* blk = (int32_t*) alloc((size_t) (kNE + 1) * sizeof(int32_t));
     void* xq_h = alloc(mx::act_bytes(max_pairs, kF));
     void* xq_lat = alloc(mx::act_bytes(kMaxRows, kH));
@@ -153,7 +152,7 @@ inline void run_prompt_prefill_bench() {
     float* d_comb = (float*) alloc((size_t) kMaxRows * kH * sizeof(float));
 
     auto product_sort = [&](int rows) {
-        bk::moe_sort(d_ids, rows, kK, kNE, sort_scr, bounds, tok, dst, exp_sorted, st);
+        bk::moe_sort(d_ids, rows, kK, kNE, sort_scr, bounds, tok, dst, nullptr, st);
         mx::plan_blocks_w4(bounds, kNE, blk, st);
     };
     auto product_up = [&](int rows) {

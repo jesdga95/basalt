@@ -14,7 +14,7 @@
 namespace basalt::models::hy4flash {
 
 /// The merged grid as the engine passes it with the rows: the newline column counts as a column.
-inline model::ImageGrid image_grid(const ImagePlan& p) { return {p.ow + 1, p.oh}; }
+inline model::ImageGrid image_grid(const ImagePlan& p) { return {p.ow + 1, p.oh, p.canvas.w, p.canvas.h}; }
 
 /// --vision (dynamic): the projector of the pack's `vision/mmproj` section staged once in page-locked RAM, as Flash-Next's
 /// in-engine encoder. It holds no VRAM at rest: a request's pictures get a device region (the weights and the work buffers),

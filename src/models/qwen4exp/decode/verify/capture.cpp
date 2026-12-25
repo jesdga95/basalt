@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include <algorithm>
@@ -14,6 +15,7 @@ using namespace verify_detail;
 // now (the host table is the one the device copy was uploaded from).  A stage with a device-planned tail changes its
 // commit's form with its graphs, so the last commit is settled in the old form first.
 bool Verifier::refresh_ar(std::string& err) {
+    if (tp_sync_ != nullptr) return true;
     if (!all_resident_ || ar_forced_ || hits_.h_res == nullptr || g_ == nullptr) return true;
     const int64_t ne = g_->n_expert;
     const int32_t* r = hits_.h_res + lb_ * ne;
@@ -43,6 +45,7 @@ void Verifier::pick_ple_dev() {
 }
 
 bool Verifier::capture(int T, std::string& err) {
+    const OnDevice on_device(device_);
     pick_ple_dev();
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
     bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];

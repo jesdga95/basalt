@@ -111,12 +111,12 @@ __device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
     dm_ring_head(a, a.res0, a.res1, tid, r_ids, r_kind, r_pf, r_cnt);
     int npeers = r_cnt[1];
     for (int q = 0; q < a.n_x; ++q) npeers += r_cnt[3 + q];
-    if (npeers > 0 || a.rows) {
+    if ((npeers > 0 || a.rows) && !a.peer_f32) {
         if (a.xh) dm_xh_rows(a.x, (uint4*) a.xh_m, a.n_tok, a.n_embd, tid, blockDim.x);
         else   // the q8_1 rows, 16 bytes at a time (a row is n_embd / 32 blocks of 36 bytes)
             for (int i = tid; i < n16; i += blockDim.x) ((uint4*) a.xq_m)[i] = __ldcg((const uint4*) xq + i);
     }
-    if (r_cnt[0] > 0) {
+    if (r_cnt[0] > 0 || (a.peer_f32 && npeers > 0)) {
         const int n4 = a.n_tok * a.n_embd / 4;
         for (int i = tid; i < n4; i += blockDim.x) ((float4*) a.x_m)[i] = __ldcg((const float4*) a.x + i);
     }
@@ -125,8 +125,8 @@ __device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
     if (tid == 0) {
         if (a.stats != nullptr) a.stats[0] = dm_clock();
         __threadfence_system();
-        *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (r_cnt[1] > 0 ? 1u << 28 : 0u) |
-                                             (a.rows ? 1u << 29 : 0u);
+        doorbell_store_release(a.peer_seq_m, a.ring | (uint32_t) a.n_tok << 16 | (r_cnt[1] > 0 ? 1u << 28 : 0u) |
+                                 (a.rows ? 1u << 29 : 0u) | (a.peer_f32 && r_cnt[1] > 0 ? 1u << 27 : 0u));
         dm_xring_doorbells(a, r_cnt + 3);
         *(volatile uint32_t*) a.host_seq_m = a.ring;
         __threadfence_system();
@@ -172,14 +172,14 @@ __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, 
     if (tid == 0)
         while (dm_ld_acquire(a.pub_ctr + 2) == 0u) __nanosleep(32);
     __syncthreads();
-    const int n4 = a.n_tok * (a.n_embd / 4);   // the FFN input rows the CPU pool reads, 16 bytes at a time
+    const int n4 = a.n_tok * (a.n_embd / 4);   // the FFN input rows the CPU pool and the peers' EXL3 layers read
     for (int i = tid; i < n4; i += blockDim.x) ((float4*) a.x_m)[i] = __ldcg((const float4*) a.x + i);
     if (a.xh) dm_xh_rows(a.x, (uint4*) a.xh_m, a.n_tok, a.n_embd, tid, blockDim.x);   // the peers' f16 rows, with the router running
     if (tid == 0)
         while (dm_ld_acquire(a.pub_ctr) < a.pub_target) __nanosleep(32);
     __syncthreads();
     const int n16 = a.n_tok * (a.n_embd / 32) * 36 / 16;   // the q8_1 rows, 16 bytes at a time
-    if (!a.xh)
+    if (!a.xh && !a.peer_f32)
         for (int i = tid; i < n16; i += blockDim.x) ((uint4*) a.xq_m)[i] = __ldcg((const uint4*) xq + i);
     if (tid == 0) {
         while (dm_ld_acquire(a.pub_ctr + 1) == 0u) __nanosleep(32);
@@ -197,8 +197,8 @@ __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, 
     __syncthreads();
     if (tid == 0) {
         if (a.stats != nullptr) a.stats[0] = dm_clock();
-        *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (r_cnt[1] > 0 ? 1u << 28 : 0u) |
-                                             (a.rows ? 1u << 29 : 0u);
+        doorbell_store_release(a.peer_seq_m, a.ring | (uint32_t) a.n_tok << 16 | (r_cnt[1] > 0 ? 1u << 28 : 0u) |
+                                 (a.rows ? 1u << 29 : 0u) | (a.peer_f32 && r_cnt[1] > 0 ? 1u << 27 : 0u));
         dm_xring_doorbells(a, r_cnt + 3);
         *(volatile uint32_t*) a.host_seq_m = a.ring;
         __threadfence_system();
@@ -226,7 +226,6 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     __shared__ uint32_t s_tab[kDmGlueExperts];
     __shared__ uint16_t s_gs[kDmGlueExperts];
     __shared__ int2 s_wtot[kDmWarps];
-    __shared__ int s_dup;
     __shared__ alignas(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
     const int tid = threadIdx.x, n = a.n_tok * a.k;
     const bool lead = blockIdx.x == 0;
@@ -248,7 +247,6 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     unsigned lw_need = 0u, lw_have = 0u;
     if (tid == 0) dm_landed_read(a, lw_need, lw_have);
     for (int i = tid; i < a.n_expert; i += 256) s_tab[i] = 0u;
-    if (tid == 0) s_dup = 0;
     const uint32_t* s_grid = gu2::stage_grid<TG>(s_grid_buf, tid);
     if (tid == 0 && (int) blockIdx.x * 16 < a.n_expert)   // the layer's table into L2
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + blockIdx.x * 16));
@@ -261,8 +259,8 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     const bool inr = e0 >= 0 && e0 < a.n_expert;
     const unsigned long long praw = inr ? a.ptab[e0] : 0ull;
     if (tid < n) s_ids[tid] = e0;
-    if (inr && (atomicOr(&s_tab[e0], 1u << tok) >> tok & 1u) != 0u) s_dup = 1;   // a repeat within a token
-    __syncthreads();
+    const bool repeat = inr && (atomicOr(&s_tab[e0], 1u << tok) >> tok & 1u) != 0u;
+    const int s_dup = __syncthreads_or(repeat);
     // an entry counts once per token and only when ptab holds its blob (a function of the id: a mask never mixes)
     bool dup = false;
     if (s_dup != 0)

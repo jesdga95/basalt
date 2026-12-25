@@ -27,7 +27,7 @@ Flow Request::decode_loop(B& b) {
     draft_offered = 0;
     draft_accepted = 0;
     windows = 0;
-    const int64_t row_cap = ppl != nullptr ? std::max<int64_t>(b.max_window(), b.max_verify_window()) : (int64_t) b.max_window();
+    const int64_t row_cap = ppl != nullptr ? b.max_verify_window() : b.max_lookup_window();
     const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0);
     window = std::vector<int32_t>(win_cap);
     outv = std::vector<int32_t>(win_cap);
@@ -75,7 +75,9 @@ Flow Request::decode_loop(B& b) {
         if constexpr (kSpec) {
             if (gguard != nullptr && gguard->on() && !first_window && ppl == nullptr && !b.window_held() &&
                 !(b.is_tree_draft() && !from_sfx)) {
-                const int most = (int) std::min<int64_t>({(int64_t) b.max_window(), b.most_rows(), runtime_.o.max_context - p});
+                // a copy wider than the drafter's window keeps its own rows: every token the grammar takes stays in it
+                const int width = from_sfx && T > b.max_window() ? std::min(T, b.max_lookup_window()) : b.max_window();
+                const int most = (int) std::min<int64_t>({(int64_t) width, b.most_rows(), runtime_.o.max_context - p});
                 if (most >= 2) {
                     const int n_in = T - 1;
                     const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, max_new - produced_n - 1));
@@ -97,6 +99,7 @@ Flow Request::decode_loop(B& b) {
         if (ppl != nullptr && !ppl_forced)
             for (int i = 0; i < T; ++i) window[(size_t) i] = ppl->token(p + i);
         int TB = 0;
+        basalt::core::progress_at("decode window at position", p);   // a stall here is not the prompt's
         const Clock::time_point kv0 = Clock::now();
         const int room_verdict = b.before_window(T, p);   // 0 go on, 1 the reply ends here (kv_stop), 2 failed
         const double kv_ms = std::chrono::duration<double, std::milli>(Clock::now() - kv0).count();
@@ -299,7 +302,10 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point tw2 = Clock::now();
         bool drafted = true;
         if constexpr (kSpec) {
-        drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold, gguard != nullptr && gguard->on(), will_draft, after_launch);
+            const bool grammar_window = gguard != nullptr && gguard->on();
+            const bool seed_slot = first_win && !grammar_dead && !grammar_window && a == e0 && runtime_.admit_slot == 0 &&
+                                   runtime_.o.batch == 1 && rr.can_seed_slot(runtime_.admit_max_new);
+            drafted = b.draft_next(T, a, e0, from_sfx && sfx_match == 0, grammar_window, will_draft, seed_slot, after_launch);
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();

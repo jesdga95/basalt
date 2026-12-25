@@ -8,6 +8,7 @@
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -157,6 +158,52 @@ int main() {
                 want_s.push_back(a / (1 + std::exp(-a)) * b);
             }
         report("swiglu_clamped strided", got, want_s, 1e-4);
+        // swiglu_clamped_q8_1: bitwise identical to swiglu_clamped + native_quantize_q8_1 at real shared-expert width.
+        {
+            const int sh_w = 2304;
+            for (int nt : {1, 6, 8}) {
+                const int64_t n = (int64_t) nt * sh_w;
+                std::vector<float> sg((size_t) n), su((size_t) n);
+                for (int64_t i = 0; i < n; ++i) {
+                    sg[(size_t) i] = nrm(local);
+                    su[(size_t) i] = nrm(local);
+                }
+                // Include an all-zero block to verify zero-scale handling.
+                for (int i = 0; i < 32; ++i) sg[(size_t) i] = 0.f, su[(size_t) i] = 0.f;
+                float *dsg = up(sg), *dsu = up(su), *dsh = nullptr;
+                void *dq_ref = nullptr, *dq_fused = nullptr;
+                const size_t qb = basalt::kernels::native_q8_1_bytes(sh_w, nt);
+                cudaMalloc(&dsh, (size_t) n * sizeof(float));
+                cudaMalloc(&dq_ref, qb);
+                cudaMalloc(&dq_fused, qb);
+                cudaMemsetAsync(dq_ref, 0xA5, qb, S);
+                cudaMemsetAsync(dq_fused, 0x5A, qb, S);
+                basalt::kernels::swiglu_clamped(dsg, dsu, limit, dsh, 1, n, n, S);
+                basalt::kernels::native_quantize_q8_1(dsh, dq_ref, sh_w, nt, S);
+                basalt::kernels::swiglu_clamped_q8_1(dsg, dsu, limit, dq_fused, n, S);
+                const auto b_ref = down(static_cast<const uint8_t*>(dq_ref), qb);
+                const auto b_fused = down(static_cast<const uint8_t*>(dq_fused), qb);
+                const bool bit_same = std::memcmp(b_ref.data(), b_fused.data(), qb) == 0;
+                if (!bit_same) ++fails;
+                std::printf("  %-24s T=%d  %s (%zu bytes)\n", "swiglu_clamped_q8_1", nt,
+                            bit_same ? "BITWISE OK" : "FAIL", qb);
+                if (nt == 6) {
+                    float* d_deq = nullptr;
+                    cudaMalloc(&d_deq, (size_t) n * sizeof(float));
+                    basalt::kernels::dequant_q8_1_rows(dq_fused, d_deq, n, S);
+                    const auto deq = down(d_deq, (size_t) n);
+                    std::vector<double> want_q((size_t) n);
+                    for (int64_t i = 0; i < n; ++i) {
+                        const double a = std::min((double) sg[(size_t) i], (double) limit);
+                        const double b = std::min(std::max((double) su[(size_t) i], -(double) limit), (double) limit);
+                        want_q[(size_t) i] = a / (1.0 + std::exp(-a)) * b;
+                    }
+                    report("swiglu_clamped_q8_1 deq", deq, want_q, 0.1);
+                    cudaFree(d_deq);
+                }
+                cudaFree(dsg); cudaFree(dsu); cudaFree(dsh); cudaFree(dq_ref); cudaFree(dq_fused);
+            }
+        }
         cudaFree(dg); cudaFree(du); cudaFree(dgs); cudaFree(dus); cudaFree(dh);
     }
     {   // bf16_rows_dot (the GDN gates' and the selector's projections)
@@ -691,10 +738,24 @@ int main() {
                 return std::memcmp(&t[0], &t[1], sizeof(DraftTree)) == 0;
             };
             int bad = !same_tree(K, P, 32, nullptr, nullptr, da), cases = 1;
+            // A tie across the warp boundary: candidate 31 in lane 31 beats candidate 32 in lane 0.
+            const int32_t missing = -1;
+            for (int k = 0; k < 31; ++k) std::memcpy(&lp[2 + 2 * k], &missing, sizeof(missing));
+            cudaMemcpyAsync(dlp, lp.data(), lp.size() * sizeof(float), cudaMemcpyHostToDevice, S);
+            bad += !same_tree(33, 1, 5, nullptr, nullptr, da);
+            ++cases;
             int32_t* dnone = up(std::vector<int32_t>{-1});
+            // Cover both the short block and the full 15 positions of a Glimmer tree.
+            constexpr int tree_depth = 15;
+            lp.resize((size_t) tree_depth * basalt::kernels::kLogprobStride);
+            h.resize((size_t) tree_depth * R);
+            cudaFree(dlp);
+            cudaFree(dh);
+            dlp = up(lp);
+            dh = up(h);
             for (int top : {8, 16, 64})
                 for (int holes = 0; holes < 2; ++holes) {
-                    for (int p = 0; p < P; ++p)
+                    for (int p = 0; p < tree_depth; ++p)
                         for (int k = 0; k < K; ++k) {
                             int32_t id = holes && (p == 2 || (k * 7 + p) % 5 == 0) ? -1 : (int32_t) (rng() % V);
                             std::memcpy(&lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], &id, 4);
@@ -704,10 +765,10 @@ int main() {
                     cudaMemcpyAsync(dlp, lp.data(), lp.size() * sizeof(float), cudaMemcpyHostToDevice, S);
                     auto hr = randn(h.size(), 0.3f);
                     cudaMemcpyAsync(dh, hr.data(), hr.size() * sizeof(float), cudaMemcpyHostToDevice, S);
-                    std::vector<float> u(P), c(P);
-                    for (int p = 0; p < P; ++p) u[p] = 0.5f + 0.25f * p, c[p] = 1.5f - 0.125f * p;
+                    std::vector<float> u(tree_depth), c(tree_depth);
+                    for (int p = 0; p < tree_depth; ++p) u[p] = 0.5f + 0.25f * p, c[p] = 1.5f - 0.125f * p;
                     float *du = up(u), *dc = up(c);
-                    for (int depth : {1, 3, P})
+                    for (int depth : {1, 3, P, tree_depth})
                         for (int nodes : {2, 5, 16, 32})
                             for (int sc = 0; sc < 2; ++sc)
                                 for (int an = 0; an < 2; ++an) {
@@ -744,6 +805,8 @@ int main() {
             cudaEventDestroy(b0); cudaEventDestroy(b1);
         }
         cudaFree(dtree);
+        cudaFree(dlp);
+        cudaFree(dh);
     }
     // gqa_window_attn: the DFlash 2 drafter's shape (8 non-causal rows over a 2048-cell window, each row its own), then
     // Inkling 2's DSpark (24 query heads, every row of the block in the anchor's 1,024-position window); both caches wrap

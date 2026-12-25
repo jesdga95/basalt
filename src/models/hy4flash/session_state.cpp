@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_state.cpp - Session state: KV back, trim and pool, expert counts and map, info words, memory limits, running state and cell save and restore.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/core/cell_copy.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -24,6 +25,7 @@ void Session::kv_trim(int64_t positions) {
         pk_[(size_t) c].trim(std::max<int64_t>(positions, 0), m_.kv_pool(c));
     }
     backed_ = std::max<int64_t>(positions, 0);
+    cells_valid_ = std::min(cells_valid_, backed_);
 }
 
 std::string Session::kv_pool_line() const {
@@ -32,6 +34,24 @@ std::string Session::kv_pool_line() const {
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
                   (double) p.budget() / 1048576.0, (double) (pk_[0].backing() + pk_[1].backing()) / 1048576.0);
     return line;
+}
+
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (positions > m_.context()) return 0;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    const int cards = split_ ? 2 : 1;
+    std::array<core::KvCardNeed, 2> need{};
+    for (int c = 0; c < cards; ++c) {
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const core::PooledKv& pk = pk_[(size_t) c];
+        uint64_t grow = positions > backed_ ? pk.growth(positions) : 0;
+        if (positions > backed_ && backed_ == 0 && m_.dfly() && c == m_.head_card() && pk.unmapped() == 0)
+            grow += m_.drafter_bytes();
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        need[(size_t) c] = {grow, shared.pool.free(), other->pk_[(size_t) c].pool_held()};
+    }
+    return core::kv_pool_fits_after(need.data(), (size_t) cards);
 }
 
 // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).
@@ -133,14 +153,14 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
 }
 
 size_t Session::running_bytes() const {
-    size_t n = 0;
+    size_t n = RopeTrack::checkpoint_bytes(m_.context());
     for (int l = 0; l < g_.n_layers; ++l) n += g_.swa[(size_t) l] ? ring_bytes() : 2 * raw_bytes();
     return n;
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     const core::OnDevice on(m_.device());
-    if (pos < 0) return {model::Status::Error, "hy4flash: negative checkpoint position"};
+    if (pos < 0 || pos > m_.context()) return {model::Status::Error, "hy4flash: checkpoint past the context"};
     if (save && !active_state_) return {model::Status::Error, "hy4flash: dormant slot has no running state"};
     if (!save) {
         std::string e;
@@ -149,6 +169,12 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (save && (int64_t) hist_.size() - pos > kSwaStep)
         return {model::Status::Error, "hy4flash: the rings have moved on more than " + std::to_string(kSwaStep) + " positions past the checkpoint"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "hy4flash: a checkpoint past the session's position"};
+    if (save) {
+        if (pos > cells_valid_ || !rope_.save_checkpoint(pos, st.head))
+            return {model::Status::Error, "hy4flash: invalid checkpoint positions"};
+    } else {
+        st.head.resize(RopeTrack::checkpoint_bytes(pos));
+    }
     for (int c = 0; c < (split_ ? 2 : 1); ++c) {   // card 0's pieces, card 1's as the peer's
         ToCard lc(*this, c);
         std::vector<core::DeviceRegion>& to = c == 0 ? st.regions : st.peer_regions;
@@ -168,12 +194,13 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     return {};
 }
 
-model::Result Session::running_restored(int64_t pos, const uint8_t*) {
-    if (pos < 0) return {model::Status::Error, "hy4flash: negative restored position"};
+model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
+    if (pos < 0 || pos > cells_valid_ || !rope_.restore_checkpoint(head, RopeTrack::checkpoint_bytes(pos), pos))
+        return {model::Status::Error, "hy4flash: invalid restored positions"};
+    cells_valid_ = pos;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
-    rope_.rewind(pos);
     rope_on_ = rope_.has_image();
-    rope_uploaded_ = rope_on_ ? std::min(rope_uploaded_, pos) : 0;
+    rope_uploaded_ = 0;
     dfly_.invalidate();   // DFLY HOOK
     return {};
 }
@@ -182,6 +209,60 @@ size_t Session::cells_bytes(int64_t positions) const {
     int sparse = 0;
     for (int l = 0; l < g_.n_layers; ++l) sparse += !g_.swa[(size_t) l];
     return ctxp::cache_bytes(positions, sparse, fp8()) * (f32() ? 2 : 1);
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    if (!src || src == this || &src->m_ != &m_ || positions < 0 || positions > m_.context() ||
+        positions > src->backed_ || positions > src->cells_valid_ || split_ != src->split_ || cut_ != src->cut_ ||
+        cache_.size() != src->cache_.size() || ipool_.size() != src->ipool_.size()) return false;
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (g_.swa[(size_t) l]) continue;
+        if (!cache_[(size_t) l] || !src->cache_[(size_t) l] || !ipool_[(size_t) l] || !src->ipool_[(size_t) l]) return false;
+    }
+    return true;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions))
+        return {model::Status::Refused, "hy4flash: incompatible positional cache copy"};
+    auto& src = static_cast<Session&>(from);
+    const auto stream = [](const Session& s, int c) {
+        return !s.split_ || s.card_ == c ? s.stream_ : s.cs_[(size_t) c].stream;
+    };
+    core::CellCopyPlan plan;
+    for (int c = 0; c < (split_ ? 2 : 1); ++c) {
+        const int dev = m_.card_device(c);
+        for (Session* owner : {this, &src}) {
+            const bool live = !owner->split_ || owner->card_ == c;
+            const auto& card = owner->cs_[(size_t) c];
+            plan.add_stream(dev, stream(*owner, c));
+            plan.add_stream(dev, live ? owner->copy_ : card.copy);
+            plan.add_stream(dev, live ? owner->ids_st_ : card.ids_st);
+            plan.add_stream(dev, live ? owner->ra_st_ : card.ra_st);
+        }
+    }
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (g_.swa[(size_t) l]) continue;
+        const int c = m_.card_of(l), dev = m_.card_device(c);
+        plan.rows(cache_[(size_t) l], src.cache_[(size_t) l], (size_t) sparse_row_bytes(), positions,
+                  0, 0, dev, stream(*this, c), stream(src, c));
+        // Only complete pools are read; the checkpoint owns the partial pool's uncompressed rows.
+        plan.rows(ipool_[(size_t) l], src.ipool_[(size_t) l], (size_t) g_.idx_dim * sizeof(uint16_t),
+                  positions / g_.idx_pool, 0, 0, dev, stream(*this, c), stream(src, c));
+    }
+    std::string err;
+    if (!plan.valid(err) || !src.join_moe(err) || !join_moe(err) || !plan.drain(err))
+        return {model::Status::Error, err};
+    if (model::Result backed = kv_back(positions); !backed.ok()) return backed;
+    cells_valid_ = 0;
+    if (!plan.copy(err)) return {model::Status::Error, err};
+    cells_valid_ = positions;
+    drain_prefetch();
+    drain_next_engram();
+    rope_uploaded_ = 0;
+    dfly_.invalidate();
+    return {};
 }
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -230,6 +311,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     const int64_t pools = positions / g_.idx_pool + 1;
     const size_t k_bytes = (size_t) positions * (size_t) sparse_row_bytes();
     const size_t p_bytes = (size_t) pools * (size_t) g_.idx_dim * 2;
+    cells_valid_ = 0;
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
@@ -250,6 +332,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     rope_on_ = false;
     rope_uploaded_ = 0;
     dfly_.invalidate();   // DFLY HOOK
+    cells_valid_ = positions;
     return {};
 }
 

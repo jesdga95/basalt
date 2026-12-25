@@ -10,6 +10,8 @@ pattern='_WIN32|_MSC_VER|__linux__|__unix__|windows\.h|sys/mman\.h|unistd\.h|sys
 
 declare -A allowed
 while read -r count path; do
+  count="${count%$'\r'}"
+  path="${path%$'\r'}"
   [[ -z "${count}" || "${count}" == \#* ]] && continue
   allowed["${path}"]="${count}"
 done < "${allow}"

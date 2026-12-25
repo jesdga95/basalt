@@ -9,7 +9,6 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -34,9 +33,13 @@ struct BatchGemmArgs {
     size_t tail_off;
 };
 
+// Two 19 KiB stages leave room for a second block while each expert streams its next tile.
+constexpr int kBatchStages = 2;
+constexpr int kBatchSmem = kBatchStages * (kBlockTiles * kAStage + kBStage);
+
 template <bool GATHER, bool SWIGLU>
-__global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemmArgs a) {
-    constexpr int TM = 1, NS = stages<TM>();
+__global__ __launch_bounds__(kThreads, 2) void batch_gemm_kernel(const BatchGemmArgs a) {
+    constexpr int TM = 1, NS = kBatchStages;
     const int b0 = a.blk_off[0], b_end = a.blk_off[a.n];
     const int y = b0 + (int) blockIdx.y;
     if (y >= b_end) return;
@@ -96,16 +99,16 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
 #pragma unroll
     for (int s = 0; s < NS - 1; ++s) {
         if (s < nkt)
-            load_stage<GATHER, SWIGLU, TM>(s, s, smem, a_src, tile_stride, ntiles, a_code, a_dst, a_scale, s_dst, w_src,
-                                           row_bytes, rb, a.half);
+            load_stage<GATHER, SWIGLU, TM, NS>(s, s, smem, a_src, tile_stride, ntiles, a_code, a_dst, a_scale, s_dst, w_src,
+                                               row_bytes, rb, a.half);
         cp_commit();
     }
     for (int kt = 0; kt < nkt; ++kt) {
         cp_wait<NS - 2>();
         __syncthreads();
         if (kt + NS - 1 < nkt)
-            load_stage<GATHER, SWIGLU, TM>((kt + NS - 1) % NS, kt + NS - 1, smem, a_src, tile_stride, ntiles,
-                                           a_code, a_dst, a_scale, s_dst, w_src, row_bytes, rb, a.half);
+            load_stage<GATHER, SWIGLU, TM, NS>((kt + NS - 1) % NS, kt + NS - 1, smem, a_src, tile_stride, ntiles,
+                                               a_code, a_dst, a_scale, s_dst, w_src, row_bytes, rb, a.half);
         cp_commit();
         if (!live) continue;
         const int stage = kt % NS;
@@ -175,7 +178,8 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
 template <int kCols>
 __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ bounds,
                                          const int32_t* __restrict__ tile_off, int n, uint8_t* __restrict__ a4,
-                                         float* __restrict__ gs) {
+                                         float* __restrict__ gs, float* __restrict__ amax_out = nullptr,
+                                         const float* __restrict__ amax_in = nullptr) {
     constexpr int kNb = kCols / 16, kNkt = kCols / kKTile, kNbl = (kNb + 31) / 32;
     const int64_t r0 = bounds[0], r1 = bounds[n];
     const int lane = threadIdx.x & 31;
@@ -216,6 +220,11 @@ __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        if (amax_out != nullptr) {   // TP (run_batches_tp): this rank's half-row amax only
+            if (lane == 0) amax_out[r] = amax;
+            continue;
+        }
+        if (amax_in != nullptr) amax = amax_in[r];   // the full row's, both ranks'
         const float g = amax * (1.0f / (6.0f * 448.0f));
         if (lane == 0) gs[pos] = g;
         const float inv_g = amax > 0.0f ? 1.0f / g : 0.0f;
@@ -238,16 +247,7 @@ __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32
 }
 
 template <bool GATHER, bool SWIGLU> void launch_batch(const BatchGemmArgs& a, dim3 grid, cudaStream_t s) {
-    static std::atomic<bool> configured[64];
-    int dev = 0;
-    ck(cudaGetDevice(&dev), "device");
-    if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
-    if (!configured[dev].load(std::memory_order_acquire)) {
-        ck(cudaFuncSetAttribute(batch_gemm_kernel<GATHER, SWIGLU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                smem_bytes<1>()), "smem");
-        configured[dev].store(true, std::memory_order_release);
-    }
-    batch_gemm_kernel<GATHER, SWIGLU><<<grid, kThreads, smem_bytes<1>(), s>>>(a);
+    batch_gemm_kernel<GATHER, SWIGLU><<<grid, kThreads, kBatchSmem, s>>>(a);
     ck(cudaGetLastError(), "batch_gemm");
 }
 

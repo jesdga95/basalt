@@ -108,7 +108,12 @@ class Channels:
         acc, cut_at = 0, len(self.pending)
         while cut_at > 0 and acc < tail_chars:
             cut_at -= 1
-            acc += len(self.pending[cut_at]["token"])
+            entry = self.pending[cut_at]
+            # A split UTF-8 character counts once, at its leading byte, even if each token shows a replacement.
+            if "\ufffd" in entry["token"]:
+                acc += sum(b & 0xc0 != 0x80 for b in entry["bytes"])
+            else:
+                acc += len(entry["token"])
         tail = self.pending[cut_at:]
         del self.pending[cut_at:]
         return tail
@@ -155,8 +160,10 @@ class Channels:
         self.calls += sum(ev.kind == "tool_call" for ev in evs)
         return out
 
-    def finish(self, evs) -> list[tuple]:
-        """The parser's last events: the entries still waiting go with them, else with the last call or the answer."""
+    def finish(self, evs, *, dropped_call: bool = False) -> list[tuple]:
+        """The parser's last events: the entries still waiting go with them, else with the last call or the answer.
+        `dropped_call`: the parser ended inside a tool call and dropped it rather than reporting a call or text, so
+        its buffered tokens do not belong to `content` or to an earlier completed call."""
         shows = [ev for ev in evs if ev.text or ev.kind in ("tool_start", "tool_call")]
         if shows:
             if self.frame:
@@ -164,6 +171,9 @@ class Channels:
                 self.frame.clear()
             return self._flush(shows[0].kind)
         self.frame.clear()
+        if dropped_call and self.last != ("tool", self.calls):
+            self.pending.clear()
+            return []
         if self.pending and self.last is not None and self.last[0] == "tool":
             return self._flush("tool_call", self.last[1])  # a call's closing markup after its event
         return self._flush("content") if self.pending else []

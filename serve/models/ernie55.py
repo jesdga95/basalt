@@ -222,6 +222,8 @@ class Ernie55Parser:
         self.buf = ""
         self.stream_tools = stream_tools
         self.props = {t.get("name"): frontend._tool_properties(t) for t in tools or [] if isinstance(t, dict)}
+        # the tags read outside a call; no tools offered: a call is text as written
+        self.marks = (THINK, THINK_END, CALL) if tools else (THINK, THINK_END)
         self.sub = "between"            # inside a call block: between | invoke | value
         self.call: ToolCall | None = None
         self.args: dict = {}
@@ -239,7 +241,7 @@ class Ernie55Parser:
         self.call = None
 
     def _reasoning(self, out: list) -> bool:
-        marks = [(i, tag) for tag in (THINK, THINK_END, CALL) if (i := self.buf.find(tag)) >= 0]
+        marks = [(i, tag) for tag in self.marks if (i := self.buf.find(tag)) >= 0]
         if marks:
             i, tag = min(marks, key=lambda x: x[0])
             if i:
@@ -250,14 +252,14 @@ class Ernie55Parser:
             elif tag == CALL:
                 self.state, self.sub, self.block_called = "call", "between", False
             return True
-        keep = frontend.hold_back(self.buf, (THINK, THINK_END, CALL))
+        keep = frontend.hold_back(self.buf, self.marks)
         if len(self.buf) > keep:
             out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
             self.buf = self.buf[len(self.buf) - keep:]
         return False
 
     def _content(self, out: list) -> bool:
-        marks = [(i, tag) for tag in (THINK, THINK_END, CALL) if (i := self.buf.find(tag)) >= 0]
+        marks = [(i, tag) for tag in self.marks if (i := self.buf.find(tag)) >= 0]
         if marks:
             i, tag = min(marks, key=lambda x: x[0])
             if i:
@@ -268,7 +270,7 @@ class Ernie55Parser:
             elif tag == CALL:
                 self.state, self.sub, self.block_called = "call", "between", False
             return True
-        keep = frontend.hold_back(self.buf, (THINK, THINK_END, CALL))
+        keep = frontend.hold_back(self.buf, self.marks)
         if len(self.buf) > keep:
             out.append(Event("content", self.buf[:len(self.buf) - keep]))
             self.buf = self.buf[len(self.buf) - keep:]

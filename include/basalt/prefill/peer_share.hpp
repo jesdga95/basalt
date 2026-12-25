@@ -31,9 +31,13 @@ public:
         int64_t max_rows = 0;          ///< rows a layer may send: the chunk's tokens times the routed experts per token
         int n_expert = 0;              ///< experts per layer
         int launch_experts = 6;        ///< experts staged together, the most one launch covers
+        int stage_experts = 0;         ///< RAM experts per staging buffer when zero-copy is used (0: launch_experts)
         int64_t launch_rows = 1024;    ///< rows of one launch; a group with more takes several
         int stage_bufs = 2;            ///< groups staged at once (1 to kMaxStageBufs)
         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
+        bool fused_act = false;        ///< omit pre-allocated FP32 `h` buffer (allocate lazily only if `!Layer::act_quant`)
+        bool reduce_primary = false;   ///< pre-allocate only `out[0]` on peer (allocate `out[1..]` lazily only when `!use_reduce`)
+        size_t peer_reserve_bytes = 0; ///< peer VRAM kept free during dynamic staging and optional fallback growth
     };
     /// Device bytes on each card, and pinned host bytes, `open` takes.
     static uint64_t main_bytes(const Dims& d);
@@ -46,6 +50,7 @@ public:
     PeerShare& operator=(const PeerShare&) = delete;
 
     bool open(int main_device, int peer_device, const Dims& d, std::string& err);
+    const Dims& dims() const;
 
     /// One launch as the caller's steps see it (second card).
     struct Launch {
@@ -100,8 +105,9 @@ public:
     };
     /// Whether the second card currently has free headroom for a temporary [n_tokens, n_embd] FP32 reduction buffer.
     bool can_reduce(int n_tokens) const;
-    /// Maximum experts `prepare` can stage ahead across all staging buffers (`stage_bufs * launch_experts`).
-    int stage_capacity() const;
+    /// Maximum experts `prepare` can stage ahead across all staging buffers (`stage_bufs * stage_experts`).
+    /// When `n_tokens > 0`, estimates the staging capacity available at that chunk size (including on-demand buffers).
+    int stage_capacity(int n_tokens = 0) const;
     /// Frees any temporary peer-side reduction buffer so idle / decode paths retain full free VRAM.
     void release_reduce();
     /// Starts staging the first groups of the next `run`, whose experts (in that order) are known before its routing:
@@ -116,6 +122,10 @@ public:
     /// `stream` (main card) waits for the rows of the last `run`. The host waits only until the second card's calls are
     /// issued (a thread of its own issues them). False when one of them failed.
     bool join(void* stream, std::string& err);
+    /// Main-card event recorded when the last `run`'s return transfer into main-card memory completes (opaque cudaEvent_t).
+    void* done_event() const;
+    /// True when verified main-to-peer P2P transfers are active (false on the mapped-host fallback).
+    bool p2p_active() const;
 
 private:
     struct Impl;

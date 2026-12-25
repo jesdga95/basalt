@@ -1,0 +1,38 @@
+{
+  "submitter": "slow4cyl",
+  "date": "2026-12-24",
+  "commit": "a6fe1b6061",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.3,
+      "sm_mhz": 3172,
+      "mem_mhz": 16801
+    }
+  ],
+  "ram_gib": 47,
+  "cpu": "AMD EPYC 4585PX, 16 cores",
+  "ram_gbps": 101.1,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 21656.0,
+  "prefill_64k_tps": 21788.8,
+  "decode_tps": 1089.6,
+  "decode_conv_tps": 485.7,
+  "decode_struct_tps": 1918.6,
+  "decode_prose_tps": 444.2,
+  "accept_conv_pct": 59.1,
+  "accept_struct_pct": 95.6,
+  "accept_prose_pct": 51.7,
+  "draft_len_conv": 2.0,
+  "draft_len_struct": 14.9,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

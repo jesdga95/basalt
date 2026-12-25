@@ -66,9 +66,10 @@ if(NOT BASALT_ARM64)
     # the AVX-512 BF16 file is only called after a run-time CPU check
     set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   else()
-    set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    # Keep the AVX2 files below EVEX when a global -march=native enabled AVX-512.
+    set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mno-avx512f")
     # the AVX2 bicubic resampler is only called after a run-time CPU check
-    set_source_files_properties(${VISION_ROOT}/src/vision/preprocess_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(${VISION_ROOT}/src/vision/preprocess_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mno-avx512f")
     # the AVX-512 BF16 file is only called after a run-time CPU check
     set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu_avx512.cpp
                                 PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512bf16;-mfma")

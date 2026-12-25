@@ -5,6 +5,8 @@
 # is constant, or written before the chain's first plain launch.  Never list a buffer the kernel before writes.
 
 # weights (the first blocks / rows of w, its index from n_in and the segment's rows)
+basalt::kernels::mx_mmvq_kernel p+0                                                # W: read-only weight rows. The producer writes X (p+8), read after the wait.
+basalt::kernels::mx_mmvq_relu2_q8_1_kernel p+0,p+24                                # W: the first weight rows STAGE 1 loads before the wait, n_in their stride. The producer writes X (p+8), read after the wait.
 basalt::kernels::native_small_q80_kernel p+0,p+24
 basalt::kernels::native_small_q80_heads_kernel p+0,p+24
 basalt::kernels::native_small_q80_seg_kernel p+0,p+8,p+12,p+28,p+40,p+88,p+96     # end[0] (p+8) and y[2] (p+88, nvcc 13.2) bleed through the merged seg_pick selects: the loads are the weight blocks' 16-bit words
@@ -33,7 +35,7 @@ basalt::kernels::mmvq_multi_kernel sym
 basalt::kernels::mmvq_iq3s_mma_kernel sym
 basalt::kernels::pk_moe_kernel sym
 basalt::kernels::dm_glue_gu_kernel sym,p+24,p+72,p+80,p+184,p+200,p+216,p+264,p+280    # p+216: ring.ring and p+280: the ring block's xh flag (kernel arguments, where nvcc schedules them before the wait); the gu2 grid, indexed by thread and n_expert; the plan words (n_expert, ring.n_tok, ring.n_embd, ring.ring, host_seq_m, kinds) index xq_m[token * 0x10] and bleed through the merged chains
-mkmid(_a3b)?::k_mid sym
+mkmid(_a3b(_tp2)?)?::k_mid sym
 
 # the expert plan, written before the chain's plain gate/up launch (native_expert_grouped)
 basalt::kernels::native_down_stream_kernel p+0,p+8,p+16,p+56

@@ -198,7 +198,44 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names["mcp_fs.read"], ("mcp_fs", "read", "function"))
         self.assertEqual(names["apply_patch"], (None, "apply_patch", "custom"))
         self.assertEqual(skipped, ["web_search"])
-        self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": "none"})[0])
+        self.assertEqual(request_tools({"tools": TOOLS, "tool_choice": "none"}), request_tools({"tools": TOOLS}))
+
+    def test_additional_tools_supply_the_live_set_when_top_level_tools_are_absent(self):
+        tools, names, skipped = request_tools({"input": [
+            {"type": "additional_tools", "role": "developer", "tools": [
+                {"type": "namespace", "name": "functions", "tools": [
+                    {"type": "custom", "name": "exec", "description": "Run JavaScript."}]},
+                {"type": "namespace", "name": "clock", "tools": [
+                    {"type": "function", "name": "sleep", "description": "Sleep."}]},
+            ]},
+            {"type": "message", "role": "user", "content": "q"}]})
+        self.assertEqual([t["name"] for t in tools], ["functions.exec", "clock.sleep"])
+        self.assertEqual(names["functions.exec"], ("functions", "exec", "custom"))
+        self.assertEqual(names["clock.sleep"], ("clock", "sleep", "function"))
+        self.assertEqual(skipped, [])
+
+    def test_an_explicit_empty_tools_array_keeps_the_live_set_empty(self):
+        tools, names, _ = request_tools({
+            "tools": [],
+            "input": [{"type": "additional_tools", "tools": [
+                {"type": "function", "name": "replayed"}]}]})
+        self.assertIsNone(tools)
+        self.assertNotIn("replayed", names)
+
+    def test_additional_tools_do_not_override_a_top_level_tools_array(self):
+        tools, names, _ = request_tools({
+            "tools": [{"type": "function", "name": "live"}],
+            "input": [{"type": "additional_tools", "tools": [
+                {"type": "function", "name": "replayed"}]}]})
+        self.assertEqual([t["name"] for t in tools], ["live"])
+        self.assertNotIn("replayed", names)
+
+    def test_repeated_additional_tools_declarations_are_deduplicated(self):
+        decl = {"type": "function", "name": "once"}
+        tools, _, _ = request_tools({"input": [
+            {"type": "additional_tools", "tools": [decl]},
+            {"type": "additional_tools", "tools": [decl]}]})
+        self.assertEqual([t["name"] for t in tools], ["once"])
 
     def test_allowed_tools_distinguishes_local_tool_types_and_namespaces(self):
         tools, names, _ = request_tools({"tools": [

@@ -74,6 +74,84 @@ class Flags(unittest.TestCase):
             self.assertEqual(seen["args"][-2:], [sys.executable, "--serve"])
             self.assertEqual(seen["args"][0], sys.executable)
 
+    def test_runnable_searches_caller_env_path(self):
+        with mock.patch.object(lifeline.shutil, "which", return_value="/custom/bin/my-engine") as which:
+            self.assertTrue(lifeline._runnable(["my-engine"], None, env={"PATH": "/custom/bin"}))
+            which.assert_called_with("my-engine", path="/custom/bin")
+            self.assertTrue(lifeline._runnable(["my-engine"], None, env={}))
+            which.assert_called_with("my-engine", path=os.defpath)
+            self.assertTrue(lifeline._runnable(["my-engine"], None, env={b"PATH": b"/custom/bin"}))
+            which.assert_called_with("my-engine", path="/custom/bin")
+
+        def only_custom(prog, path=None):
+            return "/custom/bin/my-engine" if prog == "my-engine" and path == "/custom/bin" else None
+
+        with mock.patch.object(lifeline, "WINDOWS", False), \
+                mock.patch.object(lifeline, "_prctl", object()), \
+                mock.patch.object(lifeline.shutil, "which", side_effect=only_custom), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            lifeline.popen(["my-engine", "--serve"], env={"PATH": "/custom/bin"})
+        wrapped = popen.call_args.args[0]
+        self.assertEqual(wrapped[0], sys.executable)
+        self.assertEqual(wrapped[-2:], ["my-engine", "--serve"])
+
+        # os.environ rejects bytes keys (TypeError in encodekey): popen() with env=None must not probe b"LC_CTYPE" on it.
+        with mock.patch.object(lifeline, "WINDOWS", False), \
+                mock.patch.object(lifeline, "_prctl", object()), \
+                mock.patch.object(lifeline.shutil, "which", return_value="/usr/bin/my-engine"), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            lifeline.popen(["my-engine", "--serve"])
+        self.assertEqual(popen.call_args.args[0][0], sys.executable)
+
+        # Relative and empty PATH entries resolve under cwd before shutil.which runs.
+        with mock.patch.object(lifeline.shutil, "which", return_value="/work/bin/my-engine") as which:
+            self.assertTrue(lifeline._runnable(["my-engine"], "/work", env={"PATH": "bin" + os.pathsep + ""}))
+            want_path = os.pathsep.join((os.path.join("/work", "bin"), os.path.join("/work", "")))
+            which.assert_called_with("my-engine", path=want_path)
+
+        # A bytes-only mapping (matching POSIX os.environb) must never receive str key lookups.
+        class BytesEnv(dict):
+            def get(self, key, default=None):
+                if isinstance(key, str):
+                    raise TypeError("bytes expected, not str")
+                return super().get(key, default)
+
+            def __contains__(self, key):
+                if isinstance(key, str):
+                    raise TypeError("bytes expected, not str")
+                return super().__contains__(key)
+
+        benv = BytesEnv({b"PATH": b"/custom/bin", b"LC_CTYPE": b"C"})
+        with mock.patch.object(lifeline, "WINDOWS", False), \
+                mock.patch.object(lifeline, "_prctl", object()), \
+                mock.patch.object(lifeline.shutil, "which", side_effect=only_custom), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            lifeline.popen(["my-engine", "--serve"], env=benv)
+        self.assertEqual(popen.call_args.args[0][0], sys.executable)
+        self.assertEqual(popen.call_args.args[0][-3:], ["0", "my-engine", "--serve"])
+
+    @unittest.skipUnless(os.supports_bytes_environ, "bytes environment")
+    def test_bytes_environ_and_relative_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root, "bin")
+            folder.mkdir()
+            (folder / "my-engine").symlink_to(sys.executable)
+            with mock.patch.dict(os.environb, {b"PATH": b"bin", b"LC_CTYPE": b"C"}), \
+                    mock.patch.object(lifeline, "_prctl", object()), mock.patch.object(subprocess, "Popen") as popen:
+                lifeline.popen(["my-engine"], cwd=root, env=os.environb)
+                wrapped = popen.call_args.args[0]
+                self.assertEqual(wrapped[0], sys.executable)
+                self.assertEqual(wrapped[-2:], ["0", "my-engine"])
+
+    def test_executable_override_is_not_wrapped(self):
+        self.assertFalse(lifeline._runnable([sys.executable], None, executable="/bin/true"))
+        with mock.patch.object(lifeline, "WINDOWS", False), \
+                mock.patch.object(lifeline, "_prctl", object()), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            lifeline.popen(["ignored"], executable="/bin/true")
+        self.assertEqual(popen.call_args.args[0], ["ignored"])
+        self.assertEqual(popen.call_args.kwargs["executable"], "/bin/true")
+
     @unittest.skipUnless(lifeline.LINUX, "Linux")
     def test_a_missing_binary_raises_from_popen_itself(self):
         with self.assertRaises(FileNotFoundError):

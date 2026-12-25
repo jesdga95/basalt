@@ -78,17 +78,6 @@ uint64_t MtpDrafter::stores_bytes(const ModelGeometry& g, int64_t max_cells, int
            store_floor_bytes(g, max_cells, -1, max_t, window, gran, every);
 }
 
-uint64_t MtpDrafter::store_floor_bytes(int id, uint64_t gran, int64_t positions) const {
-    if (store_arena(id) == nullptr) return 0;
-    const int64_t cells = id < n_stores_ && (size_t) id < store_cells_.size() ? store_cells_[(size_t) id] : -1;
-    return store_floor_bytes(*g_, st_.n_pages * shapes_of(*g_).page_size, cells, max_t_, window_, gran, positions, in_place(id));
-}
-
-uint64_t MtpDrafter::working_floor_bytes(uint64_t gran, int64_t positions) const {
-    if (st_.kv_arena == nullptr) return 0;
-    return qsa_kv_floor_bytes(*g_, st_.n_pages * shapes_of(*g_).page_size, 1, false, gran, positions, true, -1);
-}
-
 int64_t MtpDrafter::store_mapped(int id) const {
     const KvArena* a = store_arena_[(size_t) id];
     if (in_place(id))   // codes and scales back with the sequence

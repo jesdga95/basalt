@@ -28,6 +28,12 @@ using namespace dec_moe_parity_test;
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc >= 2 && std::strcmp(argv[1], "--a3b-exl3") == 0) {   // the peer's EXL3/STQ product (one or two cards)
+        bool exl_bench = false;
+        for (int i = 2; i < argc; ++i) exl_bench = exl_bench || std::strcmp(argv[i], "--bench") == 0;
+        dec_moe_parity_test::exl3_peer_checks(exl_bench);
+        return dec_moe_parity_test::g_fail ? 1 : 0;
+    }
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
                      "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --a3b [--bench]\n"
@@ -198,6 +204,15 @@ int main(int argc, char** argv) {
             ck(cudaStreamSynchronize(s), "peer math");
             const auto a = down(dv[d].out, (size_t) K::kDmCap * H), b = down(dv[d].out2, (size_t) K::kDmCap * H);
             report(d ? "peer math (device 1)" : "peer math (device 0)", l, ndiff_rows(a, b, rows), rows.size() * H);
+            if (nvfp4 && a3b) {
+                // Same experts and destinations, with the small window's gate/up dispatch. Group sizes span 1..8.
+                ck(cudaMemsetAsync(dv[d].out, 0xff, (size_t) K::kDmCap * H * 4, s), "memset");
+                K::native_expert_grouped(L, G.d_ptr, G.d_start, G.d_n, G.d_dst, G.d_tok, 64, 64, dv[d].xq,
+                                         dv[d].scr, dv[d].out, s);
+                ck(cudaStreamSynchronize(s), "paired gate/up");
+                const auto paired = down(dv[d].out, (size_t) K::kDmCap * H);
+                report("gate/up pairs vs wide window", l, ndiff_rows(a, paired, rows), rows.size() * H);
+            }
             {   // groups past the rows a tile holds (the persistent kernel runs them in tiles), up to a group of 64
                 Groups W;
                 const int wsizes[] = {13, 16, 25, 32, 40, 64};

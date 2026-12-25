@@ -24,6 +24,7 @@
 #include "exl3_in_out.cuh"
 #include "exl3_rows.cuh"
 #include "exl3_band_pair.cuh"
+#include "exl3_mul1_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
 
@@ -115,12 +116,16 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
                                                                        nullptr, ne, nf, (long long) cap_entries);
     PdlScope pdl(true);   // the four after the first start early (the plan and the weights predate the call)
     RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, L.up_off, (long long) cap_entries, 2, ne, nf};
-    if (cpu::stq_pair_supported(L.gu_type)) launch_pair_rows(cpu::stq_pair_n(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
+    if (cpu::stq_pair_supported(L.gu_type))
+        launch_pair_rows(cpu::stq_pair_n(L.gu_type), cpu::stq_pair_window(L.gu_type),
+                         dim3((unsigned) (2 * nf / 16), gy), s, a);
     else launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit);
     RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, L.down_off, (size_t) 0, (long long) cap_entries, 1, nf, ne};
-    if (cpu::stq_pair_supported(L.d_type)) launch_pair_rows(cpu::stq_pair_n(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
+    if (cpu::stq_pair_supported(L.d_type))
+        launch_pair_rows(cpu::stq_pair_n(L.d_type), cpu::stq_pair_window(L.d_type),
+                         dim3((unsigned) (ne / 16), gy), s, d);
     else launch_rows(cpu::exl3_k2(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
     launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups, ent_dst,
                (const float*) dn, out, vec_off, (const uint32_t*) nullptr, ne, nf);
@@ -172,7 +177,8 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
             RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, b.up_off, (long long) cap_entries, 2, ne, nf,
                        gu_grp_idx + b.off, nullptr, b.count};
             const dim3 grid((unsigned) (2 * nf / 16), (unsigned) b.count);
-            if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, a);
+            if (cpu::stq_pair_supported(b.type))
+                launch_pair_rows(cpu::stq_pair_n(b.type), cpu::stq_pair_window(b.type), grid, s, a);
             else launch_rows(cpu::exl3_k2(b.type), grid, s, a);
         }
     }
@@ -186,7 +192,8 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
             RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, 0, (size_t) 0, (long long) cap_entries, 1, nf, ne,
                        d_grp_idx + b.off, grp_down_off, b.count};
             const dim3 grid((unsigned) (ne / 16), (unsigned) b.count);
-            if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, d);
+            if (cpu::stq_pair_supported(b.type))
+                launch_pair_rows(cpu::stq_pair_n(b.type), cpu::stq_pair_window(b.type), grid, s, d);
             else launch_rows(cpu::exl3_k2(b.type), grid, s, d);
         }
     }
@@ -205,14 +212,18 @@ Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, i
     const NativeExpertLayout L = exl3_expert_layout(gu_type, d_type, n_embd, n_ff);
     const int gn = cpu::stq_pair_n(gu_type);
     const int dn = cpu::stq_pair_n(d_type);
-    const PairRow gpr = kPairRows[(gn - 24) / 2];
-    const PairRow dpr = kPairRows[(dn - 24) / 2];
+    // Direct host index, not pair_row(): pair_row() is __host__ __device__, and with a runtime rate its device
+    // form cannot read this internal-linkage table (nvcc: undefined in device code).
+    const PairRow gpr = kPairRows[(gn - cpu::kStqPairMinN) / 2];
+    const PairRow dpr = kPairRows[(dn - cpu::kStqPairMinN) / 2];
     Exl3ExpertDesc d{};
     d.vec_off = (uint32_t) (L.bytes - cpu::exl3_vec_bytes(n_embd, n_ff));
     d.up_off = (uint32_t) L.up_off;
     d.down_off = (uint32_t) L.down_off;
     d.gu_n = (uint16_t) gn;
     d.d_n = (uint16_t) dn;
+    d.gu_window = (uint16_t) cpu::stq_pair_window(gu_type);
+    d.d_window = (uint16_t) cpu::stq_pair_window(d_type);
     d.gu_mult = gpr.mult;
     d.gu_mask0 = gpr.mask0;
     d.gu_mask1 = pair_mask1_rot3(gpr);
@@ -256,27 +267,27 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     exl3_in_v8_dev_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(
         grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa, ne, nf,
         (long long) cap_entries);
-    {
-        PairV8DevArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, gu,
-                        (long long) cap_entries, 2, ne, nf, 0};
-        const dim3 grid((unsigned) (2 * nf / 16), gg);
-        const int nb = ne / kHad;
-        if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, a);
-        else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, a);
-        else launch_pdl(exl3_pair_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, a);
-    }
+    auto launch_pair_dev = [&](const PairV8DevArgs& a) {
+        const bool use_band_pair = (a.n_out % 32 == 0) && ((long long) a.n_mat * (a.n_out / 32) * gg >= 512);
+        const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), gg);
+        const int nb = a.n_in / kHad;
+        if (use_band_pair) {
+            if (nb % 4 == 0) launch_pdl(exl3_pair_bands_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, a);
+            else if (nb % 5 == 0) launch_pdl(exl3_pair_bands_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, a);
+            else launch_pdl(exl3_pair_bands_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, a);
+        } else {
+            if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, a);
+            else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, a);
+            else launch_pdl(exl3_pair_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, a);
+        }
+    };
+    launch_pair_dev(PairV8DevArgs{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, gu,
+                                  (long long) cap_entries, 2, ne, nf, 0});
     launch_pdl(exl3_mid_v8_dev_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                ent_dst, ent_expert_ids, expert_descs, (const float*) gu, ha, ne, nf, (long long) cap_entries,
                swiglu_limit);
-    {
-        PairV8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, dn,
-                        (long long) cap_entries, 1, nf, ne, 1};
-        const dim3 grid((unsigned) (ne / 16), gg);
-        const int nb = nf / kHad;
-        if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, d);
-        else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, d);
-        else launch_pdl(exl3_pair_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, d);
-    }
+    launch_pair_dev(PairV8DevArgs{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, dn,
+                                  (long long) cap_entries, 1, nf, ne, 1});
     launch_pdl(exl3_out_v8_dev_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                ent_dst, ent_expert_ids, expert_descs, (const float*) dn, out, ne, nf);
     check("exl3_expert_grouped_v8_dev");

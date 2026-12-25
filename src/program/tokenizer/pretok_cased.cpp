@@ -487,6 +487,7 @@ void pretok_cased(const char* text, size_t size, std::vector<size_t>& ends, cons
     const uint8_t* bmp = bmp_case_table();
     constexpr uint16_t kNotOther = kWhitespace | kLetter | kNumber;
 
+    size_t digit_end = 0;
     for (size_t pos = 0; pos < size;) {
         const uint8_t b0 = s[pos];
         if (b0 == ' ' && pos + 1 < size && is_ascii_lower(s[pos + 1])) {
@@ -568,10 +569,15 @@ void pretok_cased(const char* text, size_t size, std::vector<size_t>& ends, cons
                 return table[c] & kNumber ? q + len : 0;
             };
             int take = 3;
-            if (how.right_digits) {
-                int run = 1;
-                for (size_t q = cur.next; (q = next_digit(q)) != 0;) ++run;
-                take = (run - 1) % 3 + 1;
+            // After the leading 1-3 digits all remaining groups in this run have length three.
+            if (how.right_digits && pos >= digit_end) {
+                digit_end = cur.next;
+                size_t run = 1;
+                while (size_t next = next_digit(digit_end)) {
+                    digit_end = next;
+                    ++run;
+                }
+                take = (int) ((run - 1) % 3 + 1);
             }
             size_t q = cur.next;
             for (int run = 1; run < take; ++run) {

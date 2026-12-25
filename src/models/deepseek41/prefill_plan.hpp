@@ -23,10 +23,13 @@ constexpr int64_t kStageRows = 16384;              // (token, slot) rows one exp
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
+constexpr size_t kFileBatch = 8;                   // active STQ experts per read submission
+constexpr size_t kFileBanks = 4;                   // two for read-ahead, two for the router's remaining misses
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
+constexpr int kCpuShareRows = 12288;               // pre-allocated pinned CPU output rows for heterogeneous prefill
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
@@ -45,6 +48,81 @@ inline int64_t whole_from(int64_t stop, int window) { return stop > window ? sto
 inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
 /// `held`: the positions read. Forward and the start need nothing behind them.
 inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos == 0 || pos >= held || pos >= whole; }
+
+// A direct read can land in a pinned slot if both ends round out inside the expert
+// section. Otherwise FileReads handles the unaligned ends in its own scratch.
+struct FileSpan { uint64_t offset, bytes, skip; };
+
+inline FileSpan file_span(uint64_t section, uint64_t length, uint64_t offset, uint64_t bytes, uint64_t align) {
+    const uint64_t skip = offset % align, start = offset - skip;
+    const uint64_t whole = (skip + bytes + align - 1) / align * align;
+    if (start >= section && whole <= length && start - section <= length - whole) return {start, whole, skip};
+    return {offset, bytes, 0};
+}
+
+inline uint64_t file_stride(uint64_t largest, uint64_t align) {
+    return ((largest + align - 1) / align + 1) * align;
+}
+
+// Host pieces use the unpadded stride. Leave enough whole pieces for every aligned read in each bank.
+inline int file_pieces(uint64_t slot, uint64_t align) {
+    if (!slot || !align || slot < align || slot > UINT64_MAX / (4 * kFileBanks * kFileBatch)) return kRingPieces;
+    const uint64_t need = file_stride(slot, align) * kFileBanks * kFileBatch;
+    return (int) ((need + slot - 1) / slot);
+}
+
+// Two launches share these slots. A short layer leaves less time to copy before its first product.
+struct EarlyExperts {
+    static constexpr int kSlots = 2 * kStageExperts;
+    // An early copy uses the layer's blob size. A per-expert layout can pack a smaller blob at the end of RAM.
+    static int limit(int rows, bool per_expert) { return per_expert ? 0 : std::clamp(rows / 32, 0, kSlots); }
+
+    struct Slot {
+        int expert = -1;
+        const uint8_t* src = nullptr;
+        uint8_t* dst = nullptr;
+
+        bool ready(uint64_t group, int e, const uint8_t* pinned) const {
+            return group < 2 && expert == e && src == pinned;
+        }
+    };
+    Slot slots[kSlots];
+
+    static size_t window(size_t used, int first) {
+        return std::min<size_t>(used, (size_t) std::max(0, first) + (size_t) kStageExperts);
+    }
+
+    // Match both groups before assigning misses. A hit in the second group may occupy the first buffer.
+    void match(const std::vector<int>& used, int first) {
+        const auto end = used.begin() + (ptrdiff_t) window(used.size(), first);
+        Slot ordered[kSlots];
+        uint8_t* spare[kSlots];
+        int n = 0;
+        for (const Slot& s : slots) {
+            // An empty slot has expert -1, which no routed ID equals.
+            const auto it = std::lower_bound(used.begin(), end, s.expert);
+            if (it != end && *it == s.expert) {
+                const int i = (int) (it - used.begin());
+                Slot& dest = ordered[i < first ? i : kStageExperts + i - first];
+                if (!dest.src) {
+                    dest = s;
+                    continue;
+                }
+            }
+            spare[n++] = s.dst;
+        }
+        for (int i = kSlots - 1; i >= 0; --i) {
+            slots[i] = ordered[i];
+            if (!slots[i].src) slots[i].dst = spare[--n];
+        }
+    }
+    bool staged(int e, const uint8_t* pinned) const {
+        if (!pinned) return false;
+        for (const Slot& s : slots)
+            if (s.expert == e && s.src == pinned) return true;
+        return false;
+    }
+};
 
 /// The model sizes the prompt workspaces depend on.
 struct Dims {
@@ -69,14 +147,18 @@ inline uint64_t per_token_bytes(const Dims& d) {
 }
 
 /// (token, slot) rows one expert launch of a chunk handles.
-inline int64_t stage_rows(int64_t n_used, int chunk) {
+inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
+    // Flash 1214: 32 experts average 4096 routed rows at 8K. Allow 3x skew,
+    // including a single expert receiving every token. Split larger groups
+    // at expert boundaries rather than halving the entire prompt chunk.
+    if (experts == 384 && n_used == 6 && chunk == kHomeChunk) return 3 * kHomeChunk / 2;
     const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kShortChunk * n_used;
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
 
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
-    const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk);
+    const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk, d.n_expert);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
@@ -346,6 +428,81 @@ inline StqPeerConfig stq_peer_pick_config(const StqPeerDims& d, uint64_t avail, 
 inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d) {
     const uint64_t fp = stq_peer_footprint(d, kStqPeerMinChunkRows);
     return fp > 0 ? fp + kStqPeerSlackBytes + kStqPeerTierSlackBytes : 0;
+}
+
+// The layer split count alone cannot rule out a peer, even when this layer has no peer share.
+// Zero configured workers selects the startup default. Calibration also checks the live pool size.
+inline bool adaptive_cpu_allowed(int cards, bool peer, bool has_stq, bool reproducible, int workers) {
+    return cards == 1 && !peer && !has_stq && !reproducible && workers != 1;
+}
+
+struct CpuExpertRows {
+    int64_t pairs;
+    int new_inputs;   // distinct tokens not already needed by smaller experts
+};
+
+/// Hardware rates for heterogeneous CPU+GPU prefill of pinned RAM experts.
+struct CpuPrefillRates {
+    double link0 = 0.0;        ///< main GPU effective pinned H2D/D2H bytes/s
+    double rows0 = 0.0;        ///< main GPU MMQ rows/s
+    double batch_base_s = 0.0; ///< CPU fixed seconds per ExpertJobMulti batch (<= max_t rows)
+    double batch_row_s = 0.0;  ///< CPU incremental seconds per row within a batch
+    double quant_tok_s = 0.0;  ///< CPU activation quantize seconds per token (parallelized)
+    int max_t = 8;             ///< rows per CPU multi-token batch (kernels::cpu::MAXT)
+};
+
+/// Prices how many pinned RAM experts from the front of `ram_rows` the CPU should compute beside the main GPU in a
+/// non-read-ahead chunk (`routed()`) so `max(t_gpu(k), t_cpu(k)) + t_ret(k)` is minimized without exceeding
+/// `max_cpu_rows`. Mirrors `prefill::peer_plan`: each expert moved to CPU sheds `blob` H2D bytes and `c` GPU rows
+/// while adding `ceil(c/max_t)*batch_base_s + c*batch_row_s` CPU compute and `c*out_row_bytes` serialized H2D return
+/// bytes queued in `finish_share()` after `cpu_thread.join()`. When `small_rows > 0`, cold experts with at most
+/// `small_rows` pairs are still offloaded after whole-layer PCIe bytes fall behind total GPU compute (because
+/// `routed()` streams in 2-buffer launch groups that can stall locally on cold RAM experts), bounded so CPU work and
+/// return H2D stay within half of `t_gpu`. Pure and deterministic for fixed rates and routing.
+inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<CpuExpertRows>& ram_rows, int64_t main_rows,
+                            double main_bytes, double blob, double x_row_bytes, double out_row_bytes,
+                            int max_cpu_rows, bool keep_one_gpu = false, int small_rows = 0) {
+    if (r.link0 <= 0.0 || r.rows0 <= 0.0 || (r.batch_base_s <= 0.0 && r.batch_row_s <= 0.0) || r.max_t <= 0 ||
+        max_cpu_rows <= 0 || ram_rows.empty())
+        return 0;
+    const size_t N = ram_rows.size();
+    const size_t max_k = keep_one_gpu ? N - 1 : N;
+    if (max_k == 0) return 0;
+    int64_t all = 0;
+    for (const auto& expert : ram_rows) all += expert.pairs;
+    const double input_s = x_row_bytes / r.link0 + r.quant_tok_s;
+    int best = 0;
+    double best_t = std::max((main_bytes + (double) N * blob) / r.link0, (double) (main_rows + all) / r.rows0);
+    int64_t taken = 0;
+    double cpu_compute = 0.0;
+    for (size_t k = 1; k <= max_k; ++k) {
+        const auto& expert = ram_rows[k - 1];
+        const int64_t c = expert.pairs;
+        if (taken + c > max_cpu_rows) break;
+        const double prev_bytes = main_bytes + (double) (N - (k - 1)) * blob;
+        const int64_t prev_rows = main_rows + (all - taken);
+        const bool pcie_bound = prev_bytes / r.link0 > (double) prev_rows / r.rows0;
+        if (!pcie_bound && (c > small_rows || (double) c * out_row_bytes >= blob)) break;
+        taken += c;
+        const int64_t batches = (c + r.max_t - 1) / r.max_t;
+        cpu_compute += expert.new_inputs * input_s;
+        cpu_compute += (double) batches * r.batch_base_s + (double) c * r.batch_row_s;
+        const int64_t m_rows = main_rows + (all - taken);
+        const double m_bytes = main_bytes + (double) (N - k) * blob;
+        const double t_gpu = std::max(m_bytes / r.link0, (double) m_rows / r.rows0);
+        const double t_ret = (double) taken * out_row_bytes / r.link0;
+        if (!pcie_bound) {
+            if (best != (int) (k - 1) || cpu_compute + t_ret > 0.5 * t_gpu) break;
+            best = (int) k;
+            continue;
+        }
+        const double t = std::max(t_gpu, cpu_compute) + t_ret;
+        if (t < best_t) {
+            best_t = t;
+            best = (int) k;
+        }
+    }
+    return best;
 }
 
 }  // namespace basalt::models::deepseek41::prefillp

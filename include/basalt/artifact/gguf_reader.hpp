@@ -148,7 +148,12 @@ inline const char* ggml_type_name(uint32_t t) {
         return "EXL3R_7";
     case 188:
         return "EXL3R_8";
-    // STQ-Trellis PAIR1 experts (kernels/cpu/exl3_cpu.hpp): 192 + (n - 24) / 2
+    // STQ-Trellis PAIR1 experts (kernels/cpu/exl3_cpu.hpp): 192 + (n - 24) / 2 for n >= 24,
+    // 213 + (n - 16) / 2 for n < 24 (appended; 192 .. 212 unchanged)
+    case 213: return "STQ_P1_N16";
+    case 214: return "STQ_P1_N18";
+    case 215: return "STQ_P1_N20";
+    case 216: return "STQ_P1_N22";
     case 192: return "STQ_P1_N24";
     case 193: return "STQ_P1_N26";
     case 194: return "STQ_P1_N28";
@@ -170,6 +175,18 @@ inline const char* ggml_type_name(uint32_t t) {
     case 210: return "STQ_P1_N60";
     case 211: return "STQ_P1_N62";
     case 212: return "STQ_P1_N64";
+    // STQ-Trellis PAIR1 W18 experts (kernels/cpu/exl3_cpu.hpp): 217 + (n - 44) / 2, n = 44 .. 64
+    case 217: return "STQ_P1_W18_N44";
+    case 218: return "STQ_P1_W18_N46";
+    case 219: return "STQ_P1_W18_N48";
+    case 220: return "STQ_P1_W18_N50";
+    case 221: return "STQ_P1_W18_N52";
+    case 222: return "STQ_P1_W18_N54";
+    case 223: return "STQ_P1_W18_N56";
+    case 224: return "STQ_P1_W18_N58";
+    case 225: return "STQ_P1_W18_N60";
+    case 226: return "STQ_P1_W18_N62";
+    case 227: return "STQ_P1_W18_N64";
     default:
         return "?";
     }
@@ -299,7 +316,7 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 128;
         bytes = 132;
         return true;
-    case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + 160 steps of K bits
+    case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + K-bit steps; 160 here, a tensor's own width in block_geometry(TensorInfo)
         elems = 160;
         bytes = 2 + 20 * (int) (t - 180);
         return true;
@@ -320,6 +337,19 @@ struct TensorInfo {
     }
     const char* type_name() const { return ggml_type_name(type); }
 };
+
+// A tensor's block geometry: its type's, except that an EXL3 n-gram row (types 181 .. 188) is one block of the tensor's
+// own row width ne0, a multiple of 16 and at most 65536: an fp16 scale and ne0 steps of K bits, 2 + ne0 K / 8 bytes.
+inline bool block_geometry(const TensorInfo& t, int& elems, int& bytes) {
+    if (t.type >= 181 && t.type <= 188 && !t.shape.empty()) {
+        const uint64_t ne0 = t.shape[0];
+        if (ne0 == 0 || ne0 % 16 != 0 || ne0 > 65536) return false;
+        elems = (int) ne0;
+        bytes = 2 + (int) (ne0 * (t.type - 180) / 8);
+        return true;
+    }
+    return block_geometry(t.type, elems, bytes);
+}
 
 // A bounds-checked cursor over the mmapped header region. Every read is checked, so a truncated or
 // corrupt file produces a precise error rather than a segfault.
@@ -637,7 +667,7 @@ private:
 // blocks, or the count overflows.
 inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     int be = 0, bb = 0;
-    if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
+    if (t.shape.empty() || !block_geometry(t, be, bb) || t.shape[0] % (uint64_t) be) return 0;
     uint64_t elements = 1;
     for (uint64_t d : t.shape) {
         if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;

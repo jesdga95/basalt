@@ -42,11 +42,10 @@ bool draft_ok(cudaError_t rc, std::string& err) {
 
 }  // namespace
 
-
 void Dflash2Drafter::destroy_batch_graphs() {
-    for (BatchGraph& g : batch_graphs_)
+    for (auto& g : graph_cache_.batches)
         if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
-    batch_graphs_.clear();
+    graph_cache_.batches.clear();
     batch_warmed_ = false;
     for (cudaGraphExec_t g : parts_)
         if (g) cudaGraphExecDestroy(g);
@@ -60,6 +59,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
     if (h_draws_) cudaFreeHost(h_draws_);
+    if (lane1_taps_host_) cudaFreeHost(lane1_taps_host_);
     if (pred_host_) cudaFreeHost(pred_host_);
     if (succ_host_) cudaFreeHost(succ_host_);
     for (Lane& ln : lane_)
@@ -237,17 +237,30 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         return false;
     }
     if (!has_rings(sess)) { err = "dflash2: a commit for a session without its rings"; return false; }
+    if (lane == 1 && lane_[1].scratch_rows > 0 && n > lane_[1].scratch_rows) {
+        const int step = lane_[1].scratch_rows;
+        for (int off = 0; off < n; off += step) {
+            const int cnt = std::min(step, n - off);
+            if (!commit(1, sess, row0 + off, cnt, pos + off, s, err, taps_override)) return false;
+        }
+        return true;
+    }
     { std::lock_guard<std::mutex> guard(from_mu_); from_[(size_t) sess] = std::min(from_[(size_t) sess], pos); }
     Lane& ln = lane_[lane];
     if (lane == 1) s = own_;
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
     // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
     // committed between two syncs are far fewer than the ring holds
-    if (ln.at + n > (int64_t) kStages * ln.rows) ln.at = 0;
+    const int srows = ln.scratch_rows > 0 ? ln.scratch_rows : ln.rows;
+    if (ln.at + n > (int64_t) kStages * srows) ln.at = 0;
     int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
     ln.at += n;
     for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
-    cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
+    if (const cudaError_t e = cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s); e != cudaSuccess) {
+        err = std::string("dflash2: commit: ") + cudaGetErrorString(e);
+        (void) cudaGetLastError();
+        return false;
+    }
     std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
     const float* src_taps = taps_override != nullptr ? taps_override : ln.taps;
     wg::pack(src_taps + (size_t) row0 * K, K, K, n, ln.act, s);
@@ -344,7 +357,11 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         err = "dflash2: waiting on lane-0 event failed";
         return false;
     }
-    cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s);
+    if (const cudaError_t e = cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s); e != cudaSuccess) {
+        err = std::string("dflash2: commit_window: ") + cudaGetErrorString(e);
+        (void) cudaGetLastError();
+        return false;
+    }
     const kernels::PdlScope pdl(true, true);
     const float* src_taps = taps_override != nullptr ? taps_override : ln.taps;
     wg::pack(src_taps, K, K, T, ln.act, s);
@@ -555,8 +572,6 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
     if (vocab_map_.on() && !vocab_map_.send(&anchor, 1, s, "dflash2", err)) return false;
     if (!draft_ok(cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s), err)) return false;
-    // the first draft runs its kernels directly, so every kernel has run once before a capture
-    if (parts_.empty() && rounds > 0) parts_.assign((size_t) c_.layers + 1, nullptr);
     kernels::RopeSpec rope;
     rope.rot = c_.head_dim;
     rope.theta = c_.theta;
@@ -589,6 +604,8 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         !draft_ok(cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s), err)) return false;
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    // Only a completed solo draft warms the kernels used by the part graphs.
+    if (parts_.empty()) parts_.assign((size_t) c_.layers + 1, nullptr);
     ++rounds;
     return true;
 }
@@ -760,6 +777,21 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
     return true;
 }
 
+bool Dflash2Drafter::graph_position_ok(int sess, int64_t pos, int block) {
+    // Graph attention uses a zero floor. A copied prefix can still need a clamped window.
+    std::lock_guard<std::mutex> guard(from_mu_);
+    return Dflash2GraphCache::position_ok(pos, block, c_.window, from_[(size_t) sess]);
+}
+
+bool Dflash2Drafter::solo_batch_ready(int sess, int64_t pos) {
+    // Keep shared lanes on their stream fences and the graph-off diagnostic on its eager path.
+    if (mapped_shared_ || !df_batch_graph_on_) return true;
+    if (sess < 0 || (size_t) sess >= rings_.size() || topk_scr_ == nullptr) return false;
+    const int block = batch_block(1);
+    if (!graph_position_ok(sess, pos, block)) return false;
+    return graph_cache_.solo_ready(sess, block);
+}
+
 // One pass of draft_batch: the blocks of slots out0 .. out0 + count - 1 of the call.  Each pass stages its tokens and
 // positions in its own part of the pinned metadata and lands its drafts in its own part of the pinned drafts, so no pass
 // waits for the one before it on the host.
@@ -775,12 +807,8 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     int32_t* hp = ht + RB;
     bool pos_ok = true;
     for (int i = 0; i < count; ++i) {
-        if (pos[i] < 0 || pos[i] + B > INT_MAX) pos_ok = false;
-        // pos_ok gates the unclamped graph path (emit_draft_pass runs with min_pos=0 there), so this
-        // read must hold from_mu_ like every other from_ access: a concurrent skip_prompt_gap (read
-        // worker) or forget_before (slot checkpoint) can raise from_[sess] for the same session.
-        { std::lock_guard<std::mutex> guard(from_mu_);
-          if (from_[(size_t) sess[i]] > 0 && pos[i] - c_.window < from_[(size_t) sess[i]]) pos_ok = false; }
+        // The read thread may have raised the floor since the solo dispatch check.
+        if (!graph_position_ok(sess[i], pos[i], B)) pos_ok = false;
         for (int t = 0; t < B; ++t) {
             ht[i * B + t] = t == 0 ? anchor[i] : c_.mask_id;
             int32_t* p3 = hp + (size_t) (i * B + t) * 3;
@@ -789,18 +817,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     }
     bool launched_graph = false;
     if (df_batch_graph_on_ && pos_ok && topk_scr_ != nullptr) {
-        std::vector<int> key;
-        key.reserve((size_t) count + 1);
-        key.push_back(out0);
-        key.push_back(B);
-        for (int i = 0; i < count; ++i) key.push_back(sess[i]);
-        BatchGraph* bg = nullptr;
-        for (BatchGraph& g : batch_graphs_)
-            if (g.key == key) { bg = &g; break; }
-        if (bg == nullptr && batch_graphs_.size() < 16) {
-            batch_graphs_.push_back(BatchGraph{key, nullptr, false});
-            bg = &batch_graphs_.back();
-        }
+        auto* bg = graph_cache_.admit(out0, B, sess, count);
         if (bg != nullptr && bg->exec != nullptr) {
             if (cudaGraphLaunch(bg->exec, s) == cudaSuccess) {
                 launched_graph = true;

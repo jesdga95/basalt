@@ -237,11 +237,12 @@ class SlotRows(Slots):
     def test_an_idle_slot_keeps_the_last_requests_context_and_drafts(self):
         self.Engine = Drafting
         self.start({"go": "word " * 20}, delay=0.03)
-        ts, res = self.run_all([lambda: self.chat("go a")])
+        ts, res = self.run_all([lambda: self.chat("go a", reasoning_budget_tokens=25)])
         slot = self.busy_rows(1, "one slot busy")[0]["id"]
         ts[0].join(10)
         kept = self.get("/slots")[slot]
-        self.assertEqual((kept["state"], kept["drafts_offered"], kept["drafts_accepted"]), ("idle", 40, 30))
+        # The thinking pass and the continuation each return a fresh DONE with 40 offered and 30 accepted.
+        self.assertEqual((kept["state"], kept["drafts_offered"], kept["drafts_accepted"]), ("idle", 80, 60))
         self.assertGreater(kept["ctx_used"], 20)
         self.assertEqual(self.get("/slots")[(slot + 1) % 3]["drafts_offered"], None)
 
