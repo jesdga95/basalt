@@ -50,8 +50,8 @@ int run_host_vmm_limit_test() {
     check(limit({full, second}, 0) == by_nvml(gib(1)), "without slots the least reading of the two stands");
     check(limit({full, second}, slots, 1) == by_nvml(gib(1)), "slots on the second card leave the first one's reading as it is");
 
-    // One card's own mapping is not capped as a peer mapping is: it holds 40 times the free VRAM above headroom.
-    check(limit({full}, slots, 0, false) == by_nvml(gib(21), 40), "a single mapping reads a card at 40x");
+    // One card's own mapping is not capped as a peer mapping is: it holds 256 times the free VRAM above headroom.
+    check(limit({full}, slots, 0, false) == by_nvml(gib(21), 256), "a single mapping reads a card at 256x");
     check(limit({{0, gib(1), true, gib(0.5)}}, 0, 0, false) == 0, "a card at the headroom maps none alone");
     check(limit({{0, gib(0.75), false, 0}}, 0, 0, false) == by_cuda(gib(0.75)), "a single mapping without NVML");
 
