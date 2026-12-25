@@ -612,6 +612,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
 // prompt read so far (cells and running state at `at`, a chunk boundary of the canonical grid), marked partial, and the
 // same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
 bool SessionRequest::yield_admission() {
+    runtime_.answer_left();
     const int b = runtime_.admit_slot;
     if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
     {
