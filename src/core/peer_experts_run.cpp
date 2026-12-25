@@ -64,34 +64,73 @@ bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t
     if (n < 0 || n > g_cap) { err = "peer experts: window too large"; return false; }
     const Meta m(h_meta_, n);
     bool ok = true;
-    // distinct experts in routing order; each one's entries become compact rows
-    for (int64_t i = 0; ok && kind && i < n; ++i) {
-        if (kind[i] != 2) continue;
-        bool seen = false;
-        for (int64_t j = 0; j < i; ++j)
-            if (kind[j] == 2 && ids[j] == ids[i]) { seen = true; break; }
-        if (seen) continue;
-        const int32_t slot = res_[(size_t) (layer * n_expert_ + ids[i])];
-        if (slot < 0) {
-            err = "peer experts: an entry was planned for the peer but is not resident";
-            ok = false;
-            groups = rows = 0;
-            row_of_.clear();
-            plan_experts_.clear();
-            break;
+    // Group the peer entries in linear time: stamp each distinct expert in routing order,
+    // count its entries, prefix-sum the counts into group starts, then scatter. Output is
+    // the same as rescanning for each expert: groups in first-occurrence order, entries
+    // within a group in pair order.
+    if (kind && n > 0) {
+        if ((int64_t) grp_of_.size() != n_expert_) {
+            grp_of_.assign((size_t) n_expert_, -1);
+            grp_stamp_.assign((size_t) n_expert_, 0);
+            grp_cur_ = 0;
         }
-        m.ptr[groups] = (unsigned long long) cache_.device_slot(slot);
-        m.start[groups] = rows;
-        plan_experts_.push_back(ids[i]);
-        for (int64_t j = i; j < n; ++j)
-            if (kind[j] == 2 && ids[j] == ids[i]) {
-                m.dst[rows] = rows;
-                m.tok[rows] = (int32_t) (j / k);
-                m.out_row[rows] = (int32_t) j;
-                row_of_.push_back((int32_t) j);
-                ++rows;
+        if (grp_cur_ == std::numeric_limits<int32_t>::max()) {
+            std::fill(grp_stamp_.begin(), grp_stamp_.end(), 0);
+            grp_cur_ = 0;
+        }
+        const int32_t cur = ++grp_cur_;
+        grp_counts_.clear();
+        for (int64_t i = 0; i < n; ++i) {
+            if (kind[i] != 2) continue;
+            const int32_t e = ids[i];
+            if (e < 0 || e >= n_expert_) {
+                err = "peer experts: an entry was planned for the peer with an out-of-range expert id";
+                ok = false;
+                groups = rows = 0;
+                row_of_.clear();
+                plan_experts_.clear();
+                break;
             }
-        ++groups;
+            int32_t g = grp_stamp_[(size_t) e] == cur ? grp_of_[(size_t) e] : -1;
+            if (g < 0) {
+                const int32_t slot = res_[(size_t) (layer * n_expert_ + e)];
+                if (slot < 0) {
+                    err = "peer experts: an entry was planned for the peer but is not resident";
+                    ok = false;
+                    groups = rows = 0;
+                    row_of_.clear();
+                    plan_experts_.clear();
+                    break;
+                }
+                grp_stamp_[(size_t) e] = cur;
+                g = (int32_t) grp_counts_.size();
+                grp_of_[(size_t) e] = g;
+                grp_counts_.push_back(0);
+                m.ptr[g] = (unsigned long long) cache_.device_slot(slot);
+                plan_experts_.push_back(e);
+            }
+            ++grp_counts_[(size_t) g];
+        }
+        if (ok) {
+            groups = (int) grp_counts_.size();
+            int run = 0;
+            for (int g = 0; g < groups; ++g) {
+                m.start[g] = run;
+                run += grp_counts_[(size_t) g];
+            }
+            rows = run;
+            row_of_.assign((size_t) rows, -1);
+            for (int g = 0; g < groups; ++g) grp_counts_[(size_t) g] = m.start[g];  // counts spent; reuse as cursors
+            for (int64_t i = 0; i < n; ++i) {
+                if (kind[i] != 2) continue;
+                const int32_t g = grp_of_[(size_t) ids[i]];
+                const int r = grp_counts_[(size_t) g]++;
+                m.dst[r] = r;
+                m.tok[r] = (int32_t) (i / k);
+                m.out_row[r] = (int32_t) i;
+                row_of_[(size_t) r] = (int32_t) i;
+            }
+        }
     }
     m.start[groups] = rows;
     m.count[0] = groups;
