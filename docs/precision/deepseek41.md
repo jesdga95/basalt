@@ -135,7 +135,9 @@ adaptive placement (116 main copies, loans and promotions active) stay within no
 
 On one card, letting an STQ pack's main card homes give way to more used RAM experts of the same size also moves experts between the
 CPU and the card. Fixed against moving homes, on the same base, chunks and `T`, with the 1214 STQ 2.75 bpw pack, `--kv fp8` and
-nothing in the file, both stay within noise. The base is the 1017 checkpoint, so the paired columns carry the result, not the means:
+nothing in the file, both KLD differences stay within noise, and Top-1 shows no drop beyond noise. The base is the 1017 checkpoint, so
+the paired columns carry the result, not the means. The fixed build also kept room for a read-ahead ring it never started, which is
+why it has fewer homes in the automatic row:
 
 | Placement | Experts promoted | CPU share | PPL ratio (B/A) | KLD mean | Paired KLD (B - A, 95% CI) | Paired Top-1 (95% CI) |
 |---|---|---|---:|---:|---:|---:|
