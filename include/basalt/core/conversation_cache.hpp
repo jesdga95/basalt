@@ -206,8 +206,8 @@ struct SavedConversation {
     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): counted against the global
     /// budget like every other park, but kept past the budgeted-park count limit while the budget has room
     bool from_slot = false;
-    uint8_t document_deferrals = 0;
     bool recycle_segments = false; // an untiered park with an interchangeable fresh-capture layout
+    uint8_t park_deferrals = 0; // replacements skipped for this untiered image
     // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
     // monotonic nanoseconds it parked and was last taken (0: never stamped)
     uint64_t hits = 0, parked_at = 0, last_hit = 0;
@@ -502,13 +502,13 @@ public:
         return ok;
     }
 
-    /// Keep one document for a bounded number of misses in a single-slot rotation.
-    template<class Keep>
-    bool defer_document_park(Keep keep, int limit = 2) {
+    // Charge a skipped replacement to this image only. Eviction for memory pressure is unconditional.
+    template <class Keep>
+    bool defer_untiered_park(uint8_t limit, Keep keep) {
         if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
         auto& image = entries_.front();
-        if (!image.from_slot || image.document_deferrals >= limit || !keep(std::as_const(image))) return false;
-        ++image.document_deferrals;
+        if (!image.from_slot || image.park_deferrals >= limit || !keep(std::as_const(image))) return false;
+        ++image.park_deferrals;
         return true;
     }
 

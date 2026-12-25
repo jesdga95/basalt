@@ -483,10 +483,10 @@ Flow Request::restore() {
                 return std::find(seq.begin() + resume + 1, seq.end(), runtime_.o.turn_token) == seq.end();
             };
             const bool single = solo(ids32) && solo(runtime_.live);
-            keep_document = runtime_.conversations->defer_document_park([&](const auto& img) {
+            keep_document = runtime_.conversations->defer_untiered_park(single ? 7 : 2, [&](const auto& img) {
                 return img.adapter == want_adapter && img.live.imgs.empty() && branch(img.live.ids) &&
-                       (img.document_deferrals < 2 || solo(img.live.ids));
-            }, single ? 7 : 2);
+                       (img.park_deferrals < 2 || solo(img.live.ids));
+            });
         }
     }
     if (!keep_document && untiered && !incoming && !from_live && !resumed_partial && !resumed_from0 && slot_source < 0 &&
@@ -520,7 +520,7 @@ Flow Request::restore() {
             return !last.empty() && last.back() == '\n';
         };
         if (document(runtime_.live, runtime_.checks))
-            keep_document = runtime_.conversations->defer_document_park([&](const auto& img) {
+            keep_document = runtime_.conversations->defer_untiered_park(2, [&](const auto& img) {
                 return img.adapter == want_adapter && img.live.imgs.empty() && document(img.live.ids, img.checkpoints) &&
                        distinct(img.live.ids, runtime_.live);
             });
