@@ -378,6 +378,7 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_S = 8, GP_TT = 64;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (32, 48 or 64)
+#if BASALT_CUDA_CC >= 90   // a cluster of blocks
 template <class In, int GP_HV>
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
@@ -485,6 +486,7 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
 }
+#endif
 
 }  // namespace
 }  // namespace basalt::kernels

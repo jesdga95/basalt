@@ -280,8 +280,12 @@ __global__ void compress_kernel(const float* __restrict__ ckv, const float* __re
     }
 }
 
+#if BASALT_CUDA_CC < 90
+constexpr int kKeyBlocks = 1;                     // no clusters before sm_90: a block of kIdxDim / 4 warps does it in four rounds
+#else
 constexpr int kKeyBlocks = 8;                     // a cluster per token
-constexpr int kKeyRows = kIdxDim / kKeyBlocks;     // rows of the key per block, a warp each
+#endif
+constexpr int kKeyRows = kIdxDim / (kKeyBlocks == 1 ? 4 : kKeyBlocks);   // rows of the key a block takes at once, a warp each
 
 // Stage: row `o` of the key's projection, one warp; lane l sums the inputs l, l + 32, ... in order.
 __device__ __forceinline__ float index_key_row(const uint16_t* __restrict__ w, const float* x, int o) {
@@ -297,7 +301,11 @@ __device__ __forceinline__ float index_key_row(const uint16_t* __restrict__ w, c
 
 // Index key of a closed group: rms_norm(w_idx_k . comp) * norm_w, rotated at the group's first position. A cluster
 // of kKeyBlocks blocks per token splits the projection's rows; block 0 gathers them and finishes the key.
-__global__ void __cluster_dims__(kKeyBlocks, 1, 1) __launch_bounds__(32 * kKeyRows)
+__global__ void
+#if BASALT_CUDA_CC >= 90
+__cluster_dims__(kKeyBlocks, 1, 1)
+#endif
+__launch_bounds__(32 * kKeyRows)
 index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
                  const int32_t* __restrict__ pos, int ratio, float eps,
                  const uint16_t* __restrict__ w, const float* __restrict__ norm_w,
@@ -305,21 +313,31 @@ index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__
     const int t = blockIdx.y;
     const int row = row_of[t];
     if (row < 0) return;   // the whole cluster: it is one token's
+#if BASALT_CUDA_CC >= 90
     cg::cluster_group cl = cg::this_cluster();
     const int rank = (int) cl.block_rank();
-    __shared__ float x[kLatent];
     __shared__ float part[kKeyRows];
+#endif
+    __shared__ float x[kLatent];
     __shared__ float y[kIdxDim];
     __shared__ float red[32];
     for (int i = threadIdx.x; i < kLatent; i += blockDim.x) x[i] = comp_pre[(size_t) t * kLatent + i];
     __syncthreads();
     const int warp = threadIdx.x >> 5;
+#if BASALT_CUDA_CC < 90
+    for (int o = warp; o < kIdxDim; o += kKeyRows) {
+        const float p = index_key_row(w, x, o);
+        if ((threadIdx.x & 31) == 0) y[o] = p;
+    }
+    __syncthreads();
+#else
     const float p = index_key_row(w, x, rank * kKeyRows + warp);
     if ((threadIdx.x & 31) == 0) part[warp] = p;
     cl.sync();
     if (rank == 0 && threadIdx.x < kIdxDim) y[threadIdx.x] = cl.map_shared_rank(part, threadIdx.x / kKeyRows)[threadIdx.x % kKeyRows];
     cl.sync();   // the other blocks' rows are read: they may go
     if (rank != 0) return;
+#endif
     const float v = threadIdx.x < kIdxDim ? y[threadIdx.x] : 0.f;
     const float ss = block_sum(v * v, red);   // the threads past the key add zeros
     const float r = 1.0f / sqrtf(ss / kIdxDim + eps);

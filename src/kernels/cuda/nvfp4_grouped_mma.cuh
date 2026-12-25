@@ -62,7 +62,11 @@ __device__ __forceinline__ void tile_load(uint8_t* dst, unsigned long long* bar,
 }
 // thread 0: `bytes` from `src` into L2
 __device__ __forceinline__ void tile_prefetch(const uint8_t* src, unsigned bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"(bytes) : "memory");
+#else
+    ;
+#endif
 }
 #endif
 

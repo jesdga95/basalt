@@ -487,7 +487,11 @@ __global__ void __launch_bounds__(BS, NT * PPT > 24 ? 1 : 2)
         const uintptr_t lo = (base + 15) & ~(uintptr_t) 15;
         const uintptr_t hi_end = end & ~(uintptr_t) 15;
         if (hi_end > lo)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(lo), "r"((uint32_t) (hi_end - lo)) : "memory");
+#else
+            ;
+#endif
     }
     pdl_wait();
     const int k0 = blockIdx.y * NT;

@@ -103,6 +103,10 @@ endif()
 # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
 # kernels link `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
 # reference is the whole point - a kernel checked against another copy of itself proves nothing.
+set(_basalt_gdn_sources src/kernels/cuda/gdn_window.cu src/kernels/cuda/gdn_commit.cu src/kernels/cuda/gdn_prompt.cu)
+if(BASALT_CUDA_CC LESS 90)
+  set(_basalt_gdn_sources "")   # they need sm_90; the Qwen models alone use them
+endif()
 add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/expert_plan.cu
                         src/kernels/cuda/sampler.cu
@@ -121,9 +125,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
                         src/kernels/cuda/iq_kernels.cu
-                        src/kernels/cuda/gdn_window.cu
-                        src/kernels/cuda/gdn_commit.cu
-                        src/kernels/cuda/gdn_prompt.cu
+                        ${_basalt_gdn_sources}
                         src/kernels/cuda/dense_ops.cu
                         src/kernels/cuda/moe_ffn.cu
                         src/kernels/cuda/nvfp4_planes.cu
@@ -142,8 +144,12 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/adapter_experts.cu
                         src/ngram/ple_reader.cpp)
 # Tensor-core tiles and GQA's packed E2M1 KV conversion require architecture-specific instructions.
+set(_basalt_gqa_sources src/kernels/cuda/gqa_attn.cu)
+if(BASALT_CUDA_CC LESS 120)
+  set(_basalt_gqa_sources "")   # DeepSeek does not use it
+endif()
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu
-  src/kernels/cuda/gqa_attn.cu)
+  ${_basalt_gqa_sources})
 set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})

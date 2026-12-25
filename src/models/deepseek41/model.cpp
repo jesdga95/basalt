@@ -33,6 +33,8 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/core/cuda_cc.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -745,7 +747,13 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     desc_.n_expert_shared = g.n_shared;
     desc_.context_length = g.context_length;
     // the grouped kernels take every layer's routed pair (and every per-expert pair in a v8 pack): refuse unsupported at load
+    constexpr int kMxfp8 = 46;
+    const auto no_mxfp8 = [&](const std::string& what) {
+        err = what + " is MXFP8, which needs an RTX 50 series card (this build is for " + core::cuda_cc_name() + ")";
+        return false;
+    };
     auto check_pair = [&](int l, int gu_t, int d_t, uint64_t want_bytes, int expert_idx) -> bool {
+        if (core::kCudaCC < 120 && (gu_t == kMxfp8 || d_t == kMxfp8)) return no_mxfp8("layer " + std::to_string(l));
         const bool exl3 = basalt::kernels::cpu::exl3_supported(gu_t) || basalt::kernels::cpu::stq_pair_supported(gu_t);
         if (!(exl3 ? basalt::kernels::exl3_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp)
                    : basalt::kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp))) {
@@ -778,6 +786,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }
+    for (const auto& [name, t] : dev_)
+        if (core::kCudaCC < 120 && t.type == kMxfp8 && !no_mxfp8(name)) return {model::Status::Error, "deepseek41: " + err};
     // each section is read from the part that holds it: the tensors of `gguf` from one, the experts from another
     embd_fd_ = platform::open_fd_utf8(pack_.gguf_path);
     experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);

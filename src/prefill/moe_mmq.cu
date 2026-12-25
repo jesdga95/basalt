@@ -200,7 +200,7 @@ void with_type(ggml_type t, F&& f) {
 bool built() { return true; }
 
 bool supported(int t) {
-    if (t == kMxfp8) return true;
+    if (t == kMxfp8) return BASALT_CUDA_CC >= 120;   // its products are the block-scaled mma
     switch ((ggml_type) t) {
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M:

@@ -131,6 +131,51 @@ constexpr size_t tc_smem_bytes() {
     return (size_t) kBsStages * kTcRows * kIdxRowBytes + (size_t) kTok * kTcRows * sizeof(float);
 }
 
+#if BASALT_CUDA_CC < 120
+// Cards before Blackwell have no block-scaled mma: a thread scores one key row, the same sums in fp32. `q` is a token's
+// kIdxHeads x kIdxDim rounded query, `row` a key's E2M1 codes and power-of-two scales, `w` the head weights.
+__device__ __forceinline__ float idx_score_row(const float* __restrict__ q, const uint8_t* __restrict__ row,
+                                               const float* __restrict__ w, float w_scale) {
+    float acc[kIdxHeads];
+#pragma unroll
+    for (int h = 0; h < kIdxHeads; ++h) acc[h] = 0.f;
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(row);
+    const uint32_t scales = words[kIdxDim / 8];
+    for (int c = 0; c < kIdxDim / 8; ++c) {
+        const uint32_t code = words[c];
+        const float s = __uint_as_float((scales >> (8 * (c / 4)) & 0xffu) << 23);
+        float k[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {   // twice the magnitude: 0 1 2 3 4 6 8 12
+            const uint32_t v = code >> (4 * i) & 15u;
+            const float m = (float) (0xC8643210u >> (4 * (v & 7u)) & 15u) * 0.5f * s;
+            k[i] = (v & 8u) ? -m : m;
+        }
+#pragma unroll
+        for (int h = 0; h < kIdxHeads; ++h) {
+            const float4 a = *reinterpret_cast<const float4*>(q + h * kIdxDim + c * 8);
+            const float4 b = *reinterpret_cast<const float4*>(q + h * kIdxDim + c * 8 + 4);
+            acc[h] += k[0] * a.x + k[1] * a.y + k[2] * a.z + k[3] * a.w + k[4] * b.x + k[5] * b.y + k[6] * b.z + k[7] * b.w;
+        }
+    }
+    float o = 0.f;
+#pragma unroll
+    for (int h = 0; h < kIdxHeads; ++h) o += fmaxf(acc[h], 0.f) * (w[h] * w_scale);
+    return o;
+}
+
+template <int kTok>
+__global__ void __launch_bounds__(kTok * 64)
+idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos, int n_tokens,
+                    const uint8_t* __restrict__ ik, int n_comp, int ratio, float w_scale, float* __restrict__ scores) {
+    const int t = blockIdx.y * kTok + threadIdx.x / kTcRows, r = threadIdx.x % kTcRows;
+    if (t >= n_tokens) return;
+    const int n_eff = eff_rows(pos, n_tokens, ratio, n_comp), nv = (pos[t] + 1) / ratio;
+    for (int j = blockIdx.x * kTcRows + r; j < n_eff; j += gridDim.x * kTcRows)
+        scores[(size_t) t * n_comp + j] = j < nv ? idx_score_row(iq + (size_t) t * kIdxHeads * kIdxDim, ik + (size_t) j * kIdxRowBytes,
+                                                                 iw + t * kIdxHeads, w_scale) : -INFINITY;
+}
+#else
 __device__ __forceinline__ uint32_t smem_u32(const void* p) {
     return (uint32_t) __cvta_generic_to_shared(p);
 }
@@ -342,6 +387,7 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
     }
     cp_wait<0>();
 }
+#endif
 
 // Level-2 (or single-token full when cand_ids == nullptr) tensor-core scorer: scores token blockIdx.y's visible or
 // candidate rows into scores[t * n_comp + 0..n_cand), bitwise identical to idx_score_tc_kernel.
@@ -349,6 +395,25 @@ constexpr int kL2Threads = 128;  // 4 warps: 2 head-halves x 2 N-halves of 32 ke
 constexpr int kL2Blocks = 64;
 constexpr size_t kL2Smem = (size_t) kBsStages * kTcRows * kIdxRowBytes + (size_t) kTcRows * sizeof(float);
 
+#if BASALT_CUDA_CC < 120
+__global__ void __launch_bounds__(kL2Threads) idx_score_l2_tc_kernel(
+    const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
+    const uint8_t* __restrict__ ik, int n_comp, int ratio, int block_size,
+    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n, float w_scale,
+    float* __restrict__ scores) {
+    if (threadIdx.x >= kTcRows) return;
+    const int t = blockIdx.y, nv = min(n_comp, (pos[t] + 1) / ratio), n_blk = (n_comp + block_size - 1) / block_size;
+    const int cn = cand_ids ? cand_n[t] : n_blk;
+    const bool all_blks = !cand_ids || cn >= n_blk;
+    const int n_cand = all_blks ? nv : cn * block_size;
+    const int32_t* cids = cand_ids ? cand_ids + (size_t) t * kMaxCandBlocks : nullptr;
+    for (int ci = blockIdx.x * kTcRows + threadIdx.x; ci < n_cand; ci += gridDim.x * kTcRows) {
+        const int j = all_blks ? ci : cids[ci / block_size] * block_size + ci % block_size;
+        scores[(size_t) t * n_comp + ci] = j >= 0 && j < nv ? idx_score_row(iq + (size_t) t * kIdxHeads * kIdxDim, ik + (size_t) j * kIdxRowBytes,
+                                                                            iw + t * kIdxHeads, w_scale) : -INFINITY;
+    }
+}
+#else
 __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
     const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
     const uint8_t* __restrict__ ik, int n_comp, int ratio, int block_size,
@@ -476,6 +541,7 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
     }
     cp_wait<0>();
 }
+#endif
 
 // Best score per block, plus 1e30 on the block holding the newest visible row.
 __global__ void block_max_kernel(const float* __restrict__ scores, const int32_t* __restrict__ pos, int n_comp,
