@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "models/qwen4exp/prefill/common.hpp"
 #include "models/qwen4exp/prefill/layout.hpp"
 
 #include <cuda_runtime.h>
@@ -64,6 +65,23 @@ int main(int argc, char** argv) {
     }
     int fails = 0, cases = 0;
     uint64_t worst_headroom = ~0ull;
+    {   // a tensor split halves both head counts: 8 key and 16 value heads, not the kernels of 16 and 16
+        basalt::core::ModelGeometry half = g;
+        half.ssm_k_heads = 8; half.ssm_v_heads = 16;
+        half.ssm_conv_channels = 4096; half.ssm_value_dim = 2048;
+        basalt::core::SessionState ss;
+        basalt::core::QsaState qs;
+        qs.max_cells = 4096;
+        qs.n_pages = 16;
+        ss.qsa_states = &qs;
+        Prefill::bytes_needed(half, ss, 256);
+        ++cases;
+        if (basalt::prefill::detail::HK != 8 || basalt::prefill::detail::HV != 16) {
+            ++fails;
+            std::printf("  FAIL a split's heads: the prompt path has %lld key and %lld value heads, want 8 and 16\n",
+                        (long long) basalt::prefill::detail::HK, (long long) basalt::prefill::detail::HV);
+        }
+    }
     for (int pass = 0; pass < 8; ++pass) {
         const int kv_mode = pass % 2;
         g.adapter_rank = pass >= 4 ? 64 : 0;   // room for an adapter's steps
