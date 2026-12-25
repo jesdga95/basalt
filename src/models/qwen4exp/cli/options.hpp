@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace basalt::core { struct Json; }
+namespace basalt::core { struct Json; struct ModelSources; }
 namespace basalt::models::qwen4exp { struct Options; }
 namespace basalt::kernels { struct RopeScaling; struct SamplerParams; }
 
@@ -18,6 +18,9 @@ std::string profile_key(const basalt::core::Json& meta);
 
 // The file names under data/profiles the engine ships for the pack `key` names; empty for any other pack.
 std::vector<std::string> shipped_profiles(const std::string& key);
+
+// Select the pack's drafter for both the start and --gpu-plan. Returns a refusal for an unavailable explicit choice.
+std::string resolve_drafter(Options& o, const core::ModelSources& srcs);
 
 // Resolve defaults after the model's sections and GPU roles are known.
 std::optional<int> resolve_model_options(Options& o, bool multi_gpu);

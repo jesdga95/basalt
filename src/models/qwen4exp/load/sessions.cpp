@@ -748,7 +748,7 @@ int sessions(Context& context) {
     basalt::core::DmtpConfig dm_config;
     if (dm_on) {
         const int slots = std::max(o.batch, 1);
-        const int64_t cells = std::min(o.max_context, (int64_t) 262144);
+        const int64_t cells = std::min(o.max_context, basalt::core::DmtpDrafter::kMaxCells);
         const auto format = basalt::core::dmtp_weights_of(o.dmtp_weights);
         auto prepare = [&, slots, cells, format](std::string& why) {
             const bool loaded = dmtp.load(srcs.dmtp, srcs.mtp_draft_vocab, model_file.meta(), g, slots, cells, format, why);

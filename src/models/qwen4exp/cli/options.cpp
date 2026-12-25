@@ -30,6 +30,31 @@ std::vector<std::string> shipped_profiles(const std::string& key) {
     return {key + ".prof"};
 }
 
+std::string resolve_drafter(Options& o, const core::ModelSources& srcs) {
+    using program::GpuMode;
+    const bool mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
+    if (o.drafter == "dflash2" && srcs.dflash2.empty()) return o.model + " has no dflash2 section";
+    if (o.drafter == "dmtp") {
+        if (srcs.dmtp.empty()) return o.model + " has no dmtp section";
+        if (!mtp) return o.model + " has no MTP drafter: the dmtp drafter needs it for its first token";
+        if (o.gpus.mode == GpuMode::Split) return "--drafter dmtp runs without a layer split";
+        if (o.gpus.mode == GpuMode::Tensor) return "--drafter dmtp runs without gpu-mode tensor";
+    }
+    if (o.drafter == "mtp" && !mtp) return o.model + " has no MTP drafter";
+
+    // DMTP takes its first token from the MTP and its taps from the card running the whole stack.
+    const bool whole_stack = o.gpus.mode == GpuMode::One || o.gpus.mode == GpuMode::Peer;
+    if (whole_stack && mtp && !srcs.dmtp.empty() && (o.drafter.empty() || o.drafter == "dmtp")) {
+        o.dmtp = o.model;
+        o.mtp = o.model;
+    } else if (!srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2")) {
+        o.dflash2 = o.model;
+    } else if (mtp) {
+        o.mtp = o.model;
+    }
+    return {};
+}
+
 std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     if (o.diag_tier_frozen || o.diag_tier_vram >= 0 || o.diag_tier_ram >= 0) {
         const char* flag = o.diag_tier_frozen ? "--diag-tier-frozen" : o.diag_tier_vram >= 0 ? "--diag-tier-vram" : "--diag-tier-ram";

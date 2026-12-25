@@ -10,6 +10,8 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/elastic_plan.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
 #include "models/qwen4exp/load/split.hpp"
@@ -83,6 +85,32 @@ static int64_t kept_ref(const core::ExpertCache::Segments& s, int64_t keep_bytes
 
 int main() {
     constexpr uint64_t gran = 2ull << 20, GiB = 1ull << 30;
+
+    // A DMTP section can be attached beside DFlash 2. Only the selected drafter can budget wide lookups.
+    {
+        using program::GpuMode;
+        core::ModelSources srcs;
+        srcs.mtp_dense = srcs.mtp_dense_index = srcs.mtp_experts = srcs.dmtp = srcs.dflash2 = core::FileRange("pack");
+        const auto pick = [&](GpuMode mode, const char* drafter) {
+            Options o;
+            o.model = "pack";
+            o.serve = o.spec_given = true;
+            o.spec = 32;
+            o.gpus.mode = mode;
+            o.drafter = drafter;
+            check(models::qwen4exp::cli::resolve_drafter(o, srcs).empty(), "valid drafter choice");
+            return o;
+        };
+        const auto one = pick(GpuMode::One, "");
+        check(!one.mtp.empty() && !one.dmtp.empty() && one.dflash2.empty(), "DMTP and MTP take precedence on one card");
+        const auto block = pick(GpuMode::One, "dflash2");
+        check(block.budget_wide_lookup(!block.dflash2.empty()) && block.mtp.empty() && block.dmtp.empty(),
+              "explicit DFlash 2 still gets the lookup budget");
+        check(!pick(GpuMode::Peer, "").dmtp.empty() && !pick(GpuMode::Split, "").dflash2.empty(),
+              "only a whole stack can auto-select DMTP");
+        srcs.mtp_experts = {};
+        check(!pick(GpuMode::One, "").dflash2.empty(), "DMTP needs a complete MTP");
+    }
 
     // ---- the segments: 1 GiB ones up to the elastic tail, granules over it, every byte once, in order
     const uint64_t want = 17ull * GiB + (3ull << 20) + 5;

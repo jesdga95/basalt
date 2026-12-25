@@ -214,7 +214,7 @@ bool DmtpConfig::from_meta(const Json& meta, const ModelGeometry& g, uint64_t se
 }
 
 uint64_t DmtpDrafter::plan_bytes(const DmtpConfig& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                                 uint64_t head_bytes, int64_t ctx_cells, DmtpWeights wf) {
+                                 uint64_t head_bytes, int64_t ctx_cells, DmtpWeights wf, uint64_t* weights) {
     const int64_t N = g.n_embd, KV = (int64_t) c.n_kv * c.head_dim;
     const int64_t full = (int64_t) c.full_layers.size(), sliding = c.layers - full;
     const int64_t cap = c.window + 64, cells = std::max<int64_t>(ctx_cells, cap);
@@ -241,6 +241,7 @@ uint64_t DmtpDrafter::plan_bytes(const DmtpConfig& c, const ModelGeometry& g, in
         }
         section_bytes = section_bytes - std::min(section_bytes, bf) + rounded;
     }
+    if (weights) *weights = section_bytes;
     uint64_t rounded_ws = 0;
     if (wf != DmtpWeights::Bf16) {   // the rounded formats' own room
         // each lane's window gemm workspace past BF16's, the SwiGLU's bf16 rows, and the Q8_0 staging of the largest matrix
