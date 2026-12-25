@@ -82,7 +82,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 throw std::runtime_error("cannot enqueue prompt progress");
             drain.queued = true;
         };
-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress);
+        prompt_->set_kv_pass(pos0 + rows);
+        if (S == 1) {
+            prompt_->set_kv_chunk(pos0 + rows);
+            body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress);
+        }
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
             progress(bi);
@@ -99,6 +103,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
+                prompt_->set_kv_chunk(at(s) + n_of(s));
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s));
             }
         }
@@ -397,6 +402,59 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     stale_ = false;
     cells_valid_ = pos + n_rows;
     return {};
+}
+
+uint8_t* PromptPath::stage_kv_begin(int layer, const uint8_t* src, int64_t chunk_rows, int64_t pass_rows, size_t row_bytes,
+                                    cudaStream_t st) {
+    kv_copy_pending_ = false;
+    if (!src || chunk_rows <= 0 || row_bytes == 0 || !kv_copy_ || !kv_src_ready_ || !kv_copied_) return nullptr;
+    const size_t need_bytes = (size_t) std::max(chunk_rows, pass_rows) * row_bytes;
+    if (need_bytes > kv_stage_cap_) {
+        if (kv_stage_) {
+            if (cudaStreamSynchronize(st) != cudaSuccess || cudaStreamSynchronize(kv_copy_) != cudaSuccess) return nullptr;
+            cudaFree(kv_stage_);
+            kv_stage_ = nullptr;
+            kv_stage_cap_ = 0;
+            kv_pass_layer_ = -1;
+            kv_pass_staged_ = 0;
+        }
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return nullptr;
+        const uint64_t keep = m_.tier()->free_floor() + (64ull << 20);
+        if (free_b <= keep || need_bytes > free_b - keep) return nullptr;
+        if (cudaMalloc(&kv_stage_, need_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        kv_stage_cap_ = need_bytes;
+    }
+    if (layer < 0 || layer != kv_pass_layer_) kv_pass_staged_ = 0;
+    const int64_t from = std::min(kv_pass_staged_, chunk_rows);
+    if (chunk_rows > from) {
+        const size_t off = (size_t) from * row_bytes;
+        const size_t len = (size_t) (chunk_rows - from) * row_bytes;
+        // Wait for `st` (previous layer's sdsa_attend_rows and this layer's sdsa_keys) before overwriting kv_stage_,
+        // then copy asynchronously on kv_copy_ behind idx_scores/idx_topk on `st`.
+        if (cudaEventRecord(kv_src_ready_, st) != cudaSuccess ||
+            cudaStreamWaitEvent(kv_copy_, kv_src_ready_, 0) != cudaSuccess ||
+            cudaMemcpyAsync(kv_stage_ + off, src + off, len, cudaMemcpyDefault, kv_copy_) != cudaSuccess ||
+            cudaEventRecord(kv_copied_, kv_copy_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            kv_pass_layer_ = -1;
+            kv_pass_staged_ = 0;
+            return nullptr;
+        }
+        kv_pass_layer_ = layer;
+        kv_pass_staged_ = chunk_rows;
+        kv_copy_pending_ = true;
+    }
+    return kv_stage_;
+}
+
+void PromptPath::stage_kv_wait(cudaStream_t st) {
+    if (!kv_copy_pending_) return;
+    (void) cudaStreamWaitEvent(st, kv_copied_, 0);
+    kv_copy_pending_ = false;
 }
 
 }  // namespace basalt::models::mistral5
