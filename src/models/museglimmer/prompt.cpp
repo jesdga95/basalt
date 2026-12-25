@@ -44,15 +44,17 @@ struct PromptPath::Carve {
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
                         size_t min_stage_bytes) {
-    const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+    const size_t C = prompt_chunk(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
-    io_ = c.take<int32_t>(2 * C);
+    io_ = c.take<int32_t>(2 * kChunk);
+    x_ = c.take<float>(C * E);
+    Carve ffn = c;
     // Device KV expands in slices that fit the two idle projection outputs.
     // Host VMM needs full planes and may also alias two decode slots here.
     const size_t min_floats = (min_stage_bytes + sizeof(float) - 1) / sizeof(float);
     const size_t plane = std::max({C * E, ((size_t) stage_cells * kd + 1) / 2, min_floats});
     stage_bytes_ = plane * sizeof(float);
-    x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
+    tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
     // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
     // both hi_in[0..1] and hi_down, saving ~130 MiB per card without touching attention/MLP lifetimes.
@@ -64,7 +66,15 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     const size_t attn_pool_bytes = c.at - qp_at;
     ad_z_ = g.adapter_rank > 0 ? c.take<float>(bk::adapter::scratch_floats(bk::adapter::kMaxDests, (int64_t) C, g.adapter_rank)) : nullptr;
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
-    if (mx8) {
+    if (g.native) {
+        // On the same stream, attention and its residual add finish before gate/up.
+        // SwiGLU consumes both before down writes mlp_ and the drafter reuses tmp_ or mlp_.
+        gate_ = ffn.take<float>(C * F);
+        up_ = ffn.take<float>(C * F);
+        c.at = std::max(c.at, ffn.at);
+        native_x_ = c.take<float>(C * E);
+        q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, F));
+    } else if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         mxh_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) F));
         h16_ = c.take<uint16_t>(C * F);
@@ -102,9 +112,11 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
-        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
-        zero_ = c.take<float>(1);
+        if (!g.native) {
+            wb_ = c.take<uint16_t>(E * E);
+            blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+            zero_ = c.take<float>(1);
+        }
         dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
 }
@@ -166,7 +178,9 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "cannot create the prompt path's stream";
         return false;
     }
-    if (use_draft) {
+    if (m.geo().native) {
+        mmq_ = std::make_unique<prefill::mmq::Context>();
+    } else if (use_draft) {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
             err = "cannot open cuBLAS for the prompt path";
@@ -275,9 +289,30 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter);
 }
 
+// A single dense matrix in the shared MMQ path. Null indices keep the prompt in input order.
+void PromptPath::quant_product(const Mat& w, const float* x, float* y, int64_t ld, int rows, cudaStream_t st) {
+    if (x) prefill::mmq::quantize(x, nullptr, q8_, w.type, w.K, w.K, rows, st);
+    prefill::mmq::Product p;
+    p.w = w.w;
+    p.type = w.type;
+    p.w_rows = w.rows;
+    p.w_cols = w.K;
+    p.expert_bytes = prefill::mmq::matrix_bytes(w.type, w.rows, w.K);
+    p.n = 1;
+    p.xq = q8_;
+    p.total_rows = p.max_rows = rows;
+    p.dst = y;
+    p.ld_dst = ld;
+    mmq_->run(p, st);
+}
+
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+    if (w.native) {
+        bk::to_f32(static_cast<const uint16_t*>(act), native_x_, rows * w.K, st);
+        return quant_product(w, native_x_, y, ld, rows, st);
+    }
     bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
     const uint16_t* wb = wb_;
     const cublasHandle_t h = (cublasHandle_t) blas_;
@@ -361,7 +396,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     float* const out = l0 == 0 && m.has_drafter() && split_ahead(m.pack(), m.cut(), true) ? mlp_ : tmp_;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
-        if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
+        if (g.native) bk::rms_norm_rows(x_, m.layer(l).attn_norm, native_x_, rows, E, g.rms_eps, st);
+        else if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
     if (l0 == 0) attn_input(0);
@@ -453,7 +489,14 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
-        if (mx8) {
+        if (g.native) {
+            // MMQ packs Q8_1 scales and sums according to the consuming weight type.
+            // Keep Q beside K and V so mixed layers also need just two input quantizations.
+            quant_product(w.qgate, native_x_, qg_ + qd, QG, rows, st);
+            quant_product(w.q, w.q.type == w.qgate.type ? nullptr : native_x_, qg_, QG, rows, st);
+            quant_product(w.k, w.k.type == w.q.type ? nullptr : native_x_, qg_ + 2 * qd, QG, rows, st);
+            quant_product(w.v, w.v.type == w.k.type ? nullptr : native_x_, qg_ + 2 * qd + kd, QG, rows, st);
+        } else if (mx8) {
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
             mx::Product p = one(w.qgkv, mxa_);
             p.dst = qg_, p.ld_dst = QG;
@@ -506,14 +549,21 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 a.stage_bytes = std::min(stage_bytes_, (size_t) E * E * sizeof(*wb_));
             }
             if (stage == SplitStage::Slabs || (!m.cut().split() && !stage_host && !s.window)) {
-                // The packed down input is idle until the feed-forward step.
-                a.stage_state = mx8 ? mxh_ : a4d_;
-                a.stage_state_bytes = mx8 ? mx::act_bytes(kChunk, F) : fp4d::act_bytes(kChunk, F);
+                if (g.native) {
+                    // Q/K/V have consumed the normalized input. The gate and up buffers alias the staging planes.
+                    a.stage_state = native_x_;
+                    a.stage_state_bytes = (size_t) prompt_chunk(g) * E * sizeof(float);
+                } else {
+                    // The packed down input is idle until the feed-forward step.
+                    a.stage_state = mx8 ? mxh_ : a4d_;
+                    a.stage_state_bytes = mx8 ? mx::act_bytes(kChunk, F) : fp4d::act_bytes(kChunk, F);
+                }
             }
         }
         attn_prompt(a, rows, st);
         if (used_prefetch) start_prefetch(next_global(l + 1));
-        if (mx8) {
+        if (g.native) quant_product(w.o, att_, out, E, rows, st);
+        else if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
             mx::Product p = one(w.o, mxa_);
             p.dst = out, p.ld_dst = E;
@@ -526,7 +576,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
         add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
-        if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
+        if (g.native) {
+            bk::rms_norm_rows(x_, w.ffn_norm, native_x_, rows, E, g.rms_eps, st);
+            quant_product(w.gate, native_x_, gate_, F, rows, st);
+            quant_product(w.up, w.up.type == w.gate.type ? nullptr : native_x_, up_, F, rows, st);
+            prefill::mmq::swiglu_clamped_quantize(gate_, up_, q8_, w.down.type, rows, F, 0.f, st, nullptr, true);
+            quant_product(w.down, nullptr, mlp_, E, rows, st);
+        } else if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
             mx::Product gu = one(w.gate_up, mxa_);
@@ -555,9 +611,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         ffn_end(fe, rows, E, st);
         if (has(l, {At::Stream})) adapt(l, {{At::Stream, x_}}, E, x_);
         // a residual step moves x_ after ffn_end normed it for an STQ layer: its input is made again
-        if (l + 1 < g.n_layers && (!next_stq || has(l, {At::Stream}))) attn_input(l + 1);
+        if (!g.native && l + 1 < g.n_layers && (!next_stq || has(l, {At::Stream}))) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+        if (g.native && l + 1 < g.n_layers) attn_input(l + 1);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }

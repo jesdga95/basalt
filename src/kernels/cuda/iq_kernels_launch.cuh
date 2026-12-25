@@ -106,13 +106,13 @@ bool gu_mma_usable(const NativeExpertLayout& L) {
     }
     return v == 1;
 }
-// iq_mmvq's IQ3_S calls of 2..8 columns with n_in % 512 == 0 on mmvq_iq3s_mma_kernel where the device runs it (the
+// iq_mmvq's IQ3_S calls of 2..8 columns with n_in % 512 == 0 on mmvq_iq3_mma_kernel where the device runs it (the
 // same bits); iq_set_mmvq_mma turns it on for tests.
 bool g_mmvq_mma = false;
 // the fewest columns that take it
 int g_mmvq_mma_min_t = 4;
 std::atomic<long> g_mmvq_mma_launches{0};
-// The current device's SM count if it runs mmvq_iq3s_mma_kernel (int8 MMA with device code for it in this build),
+// The current device's SM count if it runs mmvq_iq3_mma_kernel (int8 MMA with device code for it in this build),
 // else 0; per device
 int mmvq_mma_sms() {
     static std::atomic<int> known[64];   // 0 unknown, -1 no, else the SM count
@@ -124,8 +124,8 @@ int mmvq_mma_sms() {
         cudaFuncAttributes f1{}, f2{};
         const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                       cudaFuncGetAttributes(&f1, mmvq_iq3s_mma_kernel<1>) == cudaSuccess &&
-                       cudaFuncGetAttributes(&f2, mmvq_iq3s_mma_kernel<2>) == cudaSuccess;
+                       cudaFuncGetAttributes(&f1, mmvq_iq3_mma_kernel<1, false, 21>) == cudaSuccess &&
+                       cudaFuncGetAttributes(&f2, mmvq_iq3_mma_kernel<2, false, 21>) == cudaSuccess;
         if (!q) (void) cudaGetLastError();
         v = q && major >= 8 && f1.ptxVersion >= 80 && f2.ptxVersion >= 80 && sms > 0
                 ? sms : -1;
@@ -145,11 +145,11 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
             n_in % 512 == 0) {
             if (const int sms = mmvq_mma_sms()) {   // 32 rows per block while that gives every SM one, else 16
                 if ((n_out + 31) / 32 >= sms)
-                    launch_pdl(mmvq_iq3s_mma_kernel<2>, dim3((unsigned) ((n_out + 31) / 32)), dim3(256), 0, s, W, rb, X,
-                               y, n_in, n_out, ncols);
+                    launch_pdl(mmvq_iq3_mma_kernel<2, false, 21>, dim3((unsigned) ((n_out + 31) / 32)), dim3(256), 0, s, W, rb, X,
+                               y, n_in, n_out, ncols, n_out);
                 else
-                    launch_pdl(mmvq_iq3s_mma_kernel<1>, dim3((unsigned) ((n_out + 15) / 16)), dim3(256), 0, s, W, rb, X,
-                               y, n_in, n_out, ncols);
+                    launch_pdl(mmvq_iq3_mma_kernel<1, false, 21>, dim3((unsigned) ((n_out + 15) / 16)), dim3(256), 0, s, W, rb, X,
+                               y, n_in, n_out, ncols, n_out);
                 g_mmvq_mma_launches.fetch_add(1, std::memory_order_relaxed);
                 return;
             }

@@ -232,26 +232,30 @@ __global__ void __launch_bounds__(256, 2) native_gu_mma_kernel(const unsigned lo
 #endif
 }
 
-// ---------------------------------------------------------------- IQ3_S mmvq columns on int8 tensor cores
-// mmvq_multi_kernel<21> with the 32-value integer dots on mma.sync m16n8k32 s8, as native_gu_mma_kernel does for
-// IQ3_XXS: Split<21>::apply's arithmetic on each integer, the float terms summed in row_dot_multi's order (lane L adds
+// ---------------------------------------------------------------- IQ3_S and IQ3_XXS mmvq columns on int8 tensor cores
+// mmvq_multi_kernel with the 32-value integer dots on mma.sync m16n8k32 s8, as native_gu_mma_kernel does for
+// IQ3_XXS: Split<TY>::apply's arithmetic on each integer, the float terms summed in row_dot_multi's order (lane L adds
 // k = L, L + 32, ... in turn, then warp_sum).  Warp w takes sub-block w of every block, i.e. the lanes
 // L = 8 (kbx % 4) + w; walking the blocks in order it keeps one sum per such lane (acc[.][kbx % 4]), does the
 // butterfly's first two steps, and the block does the last three.  So every column is BITWISE mmvq_multi_kernel's
 // (iq_multi_parity checks it).
 //
-// A block owns 16 MT consecutive rows and walks K two blocks (220 bytes per row) at a time; a ring slot holds those
+// A block owns 16 MT consecutive rows and walks K two blocks at a time; a ring slot holds those
 // and the columns' sixteen q8_1 blocks, cp.async'd STAGES - 1 slots ahead.
-constexpr int kM3Seg = 2 * 110;    // bytes of a row per slot: two IQ3_S blocks
 constexpr int kM3ColWords = 148;   // a staged column: sixteen 9-word q8_1 blocks, padded (conflict-free B loads)
-template<int MT> struct M3Cfg {
+template<int MT, bool Wide = false, int TY = 21> struct M3Cfg {
     static constexpr int R = 16 * MT;                              // rows per block
     static constexpr int STAGES = MT == 1 ? 5 : 3;
-    static constexpr int WBYTES = R * kM3Seg;                      // weight bytes of a slot
+    static_assert(TY == 21 || TY == 18);
+    static constexpr int Seg = TY == 21 ? 2 * sizeof(block_iq3_s) : kGmSeg;
+    // Sixteen-byte copies include up to 12 leading bytes and stop at the row's segment end.
+    static constexpr int Pitch = Wide ? (Seg + 12 + 15) / 16 * 16 : Seg;
+    static constexpr int WBYTES = R * Pitch;                      // weight bytes of a slot
     static constexpr int SLOT = WBYTES + kGmCols * kM3ColWords * 4;
     static constexpr int RING = STAGES * SLOT;
-    static constexpr int SMEM = RING + 512 * 4;                    // and the grid
+    static constexpr int SMEM = RING + (TY == 21 ? 512 : 256) * 4;                    // and the grid
 };
+static_assert(M3Cfg<2, true>::SMEM <= 48 * 1024 && M3Cfg<2, true, 18>::SMEM <= 48 * 1024);
 static_assert(sizeof(block_iq3_s) == 110 && sizeof(block_q8_1) == 36, "the blocks this stages");
 static_assert(M3Cfg<1>::SMEM <= 48 * 1024 && M3Cfg<2>::SMEM <= 48 * 1024, "static shared memory");
 static_assert(M3Cfg<1>::SLOT % 16 == 0 && M3Cfg<2>::SLOT % 16 == 0 && M3Cfg<1>::WBYTES % 16 == 0 &&
@@ -279,10 +283,11 @@ __device__ __forceinline__ void m3_decode(const uint8_t* bp, int ib, int t, cons
 }
 // One slot for warp w: blocks 2c and 2c + 1, sub-block w of each, i.e. the lanes L = w + 8 (kbx % 4) held in
 // acc[.][IIB + s] (IIB = 2 (c & 1)).  C fragment q: row 16 mt + g (q < 2) or + 8, column 2 t + (q & 1).
-template<int MT, int IIB>
+template<int MT, bool Wide, int TY, int IIB>
 __device__ __forceinline__ void m3_slot(float (&acc)[MT][4][4], const uint8_t* slot, const uint32_t* s_grid,
-                                        int ncols, int w, int g, int t) {
-    const uint32_t* sx = (const uint32_t*) (slot + M3Cfg<MT>::WBYTES);
+                                        int ncols, int w, int g, int t, int c, int rb) {
+    using C = M3Cfg<MT, Wide, TY>;
+    const uint32_t* sx = (const uint32_t*) (slot + C::WBYTES);
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
         const int k = 8 * s + w;   // the slot's q8_1 block
@@ -301,14 +306,19 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][4][4], const uint8_t* s
             int ls[2];
             float dw[2];
 #pragma unroll
-            for (int h = 0; h < 2; ++h)
-                m3_decode(slot + (16 * mt + 8 * h + g) * kM3Seg + 110 * s, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
+            for (int h = 0; h < 2; ++h) {
+                const int pad = Wide ? (g * rb + c * C::Seg) & 15 : 0;
+                const auto* bp = slot + (16 * mt + 8 * h + g) * C::Pitch + pad + (C::Seg / 2) * s;
+                if constexpr (TY == 18) gm_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
+                else m3_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
+            }
             int si[4];
             gm_mma(si, a, b0, b1);
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 int sumi = si[q];
-                sumi *= ls[q >> 1];
+                if constexpr (TY == 18) sumi = (ls[q >> 1] * sumi + sumi / 2) / 2;
+                else sumi *= ls[q >> 1];
                 const float d = dw[q >> 1] * ((q & 1) ? d8b : d8a);
                 acc[mt][IIB + s][q] += d * sumi;
             }
@@ -317,16 +327,17 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][4][4], const uint8_t* s
 }
 #endif
 
-template<int MT>
-__global__ void __launch_bounds__(256, 2) mmvq_iq3s_mma_kernel(const uint8_t* __restrict__ W, size_t rb,
+template<int MT, bool Wide = false, int TY = 21>
+__global__ void __launch_bounds__(256, 2) mmvq_iq3_mma_kernel(const uint8_t* __restrict__ W, size_t rb,
                                                                const block_q8_1* __restrict__ X, float* __restrict__ y,
-                                                               int n_in, int n_out, int ncols) {
+                                                               int n_in, int n_out, int ncols, int ld) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    using C = M3Cfg<MT>;
+    using C = M3Cfg<MT, Wide, TY>;
     __shared__ __align__(16) uint8_t s_m3[C::SMEM];
     uint32_t* s_grid = (uint32_t*) (s_m3 + C::RING);
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    for (int i = tid; i < 512; i += 256) s_grid[i] = iq3s_grid[i];   // visible from the first barrier of the K loop
+    if constexpr (TY == 18) s_grid[tid] = iq3xxs_grid[tid];
+    else for (int i = tid; i < 512; i += 256) s_grid[i] = iq3s_grid[i];
     const int row0 = blockIdx.x * C::R;
     const int nch = n_in / 512;
     const int last = n_out - 1;   // rows past n_out stage a valid row, never stored
@@ -336,16 +347,31 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq3s_mma_kernel(const uint8_t* __
     const bool x16 = ((size_t) xb & 15) == 0;      // then so is every run of 16 q8_1 blocks
     auto issue_w = [&](int c) {
         uint8_t* d = s_m3 + (c % C::STAGES) * C::SLOT;
-        const uint8_t* src = W + (size_t) c * kM3Seg;
-        if (w4) {
-            for (int q = tid; q < C::R * (kM3Seg / 4); q += 256) {
-                const int rr = q / (kM3Seg / 4), wq = q - rr * (kM3Seg / 4);
-                gm_cp4(d + rr * kM3Seg + 4 * wq, src + (size_t) min(row0 + rr, last) * rb + 4 * wq);
+        const uint8_t* src = W + (size_t) c * C::Seg;
+        if constexpr (Wide) {
+            // Half a warp per row. The row and segment offsets are multiples of four.
+            // Each group of eight rows has identical leading padding across its m16 fragments.
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const int rr = tid / 16 + 16 * mt, i = tid % 16;
+                const int pad = (rr * (int) rb + c * C::Seg) & 15;
+                const int left = pad + C::Seg - i * 16;
+                if (left > 0) {
+                    const uint8_t* p = src + (size_t) (row0 + rr) * rb - pad + i * 16;
+                    const unsigned addr = (unsigned) __cvta_generic_to_shared(d + rr * C::Pitch + i * 16);
+                    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                                 :: "r"(addr), "l"(p), "r"(min(left, 16)) : "memory");
+                }
+            }
+        } else if (w4) {
+            for (int q = tid; q < C::R * (C::Seg / 4); q += 256) {
+                const int rr = q / (C::Seg / 4), wq = q - rr * (C::Seg / 4);
+                gm_cp4(d + rr * C::Seg + 4 * wq, src + (size_t) min(row0 + rr, last) * rb + 4 * wq);
             }
         } else {
-            for (int q = tid; q < C::R * (kM3Seg / 2); q += 256) {
-                const int rr = q / (kM3Seg / 2), wq = q - rr * (kM3Seg / 2);
-                *(uint16_t*) (d + rr * kM3Seg + 2 * wq) =
+            for (int q = tid; q < C::R * (C::Seg / 2); q += 256) {
+                const int rr = q / (C::Seg / 2), wq = q - rr * (C::Seg / 2);
+                *(uint16_t*) (d + rr * C::Seg + 2 * wq) =
                     *(const uint16_t*) (src + (size_t) min(row0 + rr, last) * rb + 2 * wq);
             }
         }
@@ -353,7 +379,7 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq3s_mma_kernel(const uint8_t* __
     auto issue_x = [&](int c) {
         uint8_t* d = s_m3 + (c % C::STAGES) * C::SLOT + C::WBYTES;
         const uint8_t* src = xb + (size_t) c * 576;
-        if (x16) {
+        if (Wide || x16) {
             for (int q = tid; q < ncols * 36; q += 256) {
                 const int cc = q / 36, wq = q - cc * 36;
                 gm_cp16(d + cc * (kM3ColWords * 4) + 16 * wq, src + cc * col_bytes + 16 * wq);
@@ -391,8 +417,8 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq3s_mma_kernel(const uint8_t* __
         }
         gm_commit();
         const uint8_t* slot = s_m3 + (c % C::STAGES) * C::SLOT;
-        if (c & 1) m3_slot<MT, 2>(acc, slot, s_grid, ncols, w, g, t);
-        else m3_slot<MT, 0>(acc, slot, s_grid, ncols, w, g, t);
+        if (c & 1) m3_slot<MT, Wide, TY, 2>(acc, slot, s_grid, ncols, w, g, t, c, (int) rb);
+        else m3_slot<MT, Wide, TY, 0>(acc, slot, s_grid, ncols, w, g, t, c, (int) rb);
     }
     gm_wait<0>();
     __syncthreads();
@@ -413,7 +439,7 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq3s_mma_kernel(const uint8_t* __
             const float* p = s_part + (col * C::R + row) * 9;
             const float c0 = p[0] + p[4], c1 = p[1] + p[5], c2 = p[2] + p[6], c3 = p[3] + p[7];
             const float d0 = c0 + c2, d1 = c1 + c3;
-            y[(size_t) col * n_out + row0 + row] = d0 + d1;
+            y[(size_t) col * ld + row0 + row] = d0 + d1;
         }
     }
 #elif defined(__CUDA_ARCH__)

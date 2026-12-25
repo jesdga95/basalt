@@ -80,6 +80,10 @@ bool text_table(Pack& p, std::string& err) {
     const TensorRef* embd = p.find("token_embd.weight");
     p.mx8 = embd && embd->type == kTypeMxfp8;
     if (!p.mx8) return true;
+    if (g.native) {
+        err = "native GGUF cannot use an MXFP8 text table";
+        return false;
+    }
     const int64_t E = g.n_embd, F = g.n_ff, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
     const auto want = [&](const std::string& name, int64_t rows, int64_t K) {
         const TensorRef* t = p.find(name + ".weight");
@@ -134,6 +138,12 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return j && j->is_number() ? j->num() : 0.0;
     };
     Geometry& g = p.geo;
+    const Json* native = kv->get("museglimmer.gguf_native");
+    if (native && (!native->is_number() || native->num() != 1)) {
+        err = path + ": unknown native GGUF layout";
+        return false;
+    }
+    g.native = native != nullptr;
     g.n_layers = (int) num("block_count");
     g.n_embd = (int) num("embedding_length");
     g.n_ff = (int) num("feed_forward_length");
@@ -166,6 +176,18 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
               std::to_string(kMaxHeads) + " query heads, a power of two up to " + std::to_string(kMaxGroup) + " per key head)";
         return false;
     }
+    if (g.native && (g.n_embd != 6656 || g.n_ff != 19968 || g.n_layers != 52 || g.n_head != 32 ||
+                     g.n_kv != 2 || g.n_vocab != 202048 || g.window != 2048 || g.context_length <= 0)) {
+        err = "unsupported native Muse Glimmer geometry";
+        return false;
+    }
+    if (g.native) {
+        for (int l = 0; l < g.n_layers; ++l)
+            if (g.swa[(size_t) l] != (l % 4 != 3)) {
+                err = path + ": unexpected native attention pattern";
+                return false;
+            }
+    }
     if (kv->get("museglimmer.dflash.block_count")) {   // the drafter (tools/convert/checkpoint_museglimmer_drafter.py)
         DraftGeometry& d = g.draft;
         d.layers = (int) num("dflash.block_count");
@@ -185,6 +207,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         d.eps = (float) num("dflash.attention.layer_norm_rms_epsilon");
         if (!missing.empty()) {
             err = path + ": meta.gguf_kv lacks " + missing;
+            return false;
+        }
+        if (g.native && (d.n_head != 32 || d.n_kv != 8 || d.n_ff != g.n_ff || d.layers != 5 ||
+                         d.block != 16 || d.conv_group != 16 || d.rank != 256 || d.top_k != 16 || d.window != 2048)) {
+            err = "unsupported native DFlash geometry";
             return false;
         }
         bool targets_ok = (int) d.targets.size() == kTaps;
@@ -213,8 +240,18 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
+        const Json* off = t.get("offset");
+        if (!off || !off->is_number() || off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
+            err = path + ": invalid range for " + name;
+            return false;
+        }
+        r.offset = sec->offset + off->u64();
         int n = 0;
         if (stq_pair_type(r.type, n)) {
+            if (g.native) {
+                err = path + ": native GGUF does not support STQ_PAIR1 projections";
+                return false;
+            }
             if (section != "stq") {
                 err = path + ": STQ_PAIR1 tensor " + name + " must live in section stq, got " + section;
                 return false;
@@ -240,11 +277,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                       " does not match type_id rate " + std::to_string(n);
                 return false;
             }
-            if (const Json* off = t.get("offset"); !off || off->u64() % 256 != 0) {
+            if (off->u64() % 256 != 0) {
                 err = path + ": STQ_PAIR1 tensor " + name + " offset is not 256-byte aligned";
-                return false;
-            } else if (off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
-                err = path + ": STQ_PAIR1 tensor " + name + " extends past section stq";
                 return false;
             }
             r.rate_n = n;
@@ -254,7 +288,6 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             else
                 has_stq_w16 = true;
         }
-        r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
     if (!text_table(p, err)) {

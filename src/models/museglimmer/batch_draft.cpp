@@ -50,11 +50,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             if (b.status == model::Status::Refused) continue;
             return b;
         }
-        // A batch needs only the requested prefix. A solo tree scores the whole block.
+        // A batch needs only the requested prefix. The native head scores only the reachable tree depth.
         int drafts = (int) std::min<int64_t>({B - 1, x.max_window() - 1, m_.context() - pos[i] - 1});
         if (count > 1) drafts = std::min(drafts, n[i]);
         act.push_back({i, drafts, total});
-        total += tree ? B - 1 : drafts;
+        total += tree && !g_.native ? B - 1 : drafts;
     }
     if (act.empty()) return {};
     // the passes run on the first block's session's stream, after every other session's own work; the main scratch's
@@ -126,7 +126,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             const Block& b = act[a];
             DraftState& ds = *ss[b.slot]->ds_;
             const int row = b.row - base;
-            const int depth = tree ? B - 1 : b.drafts;
+            const int depth = tree && !g_.native ? B - 1 : b.drafts;
             // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
             bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
                              d.lp_scratch, s, m_.head().rows);

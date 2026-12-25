@@ -59,6 +59,7 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 namespace {
 // Why this pack or this start takes no adapter; null: it does.
 const char* no_adapters(const Pack& pack, const model::LoadRequest& req) {
+    if (pack.geo.native) return "--adapter: native GGUF packs do not support adapters";
     if (pack.mx8) return "--adapter: this pack's 8-bit projections take no adapter, the NVFP4 or STQ pack does";
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) return "--adapter: this model's layer split takes no adapter";
     if (mlp_formats_mixed(pack))
@@ -158,6 +159,7 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
 float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::string& err) {
     const int64_t E = pack_.geo.n_embd;
     const TensorRef* t = pack_.find(name);
+    if (pack_.geo.native) return load_factors(name, E, err);   // GGUF already includes the offset
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) E * 2) {
         err = name + (t ? " is not BF16 [n_embd]" : " is missing");
         return nullptr;
@@ -204,6 +206,7 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
 }
 
 bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err) {
+    if (pack_.geo.native) return native_mat(name, rows, K, reads, file, m, err);
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
     if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
@@ -300,7 +303,9 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     p.geo = g;
     p.has_stq = has_stq;
     p.mx8 = mx8;
-    return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split) + 256 * kMiB;
+    // The GGUF path uses MMQ and does not create the prompt path's cuBLAS handle.
+    return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split) +
+           (g.native ? 96 : 256) * kMiB;
 }
 
 bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram) {
@@ -391,6 +396,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           req.kv_host_vmm_auto ? "auto" : "host");
     const Geometry& g = pack_.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
+    if (g.native) {
+        const auto result = allocate_native(req);
+        if (!result.ok()) return result;
+    }
     // [split] the cut before the weights: each layer's weights and cells on its card
     cut_ = CardCut{};
     cut_.n_layers = g.n_layers;
@@ -415,13 +424,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (fd_ < 0) return {model::Status::Error, "museglimmer: cannot open " + path};
     const int file = reads.file_fd(fd_);
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "museglimmer: " + e}; };
-    const int64_t E = g.n_embd, Vr = g.vocab_rows();
+    const int64_t E = g.n_embd, Vr = g.native ? g.n_vocab : g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
     // Keep token_embd in mapped pinned host RAM on single-card loads whose weights + workspace + one conversation exceed free VRAM.
     bool map_embd_host = false, defer_embd = false;
     std::optional<uint64_t> host_pinnable;
-    if (!cut_.split() && !pack_.mx8) {
+    if (!cut_.split() && !pack_.mx8 && !g.native) {
         size_t free_b0 = 0, total_b0 = 0;
         const cudaError_t mem_err = basalt::core::gpu_mem_info(&free_b0, &total_b0);
         if (mem_err != cudaSuccess) {
@@ -543,7 +552,17 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             load_dev_ = device_of(card_of(l));
             w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
             const uint64_t before = weight_bytes_;
-            if (pack_.mx8) {
+            if (g.native) {
+                if (!mat(b + "attn_q", qd, E, layer_reads, layer_file, w.q, err) ||
+                    !mat(b + "attn_gate", qd, E, layer_reads, layer_file, w.qgate, err) ||
+                    !mat(b + "attn_k", kd, E, layer_reads, layer_file, w.k, err) ||
+                    !mat(b + "attn_v", kd, E, layer_reads, layer_file, w.v, err) ||
+                    !mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, err) ||
+                    !mat(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, w.gate, err) ||
+                    !mat(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, w.up, err) ||
+                    !mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.down, err))
+                    return false;
+            } else if (pack_.mx8) {
                 if (!mx8_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, err) ||
                     !mx8_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, err) ||
                     !mx8_mat(b + "ffn_gate_up", 2 * (int64_t) g.n_ff, E, layer_reads, layer_file, w.gate_up, err) ||
@@ -581,7 +600,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
                 !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
                 return false;
-            if (pack_.mx8) continue;   // no static activation scales: the prompt path rounds an 8-bit pack's rows per block
+            if (g.native || pack_.mx8) continue;   // no static activation scales
             const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
             const bool need_down_scale = !w.stq_down.blob;
             if (need_gu_scale || pack_.find(b + "ffn_gate.input_scale")) {
@@ -708,7 +727,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                            least_spare(asked, req.vision, vision_extra), req.kv_floor, kv_host_vmm_, req.kv_host_vmm_auto,
                            host_vmm_layer_, floor_shape_, floor_shapes_, floor_extras_[0], mix_err);
     if (!mix_err.empty()) return {model::Status::Error, mix_err};
-    const char* fmt = pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4";
+    const char* fmt = g.native ? "GGUF" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4";
     const int globals = global_layers(g), spilled = host_vmm_layers();
     if (kv_auto && !kv_host_vmm_)
         basalt::log::info("basalt museglimmer", "host-VMM auto: the whole KV fits, all %d global layers in VRAM", globals);
@@ -884,6 +903,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
+    if (g.native && (req.sessions > 1 || ask.cards.size() > 1 || req.vision)) {
+        p.reason = "native Muse Glimmer requires a single text slot and one card";
+        return;
+    }
     if (split) {
         plan_split_memory(ask, pack, want, kv, p);
         return;

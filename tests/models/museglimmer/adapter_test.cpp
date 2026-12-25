@@ -4,12 +4,14 @@
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/options.hpp"
@@ -261,6 +263,29 @@ int main(int argc, char** argv) {
             mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, 1, true, te_bytes * 4);
         check(!mx8_tight.map_embd_host && mx8_tight.host_embedding == 0,
               "MXFP8 pack does not map token_embd to host");
+
+        // Native matrices share a single allocation, including the drafter only when enabled.
+        p.mx8 = false;
+        g.native = true;
+        g.draft.block = mg::kRows;
+        g.draft.layers = 5;
+        p.tensors.clear();
+        add_t("token_embd.weight", 21, 110);
+        add_t("blk.0.attn_v.weight", 12, 144);
+        add_t("output_norm.weight", kTypeF32, E * 4);
+        add_t("dflash.fc.0.weight", 12, 720);
+        add_t("dflash.norm.weight", kTypeF32, E * 4);
+        const uint64_t fixed = core::cuda_malloc_bytes(mg::rope_lo_floats(g.hd) * 4) +
+                               core::cuda_malloc_bytes(mg::rope_hi_floats(g.hd, want) * 4) +
+                               core::cuda_malloc_bytes(5ull * mg::kRows * g.n_ff * sizeof(float));
+        const uint64_t norm = core::cuda_malloc_bytes(E * 4);
+        check(mg::packed_card_weight_bytes(p, req, want) == fixed + norm + core::cuda_malloc_bytes(512),
+              "native weights omit the disabled drafter and align each matrix to 256 bytes");
+        req.draft = true;
+        req.spec = mg::kRows;
+        check(mg::packed_card_weight_bytes(p, req, want) == fixed + 2 * norm + core::cuda_malloc_bytes(512 + 768),
+              "native DFlash adds its aligned matrix and a separate norm");
+        check(mg::verify_rows(p, req, false) == mg::kRows, "native verification stays within projection scratch");
     }
     if (!pack.empty()) {
         core::ModelFile file;
@@ -275,6 +300,35 @@ int main(int argc, char** argv) {
             check(d.arch == "museglimmer" && d.n_layers == 52 && d.n_embd == 6656 && d.n_vocab == 202048,
                   "the pack's geometry: 52 layers, 6656 wide, 202048 tokens");
             const int block = gg.get("museglimmer.dflash.block_size") ? 16 : 0;
+            if (gg.get("museglimmer.gguf_native")) {
+                mg::Pack native;
+                check(mg::open_pack(pack, native, err) && native.geo.native, "the loader selects the GGUF layout");
+                model::MemoryAsk ask;
+                ask.cards.resize(1);
+                ask.req.paths.push_back(pack);
+                ask.req.adapters.emplace_back();
+                model::MemoryPlan plan;
+                a->plan_memory(ask, plan);
+                check(plan.why.find("--adapter: native GGUF") != std::string::npos,
+                      "the native path refuses adapters before reading their weights");
+                auto matrix = [&](const char* key, int type, uint64_t k, uint64_t n) {
+                    const mg::TensorRef* t = native.find(key);
+                    check(t && t->type == type && t->shape.size() == 2 && t->shape[0] == k && t->shape[1] == n, key);
+                };
+                const auto* head = native.find("output.weight");
+                const bool mixed = head && head->type == 12;
+                matrix("token_embd.weight", mixed ? 12 : 21, 6656, 202048);
+                matrix("blk.0.attn_q.weight", mixed ? 12 : 21, 6656, 4096);
+                matrix("blk.0.attn_gate.weight", mixed ? 18 : 21, 6656, 4096);
+                matrix("blk.0.attn_v.weight", 12, 6656, 256);
+                matrix("output.weight", mixed ? 12 : 14, 6656, 202048);
+                check(native.geo.draft.block == block, "the drafter is optional");
+                if (block) {
+                    matrix("dflash.fc.0.weight", 12, 6656, 6656);
+                    matrix("dflash.fc.4.weight", 12, 6656, 6656);
+                    matrix("dflash.blk.4.attn_k.weight", 12, 6656, 1024);
+                }
+            }
             program::CommonOptions o;
             o.model = pack;
             check(!a->finish_flags(o).has_value() && o.spec == block && a->planned_spec(o) == block,

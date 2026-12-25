@@ -20,7 +20,8 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
     c.fmt = wg::Format::Nvfp4;
     c.K = E;
     c.m[0] = {w.fc[j].w, w.fc[j].rows, w.fc[j].scale, j == 0 ? dacc : tmp, E};
-    wg::gemm(c, act, rows, ws, s);
+    if (w.fc[j].native) native_product(w.fc[j], act, j == 0 ? dacc : tmp, E, rows, s);
+    else wg::gemm(c, act, rows, ws, s);
     if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
 }
 

@@ -2,6 +2,7 @@
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
 // head), the norms as fp32 factors made from their BF16 weights at load. An 8-bit pack holds the same matrices as MXFP8
 // blocks (Pack::mx8), the MLP's gate and up stacked.
+// Native GGUF weights keep their GGML blocks and fp32 norm factors.
 #pragma once
 
 #include "basalt/adapter/bank.hpp"
@@ -29,6 +30,8 @@ namespace basalt::models::museglimmer {
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
+constexpr int kNativeChunk = 512;
+inline int prompt_chunk(const Geometry& g) { return g.native ? kNativeChunk : kChunk; }
 
 /// A lone DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
 /// The neural block and the attention scratch keep their own widths.
@@ -36,7 +39,7 @@ constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
-    const bool nvfp4 = !pack.has_stq && !pack.mx8;   // an STQ or 8-bit pack keeps the block width
+    const bool nvfp4 = !pack.geo.native && !pack.has_stq && !pack.mx8;
     return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 ? kLookupRows : kRows;
 }
 
@@ -80,13 +83,29 @@ inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
     return (taps - 1) * kChunk <= pack.geo.n_embd;
 }
 
-/// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an
-/// MXFP8 matrix (type 46 blocks, a row's K / 128 blocks of 132 bytes) with no tensor scale.
+/// Device scratch shared by the products of one serial window.
+struct NativeWork {
+    float *x = nullptr, *gate = nullptr, *up = nullptr, *tmp = nullptr;
+    void* q8 = nullptr;
+};
+
+// The I-quants use the IQ dot products. K-quants use the native MMVQ adapter.
+constexpr bool native_iq(int type) { return type == 18 || type == 21 || type == 22; }  // IQ3_XXS, IQ3_S, IQ2_S
+
+/// An NVFP4 matrix in planes with a scale, MXFP8 blocks, or unmodified GGUF blocks with their type id.
 struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    int type = 45;
+    NativeWork* native = nullptr;
 };
+
+/// Pass null for bf16 only to reuse the previous product's Q8_1 input, with the same K and row count.
+uint64_t native_bytes(const Pack& pack, bool draft);
+void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int rows, cudaStream_t st);
+void native_glu(const Mat& gate, const Mat& up, const void* bf16, void* act, int rows, cudaStream_t st);
+void native_embed(const Mat& m, const int32_t* tokens, int rows, float eps, float* out, cudaStream_t st);
 
 struct LayerWeights {
     LayerShape sh;
@@ -94,7 +113,7 @@ struct LayerWeights {
     /// the norms' factors: 1 + w of the release's centered BF16 weights, in fp32 (on a split attn_norm sits on the card
     /// of the layer before, whose ffn_end applies it)
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
-    Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
+    Mat qgkv, q, k, v, qgate, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
@@ -267,7 +286,12 @@ public:
     uint64_t host_position_bytes(int card = -1) const;
 
 private:
+    NativeWork native_;
+    uint8_t* blocks_ = nullptr;
+    uint64_t blocks_left_ = 0;
     float* norm(const std::string& name, bool centered, std::string& err);
+    model::Result allocate_native(const model::LoadRequest& req);
+    bool native_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
@@ -277,7 +301,7 @@ private:
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
-    float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
+    float* load_factors(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
     void release_dev_from(size_t mark);
@@ -336,7 +360,8 @@ private:
 inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
     const Geometry& g = m.geo();
     const Mat& em = m.embedding();
-    if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
+    if (em.native) native_embed(em, tokens, rows, norm ? g.rms_eps : 0.f, out, static_cast<cudaStream_t>(stream));
+    else if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
 }
 

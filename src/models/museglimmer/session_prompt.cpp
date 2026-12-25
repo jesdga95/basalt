@@ -6,7 +6,7 @@
 
 namespace basalt::models::museglimmer {
 
-// A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
+// A prompt read in pieces of the canonical grid (each ends at the next multiple of the chunk size of the absolute position): a
 // piece that reaches past its chunk's first decode window of rows runs the prompt path, one within them decode windows,
 // so a prompt's rows take the same arithmetic in one call, one call a piece, or calls cut past a chunk's first window
 // (the server's turn checkpoint). A piece read beside batch windows (r.beside, on a worker thread)
@@ -33,10 +33,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const bool stop = r.stop && r.stop();
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
-        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
-        if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
+        const int step = prompt_chunk(g_);
+        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / step + 1) * step - at);
+        if ((at + n - 1) % step >= kRows) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
-            const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
+            const int next = pipeline && !stop && left > kRows ? std::min(step, left) : 0;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_);
@@ -175,7 +176,8 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     const int E = g_.n_embd;
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
-        const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
+        const int step = prompt_chunk(g_);
+        const int n = (int) std::min<int64_t>(n_rows - t0, (at / step + 1) * step - at);
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
