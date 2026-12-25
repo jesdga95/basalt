@@ -1,4 +1,4 @@
-// include/basalt/models/museglimmer/stq_dense.hpp - dense STQ-Trellis (PAIR1) CUDA kernels for Muse Glimmer:
+// include/basalt/kernels/stq_dense.hpp - dense STQ-Trellis (PAIR1) CUDA kernels:
 // decode (T = 1..64, per-128-block scaled FP16 activations, bit-identical across T and position, CUDA-graph-capturable)
 // and prompt (M = 1..kChunk, row-invariant tensor-core GEMMs with zero persistent weight dequant buffer).
 #pragma once
@@ -6,16 +6,18 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace basalt::models::museglimmer {
+namespace basalt::kernels {
 
 /// A dense STQ-Trellis (PAIR1) matrix in device memory: pair-major trellis [rows/32][K/16][2][rate_n] u16,
 /// followed by suh[K] fp16 and svh[rows] fp16. Both rows and K are multiples of 128; rate_n is even in 24..64.
+/// `window` is the codeword width: 16 (any rate) or 18 (W18, rates 44..64); the same PAIR1 codebook serves both.
 struct StqDenseMat {
     const uint8_t* trellis = nullptr;
     const uint16_t* suh = nullptr;
     const uint16_t* svh = nullptr;
     int64_t rows = 0, K = 0;
     int rate_n = 0;
+    int window = 16;
 };
 
 /// Carved device scratch for dense STQ decode calls of up to R rows.
@@ -116,4 +118,4 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
                          const float* norm_w, float eps, float* y, int64_t ld_y, int M, const StqPromptScratch& sc,
                          void* stream);
 
-}  // namespace basalt::models::museglimmer
+}  // namespace basalt::kernels

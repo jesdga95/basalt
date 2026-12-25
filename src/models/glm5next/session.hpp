@@ -75,6 +75,9 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
     /// Where each routed expert lives now, for that command's expert-map line.
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
+    /// The INFO line's words: the expert tiers' sizes, the cache format and the experts only the file holds. The
+    /// drafter's tier counts here, unlike in `expert_counts`: a draft reads its experts from the file too.
+    std::string info_words() const override;
     /// A conversation's state that is not indexed by position - the KDA recurrent state and conv windows, the indexer's
     /// pending window - for checkpoints and parked conversations; the positional part (latents, pooled keys) goes
     /// through the cells below.
