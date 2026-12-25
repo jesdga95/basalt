@@ -417,6 +417,10 @@ int main() {
         check(ad::read(joined({files(v, 0.5f, -1, -1, "add"), files(v, 1.0f, -1, -1, "project"), files(g)}), places, 1 << 20, add, err) && add.at.size() == 7, "vectors and a LoRA together");
         write(dir() / "hint.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}, {"controlvector.mode_hint", "project"}}));
         check(ad::read(files((dir() / "hint.gguf").string()), places, 1 << 20, p, err) && p.at[0].rank == 1, "a vector that states its mode");
+        write(dir() / "pad.gguf", gguf({{"direction.2", {H, 1, 1, 1}, d}}, {{"general.architecture", "controlvector"}}));
+        ok = ad::read(files((dir() / "pad.gguf").string(), 0.5f, -1, -1, "add"), places, 1 << 20, add, err) && add.at.size() == 1 && add.at[0].bias.size() == H;
+        for (size_t j = 0; ok && j < H; ++j) ok = add.at[0].bias[j] == (float) (0.5 * d[j]);
+        check(ok, "a direction stored with unit dims after its width reads as one direction");
 
         refused("a vector without a mode", files(v), "needs mode=add or mode=project");
         refused("a mode on a LoRA", files(g, 1.0f, -1, -1, "add"), "mode is for control vectors");
@@ -441,6 +445,8 @@ int main() {
         refused("two directions to add", files((dir() / "two.gguf").string(), 1.0f, -1, -1, "add"), "take mode=project");
         write(dir() / "skew.gguf", gguf({{"direction.2", {H, 4}, random(4, H)}}, {{"general.architecture", "controlvector"}}));
         refused("directions that lean on each other", files((dir() / "skew.gguf").string(), 0.1f, -1, -1, "project"), "not at right angles");
+        write(dir() / "cube.gguf", gguf({{"direction.2", {H, 2, 2}, random(4, H)}}, {{"general.architecture", "controlvector"}}));
+        refused("a direction of three dims", files((dir() / "cube.gguf").string(), 0.1f, -1, -1, "project"), "3 dims, a direction has 1 or 2");
     }
 
     // ---- 3. refusals
