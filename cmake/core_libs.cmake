@@ -135,6 +135,8 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
+                        src/kernels/cuda/tp_rows.cu
+                        src/kernels/cuda/tp_packed.cu
                         src/kernels/cuda/tp_head.cu
                         src/kernels/cuda/adapter.cu
                         src/kernels/cuda/adapter_experts.cu
@@ -233,7 +235,8 @@ target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
 add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_lookup.cpp
-  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/expert_tier_sectors.cpp src/core/tier_reports.cpp)
+  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/expert_tier_sectors.cpp
+  src/core/expert_tier_share.cpp src/core/tier_reports.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)

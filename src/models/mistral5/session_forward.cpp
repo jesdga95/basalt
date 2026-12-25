@@ -395,12 +395,21 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             g_.gdp.conv_cols() > qd && (size_t) rows * (g_.gdp.conv_cols() - qd) * sizeof(float) >=
                                            (size_t) prompt_end * kIdxRowBytes) {
             index.idx = reinterpret_cast<uint8_t*>(w.conv + (size_t) rows * qd);
-            index.cs = kIdxRowBytes;
+            index.idx_cs = kIdxRowBytes;
             idx_gather(sc, (int) prompt_end, index.idx, stream_);
         }
         const bool screen = panels && (kb == (1 << 20) || (kb == (1 << 19) && w.pass >= 128)) &&
                             prompt_end <= backed_ && prompt_end - nrows >= kb / 2 && nrows % 32 == 0 &&
                             g_.top_k == 2048 && m_.slots() == 1 && !m_.experts()->peer();
+        SdsaCache att_sc = sc;
+        if (!use_q8 && m_.kv_host_vmm() && kb > 0) {
+            const int64_t stage_kb = prompt_->kv_chunk_end() > 0 ? std::min(kb, prompt_->kv_chunk_end()) : kb;
+            const int64_t pass_kb = prompt_->kv_pass_end() > 0 ? std::max(stage_kb, prompt_->kv_pass_end()) : stage_kb;
+            if (uint8_t* stg = prompt_->stage_kv_begin(state, sc.kv, stage_kb, pass_kb, kv_row_bytes(sc.fmt), stream_)) {
+                att_sc.kv = stg;
+                att_sc.cs = (int64_t) kv_row_bytes(sc.fmt);
+            }
+        }
         // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
         // launch of one pass's rows (few of them deep into a long prompt) leaves most of the card idle.
         const int group = use_q8 ? pass : std::max(pass, w.pass / pass * pass);
@@ -435,9 +444,11 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                 }
                 if (use_q8) window_attend(r0, n, sc, kb, nullptr);
             }
-            if (!use_q8)   // a prompt chunk: a block per row, no chunk scratch
-                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, sc,
+            if (!use_q8) {   // a prompt chunk: a block per row, no chunk scratch
+                prompt_->stage_kv_wait(stream_);
+                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
                                  w.att + (size_t) g0 * qd, stream_);
+            }
         }
     };
     if (segs_.empty() || state == -1) {

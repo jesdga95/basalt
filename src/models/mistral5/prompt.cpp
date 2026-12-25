@@ -1,6 +1,7 @@
 // src/models/mistral5/prompt.cpp - the prompt path's buffers, its borrowing from the tier, its products and the staging
 // of the experts off the card (prompt.hpp).
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/idle_kv_recycle.hpp"
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -15,6 +16,7 @@
 #include "basalt/prefill/mx8_dense.hpp"
 #include "basalt/core/on_device.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt_pass.hpp"
 #include "models/mistral5/prompt_host.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -49,11 +51,12 @@ PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
     free_all();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, kv_src_ready_, kv_copied_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
+    if (kv_copy_) cudaStreamDestroy(kv_copy_);
     const auto& peers = m_.tier()->peers();
     for (size_t c = 0; c < bounce_.st.size(); ++c) {
         int prev = 0;
@@ -75,11 +78,12 @@ PromptPath::~PromptPath() {
 }
 
 bool PromptPath::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&kv_copy_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create the prompt's copy stream";
         return false;
     }
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_})
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &kv_src_ready_, &kv_copied_})
         if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create the prompt's events";
             return false;
@@ -155,6 +159,9 @@ void PromptPath::drain_host() {
 
 void PromptPath::free_all() {
     drain_host();
+    // No transfer may outlive the scratch it uses, including the initial clear on an error path.
+    if (copy_) cudaStreamSynchronize(copy_);
+    if (kv_copy_) cudaStreamSynchronize(kv_copy_);
     for (void* p : bufs_) cudaFree(p);
     bufs_.clear();
     retained_.reset();
@@ -168,6 +175,7 @@ void PromptPath::free_all() {
     assisted_ = false;
     stage_n_ = 0;
     selective_rows_ = 0;
+    free_kv_stage();
     *w_ = Work{};
     eb_ = ExpertBufs{};
     pass_streams_.clear();
@@ -181,6 +189,7 @@ int PromptPath::pass_limit() const { return kPassChunks; }
 int PromptPath::pass_rows(int offered) const {
     return prompt_pass_rows(offered, kMaxChunk, rows_, pass_cap(), joined_, tail_stream_rows() ? ride_ : 0);
 }
+int PromptPath::pass_rows() const { return m_.experts()->all_on_card() ? kMaxChunk : room_rows_; }
 
 void PromptPath::use(int s) {
     const bool tail = s >= pass_cap();   // the short last chunk's
@@ -191,11 +200,15 @@ void PromptPath::use(int s) {
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, bool text) {
     if (!ping_direct_peers(err)) return false;
     last_peer_ping_ = std::chrono::steady_clock::now();
+    rows = std::max(rows, expect_);
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int piece = std::clamp(rows, 1, kMaxChunk);
     const int want = std::min(fit_, (piece + kMinChunk - 1) / kMinChunk * kMinChunk);
-    if (began_ && rows_ >= want) return true;
+    // open buffers serve when they are wide enough and their pass was asked for as many chunks (it may hold fewer, for want of room),
+    // or inside an external loan, where every pass is one chunk
+    if (began_ && !aged_ && rows_ >= want &&
+        (m_.slots() == 1 || !staging_ || boundary_ >= 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_))) return true;
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
@@ -222,6 +235,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (!restore_tier(st, err, boundary_)) return false;
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         windows = true;
+        room_rows_ = kMaxChunk;
         return true;
     };
     const auto most_off = [&] {
@@ -250,6 +264,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     int tail_rows = shared && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
     const auto tail_bytes = [&] { return tail_rows ? (uint64_t) tail_rows * kStreams * g.n_embd * 4 + 2 * rows_ * 4 : 0; };
     const auto bulk = [&] { return tail_rows && rows > ride_ && rows % kMaxChunk == ride_ ? rows - ride_ : rows; };
+    rode_ = ride_ > 0;
+    const auto whole = [&] {   // the chunks of the read that are not its riding piece, at the buffers' present width
+        const int rem = rows % rows_;
+        return std::max(1, (rows + rows_ - 1) / rows_ - (tail_rows > 0 && rem > 0 && rem <= ride_ ? 1 : 0));
+    };
     const int chunks = shared ? std::min(pass_limit(), (rows + rows_ - 1) / rows_) : 1;
     const uint64_t extra_per_row = (chunks - 1) * pass_row_bytes(g);
     const int full = shared ? std::min(pass_limit(), (bulk() + rows_ - 1) / rows_) : 1;
@@ -281,6 +300,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             spare_stage = avail - own - staging;
             break;
         }
+        // These buffers use fresh allocations, so reclaim enough actual VRAM for the whole pass.
+        if (!loan && m_.reclaim_idle_kv(nullptr, 0, need, tier->free_floor(), false)) {
+            round = -1;
+            continue;
+        }
         // without partial_lend (homes on the card, or non-VMM copies), drop grown ext slots before narrowing the chunk
         if (!shrunk && !tier->partial_lend()) {
             shrunk = true;
@@ -305,8 +329,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             round = -1;
             continue;
         }
-        if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
-            extra = 0;
+        if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them: one chunk fewer
+            extra -= std::min<uint64_t>(extra, rows_ * pass_row_bytes(g));
             round = -1;
             continue;
         }
@@ -331,14 +355,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     // The optional short stream and the full streams share the room left above the tier's floor.
     int pass = 1;
+    asked_ = 1;
     if (!loan && most > 0 && rows > rows_) {
-        const int asked = joined_ ? joined_pass(bulk(), kMaxChunk, rows_, kMaxPass).chunks :
+        asked_ = joined_ ? joined_pass(bulk(), kMaxChunk, rows_, kMaxPass).chunks :
                           m_.slots() == 1 ? prompt_pass(bulk(), kMaxChunk, rows_).chunks :
-                          (bulk() + rows_ - 1) / rows_;
+                          whole();
         pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + (spare_stage - tail_bytes()) / (rows_ * pass_row_bytes(g)),
-                                        (uint64_t) asked});
+                                        (uint64_t) asked_});
         // Do not allocate spare streams unless the whole group can use them.
-        if (m_.slots() == 1 && asked >= 6 && rows_ * 2 == kMaxChunk && pass < asked)
+        if (m_.slots() == 1 && asked_ >= 6 && rows_ * 2 == kMaxChunk && pass < asked_)
             pass = std::min(pass, 4);
         // A partial second piece cannot participate. Keep the spare bytes free in that case.
         if (m_.slots() == 1 && rows_ * 4 == kMaxChunk && pass > 4 && pass < 8) pass = 4;
@@ -459,12 +484,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: reused %d routed copies", reused);
     }
     began_ = true;
+    // what a pass held for want of room, until a pass holds as many chunks again as were asked for
+    room_rows_ = room_after(room_rows_, pass_cap() * rows_, asked_ * rows_, kMaxChunk, pass_limit() * kMaxChunk);
     return true;
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
-    began_ = false;
+    began_ = aged_ = false;
     const auto on_model = cudaStreamSynchronize(st);
     const auto on_copy = cudaStreamSynchronize(copy_);
     auto kept = std::move(retained_);

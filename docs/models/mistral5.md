@@ -72,8 +72,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   keeps its own residual streams and positions. If one chunk cannot fit, the engine halves the width and
   retries the extra streams at that width. When room permits, a final piece above the window threshold
   and up to 4,096 rows can join the last pass in a separate, smaller buffer.
+  With several slots, chunks end on the 16,384-position grid. When no slot is decoding,
+  the server can hand over several chunks in one pass, even after a cached prefix or an image.
   Grouping a tail into a prompt pass can change [where rounding occurs](../precision/mistral5.md#where-each-stage-rounds).
-- **Long text reads** can use the empty tail of an already backed, private KV allocation
+- **Long text reads** can use the empty tail of an already backed, private GPU KV allocation
   for more prompt streams. With a 1M context and at least 524,288 new rows, eligible passes
   of two to four 4,096-row chunks can share staged experts across two passes. A guard chunk
   separates the live cells from the borrowed space. The last pass keeps its usual shape.
@@ -83,7 +85,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Prompt reuse** saves intermediate checkpoints for repeated text, appends and edits. With enough
   slots and scratch space, a staged read can save a midpoint in the last pass of a long document.
   An early edit may require a full read.
-  A single text session can share immutable KV storage between branches in the RAM cache. After an edit,
+  A single text session with GPU-resident KV can share immutable storage between branches in the RAM cache. After an edit,
   only intact rows before the affected draft key can be reused. The cache counts the whole allocation
   once and still checks available RAM for a full capture. Restores finish on the session stream before
   the next write.
@@ -158,6 +160,12 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   or in tensor mode, automatic expert copies can use the space for cells beyond the default context until the conversation
   needs it. The engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the
   full amount.
+- **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
+  RAM mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
+  `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
+  (e.g., `133` -> `185` experts/layer on a 32 GiB card). Tradeoff: reads over PCIe add latency during long-context prefill
+  and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need
+  more VRAM for experts or longer contexts rather than peak single-slot speed.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.

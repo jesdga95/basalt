@@ -7,6 +7,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -428,7 +429,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.pool;
-    c.kv_per_token = cell_bytes(g, kv, mtp);
+    c.kv_per_token = sz.kv_per_token;
+    p.host.pinned += sz.kv_host_bytes;
     const core::ExpertTier::Reserve r = tier_reserve(sz);
 
     model::TierAsk t;

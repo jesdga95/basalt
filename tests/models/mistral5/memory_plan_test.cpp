@@ -61,8 +61,17 @@ bool open_pack(const std::string&, Pack& p, std::string&) {
     return true;
 }
 
-Sizing size_start(const Geometry&, KvFmt, bool, int, int64_t, const model::LoadRequest&,
-                  const std::vector<ExpertLayer>&, uint64_t) { return {}; }
+Sizing size_start(const Geometry&, KvFmt, bool, int, int64_t context, const model::LoadRequest& req,
+                  const std::vector<ExpertLayer>&, uint64_t) {
+    Sizing z;
+    if (req.kv_host_vmm) {
+        z.kv_per_token = 1152;
+        z.kv_host_bytes = 4224ull * (uint64_t) context;
+    } else {
+        z.kv_per_token = 5376;
+    }
+    return z;
+}
 uint64_t vhead_bytes(const Geometry&, const std::vector<ExpertLayer>&, const Sizing&, int, uint64_t, uint64_t) { return 0; }
 core::ExpertTier::Reserve tier_reserve(const Sizing&) {
     core::ExpertTier::Reserve r;
@@ -133,5 +142,28 @@ int main() {
     check(0, 43, 86, 0, 86);
     check(GiB, 11, 86, 0, 86);
     check(4 * GiB, 43, 86, 0, 86);
+
+    // Host KV reports indexer-only device bytes per token and counts host-VMM KV bytes in host.pinned.
+    {
+        basalt::model::MemoryAsk h_ask;
+        h_ask.req.paths = {"metadata"};
+        h_ask.req.vram_reserve_given = true;
+        h_ask.req.vram_reserve_mib = 512;
+        h_ask.cards = {{0, 0, 14 * GiB, 16 * GiB}};
+        h_ask.context = 32768;
+        h_ask.kv = "fp8";
+        h_ask.host_available = 64 * GiB;
+        basalt::model::MemoryPlan p_dev, p_host;
+        basalt::models::mistral5::plan_memory(h_ask, p_dev);
+        h_ask.req.kv_host_vmm = true;
+        basalt::models::mistral5::plan_memory(h_ask, p_host);
+        if (p_dev.cards[0].kv_per_token != 5376 || p_host.cards[0].kv_per_token != 1152 ||
+            p_host.host.pinned != p_dev.host.pinned + 4224ull * 32768ull) {
+            std::fprintf(stderr, "host KV plan mismatch: dev_tok=%llu host_tok=%llu dev_pin=%llu host_pin=%llu\n",
+                         (unsigned long long) p_dev.cards[0].kv_per_token, (unsigned long long) p_host.cards[0].kv_per_token,
+                         (unsigned long long) p_dev.host.pinned, (unsigned long long) p_host.host.pinned);
+            ++failures;
+        }
+    }
     return failures ? 1 : 0;
 }

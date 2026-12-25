@@ -93,6 +93,14 @@ public:
     static constexpr int kTailRides = 4096;
     void ride(int rows) { ride_ = std::min(rows, kTailRides); }
     int tail_ride() const { return ride_; }
+    /// The rows a read still brings, this call's and later ones': begin() opens buffers and a pass for those too, so that a first
+    /// call of few chunks does not leave the read with a pass of as few. 0: only the rows begin() is given.
+    void expect(int rows) { expect_ = rows; }
+    /// The rows worth handing over in one call: a pass of full chunks, as many as the last read found room for. One chunk when every
+    /// expert is on the card.
+    int pass_rows() const;
+    /// Decode windows ran while the path was open: they can move the tier's copies the open tables point at, so begin() opens anew.
+    void windows_ran() { aged_ = began_; }
     /// The chunks a pass takes: pass_cap() of the full width and, when begin() had room for it, the short one.
     int pass_slots() const { return pass_cap() + (tail_streams_ ? 1 : 0); }
     /// The most rows the short last chunk of a pass holds (0: there is no stream for it).
@@ -148,6 +156,22 @@ public:
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
     void drain_host();
     void finish_experts(int l, int rows, float* out, cudaStream_t st);
+    void set_kv_pass(int64_t end_pos) {
+        kv_pass_end_ = end_pos;
+        kv_pass_layer_ = -1;
+        kv_pass_staged_ = 0;
+    }
+    void set_kv_chunk(int64_t end_pos) { kv_chunk_end_ = end_pos; }
+    int64_t kv_pass_end() const { return kv_pass_end_; }
+    int64_t kv_chunk_end() const { return kv_chunk_end_; }
+
+    /// Begin staging `[0, chunk_rows)` of a contiguous host-VMM KV layer asynchronously on `kv_copy_` after `st`
+    /// finishes writing new rows; across chunks of one layer's pass, extends `[kv_pass_staged_, chunk_rows)` into a
+    /// `pass_rows`-sized buffer. Returns null if VRAM cannot spare `pass_rows` above `free_floor()`.
+    uint8_t* stage_kv_begin(int layer, const uint8_t* src, int64_t chunk_rows, int64_t pass_rows, size_t row_bytes,
+                            cudaStream_t st);
+    /// Wait on `st` for any copy launched by the matching `stage_kv_begin()` call before reading staged KV.
+    void stage_kv_wait(cudaStream_t st);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
@@ -162,6 +186,7 @@ private:
     int stage_active(int l, int rows, cudaStream_t st);
     void run_group(int l, int rows, float* out, int32_t* plan, int blocks, cudaStream_t st);
     cudaError_t alloc_all();
+    void free_kv_stage();
     void free_all();
     uint64_t work_bytes(int R) const;
 
@@ -205,6 +230,13 @@ private:
     bool first_pending_ = false;
     int selective_rows_ = 0;   // zero for full-layer staging
     int pending_ = -1, late_blocks_ = 0;
+    cudaStream_t kv_copy_ = nullptr;
+    cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
+    uint8_t* kv_stage_ = nullptr;
+    size_t kv_stage_cap_ = 0;
+    int64_t kv_pass_end_ = 0, kv_chunk_end_ = 0, kv_pass_staged_ = 0;
+    int kv_pass_layer_ = -1;
+    bool kv_copy_pending_ = false;
     struct Staged {
         int k, expert;
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
@@ -234,6 +266,11 @@ private:
     int32_t* tail_io_ = nullptr;
     int tail_rows_ = 0;
     int ride_ = 0;                      // the rows of the read's short last piece (ride())
+    int expect_ = 0;                    // the rows the read still brings (expect())
+    int asked_ = 1;                     // the chunks the open pass was asked to hold; it holds pass_cap()
+    bool rode_ = false;                 // whether the open pass was asked for the short last piece's stream too
+    bool aged_ = false;                 // windows_ran()
+    int room_rows_ = kPassChunks * kMaxChunk;   // pass_rows()
     bool hold_ = false;
     // the copies of one layer in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
