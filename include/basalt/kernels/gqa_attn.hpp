@@ -140,9 +140,16 @@ struct GqaWindowSeg {
 /// segment's keys split in a quarter as many splits, set by `scratch_cells` alone; a caller that passes the same
 /// `scratch_cells` for every call gets a segment's rows alike at any segment count and with any other segments.
 /// `out16` (optional): the rows rounded to bf16 as well (a GEMM's activation); `out` may then be null.
+/// `live_chunks` (optional): every cell read lies below this many chunks of 32 from cell 0; splits past them are not launched.
+/// `fold`: the splits merge by gqa_fold_attn's rule, so a row is bitwise what gqa_fold_attn gives it.
 void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,
                           float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide = false,
-                          uint16_t* out16 = nullptr);
+                          uint16_t* out16 = nullptr, bool fold = false, int live_chunks = 0);
+/// Causal attention of T rows at pos0 + t over the whole fp16 cache of capacity `cap` (window cap, no wrap: pos0 + T <= cap),
+/// head width 128. T >= prompt_rows: one kernel for the rows, the partials never written; else the decode's launch with
+/// the splits folded in order. Both give the same bits per row. `scratch`: as gqa_window_attn_segs for cap cells.
+void gqa_fold_attn(const float* q, int n_head, int n_kv, int head_dim, const uint16_t* k_cache, const uint16_t* v_cache,
+                   int64_t pos0, int T, int64_t cap, float* scratch, float* out, void* stream, int prompt_rows);
 /// The device whose SM count plans the int8 prompt attention's launch (its key splits, so its rounding); -1 (the default):
 /// the current one.  A card that reads some of the main card's layers plans as the main card, so its rows are the main card's.
 void gqa_prompt_plan_device(int device);

@@ -427,6 +427,7 @@
 16	void basalt::kernels::(anonymous namespace)::pk_moe_kernel<21, 42>(basalt::kernels::PkMoeArgs, basalt::kernels::NativeExpertLayout, float*, float*)
 16	void basalt::kernels::(anonymous namespace)::pk_moe_kernel<22, 20>(basalt::kernels::PkMoeArgs, basalt::kernels::NativeExpertLayout, float*, float*)
 16	void basalt::kernels::(anonymous namespace)::pk_moe_kernel<22, 42>(basalt::kernels::PkMoeArgs, basalt::kernels::NativeExpertLayout, float*, float*)
+40	void basalt::kernels::(anonymous namespace)::prompt_fold_kernel<128, 12>(float const*, __half const*, __half const*, int, int, long, int, int, float, float*)
 8	void basalt::kernels::(anonymous namespace)::prompt_i8_kernel<4, false, __nv_bfloat16>(__nv_bfloat16 const*, int, int, int, int, __nv_bfloat16*, basalt::kernels::KvInt8, float*, float2*, basalt::kernels::KvFar)
 8	void basalt::kernels::(anonymous namespace)::prompt_i8_kernel<4, false, float>(float const*, int, int, int, int, float*, basalt::kernels::KvInt8, float*, float2*, basalt::kernels::KvFar)
 8	void basalt::kernels::(anonymous namespace)::prompt_i8_kernel<8, false, __nv_bfloat16>(__nv_bfloat16 const*, int, int, int, int, __nv_bfloat16*, basalt::kernels::KvInt8, float*, float2*, basalt::kernels::KvFar)
