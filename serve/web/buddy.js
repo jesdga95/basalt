@@ -312,7 +312,9 @@ const BTBuddy = typeof document === "undefined" ? null : (function () {
         await stand(rand(7000, 14000), t); await play("idle", t);
         if (now() - born > 18e4) { state = "sleep"; return DOES.sleep(t); }
         if (Math.random() < .3) {
-          was = any(["sway", "relight", "firefly", "walk", "walk", "peek"].filter(m => m !== was && !(m === "walk" && want.talk && bub.dataset.side !== "over")));     // no room to take a bubble at his side along await move(was, t);
+          // where the bubble hangs at his side there is no room to take it along
+          was = any(["walk", "walk", "peek", "sway", "relight", "firefly"].filter(m => m !== was && !(m === "walk" && want.talk && bub.dataset.side !== "over")));
+          await move(was, t);
         }
       }
     },

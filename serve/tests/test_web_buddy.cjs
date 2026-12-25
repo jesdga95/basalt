@@ -27,8 +27,8 @@ for (const first of ["send", "waiting", "failed", "typing", "hello", "idle"]) as
   assert.equal(y + row, BUDDY_ART.height);
 }
 
-// a page with one drawer, 420 x 640: the log over the field, whose top is at 560. `still`: prefers-reduced-motion
-async function page({ still = false } = {}) {
+// a page with one drawer, 420 x 640: the log over the field, whose top is at 560. `still`: prefers-reduced-motion; `luck`: every random number
+async function page({ still = false, luck } = {}) {
   let now = 0, id = 0, drawn = 0;
   const timers = new Map(), watchers = [];
   const node = (rect = [0, 0, 0, 0]) => {
@@ -42,7 +42,8 @@ async function page({ still = false } = {}) {
   const him = node(), all = [0, 0, 420, 640], root = node(all), log = Object.assign(node([0, 44, 420, 500]), { scrollHeight: 500, clientHeight: 500, scrollTop: 0 });
   const box = node([16, 560, 312, 40]), bub = node([0, 0, 230, 74]), document = { documentElement: { dir: "" }, hidden: false, listeners: {}, addEventListener(type, f) { this.listeners[type] = f; }, removeEventListener() {},
     createElement: () => Object.assign(node(all), { children: [him, node(), node()] }) };
-  const ctx = { document, console, BUDDY_ART, devicePixelRatio: 1, performance: { now: () => now }, localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  const math = Object.create(Math, luck === undefined ? {} : { random: { value: () => luck } });
+  const ctx = { document, console, BUDDY_ART, Math: math, devicePixelRatio: 1, performance: { now: () => now }, localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     matchMedia: () => ({ matches: still, addEventListener() {} }), Image: class { decode() { return Promise.resolve(); } },
     ResizeObserver: class { constructor(f) { this.f = f; } observe() { watchers.push(this.f); } },
     setTimeout: (f, ms) => { timers.set(++id, { f, at: now + ms }); return id; }, clearTimeout: i => timers.delete(i), requestAnimationFrame: f => { timers.set(++id, { f, at: now + 16 }); return id; } };
@@ -85,6 +86,19 @@ async function page({ still = false } = {}) {
   p.document.hidden = true; p.document.listeners.visibilitychange(); await quiet("tab hidden");
   p.document.hidden = false; p.document.listeners.visibilitychange(); p.reset(); await p.run(20000); assert.ok(p.count() > 0, "back again");
   p.tell({ open: false }); await quiet("drawer shut");
+
+  // left alone he stirs by himself: with this luck a stroll of 27 px on the field first, then a look from behind it; with his tip or without
+  for (const talk of [true, false]) {
+    p = await page({ luck: .1 }); p.tell({ talk }); await p.run(3000);
+    const at = () => +/^translate\((-?[\d.]+)px/.exec(p.him.style.transform)[1], from = at(), seen = new Set();
+    let ducked = 0;
+    for (let i = 0; i < 600; i++) { await p.run(50); seen.add(at()); if (p.him.style.clipPath !== "none") ducked++; }
+    assert.equal(from - Math.min(...seen), 27, "a stroll");
+    assert.ok(seen.size > 10 && Math.min(...seen) + 51 > 16 && Math.max(...seen) + 51 < 328, "step by step, on the field");
+    assert.ok(ducked > 20, "a look from behind the field");
+    assert.equal(p.speaks(), talk);
+  }
+  p = await page(); p.tell({}); await p.run(500);
 
   // the end of the chat scrolled out of sight: he goes behind the field and rests
   p.tell({ empty: false, talk: false, mood: "write" }); await p.run(2000);
