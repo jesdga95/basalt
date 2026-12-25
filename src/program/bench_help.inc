@@ -27,17 +27,18 @@
 #define BASALT_BENCH_HELP_COMMUNITY \
     "  --community        the fixed preset \"community-1\" for the public benchmark table: the three decode\n" \
     "                     fixtures, a 16384-token prefill and a 65536-token prefill, once each, with int8 KV cache\n" \
-    "                     where the model takes it, else the KV format the model's adapter names for community rows, else its own default (the row records the model and the\n" \
+    "                     where the model takes it and does not mark it experimental, else the KV format the model's adapter names for community rows, else its own default (the row records the model and the\n" \
     "                     KV format used), and the engine's own defaults otherwise (no warm-up, no repetition, drafting at its\n" \
     "                     default). The decode fixtures and each prefill run in their own fresh engine process, so\n" \
     "                     every number is cold. Prints the table, writes the row to its own file, runs/MODEL/ID.json, and prints it; the ID is a hash of the\n" \
-    "                     setup (submitter, model, quant, GPUs, CPU, RAM, system), so a run of the same setup overwrites its file and keeps its notes. prefill_16k_tps and\n" \
+    "                     setup (submitter, model, quant, GPUs, CPU, RAM, system), so a run of the same setup overwrites its file and keeps its notes unless you give new --notes. prefill_16k_tps and\n" \
     "                     prefill_64k_tps = engine tokens/s of those requests; the row also records the CPU, the RAM read speed and, per GPU, the\n" \
     "                     PCIe link (maximum generation and width) and the pinned host-to-device copy speed, measured before the engine starts; decode_tps = tokens / decode time\n" \
     "                     summed over conv, struct and prose (token-weighted); the per-fixture decode speeds, acceptance and draft length and the engine\n" \
-    "                     arguments are recorded too. Needs NVML for the GPU names, VRAM and enforced power limits. Only\n" \
-    "                     --model, --submitter, --notes, --community-dir, --fixtures, --logs and --print-command may be given with it:\n" \
-    "                     any other option or engine flag would make rows incomparable and is refused\n" \
+    "                     arguments are recorded too. NVML supplies the GPU names and, for discrete cards, VRAM and power limits.\n" \
+    "                     For multiple cards use --gpu and --gpu-mode, optionally --gpu-share. An integrated GPU requires --power-label W.\n" \
+    "                     Give --model and --submitter. Optional arguments include --notes, --community-dir, --fixtures, --logs and --print-command.\n" \
+    "                     The preset refuses extra engine flags so rows stay comparable\n" \
     "  --submitter NAME   the name shown in the table, written into the row (required with --community)\n" \
     "  --notes TEXT       optional note written into the community row (up to 200 characters, no links, @ or markup)\n" \
     "  --community-dir DIR  the community folder the run file is written under, DIR/runs/MODEL/ID.json (default: docs/community\n" \
@@ -62,6 +63,7 @@
     "  -o md|json         a markdown table (default), or the full detail as JSON on stdout: per-repetition\n" \
     "                     values, tokens, drafted, accepted, ms/window, verify ms by window width, GPU names,\n" \
     "                     driver, clocks, model, expert tiers, engine arguments, lossy flags\n" \
-    "  --power-label W    the power limit to print, instead of the one read from the GPU\n" \
+    "  --power-label W    the power limit to print. With --community, give the system limit in watts for an integrated GPU.\n" \
+    "                     Omit this option for discrete cards in community runs\n" \
     "  --logs DIR         keep the engine log, the draft log and the quality rows there\n" \
     "  --no-windows       do not ask the engine for the per-window log (no window statistics)\n"

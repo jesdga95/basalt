@@ -589,6 +589,10 @@ public:
         basalt::program::ScriptGuard script_guard{};
         std::vector<float> bias;
         int lp_top = -1;   ///< the request's logprobs=K: a BP line ahead of the BT line for every kept pick (-1: off)
+        // a chunk request in the slot (ppl=K): its scored stream, fed forced in the slot's windows
+        std::unique_ptr<basalt::program::PplGate::Session> gate;
+        int gate_t = 1;        ///< its verify window rows (ppl_t)
+        bool gate_score = true;   ///< ppl_score=0: feed without scoring
         // the drafter's side of the slot: the drafts its session left for the slot's next window and their chances, its
         // prompt-lookup history and last proposal
         int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};
@@ -596,6 +600,7 @@ public:
         int n_dr = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
+        basalt::spec::WideCopy wide_copy;   // how wide the request's copies go while it samples or a grammar holds it
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t solo_windows = 0;   ///< consecutive windows with no other active slot
@@ -658,6 +663,11 @@ public:
     int64_t dc_rounds_ = 0;
     DraftCost dcost{};       ///< a round's draft rows priced from the windows' calibrated cost model
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
+    /// Slot `b`'s copies count as sampled ones in the policy (SessionRequest::sampled_copies, for the batch windows).
+    bool sampled_copies(int b) const {
+        const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+        return !sp.greedy && sp.temperature > 0.0f;
+    }
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);

@@ -66,6 +66,9 @@ std::string plan_field(const std::string& plan_answer, const std::string& name);
 /// Whether the plan answer's "kv" object lists `format` among the model's supported --kv formats (false: it does not, or the
 /// model takes no --kv).
 bool plan_takes_kv(const std::string& plan_answer, const std::string& format);
+/// The --kv a community run passes: int8 where the model offers it and does not mark it experimental, else the format its
+/// registry entry names. Empty: the model's default.
+std::string plan_community_kv(const std::string& plan_answer);
 /// `dir`/<arch> when the model has its own fixtures there, else `dir`.
 std::string fixtures_for(const std::string& dir, const std::string& plan_answer);
 /// Why fixtures whose largest token id is `max_id` cannot run on a model of `n_vocab` tokens (the engine's INFO

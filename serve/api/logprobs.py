@@ -108,7 +108,12 @@ class Channels:
         acc, cut_at = 0, len(self.pending)
         while cut_at > 0 and acc < tail_chars:
             cut_at -= 1
-            acc += len(self.pending[cut_at]["token"])
+            entry = self.pending[cut_at]
+            # A split UTF-8 character counts once, at its leading byte, even if each token shows a replacement.
+            if "\ufffd" in entry["token"]:
+                acc += sum(b & 0xc0 != 0x80 for b in entry["bytes"])
+            else:
+                acc += len(entry["token"])
         tail = self.pending[cut_at:]
         del self.pending[cut_at:]
         return tail
