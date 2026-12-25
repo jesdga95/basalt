@@ -16,6 +16,10 @@
 .mhead h2 { grid-column: 1; grid-row: 1; font: 600 15px/1.25 var(--font-sans); letter-spacing: -.005em; text-wrap: balance; }
 .msub { grid-column: 1; grid-row: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; font: 500 var(--fs-meta)/1.3 var(--font-sans); color: var(--fg-3); font-variant-numeric: tabular-nums; }
 .msep { font-style: normal; opacity: .55; }
+/* the image and video marks at the end of the facts line: the model list's icons, sized to the line */
+.msub .minputs { display: inline-flex; align-items: center; gap: 6px; }
+.msub .minput { display: inline-flex; align-items: center; }
+.msub .minput .ic { width: 14px; height: 14px; }
 /* the chevron: folded points right, open points down */
 .mcard summary::after { content: ""; grid-column: 3; grid-row: 1 / 3; width: 7px; height: 7px; border-right: 2px solid var(--fg-3); border-bottom: 2px solid var(--fg-3); transform: rotate(45deg); transition: transform .18s ease; }
 .mcard summary:hover::after { border-color: var(--fg-2); }
