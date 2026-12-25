@@ -61,9 +61,16 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             want_greedy_only ||
             (want && !(last && r.logits) && no_modifiers && r.sampling != nullptr &&
              r.sampling->top_k > 0 && r.sampling->top_k <= bk::kSamplerNarrowMax);
+        // With no top_k and top_p at 1, min_p alone ends the list: every row it can keep is within -log(min_p) of the best.
+        const bool to_depth = want && !(last && r.logits) && no_modifiers && r.sampling != nullptr && r.sampling->top_k <= 0 &&
+                              r.sampling->top_p == 1.0f && r.sampling->min_keep <= 1 && r.sampling->min_p <= 1.0f &&
+                              r.sampling->min_p >= std::exp(-kVheadDepth) && r.sampling->tfs_z <= 0.0f &&
+                              (r.sampling->typical_p <= 0.0f || r.sampling->typical_p >= 1.0f) && r.sampling->top_a <= 0.0f &&
+                              r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
+                              r.sampling->dyna_low == r.sampling->dyna_high;
         if (m_.tp2()) {
             const int keep_mode = want_greedy_only ? 1 : (vhead_safe ? std::max(2, r.sampling->top_k) : 0);
-            const bool exact_logits = !vhead_safe;
+            const int vhead_mode = vhead_safe ? 1 : to_depth ? 2 : 0;
             // draft-in-verify (session_internal.hpp): a whole window of picked rows whose MTP cache draft_begin_tp2 left
             // holding every position before it; greedy picks run its MTP rows in the window's graph. Drawn picks would run
             // them in a graph of their own after draw(), its first draft screened before draft_ctx takes the anchor: on
@@ -71,7 +78,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             const bool div = keep_mode == 1 && div_fits(n) && r.tokens && t0 == 0 && last &&
                              head == n && mtp_exact_ == r.pos && mtp_anchor_ == r.tokens[0] && mtp_next_ == r.pos - 1;
             mtp_exact_ = -1;
-            if (!forward_tp2(r.tokens + t0, n, r.pos + t0, head, keep_mode, err, exact_logits, div))
+            if (!forward_tp2(r.tokens + t0, n, r.pos + t0, head, keep_mode, err, vhead_mode, div))
                 return {model::Status::Error, "mistral5: " + err};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             head_rows_ = head;
@@ -131,13 +138,6 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             }
             continue;
         }
-        // With no top_k and top_p at 1, min_p alone ends the list: every row it can keep is within -log(min_p) of the best.
-        const bool to_depth = want && !(last && r.logits) && no_modifiers && r.sampling != nullptr && r.sampling->top_k <= 0 &&
-                              r.sampling->top_p == 1.0f && r.sampling->min_keep <= 1 && r.sampling->min_p <= 1.0f &&
-                              r.sampling->min_p >= std::exp(-kVheadDepth) && r.sampling->tfs_z <= 0.0f &&
-                              (r.sampling->typical_p <= 0.0f || r.sampling->typical_p >= 1.0f) && r.sampling->top_a <= 0.0f &&
-                              r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
-                              r.sampling->dyna_low == r.sampling->dyna_high;
         const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);

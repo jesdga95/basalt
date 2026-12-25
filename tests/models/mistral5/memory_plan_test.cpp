@@ -83,6 +83,10 @@ uint64_t tp_slot_bytes(const Geometry&, bool, int) {
     if (!allow_tensor) std::abort();
     return 8ull << 20;
 }
+uint64_t tp_batch_aux_bytes(const Geometry&, bool) {
+    if (!allow_tensor) std::abort();
+    return 1ull << 20;
+}
 uint64_t batch_bytes(const Geometry&, int br, int vr, int64_t, bool, bool, bool) {
     if (!allow_tensor) std::abort();
     return ((uint64_t) std::max(br, vr) + 1) << 20;

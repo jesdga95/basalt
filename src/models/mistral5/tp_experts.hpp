@@ -128,10 +128,10 @@ public:
     bool prepare_behind_draft(TpWorker& worker, std::string& err);
 
     /// 6. Recorded at end of Rank 0 window (before sync): copies choice log D2H for next window's issue_copies.
-    void end_window_r0(int rows, cudaStream_t st0);
+    uint64_t end_window_r0(int rows, cudaStream_t st0);
 
-    /// Marks kept rows of last window before settle so only accepted tokens update LRU recency.
-    void settle_rows(int row0, int kept);
+    /// Marks kept rows of a window's choice log (`log` returned by end_window_r0) before settle.
+    void settle_rows(uint64_t log, int row0, int kept);
 
     /// Settles all in-flight copies on both GPUs, processes pending choices, and uploads tables to both streams.
     bool prompt_begin(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err);

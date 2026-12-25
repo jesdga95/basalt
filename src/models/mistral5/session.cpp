@@ -368,6 +368,69 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
     return true;
 }
 
+uint64_t tp_batch_aux_bytes(const Geometry& g, bool mtp) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    BatchScratch b;
+    count((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
+    count((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
+    if (mtp) {
+        const int64_t E = g.n_embd, rows = kTpMaxSlots;
+        b.dr.io = (int32_t*) count((size_t) (2 * kMaxDrafts + 1) * rows * 4);
+        b.dr.hin = (float*) count((size_t) rows * E * 4);
+        b.dr.cat = (float*) count((size_t) rows * 2 * E * 4);
+        b.dr.x = (float*) count((size_t) rows * E * 4);
+        b.dr.res = (float*) count((size_t) rows * E * 4);
+        b.dr.lp = (float*) count((size_t) kMaxDrafts * rows * bk::kLogprobStride * 4);
+    }
+    return sum;
+}
+
+bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, bool mtp, std::string& err) {
+    bool ok = true;
+    const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
+    b.row_kv = (KvRows*) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
+    b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
+    if (mtp) {
+        const int64_t E = g.n_embd, rows = kTpMaxSlots;
+        auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+        b.dr.io = (int32_t*) a((size_t) (2 * kMaxDrafts + 1) * rows * 4);
+        b.dr.hin = f(rows * E), b.dr.cat = f(rows * 2 * E), b.dr.x = f(rows * E), b.dr.res = f(rows * E);
+        b.dr.lp = f((int64_t) kMaxDrafts * rows * bk::kLogprobStride);
+    }
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for tensor-mode batch auxiliary tables";
+        return false;
+    }
+    for (cudaEvent_t& e : b.stage_ev)
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            err = "cannot create tensor-mode batch stage event";
+            return false;
+        }
+    if (cudaHostAlloc((void**) &b.gseg_h, (size_t) kStage * bk::kWindowSegsMax * sizeof(GdpSeg), cudaHostAllocPortable) != cudaSuccess) {
+        b.gseg_h = nullptr;
+        err = "cannot pin tensor-mode batch segment tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows), cudaHostAllocPortable) !=
+        cudaSuccess) {
+        b.row_kv_h = nullptr;
+        err = "cannot pin tensor-mode batch row tables";
+        return false;
+    }
+    if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * kTpMaxSlots * 4, cudaHostAllocPortable) != cudaSuccess) {
+        b.dr.io_h = nullptr;
+        err = "cannot pin tensor-mode batched drafter staging";
+        return false;
+    }
+    return true;
+}
+
 // The sessions' one stream, the prompt path and the batch window's scratch.
 bool Mistral5Model::shared_init(std::string& err) {
     if (tp2_) return shared_init_tp2(err);

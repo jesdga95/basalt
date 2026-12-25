@@ -115,8 +115,8 @@ void Session::draft_rows_tp2(int rank, int rows, int n, int64_t keys) {
     const MtpWeights& mt = *m_.mtp(rank);
     BatchScratch& b = m_.batch(rank);
     Drafts& ds = rank == 0 ? ds_ : r1_.ds;
-    Work& w = b.w;
-    const int S = m_.batch_rows();
+    Work& w = b.solo;
+    const int S = kTpMaxSlots;
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream, side = rank == 0 ? side_ : r1_.side;
     const cudaEvent_t fork_ev = rank == 0 ? fork_ev_ : r1_.fork_ev, join_ev = rank == 0 ? join_ev_ : r1_.join_ev;
     const SdsaCache& mc = rank == 0 ? mtp_cache_ : r1_.mtp_cache;

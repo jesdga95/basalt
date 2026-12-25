@@ -150,6 +150,7 @@ struct BatchScratch {
     float* r1_logits_dev1 = nullptr;
     int32_t* keep0_d = nullptr;       // TP=2 device int32(0): keep_mode = 0 for full batch logits
     uint64_t stage_n = 0;
+    std::set<std::vector<int64_t>> tp_warmed;   // TP=2 batch shapes whose kernels a throwaway capture already loaded
     std::vector<void*> bufs;
     model::BatchShared shared;
     ~BatchScratch();
@@ -158,6 +159,10 @@ struct BatchScratch {
 /// Without `need_lp` / `need_draft_screen` / `need_draft_logits`, as batch_bytes.
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
                 bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true);
+/// --gpu-mode tensor: initialize fused batch auxiliary tables (gseg, row_kv, and multi-slot draft rows).
+bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, bool mtp, std::string& err);
+/// --gpu-mode tensor: run an MXFP8 projection (paired or full32 when eligible).
+void mx8_tp2(const Mx8& m, const Work& w, const void* xq, int rows, float* y, cudaStream_t st);
 
 class Session;
 struct TpPrompt;
@@ -279,6 +284,9 @@ public:
                                   core::ConversationSegmentPool* pool) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
+    /// A tensor pair's lone slot runs its own window (decode_window): its full verification rows.
+    int round_rows(int slots) const override { return m_.tp2() && slots <= 1 ? w_.R : batch_rows(); }
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
 
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
@@ -329,6 +337,7 @@ private:
         Session* s;
         int row0, rows;
         int64_t pos, keys;
+        int head = 0, keep = 0;   // tensor mode: head rows and window keep mode (1 greedy, 2..64 top-k, 0 all)
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
     void stage_row_kv(int slot, bool mtp);
@@ -428,9 +437,9 @@ private:
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
                          int mtp_slot = -1);
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                     bool exact_logits = false, bool div = false, const float* embeds = nullptr);
+                     int vhead_mode = 0, bool div = false, const float* embeds = nullptr);
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
-                  bool use_vhead = false);
+                  int vhead_mode = 0);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     const SdsaCache& seg_cache_tp2(int rank, const Seg& sg, int state) const;
     void sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
@@ -449,6 +458,15 @@ private:
     void div_rows_tp2(int rank, Work& w, int rows, int64_t keys);
     bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
     bool prefill_tp2(const model::PrefillRequest& r, std::string& err);
+    // session_tp2_batch.cpp: tensor-mode batch windows and lazy logit re-gather
+    void head_batch_tp2(int rank, Work& w, int rows, int vhead_mode);
+    bool batch_reserve_tp2(const model::DecodeRequest& r, std::string& err);
+    bool batch_stage_tp2(const model::BatchView& v, std::string& err);
+    bool batch_forward_tp2(const model::BatchView& v, std::string& err);
+    void batch_take_tp2(const model::BatchView& v, int i);
+    const int32_t* batch_draw_tp2(const model::BatchView& v, int i, std::string& err);
+    bool batch_end_tp2(std::optional<cudaError_t> synced);
+    std::vector<int64_t> batch_warm_key(int rows) const;
     model::Result set_low_memory_tp2(bool low, int64_t& expert_slots);
 
     Mistral5Model& m_;
@@ -540,6 +558,7 @@ private:
     int win_rows_ = 0;
     bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
+    uint64_t win_log_ = 0;                   // tensor mode: its window's choice log (TpExpertStore::end_window_r0)
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row
     Drafts ds_;
@@ -559,6 +578,9 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    int batch_vhead_mode_ = 0;               // tensor mode: 0 exact, 1 mx_vhead top-64, 2 mx_vhead depth
+    int batch_slot_ = 0;                     // tensor mode: leader staging slot for io_h_ / keep_h_
+    bool batch_any_paged_ = false;           // tensor mode: any segment in the batch exceeds kv-resident
 };
 
 }  // namespace basalt::models::mistral5

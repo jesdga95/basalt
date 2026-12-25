@@ -161,7 +161,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                                    int count) {
     if (m_.tp2()) {
-        if (count <= 1 || !m_.mtp(0) || m_.batch_rows() < count || count > 32 || !m_.draft_map(0) || !m_.draft_map(1)) {
+        if (count <= 1 || !m_.mtp(0) || m_.batch_rows() < count || count > kTpMaxSlots || !m_.draft_map(0) || !m_.draft_map(1)) {
             for (int i = 0; i < count; ++i) {
                 Session* s = static_cast<Session*>(peers[i]);
                 if (model::Result r = s->draft_begin_tp2(anchors[i], pos[i], n[i]); !r.ok()) return r;
@@ -180,7 +180,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         }
         BatchScratch& b0 = m_.batch(0);
         BatchScratch& b1 = m_.batch(1);
-        const int S = m_.batch_rows();
+        const int S = kTpMaxSlots;
         std::vector<Session*> on;
         std::vector<int> at;
         int most = 0;

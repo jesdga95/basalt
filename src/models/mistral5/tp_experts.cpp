@@ -218,7 +218,7 @@ bool TpExpertStore::prepare_behind_draft(TpWorker& worker, std::string& err) {
     return p.upload(nullptr, nullptr, worker, err, mask, /*bg_copy=*/true);
 }
 
-void TpExpertStore::end_window_r0(int rows, cudaStream_t st0) {
+uint64_t TpExpertStore::end_window_r0(int rows, cudaStream_t st0) {
     Impl& p = *impl_;
     // a free buffer, else the older one (its window's choices are dropped)
     const int b = p.log_rows[0] <= 0 ? 0 : p.log_rows[1] <= 0 ? 1 : (p.log_seq[0] < p.log_seq[1] ? 0 : 1);
@@ -233,12 +233,16 @@ void TpExpertStore::end_window_r0(int rows, cudaStream_t st0) {
     if (ce == cudaSuccess) ce = record(p.win_ev, st0);
     if (ce == cudaSuccess) p.win_armed = true;
     if (ce != cudaSuccess) p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
+    return ce == cudaSuccess ? p.log_seq[b] : 0;
 }
 
-void TpExpertStore::settle_rows(int row0, int kept) {
+void TpExpertStore::settle_rows(uint64_t log, int row0, int kept) {
     Impl& p = *impl_;
-    const int b = p.log_last;
-    if (b < 0 || p.log_rows[b] <= 0) return;
+    if (log == 0) return;
+    int b = -1;
+    for (int i = 0; i < 2; ++i)
+        if (p.log_rows[i] > 0 && p.log_seq[i] == log) b = i;
+    if (b < 0) return;
     for (int r = std::max(row0, 0); r < row0 + kept && r < p.log_rows[b]; ++r) p.kept[b][(size_t) r] = 1;
 }
 

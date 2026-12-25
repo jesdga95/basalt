@@ -34,6 +34,8 @@ static_assert(kSoloRows <= 32);
 
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
+/// --gpu-mode tensor: the most slots (--max-running). A batch window holds at most kSoloRows rows.
+constexpr int kTpMaxSlots = 8;
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks
@@ -166,7 +168,7 @@ public:
     /// most kBatchCap); 0 with one slot. The experts' hand-off (TierExperts) and the peer's take this many rows.
     int batch_rows() const { return batch_rows_; }
     /// The rows a window of any kind holds at most: the hand-off's size.
-    int window_rows() const { return batch_rows_ ? batch_rows_ : verify_rows_; }
+    int window_rows() const { return std::max(batch_rows_, verify_rows_); }
     /// The rows of a session's verification window (kSoloRows for a single slot drafting kMaxDrafts, else kRows).
     int verify_rows() const { return verify_rows_; }
     /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the
@@ -350,6 +352,8 @@ uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t conte
 /// --gpu-mode tensor: a card's bytes of a session's fixed region (its DeltaProduct states and records, its window's final
 /// states and picks, its drafter's own rows) for windows of `rows` rows.
 uint64_t tp_slot_bytes(const Geometry& local, bool mtp, int rows);
+/// --gpu-mode tensor: device bytes for the fused batch auxiliary tables (gseg, row_kv, and multi-slot draft rows).
+uint64_t tp_batch_aux_bytes(const Geometry& g, bool mtp);
 
 /// The device bytes batch_init takes (the sessions' shared scratch) for `rows` batch rows.
 uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp);

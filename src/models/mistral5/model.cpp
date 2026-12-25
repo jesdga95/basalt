@@ -61,10 +61,10 @@ bool automatic_copies(const model::LoadRequest& req) {
 }  // namespace
 
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
-    // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
-    if (req.sessions <= 1 && drafts == kMaxDrafts &&
-        (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Tensor ||
-         req.gpus.mode == program::GpuMode::Peer))
+    // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, beside a peer, or on a tensor pair at any slot count.
+    if (drafts == kMaxDrafts &&
+        ((req.sessions <= 1 && (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Peer)) ||
+         req.gpus.mode == program::GpuMode::Tensor))
         return kSoloRows;
     return kRows;
 }
@@ -719,7 +719,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
 }
 
 bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
-    if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
+    if (slots_ > 1 && !tp2_) return true;   // one-card batch windows can exceed 32 rows; tensor-mode batch holds <= kSoloRows
     namespace mx = basalt::prefill::mxfp8;
     auto fits = [](const Mx8& m) {
         if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;

@@ -382,7 +382,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         for (int t0 = 0; t0 < n_rows;) {
             const int n = std::min(w_.R, n_rows - t0);
             if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-            if (!forward_tp2(nullptr, n, pos + t0, 0, 0, err, false, false, rows + (size_t) t0 * E))
+            if (!forward_tp2(nullptr, n, pos + t0, 0, 0, err, 0, false, rows + (size_t) t0 * E))
                 return {model::Status::Error, "mistral5: " + err};
             hist_.insert(hist_.end(), (size_t) n, g_.img_token);
             t0 += n;

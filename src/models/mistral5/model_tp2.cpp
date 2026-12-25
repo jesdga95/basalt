@@ -505,9 +505,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     std::string err;
     const Geometry& g = pack_.geo;
     if (req.gpus.cards.size() != 2) return fail("--gpu-mode tensor requires exactly 2 GPUs");
-    if (req.sessions > basalt::kernels::kWindowSegsMax)
-        return fail("--max-running " + std::to_string(req.sessions) + " exceeds maximum " +
-                    std::to_string(basalt::kernels::kWindowSegsMax));
+    if (req.sessions > kTpMaxSlots)
+        return fail("--gpu-mode tensor runs at most " + std::to_string(kTpMaxSlots) + " slots (--max-running)");
     slots_ = std::max(1, req.sessions);
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
@@ -749,25 +748,27 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     program::log_vram_reserve("basalt mistral5", reserve);
     reserve_mib_ = reserve.mib;
 
-    batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
-    // KV pool on each rank: index keys + resident K/V prefix + halved GDP states (logits outside VMM).
+    batch_rows_ = slots_ > 1 && tp_link_ == bk::TpLink::P2P && bk::tp_head_striped(g.n_vocab) ? verify_rows_ - 1 : 0;
+    // KV pool on each rank: index keys + one resident prefix per slot + halved GDP states (logits outside VMM).
     const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv_) + (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0);
-    const int64_t offload = std::max<int64_t>(0, want - resident_);
-    const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want - kv_bytes * (uint64_t) offload + (4ull << 20);
-    const uint64_t tail_cache = resident_ < want ? kv_tail_cache_bytes(g.sdsa_layers(), kv_, mtp_) : 0;
-    const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_) * (uint64_t) slots_;
-    kv_pool_[0].pool.set_budget(cells + slot_fixed + (4ull << 20));
-    kv_pool_[1].pool.set_budget(cells + slot_fixed + (4ull << 20));
+    const int64_t offload = std::max<int64_t>(0, want - (int64_t) slots_ * resident_);
+    const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want - kv_bytes * (uint64_t) offload +
+                           (uint64_t) slots_ * (8ull << 20);
+    const uint64_t tail_cache = resident_ < want ? (uint64_t) slots_ * kv_tail_cache_bytes(g.sdsa_layers(), kv_, mtp_) : 0;
+    const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
+    const uint64_t slots_fixed = (uint64_t) slots_ * (slot_fixed + (4ull << 20));
+    kv_pool_[0].pool.set_budget(cells + slots_fixed);
+    kv_pool_[1].pool.set_budget(cells + slots_fixed);
     const uint64_t logits_r0 = (uint64_t) slots_ * (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;
     const uint64_t logits_r1 = (uint64_t) slots_ * (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
-    const uint64_t batch_r0_extra = (batch_rows_ > 0 && bk::tp_head_striped(V)) ? (uint64_t) batch_rows_ * (uint64_t) (V / 2) * 4 : 0;
-    const uint64_t scratch_b0 = batch_bytes(local_geo_, batch_rows_, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false) + batch_r0_extra;
-    const uint64_t scratch_b1 = batch_bytes(local_geo_, batch_rows_, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false);
+    const uint64_t aux_b = batch_rows_ > 0 ? tp_batch_aux_bytes(local_geo_, mtp_) : 0;
+    const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
+                                            /*need_draft_logits=*/false) + aux_b;
+    const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
+                                            /*need_draft_logits=*/false) + aux_b;
     const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() * (uint64_t) slots_ : 0;
-    const uint64_t need0 = cells + slot_fixed + tail_cache + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
-    const uint64_t need1 = cells + slot_fixed + tail_cache + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
+    const uint64_t need0 = cells + slots_fixed + tail_cache + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
+    const uint64_t need1 = cells + slots_fixed + tail_cache + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
 
     if (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1) {
         return {model::Status::Error,
@@ -847,37 +848,16 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
         }
         batch_[r] = std::make_unique<BatchScratch>();
         bk::moe_plan_warm(pack_.geo.n_expert);
-        if (!batch_init(*batch_[r], local_geo_, batch_rows_, verify_rows_, ctx_, slots_, mtp_, er, /*need_lp=*/r == 0,
+        if (!batch_init(*batch_[r], local_geo_, 0, verify_rows_, ctx_, slots_, mtp_, er, /*need_lp=*/r == 0,
                         /*need_draft_screen=*/true, /*need_draft_logits=*/false))
             return false;
-        if (batch_rows_ > 0) {
-            bool bok = true;
-            batch_[r]->keep0_d = (int32_t*) core::device_take(batch_[r]->bufs, sizeof(int32_t), bok);
-            if (bok) cudaMemset(batch_[r]->keep0_d, 0, sizeof(int32_t));
-            if (r == 0 && bok && bk::tp_head_striped(pack_.geo.n_vocab))
-                batch_[0]->r0_logits = (float*) core::device_take(batch_[0]->bufs, (size_t) batch_rows_ * (size_t) head_[0].rows * 4, bok);
-            if (!bok) { er = "out of device memory for tensor-mode batch logits"; return false; }
-        }
+        if (batch_rows_ > 0 && !tp_batch_aux_init(*batch_[r], local_geo_, mtp_, er)) return false;
         return true;
     };
     tp_worker_->run_pair([&] { ok0 = init_rank(0, e0); }, [&] { ok1 = init_rank(1, e1); });
     if (!ok0 || !ok1) {
         err = !ok0 ? e0 : e1;
         return false;
-    }
-    if (batch_rows_ > 0 && tp_link_ != bk::TpLink::P2P) {
-        const size_t hb = (size_t) batch_rows_ * (size_t) head_[1].rows * 4;
-        if (cudaHostAlloc((void**) &batch_[0]->r1_logits_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &batch_[0]->r1_logits_dev0, batch_[0]->r1_logits_host, 0) != cudaSuccess) {
-            err = "cannot map host buffer for tensor-mode batch logits";
-            return false;
-        }
-        bool dp1 = false;
-        tp_worker_->run([&] { dp1 = cudaHostGetDevicePointer((void**) &batch_[0]->r1_logits_dev1, batch_[0]->r1_logits_host, 0) == cudaSuccess; });
-        if (!dp1) {
-            err = "cannot map rank 1 host pointer for tensor-mode batch logits";
-            return false;
-        }
     }
     tp_prompt_ = std::make_unique<TpPromptPath>(*this);
     return tp_prompt_->init(err);
