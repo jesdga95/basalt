@@ -81,7 +81,11 @@ void Session::pipe_loop() {
         until(q.given, seen, /*equal=*/false);
         if (q.quit) return;
         const auto t0 = Clock::now();
-        q.ok = t.first_half(q.token, q.n, q.pos, q.ahead);
+        try {
+            q.ok = t.first_half(q.token, q.n, q.pos, q.ahead);
+        } catch (const std::exception& e) {
+            t.err_ = e.what(), q.ok = false;
+        }
         q.first += ms_between(t0, Clock::now());
         q.ended.store(seen + 1, std::memory_order_release);
         q.ended.notify_all();

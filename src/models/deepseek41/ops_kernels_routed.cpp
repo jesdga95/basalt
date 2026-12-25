@@ -358,7 +358,7 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
     if (sc_->h_early) ask_early(il, T);
     lab.lap(lab::kLaunch, lap);
     if (cpu) join.now();
-    if (sc_->h_early) tier_->warm_start();
+    if (sc_->h_early) tier_->warm_start(card_ & 1);
     lab.lap(lab::kCpu, lap);
     if (lab.every) { int nr = 0; for (int i = 0; i < lk.k; ++i) nr += lk.reading[i]; lab.layer(nr, cpu); }
     if (reading && !tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;   // it left RAM since the window began
@@ -769,7 +769,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // the CPU's share ran while the GPU works; its rows land in their rows
     lab.lap(lab::kLaunch, lap);
     if (cpu) join.now();
-    if (sc_->h_early) tier_->warm_start();   // lab
+    if (sc_->h_early) tier_->warm_start(card_ & 1);   // lab
     lab.lap(lab::kCpu, lap);
     if (lab.every) { int nr = 0; for (int i = 0; i < lk.k; ++i) nr += lk.reading[i]; lab.layer(nr, cpu); }
     if (nan_on() && cpu) nan_host("usual", il, lk, start, row, h_rows_, false);
@@ -900,7 +900,7 @@ void KernelOps::ask_early(int il, int T) {
     static const int most = [] { const char* v = std::getenv("LAB_EARLY_MOST"); return v != nullptr ? std::atoi(v) : 2; }();
     const int to = il + core::ExpertTier::lab_early(), E = g_.n_expert, K = g_.n_used, warm = core::ExpertTier::lab_warm();
     kernels::cpu::ExpertPool* const pool = warm > 0 && tier_->pool() != nullptr && tier_->pool()->groups() > 1 ? tier_->pool() : nullptr;   // both cards' tiers share it
-    if (pool) pool->warm_clear();
+    if (pool) pool->warm_clear(card_ & 1, tier_->cpu_batch_active());
     if (m_.early_gate(il) == nullptr || to >= g_.n_layers) return;
     const int card = m_.card_of(to);
     core::ExpertTier* const tier = m_.shared_tier(card).tier.get();
@@ -921,7 +921,7 @@ void KernelOps::ask_early(int il, int T) {
                 const int32_t e = names[t * kEarlyIds + r];
                 bool twice = false;
                 for (int i = 0; i < r * T + t && !twice; ++i) twice = names[(i % T) * kEarlyIds + i / T] == e;
-                if (e >= 0 && e < E && !twice) m += tier->warm(to - m_.tier_lo(card), e);
+                if (e >= 0 && e < E && !twice) m += tier->warm(to - m_.tier_lo(card), e, card_ & 1);
             }
         for (int i = 0; i < n; ++i) names[i] = kIdPending;
         return;
@@ -962,7 +962,7 @@ void KernelOps::ask_early(int il, int T) {
         const int e = (int) (std::max_element(near, near + E) - near);
         if (near[e] < -0.05f) break;
         near[e] = -1e9f;
-        m += tier->warm(tl, e);
+        m += tier->warm(tl, e, card_ & 1);
     }
 }
 
@@ -1594,7 +1594,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // the CPU's share ran while the GPU works; its rows land in the router index's row
     lab.lap(lab::kLaunch, lap);
     if (cpu) join.now();
-    if (sc_->h_early) tier_->warm_start();   // lab
+    if (sc_->h_early) tier_->warm_start(card_ & 1);   // lab
     lab.lap(lab::kCpu, lap);
     if (lab.every) { int nr = 0; for (int i = 0; i < lk.k; ++i) nr += lk.reading[i]; lab.layer(nr, cpu); }
     if (reading) {

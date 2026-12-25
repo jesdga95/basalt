@@ -146,9 +146,10 @@ public:
     /// workers, until the next batch. warm_clear empties the list, warm_expert adds each group's rows of an expert's blob
     /// (its gate and up rows, then its down rows: the way a batch reads them), warm_start runs the list (again after a
     /// batch: on from where it stopped), warm_stop ends the work. One thread drives them, the one that runs the batches.
-    void warm_clear();
-    void warm_expert(const NativeFmt& f, const uint8_t* blob);
-    void warm_start();
+    /// lab: two threads that both run batches (LAB_PIPE) have a list each (`list` 0 or 1): while the other one's batch is at work, a list is neither emptied nor run, and that layer goes without.
+    void warm_clear(int list = 0, bool mine = false);   ///< `mine`: the batch at work is this driver's own (it holds the gate)
+    void warm_expert(const NativeFmt& f, const uint8_t* blob, int list = 0);
+    void warm_start(int list = 0);
     void warm_stop() { idle_stop(); }
     /// Rows [lo, hi) of `rows` that group g of `groups` takes.
     static void group_rows(int g, int groups, int rows, int& lo, int& hi) {
@@ -171,6 +172,7 @@ public:
     /// overlaps a batch; it must not write anything a batch reads.
     using IdleFn = void (*)(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     void idle_start(IdleFn fn, void* ctx, int jobs = 0);
+    void idle_start_locked(IdleFn fn, void* ctx, int jobs);   // the caller holds the gate
     void idle_stop();
     /// Wait for all the submitted idle jobs for ctx. False if they were preempted or never published.
     /// Use only for bounded jobs that finish without a stop signal. A false result still drains claimed jobs.
@@ -349,8 +351,12 @@ private:
         const uint8_t* p;
         uint32_t n;
     };
-    std::vector<WarmSpan> warm_[kMaxGroups];
-    std::atomic<int> warm_next_[kMaxGroups] = {};
+    struct WarmList {
+        ExpertPool* pool = nullptr;
+        bool skip = true;   // its owner's word: not to be filled or run until it could be emptied
+        std::vector<WarmSpan> spans[kMaxGroups];
+        std::atomic<int> next[kMaxGroups] = {};
+    } warm_[2];
     mutable std::atomic<uint64_t> warm_sink_{0};
     static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;

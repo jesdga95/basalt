@@ -390,13 +390,14 @@ public:
         static const int n = [] { const char* v = std::getenv("LAB_WARM"); return v != nullptr ? std::atoi(v) : 0; }();
         return n;
     }
-    bool warm(int layer, int expert) {
+    bool warm(int layer, int expert, int list = 0) {
         if (res_[(size_t) layer * n_expert_ + expert] >= 0 || !pinned(layer, expert)) return false;
-        pool_->warm_expert(fmt_[(size_t) layer], blob_of(layer, expert));
+        pool_->warm_expert(fmt_[(size_t) layer], blob_of(layer, expert), list);
         return true;
     }
-    void warm_start() {
-        if (lab_warm() > 0 && pool_ && pool_->groups() > 1) pool_->warm_start();
+    bool cpu_batch_active() const { return cpu_batch_active_; }   ///< a batch of this store is at work: started, not finished
+    void warm_start(int list = 0) {   ///< `list`: the card's: the halves of a token on both cards each have their own (LAB_PIPE)
+        if (lab_warm() > 0 && pool_ && pool_->groups() > 1) pool_->warm_start(list);
     }
     bool at_hand(int layer, int expert) const { return res_[(size_t) layer * n_expert_ + expert] >= 0 || pinned(layer, expert); }
     void learn(int layer, const int32_t* wants, int n, const int32_t* ids, int k);

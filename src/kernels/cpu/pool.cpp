@@ -550,6 +550,11 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     // A native batch holds the gate until its last job completes. Drain a previous idle
     // batch too, before switching to the new callback and publishing the epoch.
     batch_gate_.acquire();
+    idle_start_locked(fn, ctx, jobs);
+    batch_gate_.release();
+}
+
+void ExpertPool::idle_start_locked(IdleFn fn, void* ctx, int jobs) {
     idle_stop();
     idle_fn_ = fn;
     idle_ctx_ = ctx;
@@ -558,7 +563,6 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     njobs_ = jobs > 0 ? jobs : active_.load(std::memory_order_relaxed);
     begin_batch(njobs_);   // the host does not drain it
     idle_live_ = true;
-    batch_gate_.release();
 }
 
 bool ExpertPool::idle_finish(const void* ctx) {
