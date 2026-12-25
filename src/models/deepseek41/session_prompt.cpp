@@ -44,18 +44,20 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
-                if (r.n_tokens < step_tail) {
+                // the CPU share makes a short chunk cheap enough to pay for the lending from fewer tokens
+                const auto windows = [&]() -> model::Result {
+                    if (step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return {};
+                    in_prompt_ = false;
+                    return {model::Status::Error, err};
+                };
+                if (r.n_tokens < (m_.cpu_share() ? kStepTailTokens : step_tail)) {
                     if (short_prompt_) {
                         short_prompt_ = false;
                         if (!r.more) in_prompt_ = false;
                     } else {
                         close_prompt_path(/*reset_prompt=*/!r.more);
                     }
-                    if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
-                        in_prompt_ = false;
-                        return {model::Status::Error, err};
-                    }
-                    return {};
+                    return windows();
                 }
                 err.clear();
                 short_prompt_ = false;
@@ -63,7 +65,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 if (!make_prefill_fit(plan_tokens, err)) {
                     err.clear();
                     lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    if (!make_prefill_fit(plan_tokens, err)) {
+                        if (r.n_tokens >= step_tail) return prompt_no_room(err);
+                        err.clear();
+                        close_prompt_path(/*reset_prompt=*/!r.more);   // gives the lent memory back first
+                        return windows();
+                    }
                 }
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
@@ -366,6 +373,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         if (!e.empty()) err = e;
         if (retained) return false;
     }
+    cudaGetLastError();   // decode windows may follow on this thread
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
 }

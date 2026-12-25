@@ -177,8 +177,10 @@ modes it runs.
   on the CPU (`prefillp::stq_cpu_take`): the pool computes them while the card copies and computes the others. For
   the same experts on the card, row counts and the worker count decide, not timings. The rule's constant fits 16 workers beside
   a PCIe 4 x16 card.
-- Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
-  lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
+- When the short-prompt workspace does not fit beside the expert tier (a long context), a prompt under 48 tokens runs through
+  decode windows without lending the tier; a longer one borrows the tier's memory and is read as a chunk. With STQ or EXL3
+  experts in the pack the limit is 128, except where the CPU shares the experts (the item above). The last tail of a long
+  read that closed for other slots' windows also runs as windows: under 48 tokens, or under 128 with STQ or EXL3 experts.
 - Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache: a prompt goes
   through them once, and their copies in the cache would only cost CPU time and free RAM. Below the read-ahead threshold a
   layer's reads all start as soon as its routing is known.

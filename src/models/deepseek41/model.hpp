@@ -176,6 +176,11 @@ public:
     int cards() const { return cut_ > 0 ? 2 : 1; }
     /// True only on a single-GPU non-split, non-peer run.
     bool single_gpu() const { return cut_ == 0 && gpus_.mode == program::GpuMode::One && gpus_.cards.size() <= 1; }
+    /// Whether the CPU computes a short prompt chunk's experts of few rows: one card, every expert STQ or EXL3.
+    bool cpu_share() const {
+        const auto* tier = shared_tier_[0].tier.get();
+        return tier && !tier->peer() && cards() == 1 && prompt_host_.act_pinned;
+    }
     /// The card that runs layer `l` and owns its caches (0 with one card).
     int card_of(int l) const { return cut_ > 0 && l >= cut_ ? 1 : 0; }
     /// The CUDA device card `card` runs on (the main device with one card, and with --diag-gpu-same for both).

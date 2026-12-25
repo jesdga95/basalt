@@ -118,8 +118,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     }
     Share share;
     std::vector<uint8_t> taken((size_t) NE, 0);   // the CPU's experts
-    const bool cpu_share = tier_ && !sp && !tier_->peer() && m_.cards() == 1 && m_.prompt_host().act_pinned &&
-                           (int64_t) T * K < prefillp::kAheadPairs;
+    const bool cpu_share = !sp && m_.cpu_share() && (int64_t) T * K < prefillp::kAheadPairs;
     if (cpu_share && !plan_share_stq(il, T, x, by, taken, share, err)) return false;
     struct ActiveExp {
         int e = 0;
