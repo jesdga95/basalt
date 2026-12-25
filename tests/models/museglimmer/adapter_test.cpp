@@ -135,7 +135,8 @@ int main(int argc, char** argv) {
             add_t(b + "ffn_down.input_scale", kTypeF32, 4);
         }
 
-        const mg::LayerSlab slab = mg::make_layer_slab(g);
+        mg::LayerSlab slab;
+        check(mg::make_layer_slab(p, 0, slab), "all-NVFP4 layer builds a device slab");
         const std::vector<uint64_t> packed_layers = mg::packed_layer_weight_bytes(p);
         check(packed_layers.size() == (size_t) g.n_layers, "packed_layer_weight_bytes has one entry per layer");
         const uint64_t unpacked_proj = core::cuda_malloc_bytes(b_qgkv) + core::cuda_malloc_bytes(b_o) +
@@ -145,7 +146,8 @@ int main(int argc, char** argv) {
         check(packed_proj < unpacked_proj, "a packed layer slab saves cudaMalloc rounding over five separate matrices");
         const uint64_t layer_misc = 7 * core::cuda_malloc_bytes(4) + 4 * core::cuda_malloc_bytes((uint64_t) E * 4);
         for (int l = 0; l < g.n_layers; ++l) {
-            check(mg::layer_nvfp4_packable(p, l), "all-NVFP4 layer is packable");
+            mg::LayerSlab lslab;
+            check(mg::make_layer_slab(p, l, lslab) && lslab.slab_bytes == slab.slab_bytes, "all-NVFP4 layer is packable");
             check(packed_layers[(size_t) l] == packed_proj + layer_misc, "packed layer bytes match slab plus scales and norms");
         }
 
@@ -239,10 +241,11 @@ int main(int argc, char** argv) {
         check(!vram_failed.map_embd_host && vram_failed.host_embedding == 0 && vram_failed.gpu_weights == all_weights,
               "failed gpu_mem_info query (vram_known=false) does not spill token_embd to host");
 
-        // mixed STQ layer falls back to unpacked per-tensor accounting; MXFP8 pack disables NVFP4 slab/host placement
+        // malformed STQ tensor (wrong section/size) falls back to unpacked per-tensor accounting
         p.tensors["blk.0.ffn_gate.weight"].type = kTypeStqMin;
-        check(!mg::layer_nvfp4_packable(p, 0) && mg::layer_nvfp4_packable(p, 1),
-              "layer with STQ projection is not NVFP4-slab-packable");
+        mg::LayerSlab bad_slab;
+        check(!mg::make_layer_slab(p, 0, bad_slab) && mg::make_layer_slab(p, 1, bad_slab),
+              "malformed STQ tensor (section != stq / mismatched size) refuses slab packing");
         check(mg::packed_layer_weight_bytes(p)[0] == unpacked_proj + layer_misc,
               "non-packable layer falls back to per-tensor cudaMalloc accounting");
 
@@ -255,8 +258,57 @@ int main(int argc, char** argv) {
         p.tensors["blk.1.attn_output.weight"].type = kTypeStqMin;
         check(!mg::mlp_formats_mixed(p), "an STQ attention projection does not mix the MLP");
 
+        // valid STQ and mixed NVFP4+STQ layers (W16 and W18 rates) pack into per-layer 4 KiB-aligned slabs
+        auto set_stq = [&](const std::string& name, int type_id, int64_t rows, int64_t K) {
+            int rate_n = 0;
+            check(mg::stq_pair_type(type_id, rate_n), "valid STQ type id");
+            auto& t = p.tensors[name];
+            t.type = type_id;
+            t.section = "stq";
+            t.rate_n = rate_n;
+            t.bytes = mg::stq_pair_blob_bytes(rows, K, rate_n);
+            return t.bytes;
+        };
+        // Layer 0: NVFP4 attention + W16 STQ MLP (rate n=48 -> 3.00 bpw, type 204)
+        const uint64_t l0_gate = set_stq("blk.0.ffn_gate.weight", 204, g.n_ff, E);
+        const uint64_t l0_up   = set_stq("blk.0.ffn_up.weight",   204, g.n_ff, E);
+        const uint64_t l0_down = set_stq("blk.0.ffn_down.weight", 204, E, g.n_ff);
+        mg::LayerSlab mix_slab;
+        check(mg::make_layer_slab(p, 0, mix_slab), "mixed NVFP4 attention + STQ MLP layer is slab-packable");
+        check((mix_slab.off_o & 4095) == 0 && (mix_slab.off_gate & 4095) == 0 && (mix_slab.off_up & 4095) == 0 &&
+                  (mix_slab.off_down & 4095) == 0 && (mix_slab.slab_bytes & 4095) == 0,
+              "mixed STQ layer slab offsets and size are 4 KiB aligned");
+        check(mix_slab.off_o >= b_qgkv && mix_slab.off_gate - mix_slab.off_o >= b_o &&
+                  mix_slab.off_up - mix_slab.off_gate >= l0_gate && mix_slab.off_down - mix_slab.off_up >= l0_up &&
+                  mix_slab.slab_bytes - mix_slab.off_down >= l0_down,
+              "mixed STQ layer slab regions do not overlap");
+        const uint64_t l0_unpacked = core::cuda_malloc_bytes(b_qgkv) + core::cuda_malloc_bytes(b_o) +
+                                     core::cuda_malloc_bytes(l0_gate) + core::cuda_malloc_bytes(l0_up) +
+                                     core::cuda_malloc_bytes(l0_down);
+        check(core::cuda_malloc_bytes(mix_slab.slab_bytes) < l0_unpacked,
+              "mixed STQ layer slab saves 2 MiB cudaMalloc rounding");
+        check(mg::packed_layer_weight_bytes(p)[0] == core::cuda_malloc_bytes(mix_slab.slab_bytes) + layer_misc,
+              "packed_layer_weight_bytes uses packed slab for mixed STQ layer");
+
+        // Layer 1: all-STQ with mixed W16 (n=48, type 204) and W18 (n=56, type 223) rates
+        const uint64_t l1_qgkv = set_stq("blk.1.attn_qgkv.weight",   223, 2 * qd + 2 * kd, E);
+        const uint64_t l1_o    = set_stq("blk.1.attn_output.weight", 223, E, qd);
+        const uint64_t l1_gate = set_stq("blk.1.ffn_gate.weight",    204, g.n_ff, E);
+        const uint64_t l1_up   = set_stq("blk.1.ffn_up.weight",      204, g.n_ff, E);
+        const uint64_t l1_down = set_stq("blk.1.ffn_down.weight",    204, E, g.n_ff);
+        mg::LayerSlab stq_slab;
+        check(mg::make_layer_slab(p, 1, stq_slab), "all-STQ W16/W18 layer is slab-packable");
+        const uint64_t l1_unpacked = core::cuda_malloc_bytes(l1_qgkv) + core::cuda_malloc_bytes(l1_o) +
+                                     core::cuda_malloc_bytes(l1_gate) + core::cuda_malloc_bytes(l1_up) +
+                                     core::cuda_malloc_bytes(l1_down);
+        check(core::cuda_malloc_bytes(stq_slab.slab_bytes) < l1_unpacked,
+              "all-STQ layer slab saves 2 MiB cudaMalloc rounding");
+        check(mg::packed_layer_weight_bytes(p)[1] == core::cuda_malloc_bytes(stq_slab.slab_bytes) + layer_misc,
+              "packed_layer_weight_bytes uses packed slab for all-STQ layer");
+
         p.mx8 = true;
-        check(!mg::layer_nvfp4_packable(p, 1), "MXFP8 pack does not use NVFP4 layer slabs");
+        mg::LayerSlab mx_slab;
+        check(!mg::make_layer_slab(p, 1, mx_slab), "MXFP8 pack does not use NVFP4/STQ layer slabs");
         const mg::SingleCardPlacement mx8_tight =
             mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, 1, true, te_bytes * 4);
         check(!mx8_tight.map_embd_host && mx8_tight.host_embedding == 0,
