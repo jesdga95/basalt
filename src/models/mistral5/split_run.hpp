@@ -6,6 +6,7 @@
 #pragma once
 
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/split_graph.hpp"
 
 #include <cuda_runtime.h>
 

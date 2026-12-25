@@ -45,6 +45,11 @@ std::vector<int> split_prompt_card_order(int cards) {
 
 bool split_prompt_peer_copy(int src_dev, int dst_dev, bool same) { return !same && src_dev != dst_dev; }
 
+uint64_t split_hop_bytes(int rows, int n_embd, SplitHopTransport transport) {
+    if (transport == SplitHopTransport::kLegacyMapped) return 0;
+    return 4 * split_handoff_streams_bytes(rows, n_embd);
+}
+
 SplitShared::~SplitShared() {
     if (!cards.empty()) sync();
     for (Card& cd : cards) {

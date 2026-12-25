@@ -44,13 +44,117 @@ double rel_l1(const std::vector<float>& a, const std::vector<float>& b) {
     return d / (m > 1e-30 ? m : 1e-30);
 }
 
+int test_copy_peer_parity_and_bench(bool bench) {
+    constexpr int kStreams = 3;
+    constexpr int kEmbd = 5120;
+    const int row_cases[] = {16, 352};
+
+    int prev_dev = 0;
+    check(cudaGetDevice(&prev_dev), "copy_peer get device");
+    int ndev = 0;
+    check(cudaGetDeviceCount(&ndev), "copy_peer device count");
+
+    int src_dev = prev_dev;
+    int dst_dev = prev_dev;
+    bool peer_active = false;
+    for (int a = 0; a < ndev && !peer_active; ++a) {
+        for (int b = 0; b < ndev && !peer_active; ++b) {
+            if (a == b) continue;
+            int can = 0;
+            if (cudaDeviceCanAccessPeer(&can, a, b) == cudaSuccess && can) {
+                if (cudaSetDevice(a) == cudaSuccess) {
+                    const cudaError_t pe = cudaDeviceEnablePeerAccess(b, 0);
+                    if (pe == cudaSuccess || pe == cudaErrorPeerAccessAlreadyEnabled) {
+                        if (pe == cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+                        src_dev = a;
+                        dst_dev = b;
+                        peer_active = true;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+            }
+        }
+    }
+
+    check(cudaSetDevice(src_dev), "copy_peer set src_dev");
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "copy_peer stream");
+
+    int wrong = 0;
+    for (int rows : row_cases) {
+        const int64_t n = (int64_t) rows * kStreams * kEmbd;
+        const size_t bytes = (size_t) n * sizeof(float);
+        std::vector<float> h_src((size_t) n), h_got((size_t) n);
+        for (size_t i = 0; i < (size_t) n; ++i) {
+            const uint32_t bits = (uint32_t) (i * 2654435761u ^ (uint32_t) rows * 97u);
+            h_src[i] = (float) ((int32_t) (bits & 0xffffu) - 32768) * 0.0078125f;
+        }
+
+        float* d_src = nullptr;
+        float* d_dst = nullptr;
+        check(cudaSetDevice(src_dev), "copy_peer set src");
+        check(cudaMalloc(&d_src, bytes), "copy_peer malloc src");
+        check(cudaMemcpy(d_src, h_src.data(), bytes, cudaMemcpyHostToDevice), "copy_peer h2d src");
+        check(cudaStreamSynchronize(nullptr), "copy_peer sync src h2d");
+
+        check(cudaSetDevice(dst_dev), "copy_peer set dst");
+        check(cudaMalloc(&d_dst, bytes), "copy_peer malloc dst");
+        check(cudaMemset(d_dst, 0x5a, bytes), "copy_peer memset dst");
+        check(cudaStreamSynchronize(nullptr), "copy_peer sync dst memset");
+
+        check(cudaSetDevice(src_dev), "copy_peer set src launch");
+        basalt::kernels::copy_peer(d_dst, d_src, n, (void*) stream);
+        check(cudaStreamSynchronize(stream), "copy_peer sync");
+
+        check(cudaSetDevice(dst_dev), "copy_peer set dst d2h");
+        check(cudaMemcpy(h_got.data(), d_dst, bytes, cudaMemcpyDeviceToHost), "copy_peer d2h dst");
+        if (std::memcmp(h_got.data(), h_src.data(), bytes) != 0) ++wrong;
+
+        if (bench) {
+            check(cudaSetDevice(src_dev), "copy_peer set src bench");
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            check(cudaEventCreate(&e0), "copy_peer e0");
+            check(cudaEventCreate(&e1), "copy_peer e1");
+            for (int w = 0; w < 20; ++w) basalt::kernels::copy_peer(d_dst, d_src, n, (void*) stream);
+            const int reps = 200;
+            check(cudaEventRecord(e0, stream), "copy_peer rec0");
+            for (int r = 0; r < reps; ++r) basalt::kernels::copy_peer(d_dst, d_src, n, (void*) stream);
+            check(cudaEventRecord(e1, stream), "copy_peer rec1");
+            check(cudaEventSynchronize(e1), "copy_peer bench sync");
+            float ms = 0.0f;
+            check(cudaEventElapsedTime(&ms, e0, e1), "copy_peer elapsed");
+            const double us = 1e3 * (double) ms / (double) reps;
+            const double gbps = (double) bytes / (us * 1e3);
+            std::printf("  copy_peer %dx%dx%d (%s %d->%d): %.2f us/call (%.1f GB/s)\n",
+                        rows, kStreams, kEmbd, peer_active ? "peer" : "device", src_dev, dst_dev, us, gbps);
+            check(cudaEventDestroy(e0), "copy_peer destroy e0");
+            check(cudaEventDestroy(e1), "copy_peer destroy e1");
+        }
+
+        check(cudaSetDevice(dst_dev), "copy_peer free dst dev");
+        check(cudaFree(d_dst), "copy_peer free dst");
+        check(cudaSetDevice(src_dev), "copy_peer free src dev");
+        check(cudaFree(d_src), "copy_peer free src");
+    }
+
+    check(cudaSetDevice(src_dev), "copy_peer destroy stream dev");
+    check(cudaStreamDestroy(stream), "copy_peer destroy stream");
+    check(cudaSetDevice(prev_dev), "copy_peer restore dev");
+    std::printf("  %-44s %s (%d wrong)\n", "copy_peer parity",
+                wrong ? "*** FAIL ***" : "bitwise", wrong);
+    return wrong ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool selftest = false;
+    bool bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
-        else { std::fprintf(stderr, "usage: elementwise_parity [--selftest]\n"); return 2; }
+        else if (std::string(argv[i]) == "--bench") bench = true;
+        else { std::fprintf(stderr, "usage: elementwise_parity [--selftest] [--bench]\n"); return 2; }
     }
     int bad = 0;
     const int64_t H_V = 48;
@@ -821,6 +925,8 @@ int main(int argc, char** argv) {
                     wrong ? "*** FAIL ***" : "bitwise + signal", wrong);
         if (wrong) ++bad;
     }
+
+    bad += test_copy_peer_parity_and_bench(bench);
 
     std::printf("\nelementwise: %d failures\n", bad);
     if (bad) return 1;
