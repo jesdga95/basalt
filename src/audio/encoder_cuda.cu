@@ -22,19 +22,20 @@ namespace {
 constexpr size_t kAlign = 256;
 constexpr size_t kBlasWorkspace = 16u << 20;
 
-size_t up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
+size_t align_up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 
-uint16_t f32_to_bf16(float f) {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, 4);
-    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+uint16_t f32_to_bf16(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, 4);
+    return (uint16_t) ((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
 // conv 1's [32 outputs][128 inputs][9 taps] weights into the kernel's [9 taps][128 inputs][32 outputs]
 void conv1_by_tap(const float* src, float* dst) {
-    for (int co = 0; co < 32; ++co)
-        for (int ci = 0; ci < 128; ++ci)
-            for (int k = 0; k < 9; ++k) dst[((size_t) k * 128 + ci) * 32 + co] = src[((size_t) co * 128 + ci) * 9 + k];
+    for (int out_ch = 0; out_ch < 32; ++out_ch)
+        for (int in_ch = 0; in_ch < 128; ++in_ch)
+            for (int tap = 0; tap < 9; ++tap)
+                dst[((size_t) tap * 128 + in_ch) * 32 + out_ch] = src[((size_t) out_ch * 128 + in_ch) * 9 + tap];
 }
 
 struct StreamSyncOnFail {
@@ -46,13 +47,13 @@ struct StreamSyncOnFail {
 }  // namespace
 
 struct CudaAudioEncoder::Impl {
-    struct LayerOff {
-        size_t ff1_pre, ff1_post, attn_pre, attn_post, pds, conv_pre, conv_dw, conv_norm, ff2_pre, ff2_post, ln_out;
-        size_t ff1_up, ff1_down, wqkv, wo, wk_rel, conv_pw1, conv_pw2, ff2_up, ff2_down;
+    struct LayerOffsets {
+        size_t ff1_pre, ff1_post, attn_pre, attn_post, per_dim_scale, conv_pre, conv_dw, conv_norm, ff2_pre, ff2_post, out_norm;
+        size_t ff1_up, ff1_down, qkv, attn_out, rel_key, conv_pw1, conv_pw2, ff2_up, ff2_down;
     };
     struct Layer {
-        float *ff1_pre, *ff1_post, *attn_pre, *attn_post, *pds, *conv_pre, *conv_dw, *conv_norm, *ff2_pre, *ff2_post, *ln_out;
-        __nv_bfloat16 *ff1_up, *ff1_down, *wqkv, *wo, *wk_rel, *conv_pw1, *conv_pw2, *ff2_up, *ff2_down;
+        float *ff1_pre, *ff1_post, *attn_pre, *attn_post, *per_dim_scale, *conv_pre, *conv_dw, *conv_norm, *ff2_pre, *ff2_post, *out_norm;
+        __nv_bfloat16 *ff1_up, *ff1_down, *qkv, *attn_out, *rel_key, *conv_pw1, *conv_pw2, *ff2_up, *ff2_down;
     };
     struct LayerClamps {
         ClampRange ff1_up_in, ff1_up_out, ff1_down_in, ff1_down_out;
@@ -62,15 +63,16 @@ struct CudaAudioEncoder::Impl {
     };
 
     AudioHparams hp{};
-    int E = 0, F = 0, H = 0, D = 0, K = 0, R = 0, O = 0, P = 0;
-    int max_f = 0, max_t = 0;
+    int embd = 0, ffn = 0, heads = 0, head_dim = 0, conv_kernel = 0, context_left = 0, out_dims = 0, proj = 0;
+    int max_frames = 0, max_tokens = 0;
 
     // Host weight image (global weights + 12 layers streamed through 2 device slots)
     uint8_t* image = nullptr;
-    size_t wbytes = 0, o_layers = 0, layer_bytes = 0;
+    size_t weight_bytes = 0, off_layers = 0, layer_bytes = 0;
     bool image_pinned = false;
-    size_t o_c0w = 0, o_c0n = 0, o_c1w = 0, o_c1n = 0, o_inp = 0, o_outw = 0, o_outb = 0, o_mm = 0, o_pos = 0;
-    std::vector<LayerOff> LO;
+    size_t off_conv0_weight = 0, off_conv0_norm = 0, off_conv1_weight = 0, off_conv1_norm = 0;
+    size_t off_input_proj = 0, off_output_weight = 0, off_output_bias = 0, off_embed_proj = 0, off_pos_emb = 0;
+    std::vector<LayerOffsets> layer_offsets;
     std::vector<LayerClamps> clamps;
 
     // Device handles & arena pointers
@@ -78,15 +80,15 @@ struct CudaAudioEncoder::Impl {
     cudaStream_t stream = nullptr, copy_stream = nullptr;
     cudaEvent_t copied[2] = {}, done[2] = {};
     cublasHandle_t blas = nullptr;
-    void* own = nullptr;
+    void* owned_arena = nullptr;
     uint8_t* arena = nullptr;
 
-    float *c0w = nullptr, *c0n = nullptr, *c1w = nullptr, *c1n = nullptr, *outb = nullptr;
-    __nv_bfloat16 *winp = nullptr, *wout = nullptr, *wmm = nullptr, *pos_emb = nullptr;
-    Layer L[2] = {};
+    float *conv0_weight = nullptr, *conv0_norm = nullptr, *conv1_weight = nullptr, *conv1_norm = nullptr, *output_bias = nullptr;
+    __nv_bfloat16 *input_proj = nullptr, *output_weight = nullptr, *embed_proj = nullptr, *pos_emb = nullptr;
+    Layer layers[2] = {};
 
     // Work buffers inside arena
-    float *d_mel = nullptr, *d_c0 = nullptr, *d_x = nullptr, *d_g = nullptr, *d_rel = nullptr, *d_glu = nullptr, *d_out = nullptr;
+    float *d_mel = nullptr, *d_conv0 = nullptr, *d_hidden = nullptr, *d_linear = nullptr, *d_rel = nullptr, *d_glu = nullptr, *d_out = nullptr;
     __nv_bfloat16* d_act = nullptr;
 
     std::string err;
@@ -101,7 +103,7 @@ struct CudaAudioEncoder::Impl {
         else std::free(image);
         image = nullptr;
         image_pinned = false;
-        wbytes = 0;
+        weight_bytes = 0;
     }
 
     void detach() {
@@ -111,15 +113,15 @@ struct CudaAudioEncoder::Impl {
             if (copy_stream) (void) cudaStreamSynchronize(copy_stream);
         }
         arena = nullptr;
-        max_f = 0;
-        max_t = 0;
+        max_frames = 0;
+        max_tokens = 0;
     }
 
     void destroy() {
         detach();
         if (device >= 0) {
             const basalt::core::OnDevice od(device);
-            if (own) { (void) cudaFree(own); own = nullptr; }
+            if (owned_arena) { (void) cudaFree(owned_arena); owned_arena = nullptr; }
             for (int i = 0; i < 2; ++i) {
                 if (copied[i]) { (void) cudaEventDestroy(copied[i]); copied[i] = nullptr; }
                 if (done[i]) { (void) cudaEventDestroy(done[i]); done[i] = nullptr; }
@@ -133,320 +135,325 @@ struct CudaAudioEncoder::Impl {
     }
 
     size_t dev_weights() const {
-        return o_layers + (size_t) std::min(hp.layers, 2) * layer_bytes;
+        return off_layers + (size_t) std::min(hp.layers, 2) * layer_bytes;
     }
 
     struct Work {
-        size_t mel, c0, x, g, rel, glu, act, out, blas;
-        size_t total() const { return mel + c0 + x + g + rel + glu + act + out + blas; }
+        size_t mel, conv0, hidden, linear, rel, glu, act, out, blas;
+        size_t total() const { return mel + conv0 + hidden + linear + rel + glu + act + out + blas; }
     };
 
-    Work work(int mf) const {
-        const size_t F0 = (size_t) mf;
+    Work work(int frames) const {
+        const size_t F0 = (size_t) frames;
         const size_t F1 = (F0 + 1) / 2;
         const size_t T = (F1 + 1) / 2;
-        const size_t gcols = (size_t) std::max({3 * E, F, O});
-        const size_t acols = (size_t) std::max({E, F, O});
+        const size_t linear_cols = (size_t) std::max({3 * embd, ffn, out_dims});
+        const size_t act_cols = (size_t) std::max({embd, ffn, out_dims});
         return {
-            up(F0 * (size_t) hp.n_mel * 4),
-            up(F1 * 64 * 128 * 4),
-            up(T * (size_t) E * 4),
-            up(T * gcols * 4),
-            up((size_t) R * (size_t) E * 4),
-            up(T * (size_t) E * 4),
-            up(T * acols * 2),
-            up(T * (size_t) P * 4),
+            align_up(F0 * (size_t) hp.n_mel * 4),
+            align_up(F1 * 64 * 128 * 4),
+            align_up(T * (size_t) embd * 4),
+            align_up(T * linear_cols * 4),
+            align_up((size_t) context_left * (size_t) embd * 4),
+            align_up(T * (size_t) embd * 4),
+            align_up(T * act_cols * 2),
+            align_up(T * (size_t) proj * 4),
             kBlasWorkspace,
         };
     }
 
-    size_t arena_bytes(int mf) const {
-        return mf > 0 && wbytes > 0 ? dev_weights() + work(mf).total() : 0;
+    size_t arena_bytes(int frames) const {
+        return frames > 0 && weight_bytes > 0 ? dev_weights() + work(frames).total() : 0;
     }
 
-    bool stage(const AudioProjector& ap, bool pinned, std::string& e) {
+    bool stage(const AudioProjector& ap, bool pinned, std::string& error) {
         release_image();
         hp = ap.hp();
         if (hp.embd != 1024 || hp.heads != 8 || hp.ffn != 4096 || hp.out_dims != 1536 || hp.n_mel != 128 ||
             hp.conv_ch[0] != 128 || hp.conv_ch[1] != 32 || hp.conv_kernel != 5 || hp.context_left < 1 ||
             hp.context_left > 16 || hp.context_right != 0 || hp.layers < 1 || hp.proj < 1) {
-            e = "unsupported Gemma 4 audio tower geometry";
+            error = "unsupported Gemma 4 audio tower geometry";
             return false;
         }
-        E = hp.embd; F = hp.ffn; H = hp.heads; D = E / H; K = hp.conv_kernel;
-        R = hp.context_left; O = hp.out_dims; P = hp.proj;
+        embd = hp.embd; ffn = hp.ffn; heads = hp.heads; head_dim = embd / heads; conv_kernel = hp.conv_kernel;
+        context_left = hp.context_left; out_dims = hp.out_dims; proj = hp.proj;
 
         size_t cur = 0;
-        auto take = [&](size_t bytes) { const size_t o = cur; cur += up(bytes); return o; };
-        o_c0w = take((size_t) 128 * 1 * 9 * 4);
-        o_c0n = take((size_t) 128 * 4);
-        o_c1w = take((size_t) 32 * 128 * 9 * 4);
-        o_c1n = take((size_t) 32 * 4);
-        o_inp = take((size_t) E * E * 2);
-        o_outw = take((size_t) O * E * 2);
-        o_outb = take((size_t) O * 4);
-        o_mm = take((size_t) P * O * 2);
-        o_pos = take((size_t) R * E * 2);
-        o_layers = cur;
+        auto take = [&](size_t bytes) { const size_t o = cur; cur += align_up(bytes); return o; };
+        off_conv0_weight = take((size_t) 128 * 1 * 9 * 4);
+        off_conv0_norm = take((size_t) 128 * 4);
+        off_conv1_weight = take((size_t) 32 * 128 * 9 * 4);
+        off_conv1_norm = take((size_t) 32 * 4);
+        off_input_proj = take((size_t) embd * embd * 2);
+        off_output_weight = take((size_t) out_dims * embd * 2);
+        off_output_bias = take((size_t) out_dims * 4);
+        off_embed_proj = take((size_t) proj * out_dims * 2);
+        off_pos_emb = take((size_t) context_left * embd * 2);
+        off_layers = cur;
 
-        LO.assign(hp.layers, {});
-        for (LayerOff& y : LO) {
-            y.ff1_pre = take((size_t) E * 4);
-            y.ff1_post = take((size_t) E * 4);
-            y.attn_pre = take((size_t) E * 4);
-            y.attn_post = take((size_t) E * 4);
-            y.pds = take((size_t) D * 4);
-            y.conv_pre = take((size_t) E * 4);
-            y.conv_dw = take((size_t) E * K * 4);
-            y.conv_norm = take((size_t) E * 4);
-            y.ff2_pre = take((size_t) E * 4);
-            y.ff2_post = take((size_t) E * 4);
-            y.ln_out = take((size_t) E * 4);
-            y.ff1_up = take((size_t) F * E * 2);
-            y.ff1_down = take((size_t) E * F * 2);
-            y.wqkv = take((size_t) 3 * E * E * 2);
-            y.wo = take((size_t) E * E * 2);
-            y.wk_rel = take((size_t) E * E * 2);
-            y.conv_pw1 = take((size_t) 2 * E * E * 2);
-            y.conv_pw2 = take((size_t) E * E * 2);
-            y.ff2_up = take((size_t) F * E * 2);
-            y.ff2_down = take((size_t) E * F * 2);
+        layer_offsets.assign(hp.layers, {});
+        for (LayerOffsets& offsets : layer_offsets) {
+            offsets.ff1_pre = take((size_t) embd * 4);
+            offsets.ff1_post = take((size_t) embd * 4);
+            offsets.attn_pre = take((size_t) embd * 4);
+            offsets.attn_post = take((size_t) embd * 4);
+            offsets.per_dim_scale = take((size_t) head_dim * 4);
+            offsets.conv_pre = take((size_t) embd * 4);
+            offsets.conv_dw = take((size_t) embd * conv_kernel * 4);
+            offsets.conv_norm = take((size_t) embd * 4);
+            offsets.ff2_pre = take((size_t) embd * 4);
+            offsets.ff2_post = take((size_t) embd * 4);
+            offsets.out_norm = take((size_t) embd * 4);
+            offsets.ff1_up = take((size_t) ffn * embd * 2);
+            offsets.ff1_down = take((size_t) embd * ffn * 2);
+            offsets.qkv = take((size_t) 3 * embd * embd * 2);
+            offsets.attn_out = take((size_t) embd * embd * 2);
+            offsets.rel_key = take((size_t) embd * embd * 2);
+            offsets.conv_pw1 = take((size_t) 2 * embd * embd * 2);
+            offsets.conv_pw2 = take((size_t) embd * embd * 2);
+            offsets.ff2_up = take((size_t) ffn * embd * 2);
+            offsets.ff2_down = take((size_t) embd * ffn * 2);
         }
-        layer_bytes = (cur - o_layers) / (size_t) hp.layers;
-        wbytes = cur;
+        layer_bytes = (cur - off_layers) / (size_t) hp.layers;
+        weight_bytes = cur;
 
-        if (pinned && cudaMallocHost((void**) &image, wbytes) == cudaSuccess) {
+        if (pinned && cudaMallocHost((void**) &image, weight_bytes) == cudaSuccess) {
             image_pinned = true;
         } else {
             (void) cudaGetLastError();
-            image = (uint8_t*) std::malloc(wbytes);
+            image = (uint8_t*) std::malloc(weight_bytes);
             image_pinned = false;
-            if (!image) { e = "out of host memory staging audio encoder"; return false; }
+            if (!image) { error = "out of host memory staging audio encoder"; return false; }
         }
-        std::memset(image, 0, wbytes);
+        std::memset(image, 0, weight_bytes);
 
-        std::string er;
+        std::string tensor_err;
         bool ok = true;
-        auto put = [&](size_t off, const std::string& name, uint32_t type, int64_t elems, size_t esz) {
+        auto put = [&](size_t offset, const std::string& name, uint32_t type, int64_t elems, size_t elem_size) {
             if (!ok) return;
-            const auto* t = ap.need(name, type, elems, er);
+            const auto* t = ap.need(name, type, elems, tensor_err);
             if (!t) { ok = false; return; }
-            std::memcpy(image + off, t->data, (size_t) elems * esz);
+            std::memcpy(image + offset, t->data, (size_t) elems * elem_size);
         };
         auto f32 = [&](size_t off, const std::string& name, int64_t n) { put(off, name, 0, n, 4); };
         auto b16 = [&](size_t off, const std::string& name, int64_t n) { put(off, name, 30, n, 2); };
 
-        f32(o_c0w, "a.conv1d.0.weight", 128 * 9);
-        f32(o_c0n, "a.conv1d.0.norm.weight", 128);
-        if (const auto* t = ok ? ap.need("a.conv1d.1.weight", 0, 32 * 128 * 9, er) : nullptr)
-            conv1_by_tap((const float*) t->data, (float*) (image + o_c1w));
+        f32(off_conv0_weight, "a.conv1d.0.weight", 128 * 9);
+        f32(off_conv0_norm, "a.conv1d.0.norm.weight", 128);
+        if (const auto* t = ok ? ap.need("a.conv1d.1.weight", 0, 32 * 128 * 9, tensor_err) : nullptr)
+            conv1_by_tap((const float*) t->data, (float*) (image + off_conv1_weight));
         else
             ok = false;
-        f32(o_c1n, "a.conv1d.1.norm.weight", 32);
-        b16(o_inp, "a.input_projection.weight", (int64_t) E * E);
-        b16(o_outw, "a.pre_encode.out.weight", (int64_t) O * E);
-        f32(o_outb, "a.pre_encode.out.bias", O);
-        b16(o_mm, "mm.a.input_projection.weight", (int64_t) P * O);
+        f32(off_conv1_norm, "a.conv1d.1.norm.weight", 32);
+        b16(off_input_proj, "a.input_projection.weight", (int64_t) embd * embd);
+        b16(off_output_weight, "a.pre_encode.out.weight", (int64_t) out_dims * embd);
+        f32(off_output_bias, "a.pre_encode.out.bias", out_dims);
+        b16(off_embed_proj, "mm.a.input_projection.weight", (int64_t) proj * out_dims);
 
-        // Precompute sinusoidal relative position embeddings [R][E] in BF16 (position_ids = R-1, ..., 0)
+        // Precompute sinusoidal relative position embeddings [context_left][embd] in BF16 (position_ids = context_left-1, ..., 0)
         {
-            const int half = E / 2;
+            const int half = embd / 2;
             const double log_inc = std::log(10000.0) / (double) (half - 1);
-            uint16_t* dst = (uint16_t*) (image + o_pos);
-            for (int r = 0; r < R; ++r) {
-                const double pos = (double) (R - 1 - r);
+            uint16_t* dst = (uint16_t*) (image + off_pos_emb);
+            for (int r = 0; r < context_left; ++r) {
+                const double pos = (double) (context_left - 1 - r);
                 for (int i = 0; i < half; ++i) {
-                    const double ang = pos * std::exp(-(double) i * log_inc);
-                    dst[(size_t) r * E + i] = f32_to_bf16((float) std::sin(ang));
-                    dst[(size_t) r * E + half + i] = f32_to_bf16((float) std::cos(ang));
+                    const double angle = pos * std::exp(-(double) i * log_inc);
+                    dst[(size_t) r * embd + i] = f32_to_bf16((float) std::sin(angle));
+                    dst[(size_t) r * embd + half + i] = f32_to_bf16((float) std::cos(angle));
                 }
             }
         }
 
         clamps.assign(hp.layers, {});
-        auto read_cl = [&](const std::string& base, ClampRange& ic, ClampRange& oc, bool& pres) -> bool {
-            const TensorRef* il = ap.find(base + ".input_min");
-            const TensorRef* ih = ap.find(base + ".input_max");
-            const TensorRef* ol = ap.find(base + ".output_min");
-            const TensorRef* oh = ap.find(base + ".output_max");
-            const int cnt = (il != nullptr) + (ih != nullptr) + (ol != nullptr) + (oh != nullptr);
-            if (cnt == 0) { pres = false; return true; }
-            if (cnt != 4) { er = "incomplete audio clamp scalars for " + base; return false; }
-            for (const TensorRef* t : {il, ih, ol, oh}) {
-                if (t->type != 0 || t->elems() != 1) { er = "invalid audio clamp scalar " + t->name; return false; }
+        auto read_clamps = [&](const std::string& base, ClampRange& in_clamp, ClampRange& out_clamp, bool& present) -> bool {
+            const TensorRef* in_min = ap.find(base + ".input_min");
+            const TensorRef* in_max = ap.find(base + ".input_max");
+            const TensorRef* out_min = ap.find(base + ".output_min");
+            const TensorRef* out_max = ap.find(base + ".output_max");
+            const int count = (in_min != nullptr) + (in_max != nullptr) + (out_min != nullptr) + (out_max != nullptr);
+            if (count == 0) { present = false; return true; }
+            if (count != 4) { tensor_err = "incomplete audio clamp scalars for " + base; return false; }
+            for (const TensorRef* t : {in_min, in_max, out_min, out_max}) {
+                if (t->type != 0 || t->elems() != 1) { tensor_err = "invalid audio clamp scalar " + t->name; return false; }
             }
-            ic = {*(const float*) il->data, *(const float*) ih->data};
-            oc = {*(const float*) ol->data, *(const float*) oh->data};
-            if (!std::isfinite(ic.lo) || !std::isfinite(ic.hi) || ic.lo > ic.hi ||
-                !std::isfinite(oc.lo) || !std::isfinite(oc.hi) || oc.lo > oc.hi) {
-                er = "invalid audio clamp range for " + base;
+            in_clamp = {*(const float*) in_min->data, *(const float*) in_max->data};
+            out_clamp = {*(const float*) out_min->data, *(const float*) out_max->data};
+            if (!std::isfinite(in_clamp.lo) || !std::isfinite(in_clamp.hi) || in_clamp.lo > in_clamp.hi ||
+                !std::isfinite(out_clamp.lo) || !std::isfinite(out_clamp.hi) || out_clamp.lo > out_clamp.hi) {
+                tensor_err = "invalid audio clamp range for " + base;
                 return false;
             }
-            pres = true;
+            present = true;
             return true;
         };
         auto same = [](ClampRange a, ClampRange b) { return a.lo == b.lo && a.hi == b.hi; };
 
         for (int l = 0; ok && l < hp.layers; ++l) {
-            const std::string p = "a.blk." + std::to_string(l) + ".";
-            const LayerOff& y = LO[l];
-            f32(y.ff1_pre, p + "ffn_norm.weight", E);
-            f32(y.ff1_post, p + "ffn_post_norm.weight", E);
-            f32(y.attn_pre, p + "attn_pre_norm.weight", E);
-            f32(y.attn_post, p + "attn_post_norm.weight", E);
-            f32(y.pds, p + "per_dim_scale.weight", D);
+            const std::string prefix = "a.blk." + std::to_string(l) + ".";
+            const LayerOffsets& offsets = layer_offsets[l];
+            f32(offsets.ff1_pre, prefix + "ffn_norm.weight", embd);
+            f32(offsets.ff1_post, prefix + "ffn_post_norm.weight", embd);
+            f32(offsets.attn_pre, prefix + "attn_pre_norm.weight", embd);
+            f32(offsets.attn_post, prefix + "attn_post_norm.weight", embd);
+            f32(offsets.per_dim_scale, prefix + "per_dim_scale.weight", head_dim);
             // Note: llama.cpp gemma4a naming swaps conv_norm (pre_layer_norm) and norm_conv (post-dw conv_norm)
-            f32(y.conv_pre, p + "conv_norm.weight", E);
-            f32(y.conv_dw, p + "conv_dw.weight", (int64_t) E * K);
-            f32(y.conv_norm, p + "norm_conv.weight", E);
-            f32(y.ff2_pre, p + "ffn_norm_1.weight", E);
-            f32(y.ff2_post, p + "ffn_post_norm_1.weight", E);
-            f32(y.ln_out, p + "ln2.weight", E);
+            f32(offsets.conv_pre, prefix + "conv_norm.weight", embd);
+            f32(offsets.conv_dw, prefix + "conv_dw.weight", (int64_t) embd * conv_kernel);
+            f32(offsets.conv_norm, prefix + "norm_conv.weight", embd);
+            f32(offsets.ff2_pre, prefix + "ffn_norm_1.weight", embd);
+            f32(offsets.ff2_post, prefix + "ffn_post_norm_1.weight", embd);
+            f32(offsets.out_norm, prefix + "ln2.weight", embd);
 
-            b16(y.ff1_up, p + "ffn_up.weight", (int64_t) F * E);
-            b16(y.ff1_down, p + "ffn_down.weight", (int64_t) E * F);
-            b16(y.wqkv, p + "attn_q.weight", (int64_t) E * E);
-            b16(y.wqkv + (size_t) E * E * 2, p + "attn_k.weight", (int64_t) E * E);
-            b16(y.wqkv + (size_t) 2 * E * E * 2, p + "attn_v.weight", (int64_t) E * E);
-            b16(y.wo, p + "attn_out.weight", (int64_t) E * E);
-            b16(y.wk_rel, p + "attn_k_rel.weight", (int64_t) E * E);
-            b16(y.conv_pw1, p + "conv_pw1.weight", (int64_t) 2 * E * E);
-            b16(y.conv_pw2, p + "conv_pw2.weight", (int64_t) E * E);
-            b16(y.ff2_up, p + "ffn_up_1.weight", (int64_t) F * E);
-            b16(y.ff2_down, p + "ffn_down_1.weight", (int64_t) E * F);
+            b16(offsets.ff1_up, prefix + "ffn_up.weight", (int64_t) ffn * embd);
+            b16(offsets.ff1_down, prefix + "ffn_down.weight", (int64_t) embd * ffn);
+            b16(offsets.qkv, prefix + "attn_q.weight", (int64_t) embd * embd);
+            b16(offsets.qkv + (size_t) embd * embd * 2, prefix + "attn_k.weight", (int64_t) embd * embd);
+            b16(offsets.qkv + (size_t) 2 * embd * embd * 2, prefix + "attn_v.weight", (int64_t) embd * embd);
+            b16(offsets.attn_out, prefix + "attn_out.weight", (int64_t) embd * embd);
+            b16(offsets.rel_key, prefix + "attn_k_rel.weight", (int64_t) embd * embd);
+            b16(offsets.conv_pw1, prefix + "conv_pw1.weight", (int64_t) 2 * embd * embd);
+            b16(offsets.conv_pw2, prefix + "conv_pw2.weight", (int64_t) embd * embd);
+            b16(offsets.ff2_up, prefix + "ffn_up_1.weight", (int64_t) ffn * embd);
+            b16(offsets.ff2_down, prefix + "ffn_down_1.weight", (int64_t) embd * ffn);
 
-            LayerClamps& lc = clamps[l];
-            ClampRange qi, ki, vi;
-            bool p0 = false, p1 = false, pq = false, pk = false, pv = false, po = false, pw1 = false, pw2 = false, p3 = false, p4 = false;
-            ok = ok && read_cl(p + "ffn_up", lc.ff1_up_in, lc.ff1_up_out, p0) &&
-                 read_cl(p + "ffn_down", lc.ff1_down_in, lc.ff1_down_out, p1) &&
-                 read_cl(p + "attn_q", qi, lc.q_out, pq) &&
-                 read_cl(p + "attn_k", ki, lc.k_out, pk) &&
-                 read_cl(p + "attn_v", vi, lc.v_out, pv) &&
-                 read_cl(p + "attn_out", lc.o_in, lc.o_out, po) &&
-                 read_cl(p + "conv_pw1", lc.pw1_in, lc.pw1_out, pw1) &&
-                 read_cl(p + "conv_pw2", lc.pw2_in, lc.pw2_out, pw2) &&
-                 read_cl(p + "ffn_up_1", lc.ff2_up_in, lc.ff2_up_out, p3) &&
-                 read_cl(p + "ffn_down_1", lc.ff2_down_in, lc.ff2_down_out, p4);
-            const int ncl = (int) p0 + p1 + pq + pk + pv + po + pw1 + pw2 + p3 + p4;
-            if (ok && ncl != 0 && ncl != 10) { er = "partial audio clamp set in " + p; ok = false; }
-            if (ok && ncl == 10) {
-                if (!same(qi, ki) || !same(qi, vi)) { er = "mismatched audio q/k/v input clamps in " + p; ok = false; }
-                lc.qkv_in = qi;
+            LayerClamps& layer_clamps = clamps[l];
+            ClampRange q_in, k_in, v_in;
+            bool has_ff1_up = false, has_ff1_down = false, has_q = false, has_k = false, has_v = false, has_out = false;
+            bool has_pw1 = false, has_pw2 = false, has_ff2_up = false, has_ff2_down = false;
+            ok = ok && read_clamps(prefix + "ffn_up", layer_clamps.ff1_up_in, layer_clamps.ff1_up_out, has_ff1_up) &&
+                 read_clamps(prefix + "ffn_down", layer_clamps.ff1_down_in, layer_clamps.ff1_down_out, has_ff1_down) &&
+                 read_clamps(prefix + "attn_q", q_in, layer_clamps.q_out, has_q) &&
+                 read_clamps(prefix + "attn_k", k_in, layer_clamps.k_out, has_k) &&
+                 read_clamps(prefix + "attn_v", v_in, layer_clamps.v_out, has_v) &&
+                 read_clamps(prefix + "attn_out", layer_clamps.o_in, layer_clamps.o_out, has_out) &&
+                 read_clamps(prefix + "conv_pw1", layer_clamps.pw1_in, layer_clamps.pw1_out, has_pw1) &&
+                 read_clamps(prefix + "conv_pw2", layer_clamps.pw2_in, layer_clamps.pw2_out, has_pw2) &&
+                 read_clamps(prefix + "ffn_up_1", layer_clamps.ff2_up_in, layer_clamps.ff2_up_out, has_ff2_up) &&
+                 read_clamps(prefix + "ffn_down_1", layer_clamps.ff2_down_in, layer_clamps.ff2_down_out, has_ff2_down);
+            const int clamp_sets = (int) has_ff1_up + has_ff1_down + has_q + has_k + has_v + has_out + has_pw1 + has_pw2 +
+                                   has_ff2_up + has_ff2_down;
+            if (ok && clamp_sets != 0 && clamp_sets != 10) { tensor_err = "partial audio clamp set in " + prefix; ok = false; }
+            if (ok && clamp_sets == 10) {
+                if (!same(q_in, k_in) || !same(q_in, v_in)) {
+                    tensor_err = "mismatched audio q/k/v input clamps in " + prefix;
+                    ok = false;
+                }
+                layer_clamps.qkv_in = q_in;
             }
         }
-        if (!ok) { e = er; release_image(); return false; }
+        if (!ok) { error = tensor_err; release_image(); return false; }
         return true;
     }
 
-    bool create(std::string& e) {
-        if (cudaGetDevice(&device) != cudaSuccess) { e = "no CUDA device"; return false; }
+    bool create(std::string& error) {
+        if (cudaGetDevice(&device) != cudaSuccess) { error = "no CUDA device"; return false; }
         const basalt::core::OnDevice od(device);
         if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess) {
-            e = "cannot create CUDA streams for audio encoder";
+            error = "cannot create CUDA streams for audio encoder";
             return false;
         }
         for (int i = 0; i < 2; ++i) {
             if (cudaEventCreateWithFlags(&copied[i], cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&done[i], cudaEventDisableTiming) != cudaSuccess) {
-                e = "cannot create CUDA events for audio encoder";
+                error = "cannot create CUDA events for audio encoder";
                 return false;
             }
         }
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) {
-            e = "cannot create cuBLAS handle for audio encoder";
+            error = "cannot create cuBLAS handle for audio encoder";
             return false;
         }
         return true;
     }
 
-    bool attach(void* base, size_t bytes, int mf, std::string& e) {
-        if (!image || !stream || !blas) { e = "audio encoder not staged/created"; return false; }
-        const Work w = work(mf);
+    bool attach(void* base, size_t bytes, int frames, std::string& error) {
+        if (!image || !stream || !blas) { error = "audio encoder not staged/created"; return false; }
+        const Work w = work(frames);
         const size_t need = dev_weights() + w.total();
-        if (!base || bytes < need) { e = "audio encoder arena too small"; return false; }
+        if (!base || bytes < need) { error = "audio encoder arena too small"; return false; }
         const basalt::core::OnDevice od(device);
         arena = (uint8_t*) base;
-        max_f = mf;
-        max_t = ((mf + 1) / 2 + 1) / 2;
+        max_frames = frames;
+        max_tokens = ((frames + 1) / 2 + 1) / 2;
 
         auto at = [&](size_t off) { return arena + off; };
-        c0w = (float*) at(o_c0w);
-        c0n = (float*) at(o_c0n);
-        c1w = (float*) at(o_c1w);
-        c1n = (float*) at(o_c1n);
-        winp = (__nv_bfloat16*) at(o_inp);
-        wout = (__nv_bfloat16*) at(o_outw);
-        outb = (float*) at(o_outb);
-        wmm = (__nv_bfloat16*) at(o_mm);
-        pos_emb = (__nv_bfloat16*) at(o_pos);
+        conv0_weight = (float*) at(off_conv0_weight);
+        conv0_norm = (float*) at(off_conv0_norm);
+        conv1_weight = (float*) at(off_conv1_weight);
+        conv1_norm = (float*) at(off_conv1_norm);
+        input_proj = (__nv_bfloat16*) at(off_input_proj);
+        output_weight = (__nv_bfloat16*) at(off_output_weight);
+        output_bias = (float*) at(off_output_bias);
+        embed_proj = (__nv_bfloat16*) at(off_embed_proj);
+        pos_emb = (__nv_bfloat16*) at(off_pos_emb);
 
-        for (int sl = 0; sl < std::min(hp.layers, 2); ++sl) {
-            LayerOff o = LO[0];
-            const size_t shift = (size_t) sl * layer_bytes;
+        for (int slot = 0; slot < std::min(hp.layers, 2); ++slot) {
+            LayerOffsets offsets = layer_offsets[0];
+            const size_t shift = (size_t) slot * layer_bytes;
             auto ptr = [&](size_t off) { return arena + off + shift; };
-            Layer& y = L[sl];
-            y.ff1_pre = (float*) ptr(o.ff1_pre); y.ff1_post = (float*) ptr(o.ff1_post);
-            y.attn_pre = (float*) ptr(o.attn_pre); y.attn_post = (float*) ptr(o.attn_post);
-            y.pds = (float*) ptr(o.pds); y.conv_pre = (float*) ptr(o.conv_pre);
-            y.conv_dw = (float*) ptr(o.conv_dw); y.conv_norm = (float*) ptr(o.conv_norm);
-            y.ff2_pre = (float*) ptr(o.ff2_pre); y.ff2_post = (float*) ptr(o.ff2_post);
-            y.ln_out = (float*) ptr(o.ln_out);
-            y.ff1_up = (__nv_bfloat16*) ptr(o.ff1_up); y.ff1_down = (__nv_bfloat16*) ptr(o.ff1_down);
-            y.wqkv = (__nv_bfloat16*) ptr(o.wqkv); y.wo = (__nv_bfloat16*) ptr(o.wo);
-            y.wk_rel = (__nv_bfloat16*) ptr(o.wk_rel); y.conv_pw1 = (__nv_bfloat16*) ptr(o.conv_pw1);
-            y.conv_pw2 = (__nv_bfloat16*) ptr(o.conv_pw2); y.ff2_up = (__nv_bfloat16*) ptr(o.ff2_up);
-            y.ff2_down = (__nv_bfloat16*) ptr(o.ff2_down);
+            Layer& layer = layers[slot];
+            layer.ff1_pre = (float*) ptr(offsets.ff1_pre); layer.ff1_post = (float*) ptr(offsets.ff1_post);
+            layer.attn_pre = (float*) ptr(offsets.attn_pre); layer.attn_post = (float*) ptr(offsets.attn_post);
+            layer.per_dim_scale = (float*) ptr(offsets.per_dim_scale); layer.conv_pre = (float*) ptr(offsets.conv_pre);
+            layer.conv_dw = (float*) ptr(offsets.conv_dw); layer.conv_norm = (float*) ptr(offsets.conv_norm);
+            layer.ff2_pre = (float*) ptr(offsets.ff2_pre); layer.ff2_post = (float*) ptr(offsets.ff2_post);
+            layer.out_norm = (float*) ptr(offsets.out_norm);
+            layer.ff1_up = (__nv_bfloat16*) ptr(offsets.ff1_up); layer.ff1_down = (__nv_bfloat16*) ptr(offsets.ff1_down);
+            layer.qkv = (__nv_bfloat16*) ptr(offsets.qkv); layer.attn_out = (__nv_bfloat16*) ptr(offsets.attn_out);
+            layer.rel_key = (__nv_bfloat16*) ptr(offsets.rel_key); layer.conv_pw1 = (__nv_bfloat16*) ptr(offsets.conv_pw1);
+            layer.conv_pw2 = (__nv_bfloat16*) ptr(offsets.conv_pw2); layer.ff2_up = (__nv_bfloat16*) ptr(offsets.ff2_up);
+            layer.ff2_down = (__nv_bfloat16*) ptr(offsets.ff2_down);
         }
 
         size_t cur = dev_weights();
         auto next = [&](size_t n) { uint8_t* p = at(cur); cur += n; return p; };
         d_mel = (float*) next(w.mel);
-        d_c0 = (float*) next(w.c0);
-        d_x = (float*) next(w.x);
-        d_g = (float*) next(w.g);
+        d_conv0 = (float*) next(w.conv0);
+        d_hidden = (float*) next(w.hidden);
+        d_linear = (float*) next(w.linear);
         d_rel = (float*) next(w.rel);
         d_glu = (float*) next(w.glu);
         d_act = (__nv_bfloat16*) next(w.act);
         d_out = (float*) next(w.out);
-        uint8_t* ws = next(w.blas);
-        if (cublasSetWorkspace(blas, ws, w.blas) != CUBLAS_STATUS_SUCCESS) {
+        uint8_t* workspace = next(w.blas);
+        if (cublasSetWorkspace(blas, workspace, w.blas) != CUBLAS_STATUS_SUCCESS) {
             detach();
-            e = "cublasSetWorkspace failed";
+            error = "cublasSetWorkspace failed";
             return false;
         }
-        if (cudaMemcpyAsync(arena, image, o_layers, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        if (cudaMemcpyAsync(arena, image, off_layers, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
             cudaStreamSynchronize(stream) != cudaSuccess) {
             detach();
-            e = "failed copying audio global weights to device";
+            error = "failed copying audio global weights to device";
             return false;
         }
         return true;
     }
 
-    bool init(const AudioProjector& ap, int mf, std::string& e) {
+    bool init(const AudioProjector& ap, int frames, std::string& error) {
         destroy();
-        if (!stage(ap, true, e)) return false;
-        if (!create(e)) { release_image(); return false; }
+        if (!stage(ap, true, error)) return false;
+        if (!create(error)) { release_image(); return false; }
         const basalt::core::OnDevice od(device);
-        const size_t bytes = arena_bytes(mf);
-        if (cudaMalloc(&own, bytes) != cudaSuccess) {
+        const size_t bytes = arena_bytes(frames);
+        if (cudaMalloc(&owned_arena, bytes) != cudaSuccess) {
             (void) cudaGetLastError();
-            e = "out of device memory for audio encoder";
+            error = "out of device memory for audio encoder";
             return false;
         }
-        if (!attach(own, bytes, mf, e)) {
-            (void) cudaFree(own);
-            own = nullptr;
+        if (!attach(owned_arena, bytes, frames, error)) {
+            (void) cudaFree(owned_arena);
+            owned_arena = nullptr;
             return false;
         }
         return true;
     }
 
-    bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int KK) {
+    bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
         const float one = 1.f, zero = 0.f;
-        if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, KK, &one, W, CUDA_R_16BF, KK, X, CUDA_R_16BF, KK, &zero, Y,
+        if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
                          CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
             fail("audio cublasGemmEx failed");
             return false;
@@ -455,34 +462,35 @@ struct CudaAudioEncoder::Impl {
     }
 
     bool encode_mel(const float* mel, int n_frames, std::vector<float>& out, int& n_tokens, const TapFn& tap) {
-        if (!arena || n_frames < 1 || n_frames > max_f) {
+        if (!arena || n_frames < 1 || n_frames > max_frames) {
             fail("audio mel frames outside encoder range");
             return false;
         }
         const int F1 = (n_frames + 1) / 2;
         const int T = (F1 + 1) / 2;
-        if (T < 1 || T > max_t) { fail("invalid subsampled audio token count"); return false; }
+        if (T < 1 || T > max_tokens) { fail("invalid subsampled audio token count"); return false; }
 
         const basalt::core::OnDevice od(device);
         StreamSyncOnFail guard{stream};
 
-        auto host_tap = [&](const std::string& name, const float* dev, size_t count) -> bool {
+        auto host_tap = [&](const std::string& name, const float* device_data, size_t count) -> bool {
             if (!tap) return true;
             if (cudaStreamSynchronize(stream) != cudaSuccess) { fail("cudaStreamSynchronize failed"); return false; }
-            std::vector<float> h(count);
-            if (basalt::core::device_copy(h.data(), dev, count * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::vector<float> host(count);
+            if (basalt::core::device_copy(host.data(), device_data, count * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
                 fail("device_copy failed");
                 return false;
             }
-            tap(name, h.data(), count);
+            tap(name, host.data(), count);
             return true;
         };
 
         auto issue = [&](int l) -> bool {
-            const int sl = l & 1;
-            if (cudaStreamWaitEvent(copy_stream, done[sl], 0) != cudaSuccess ||
-                cudaMemcpyAsync(L[sl].ff1_pre, image + o_layers + (size_t) l * layer_bytes, layer_bytes, cudaMemcpyHostToDevice, copy_stream) != cudaSuccess ||
-                cudaEventRecord(copied[sl], copy_stream) != cudaSuccess) {
+            const int slot = l & 1;
+            if (cudaStreamWaitEvent(copy_stream, done[slot], 0) != cudaSuccess ||
+                cudaMemcpyAsync(layers[slot].ff1_pre, image + off_layers + (size_t) l * layer_bytes, layer_bytes,
+                                cudaMemcpyHostToDevice, copy_stream) != cudaSuccess ||
+                cudaEventRecord(copied[slot], copy_stream) != cudaSuccess) {
                 fail("audio layer streaming copy failed");
                 return false;
             }
@@ -497,66 +505,69 @@ struct CudaAudioEncoder::Impl {
         for (int l = 0; l < std::min(hp.layers, 2); ++l)
             if (!issue(l)) return false;
 
-        launch_sscp_conv0(d_mel, c0w, c0n, d_c0, n_frames, F1, hp.eps, stream);
-        launch_sscp_conv1(d_c0, c1w, c1n, d_act, F1, T, hp.eps, stream);
-        if (!gemm_bf16(d_act, winp, d_x, T, E, E)) return false;
-        if (!host_tap("subsample", d_x, (size_t) T * E)) return false;
+        launch_sscp_conv0(d_mel, conv0_weight, conv0_norm, d_conv0, n_frames, F1, hp.eps, stream);
+        launch_sscp_conv1(d_conv0, conv1_weight, conv1_norm, d_act, F1, T, hp.eps, stream);
+        if (!gemm_bf16(d_act, input_proj, d_hidden, T, embd, embd)) return false;
+        if (!host_tap("subsample", d_hidden, (size_t) T * embd)) return false;
 
         // 2. 12 Conformer Layers
         for (int l = 0; l < hp.layers; ++l) {
-            const Layer& y = L[l & 1];
-            const LayerClamps& c = clamps[l];
+            const Layer& layer = layers[l & 1];
+            const LayerClamps& clamp = clamps[l];
             if (cudaStreamWaitEvent(stream, copied[l & 1], 0) != cudaSuccess) {
                 fail("audio stream wait failed");
                 return false;
             }
 
             // FFN 1 (half-step)
-            launch_audio_rmsnorm_bf16(d_x, y.ff1_pre, d_act, T, hp.eps, c.ff1_up_in, stream);
-            if (!gemm_bf16(d_act, y.ff1_up, d_g, T, F, E)) return false;
-            launch_audio_silu_clamp(d_g, d_act, (size_t) T * F, c.ff1_up_out, c.ff1_down_in, stream);
-            if (!gemm_bf16(d_act, y.ff1_down, d_g, T, E, F)) return false;
-            launch_audio_norm_res(d_x, d_g, y.ff1_post, T, hp.eps, hp.residual_weight, c.ff1_down_out, stream);
+            launch_audio_rmsnorm_bf16(d_hidden, layer.ff1_pre, d_act, T, hp.eps, clamp.ff1_up_in, stream);
+            if (!gemm_bf16(d_act, layer.ff1_up, d_linear, T, ffn, embd)) return false;
+            launch_audio_silu_clamp(d_linear, d_act, (size_t) T * ffn, clamp.ff1_up_out, clamp.ff1_down_in, stream);
+            if (!gemm_bf16(d_act, layer.ff1_down, d_linear, T, embd, ffn)) return false;
+            launch_audio_norm_res(d_hidden, d_linear, layer.ff1_post, T, hp.eps, hp.residual_weight,
+                                  clamp.ff1_down_out, stream);
 
             // Local Self-Attention with relative position bias + softcap
-            launch_audio_rmsnorm_bf16(d_x, y.attn_pre, d_act, T, hp.eps, c.qkv_in, stream);
-            if (!gemm_bf16(d_act, y.wqkv, d_g, T, 3 * E, E)) return false;
-            if (!gemm_bf16(pos_emb, y.wk_rel, d_rel, R, E, E)) return false;
-            launch_audio_local_attn(d_g, d_rel, y.pds, d_act, T, R, hp.logit_cap, c.q_out, c.k_out, c.v_out, c.o_in, stream);
-            if (!gemm_bf16(d_act, y.wo, d_g, T, E, E)) return false;
-            launch_audio_norm_res(d_x, d_g, y.attn_post, T, hp.eps, 1.0f, c.o_out, stream);
+            launch_audio_rmsnorm_bf16(d_hidden, layer.attn_pre, d_act, T, hp.eps, clamp.qkv_in, stream);
+            if (!gemm_bf16(d_act, layer.qkv, d_linear, T, 3 * embd, embd)) return false;
+            if (!gemm_bf16(pos_emb, layer.rel_key, d_rel, context_left, embd, embd)) return false;
+            launch_audio_local_attn(d_linear, d_rel, layer.per_dim_scale, d_act, T, context_left, hp.logit_cap, clamp.q_out,
+                                    clamp.k_out, clamp.v_out, clamp.o_in, stream);
+            if (!gemm_bf16(d_act, layer.attn_out, d_linear, T, embd, embd)) return false;
+            launch_audio_norm_res(d_hidden, d_linear, layer.attn_post, T, hp.eps, 1.0f, clamp.o_out, stream);
 
             // Light Conv1d (GLU -> causal depthwise k=5 -> conv_norm -> SiLU -> pw2 + residual)
-            launch_audio_rmsnorm_bf16(d_x, y.conv_pre, d_act, T, hp.eps, c.pw1_in, stream);
-            if (!gemm_bf16(d_act, y.conv_pw1, d_g, T, 2 * E, E)) return false;
-            launch_audio_glu(d_g, d_glu, T, E, c.pw1_out, stream);
-            launch_audio_dwconv_norm_silu(d_glu, y.conv_dw, y.conv_norm, d_act, T, K, hp.eps, c.pw2_in, stream);
-            if (!gemm_bf16(d_act, y.conv_pw2, d_g, T, E, E)) return false;
-            launch_audio_clamp_add(d_x, d_g, (size_t) T * E, c.pw2_out, stream);
+            launch_audio_rmsnorm_bf16(d_hidden, layer.conv_pre, d_act, T, hp.eps, clamp.pw1_in, stream);
+            if (!gemm_bf16(d_act, layer.conv_pw1, d_linear, T, 2 * embd, embd)) return false;
+            launch_audio_glu(d_linear, d_glu, T, embd, clamp.pw1_out, stream);
+            launch_audio_dwconv_norm_silu(d_glu, layer.conv_dw, layer.conv_norm, d_act, T, conv_kernel, hp.eps, clamp.pw2_in, stream);
+            if (!gemm_bf16(d_act, layer.conv_pw2, d_linear, T, embd, embd)) return false;
+            launch_audio_clamp_add(d_hidden, d_linear, (size_t) T * embd, clamp.pw2_out, stream);
 
             // FFN 2 (half-step)
-            launch_audio_rmsnorm_bf16(d_x, y.ff2_pre, d_act, T, hp.eps, c.ff2_up_in, stream);
-            if (!gemm_bf16(d_act, y.ff2_up, d_g, T, F, E)) return false;
-            launch_audio_silu_clamp(d_g, d_act, (size_t) T * F, c.ff2_up_out, c.ff2_down_in, stream);
-            if (!gemm_bf16(d_act, y.ff2_down, d_g, T, E, F)) return false;
-            launch_audio_norm_res(d_x, d_g, y.ff2_post, T, hp.eps, hp.residual_weight, c.ff2_down_out, stream);
+            launch_audio_rmsnorm_bf16(d_hidden, layer.ff2_pre, d_act, T, hp.eps, clamp.ff2_up_in, stream);
+            if (!gemm_bf16(d_act, layer.ff2_up, d_linear, T, ffn, embd)) return false;
+            launch_audio_silu_clamp(d_linear, d_act, (size_t) T * ffn, clamp.ff2_up_out, clamp.ff2_down_in, stream);
+            if (!gemm_bf16(d_act, layer.ff2_down, d_linear, T, embd, ffn)) return false;
+            launch_audio_norm_res(d_hidden, d_linear, layer.ff2_post, T, hp.eps, hp.residual_weight,
+                                  clamp.ff2_down_out, stream);
 
             // Layer output RMSNorm
-            launch_audio_rmsnorm_inplace(d_x, y.ln_out, T, hp.eps, stream);
+            launch_audio_rmsnorm_inplace(d_hidden, layer.out_norm, T, hp.eps, stream);
 
             if (cudaEventRecord(done[l & 1], stream) != cudaSuccess) { fail("audio event record failed"); return false; }
             if (l + 2 < hp.layers && !issue(l + 2)) return false;
-            if (!host_tap("layer_out." + std::to_string(l), d_x, (size_t) T * E)) return false;
+            if (!host_tap("layer_out." + std::to_string(l), d_hidden, (size_t) T * embd)) return false;
         }
 
-        // 3. Output projection (E -> O + bias) + embed_audio (unweighted RMSNorm + O -> P)
-        launch_audio_to_bf16(d_x, d_act, (size_t) T * E, stream);
-        if (!gemm_bf16(d_act, wout, d_g, T, O, E)) return false;
-        launch_audio_bias_rmsnorm_1536(d_g, outb, d_act, T, hp.eps, stream);
-        if (!gemm_bf16(d_act, wmm, d_out, T, P, O)) return false;
+        // 3. Output projection (embd -> out_dims + bias) + embed_audio (unweighted RMSNorm + out_dims -> proj)
+        launch_audio_to_bf16(d_hidden, d_act, (size_t) T * embd, stream);
+        if (!gemm_bf16(d_act, output_weight, d_linear, T, out_dims, embd)) return false;
+        launch_audio_bias_rmsnorm_1536(d_linear, output_bias, d_act, T, hp.eps, stream);
+        if (!gemm_bf16(d_act, embed_proj, d_out, T, proj, out_dims)) return false;
 
         n_tokens = T;
-        out.resize((size_t) T * P);
+        out.resize((size_t) T * proj);
         if (cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
             cudaStreamSynchronize(stream) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
             fail("audio output D2H copy failed");
@@ -573,7 +584,7 @@ CudaAudioEncoder::~CudaAudioEncoder() = default;
 
 bool CudaAudioEncoder::stage(const AudioProjector& ap, bool pinned, std::string& err) { return impl_->stage(ap, pinned, err); }
 bool CudaAudioEncoder::create(std::string& err) { return impl_->create(err); }
-size_t CudaAudioEncoder::weights_bytes() const { return impl_->wbytes; }
+size_t CudaAudioEncoder::weights_bytes() const { return impl_->weight_bytes; }
 size_t CudaAudioEncoder::arena_bytes(int max_frames) const { return impl_->arena_bytes(max_frames); }
 bool CudaAudioEncoder::attach(void* base, size_t bytes, int max_frames, std::string& err) {
     return impl_->attach(base, bytes, max_frames, err);
