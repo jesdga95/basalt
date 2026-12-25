@@ -98,11 +98,16 @@ void Session::scatter_batch_tp2(int rank, const Work& w, int vhead_mode) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     const int E = g_.n_embd, V = g_.n_vocab;
     BatchScratch& b0 = m_.batch(0);
+    BatchScratch& br = m_.batch(rank);
     int at = 0;
-    for (const Seg& sg : segs_) {
+    for (size_t i = 0; i < segs_.size(); ++i) {
+        const Seg& sg = segs_[i];
         Session& t = *sg.s;
         cudaMemcpyAsync(rank == 0 ? t.tap_ : t.r1_.tap, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4,
                         cudaMemcpyDeviceToDevice, st);
+        if (batch_div_)
+            cudaMemcpyAsync(rank == 0 ? t.ds_.hin : t.r1_.ds.hin, br.dr.hin + (size_t) i * E, (size_t) E * 4,
+                            cudaMemcpyDeviceToDevice, st);
         if (sg.head == 0) continue;
         if (rank == 0) {
             cudaMemcpyAsync(t.pick_, b0.picks + at, (size_t) sg.head * 4, cudaMemcpyDeviceToDevice, st);
@@ -112,6 +117,8 @@ void Session::scatter_batch_tp2(int rank, const Work& w, int vhead_mode) {
         }
         at += sg.head;
     }
+    if (batch_div_ && rank == 0)
+        cudaMemcpyAsync(b0.tp_div_h, b0.tp_div_d, (size_t) 3 * kTpMaxSlots * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
 }
 
 bool Session::batch_reserve_tp2(const model::DecodeRequest& r, std::string& err) {
@@ -134,10 +141,14 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
         return false;
     }
     if (!prompt_end(err)) return false;
+    std::vector<int64_t> saved_exact((size_t) v.n, -1);
+    std::vector<int32_t> saved_anchor((size_t) v.n, -1);
     for (int i = 0; i < v.n; ++i) {
         Session& t = *static_cast<Session*>(v.ss[i]);
         t.window_cold_ = false;
         t.capture_ms_ = 0.0;
+        saved_exact[(size_t) i] = t.mtp_exact_;
+        saved_anchor[(size_t) i] = t.mtp_anchor_;
         t.mtp_exact_ = -1;
         t.cells_valid_ = std::min(t.cells_valid_, v.reqs[i].pos);
         if (!t.settle(v.reqs[i].pos, err)) {
@@ -152,10 +163,12 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
     bool all_head = true, no_head = true;
     int max_topk = 0;
     bool any_paged = false;
+    int64_t most_keys = 1;
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
+        most_keys = std::max(most_keys, keys);
         Seg seg{s, sg.row0, sg.rows, sg.pos0, keys, v.head[i], 0};
         if (s->caches_[0].pages && keys > s->caches_[0].resident) any_paged = true;
         all_head = all_head && seg.head == seg.rows;
@@ -182,6 +195,21 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
     batch_any_paged_ = any_paged;
     batch_all_head_ = all_head && heads > 0;
     batch_no_head_ = no_head;
+    batch_n_sseg_ = 0;
+    for (const Seg& sg : segs) batch_n_sseg_ += (sg.rows + 3) / 4;
+    if (batch_n_sseg_ > bk::kWindowSegsMax) batch_n_sseg_ = 0;
+    // Gate batch draft-in-verify to small low-latency batches (<= 2 slots, <= 8 rows, <= 16K keys): beyond that, running
+    // the full MTP block on rejected verify rows steepens DraftCost's per-row slope and costs more than draft_batch.
+    bool can_div = keep_mode == 1 && batch_all_head_ && m_.mtp(0) != nullptr && m_.draft_map(0) && m_.draft_map(1) &&
+                   (int) segs.size() <= 2 && v.w.rows <= 8 && most_keys <= 16384 && batch_n_sseg_ > 0 &&
+                   (int64_t) v.w.rows * most_keys <= w_.score_cap && v.w.rows <= w_.R &&
+                   (int64_t) v.w.rows * (g_.n_embd + g_.n_latent) <= m_.tp_dec(0).max_f32_elems;
+    for (int i = 0; can_div && i < v.n; ++i) {
+        const Session& t = *segs[(size_t) i].s;
+        can_div = v.reqs[i].tokens != nullptr && saved_exact[(size_t) i] == v.reqs[i].pos &&
+                  saved_anchor[(size_t) i] == v.reqs[i].tokens[0] && t.mtp_next_ == v.reqs[i].pos - 1;
+    }
+    batch_div_ = can_div;
 
     TpExpertStore* ex = m_.tp_experts();
     if (!ex->begin_window(stream_, r1_.stream, m_.tp_worker(), err)) return false;
@@ -205,20 +233,23 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
                             [&] { core::window_sync::host_sync(b1.stage_ev[aslot]); });
     auto stage_aux = [&](int rank, BatchScratch& br, cudaStream_t st) {
         const int L = g_.sdsa_layers() + 1;
+        const int n_layers = batch_div_ ? L : (L - 1);
         KvRows* h = br.row_kv_h + (size_t) aslot * L * kBatchCap;
         SdsaSeg* sh = br.sseg_h + (size_t) aslot * L * bk::kWindowSegsMax;
-        for (int l = 0; l + 1 < L; ++l) {
+        for (int l = 0; l < n_layers; ++l) {
             int si = 0;
             for (const Seg& sg : segs_) {
-                const SdsaCache& sc = rank == 0 ? sg.s->caches_[(size_t) l] : sg.s->r1_.caches[(size_t) l];
+                const SdsaCache& sc = (l + 1 == L)
+                                          ? (rank == 0 ? sg.s->mtp_cache_ : sg.s->r1_.mtp_cache)
+                                          : (rank == 0 ? sg.s->caches_[(size_t) l] : sg.s->r1_.caches[(size_t) l]);
                 const KvRows kr = sc.rows();
                 for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) h[(size_t) l * kBatchCap + r] = kr;
                 for (int off = 0; off < sg.rows && si < bk::kWindowSegsMax; off += 4)
                     sh[(size_t) l * bk::kWindowSegsMax + si++] = SdsaSeg{sc.idx, sg.row0 + off, std::min(4, sg.rows - off)};
             }
         }
-        cudaMemcpyAsync(br.row_kv, h, (size_t) (L - 1) * kBatchCap * sizeof(KvRows), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(br.sseg, sh, (size_t) (L - 1) * bk::kWindowSegsMax * sizeof(SdsaSeg), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(br.row_kv, h, (size_t) n_layers * kBatchCap * sizeof(KvRows), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(br.sseg, sh, (size_t) n_layers * bk::kWindowSegsMax * sizeof(SdsaSeg), cudaMemcpyHostToDevice, st);
         GdpSeg* gs = br.gseg_h + (size_t) aslot * bk::kWindowSegsMax;
         for (size_t i = 0; i < segs_.size(); ++i) {
             const Session& t = *segs_[i].s;
@@ -228,15 +259,13 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
         cudaMemcpyAsync(br.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, st);
         cudaEventRecord(br.stage_ev[aslot], st);
     };
-    batch_n_sseg_ = 0;
-    for (const Seg& sg : segs_) batch_n_sseg_ += (sg.rows + 3) / 4;
-    if (batch_n_sseg_ > bk::kWindowSegsMax) batch_n_sseg_ = 0;
     bool ok0 = false, ok1 = false;
     m_.tp_worker().run_pair(
         [&] { stage_aux(0, b0, stream_); ok0 = cudaGetLastError() == cudaSuccess; },
         [&] { stage_aux(1, b1, r1_.stream); ok1 = cudaGetLastError() == cudaSuccess; });
     if (!ok0 || !ok1) {
         segs_.clear();
+        batch_div_ = false;
         err = "tensor-mode batch auxiliary stage failed";
         return false;
     }
@@ -271,7 +300,8 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
     const bool can_cap = (batch_all_head_ || batch_no_head_) && batch_n_sseg_ > 0 &&
                          (int64_t) rows * keys <= w_.score_cap && rows <= 32 && nseg <= 8 && batch_n_sseg_ <= 32;
     const uint64_t bkey = can_cap
-                              ? (((uint64_t) keys << 20) | ((uint64_t) (batch_any_paged_ ? 1 : 0) << 19) |
+                              ? (((uint64_t) keys << 21) | ((uint64_t) (batch_div_ ? 1 : 0) << 20) |
+                                 ((uint64_t) (batch_any_paged_ ? 1 : 0) << 19) |
                                  ((uint64_t) (batch_all_head_ ? 1 : 0) << 18) | ((uint64_t) batch_vhead_mode_ << 16) |
                                  ((uint64_t) batch_n_sseg_ << 10) | ((uint64_t) nseg << 6) | (uint64_t) rows)
                               : 0;
@@ -294,7 +324,7 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
         if (b0.tp_batch_graphs.size() >= 12) {
             bool pruned = false;
             for (auto it = b0.tp_batch_graphs.begin(); it != b0.tp_batch_graphs.end();)
-                if ((it->first >> 20) != (uint64_t) keys) {
+                if ((it->first >> 21) != (uint64_t) keys) {
                     b0.tp_batch_lru.erase(it->first);
                     it = b0.tp_batch_graphs.erase(it);
                     pruned = true;
@@ -302,7 +332,7 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
             if (pruned)
                 m_.tp_worker().run([&] {
                     for (auto it = b1.tp_batch_graphs.begin(); it != b1.tp_batch_graphs.end();)
-                        if ((it->first >> 20) != (uint64_t) keys) it = b1.tp_batch_graphs.erase(it); else ++it;
+                        if ((it->first >> 21) != (uint64_t) keys) it = b1.tp_batch_graphs.erase(it); else ++it;
                 });
         }
         if (b0.tp_batch_graphs.size() >= kMaxTpBatchGraphs) {
@@ -330,6 +360,7 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
                     if (!gr.begin(st, er)) return false;
                     embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                     body_tp2(rank, w, rows, 0, keys, true, -1, batch_vhead_mode_);
+                    if (batch_div_) div_batch_tp2(rank, w, rows, keys);
                     return gr.end(st, er, core::CapturedGraph::Priority::Captured);
                 } catch (const std::exception& e) { er = e.what(); return false; }
             };
@@ -383,6 +414,7 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
                 try {
                     embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                     body_tp2(rank, w, rows, 0, keys, true, -1, batch_vhead_mode_);
+                    if (batch_div_) div_batch_tp2(rank, w, rows, keys);
                 } catch (const std::exception& e) {
                     er = e.what();
                     ok = false;
@@ -425,6 +457,7 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
             } else {
                 embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                 body_tp2(rank, w, rows, 0, keys, true, -1, batch_vhead_mode_);
+                if (batch_div_) div_batch_tp2(rank, w, rows, keys);
             }
             scatter_batch_tp2(rank, w, batch_vhead_mode_);
         } catch (const std::exception& e) {
@@ -499,16 +532,26 @@ bool Session::batch_end_tp2(std::optional<cudaError_t> synced) {
     std::string err;
     if (ok && cudaGetLastError() != cudaSuccess) ok = false;
     if (ok && m_.tp_experts()->failed(err)) ok = false;
-    for (const Seg& sg : segs_) {
+    for (size_t i = 0; i < segs_.size(); ++i) {
+        const Seg& sg = segs_[i];
         if (ok) {
             sg.s->stale_ = false;
             sg.s->cells_valid_ = sg.pos + sg.rows;
+            if (batch_div_) {
+                BatchScratch& b0 = m_.batch(0);
+                sg.s->div_win_ = true;
+                sg.s->div_pick_.assign(sg.s->pick_h_, sg.s->pick_h_ + sg.rows);
+                sg.s->div_a_ = b0.tp_div_h[i];
+                sg.s->div_tok_ = b0.tp_div_h[kTpMaxSlots + i];
+                std::memcpy(&sg.s->div_prob_, b0.tp_div_h + 2 * kTpMaxSlots + i, sizeof(float));
+            }
         } else {
             sg.s->head_rows_ = 0;
         }
     }
     segs_.clear();
     any_head_ = false;
+    batch_div_ = false;
     return ok && s1;
 }
 

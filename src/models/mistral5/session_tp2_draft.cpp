@@ -225,6 +225,64 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     tp_draft_screen_reduce(partial, out + 1, reinterpret_cast<float*>(out + 2), sync, st);
 }
 
+// Batch draft-in-verify: runs the MTP layer over all `rows` verify rows using shared BatchScratch buffers (leaving w.hn
+// untouched for scatter_batch_tp2 by writing MTP output into w.streams + 2 * w.R * E), selects each segment's accepted
+// row via tp_accept_row_segs into b.dr.hin[0..nseg-1], and screens all `nseg` draft heads in one batched call.
+void Session::div_batch_tp2(int rank, Work& w, int rows, int64_t keys) {
+    const MtpWeights& mt = *m_.mtp(rank);
+    BatchScratch& b = m_.batch(rank);
+    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream, side = rank == 0 ? side_ : r1_.side;
+    const cudaEvent_t fork_ev = rank == 0 ? fork_ev_ : r1_.fork_ev, join_ev = rank == 0 ? join_ev_ : r1_.join_ev;
+    const SdsaCache& mc = rank == 0 ? mtp_cache_ : r1_.mtp_cache;
+    const bk::TpSync& sync = m_.tp_dec(rank);
+    TpExpertStore* tp_ex = m_.tp_experts();
+    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used, nseg = (int) segs_.size();
+    const float eps = g_.rms_eps;
+    int32_t* pick = b.picks;
+    float* x = w.streams;
+    float* res = w.streams + (size_t) w.R * E;
+    float* mtp_hn = w.streams + (size_t) 2 * w.R * E;
+    const Mx8& head = m_.draft_head(rank);
+    const size_t partial_off = (bk::mx_screen_scratch_bytes_batch(head.rows, nseg) + 255) & ~(size_t) 255;
+    auto* partial = reinterpret_cast<bk::MxScreenPartial*>(static_cast<uint8_t*>(b.dr.screen) + partial_off);
+
+    tp_broadcast_i32(pick, sync, st, rows);
+    embed_rows(m_.embedding(), pick, rows, E, w.xa, st);
+    mtp_concat(w.xa, w.hn, mt.enorm, mt.hnorm, eps, rows, E, w.proj, st);
+    bk::native_quantize_q8_1(w.proj, w.xq, (int) mt.eh.K, rows, st);
+    bk::native_mxfp8_mmvq(mt.eh.w, w.xq, x, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
+    bk::rms_norm_rows(x, mt.moe.norm, rows, E, eps, w.xr, st);
+    bk::RouterArgs ra;
+    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w, w.lat,
+                                 LT, LT, E, rows, st);
+    bk::router_select(w.rlog, mt.moe.bias, rows, ra, w.ids, w.rw, st);
+    cudaEventRecord(fork_ev, st);
+    cudaStreamWaitEvent(side, fork_ev, 0);
+    {
+        const bk::PdlScope pdl(true, true);
+        moe_local_tp2(rank, w, mt.moe, rows, side);
+    }
+    cudaEventRecord(join_ev, side);
+    bk::rms_norm_rows(x, mt.attn_norm, rows, E, eps, w.xa, st);
+    sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, keys, w.upd, false, kMtpState, &sync);
+    cudaStreamWaitEvent(st, join_ev, 0);
+    tp_mtp_sdsa_moe_ar(x, w.upd, res, w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), k, E, LT,
+                       mt.moe.lat_norm, eps, w.latn, sync, st, rows);
+    bk::rms_norm_rows(res, mt.ffn_norm, rows, E, eps, w.xf, st);
+    shared_expert_tp2(rank, w, mt.moe, w.xf, rows, w.upd, false);
+    const int half_lt = LT / 2;
+    bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, mt.moe.lat_up.w, w.routed, E, half_lt, E, rows, st);
+    tp_mtp_ffn_ar_norm(w.upd, w.routed, res, mt.norm, eps, rows, E, mtp_hn, nullptr, sync, st);
+
+    tp_accept_row_segs(pick, w.io, b.gseg, nseg, mtp_hn, E, b.dr.hin, b.tp_div_d, st);
+    bk::native_quantize_q8_1(b.dr.hin, w.xq, E, nseg, st);
+    bk::mx_screen_top1_partial_batch(m_.head_screen(rank), head.w, w.xq, E, head.rows, nseg, m_.draft_map(rank),
+                                     b.dr.screen, partial, st);
+    tp_draft_screen_reduce(partial, b.tp_div_d + kTpMaxSlots,
+                           rank == 0 ? reinterpret_cast<float*>(b.tp_div_d + 2 * kTpMaxSlots) : nullptr, sync, st, nseg, 1);
+}
+
 bool Session::div_fits(int rows) const {
     const int64_t w = (int64_t) g_.n_embd + g_.n_latent;
     return m_.mtp(0) != nullptr && rows >= 1 && rows <= kMaxDrafts + 1 && w <= 4096 &&

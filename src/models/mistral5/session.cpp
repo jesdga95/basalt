@@ -315,6 +315,7 @@ BatchScratch::~BatchScratch() {
     if (sseg_h) cudaFreeHost(sseg_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (picks_h) cudaFreeHost(picks_h);
+    if (tp_div_h) cudaFreeHost(tp_div_h);
     if (r1_logits_host) cudaFreeHost(r1_logits_host);
 }
 
@@ -405,10 +406,9 @@ bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_
     b.sseg = (SdsaSeg*) a((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     b.tp_keep_d = (int32_t*) a(sizeof(int32_t));
-    if (rank == 0) {
-        b.logits = (float*) a((size_t) verify_rows * (size_t) g.n_vocab * sizeof(float));
-        b.picks = (int32_t*) a((size_t) verify_rows * sizeof(int32_t));
-    }
+    b.picks = (int32_t*) a((size_t) verify_rows * sizeof(int32_t));
+    b.tp_div_d = (int32_t*) a((size_t) 3 * kTpMaxSlots * sizeof(int32_t));
+    if (rank == 0) b.logits = (float*) a((size_t) verify_rows * (size_t) g.n_vocab * sizeof(float));
     if (mtp) {
         const int64_t E = g.n_embd, rows = kTpMaxSlots;
         auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
@@ -448,6 +448,12 @@ bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_
     if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * kTpMaxSlots * 4, cudaHostAllocPortable) != cudaSuccess) {
         b.dr.io_h = nullptr;
         err = "cannot pin tensor-mode batched drafter staging";
+        return false;
+    }
+    if (rank == 0 && mtp &&
+        cudaHostAlloc((void**) &b.tp_div_h, (size_t) 3 * kTpMaxSlots * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
+        b.tp_div_h = nullptr;
+        err = "cannot pin tensor-mode batch div staging";
         return false;
     }
     return true;

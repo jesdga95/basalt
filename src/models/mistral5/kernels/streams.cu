@@ -259,7 +259,31 @@ __global__ void relu2_q8_1_kernel(const float* __restrict__ x, float* __restrict
     q8_1_put(r, yq, i);
 }
 
+__global__ void __launch_bounds__(256) tp_accept_row_segs_kernel(const int32_t* pick, const int32_t* tok,
+                                                                 const GdpSeg* segs, const float* h, int width,
+                                                                 float* out, int32_t* a_out) {
+    bk::pdl_wait();
+    const int s = (int) blockIdx.x;
+    const int row0 = segs[s].row0, rows = segs[s].rows;
+    int a = 0;
+    while (a < rows - 1 && pick[row0 + a] == tok[row0 + a + 1]) ++a;
+    if (threadIdx.x == 0) a_out[s] = a;
+    const float4* src = reinterpret_cast<const float4*>(h + (size_t) (row0 + a) * width);
+    float4* dst = reinterpret_cast<float4*>(out + (size_t) s * width);
+    for (int v = threadIdx.x; v < (width >> 2); v += blockDim.x) dst[v] = src[v];
+}
+
 }  // namespace
+
+void tp_accept_row_segs(const int32_t* pick, const int32_t* tok, const GdpSeg* segs, int nseg, const float* h,
+                        int width, float* out, int32_t* a_out, void* stream) {
+    if (nseg < 1 || (width & 3) != 0 || ((uintptr_t) h & 15u) != 0 || ((uintptr_t) out & 15u) != 0)
+        throw std::runtime_error("mistral5 tp_accept_row_segs: nseg >= 1, width % 4 and 16-byte rows required");
+    bk::launch_pdl(tp_accept_row_segs_kernel, dim3((unsigned) nseg), dim3(256), 0, (cudaStream_t) stream, pick, tok,
+                   segs, h, width, out, a_out);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("mistral5 tp_accept_row_segs: ") + cudaGetErrorString(e));
+}
 
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream) {
     if (n <= 0) return;

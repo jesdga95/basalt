@@ -433,6 +433,10 @@ void tp_barrier(const basalt::kernels::TpSync& sync, void* stream);
 /// rows - 1; out [width] = h's row *a_out ([rows][width]). One block; graph-capture & PDL safe.
 void tp_accept_row(const int32_t* pick, const int32_t* tok, int rows, const float* h, int width, float* out,
                    int32_t* a_out, void* stream);
+/// Segmented `tp_accept_row` over `nseg` batch segments in `segs` (reads `segs[s].row0`/`segs[s].rows`): writes each
+/// segment's accepted row index into `a_out[s]` and copies row `row0 + a` of `h` into `out[s * width ..]`.
+void tp_accept_row_segs(const int32_t* pick, const int32_t* tok, const GdpSeg* segs, int nseg, const float* h,
+                        int width, float* out, int32_t* a_out, void* stream);
 
 /// Fused TP=2 FP32 all-reduce (+ optional elementwise add of `update2`) + 3-stream residual update + RMSNorm reads
 /// (+ optional fused Q8_1 quantization). Replaces `tp_allreduce_f32`/`tp_add_allreduce_f32` + `stream_step` in one
