@@ -6,6 +6,21 @@ and tools work as on [Hy4-flash](hy4-flash.md). This page covers what differs: t
 - [Precision](../precision/hy41-flash.md): quality against BF16, KV cache formats and long-context checks.
 - [Benchmarks and checks](hy41-flash-benchmarks.md): the standard benchmark, tuning runs and port checks.
 
+## Choosing a pack
+
+Pick the largest pack whose experts your GPUs can mostly hold. Experts that do not fit run from system RAM, which is slower.
+
+| Your machine | Pack | Conversion option | Loaded weights | Top-1 against BF16 |
+| --- | --- | --- | ---: | ---: |
+| One 96 GB card | NVFP4 | `--nvfp4` | about 85.4 GiB | 85.97% |
+| Smaller cards with the experts mostly in RAM | Q6_K and Q5_K (standard) | none | 110.3 GiB | 89.32% |
+
+The standard pack does not fit a 96 GB card, so part of its experts would run from RAM there. With NVFP4, an RTX PRO 6000
+[held every expert](https://github.com/jesdga95/basalt/pull/4492#issuecomment-8042188543) at an 8K context, using a pack of a
+modified Hy4.1-flash. Longer contexts take GPU memory from the experts. NVFP4 is also the faster choice on smaller cards, at
+[lower agreement with BF16](../precision/hy41-flash.md#against-the-bf16-reference). The NVFP4 size is its measured 86.4 GiB less
+what the [smaller drafter](#drafting) saves. Decoding speed at long context has not been measured for either pack.
+
 ## Convert from BF16
 
 **The default keeps routed experts at Q6_K in layers 17–33 and stores the other 24 expert layers as Q5_K.** On an RTX 5090
@@ -39,7 +54,7 @@ python3 tools/convert/convert.py --verify Hy4.1-flash-Q6_K-Q5_K.basalt --gguf Hy
 
 The converter recognizes a `Hy4.1-flash` prefix in the BF16 GGUF name or filename. For generic filenames
 pass `--name "Hy4.1-flash Q6_K-Q5_K"`. Omit `--dfly` for a target-only pack. For text only, skip the projector
-export and replace `--mmproj mmproj-Hy4.1-flash.gguf` with `--no-vision`. For the smaller NVFP4 variant,
+export and replace `--mmproj mmproj-Hy4.1-flash.gguf` with `--no-vision`. For the [NVFP4 pack](#choosing-a-pack),
 add `--nvfp4` and change both output and verification filenames. The separate `--dense-q6k` option
 changes dense projections on the NVFP4 path. For all Q6_K, add `--experts-q5k none`.
 `--experts-q5k LAYERS` names other Q5_K layers (`1-41` for all). Change the output filename with either. Rebuild from BF16 to change expert precision.
