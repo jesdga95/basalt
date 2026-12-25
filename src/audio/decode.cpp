@@ -136,30 +136,31 @@ bool resample_pcm(const float* in, size_t in_len, int in_rate, int out_rate,
     }
     out.resize(out_len);
 
-    // Anti-aliased Hann-windowed sinc interpolation. An output sample sits at one of `up` offsets between input samples, so
+    // Anti-aliased Hann-windowed sinc interpolation. An output sample sits at one of `phases` offsets between input samples, so
     // each offset's weights are computed once.
     const double cutoff = std::min(1.0, ratio);
     const double half_width = (double) kSincHalfTaps / cutoff;
     const int radius = (int) std::ceil(half_width);
-    const int64_t div = std::gcd(in_rate, out_rate);
-    const int64_t up = out_rate / div, down = in_rate / div;
+    const int64_t common = std::gcd(in_rate, out_rate);
+    const int64_t phases = out_rate / common, phase_step = in_rate / common;
     const int64_t taps = 2 * (int64_t) radius + 2;
-    const int64_t offsets = std::min<int64_t>(up, (int64_t) out_len);
-    std::vector<double> weights((size_t) (offsets * taps));
-    for (int64_t i = 0; i < offsets; ++i)
-        for (int64_t k = 0; k < taps; ++k)
-            weights[(size_t) (i * taps + k)] =
-                sinc_weight((double) (i * down % up) / (double) up - (double) (k - radius), half_width, cutoff);
+    const int64_t used_phases = std::min<int64_t>(phases, (int64_t) out_len);
+    std::vector<double> weights((size_t) (used_phases * taps));
+    for (int64_t i = 0; i < used_phases; ++i)
+        for (int64_t tap = 0; tap < taps; ++tap)
+            weights[(size_t) (i * taps + tap)] =
+                sinc_weight((double) (i * phase_step % phases) / (double) phases - (double) (tap - radius), half_width,
+                            cutoff);
 
     for (size_t i = 0; i < out_len; ++i) {
-        const int64_t first = (int64_t) i * down / up - radius;
-        const double* w = weights.data() + (int64_t) i % up * taps;
-        const int64_t k1 = std::min(taps, (int64_t) in_len - first);
+        const int64_t first_input = (int64_t) i * phase_step / phases - radius;
+        const double* tap_weights = weights.data() + (int64_t) i % phases * taps;
+        const int64_t tap_end = std::min(taps, (int64_t) in_len - first_input);
         double acc = 0.0;
         double wsum = 0.0;
-        for (int64_t k = std::max<int64_t>(0, -first); k < k1; ++k) {
-            acc += (double) in[first + k] * w[k];
-            wsum += w[k];
+        for (int64_t tap = std::max<int64_t>(0, -first_input); tap < tap_end; ++tap) {
+            acc += (double) in[first_input + tap] * tap_weights[tap];
+            wsum += tap_weights[tap];
         }
         out[i] = wsum > 1e-12 ? (float) (acc / wsum) : 0.0f;
     }

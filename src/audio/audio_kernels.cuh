@@ -38,11 +38,11 @@ void launch_audio_norm_res(float* x, const float* g, const float* w, int T, floa
                            cudaStream_t s);
 
 /// Local causal sliding-window attention (8 heads x 128, window context_left = 13, relative position bias, tanh softcap).
-/// qkv: [T, 3072] f32 ([Q | K | V]), rel_k: [R, 1024] f32 (R = context_left), pds: [128] softplus(per_dim_scale) f32.
+/// qkv: [T, 3072] f32 ([Q | K | V]), rel_k: [R, 1024] f32 (R = context_left), per_dim_scale: [128] softplus(per_dim_scale) f32.
 /// Writes clamped BF16 [T, 1024] to `out_bf16`.
-void launch_audio_local_attn(const float* qkv, const float* rel_k, const float* pds, __nv_bfloat16* out_bf16, int T,
-                             int context_left, float softcap, ClampRange q_cl, ClampRange k_cl, ClampRange v_cl,
-                             ClampRange o_in_cl, cudaStream_t s);
+void launch_audio_local_attn(const float* qkv, const float* rel_k, const float* per_dim_scale, __nv_bfloat16* out_bf16, int T,
+                             int context_left, float softcap, ClampRange q_clamp, ClampRange k_clamp, ClampRange v_clamp,
+                             ClampRange out_clamp, cudaStream_t s);
 
 /// GLU: glu_out[t, c] = clamp(g[t, c]) * sigmoid(clamp(g[t, cols + c])) for cols = 1024.
 void launch_audio_glu(const float* g, float* glu_out, int T, int cols, ClampRange in_clamp, cudaStream_t s);
