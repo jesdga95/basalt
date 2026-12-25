@@ -53,10 +53,15 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax), k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
     g_ = c.take<float>(C * (size_t) F), u_ = c.take<float>(C * (size_t) F);
     act_ = c.take<uint8_t>(fp8::act_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F})));
+    // A dense model's E4M3 caches take no context-wide fp16 buffers: a full layer's attention derives its keys in passes
+    // (AttnPrompt::planes) over the run from k_ to act_'s end. While it runs the preparation has read the projections k_
+    // and v_ hold, the products have read act_, and g_ and u_ are not written yet; its own rows, q_ and qp_, lie before k_.
+    if (c.base) planes_ = k_, plane_bytes_ = (size_t) (c.base + c.at - reinterpret_cast<uint8_t*>(k_));
     if (mlp_nvfp4) a4m_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, (size_t) F))), gsm_ = c.take<float>(C);
-    size_t one = 0;   // a full layer's cache cell whose keys are its values
-    for (int l = 0; l < g.n_layers; ++l)
-        if (g.shape(l).one) one = std::max(one, (size_t) g.shape(l).n_kv * g.shape(l).hd);
+    size_t one = 0;   // a full layer's cache cell whose keys are its values, where they take context-wide buffers
+    if (g.moe() || kv != KvType::F8)
+        for (int l = 0; l < g.n_layers; ++l)
+            if (g.shape(l).one) one = std::max(one, (size_t) g.shape(l).n_kv * g.shape(l).hd);
     k16_ = one ? c.take<uint16_t>((size_t) context * one) : nullptr;
     v16_ = one && kv == KvType::F8 ? c.take<uint16_t>((size_t) context * one) : nullptr;
     if (!g.moe()) return;
@@ -308,12 +313,14 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.span = span, a.k_norm = w.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m.kv_type();
         a.kv = caches[(size_t) l];
-        if (s.one) {   // its keys rotated once into fp16, read in place with the values
+        if (s.one && k16_) {   // its keys rotated once into fp16, read in place with the values
             const bool f8 = m.kv_type() == KvType::F8;
             derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
             a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
             a.sh.one = false;
             a.kv_type = KvType::F16;
+        } else if (s.one) {   // the same, as many keys at a time as the chunk's spent buffers hold
+            a.planes = planes_, a.plane_bytes = plane_bytes_;
         }
         a.out = q_;   // the projections are spent
         attn_prompt(a, rows, st);
@@ -376,15 +383,23 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             fp4d::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, a4m_, gsm_, nullptr, st);
             fp4d::product(w.gate.w, w.gate.scale, F, E, a4m_, gsm_, rows, g_, F, false, st);
             fp4d::product(w.up.w, w.up.scale, F, E, a4m_, gsm_, rows, u_, F, false, st);
-            gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
-            fp4d::quantize(g_, rows, F, F, a4m_, gsm_, st);
+            if (gelu_quantize_fits(F, true)) {   // both products have read a4m_ and gsm_
+                gelu_quantize(g_, u_, rows, g.n_ff, F, a4m_, gsm_, st);
+            } else {
+                gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
+                fp4d::quantize(g_, rows, F, F, a4m_, gsm_, st);
+            }
             fp4d::product(w.down.w, w.down.scale, E, F, a4m_, gsm_, rows, mlp_, E, false, st);
         } else {
             fp8::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, act_, nullptr, st);
             const fp8::Segment gu[2] = {{w.gate.w, w.gate.rows, w.gate.scale, g_, F}, {w.up.w, w.up.rows, w.up.scale, u_, F}};
             fp8::gemm_segmented(gu, 2, E, act_, rows, fp8::Epilogue::Store, st);
-            gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
-            fp8::quantize(g_, rows, F, F, act_, st);
+            if (gelu_quantize_fits(F, false)) {   // the product has read act_
+                gelu_quantize(g_, u_, rows, g.n_ff, F, act_, nullptr, st);
+            } else {
+                gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
+                fp8::quantize(g_, rows, F, F, act_, st);
+            }
             fp8::gemm(w.down.w, E, F, w.down.scale, act_, rows, mlp_, E, fp8::Epilogue::Store, st);
         }
         if (g.moe()) cudaStreamWaitEvent(st, join_ev_, 0);
