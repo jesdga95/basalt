@@ -107,6 +107,14 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(conversation_restore_test PROPERTIES TIMEOUT 600)
 endif()
 
+# disk-spill restart across undersized write queues against the ample-queue restore control
+if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME disk_spill_restore_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/disk_spill_restore_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} -- ${BASALT_BATCH_IDENTITY_ARGS})
+  set_tests_properties(disk_spill_restore_test PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+endif()
+
 # images on a layer split: the in-engine encoder lends the main card's expert-cache slots and gives them back, and the
 # picture's rows go through the split prompt path (two cards; a pack with --vision dynamic, e.g. Qwen4-35B-A3B)
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
