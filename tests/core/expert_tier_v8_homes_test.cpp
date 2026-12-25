@@ -1,7 +1,7 @@
 // tests/core/expert_tier_v8_homes_test.cpp - tiered multi-class VRAM slots for v8 main-card homes (homes_.main > 0):
 // capacity-matched placement, VRAM savings vs uniform max_b, byte-exact home swaps with and without file spill, homes
 // of every size that keep moving through exact-size RAM places, homes that stay when the RAM budget is a byte short of a
-// free place of each size or the tier is frozen, lookups that return each expert's own bytes with swaps in flight and
+// free place of each size or the tier is frozen, lookups that return each expert's own bytes with swaps outstanding and
 // across requests, exact zero-slack sizing when all experts reside as main-card homes, and the planned RAM of a pack
 // with a uniform layer.
 #include "basalt/core/expert_tier.hpp"
@@ -202,7 +202,7 @@ int main() {
             int gone[3], moved[3];
             moved_by_size(gone, moved);
             Lcg r4{13579};
-            // what a lookup hands the CPU and the card, checked while earlier swaps are still in flight
+            // what a lookup hands the CPU and the card; its layer's swaps have landed, the other layers' have not
             std::vector<uint8_t> got(l_xl.bytes);
             auto check_lookup_bytes = [&](int l, const core::ExpertTier::Lookup& lk) {
                 const auto& ly = layers[(size_t) l];
@@ -213,9 +213,14 @@ int main() {
                     CHECK(std::memcmp(lk.dev[i] ? got.data() : lk.host[i], want, ly.expert_bytes[e]) == 0);
                 }
             };
-            for (int t = 0; t < 600; ++t) {
+            int outstanding = 0;   // experts whose swap a request's end had still to land
+            bool ok = true;
+            for (int t = 0; t < 600 && ok; ++t) {
                 if (t % 150 == 100) {   // the next request starts: the tier settles and forgets its use, the experts stay
+                    moved_by_size(gone, moved);
                     tier4.settle();
+                    moved_by_size(gone, moved);
+                    outstanding += moved[0] + moved[1] + moved[2];
                     tier4.forget_use();
                     check_homes_bytes();
                 }
@@ -224,7 +229,7 @@ int main() {
                     moved_by_size(gone, moved);
                 }
                 tier4.begin_token(1);
-                for (int l = 0; l < kLayers; ++l) {
+                for (int l = 0; l < kLayers && ok; ++l) {
                     int32_t ids[4];
                     int n = 0;
                     while (n < 4) {
@@ -234,17 +239,20 @@ int main() {
                         if (!dup) ids[n++] = e;
                     }
                     core::ExpertTier::Lookup lk;
-                    CHECK(tier4.lookup(l, ids, 4, lk, err));
-                    CHECK(tier4.await_reads(err));
+                    tier4.pump(l, 0);
+                    ok = tier4.lookup(l, ids, 4, lk, err) && tier4.await_reads(err);
+                    CHECK(ok);
+                    if (!ok) break;
                     check_lookup_bytes(l, lk);
                     tier4.promote(l, lk);
                     tier4.mark_gap(nullptr);
-                    tier4.pump(l, 4);
+                    tier4.pump(-1, 3);
                 }
             }
             tier4.settle();
             check_homes_bytes();
             moved_by_size(gone, moved);   // the last 100 tokens: homes of every size still move after many swaps
+            CHECK(c.homes_move == (outstanding > 0));
             for (int i = 0; i < 3; ++i) CHECK(c.homes_move ? gone[i] > 0 && moved[i] > 0 : gone[i] == 0);
             std::printf("expert_tier_v8_homes_test: %s ok (vram=%llu < uniform=%llu, homes off the card XL %d, MD %d, SM %d; moved last %d, %d, %d)\n",
                         c.name, (unsigned long long) actual_h, (unsigned long long) uniform_h, gone[0], gone[1], gone[2],
