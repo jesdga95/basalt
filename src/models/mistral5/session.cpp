@@ -396,7 +396,7 @@ Session::~Session() {
     }
     if (stream_) cudaStreamSynchronize(stream_);
     m_.unregister_session(this);
-    if (backed_ > 0 || pk_.backed() > 0) pk_.trim(0, m_.kv_pool());
+    if (backed_ > 0 || pk_.backed() > 0 || pk_.backing() > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -450,7 +450,7 @@ bool Session::init(std::string& err) {
                                    KvFmt::Bf16, kv_layer_cs_[caches_.size()], idx_cs_};
     } else {
         std::vector<void*> at;
-        cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err, false);
+        cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err, false, /*shareable=*/true);
         if (cs_ == 0) return false;
         cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
         idx_cs_ = 0;

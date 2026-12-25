@@ -33,7 +33,8 @@ public:
     /// With an active `reservoir` (a held KV floor) the new bytes are backed by its pages, one granule each: the floor's free
     /// pages first (no device memory is asked for), new ones above it (those need `keep_free` left free). An array that
     /// has backing keeps the source of its first bytes (the reservoir, or its own mappings) until a trim leaves it none.
-    bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr);
+    bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr,
+                KvReservoir* reservoir = nullptr, uint64_t* freed_physical = nullptr);
     /// The device bytes ensure(bytes) would back beyond what is backed now (its rounding included); 0 when it backs nothing.
     uint64_t growth(uint64_t bytes) const;
     /// The device bytes ensure(bytes) backs from nothing (its rounding included), whatever is backed now; 0 for a plain
@@ -42,22 +43,28 @@ public:
     /// Gives back the whole allocations that lie past `bytes` (the device is synchronised first); the address range stays.
     /// Nothing is released when the device cannot be confirmed idle or the array's backing is uncertain.
     /// With an active `reservoir` the pages go back to it (the floor first, the driver above it).
-    void trim(uint64_t bytes, KvReservoir* reservoir = nullptr);
+    /// When `freed_physical` is set, stores the physical bytes whose last reference was dropped by this call.
+    void trim(uint64_t bytes, KvReservoir* reservoir = nullptr, uint64_t* freed_physical = nullptr);
     /// The physical device bytes trim(bytes) would release (0 for a plain, unusable, or still-shared extent).
     uint64_t reclaimable(uint64_t bytes = 0) const;
     /// Best-effort unmap of all recorded VMM extents (including after the array becomes unusable) so physical
     /// pages return to the reservoir/driver immediately; preserves `unusable_`.
-    void release_mappings();
+    /// When `freed_physical` is set, stores the physical bytes whose last reference was dropped by this call.
+    void release_mappings(uint64_t* freed_physical = nullptr);
     /// Maps all complete physical granules of `src` strictly inside `[0, prefix_bytes)` read-only at the same offsets in
     /// this array (zero new physical VRAM and zero copy). Both arrays must be shareable and VMM-backed on the same device with matching
     /// granularity, and the device must be idle before calling. Returns the byte length `[0, returned)` now shared
-    /// (a multiple of `granule()`, 0 when sharing is inapplicable).
-    uint64_t share_prefix_from(ElasticArray& src, uint64_t prefix_bytes, std::string& err);
+    /// (a multiple of `granule()`, 0 when sharing is inapplicable). When `freed_physical` / `src_freed_physical` are set,
+    /// stores physical bytes whose last reference was dropped on `this` / `src` (replaced extents or failure rollback).
+    uint64_t share_prefix_from(ElasticArray& src, uint64_t prefix_bytes, std::string& err,
+                               uint64_t* freed_physical = nullptr, uint64_t* src_freed_physical = nullptr);
     /// Ensures every backed extent overlapping `[offset, backed())` is privately writable (copy-on-write): extents with
     /// sole ownership simply flip back to read-write; shared extents are replaced by fresh private pages copying the full
     /// granule so every cell in a boundary-straddling page stays intact. No-op when `offset >= read_only_end()`.
+    /// When `allocated_physical` / `freed_physical` are set, stores physical bytes newly allocated / released by this call.
     bool privatize_from(uint64_t offset, uint64_t keep_free, std::string& err, void* stream = nullptr,
-                        KvReservoir* reservoir = nullptr);
+                        KvReservoir* reservoir = nullptr, uint64_t* allocated_physical = nullptr,
+                        uint64_t* freed_physical = nullptr);
     /// Physical bytes that `privatize_from(offset)` would allocate for still-shared read-only granules (`use_count > 1`).
     uint64_t privatize_bytes(uint64_t offset) const;
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
@@ -77,12 +84,15 @@ public:
     uint64_t shared_prefix_with(const ElasticArray& other, uint64_t max_bytes) const;
     /// The array is one whole allocation (no virtual memory management): backed and zeroed from open, never trimmed.
     bool plain() const { return plain_; }
+    /// The array maps one granule per physical handle and supports copy-on-write prefix sharing.
+    bool shareable() const { return shareable_; }
     /// The array is backed by host NUMA VMM rather than device VRAM.
     bool host_vmm() const { return host_vmm_; }
 
 private:
     struct Page;
-    bool ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir);
+    bool ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir,
+                        uint64_t* freed_physical);
     std::shared_ptr<Page> alloc_page(KvReservoir* reservoir, uint64_t bytes, bool* oom);
     void recompute_read_only_end();
     struct Extent {

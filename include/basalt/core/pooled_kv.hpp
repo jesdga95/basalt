@@ -9,12 +9,14 @@
 #include "basalt/core/kv_pool.hpp"
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/kv_reservoir.hpp"
+#include "basalt/core/pooled_kv_cow.hpp"
 
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::core {
@@ -65,15 +67,16 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
 class PooledKv {
 public:
     /// A cache of `per_cell` bytes a position over `cells` positions, reserved on the current device and backed on demand;
-    /// its fixed address (null with `err` when the range cannot be reserved).
-    void* add(uint64_t per_cell, int64_t cells, std::string& err, bool host_vmm = false);
+    /// its fixed address (null with `err` when the range cannot be reserved). With `shareable`, maps one granule per
+    /// handle so complete immutable prefix granules can be copy-on-write shared across sessions.
+    void* add(uint64_t per_cell, int64_t cells, std::string& err, bool host_vmm = false, bool shareable = false);
     /// Caches of `per_cell[i]` bytes a position over `cells` positions in one range, a position's cells side by side (each
     /// at a 16-byte offset): cache i's cell p at at[i] + p * stride. The range maps whole allocation granules as the
     /// conversation grows, so a sequence's cells cost one granule of every stride x granule positions, not a granule of
     /// every cache. A range of fewer cells than the context (a sliding window's ring, cell p % cells) maps at most its
     /// cells. Returns the stride, 0 with `err` when the range cannot be reserved.
     int64_t add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err,
-                      bool host_vmm = false);
+                      bool host_vmm = false, bool shareable = false);
     /// The stride of the first add_cells range (0: none).
     int64_t stride() const { return stride_; }
     /// A region of `bytes` (a session's recurrent state and window buffers) backed whole while any position is: by the
@@ -84,6 +87,36 @@ public:
     bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free = 0);
     /// Every cache past `positions` given back to `shared` (the device is synchronised first: ElasticArray::trim).
     void trim(int64_t positions, SharedKvPool& shared);
+    /// Maps all complete physical granules of `src`'s shareable per-position caches strictly inside `[0, positions)`
+    /// read-only at the same offsets in `this` (zero new physical VRAM and zero copy), trimming any stale read-only tail
+    /// past the newly shared prefix and crediting `shared` for any replaced or trimmed sole-owner pages. Fixed regions and
+    /// non-shareable/host-VMM/plain caches are untouched. Returns total bytes shared (0 with empty `err` when inapplicable;
+    /// non-empty `err` on a fatal mapping error).
+    uint64_t share_prefix_from(PooledKv& src, int64_t positions, SharedKvPool& shared, std::string& err);
+    /// Unmaps stale read-only shared granules strictly past `keep_positions` without copy-on-write duplication (`<= 0`
+    /// releases all backing like `trim(0)` when read-only pages are held). Returns `usable()`.
+    bool trim_read_only(int64_t keep_positions, SharedKvPool& shared);
+    /// Ensures every backed per-position granule overlapping `[position, backed())` is privately writable (copy-on-write),
+    /// charging `shared` for newly allocated physical pages (`use_count > 1`) while flipping sole-owner pages in place.
+    /// O(1) no-op when `position` lies past all read-only granules.
+    bool privatize_from(int64_t position, SharedKvPool& shared, void* stream, bool& refused, std::string& err,
+                        uint64_t keep_free = 0);
+    /// Whether any per-position cache currently holds read-only shared prefix granules.
+    bool has_read_only() const;
+    /// Whether any read-only shared prefix granule overlaps `[position, backed())`.
+    bool needs_privatize(int64_t position) const;
+    /// Physical device bytes `privatize_from(position)` would allocate for still-shared granules (`use_count > 1`).
+    uint64_t privatize_bytes(int64_t position) const;
+    /// Physical device bytes backed by granules currently shared with at least one other session.
+    uint64_t shared_bytes() const;
+    /// Physical bytes mapped by this session not yet recorded in `seen` (adds their handles to `seen`).
+    uint64_t unique_backing(std::unordered_set<unsigned long long>& seen) const;
+    /// Physical device VRAM bytes mapped by this session not yet recorded in `seen` (excluding host-VMM arrays).
+    uint64_t unique_device_backing(std::unordered_set<unsigned long long>& seen) const;
+    /// If `ptr` lies within one of this session's caches and `other_ptr` lies at the same offset in `other`'s matching
+    /// cache, returns the shared physical byte prefix `[0, returned)` and sets `ptr_offset`; otherwise 0.
+    uint64_t shared_prefix_for_ptr(const PooledKv& other, const void* ptr, const void* other_ptr,
+                                   uint64_t& ptr_offset) const;
     bool empty() const { return arrays_.empty(); }
     int64_t backed() const { return backed_; }
     /// The device bytes the caches map now (host-VMM arrays included).
@@ -118,10 +151,12 @@ public:
     bool out_of_memory() const;
 
 private:
+    void release_all_locked(SharedKvPool& shared);
+    void recompute_backed_locked();
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
     int64_t backed_ = 0, stride_ = 0;
-    uint64_t unmapped_ = 0;
+    uint64_t unmapped_ = 0, unmapped_held_ = 0;
 };
 
 }  // namespace basalt::core
