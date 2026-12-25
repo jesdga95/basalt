@@ -1,6 +1,7 @@
 // src/models/deepseek41/session_step.cpp - Session single-token stepping: the Engram rows, head and tail enqueue, graph run, step and rewind.
 #include "basalt/core/lab_clock.hpp"
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cstring>
 
@@ -62,6 +63,7 @@ bool Session::engram_project_of(int il, int T, void* s, float* erow, void* q8, f
     if (!kvw) return false;
     const int n_cols = m_.pack().engram.hash.n_cols();
     dense_f32(*kvw, erow, q8, ekv, n_cols * 256, (int) (5 * g_.n_embd), T, s);
+    op_[(size_t) m_.card_of(il)]->adapt_chunk(il, At::Engram, erow, ekv, T, s);
     return true;
 }
 
@@ -141,6 +143,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
 
     // each sublayer's mixes run beside its collapse: only its expansion reads them (captured after the collapse, so a
     // graph launch starts the collapse's branch first)
+    const kernels::PdlScope pdl_layer(true, true);
     DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
     if (pre_prev) {
         hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps,
@@ -151,11 +154,14 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
             for (int t = 0; t < T; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
         rms_norm(cur_, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, normed_, st);
     }
-    DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
-    if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, T, (int) n, mix_st_);
-    hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), T, hca,
-             hc_ws_, coef_a_, mix_st_);
-    DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
+    {
+        const kernels::PdlScope pdl_off(false);
+        DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
+        if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, T, (int) n, mix_st_);
+        hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), T,
+                 hca, hc_ws_, coef_a_, mix_st_);
+        DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
+    }
     dump("hc_attn_pre", il, pos, cur_, n * sizeof(float));
     if (T == 1 && !one_row_half(T) ? !ops_->attention(il, pos, token, normed_, attn_out_, st, err_)
                : !ops_->attention_window(il, T, normed_, attn_out_, st, err_))
@@ -167,22 +173,28 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
 
     // FFN sublayer (the collapse uses the attention sublayer's pre-mix: single-pass mHC); its mixes are read by the
     // next layer, so they join at the end of the head
-    DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
-    DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
-    hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), T, hca,
-             hc_ws_, coef_f, mix_st_);
-    DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
+    {
+        const kernels::PdlScope pdl_off(false);
+        DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
+        DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
+        hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), T,
+                 hca, hc_ws_, coef_f, mix_st_);
+        DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
+    }
     hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps,
-                        dump_dir_.empty() ? nullptr : cur_, normed_, st);
+                    dump_dir_.empty() ? nullptr : cur_, normed_, st);
     dump("hc_ffn_pre", il, pos, cur_, n * sizeof(float));
     // the routed experts' rows go out beside the router; the ids follow both
-    DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
-    DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
-    ops_->stage_rows(T, normed_, row_st_);
-    DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
-    if (far_) {   // lab: the shared expert's rows go to the other card; joined at the head's end
-        ops_->far_send(il, T, normed_, row_st_);
-        DS_CUDA(cudaEventRecord(row_ev_[0], row_st_));
+    {
+        const kernels::PdlScope pdl_off(false);
+        DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
+        DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+        ops_->stage_rows(T, normed_, row_st_);
+        DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+        if (far_) {   // lab: the shared expert's rows go to the other card; joined at the head's end
+            ops_->far_send(il, T, normed_, row_st_);
+            DS_CUDA(cudaEventRecord(row_ev_[0], row_st_));
+        }
     }
     route_rows(*m_.tensor(il, "ffn_gate_inp.weight"), normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
     if (float* to = ops_->logits_out()) copy_words(rlogits_, to, T * g_.n_expert, st);   // lab: ahead of the ids
@@ -202,6 +214,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     if (const uint16_t* gate = m_.early_gate(il); gate != nullptr && ops_->early_out(il) != nullptr) {   // lab: which experts will a later layer ask for?
         if (core::ExpertTier::lab_warm() > 0) {   // LAB_WARM: the next layer's first choices that RAM holds, named beside the shared expert
             if (names_next(il) && !far_) {
+                const kernels::PdlScope pdl_off(false);
                 DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
                 DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
                 router_logits_bf16(normed_, gate, T, ra, rlogits_, row_st_);
@@ -238,6 +251,7 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
         add(moe_out_, sh_out_, ffn_sum_, (int) n, st);
     }
     hc_post(ffn_sum_, x2_, coef_f_[il & 1], kHcCoef, T, (int) n, x_, st);
+    ops_->adapt_window(il, At::Stream, x_, x_, T, st);
     dump("l_out", il, pos, x_, 4 * n * sizeof(float));
     return true;
 }
@@ -249,9 +263,8 @@ bool Session::names_next(int il) const {
 
 cudaGraphExec_t& Session::head_graph(int il, bool with_prev_tail, int T) {
     if (one_row_half(T)) return pipe_head_g_[((lossy_ ? (size_t) g_.n_layers : 0) + (size_t) il) * 2 + (with_prev_tail ? 1 : 0)];
-    const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
-    const size_t far = far_ ? (size_t) g_.n_layers * 4 * kMaxWindow : 0;   // lab
-    return head_g_[far + lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
+    const size_t set = (size_t) g_.n_layers * 2 * kMaxWindow, at = (lossy_ ? set : 0) + (far_ ? 2 * set : 0) + (adapter_ >= 0 ? 4 * set : 0);   // (far: lab)
+    return head_g_[at + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
 }
 
 // lab: a window that did not follow this session's last one (a new prompt, another chat in between) teaches nothing.
@@ -474,16 +487,19 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
 
 bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
     err_.clear();
+    kv_valid_ = std::min(kv_valid_, pos);
     bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
+    if (ok) kv_valid_ = (int64_t) hist_.size();
     if (ok && drafter_) {
         feat_pos0_ = pos;
         feat_n_ = T;
     }
     if (!ok) {
         if (m_.far()) m_.far()->release();   // lab: no card waits for the other any longer
-        // Early reads and their deferred projection may have started before the failing operation.
+        // Early reads and their deferred projection or deferred peer share may still be in flight.
         for (int c = 0; c < nc_; ++c) {
             ToCard there(*this, c);
+            if (op_[(size_t) c]) op_[(size_t) c]->end_window();
             (void) cudaStreamSynchronize(stream_);
             (void) cudaStreamSynchronize(mix_st_);
             (void) cudaStreamSynchronize(eng_st_);
@@ -572,6 +588,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         std::string se;
         for (int c = card_lo; c < card_hi; ++c)
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
+        const std::vector<int32_t> rows((size_t) T, adapter_);
+        for (int c = card_lo; c < card_hi; ++c) op_[(size_t) c]->stage_adapters(rows, stream_on(c));
     }
     if (lossy_ && m_.see() != nullptr) lossy_->land_reads();   // lab: what was read ahead of the step counts
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
@@ -592,7 +610,6 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     hist_.resize((size_t) pos);   // a position before the end drops the rejected rows of a window
     hist_.insert(hist_.end(), tokens, tokens + T);
-    kv_valid_ = (int64_t) hist_.size();
     dump("hc_init", -1, pos, x_, 4 * n * sizeof(float));
 
     const auto engram_ask = [&](bool first) {
@@ -823,20 +840,25 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         return true;
     }
 
-    // head: collapse with the last FFN's pre-mix, norm, Q6_K output matrix
-    hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, T, (int) n, cur_, st);
-    dump("hc_out", -1, pos, cur_, n * sizeof(float));
-    rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, normed_, st);
-    dump("result_norm", -1, pos, normed_, n * sizeof(float));
-    const DevTensor* head = m_.tensor("output.weight");
-    if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
-    if (can_use_vhead(T, logits_out != nullptr)) {
-        kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, T, st);
-        kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(), st);
-        head_vstate_.record(true, T);
-    } else {
-        dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
-        head_vstate_.record(false, T);
+    // head: collapse with the last FFN's pre-mix, norm, output matrix
+    {
+        const kernels::PdlScope pdl_head(true, true);
+        hc_pre_rms_norm(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef,
+                        (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps,
+                        dump_dir_.empty() ? nullptr : cur_, normed_, st);
+        dump("hc_out", -1, pos, cur_, n * sizeof(float));
+        dump("result_norm", -1, pos, normed_, n * sizeof(float));
+        const DevTensor* head = m_.tensor("output.weight");
+        if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
+        if (can_use_vhead(T, logits_out != nullptr)) {
+            kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, T, st);
+            kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(),
+                               st);
+            head_vstate_.record(true, T);
+        } else {
+            dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
+            head_vstate_.record(false, T);
+        }
     }
     // lab: ahead of end_window: the promotions it queues are megabytes on the same copy engine
     if ((T > 1 || half == Half::Second) && draw_kernel_ && sampling_.n_drawn > 0)

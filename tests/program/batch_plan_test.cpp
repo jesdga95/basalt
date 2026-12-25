@@ -33,9 +33,9 @@ void prompt_windows() {
     check(prompt_window_queue(commands, slots) && slots[0].stop && !slots[1].stop &&
           commands == std::deque<std::string>{"BSTOP 1"}, "a stop for the slot being admitted stays queued");
     slots[0].stop = false;
-    commands = {"BSTOP 1", "PFREE 2"};
+    commands = {"BSTOP 1", "TRACE"};
     check(prompt_window_queue(commands, slots) && !slots[0].stop && commands.size() == 2,
-          "an ended request's stop and PFREE stay queued without holding the running slot's windows");
+          "an ended request's stop and TRACE stay queued without holding the running slot's windows");
     slots[0].stop = false;
     commands = {"BGEN 1 4 3,4", "BSTOP 0"};
     check(!prompt_window_queue(commands, slots) && commands.size() == 2 && !slots[0].stop,
@@ -257,6 +257,34 @@ void prompt_yield() {
     check(prompt_first_windows(slots, [] { return false; }, [&] { return basalt::program::serve::prompt_window_queue(commands, slots); },
                                [&] { ++windows; return true; }) && windows == 0 && commands.size() == 2,
           "pending control commands retain their place before extra first windows");
+    slots[1].active = true;
+    slots[1].produced = 0;
+    slots[1].swapped = true;
+    windows = 0;
+    check(prompt_first_windows(slots, [] { return false; }, ready, [&] { ++windows; return true; }) && windows == 0,
+          "an admitted slot preempted for KV room does not hold the read back for rounds of the others");
+    slots[1].swapped = false;
+
+    using basalt::program::serve::prompt_first_windows_before_resume;
+    constexpr int kBetween = (std::numeric_limits<int>::max)();   // reads between rounds, never beside them
+    check(prompt_first_windows_before_resume(true, true, true, false, 0, 0, 0, 1),
+          "a model that yields inside a chunk always gives the admitted slots their turn before the read resumes");
+    check(prompt_first_windows_before_resume(true, true, false, true, 56304, 16384, 0, kBetween),
+          "a between-rounds model that parked at a chunk's end gives the turn too");
+    check(!prompt_first_windows_before_resume(true, true, false, true, 56304, 16384, 0, 8192),
+          "a model that reads beside the running slots overlaps them anyway and takes no turn");
+    check(!prompt_first_windows_before_resume(true, true, false, true, 115, 8192, 0, kBetween),
+          "a short rest is read first, not held back behind a turn");
+    check(!prompt_first_windows_before_resume(true, true, false, false, 56304, 16384, 0, kBetween),
+          "with no slot running there is no one to give a turn to");
+    check(!prompt_first_windows_before_resume(false, true, true, true, 56304, 16384, 0, kBetween),
+          "the turn comes when the resumed read starts, not between its chunks");
+    check(!prompt_first_windows_before_resume(true, false, true, true, 56304, 16384, 0, kBetween),
+          "a read that never gave way takes no turn of this kind");
+    using basalt::program::serve::prompt_first_turn_takes_lines;
+    check(prompt_first_turn_takes_lines(true, true), "a read that yields inside a chunk lets control lines in during its turn");
+    check(!prompt_first_turn_takes_lines(true, false), "the turn before a read that parked at a chunk's end lets control lines wait");
+    check(!prompt_first_turn_takes_lines(false, true), "the turn before a fresh read lets control lines wait");
 
     using basalt::program::serve::prompt_first_windows_before_read;
     constexpr int kNoBeside = (std::numeric_limits<int>::max)();
@@ -402,6 +430,14 @@ int run_batch_plan_test() {
     check(batch_fair_shares(Rows(20, 3), 16) == Rows(20, 16), "more slots than rows: each may take the cap");
 
     check(batch_groups({8, 8}, 16) == Groups{{0, 1}}, "two halves run as one batch");
+    {
+        Groups g{{0, 1, 2}, {3}, {4, 5}};
+        basalt::program::serve::part_adapted_groups(g, {false, true, false, true, true, true});
+        check(g == Groups{{0, 2}, {1}, {3}, {4, 5}}, "the base model's windows and adapters' never share a group");
+        Groups base{{0, 1}, {2}};
+        basalt::program::serve::part_adapted_groups(base, {false, false, false});
+        check(base == Groups{{0, 1}, {2}}, "without an adapter the groups stay as they are");
+    }
     check(batch_groups({6, 5, 5}, 16) == Groups{{0, 1, 2}}, "three shares run as one batch");
     check(batch_groups({16, 16}, 16) == Groups{{0}, {1}}, "two full windows run one after the other");
     check(batch_groups({10, 8, 6}, 16) == Groups{{0, 2}, {1}}, "first fit: a later window fills the first group");

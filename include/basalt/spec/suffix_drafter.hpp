@@ -30,10 +30,16 @@ public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
 
-    /// Only extend greedy copies. A sampled continuation tends to diverge early, leaving most of
-    /// a wide verification unused. Keep the regular window at a short tail or under a grammar.
-    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained) {
-        if (!greedy || constrained || room <= neural) return neural;
+    /// The rows a copy may fill. A greedy, unconstrained one takes the verifier's whole width. A sampled continuation, or
+    /// one under a grammar, tends to diverge earlier, leaving most of a wide verification unused: it goes as wide as
+    /// `wide_cap`, the width its own copies have earned (WideCopy, draft_policy.hpp; 0: the regular window). Keep the
+    /// regular window at a short tail.
+    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained, int wide_cap = 0) {
+        if (room <= neural) return neural;
+        if (!greedy || constrained) {
+            if (wide_cap <= neural || lookup <= neural) return neural;
+            if (wide_cap < lookup) lookup = wide_cap;
+        }
         return room < lookup ? (int) room : lookup;
     }
 
@@ -71,6 +77,11 @@ public:
     /// With prompt_numbers, one irregular numeric field may follow an unambiguous list in the prompt.
     int propose_series(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
                        const std::function<int32_t(std::string_view)>& piece, bool prompt_numbers = false) const;
+
+    /// Reordered fields from the prompt, when three completed reply rows agree on one mapping.
+    /// A control token has no bytes. The encoder uses only immutable tables and local scratch.
+    int propose_fields(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
+                       const std::function<bool(std::string_view, std::vector<int32_t>&)>& encode) const;
 
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }

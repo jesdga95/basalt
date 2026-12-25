@@ -53,6 +53,10 @@ struct WindowRowPtrs;
 /// lab: LAB_SIZES: to mapped host memory: [r] the squared length of row r of `rows` (n_tokens * k of them), [n_tokens * k + r] its weight, then the squared length of each row of `out`.
 void row_sizes(const WindowRowPtrs& rows, const float* w, int n_tokens, int k, int n, const float* out, float* host, void* stream);
 
+/// Copies n_tokens x n_embd floats from `x` to mapped host memory `dst_host` and quantizes `x` to Q8_1 blocks at
+/// `dst_q8_1` in a single pass (bitwise identical to copy_rows + quantize_q8_1_rows).
+void stage_rows_q8_1(const float* x, float* dst_host, void* dst_q8_1, int n_tokens, int n_embd, void* stream);
+
 /// Replicates each token row src[t][0..n_embd) into all kHcMult streams dst[t][s][0..n_embd) (n_embd a multiple of 4).
 void broadcast_streams(const float* src, float* dst, int n_tokens, int n_embd, void* stream);
 

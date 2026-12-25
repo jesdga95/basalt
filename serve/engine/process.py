@@ -35,6 +35,8 @@ Protocol (one line each):
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it, and a read of it that gave way stays in its slot as an idle
     conversation unless the same prompt is held again under another handle.
+    With `INFO prefix_min=N`, `PHEAD <handle> <other,...>` replies at once with `PHEAD <handle> <other>:<shared> ...`:
+    exact token starts of held prompts, independent of slots and control lines.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `WAIT <slot> <positions>` is a bounded heartbeat while
     no active slot can run beside a disk write (the scheduler waits for room, not hung); `BWAIT <slot>` instead of BADM: the KV pool has no
@@ -83,7 +85,7 @@ from serve.engine.process_run import EngineRun, FATAL_PREFIXES  # noqa: F401
 from serve.engine.flags import flag_int, flag_value
 from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import CLIP_KEY, REPLY_KEY
+from serve.prompt import ADAPTER_KEY, CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
 from serve.util.text import valid_think_close, valid_think_close_seq
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
@@ -96,6 +98,7 @@ from serve.engine.process_control import EngineControl
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
 from serve.engine.process_slots import EngineSlots
 from serve.engine.process_batch import EngineBatch
+from serve.engine.process_prefix import EnginePrefixes
 from serve.engine.process_batch import SLOT_MARGIN  # noqa: F401
 from serve.engine.process_solo import EngineSolo
 
@@ -138,7 +141,7 @@ def _run_field(name):
                     lambda engine, value: setattr(engine._run, name, value))
 
 
-class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
+class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EnginePrefixes):
     """The resident engine process. Per-request sampling goes as `k=v` keys between max_new and the ids;
     an absent or zero temperature is greedy and not forwarded."""
     silence_s = ENGINE_SILENCE_S         # kept across restart()
@@ -242,12 +245,26 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     # The prompt read of the request in progress on this thread (`progress` is shared only while reading):
     # {"read", "total", "ms"} from its PP/PL lines and "cache" from its RESUME line.
     def prompt_progress(self) -> dict:
-        return dict(getattr(self._tl, "state", None) or {})
+        state = dict(getattr(self._tl, "state", None) or {})
+        prior = state.pop("yielded", None)
+        if prior is not None:
+            # RESUME and PP/PL describe this run. A checkpoint can put it behind what the stream already saw.
+            cache, reached, elapsed = prior
+            state["read"] = max(reached, state.get("cache", 0), state.get("read", 0))
+            state["cache"] = cache
+            state["ms"] = elapsed + state.get("ms", 0)
+        return state
+
+    @property
+    def owns_progress(self) -> bool:
+        """Only the current reader can show the shared figures on its slot's console line."""
+        return getattr(self._tl, "reading", False)
 
     def _note_read(self, f: list[str]) -> None:
         """A `PP`/`PL <position> <total> <ms> <tok/s>` line: this thread's read, as well as `progress`."""
         self.progress = (int(f[1]), int(f[2]))
         tl = self._tl
+        tl.reading = True
         state = dict(getattr(tl, "state", None) or {})
         state.update(read=int(f[1]), total=int(f[2]))
         try:
@@ -287,14 +304,18 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def _reset_read(self) -> None:
         self._tl.state = None
+        self._tl.reading = False
 
-    def _start_read(self) -> None:
+    def _start_read(self, yielded: tuple[int, int, float] | None = None) -> None:
         """Reset shared progress only once this request owns the prompt read."""
         self._end_read()
         self._reset_read()
+        if yielded is not None:
+            self._tl.state = {"yielded": yielded}
 
     def _end_read(self) -> None:
         """Retire the live figures, keeping this thread's final prompt_progress for its stream."""
+        self._tl.reading = False
         self.progress = None
         self.prefill_tok_s_mean = None
 
@@ -752,6 +773,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         config.checked_sampling); a field left out is not sent.  A temperature of 0 is greedy, as an absent one;
         penalties that change nothing (repetition 1, frequency and presence 0) are not sent."""
         keys = " clip=1" if sampling.get(CLIP_KEY) else ""
+        if sampling.get(ADAPTER_KEY):                   # an adapter entry's request (serve/adapted.py)
+            keys += f" adapter={sampling[ADAPTER_KEY]}"
         t = sampling.get("temperature")
         if _number(t) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
@@ -831,17 +854,11 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
         sf_mode = sampling.get("script_filter")
         sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk", "ban-latin") else ""
-        out = keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
+        out = keys + bias_key(sampling.get(BIAS_KEY)) \
             + gram + gp + rk + sfk + logprobs_key(sampling.get(LOGPROBS_KEY))
         if "\r" in out or "\n" in out or "\0" in out:
             raise ValueError("engine sampling keys must not contain line breaks or NUL bytes")
         return out
-
-    @staticmethod
-    def projection_key(sampling: dict) -> str:
-        """`cvec=0|1` key for the speed-projection control vector (ignored by engines without one)."""
-        on = sampling.get("experimental_speed_projection")
-        return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
     def _silent(self, what: str, run: EngineRun) -> EngineSilent:
         """Kill an engine that lost step with the server so the next request restarts it."""

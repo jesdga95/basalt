@@ -54,17 +54,6 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
     check("ident_hits");
 }
 
-void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
-    if (n <= 0) return;
-    map_ids_kernel<<<(unsigned) ((n + 63) / 64), 64, 0, (cudaStream_t) stream>>>(ids, table, n);
-    check("map_ids");
-}
-
-void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
-    row_top_prob_kernel<<<n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
-    check("row_top_prob");
-}
-
 namespace {
 __global__ void mtp_take_row_kernel(float* R, long long rs, float* inj, long long is, float* mixed, long long ms,
                                     const int32_t* __restrict__ row_dev) {

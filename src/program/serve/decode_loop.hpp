@@ -75,7 +75,9 @@ Flow Request::decode_loop(B& b) {
         if constexpr (kSpec) {
             if (gguard != nullptr && gguard->on() && !first_window && ppl == nullptr && !b.window_held() &&
                 !(b.is_tree_draft() && !from_sfx)) {
-                const int most = (int) std::min<int64_t>({(int64_t) b.max_window(), b.most_rows(), runtime_.o.max_context - p});
+                // a copy wider than the drafter's window keeps its own rows: every token the grammar takes stays in it
+                const int width = from_sfx && T > b.max_window() ? std::min(T, b.max_lookup_window()) : b.max_window();
+                const int most = (int) std::min<int64_t>({(int64_t) width, b.most_rows(), runtime_.o.max_context - p});
                 if (most >= 2) {
                     const int n_in = T - 1;
                     const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, max_new - produced_n - 1));

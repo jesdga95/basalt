@@ -65,6 +65,9 @@ int main(int argc, char** argv) {
     expect("qwen35moe", true);
 #else
     expect("qwen35moe", false);
+    const std::string omitted = model::unavailable_architecture("qwen35moe");
+    check(omitted.find("deprecated") != std::string::npos && omitted.find("Qwen4-35B-A3B") != std::string::npos,
+          "the omitted deprecated model names its successor");
 #endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
@@ -255,7 +258,7 @@ int main(int argc, char** argv) {
         {"qwen35", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"deepseek41", {"fp8", "fp16"}, {}},
-        {"hy4flash", {"fp16", "fp8", "f32"}, {}},
+        {"hy4flash", {"fp16", "fp8", "int8", "nvfp4", "f32"}, {"int8", "nvfp4"}},
         {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
         {"ernie55", {"fp8", "fp16"}, {}},
         {"gemma4", {"fp16", "fp8"}, {}},

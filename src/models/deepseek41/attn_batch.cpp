@@ -6,6 +6,7 @@
 // sub-chunk are staged in a larger ring than the decode ring, which still receives the rows decode will read.
 #include "models/deepseek41/attn_batch.hpp"
 
+#include "basalt/adapter/apply.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -33,15 +34,15 @@ int kv_source(int il) {
 }
 IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? IndexMode::Level2 : IndexMode::Full; }
 
-constexpr int kSub = 1024;   // tokens per dense sub-chunk, at most (prefillp::attn_sub); a sub-chunk is a single fused sparse-attention launch (zero workspace)
+constexpr int kSub = kAttnBatchRows;   // tokens per dense sub-chunk, at most (prefillp::attn_sub); a sub-chunk is a single fused sparse-attention launch (zero workspace)
 constexpr int stage_slots(int sub) { return sub + kWindow; }   // staged window ring: a sub-chunk plus the rows before it
 constexpr size_t index_budget(int sub) { return ((size_t) 160 * (size_t) sub / 1024 + (sub < kSub ? 8 : 0)) << 20; }   // bytes of indexer workspace
 
 // Device bytes of the buffers that do not grow with the chunk, in the order init allocates them.
 struct Sizes {
-    size_t xq, kvraw, qr, q, attn, oa, ident, stage, mws, cws, iws, fixed;
+    size_t xq, kvraw, qr, q, attn, oa, ident, stage, mws, cws, iws, fixed, ad_z;
 };
-Sizes sizes(CacheFormat f, int sub) {
+Sizes sizes(CacheFormat f, int sub, int adapter_rank) {
     namespace mmq = basalt::prefill::mmq;
     const size_t S = (size_t) sub;
     Sizes z;
@@ -58,6 +59,7 @@ Sizes sizes(CacheFormat f, int sub) {
     z.cws = compress_batch_workspace_bytes(sub);
     z.iws = index_budget(sub);
     z.fixed = (size_t) (kAttnGroups * S + 16) * 4;   // each of the two sub-chunk sizes' index arrays
+    z.ad_z = adapter_rank > 0 ? kernels::adapter::scratch_floats(2, kSub, adapter_rank) * 4 : 0;
     return z;
 }
 // per token of the chunk: positions, window bounds, both visible-row limits, top-k ids and count, candidates and count
@@ -97,7 +99,7 @@ public:
                 !fits("attn_output_b.weight", kAttnEmbd)) return false;
         }
         const size_t C = (size_t) cap_, S = (size_t) sub_;
-        const Sizes z = sizes(c_.format, sub_);
+        const Sizes z = sizes(c_.format, sub_, g_.adapter_rank);
         bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
                   alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
                   alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
@@ -105,6 +107,7 @@ public:
                   alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
                   cudaHostAlloc((void**) &h_pos_, 5 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
                   cudaEventCreateWithFlags(&pos_copied_, cudaEventDisableTiming) == cudaSuccess;
+        if (ok && z.ad_z > 0) ok = alloc(&ad_z_, z.ad_z);
         if (ok) {
             d_pos_ = d_pos_buf_;
             d_start_ = d_pos_ + C;
@@ -166,7 +169,18 @@ public:
         c_ = c;
     }
 
+    float* adapter_scratch() const override { return ad_z_; }
+
 private:
+    // the steps of the conversation's adapter, behind the products that read x
+    void adapt(int il, std::initializer_list<std::pair<At, float*>> to, const float* x, int S, void* stream) {
+        if (*c_.adapter < 0) return;
+        const adapter::Bank& bank = *m_.adapters();
+        std::vector<adapter::Step> steps;
+        for (const auto& [at, y] : to) steps.push_back({place_of(il, at), y, bank.places().list[(size_t) place_of(il, at)].out});
+        adapter::chunk(bank, m_.card_device(m_.card_of(il)), *c_.adapter, steps, x, adapter::Num::F32, adapter::Num::F32, S, ad_z_, stream);
+    }
+
     struct Fixed {
         int32_t *dev = nullptr, *host = nullptr;
         int S = -1;
@@ -267,9 +281,11 @@ private:
         gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
         if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
         gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+        adapt(il, {{At::Kv, kvraw_}, {At::Qa, qr_}}, x, S, stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
         mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
         gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        adapt(il, {{At::Qb, q_}}, qr_, S, stream);
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
                   false, stream);
         return true;
@@ -301,6 +317,8 @@ private:
         ctx_.run(p, stream);
         mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
         gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        adapt(il, {{At::Out, out}}, oa_, S, stream);
+        adapt(il, {{At::OutAfter, out}}, out, S, stream);
         return true;
     }
 
@@ -440,7 +458,7 @@ private:
     void* stage_ = nullptr;
     std::vector<void*> allocs_;
     void *xq_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
-    float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
+    float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr, *ad_z_ = nullptr;
     int32_t *d_pos_buf_ = nullptr, *h_pos_ = nullptr;
     cudaEvent_t pos_copied_ = nullptr;
     bool pos_live_ = false;
@@ -451,9 +469,9 @@ private:
 
 }  // namespace
 
-uint64_t attn_batch_fixed_bytes(CacheFormat format, int sub) {
-    const Sizes z = sizes(format, sub);
-    return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed;
+uint64_t attn_batch_fixed_bytes(CacheFormat format, int adapter_rank, int sub) {
+    const Sizes z = sizes(format, sub, adapter_rank);
+    return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed + z.ad_z;
 }
 
 uint64_t attn_batch_token_bytes() { return kTokenBytes; }

@@ -6,9 +6,11 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/places.hpp"
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -108,7 +110,7 @@ public:
     virtual bool mirror_rows(bool, int64_t, int, uint8_t*&, void*, std::string&) { return true; }
     virtual bool mirror_window_lists(bool, int, int64_t, uint8_t*&, void*, std::string&) { return true; }
     virtual bool mirror_chunk_lists(bool, int, int64_t, uint8_t*&, void*, std::string&) { return true; }
-    /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
+    /// The last ensure_positions failed because the pool or device lacked room; existing cells are unchanged.
     virtual bool kv_pool_short() const { return false; }
     /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it
     /// again as positions arrive).
@@ -239,6 +241,21 @@ public:
     }
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
+
+    // ---- adapters: low-rank steps beside the projections (places.hpp), y [rows][out] behind what read x [rows][in]
+    /// The adapter of the conversation (an index into the model's bank, -1: none): what its prompt chunks run with.
+    virtual void set_adapter(int adapter) { (void) adapter; }
+    /// The adapters of a window's rows (host, -1: none), before its layers.
+    virtual void stage_adapters(std::span<const int32_t> rows, void* stream) { (void) rows; (void) stream; }
+    /// The step of a window's rows, each by its staged adapter; for At::Stream `x` is [rows][streams][n_embd].
+    virtual void adapt_window(int layer, At at, const float* x, float* y, int rows, void* stream) {
+        (void) layer; (void) at; (void) x; (void) y; (void) rows; (void) stream;
+    }
+    /// The same for rows that are all the conversation's, of a prompt chunk or its own Engram; adapts_chunk: there is one.
+    virtual bool adapts_chunk(int layer, At at) const { (void) layer; (void) at; return false; }
+    virtual void adapt_chunk(int layer, At at, const float* x, float* y, int64_t rows, void* stream) {
+        (void) layer; (void) at; (void) x; (void) y; (void) rows; (void) stream;
+    }
 };
 
 /// Ops built from the kernel groups' entry points (ops_kernels.cpp). With gpu-mode split, `card` says which card's layers

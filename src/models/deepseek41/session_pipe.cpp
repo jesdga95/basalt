@@ -25,7 +25,7 @@ bool Session::pipe_wanted() const {
     return on && (lab::Alt::get().every == 0 || lab::Alt::get().now == 1) && halves_apart();
 }
 
-bool Session::halves_apart() const { return split_ && lead_ == nullptr && drafter_ && drafter_card_ == head_ && feat_first_on_[0] < 0 && dump_dir_.empty() && m_.mirrored() < 0 && look_limit() <= 0.0f; }
+bool Session::halves_apart() const { return split_ && lead_ == nullptr && m_.adapters() == nullptr && drafter_ && drafter_card_ == head_ && feat_first_on_[0] < 0 && dump_dir_.empty() && m_.mirrored() < 0 && look_limit() <= 0.0f; }
 
 bool Session::pairs() const {
     static const bool on = [] { const char* v = std::getenv("LAB_PAIR"); return v != nullptr && std::atoi(v) > 1; }();
@@ -186,6 +186,7 @@ model::Result Session::lone_stage0(const model::DecodeRequest& r) {
     err_.clear();
     LossyWindow lossy(*this, 0, 1);
     if (lossy_ && (!wait_start().empty() || !care_ids().empty())) set_care(care_ids().empty() ? 0u : careful_tokens(r.tokens, T, r.pos), r.pos, 0, 1);
+    kv_valid_ = std::min(kv_valid_, r.pos);
     if (flush_features(r.pos, err_) && step_impl(r.tokens, T, r.pos, false, nullptr, nullptr, Half::First)) return {};
     for (cudaStream_t s : {stream_, mix_st_, eng_st_, row_st_}) (void) cudaStreamSynchronize(s);
     op_[0]->end_window();
@@ -212,6 +213,7 @@ model::Result Session::lone_stage1(const model::DecodeRequest& r) {
         return {model::Status::Error, err_.empty() ? "deepseek41: the second card's half of a chat's window failed" : err_};
     }
     feat_pos0_ = r.pos, feat_n_ = T;
+    kv_valid_ = (int64_t) hist_.size();
     return {};
 }
 
@@ -334,6 +336,7 @@ model::Result Session::pipe_window(const model::DecodeRequest& r) {
         ToCard there(*this, head_);
         if (lossy_ && (!wait_start().empty() || !care_ids().empty())) set_care(care_ids().empty() ? 0u : careful_tokens(tokens, T, pos), pos, head_, head_ + 1);
         err_.clear();
+        kv_valid_ = std::min(kv_valid_, pos);
         ok = flush_features(pos, err_) && step_impl(tokens, T, pos, true, T == 1 && r.next_token != nullptr ? r.next_token : r.row_tokens, r.logits, Half::Second);
     }
     if (!ok) {
@@ -344,6 +347,7 @@ model::Result Session::pipe_window(const model::DecodeRequest& r) {
         return {model::Status::Error, err};
     }
     feat_pos0_ = pos, feat_n_ = T;
+    kv_valid_ = (int64_t) hist_.size();
     q.last = Clock::now();
     q.second += ms_between(t1, q.last);
     double* const by = q.was_right ? q.hit : q.miss;

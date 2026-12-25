@@ -51,11 +51,14 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
     const uint64_t ram_reserve = platform::ram_reserve();
     const uint64_t plan_extra = core::plan_reserve(ram_reserve) - ram_reserve;
     uint64_t free_raw = 0, avail = 0;
+    uint64_t usable_phys = 0;   // the same usable RAM without the commit bound (the OS file cache takes no commit charge)
     auto read_usable = [&] {
         const bool ok = platform::host_available_memory(hm);
         free_raw = ok ? hm.pinnable : 0;
         avail = free_raw > reads.planned_ram_bytes ? free_raw - reads.planned_ram_bytes : 0;
         const uint64_t usable_now = ok ? platform::ram_usable(hm, ram_reserve, true) : 0;
+        const uint64_t phys_now = ok ? platform::ram_usable(hm.physical(), ram_reserve, true) : 0;
+        usable_phys = phys_now > reads.planned_ram_bytes ? phys_now - reads.planned_ram_bytes : 0;
         return usable_now > reads.planned_ram_bytes ? usable_now - reads.planned_ram_bytes : 0;
     };
     uint64_t tier_extra = 0;   // process-local file-cache keep once experts stay in the file
@@ -114,8 +117,8 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
         const uint64_t eff_res = platform::effective_ram_reserve(hm, ram_reserve, true);
         return free > eff_res ? free - eff_res : 0;
     };
-    auto ram_avail_host = [&]() -> uint64_t {
-        if (!any_unified) return usable;
+    auto ram_avail_host = [&](uint64_t host_usable) -> uint64_t {
+        if (!any_unified) return host_usable;
         uint64_t commit = 0, ures = 0;
         int udev = stages[0].device;
         for (size_t c = 0; c < ns; ++c) {
@@ -124,7 +127,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             commit += stages[c].tier->homes_commit(probes[c], probes[c].main_homes);
             ures = std::max(ures, probes[c].unified_gpu_reserve);
         }
-        return std::min(usable, core::policy::unified_ram_available_bytes(pool_room(udev), commit, ures));
+        return std::min(host_usable, core::policy::unified_ram_available_bytes(pool_room(udev), commit, ures));
     };
 
     auto demand_for_stage = [&](size_t c, bool want_copies) -> uint64_t {
@@ -172,7 +175,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
     std::vector<core::policy::Homes> homes(ns);
 
     auto plan_ram = [&]() {
-        const uint64_t avail_room = core::ram_tier_room(ram_avail_host(), plan_extra + tier_extra, true);
+        const uint64_t avail_room = core::ram_tier_room(ram_avail_host(usable), plan_extra + tier_extra, true);
         const uint64_t effective_room = shared_budget > 0 ? std::min(avail_room, shared_budget) : avail_room;
 
         bool explicit_copies_fit = false;
@@ -265,10 +268,11 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
                 cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, t->layer_bytes(l));
             total_want = demand[c] > UINT64_MAX - total_want ? UINT64_MAX : total_want + demand[c];
         }
-        if (!ram_given) {
-            const uint64_t ram_avail = ram_avail_host();
+        // A resident budget caps the RAM tier, but need not leave enough room for the cache.
+        if (!any_diag_ram && (!any_unified || !ram_given)) {
+            const uint64_t ram_avail = ram_avail_host(usable);
             const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, plan_extra, true, total_want, cache),
+                core::file_cache_keep(ram_avail, ram_avail_host(usable_phys), plan_extra, true, total_want, cache),
                 hm.available - hm.pinnable);
             uint64_t extra = keep;
             if (any_unified) {
@@ -292,10 +296,11 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
         const OpenProbe& p = probes[c];
         const core::policy::Homes& h = homes[c];
         const bool use_compact_est = p.any_per_expert && h.ram > 0 && h.file == 0;
+        const uint64_t ram_extra = (h.file == 0 && h.main == 0 && h.peer == 0) ? 0 : 1;
         est_ram[c] = h.ram == 0 ? 0
                      : use_compact_est
                            ? ((h.main + h.peer) > 0 ? t->cold_ram_bytes(h.main + h.peer) : p.compact_ram_total)
-                           : (uint64_t) (h.ram + 1) * p.one_each_ram;
+                           : ((uint64_t) h.ram + ram_extra) * p.one_each_ram;
         total_est_ram += est_ram[c];
     }
     const uint64_t eff_ram_reserve = platform::effective_ram_reserve(hm, ram_reserve, true);
@@ -309,13 +314,17 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
                           "past the free RAM and the guard will stop it (%lld MiB planned before this tier)",
                           (long long) (reads.planned_ram_bytes >> 20), (long long) (free_raw >> 20),
                           (long long) (planned_before >> 20));
-    basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free", (double) ram_floor / 1073741824.0,
-                      (double) avail / 1073741824.0);
+    const bool commit_short = hm.commit_short();   // "free" is then the free commit charge, which bounds the reading
+    basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free%s%s", (double) ram_floor / 1073741824.0,
+                      (double) avail / 1073741824.0, commit_short ? " commit charge" : "",
+                      commit_short ? (platform::commit_headroom_note() + "; a larger page file raises it").c_str()
+                                   : "");
 
     for (size_t c = 0; c < ns; ++c) {
         const core::OnDevice on(stages[c].device);
         if (!stages[c].tier->finish_open(probes[c], homes[c], ram_slots[c], ram_cap[c], avail, usable, eff_ram_reserve,
-                                         tier_extra, est_ram[c], ram_given, /*log_ram_floor=*/false, reads, err))
+                                         tier_extra, est_ram[c], ram_given, /*log_ram_floor=*/false, commit_short,
+                                         reads, err))
             return false;
     }
     return true;

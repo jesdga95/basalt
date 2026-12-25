@@ -405,7 +405,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         }
         core::FileCache cache;
         for (int l = 0; l < n_layers_; ++l) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, layer_bytes(l));
-        if (!ram_given) {
+        // A resident budget caps the RAM tier, but need not leave enough room for the cache.
+        if (s_.diag_tier_ram < 0 && (!p.unified || !ram_given)) {
             const uint64_t ram_avail = ram_avail_for(usable, p.main_homes);
             const uint64_t keep = core::pinned_cache_keep(
                 core::file_cache_keep(ram_avail, ram_avail_for(usable_phys, p.main_homes), plan_extra, true,
@@ -475,10 +476,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         homes = core::policy::plan_homes(n_expert_, p.main_homes, p.peer_slots, ram_slots, ram_cap);
     }
     const bool use_compact_est = p.any_per_expert && homes.ram > 0 && homes.file == 0;
+    const uint64_t ram_extra = (homes.file == 0 && homes.main == 0 && homes.peer == 0) ? 0 : 1;   // (load_ram: no swap spare)
     const uint64_t est_ram_bytes =
         homes.ram == 0 ? 0
         : use_compact_est ? ((homes.main + homes.peer) > 0 ? cold_ram_bytes(homes.main + homes.peer) : p.compact_ram_total)
-                          : (uint64_t) (homes.ram + 1) * p.one_each_ram;
+                          : ((uint64_t) homes.ram + ram_extra) * p.one_each_ram;
     const uint64_t planned_before = reads.planned_ram_bytes;
     reads.planned_ram_bytes += est_ram_bytes;
     if (reads.planned_ram_bytes > free_raw)
@@ -489,12 +491,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                           (long long) (planned_before >> 20));
     return finish_open(p, homes, ram_slots, ram_cap, avail, usable,
                        platform::effective_ram_reserve(hm, p.ram_reserve, true), tier_extra, est_ram_bytes, ram_given,
-                       /*log_ram_floor=*/true, reads, err);
+                       /*log_ram_floor=*/true, hm.commit_short(), reads, err);
 }
 
 bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_slots, int ram_cap, uint64_t avail,
                              uint64_t usable, uint64_t eff_ram_reserve, uint64_t tier_extra, uint64_t est_ram_bytes,
-                             bool ram_given, bool log_ram_floor, core::LoadPlan& reads, std::string& err) {
+                             bool ram_given, bool log_ram_floor, bool commit_short, core::LoadPlan& reads,
+                             std::string& err) {
     homes_ = homes;
     const uint64_t plan_extra = core::plan_reserve(p.ram_reserve) - p.ram_reserve;
     uint64_t ram_floor = eff_ram_reserve + plan_extra + tier_extra +
@@ -712,10 +715,10 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     const uint64_t deduct = std::min(est_ram_bytes, committed_vmm);
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
     if (homes_.file > 0 && (cover_ > 0 || direct_vram_ssd_)) {
-        // A layer split's stage or a tier with peer cards, sized by itself, takes the RAM the machine has left beside
-        // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and
-        // the RAM guard then holds or stops them), so they go around it. With an explicit budget the room left is the
-        // user's to choose, and the reads stay cached and concurrent.
+        // An automatically sized split stage or peer tier can use all the RAM above the reserve. Ask for refills
+        // that bypass the file cache so cache growth between requests does not trip the RAM guard.
+        // Explicit tiers keep the usual policy for a mapped pack. Whether those reads use the cache depends on
+        // the platform and file system.
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
@@ -743,9 +746,10 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                     (double) resident_bytes / 1e9, pool_->workers());
         std::fflush(stdout);
     }
-    if (log_ram_floor)
-        basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free", (double) ram_floor / 1073741824.0,
-                          (double) avail / 1073741824.0);
+    if (log_ram_floor)   // "free" is then the free commit charge, which bounds the reading
+        basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free%s%s", (double) ram_floor / 1073741824.0,
+                          (double) avail / 1073741824.0, commit_short ? " commit charge" : "",
+                          commit_short ? (platform::commit_headroom_note() + "; a larger page file raises it").c_str() : "");
     for (size_t c = 0; c < peers_.size(); ++c) {   // one card: the single second card's line; several: each with its block of layers
         const int nl = blocks_.hi[c] - blocks_.lo[c];
         if (split_.on())
@@ -893,7 +897,7 @@ int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64
     const prefill::PeerShare* sh = share_for(layer);
     const double out_cap = (tokens > 0 && sh && sh->can_reduce(tokens)) ? (double) tokens * out_row : -1.0;
     const double blob = (double) s_.layers[(size_t) layer].blob_bytes;
-    const double cap_s = (sh && r.link1 > 0) ? (double) sh->stage_capacity() * blob / r.link1 : 0.0;
+    const double cap_s = (sh && r.link1 > 0) ? (double) sh->stage_capacity(tokens) * blob / r.link1 : 0.0;
     const double peer_lead = (lead > 0.0 && cap_s > 0.0) ? std::min(lead, cap_s) : 0.0;
     return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, -1.0,
                               act_bytes, out_cap, peer_lead);
@@ -936,6 +940,7 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     d.max_tokens = s_.share_max_tokens;
     d.max_rows = (int64_t) s_.share_max_tokens * s_.top_k;
     d.n_expert = n_expert_;
+    d.peer_reserve_bytes = (size_t) ((uint64_t) std::max(s_.peer_reserve_for(card), 0) << 20);
     int main_dev = 0;
     cudaGetDevice(&main_dev);
     // the share runs on the card that holds the block's homes: start_peer hands it device pointers into that card's slots

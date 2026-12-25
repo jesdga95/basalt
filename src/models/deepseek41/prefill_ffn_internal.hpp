@@ -20,6 +20,7 @@
 #include "basalt/kernels/cpu/many_rows.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -66,7 +67,8 @@ struct CpuRows {
 
     void add(const Geometry& g, const PromptHost& host, const uint8_t* blob, const std::vector<int32_t>& pairs,
              std::vector<int32_t>& tok_row);
-    void run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt, kernels::cpu::ExpertPool& pool);
+    void run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt, kernels::cpu::ExpertPool& pool,
+             bool parallel_quant = false);
 };
 
 struct alignas(32) StqFusedPlan {
@@ -127,12 +129,14 @@ public:
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
 private:
+    friend struct PromptShared;   // adapter_parity.cpp
     // prefill_ffn_stq.cpp
     bool routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
                     cudaStream_t st, std::string& err);
 
     struct Share {
         CpuRows cpu;
+        bool cpu_err = false;
         std::vector<kernels::cpu::ManyRows::Expert> many;   // lab: LAB_CPU_MANY: whole experts, all their rows at once
         std::vector<float> many_w;                          // their weights, [T][k], where the rows come back summed by token
         size_t many_rows = 0;                               // the rows that come back
@@ -186,6 +190,8 @@ private:
     void prepare_peer(int il);
     int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                    int tokens = 0, bool use_lead = false) const;
+    bool ensure_cpu_rates(int il, prefillp::CpuPrefillRates& out);
+    bool wait_cpu_rows(std::string& err);
     bool plan_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                     std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err,
                     void* input_ready_event = nullptr);
@@ -195,6 +201,8 @@ private:
     void release_done(bool wait_oldest);
     bool wait_ready(int64_t seq, std::string& err);
     bool ahead_buffers();
+    int group_copy_blobs(int64_t seq) const;
+    bool can_issue_next(int max_layer = -1) const;
     bool issue_next(std::string& err);
     bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
                       std::string& err, cudaEvent_t input_ready);
@@ -238,6 +246,7 @@ private:
         const void **w_gu = nullptr, **w_dn = nullptr;
         const void **h_w_gu = nullptr, **h_w_dn = nullptr;
         cudaEvent_t copied = nullptr, done = nullptr;
+        int64_t blob_lo = 0, blob_hi = 0;
         cudaEvent_t back = nullptr;   // lab: what goes from it to RAM has left it
         void *plan = nullptr, *h_plan = nullptr;   // lab: LAB_TILES=2: the launch's chunks and tiles
     };
@@ -282,8 +291,14 @@ private:
     int64_t start_end_ = -1;                        // lab: where the part of the instructions read last ended
     std::vector<uint8_t> lab_mark_;                 // [row of the chunk] a special mark or one of the first words: the prompt shortcut spares it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
+    static constexpr int kAheadBlobs = prefillp::kAheadSlots * kStageExperts;
+    static constexpr int kAheadDesc = 24;
+    static int ahead_blobs() { return prefillp::ahead_slots() * kStageExperts; }   ///< the pool's, kAheadBlobs at most (lab: LAB_AHEAD)
     int64_t issued_ = 0, consumed_ = 0;
-    Stage dstage_[prefillp::kAheadSlots];
+    uint8_t* ahead_pool_ = nullptr;
+    Stage dstage_[kAheadDesc];
+    int64_t ahead_blob_issued_ = 0;
+    int64_t ahead_slot_owner_[kAheadBlobs] = {};
     int32_t *tok_all_ = nullptr, *bnd_all_ = nullptr;
     // read-ahead of the experts that only the file has
     std::thread pf_th_;
@@ -310,6 +325,8 @@ private:
     float *gu_ = nullptr, *rows_ = nullptr;
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
+    cudaEvent_t cpu_hrows_done_ev_ = nullptr;
+    bool cpu_hrows_pending_ = false;
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
     basalt::prefill::mmq::Context ctx_;
     basalt::prefill::iq1s::Context tiles_;   // lab: LAB_TILES=2, the IQ1_S experts' own kernels
