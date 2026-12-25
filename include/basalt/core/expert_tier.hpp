@@ -370,6 +370,8 @@ public:
     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
     /// Append the learned order of this tier's slice of the model, with global layer numbers.
     void append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs) const;
+    /// Append any trailing layers from the startup profile past this tier's slice (e.g. an unused drafter layer).
+    void append_profile_tail(std::vector<std::pair<int32_t, int32_t>>& pairs) const;
 
 private:
     /// Per-stage GPU/layout probe shared by open() and open_split(); owns any temporary early VRAM guard.
@@ -658,6 +660,7 @@ private:
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] decayed lookup counts shared by RAM and VRAM
     std::vector<uint64_t> profile_looks_;   ///< cumulative since startup, only when saving profiles
+    std::vector<int32_t> tail_rank_;        ///< startup order of layers past profile_layer_lo + n_layers_ (when learn_profile)
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     struct BulkPending { int layer = 0, expert = 0; int32_t slot = -1; };
