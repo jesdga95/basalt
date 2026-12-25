@@ -6,9 +6,18 @@
       "displayName": "Release (Visual Studio)",
       "description": "The newest Visual Studio installed, with its CUDA toolkit: no Developer prompt needed",
       "binaryDir": "${sourceDir}/build"
+    },
+    {
+      "name": "ninja",
+      "displayName": "Release (Ninja)",
+      "description": "One compile a CPU thread, from an x64 Native Tools prompt of Visual Studio. MSVC even with LLVM first on PATH",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CMAKE_C_COMPILER": "cl", "CMAKE_CXX_COMPILER": "cl" }
     }
   ],
   "buildPresets": [
-    { "name": "release", "configurePreset": "release", "configuration": "Release", "jobs": 0 }
+    { "name": "release", "configurePreset": "release", "configuration": "Release", "jobs": 0 },
+    { "name": "ninja", "configurePreset": "ninja" }
   ]
 }
