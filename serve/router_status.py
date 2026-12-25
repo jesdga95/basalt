@@ -5,6 +5,7 @@ import time
 
 from serve.service_core import REQUESTS_SHOWN
 from serve.service_status import pool_kv
+from serve.startup import READY
 
 LIVE_ORDER = ("generating", "reading", "loading", "idle", "asleep", "unloaded")   # a pool shows its busiest replica
 
@@ -16,6 +17,28 @@ class RouterStatus:
     def one_name(self) -> bool:
         """One model and no adapter entry on it: a request need not name it."""
         return not (self.multi or self.adapted or self.registry and any(s.adapted for s in self.registry.slots))
+
+    def models(self) -> list[dict]:
+        """What /v1/models lists: every configured model, loaded or not; while the server registers them, the ones
+        not registered yet (or refused) come from the config alone."""
+        if self.registry is not None:
+            rows = []
+            for slot in list(self.registry.slots):
+                if slot.state == READY:
+                    for svc in (slot.svc, *slot.views):
+                        rows.extend(self._rows(self._row(svc), svc.context_aliases))
+                else:
+                    rows.extend(self._rows(self.registry.placeholder(slot, self.created), slot.context_aliases))
+                    rows.extend(self.registry.adapted_rows(slot, self.created))
+            return rows
+        return [row for svc in [*self.services, *self.adapted]
+                for row in self._rows(self._row(svc), svc.context_aliases)]
+
+    @staticmethod
+    def _rows(model, aliases):
+        yield model
+        for name, context in aliases.items():
+            yield dict(model, id=name, context_length=context, meta={**model["meta"], "n_ctx": context})
 
     def _slot_offsets(self, svc):
         offsets = {}

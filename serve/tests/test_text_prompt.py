@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine.process import ProcessEngine
+from serve.engine.errors import EngineDied
 from serve.prompt import PromptText, primed, tokens_known
 from serve.util.text import ByteTokenizer
 
@@ -27,12 +28,21 @@ info = sys.argv[1] if len(sys.argv) > 1 else "1"
 say("INFO engine=fake" + (" text_prompt=1" if info == "1" else ""))
 say("READY 4096 stop")
 rd = sys.stdin.buffer
+held = {}
 while True:
     head = rd.readline()
     if not head or head.startswith(b"QUIT"):
         break
     f = head.decode().split()
-    if f[0] == "GENT":
+    if f[0] == "PROMPT":
+        body = rd.read(int(f[1]))
+        held[1] = len(body.decode().split())
+        open(sys.argv[2], "ab").write(head + body + b"|")
+        say("PROMPT 1 %d" % held[1])
+    elif f[0] == "PFREE":
+        held.pop(int(f[1]), None)
+        open(sys.argv[2], "ab").write(head + b"|")
+    elif f[0] == "GENT":
         nbytes = int([w for w in f[2:] if "=" not in w][0])
         body = rd.read(nbytes)
         open(sys.argv[2], "ab").write(head + body + b"|")
@@ -49,11 +59,57 @@ while True:
     elif f[0] == "GEN":
         open(sys.argv[2], "ab").write(head + b"|")
         say("T 8")
-        say("DONE 1 1 1.0 1.0 stop")
+        n = held[int(f[-1][1:])] if f[-1].startswith("#") else 1
+        say("DONE 1 %d 1.0 1.0 stop" % n)
 '''
 
 
 class TextPrompt(unittest.TestCase):
+    def test_context_alias_counts_in_the_engine_and_clips_before_decode(self):
+        tok = ByteTokenizer()
+        prompt = PromptText(tok, "one two", clip=True, context=16)
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d)
+            with mock.patch.object(tok, "encode", side_effect=AssertionError("Python tokenization")):
+                self.assertEqual([t for t in engine.generate(prompt, 100, {}, threading.Event()) if t is not None], [8])
+            self.assertEqual((prompt.n, prompt.max_new), (2, 6))
+            engine.close()
+            self.assertIn(b"GEN 6 clip=1 #1", seen.read_bytes())
+            self.assertIn(b"PFREE 1", seen.read_bytes())
+
+    def test_context_alias_rejects_overflow_and_releases_the_held_prompt(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d)
+            prompt = PromptText(ByteTokenizer(), "one two", context=16)
+            with self.assertRaisesRegex(ValueError, "context \\(16\\)"):
+                list(engine.generate(prompt, 100, {}, threading.Event()))
+            engine.close()
+            self.assertNotIn(b"GEN ", seen.read_bytes())
+            self.assertIn(b"PFREE 1", seen.read_bytes())
+
+    def test_context_alias_cancelled_before_decode_releases_the_prompt(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d)
+            gen = engine.generate(PromptText(ByteTokenizer(), "one", context=32), 8, {}, threading.Event())
+            self.assertIsNone(next(gen))
+            gen.close()
+            engine.close()
+            self.assertNotIn(b"GEN ", seen.read_bytes())
+            self.assertIn(b"PFREE 1", seen.read_bytes())
+
+    def test_context_alias_never_decodes_a_handle_from_a_previous_engine(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d)
+            gen = engine.generate(PromptText(ByteTokenizer(), "one", context=32), 8, {}, threading.Event())
+            self.assertIsNone(next(gen))
+            engine.gen += 1
+            with self.assertRaises(EngineDied):
+                list(gen)
+            self.assertEqual(engine.prompt_permits, {})
+            engine.close()
+            self.assertNotIn(b"GEN ", seen.read_bytes())
+            self.assertNotIn(b"PFREE ", seen.read_bytes())
+
     def engine(self, d: str, text_prompt: bool = True) -> tuple[ProcessEngine, Path]:
         script = Path(d) / "fake_engine.py"
         script.write_text(FAKE, encoding="utf-8")

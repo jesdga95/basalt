@@ -265,7 +265,7 @@ class ChatRoutes:
                 from None
         _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
         include = req.get("include") if isinstance(req.get("include"), list) else []
-        asm = responses_api.Assembler(req, self.svc.model, len(ids), names,
+        asm = responses_api.Assembler(req, self.svc.request_model, len(ids), names,
                                       "reasoning.encrypted_content" in include, rid=self.live.id)
         return ids, thinking, tools, max_new, asm, req, force, session, commit
 

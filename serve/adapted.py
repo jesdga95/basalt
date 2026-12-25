@@ -15,11 +15,11 @@ SETTINGS = ("sampling_defaults", "fit_max_tokens", "reasoning_budget_tokens", "r
 class AdaptedService(Service):
     """Every attribute but its own is the base service's, read and written there: one engine, one queue, one set of figures.
     A method runs on this object, so it sees this entry's name and settings."""
-    OWN = frozenset({"base", "model", "adapter", "_effort_probe", *SETTINGS})
+    OWN = frozenset({"base", "model", "adapter", "context_aliases", "_effort_probe", *SETTINGS})
 
     def __init__(self, base: Service, model: str, adapter: str, settings: dict):
         object.__setattr__(self, "base", base)
-        for key, value in {"model": model, "adapter": adapter, "_effort_probe": None,
+        for key, value in {"model": model, "adapter": adapter, "context_aliases": {}, "_effort_probe": None,
                            **{k: settings.get(k, getattr(base, k)) for k in SETTINGS}}.items():
             object.__setattr__(self, key, value)
 

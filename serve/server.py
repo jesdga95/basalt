@@ -475,6 +475,13 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
+    context = engine.max_context or getattr(engine, "configured_ctx", 0)
+    if a.context_alias and context <= 0:
+        raise ModelError("set --max-context explicitly so the server can check --context-alias limits at startup")
+    for name, limit in a.context_alias:
+        if name in svc.served_names() or limit > context:
+            raise ModelError(f"context-alias {name}={limit}: use a distinct name and at most {context} tokens")
+        svc.context_aliases[name] = limit
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
@@ -512,8 +519,9 @@ def check_models(services: list[Service], pools: dict[Service, list[Service]] | 
     seen: dict[str, Service] = {}
     folders: dict[str, str] = {}
     for svc in services:
-        if seen.setdefault(svc.model, svc) is not svc:
-            raise ModelError(f"--config: {svc.model!r} names two models: give each its own alias")
+        for name in (svc.model, *svc.context_aliases):
+            if seen.setdefault(name, svc) is not svc:
+                raise ModelError(f"--config: {name!r} names two models: give each its own alias")
         for replica in pools.get(svc, [svc]):
             args = getattr(replica.engine, "spawn", (None, []))[1]
             where = flag_value(args, "--conversation-cache-dir")
@@ -687,6 +695,8 @@ def main() -> int:
     shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin, lambda: [(s.name, s.file) for s in registry.slots],
                                         cards=list if a.mock_engine else machine_cards)
     shared.config_text = ConfigText(shared.config_editor)
+    for slot, (m, *_) in zip(registry.slots, settings):
+        slot.context_aliases = dict(m.context_alias)
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)

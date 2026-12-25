@@ -57,6 +57,7 @@ def lp(token, value=-0.5):
 class FakeService:
     """Service.run's events for a reply that thinks, answers and makes two calls."""
     model = "m"
+    request_model = model
 
     def run(self, *a, **kw):
         a, b = ToolCall("read", {"path": "x"}), ToolCall("bash", {"cmd": "ls"})

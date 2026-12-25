@@ -147,6 +147,26 @@ class Requests(unittest.TestCase):
         self.assertEqual([(m["id"], m.get("parent")) for m in rows], [("Qwen4", None), ("Qwen4 pi", "Qwen4")])
         self.assertEqual(self.ask("GET", "/v1/models/Qwen4%20pi")[1]["parent"], "Qwen4")
 
+    def test_context_aliases_belong_to_the_base_entry(self):
+        self.svc.context_aliases = {"Short": 512}
+        rows = self.ask("GET", "/v1/models")[1]["data"]
+        self.assertEqual([(m["id"], m["context_length"]) for m in rows],
+                         [("Qwen4", 4096), ("Short", 512), ("Qwen4 pi", 4096)])
+        self.assertEqual(self.ask("GET", "/props?model=Qwen4%20pi")[1]["model_alias"], "Qwen4 pi")
+        for name, adapter in (("Short", None), ("Qwen4 pi", "Qwen4%20pi")):
+            status, reply = self.chat(name)
+            self.assertEqual((status, reply["model"]), (200, name))
+            self.assertEqual(self.engine.requests[-1][1].get(ADAPTER_KEY), adapter)
+
+        registry = Registry([("Qwen4", "q.basalt", 4096, ["Qwen4 pi"])])
+        registry.slots[0].context_aliases = dict(self.svc.context_aliases)
+        router = Router([], shared=self.svc, registry=registry)
+        expected = ["Qwen4", "Short", "Qwen4 pi"]
+        self.assertEqual([m["id"] for m in router.models()], expected)
+        router.add_service(self.svc, 0, (), [self.view])
+        registry.finish()
+        self.assertEqual([m["id"] for m in router.models()], expected)
+
     def test_a_wrong_name_is_a_404_beside_adapters(self):
         self.assertEqual(self.chat("Qwen4 pie")[0], 404)
         self.assertEqual(self.ask("POST", "/v1/chat/completions", {"messages": MSGS})[0], 404)

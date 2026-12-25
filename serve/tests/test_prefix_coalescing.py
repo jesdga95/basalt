@@ -464,7 +464,7 @@ class PrefixKeys(unittest.TestCase):
 
         e.wlock = RestartingLock()
         with self.assertRaisesRegex(EngineDied, "before this request's prompt was sent"):
-            list(e.generate_batched([11] * 8193, 8, {}, WakeEvent()))
+            list(e.generate_held([11] * 8193, 8, {}, WakeEvent()))
         self.assertEqual(writes, [])
         self.assertEqual((e.prompt_permits, e.prompt_waiting, e.prompt_waiters), ({}, 0, []))
         self.assertEqual(getattr(e, "prefix_flights", []), [])

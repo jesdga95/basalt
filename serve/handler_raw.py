@@ -187,11 +187,12 @@ class RawRoutes:
         ctx = self.svc.engine.max_context
         if ctx <= 0:
             ctx = getattr(self.svc.engine, "known_ctx", 0)
+        ctx = self.svc.request_context(ctx)
         unset = max_new <= 0
         if unset:
             max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
         prompt_text = PromptText(self.svc.tok, prompt + suffix if suffix else prompt, (), tail=suffix or "",
-                                 clip=unset or self.svc.fit_max_tokens)
+                                 clip=unset or self.svc.fit_max_tokens, context=ctx)
         prompt_text.max_new = max_new
         cancel = self._client_cancel()
         stream = bool(req.get("stream"))
@@ -210,7 +211,7 @@ class RawRoutes:
 
         def chunk(text_piece, finish=None):
             return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
-                    "model": self.svc.model,
+                    "model": self.svc.request_model,
                     "choices": [{"index": 0, "text": text_piece or "", "finish_reason": finish}]}
 
         if not stream:
@@ -224,7 +225,7 @@ class RawRoutes:
             stop_hit = d.get("stop_sequence")
             body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
             out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
-                   "model": self.svc.model,
+                   "model": self.svc.request_model,
                    "choices": [{"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
                                 "stop_reason": stop_hit}],
                    "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
@@ -333,7 +334,7 @@ class RawRoutes:
         prompt = (done or {}).get("prompt_tokens", 0)
         total = (done or {}).get("completion_tokens", 0)
         return {"id": self.live.id, "object": "completion.session", "created": int(time.time()),
-                "model": self.svc.model, "text": "".join(c["text"] for c in chunks), "chunks": chunks,
+                "model": self.svc.request_model, "text": "".join(c["text"] for c in chunks), "chunks": chunks,
                 "usage": {"prompt_tokens": prompt, "completion_tokens": total, "total_tokens": prompt + total}}
 
     def _kobold_generate(self, req):
@@ -366,10 +367,11 @@ class RawRoutes:
         ctx = self.svc.engine.max_context
         if ctx <= 0:
             ctx = getattr(self.svc.engine, "known_ctx", 0)
+        ctx = self.svc.request_context(ctx)
         unset = max_new <= 0
         if unset:
             max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
-        prompt_text = PromptText(self.svc.tok, prompt, (), clip=unset or self.svc.fit_max_tokens)
+        prompt_text = PromptText(self.svc.tok, prompt, (), clip=unset or self.svc.fit_max_tokens, context=ctx)
         prompt_text.max_new = max_new
         cancel = self._client_cancel()
 

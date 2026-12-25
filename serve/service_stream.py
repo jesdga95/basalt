@@ -81,12 +81,13 @@ class ServiceStream:
                 context = prompt if not index else context + prompt
                 # Only the engine knows the length of the accumulated text after tokenization.
                 unset = cap <= 0
+                ctx = self.engine.max_context
+                if ctx <= 0:
+                    ctx = getattr(self.engine, "known_ctx", 0)
+                ctx = self.request_context(ctx)
                 if unset:
-                    ctx = self.engine.max_context
-                    if ctx <= 0:
-                        ctx = getattr(self.engine, "known_ctx", 0)
                     cap = max(1, ctx - CTX_SLACK) if ctx > 0 else 4096
-                prompt_obj = PromptText(self.tok, context, (), clip=unset or self.fit_max_tokens)
+                prompt_obj = PromptText(self.tok, context, (), clip=unset or self.fit_max_tokens, context=ctx)
             chunk_sampling = {**(sampling or {}), **own} if own else sampling
             reply: list[str] = []
             gen_ids: list[int] = []

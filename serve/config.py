@@ -850,8 +850,17 @@ def video_tokens(text: str) -> int:
     return n
 
 
+def context_alias_setting(text: str) -> tuple[str, int]:
+    """An API model name and its positive context limit."""
+    name, separator, tokens = text.rpartition("=")
+    if not separator or not name.strip() or not tokens.isascii() or not tokens.isdecimal() or int(tokens) <= 0:
+        raise argparse.ArgumentTypeError("expected NAME=TOKENS with a positive token count")
+    return name, int(tokens)
+
+
 # the converters a server option's `type` names in the flag table
-CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
+CONVERTERS = {"context-alias": context_alias_setting,
+              "int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
               "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
               "cost": cost_rate, "video-tokens": video_tokens}
 ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction}

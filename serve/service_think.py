@@ -72,6 +72,7 @@ class ServiceThink:
         # the engine checked this pass's cap, which a thinking budget may have lowered:
         # the whole cap must fit before a token goes out, as an id prompt's does
         ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+        ctx = self.request_context(ctx)
         if not ids.clip and ctx > 0 and ids.n + CTX_SLACK + max_new > ctx:
             raise overflow_error(ids.n, max_new, ctx)
         if ids.max_new and ids.max_new < cap:
@@ -84,6 +85,7 @@ class ServiceThink:
         # after ids.n so a wrap-up continuation pass does not overflow the context (#595).
         if ids.clip:
             ctx_now = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+            ctx_now = self.request_context(ctx_now)
             room = ctx_now - CTX_SLACK - ids.n
             if room >= 1:
                 max_new = min(max_new, n_pass0 + room)
