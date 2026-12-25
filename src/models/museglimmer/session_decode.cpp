@@ -49,7 +49,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 // out: the kept path is shorter, never wrong. On a split every card gets the key tables with the window's rows
 // (split_window) and runs the same attention over its own layers' cells, so a row's bits are still those of its path's
 // window; the kept path's cells then move on each card, on that card's stream. The later cards' taps come back with the
-// rows as in any window (split_main_body), so the tap sums, the logits and the draws stay on the main card. In tensor mode
+// rows as in any window (split_head_body), so the tap sums, the logits and the draws stay on the main card. In tensor mode
 // both cards run the tree's rows over their own half of the cells, and each moves the kept path's cells of its half.
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;

@@ -150,7 +150,7 @@ void Session::early_window(int32_t anchor, int64_t pos) {
     issue_early(pos, anchor, pos >= 1 ? hist_[(size_t) pos - 1] : -1, pos >= 2 ? hist_[(size_t) pos - 2] : -1);
 }
 
-// The heads made draft j - 1, window row j's token (DflyRunner::finish's on_row: the card runs the next head meanwhile).
+// Draft j - 1 supplies window row j. Start its reads while the card works on the next confidence or pick.
 void Session::early_draft_row(int j, int32_t tok) {
     if (early_pos_ < 0 || j < 1 || j >= kMaxWindow) return;
     early_tok_[j] = tok;

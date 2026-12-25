@@ -89,6 +89,16 @@ int main(int argc, char** argv) {
         check(basalt::program::plan_takes_kv(answer, "int8") && basalt::program::plan_takes_kv(answer, "fp16"), "a plan's kv list takes its formats");
         check(!basalt::program::plan_takes_kv(answer, "k8v5") && !basalt::program::plan_takes_kv("{\"arch\":\"x\"}", "int8"),
               "a format outside the list, and a plan without one, are not taken");
+        const auto community = [](const char* named, const char* experimental) {
+            return basalt::program::plan_community_kv(std::string("{\"arch\":\"x\",\"community_kv\":\"") + named +
+                                                      "\",\"kv\":{\"supported\":[\"fp16\",\"fp8\",\"int8\"],\"default\":\"fp16\",\"experimental\":[" +
+                                                      experimental + "]},\"spec\":0}");
+        };
+        check(community("", "") == "int8" && community("", "\"k8v5\"") == "int8", "a community run takes int8 where the model offers it");
+        check(community("", "\"int8\",\"nvfp4\"").empty(), "an experimental int8 leaves the model's default");
+        check(community("int8", "\"int8\"") == "int8" && community("fp8", "\"int8\"") == "fp8", "the registry's format is taken over an experimental int8");
+        check(community("k8v4", "\"int8\"").empty() && basalt::program::plan_community_kv("{\"arch\":\"x\"}").empty(),
+              "a format the model does not take, and a plan without a list, pass none");
     }
 
     {

@@ -184,11 +184,16 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
     for (int c = 1; c < n; ++c) {   // the rows' tokens and positions, as the main card staged them
         SplitShared::Card& cd = sp.cards[(size_t) c];
         const core::OnDevice on(cd.dev);
-        auto e = cudaMemcpyAsync(cd.sh->io, staged_h_, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, cd.stream);
-        if (e == cudaSuccess && tree)
-            e = cudaMemcpyAsync(cd.sh->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, cd.stream);
+        const auto e = cudaMemcpyAsync(cd.sh->io, staged_h_, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, cd.stream);
         if (e != cudaSuccess) {
             err = std::string("split input copy: ") + cudaGetErrorString(e);
+            return false;
+        }
+        if (!tree) continue;
+        // a tree window: each later card's layers read their own copy of the key tables and depths
+        const auto t = cudaMemcpyAsync(cd.sh->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, cd.stream);
+        if (t != cudaSuccess) {
+            err = std::string("split tree copy: ") + cudaGetErrorString(t);
             return false;
         }
     }
