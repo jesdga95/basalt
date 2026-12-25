@@ -460,6 +460,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.pinned;
     t.ram_reserve = platform::ram_reserve();
+    if (sz.low_ram) {
+        for (const ExpertLayer& e : experts) t.ram_beside += kLatePlaces * e.blob_bytes;
+        if (!req.resident_budget) t.ram_beside += kRamSpare;
+        t.file_ring = prompt_ring_bytes(sz.slot);
+        t.around_cache = true;
+    }
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
     peers.rooms = ask.cards;

@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/core/prompt_reads.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 namespace basalt::kernels {
@@ -171,6 +172,8 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     bool issue(int l, int rows, std::string& err);
+    void guess_files(int l);
+    void stage_routed(int l, const int32_t* ids, int rows, cudaStream_t st);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     void free_all();
@@ -227,6 +230,18 @@ private:
     } bounce_;
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
+    // --low-ram: the experts staged once a layer's routing names them, into the slot begin() gave them: those only the file
+    // holds, read there while the drives go on with the next layer's likeliest, and in a short read RAM's too (`host`).
+    struct Routed { int e, k; const uint8_t* host; };
+    static constexpr int kRoutedRows = 512;       // a read up to this long uses too few of RAM's experts to bring them all
+    std::vector<std::vector<Routed>> routed_;        // [moe layer], likeliest first
+    std::vector<const uint8_t*> routed_host_;        // [n_expert] of the layer being staged
+    std::vector<int> routed_k_;                      // [n_expert] of that layer: the staging slot, -1 none of these, -2 there already
+    int routed_layer_ = -1;
+    bool by_route_ = false;                          // the open buffers stage experts this way
+    int32_t* ids_h_ = nullptr;                       // pinned [kMaxChunk][n_used]
+    cudaEvent_t ids_ev_ = nullptr;
+    core::PromptReads::Blob file_blob(int l, int e) const;
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "basalt/adapter/bank.hpp"
+#include "basalt/core/prompt_reads.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
@@ -149,6 +150,8 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     core::ExpertTier* tier() const { return tier_.get(); }
+    /// --low-ram with experts only the file holds, else null.
+    core::PromptReads* prompt_reads() const { return prompt_reads_.get(); }
     TierExperts* experts() const { return experts_.get(); }
     /// --gpu-mode tensor: the experts split between the pair's cards and RAM (null otherwise).
     TpExpertStore* tp_experts() const { return tp_experts_.get(); }
@@ -305,6 +308,7 @@ private:
     const float* output_norm_[2] = {};
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
+    bool low_ram_ = false;   // --low-ram
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
@@ -312,6 +316,8 @@ private:
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     std::unique_ptr<TpExpertStore> tp_experts_;
+    std::unique_ptr<core::PromptReads> prompt_reads_;   // --low-ram: the file experts of a prompt's layers, into the ring
+    uint8_t* prompt_ring_ = nullptr;
     float* tier_rows_ = nullptr;
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
@@ -359,8 +365,15 @@ struct Sizing {
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
     uint64_t kv_per_token = 0, kv_host_bytes = 0;
     uint64_t slot = 0, prompt_room = 0;
+    bool low_ram = false;
 };
 int verify_window_rows(const model::LoadRequest& req, int drafts);
+/// --low-ram, for a PC whose RAM cannot hold the experts.
+constexpr int kLatePlaces = 6;                // file experts of a layer that wait in RAM for their window's lookup
+constexpr int kPromptRing = 96;               // experts of the pinned ring a prompt's file reads land in
+constexpr uint64_t kRamSpare = 2ull << 30;    // left free beside --ram-reserve-mib: a small PC runs a browser beside the model
+inline uint64_t prompt_ring_bytes(uint64_t slot) { return kPromptRing * ((slot + 8191) / 4096 * 4096); }
+bool low_ram_start(const model::LoadRequest& req);   // --low-ram with one card
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
                   const std::vector<ExpertLayer>& layers, uint64_t free_b);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve).

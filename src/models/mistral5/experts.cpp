@@ -43,7 +43,9 @@ struct TierExperts::Impl {
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by a second card
     std::vector<int8_t> peer_card;       // [layer * n_expert + e] that card's index in the tier's peers (-1: none)
-    std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
+    std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card (null: read_late's)
+    std::vector<core::ExpertTier::LateRead> late;   // [pairs] the distinct experts of a visit only the file holds
+    std::vector<int> late_of;            // [n_expert] its entry there, or -1
     bool tables = false;
     DecodeCopies copies;
     uint32_t log_copies = 0;   // the published layers seen by the pending window
@@ -115,6 +117,51 @@ struct TierExperts::Impl {
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
+    // The file experts late[from, to) as they land, those that land together in one batch. Each one done loses its address.
+    bool run_late(const cpu::NativeFmt& f, int n, int from, int to) {
+        using State = core::FileReads::State;
+        std::string err;
+        for (int left = to - from; left > 0;) {
+            int nj = 0;
+            for (int i = from; i < to; ++i) {
+                core::ExpertTier::LateRead& x = late[(size_t) i];
+                if (!x.at) continue;
+                const State s = x.state ? x.state->load(std::memory_order_acquire) : State::Ready;
+                if (s == State::Failed) {
+                    (void) tier->wait_late(err);
+                    fail(err);
+                    return false;
+                }
+                if (s != State::Ready) continue;
+                int in = cpu::MAXT;
+                for (int p = 0; p < n; ++p) {
+                    if (ids_m[p] != x.expert) continue;
+                    if (in == cpu::MAXT) {
+                        jobs[(size_t) nj] = cpu::ExpertJobMulti{};
+                        jobs[(size_t) nj++].blob = x.at;
+                        in = 0;
+                    }
+                    cpu::ExpertJobMulti& job = jobs[(size_t) nj - 1];
+                    job.nact[job.nt] = acts + (size_t) (p / k) * cpu::kNativeActBytes;
+                    job.out[job.nt++] = out_m + (size_t) p * width;
+                    ++in;
+                }
+                late_of[(size_t) x.expert] = -1;
+                x.at = nullptr;
+                --left;
+            }
+            if (nj == 0) {
+                platform::cpu_relax();
+                continue;
+            }
+            tier->pool()->start_split_multi_native(f, jobs.data(), nj);
+            tier->pool()->finish_split_multi_native();
+        }
+        if (tier->wait_late(err)) return true;
+        fail(err);
+        return false;
+    }
+
     // On the doorbell's thread: the pool computes the layer's pairs off the card, each expert's rows in jobs of up to
     // cpu::MAXT, into the mapped rows of their pairs.
     void run(int layer, int rows, bool peer_only) {
@@ -143,10 +190,22 @@ struct TierExperts::Impl {
         }
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
-        int nj = 0;
+        int nj = 0, n_late = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || residency.on_card[base + e] || on_peer[base + e]) continue;
+            if (!blob[base + e] && layer >= learn_layers) {   // a draft does not wait for the file
+                std::memset(out_m + (size_t) p * width, 0, (size_t) width * sizeof(float));
+                continue;
+            }
+            if (!blob[base + e]) {
+                if (late_of[(size_t) e] < 0) {
+                    late_of[(size_t) e] = n_late;
+                    late[(size_t) n_late++] = {e, nullptr, nullptr};
+                }
+                quant[(size_t) r] = 1;
+                continue;
+            }
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
@@ -161,9 +220,15 @@ struct TierExperts::Impl {
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
+        int taken = n_late > 0 ? tier->read_late(layer, late.data(), n_late) : 0;   // read beside RAM's
         if (nj > 0) {
             tier->pool()->start_split_multi_native(f, jobs.data(), nj);
             tier->pool()->finish_split_multi_native();
+        }
+        for (int from = 0; from < n_late;) {
+            if (!run_late(f, n, from, from + taken)) return;
+            from += taken;
+            taken = from < n_late ? tier->read_late(layer, late.data() + from, n_late - from) : 0;
         }
         for (size_t c = 0; peer_on && c < ps.size(); ++c) {
             std::string err;
@@ -218,6 +283,7 @@ struct TierExperts::Impl {
                 const uint8_t* hb = nullptr;
                 if (s.dev) t = (unsigned long long) s.dev;
                 else if (const auto* copy = copies.get(l, e)) t = (unsigned long long) copy;
+                else if (tier->late_reads() && !s.pinned) hb = nullptr;
                 else if (!s.peer && !(hb = tier->host_blob(l, e))) {
                     err = "mistral5: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
                     residency.fail();
@@ -389,6 +455,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     kernels::native_expert_gateless(p.layout, g.clamp);
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);
+    p.late.resize((size_t) p.pairs);
+    p.late_of.assign((size_t) g.n_expert, -1);
     p.job_of.assign((size_t) g.n_expert, -1);
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;

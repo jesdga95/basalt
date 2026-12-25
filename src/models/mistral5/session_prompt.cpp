@@ -158,7 +158,10 @@ int Session::prefill_alone_rows() const {
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
 
 // Keep the prompt path stable across placement changes. Chunks and windows round differently.
-int Session::chunk_from() const { return m_.tp2() && !m_.experts_off() ? 2 * kRows : 320; }
+int Session::chunk_from() const {
+    if (m_.prompt_reads()) return 3 * kRows;   // --low-ram: a chunk brings only the experts its rows route to
+    return m_.tp2() && !m_.experts_off() ? 2 * kRows : 320;
+}
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left

@@ -68,10 +68,15 @@ int verify_window_rows(const model::LoadRequest& req, int drafts) {
     return kRows;
 }
 
+bool low_ram_start(const model::LoadRequest& req) {
+    return req.low_ram && req.gpus.mode == program::GpuMode::One && req.gpus.cards.size() <= 1;
+}
+
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
                   const std::vector<ExpertLayer>& layers, uint64_t free_b) {
     Sizing z;
     z.slots = std::max(1, req.sessions);
+    z.low_ram = low_ram_start(req);
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
     z.verify_rows = verify_window_rows(req, drafts);
     const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
@@ -112,7 +117,9 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
     res.per_off = sizing.prompt_room ? 2 * sizing.slot : 0;
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
-    res.beside_homes = res.homes - kModuleRoom;
+    // --low-ram: the copies beside the homes take the prompt's room too. A prompt closes them (PromptPath::begin) and they
+    // fill from RAM again after it.
+    res.beside_homes = (sizing.low_ram ? sizing.need : res.homes) - kModuleRoom;
     res.modules = kModuleRoom;
     return res;
 }
@@ -178,6 +185,8 @@ Mistral5Model::~Mistral5Model() {
     if (stream_[0]) cudaStreamDestroy(stream_[0]);
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
+    prompt_reads_.reset();
+    if (prompt_ring_) cudaFreeHost(prompt_ring_);
     if (tier_rows_) cudaFreeHost(tier_rows_);
     if (dctx_host_) cudaFreeHost(dctx_host_);
     for (void* p : dev_[0]) cudaFree(p);
@@ -427,6 +436,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
     if (req.kv_host_vmm && !kv_host_vmm_)
         basalt::log::warn("basalt mistral5", "--kv-resident host requested, but host NUMA VMM is unavailable; using VRAM KV cells");
+    low_ram_ = low_ram_start(req);
+    if (req.low_ram && !low_ram_) basalt::log::warn("basalt mistral5", "--low-ram works with one card: it is off");
     const Geometry& g = pack_.geo;
     local_geo_ = g;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
@@ -669,6 +680,22 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         reads.planned_ram_bytes += kv_host;
     }
     s.sparse_down = true;
+    s.diag_check_experts = req.diag_check_experts;
+    if (low_ram_) {
+        s.low_ram = true;
+        s.late_places = kLatePlaces;
+        s.ram_spare = kRamSpare;
+        // before the RAM tier is sized, once experts are to stay in the file
+        s.ring_pieces = kPromptRing;
+        s.host.set_ring = [this, slot](int, std::string& e) {
+            if (prompt_ring_) return true;
+            if (cudaHostAlloc((void**) &prompt_ring_, (size_t) prompt_ring_bytes(slot), cudaHostAllocDefault) == cudaSuccess) return true;
+            cudaGetLastError();
+            prompt_ring_ = nullptr;
+            e = "mistral5: cannot pin the ring of a prompt's file reads";
+            return false;
+        };
+    }
     // The final layer is the drafter. Its weights keep the pack layout.
     if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
@@ -686,6 +713,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     const core::ExpertTier::Reserve res = tier_reserve(sizing);
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
+    if (prompt_ring_ && tier_->late_reads()) {
+        prompt_reads_ = std::make_unique<core::PromptReads>();
+        if (!prompt_reads_->open(req.paths.front(), prompt_ring_, (size_t) prompt_ring_bytes(slot), slot, layers * g.n_expert, device(), err)) return false;
+    }
     return true;
 }
 
@@ -744,7 +775,8 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
     // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of
     // now: copies beside the homes that a shrink drops free far more than their staging takes (every layer against two).
-    if (tier_->main_card_homes() == 0) prompt_reserve_bytes_ = 0;
+    // With --low-ram the copies beside the homes sit in that room, and a prompt or the caches close them.
+    if (tier_->main_card_homes() == 0 || low_ram_) prompt_reserve_bytes_ = 0;
     if (prompt_reserve_bytes_ > 0) {
         int max_off = 0;
         const int layers = (int) pack_.experts.size();

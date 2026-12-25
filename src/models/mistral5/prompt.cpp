@@ -23,6 +23,8 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <stdexcept>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -81,6 +83,8 @@ PromptPath::~PromptPath() {
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, kv_src_ready_, kv_copied_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
+    if (ids_h_) cudaFreeHost(ids_h_);
+    if (ids_ev_) cudaEventDestroy(ids_ev_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
     if (kv_copy_) cudaStreamDestroy(kv_copy_);
@@ -163,6 +167,12 @@ bool PromptPath::init(std::string& err) {
     if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
         io_h_ = nullptr;
         err = "cannot pin the prompt's staging";
+        return false;
+    }
+    if (m_.prompt_reads() &&
+        (cudaHostAlloc((void**) &ids_h_, (size_t) kMaxChunk * m_.geo().n_used * 4, cudaHostAllocDefault) != cudaSuccess ||
+         cudaEventCreateWithFlags(&ids_ev_, cudaEventDisableTiming) != cudaSuccess)) {
+        err = "cannot pin the prompt's choices";
         return false;
     }
     cublasHandle_t h = nullptr;
@@ -271,6 +281,8 @@ void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
     if (kv_copy_) cudaStreamSynchronize(kv_copy_);
+    if (by_route_) m_.prompt_reads()->clear();
+    by_route_ = false;
     for (void* p : bufs_.owned) cudaFree(p);
     bufs_.owned.clear();
     bufs_.base = nullptr;
@@ -521,6 +533,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const uint64_t untouched = protect ? loan : bufs_.left;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
+    routed_.assign((size_t) NL, {});
+    routed_layer_ = -1;
+    by_route_ = m_.prompt_reads() != nullptr;
+    std::vector<Routed> routed_at((size_t) NE, {-1, 0, nullptr});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
         int k = 0, nb = 0, tail = stage_n_;
@@ -531,6 +547,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (!dev) {
                 dev = tier->lent_copy(l, e, untouched);
                 if (dev) ++reused;
+            }
+            if (!dev && by_route_ && (!src.pinned || rows <= kRoutedRows)) {
+                routed_at[(size_t) e] = {e, k, src.pinned};
+                dev = staging_ + ((size_t) (l % banks_) * stage_n_ + k++) * slot;
             }
             if (!dev) {
                 Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
@@ -568,6 +588,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             }
             up[(size_t) l * NE + e] = dev;
             dn[(size_t) l * NE + e] = dev + L.down_off;
+        }
+        for (int r = 0; by_route_ && r < NE; ++r) {   // by the routing order
+            Routed& x = routed_at[(size_t) tier->ranked(l, r)];
+            if (x.e >= 0) routed_[(size_t) l].push_back(std::exchange(x, {-1, 0, nullptr}));
         }
     }
     if (ready) {
@@ -740,7 +764,82 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
     batch_len_.clear();
 }
 
+core::PromptReads::Blob PromptPath::file_blob(int l, int e) const {
+    const ExpertLayer& el = m_.pack().experts[(size_t) l];
+    return {l * m_.geo().n_expert + e, m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes, el.blob_bytes, false};
+}
+
+void PromptPath::guess_files(int l) {
+    if (!by_route_ || l >= m_.geo().n_moe) return;
+    std::vector<core::PromptReads::Blob> next;
+    for (const Routed& x : routed_[(size_t) l])
+        if (!x.host) next.push_back(file_blob(l, x.e));
+    m_.prompt_reads()->guess(next);
+}
+
+// The experts of routed_ that `ids` name go to layer l's staging, but those an earlier chunk of the pass brought. The drives
+// go on with the next layer's meanwhile.
+void PromptPath::stage_routed(int l, const int32_t* ids, int rows, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const auto ok = [](cudaError_t e) {
+        if (e != cudaSuccess) throw std::runtime_error(std::string("staging a prompt's experts: ") + cudaGetErrorString(e));
+    };
+    if (routed_layer_ != l) {
+        routed_layer_ = l;
+        routed_k_.assign((size_t) g.n_expert, -1);
+        routed_host_.assign((size_t) g.n_expert, nullptr);
+        for (const Routed& x : routed_[(size_t) l]) {
+            routed_k_[(size_t) x.e] = x.k;
+            routed_host_[(size_t) x.e] = x.host;
+        }
+    }
+    ok(cudaMemcpyAsync(ids_h_, ids, (size_t) rows * g.n_used * 4, cudaMemcpyDeviceToHost, st));
+    ok(cudaEventRecord(ids_ev_, st));
+    ok(cudaEventSynchronize(ids_ev_));
+    const int b = l % banks_;
+    const uint64_t slot = m_.stage_slot(), bytes = m_.pack().experts[(size_t) l].blob_bytes;
+    const auto queue = [&](int k, const uint8_t* from) {
+        batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + k) * slot);
+        batch_src_.push_back(from);
+        batch_len_.push_back(bytes);
+    };
+    std::vector<core::PromptReads::Blob> want;
+    std::vector<int> to((size_t) g.n_expert, -1);
+    bool any = false;
+    for (int64_t i = 0; i < (int64_t) rows * g.n_used; ++i) {
+        const int e = ids_h_[i];
+        if (e < 0 || e >= g.n_expert || routed_k_[(size_t) e] < 0) continue;
+        any = true;
+        const int k = std::exchange(routed_k_[(size_t) e], -2);
+        if (const uint8_t* host = routed_host_[(size_t) e]) {
+            queue(k, host);
+            continue;
+        }
+        to[(size_t) e] = k;
+        want.push_back(file_blob(l, e));
+    }
+    core::PromptReads& reads = *m_.prompt_reads();
+    reads.want(want);
+    if (!hold_) guess_files(l + 1);
+    flush_copies(cudaMemcpyHostToDevice, copy_);
+    std::vector<core::PromptReads::Landed> landed;
+    for (size_t left = want.size(); left > 0; left -= landed.size()) {
+        landed.clear();
+        if (!reads.take(landed, 1, 16)) throw std::runtime_error("an expert could not be read from the pack");
+        for (const core::PromptReads::Landed& x : landed) queue(to[(size_t) (x.key - l * g.n_expert)], x.data);
+        flush_copies(cudaMemcpyHostToDevice, copy_);
+        if (!reads.release(landed, copy_)) throw std::runtime_error("cannot record the end of an expert's copy");
+        (void) cudaStreamQuery(copy_);   // submit them now
+    }
+    if (any) ok(cudaEventRecord(copied_[b], copy_));
+}
+
 void PromptPath::start(cudaStream_t st) {
+    if (by_route_) {   // nothing of a pass that failed or stopped halfway counts as staged or read
+        m_.prompt_reads()->clear();
+        routed_layer_ = -1;
+        guess_files(0);
+    }
     first_pending_ = staging_ && m_.geo().n_moe > 0;
     if (!first_pending_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
@@ -924,6 +1023,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    if (by_route_) stage_routed(l, ids, rows, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
