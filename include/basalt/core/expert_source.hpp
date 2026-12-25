@@ -20,6 +20,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/shared_ram.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/platform/mapped_file.hpp"
 
@@ -597,6 +598,7 @@ public:
     double load_gib_per_second() const { return gib_per_s_; }
 
 private:
+    basalt::kernels::cpu::ExpertLayout layout_;
     void* arena_ = nullptr;          ///< the PinnedArena, owned
     platform::MappedFile map_;       ///< the arena file, mapped read-only (not the PinnedArena)
     std::vector<const uint8_t*> dev_slice_;   ///< device alias of each registered slice (or of the whole range)
