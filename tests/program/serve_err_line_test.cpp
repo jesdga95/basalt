@@ -2,35 +2,14 @@
 // the same text to engine.log.
 #include "err_line.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <string>
-
-#ifdef _WIN32
-#include <io.h>
-#define BASALT_DUP _dup
-#define BASALT_DUP2 _dup2
-#define BASALT_FILENO _fileno
-#define BASALT_CLOSE _close
-#else
-#include <unistd.h>
-#define BASALT_DUP dup
-#define BASALT_DUP2 dup2
-#define BASALT_FILENO fileno
-#define BASALT_CLOSE close
-#endif
 
 namespace {
 
 int failures = 0;
-
-void check(const std::string& got, const std::string& want, const std::string& what) {
-    const bool ok = got == want;
-    std::printf("serve err line %-38s %s\n", what.c_str(), ok ? "ok" : "FAILED");
-    if (!ok) {
-        std::printf("   got  [%s]\n   want [%s]\n", got.c_str(), want.c_str());
-        ++failures;
-    }
-}
 
 std::string read_all(std::FILE* f) {
     std::fflush(f);
@@ -42,45 +21,51 @@ std::string read_all(std::FILE* f) {
     return out;
 }
 
-void check_emit(const std::string& want_text, const std::string& name,
+bool check_emit(const std::filesystem::path& out_path,
+                const std::filesystem::path& err_path,
+                const std::string& want_text,
                 const auto& call) {
-    std::FILE* out = std::tmpfile();
-    std::FILE* err = std::tmpfile();
-    if (out == nullptr || err == nullptr) {
-        if (out) std::fclose(out);
-        if (err) std::fclose(err);
-        std::printf("serve err line %-38s FAILED (tmpfile)\n", name.c_str());
+    const std::string out_s = out_path.string();
+    const std::string err_s = err_path.string();
+    if (std::freopen(out_s.c_str(), "w+b", stdout) == nullptr) {
         ++failures;
-        return;
+        return false;
     }
-    std::fflush(stdout);
-    std::fflush(stderr);
-    const int saved_out = BASALT_DUP(BASALT_FILENO(stdout));
-    const int saved_err = BASALT_DUP(BASALT_FILENO(stderr));
-    BASALT_DUP2(BASALT_FILENO(out), BASALT_FILENO(stdout));
-    BASALT_DUP2(BASALT_FILENO(err), BASALT_FILENO(stderr));
+    if (std::freopen(err_s.c_str(), "w+b", stderr) == nullptr) {
+        std::fclose(stdout);
+        ++failures;
+        return false;
+    }
     call();
-    std::fflush(stdout);
-    std::fflush(stderr);
-    BASALT_DUP2(saved_out, BASALT_FILENO(stdout));
-    BASALT_DUP2(saved_err, BASALT_FILENO(stderr));
-    BASALT_CLOSE(saved_out);
-    BASALT_CLOSE(saved_err);
-    check(read_all(out), "ERR " + want_text + "\n", name + " stdout");
-    check(read_all(err), "basalt serve: error: " + want_text + "\n", name + " stderr");
-    std::fclose(out);
-    std::fclose(err);
+    if (read_all(stdout) != "ERR " + want_text + "\n") ++failures;
+    if (read_all(stderr) != "basalt serve: error: " + want_text + "\n") ++failures;
+    return true;
 }
 
 }  // namespace
 
 int main() {
-    check_emit("failure 7 x", "protocol and log text",
-               [] { basalt::program::serve::emit_err("failure %d %s", 7, "x"); });
-    check_emit("100% done", "format percent signs",
-               [] { basalt::program::serve::emit_err("100%% done"); });
+    const auto stamp = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto out_path = dir / ("serve_err_line_test_" + stamp + "_out.txt");
+    const auto err_path = dir / ("serve_err_line_test_" + stamp + "_err.txt");
+
     const std::string long_text(1200, 'y');
-    check_emit(long_text, "message longer than first buffer",
-               [&] { basalt::program::serve::emit_err("%s", long_text.c_str()); });
+    const bool open =
+        check_emit(out_path, err_path, "failure 7 x",
+                   [] { basalt::program::serve::emit_err("failure %d %s", 7, "x"); }) &&
+        check_emit(out_path, err_path, "100% done",
+                   [] { basalt::program::serve::emit_err("100%% done"); }) &&
+        check_emit(out_path, err_path, long_text,
+                   [&] { basalt::program::serve::emit_err("%s", long_text.c_str()); });
+
+    if (open) {
+        std::fclose(stdout);
+        std::fclose(stderr);
+    }
+    std::error_code ec;
+    std::filesystem::remove(out_path, ec);
+    std::filesystem::remove(err_path, ec);
     return failures == 0 ? 0 : 1;
 }
