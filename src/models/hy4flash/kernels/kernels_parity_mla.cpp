@@ -557,7 +557,8 @@ static bool check_latent(KvRow format, const uint8_t* row, float* dec, const flo
 }
 
 // A chunk of rows over compressed rows: against the plain reference over the decoded rows, against the window
-// kernel row by row, and a row's output alone among 9 rows.
+// kernel row by row, and a row's output alone among 9 rows. Every decode window: against the reference, and the same bits
+// as its rows alone.
 static void test_cache_chunk(KvRow format) {
     MlaArgs a;
     a.row = format;
@@ -652,6 +653,15 @@ static void test_cache_chunk(KvRow format) {
             if (!std::all_of(got.begin(), got.end(), finite) || !std::all_of(win.begin(), win.end(), finite)) ++failures;
         }
         report("  against the window kernel", got, win, 1e-3);
+        for (int width = 2; width <= kMaxWindow; ++width) {
+            mla_attend(dqcur, dc, rs, width, ds, a, 0, N, work, dlat, nullptr);
+            const std::vector<float> rw = host(dlat, (size_t) width * a.heads * a.rank);
+            std::snprintf(label, sizeof label, "  window of %d against CPU", width);
+            report(label, rw, std::vector<double>(ref.begin(), ref.begin() + (std::ptrdiff_t) rw.size()), 1e-4);
+            const bool same = std::equal(rw.begin(), rw.end(), win.begin());
+            std::printf("%-30s %s\n", "  window width", same ? "bitwise" : "FAIL");
+            failures += !same;
+        }
         if (!use_cells) {
             RowSpans r9;
             r9.firsts = df + 1;

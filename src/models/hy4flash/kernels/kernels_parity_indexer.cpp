@@ -27,7 +27,7 @@ static void test_indexer_windows(const IndexerArgs& a, const uint16_t* keys) {
     const int cols = a.heads * a.dim, cells = (K + 1) * a.pool;
     const auto saved = rng;
     for (int start : {4108, longest}) {
-        // Seeds with a close pair at the last selected pool on sm_120.
+        // Seeds whose scores have a close pair at the last selected pool.
         rng.seed(start == longest ? 23 : 9);
         float *q = dev(randn(N * cols)), *w = dev(randn(N * a.heads, 0.05f)), *scores = devf(N * stride);
         rng = saved;
@@ -149,10 +149,10 @@ void test_indexer() {
         rsc[p] = t;
     }
     report("idx_scores", sc, rsc, 1e-5);
-    {   // Exercise the tiled prompt kernel beyond a decode window, including a partial tile.
-        const int rows = kMaxWindow + 1;
-        int pc[rows];
-        for (int r = 0; r < rows; ++r) pc[r] = r == rows - 1 ? 100 : NP - r * 17;
+    // Every decode window, then the tiled prompt kernel beyond them. The last of several rows ends in a partial tile.
+    for (int rows = 1; rows <= kMaxWindow + 1; ++rows) {
+        int pc[kMaxWindow + 1];
+        for (int r = 0; r < rows; ++r) pc[r] = r > 0 && r == rows - 1 ? 100 : NP - r * 17;
         std::vector<float> q3, w3;
         std::vector<int32_t> meta3;
         for (int r = 0; r < rows; ++r) {
@@ -171,7 +171,13 @@ void test_indexer() {
                 g3.push_back(s3[(size_t) r * NP + p]);
                 r3.push_back(rsc[p]);
             }
-        report("idx_scores_rows (tensor cores)", g3, r3, 1e-5);
+        char label[64];
+        std::snprintf(label, sizeof label, "idx_scores_rows, %s of %d", rows > kMaxWindow ? "tiles" : "window", rows);
+        report(label, g3, r3, 1e-5);
+        cudaFree(dq3);
+        cudaFree(dw3);
+        cudaFree(dsc3);
+        cudaFree(dm3);
     }
     for (int ties = 0; ties < 2; ++ties) {
         std::vector<float> s2 = sc;

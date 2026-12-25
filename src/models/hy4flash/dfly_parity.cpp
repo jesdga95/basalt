@@ -588,7 +588,7 @@ void test_block(bool lc) {
             std::vector<float> v((size_t) s.elems());
             const bool sink = s.name.find("sink") != std::string::npos, gate = s.name.find("gate") != std::string::npos || s.name.find("confidence") != std::string::npos;
             for (float& x : v) x = sink ? gauss(1.f) : gate ? gauss(0.3f) : 1.f + gauss(0.1f);
-            // Keep the sigmoid in its active range. The released 3200-wide head has L2 norm 0.47.
+            // Keep the sigmoid in its active range: weights of L2 norm near 1.
             if (lc && s.name == "confidence_head.proj.weight")
                 for (float& x : v) x /= 0.3f * std::sqrt((float) v.size());
             basalt::core::device_copy(w.slot(s.name), v.data(), v.size() * 4, cudaMemcpyHostToDevice);
