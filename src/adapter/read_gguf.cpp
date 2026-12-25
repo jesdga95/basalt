@@ -99,9 +99,12 @@ std::vector<Step> vector_steps(const Header& h, const File& file, const Places& 
         const auto at = residual.find(layer);
         require(at != residual.end(), shown(t.name) + ": the model takes no vector after this layer");
         const int width = places.list[(size_t) at->second].out;
-        require(t.dims.size() <= 2 && t.dims[0] == (uint64_t) width, shown(t.name) + ": made for another model (" + std::to_string(t.dims[0]) +
-                                                                         " wide; this model's is " + std::to_string(width) + ")");
-        const uint64_t several = t.dims.size() == 2 ? t.dims[1] : 1;
+        std::vector<uint64_t> dims = t.dims;
+        while (dims.size() > 1 && dims.back() == 1) dims.pop_back();   // a writer may pad a direction with unit dims
+        require(dims.size() <= 2, shown(t.name) + ": " + std::to_string(dims.size()) + " dims, a direction has 1 or 2");
+        require(dims[0] == (uint64_t) width, shown(t.name) + ": made for another model (" + std::to_string(dims[0]) + " wide; this model's is " +
+                                                 std::to_string(width) + ")");
+        const uint64_t several = dims.size() == 2 ? dims[1] : 1;
         require(several == 1 || (mode == "project" && several <= (uint64_t) kMaxRank),
                 shown(t.name) + ": " + std::to_string(several) + " directions, which take mode=project and are at most " + std::to_string(kMaxRank));
         Step s;

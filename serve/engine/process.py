@@ -245,7 +245,15 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
     # The prompt read of the request in progress on this thread (`progress` is shared only while reading):
     # {"read", "total", "ms"} from its PP/PL lines and "cache" from its RESUME line.
     def prompt_progress(self) -> dict:
-        return dict(getattr(self._tl, "state", None) or {})
+        state = dict(getattr(self._tl, "state", None) or {})
+        prior = state.pop("yielded", None)
+        if prior is not None:
+            # RESUME and PP/PL describe this run. A checkpoint can put it behind what the stream already saw.
+            cache, reached, elapsed = prior
+            state["read"] = max(reached, state.get("cache", 0), state.get("read", 0))
+            state["cache"] = cache
+            state["ms"] = elapsed + state.get("ms", 0)
+        return state
 
     @property
     def owns_progress(self) -> bool:
@@ -298,10 +306,12 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
         self._tl.state = None
         self._tl.reading = False
 
-    def _start_read(self) -> None:
+    def _start_read(self, yielded: tuple[int, int, float] | None = None) -> None:
         """Reset shared progress only once this request owns the prompt read."""
         self._end_read()
         self._reset_read()
+        if yielded is not None:
+            self._tl.state = {"yielded": yielded}
 
     def _end_read(self) -> None:
         """Retire the live figures, keeping this thread's final prompt_progress for its stream."""
