@@ -143,10 +143,10 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     } else {
         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
             wait_flag_ge_or(v_.m_flagA_, ring, v_.skip_, cs);
-            copy_i32_from_mapped_unless(pl, v_.m_plan_, v_.plan_i32_, v_.skip_, ring, cs);
+            copy_plan_from_mapped(pl, v_.m_plan_, v_.plan_i32_, v_.skip_, ring, cs);
         } else {
             wait_flag_ge(v_.m_flagA_, ring, cs, wait_abort_device_word());   // the pool published this group's GPU plan
-            copy_i32_from_mapped(pl, v_.m_plan_, v_.plan_i32_, cs);
+            copy_plan_from_mapped(pl, v_.m_plan_, v_.plan_i32_, nullptr, 0, cs);
         }
         stamp(l, 19);
         if (tty != 0) tiles(p_ptr, p_start, p_counts, p_dst, p_tok, hit_out);
