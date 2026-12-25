@@ -344,6 +344,7 @@ public:
     /// LAB_ROW_WAIT=1: the limit of each of the window's first 8 rows, times this (null: 1)
     void set_row_waits(const float* f) { for (int i = 0; i < 8; ++i) row_waits_[i] = f != nullptr ? f[i] : 1.0f; }
     static bool by_row();
+    static bool see_learns();   ///< lab: LAB_SEE_LEARN=rate: the learned maps (LAB_FORESEE) go on learning from what each window's tokens really chose
     bool careful() const { return care_fast_ >= 0.0f && care_rows_ != 0; }   ///< does a row of this window wait longer?
     static int plan_care();   ///< lab: LAB_PLAN_CARE
     uint32_t in_time() const { return plan_care() == 2 && careful() ? care_rows_ : 0u; }   ///< lab: rows of a planned window none of whose experts comes a layer late
@@ -363,6 +364,7 @@ public:
     bool early(int layer, int expert, const int32_t* busy = nullptr, int n_busy = 0, int patient = 0);
     /// lab: LAB_FORESEE: the same for a layer further on (`patient` 1; 2: for the layers that run first): the read makes way for every read a layer waits for.
     bool at_hand_or_coming(int layer, int e) const;
+    void note_wait(double ms);    ///< lab: a layer has waited so long for what the last read_misses asked for
     int guests_moving() const;    ///< lab: LAB_SEE_GUESTS: copies to guest places on their way
     int64_t guests_in() const { return guests_in_; }
     bool in_ram_only(int layer, int e) const { return res_[(size_t) layer * n_expert_ + e] < 0 && pinned(layer, e); }
@@ -646,6 +648,7 @@ private:
     struct Pending {
         int layer, expert, slot, event;
         int out = -1, place = -1;
+        bool kept = false;   ///< lab: LAB_SWAP: `out` goes to a place in RAM that another expert gave up
     };
     /// A promotion whose copies wait for an idle bus: the home's bytes out to `home_to` (on the out stream), then `src`
     /// into `dst` once they are out.
@@ -915,6 +918,7 @@ private:
         core::LabQueueReads::Job job;
         int layer = -1, expert = -1;
         int32_t slot = -1;
+        bool by_map = false;                ///< a learned map named it (LAB_FORESEE)
     };
     std::vector<std::unique_ptr<Later>> later_;
     std::unique_ptr<core::LabQueueReads> later_reads_;   // after later_: it ends first
@@ -957,6 +961,8 @@ private:
     std::vector<uint64_t> sq_at_;
     static float old(int half, uint64_t tokens);   ///< what a count is worth after `tokens`: half: 0, 1, 2 for a half-life of 32, 128, 512
     float worth(size_t id) const;
+    bool only_cold_ = false;    ///< lab: LAB_SWAP: take_place gives up nothing that this window has asked for
+    int64_t swapped_ = 0, not_kept_ = 0;
     float least_gain_ = 0.0f;   ///< lab: take_place gives up nothing worth this or more (0: whatever is worth the least)
     int64_t not_worth_ = 0;
     bool earns_card(int layer, int e) const;
@@ -974,6 +980,8 @@ private:
     int n_early_ = 0;
     std::vector<uint8_t> named_;             ///< [layer * n_expert + e] read early and not asked for yet
     int64_t early_reads_ = 0, early_used_ = 0, early_met_ = 0;
+    struct { long n = 0, experts = 0; double ms = 0; } wait_[3];   ///< lab: waits for the drive: for an expert nobody had named, for one a learned map had named (late), for one a look ahead had named
+    std::vector<float> wait_by_;   ///< lab: [layer * 2 + (0: nobody had named it, 1: somebody had)] ms
     struct Guest {                          ///< lab: a guest place: whose bytes it holds, for which token, and the event behind its copy
         int layer = -1, expert = -1;
         uint64_t token = 0;

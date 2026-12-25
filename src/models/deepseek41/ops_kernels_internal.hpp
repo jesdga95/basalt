@@ -223,6 +223,7 @@ public:
     void reset() override;
 
     void begin_token(int64_t, int n_tokens) override {
+        heavy_.clear(), heavy_layers_ = 0;   // lab
         settle();
         if (tier_) tier_->begin_token(n_tokens);
     }
@@ -328,6 +329,7 @@ public:
     void far_send(int il, int T, const float* x, void* stream) override;
     void set_behind(void* event) override { behind_ = static_cast<cudaEvent_t>(event); }
     void set_two_windows(bool on) override { two_windows_ = on; }
+    const std::vector<int32_t>* heavy_choices(int layers) const override { return heavy_layers_ == layers ? &heavy_ : nullptr; }
     bool two_windows_ = false;
     FarShared* far_ = nullptr;            // lab: LAB_FAR
     cudaStream_t far_in_ = nullptr;       // the results that come in, beside the experts
@@ -381,9 +383,12 @@ public:
     float* size_out(int il);
     int32_t want_[kLookupK] = {};   // the window's wishes, taken before a look ahead writes its own
     int n_want_ = 0;
-    void take_choices(int T);   // lab: LAB_RULE=1: what the router chose, by place, computed or left out
+    void take_choices(int il, int T);   // lab: LAB_RULE=1: what the router chose, by place, computed or left out
     int32_t choice_[kLookupK] = {};
     int n_choice_ = 0;
+    std::vector<int32_t> heavy_;   // lab: LAB_SEE_LEARN: the window's heavy choices on this card, row << 20 | layer * n_expert + expert
+    int heavy_layers_ = 0;         // the layers they come from
+    uint8_t want_heavy_[kLookupK] = {};
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                     std::string& err);
     bool shared_expert(int il, const float* x, float* out, void* stream, std::string& err) override {

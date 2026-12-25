@@ -32,6 +32,7 @@ struct ResidentTabs {
     /// lab: where not null, on the card: [0] the part a missing expert is waited for from (instead of `wait`), [1] the same for the window's rows
     /// whose bit is set in [2] (LAB_LOOK, LAB_WAIT_START). Read by every launch, so that a replayed graph sees this window's values.
     const int32_t* live = nullptr;   ///< [3]: 1: the quick rules for experts in RAM (ram_most) hold in this window, 0: `ram_calm` alone (LAB_AUTO)
+    float heavy = 0.f;     ///< lab: LAB_SEE_LEARN: above 0, `wants` also tells which entries carry at least this part of their token's weight (kWantHeavy, kWantHeavyHere)
     bool by_row = false;   ///< lab: LAB_ROW_WAIT: live[4 + r] (a float) times the limit for missing experts in row r of the window
     float ram_calm = -1.f;   ///< lab: LAB_AUTO: `wait_ram` of a window without the quick rules (below 0: there is no such choice)
     float quick_wait = 0.f;  ///< lab: LAB_AUTO: `wait` of the quick rules: what they would leave out is counted in every window (counts[7]), whichever hold
@@ -57,6 +58,9 @@ struct ResidentTabs {
         return card ? 1.f : ram;
     }
 };
+
+/// lab: what `wants` says of a heavy entry (ResidentTabs::heavy): an expert that is not on a card, with this bit; one that is, this value.
+constexpr int32_t kWantHeavy = 1 << 24, kWantHeavyHere = -2;
 
 /// The most window entries (tokens x k) one route_tail_skip call takes.
 constexpr int kRouteTailSkipMax = 512;

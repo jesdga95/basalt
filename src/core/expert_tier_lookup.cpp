@@ -40,6 +40,17 @@ void ExpertTier::apply(const Pending& p) {
     res_[in] = p.slot;
     busy_[(size_t) p.slot] = 0;
     free_events_.push_back(p.event);
+    if (p.kept) {   // lab: LAB_SWAP: what left the card is in RAM now, unless it was read again meanwhile; the one that came keeps its own place until that is needed
+        const size_t out = (size_t) p.layer * n_expert_ + p.out;
+        if (ram_idx_[out] < 0 && res_[out] < 0) {
+            ram_idx_[out] = p.place;
+            ++swapped_;
+        } else {
+            if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+            vacant_ram_[(size_t) p.layer].push_back(p.place);
+        }
+        return;
+    }
     if (p.out >= 0) {   // the home that left has its RAM place, and the one that came gives its own up
         ram_idx_[(size_t) p.layer * n_expert_ + p.out] = p.place;
         spare_[(size_t) p.layer] = ram_idx_[in];
@@ -684,7 +695,7 @@ int32_t ExpertTier::take_place(int layer, const int32_t* busy, int n_busy, bool 
         // What this window has asked for stays: a layer may still wait for its read, or the processor may be at it, while the layers after it are looked at and take places for
         // theirs. By age it was safe by itself; by worth an expert just read for the first time would be the first to go.
         for (const uint64_t from : {ruled ? window_from_ : ~0ull, ~0ull}) {
-        if (v >= 0) break;
+        if (v >= 0 || (only_cold_ && from == ~0ull)) break;
         for (int64_t i = 0; i < (int64_t) ram_idx_.size(); ++i) {
             const int32_t p = ram_idx_[(size_t) i];
             if (p < 0) continue;
@@ -771,6 +782,17 @@ void ExpertTier::guests_close() {
     if (guest_mem_) cudaFree(guest_mem_);
     if (guest_stream_) cudaStreamDestroy(guest_stream_);
     guest_mem_ = nullptr, guest_stream_ = nullptr;
+}
+
+void ExpertTier::note_wait(double ms) {
+    int map = 0;
+    for (int j = 0; j < n_early_; ++j)
+        if (const Later* b = early_[kMaxK - 1 - j]; b != nullptr) map += b->by_map;
+    const int kind = !blobs_.empty() ? 0 : map > 0 ? 1 : 2;   // the slowest of them counts
+    ++wait_[kind].n, wait_[kind].ms += ms;
+    wait_by_.resize((size_t) n_layers_ * 2);
+    wait_by_[(size_t) read_layer_ * 2 + (kind > 0)] += (float) ms;
+    wait_[0].experts += (long) blobs_.size(), wait_[1].experts += map, wait_[2].experts += n_early_ - map;
 }
 
 int ExpertTier::guests_moving() const {
@@ -878,7 +900,7 @@ bool ExpertTier::early(int layer, int e, const int32_t* busy, int n_busy, int pa
     to->job.dst = place_ptr(layer, slot, e);
     to->job.slack = slack_ > 0;
     to->job.low = false;
-    to->job.patient = patient > 0, to->job.near = patient > 1;
+    to->job.patient = patient > 0, to->job.near = patient > 1, to->by_map = patient > 0;
     named_[base + e] = 1;
     stamp_[base + e] = tick_ + (patient == 1 ? (uint64_t) n_layers_ : 0);   // (LAB_FORESEE: the second card's part of the window begins later, and must still find it there)
     ++early_reads_;
@@ -1409,13 +1431,27 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         place = spare_[(size_t) layer];
         spare_[(size_t) layer] = -1;
     }
+    // lab: LAB_SWAP=1: what leaves the card gets a place in RAM: one whose expert a card holds as well, else the least worthy one's, if that is worth less than it. As it was, it was gone, and it is only the least used of
+    // its own layer's places, often worth more than what RAM holds: 2.9 waits for the drive a token instead of 2.4 (research-moe/topic/cards.py)
+    static const bool swaps = [] { const char* v = std::getenv("LAB_SWAP"); return v != nullptr && v[0] == '1'; }();
+    const size_t base = (size_t) layer * n_expert_;
+    bool kept = false;
+    if (swaps && later && !home && o >= 0 && span_ > 0 && homes_.main == 0 && peers_.empty() && ram_idx_[base + o] < 0) {
+        const int32_t stay[2] = {e, o};
+        const float over = std::exchange(least_gain_, std::max(worth(base + o), 1e-9f));
+        only_cold_ = true;
+        place = take_place(layer, stay, 2);
+        only_cold_ = false, least_gain_ = over;
+        kept = place >= 0;
+        if (!kept) ++not_kept_;
+    }
     const int ev = free_events_.back();
     free_events_.pop_back();
     ++promoted_;
     ++claims_;
     if (later) {
-        Queued q{{layer, e, slot, ev, home ? o : -1, place}, dst, src,
-                 home ? ram_[(size_t) layer] + (size_t) place * slot_stride : nullptr, bytes, home_bytes};
+        Queued q{{layer, e, slot, ev, home || kept ? o : -1, place, kept}, dst, src,
+                 home ? ram_[(size_t) layer] + (size_t) place * slot_stride : kept ? place_ptr(layer, place, o) : nullptr, bytes, home_bytes};
         queue_.push_back(q);
         return slot;
     }

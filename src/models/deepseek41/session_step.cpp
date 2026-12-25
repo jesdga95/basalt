@@ -253,58 +253,29 @@ cudaGraphExec_t& Session::head_graph(int il, bool with_prev_tail, int T) {
     return head_g_[far + lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
 }
 
-// lab: both cards have written the last window's rows by now (its picks were read behind them). A window that did not follow the last one (a new prompt, another chat) leaves no last token; the means go on.
-void Session::tell_maps(int64_t pos) {
-    if (reads_.empty()) return;
-    const size_t n = (size_t) g_.n_embd;
-    const int64_t at = pos - 1 - read_pos_;
-    const int kept = read_T_ > 0 && at >= 0 && at < read_T_ ? (int) at + 1 : 0;
-    for (Read& r : reads_) {
-        const float g = std::exp2(-1.0f / std::max(1.0f, r.half));
-        for (int t = 0; t < kept; ++t)
-            for (size_t i = 0; i < n; ++i) r.mean[i] = g * r.mean[i] + (1 - g) * r.rows[(size_t) t * n + i];
-        for (const auto& see : see_)
-            for (size_t m = 0; m < see->more().size(); ++m) {
-                if (see->more()[m].layer != r.layer) continue;
-                float* const to = see->more_at((int) m);
-                if (see->more()[m].mean) std::copy(r.mean.begin(), r.mean.end(), to);
-                else if (kept > 0) std::copy_n(r.rows + (size_t) (kept - 1) * n, n, to);
-                else std::fill_n(to, n, 0.0f);
+// lab: a window that did not follow this session's last one (a new prompt, another chat in between) teaches nothing.
+void Session::teach_maps(int64_t pos) {
+    SeeShared* const see = m_.see();
+    static const float rate = [] { const char* v = std::getenv("LAB_SEE_LEARN"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
+    if (see == nullptr) return;
+    const int64_t at = pos - 1 - see->pos;
+    if (rate > 0 && see->asked_by == this && at >= 0 && at < see->rows) {
+        std::vector<const std::vector<int32_t>*> truth;
+        for (int c = 0; c < nc_; ++c) truth.push_back(op_[(size_t) c]->heavy_choices(nc_ == 1 ? g_.n_layers : c == 0 ? xcut_ : g_.n_layers - xcut_));
+        if (std::none_of(truth.begin(), truth.end(), [](const auto* t) { return t == nullptr; }))
+            for (const auto& map : see->maps) {
+                const int c = m_.card_of(map->layer());
+                ToCard there(*this, c);
+                map->learn((int) at + 1, truth, rate, stream_on(c));
             }
     }
-    read_T_ = 0;
+    see->rows = 0;
 }
 
 // lab: LAB_FORESEE: at layer k's experts the learned map is asked for the later layers' heavy ones; when its names are here, those that nobody holds are read, at most LAB_FORESEE_MOST (8) a window,
 // the best scored ones, the nearest layer first. They come behind every read a layer waits for (LabQueueReads::Job::patient).
 bool Session::foresee(int il, int T, void* stream) {
-    if (Foresee::paths() == nullptr || !lossy_ || T > kMaxT) return true;
-    if (!see_tried_) {
-        see_tried_ = true;
-        std::vector<std::unique_ptr<Foresee>> all;
-        for (const char* p = Foresee::paths(); *p != 0;) {
-            const char* const end = std::strchr(p, ':');
-            const std::string file = end != nullptr ? std::string(p, end) : std::string(p);
-            p = end != nullptr ? end + 1 : p + file.size();
-            const int k = Foresee::layer_of(file);
-            if (k < 0 || k >= g_.n_layers) return fail("LAB_FORESEE: cannot read " + file);
-            ToCard there(*this, m_.card_of(k));
-            all.push_back(std::make_unique<Foresee>());
-            if (!all.back()->open(file, (int) g_.n_embd, g_.n_expert, g_.n_layers, err_)) return false;
-        }
-        see_ = std::move(all);
-        for (const auto& see : see_)
-            for (const Foresee::More& m : see->more()) {
-                if (std::any_of(reads_.begin(), reads_.end(), [&](const Read& r) { return r.layer == m.layer; })) continue;
-                Read r{m.layer, nullptr, std::vector<float>((size_t) g_.n_embd, 0.0f), see->half()};
-                DS_CUDA(cudaHostAlloc((void**) &r.rows, (size_t) kMaxT * g_.n_embd * sizeof(float), cudaHostAllocDefault));   // (lab: lives as long as the process)
-                reads_.push_back(std::move(r));
-            }
-        read_T_ = 0;
-        return true;   // from the next window on
-    }
-    for (const Read& r : reads_)
-        if (il == r.layer) DS_CUDA(cudaMemcpyAsync(r.rows, normed_, (size_t) T * g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) stream));
+    if (m_.see() == nullptr || !lossy_ || T > kMaxT) return true;
     std::string err;
     core::ExpertTier* tier[2] = {nullptr, nullptr};
     static const int most = [] { const char* v = std::getenv("LAB_FORESEE_MOST"); return v != nullptr ? std::clamp(std::atoi(v), 1, 32) : 8; }();
@@ -326,10 +297,10 @@ bool Session::foresee(int il, int T, void* stream) {
             }
         }
     }
-    for (const auto& see : see_) {
+    for (const auto& see : m_.see()->maps) {
         if (il == see->layer()) {
             see->ask(normed_, T, stream);
-            seen_[0] += see == see_.front();
+            seen_[0] += see == m_.see()->maps.front();
             continue;
         }
         const Foresee::Name* names = nullptr;
@@ -366,8 +337,8 @@ bool Session::foresee(int il, int T, void* stream) {
         }
     }
     if (il == g_.n_layers - 1 && seen_[0] > 0 && seen_[0] % 200 == 0)
-        basalt::log::info("basalt deepseek41", "lab foresee: %ld windows; a window %.1f names, %.2f of them not at hand, %.2f reads begun (%.2f for the first card), %.2f guests, %.0f%% of the answers late", seen_[0],
-                          (double) seen_[1] / seen_[0], (double) seen_[2] / seen_[0], (double) seen_[3] / seen_[0], (double) seen_[4] / seen_[0], (double) invited_ / seen_[0], 100.0 * (double) seen_[5] / (double) seen_[0]);
+        basalt::log::info("basalt deepseek41", "lab foresee: %ld windows; a window %.1f names, %.2f of them not at hand, %.2f reads begun (%.2f for the first card), %.2f guests, %.0f%% of the answers late, %.0f experts in a lesson", seen_[0],
+                          (double) seen_[1] / seen_[0], (double) seen_[2] / seen_[0], (double) seen_[3] / seen_[0], (double) seen_[4] / seen_[0], (double) invited_ / seen_[0], 100.0 * (double) seen_[5] / (double) seen_[0], (double) m_.see()->maps.front()->lessons() / (double) seen_[0]);
     return true;
 }
 
@@ -499,8 +470,11 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
-    for (const auto& s : see_) s->forget();
-    tell_maps(pos), read_pos_ = pos, read_T_ = T;   // lab
+    if (SeeShared* const see = m_.see()) {   // lab
+        teach_maps(pos);
+        for (const auto& map : see->maps) map->forget();
+        see->asked_by = this, see->pos = pos, see->rows = T;
+    }
     if (pos == 0) {
         whole_from_ = 0;
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
@@ -527,7 +501,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
     }
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
-    if (split_ && cs_[(size_t) head_].lossy && see_.empty()) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);   // (with LAB_FORESEE at the cut: what was read for it meanwhile counts)
+    if (split_ && cs_[(size_t) head_].lossy && m_.see() == nullptr) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);   // (with LAB_FORESEE at the cut: what was read for it meanwhile counts)
     const bool graphs =
         dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
     fused_ = graphs;
@@ -596,7 +570,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));
             op_[0]->end_window();   // lab: the first card is done: its waiting copies go now, not behind the other card's half
             set_card(head_);
-            if (!see_.empty() && lossy_) lossy_->land_reads(), lossy_->publish_held(stream_);
+            if (m_.see() != nullptr && lossy_) lossy_->land_reads(), lossy_->publish_held(stream_);
             hand_ghost();
             st = stream_;
             if (far_ && !m_.far()->begin(1, T, stream_)) return fail("deepseek41: the other card's shared experts did not start");

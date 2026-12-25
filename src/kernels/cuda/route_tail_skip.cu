@@ -25,7 +25,7 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
     if (tid < n) {
         const int32_t e = ids[tid];
         s_ids[tid] = e;
-        if (wants != nullptr) wants[tid] = e >= 0 && e < n_expert && held.where(e) != 0 ? e : -1;
+        int32_t tell = e >= 0 && e < n_expert && held.where(e) != 0 ? e : -1;
         const bool draft = held.wait_draft > 0.f && tid >= k;
         if (held.wait > 0.f || draft) {
             const int at = e >= 0 && e < n_expert ? held.where(e) : 0;
@@ -36,12 +36,14 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
             float sum = 0.f;
             for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
             s_tail[tid] = w[tid] < from * sum;
+            if (held.heavy > 0.f && e >= 0 && w[tid] >= held.heavy * sum) tell = tell < 0 ? kWantHeavyHere : tell | kWantHeavy;
             miss = from > 0.f;
             s_part[tid] = at != 1 ? -1.f : careful ? 2.f : w[tid] / (sum + 1e-20f);
         } else {
             s_tail[tid] = route_weight_rank(w, tid, k) >= R;
             miss = e >= 0 && e < n_expert && !held.held(e);
         }
+        if (wants != nullptr) wants[tid] = tell;
     }
     const bool calm = held.ram_calm >= 0.f && held.live != nullptr && held.live[3] == 0;   // LAB_AUTO
     if (calm && tid < n && s_part[tid] >= 0.f) {

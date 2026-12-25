@@ -608,6 +608,11 @@ void ExpertTier::publish_held(cudaStream_t stream) {
     cudaEventRecord(held_ev_, stream);
 }
 
+bool ExpertTier::see_learns() {
+    static const bool on = [] { const char* v = std::getenv("LAB_SEE_LEARN"); return v != nullptr && std::atof(v) > 0; }();
+    return on;
+}
+
 bool ExpertTier::by_row() {
     static const bool on = [] { const char* v = std::getenv("LAB_ROW_WAIT"); return v != nullptr && v[0] == '1'; }();
     return on;
@@ -644,7 +649,7 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     static const bool auto_on = std::getenv("LAB_AUTO") != nullptr;
     static const float ram_calm = std::getenv("LAB_AUTO_RAM") != nullptr ? (float) std::atof(std::getenv("LAB_AUTO_RAM")) : 0.12f;
     if (auto_on && !wait.empty()) t.ram_calm = ram_calm, t.quick_wait = t.wait;
-    if (care_fast_ >= 0.0f && held_dev_ != nullptr) t.wait = 1.0f, t.wait_draft = 0.0f, t.live = held_dev_ + (size_t) n_layers_ * n_expert_, t.by_row = by_row();
+    if (care_fast_ >= 0.0f && held_dev_ != nullptr) t.wait = 1.0f, t.wait_draft = 0.0f, t.live = held_dev_ + (size_t) n_layers_ * n_expert_, t.by_row = by_row(), t.heavy = see_learns() ? 0.2f : 0.0f;
     return t;
 }
 

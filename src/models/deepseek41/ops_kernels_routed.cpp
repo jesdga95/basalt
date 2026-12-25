@@ -263,7 +263,7 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
     if (nan_on()) nan_inputs(il, T, 1);
     if (tier_->learning()) take_wants(T), lab_quiet(il);
     lab.lap(lab::kIds, lap);
-    take_choices(T);
+    take_choices(il, T);
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
     int uidx[kLookupK], start[core::ExpertTier::kMaxK + 1] = {}, tok[kLookupK], row[kLookupK];
@@ -416,7 +416,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (nan_on()) nan_inputs(il, T, 0);
     if (tier_ && tier_->learning()) take_wants(T), lab_quiet(il);
     lab.lap(lab::kIds, lap);
-    take_choices(T);
+    take_choices(il, T);
     lab_trace(il, T, K, n, h_ids_, h_x_, g_.n_expert, sc_->h_logits);
     if (const lab::Sens& q = lab::Sens::get(); q.size > 0) {   // lab: this window's group of layers keeps the heaviest experts only
         const int groups = (g_.n_layers + q.size - 1) / q.size, turn = (int) (lab::windows_begun % (groups + 1));
@@ -861,10 +861,16 @@ void KernelOps::lab_quiet(int il) const {
     if (!two_windows_ && il > 0) core::LabQueueReads::quiet(2, false);   // nothing stays behind of two windows in flight
 }
 
-void KernelOps::take_choices(int T) {
+void KernelOps::take_choices(int il, int T) {
     n_choice_ = 0;
     const int K = g_.n_used;
     if (core::ExpertTier::lab_rule() != 1 || n_want_ != T * K) return;
+    if (core::ExpertTier::see_learns()) {
+        ++heavy_layers_;
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < K; ++k)
+                if (const int32_t e = h_ids_[t * K + k] >= 0 ? h_ids_[t * K + k] : want_[k * T + t]; want_heavy_[k * T + t] && e >= 0) heavy_.push_back(t << 20 | (il * g_.n_expert + e));
+    }
     for (int t = 0; t < T; ++t)
         for (int k = 0; k < K; ++k) choice_[t * K + k] = h_ids_[t * K + k] >= 0 ? h_ids_[t * K + k] : want_[k * T + t];
     n_choice_ = T * K;
@@ -879,7 +885,8 @@ void KernelOps::take_wants(int T) {
     for (int t = 0; t < T; ++t)
         for (int r = 0; r < K; ++r) {
             const int32_t e = w[t * K + r];
-            want_[r * T + t] = e == kIdPending ? -1 : e;
+            want_heavy_[r * T + t] = e == kernels::kWantHeavyHere || (e > 0 && (e & kernels::kWantHeavy) != 0);
+            want_[r * T + t] = e < 0 ? -1 : e & (kernels::kWantHeavy - 1);
             w[t * K + r] = kIdPending;
         }
     n_want_ = T * K;
@@ -1090,8 +1097,10 @@ bool KernelOps::ghost_wait(int il, int T, core::ExpertTier::Lookup& lk, const in
     auto lap = lab::Clock::C::now();
     for (int k = 0; k < T * g_.n_used; ++k) h_ids_[k] = kIdPending;
     sc_->ids_read = false;
+    const auto from = lap;
     if (!ghost_->run(ghost_->ctx, il)) return false;
     lab.lap(lab::kReadWait, lap);
+    tier_->note_wait(std::chrono::duration<double, std::milli>(lap - from).count());
     if (!tier_->run_reading_cpu(il - tier_lo_, gh_x_.data(), lk, start, tok, row, h_rows_, err)) return false;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gh_t0_).count();
     gh_ms_ += 0.05 * (std::min(ms, 20.0) - gh_ms_);
@@ -1318,7 +1327,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         core::window_sync::host_sync(st);
     }
     lab.lap(lab::kIds, lap);
-    take_choices(1);
+    take_choices(il, 1);
     lab_trace(il, 1, K, g_.n_embd, h_ids_, h_x_, g_.n_expert, sc_->h_logits);
     const bool late_hc = lab_late().layers > 0 && lab_late_hc() && ghost_ && ghost_->coef_a && shared_out;
     if (late_hc && !late_carry(il, stream, err)) return false;

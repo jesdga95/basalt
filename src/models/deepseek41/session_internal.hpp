@@ -300,18 +300,7 @@ private:
     void lend_tiers(uint64_t need_bytes = 0, uint64_t less_second = 0);   // lab: LAB_NARROW: the second card needs that much less
     uint64_t narrow_less(int tokens) const;
     bool quick_ = false;    // lab: LAB_AUTO
-    std::vector<std::unique_ptr<Foresee>> see_;   // lab: LAB_FORESEE
-    bool see_tried_ = false;
-    struct Read {   // lab: a map that reads more than its own rows: what a layer's experts read in the last window, and the mean over the tokens kept so far
-        int layer;
-        float* rows;   ///< page-locked [kMaxT][n_embd]
-        std::vector<float> mean;
-        float half;
-    };
-    std::vector<Read> reads_;
-    int64_t read_pos_ = -1;   ///< the last window's first position, its rows
-    int read_T_ = 0;
-    void tell_maps(int64_t pos);   ///< at a window's start: the last kept token's rows and the means, into the maps' places
+    void teach_maps(int64_t pos);   ///< lab: LAB_SEE_LEARN: at a window's start: what the last window's rows that stayed really chose
     std::vector<int32_t> to_invite_[2];   // lab: LAB_SEE_GUESTS: named experts that RAM holds, for each card's guest places
     long invited_ = 0;
     long seen_[6] = {};     // windows asked, names, not at hand, reads begun, of them for the first card, answers that came after layer +4

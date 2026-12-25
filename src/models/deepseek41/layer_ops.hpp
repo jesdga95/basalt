@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace basalt::core {
 class ExpertTier;
@@ -186,6 +187,8 @@ public:
     virtual void set_behind(void* event) { (void) event; }
     /// lab: LAB_PLAN_LATE: another window runs on the other card meanwhile: the processor's late work must not keep the pool from it.
     virtual void set_two_windows(bool on) { (void) on; }
+    /// lab: LAB_SEE_LEARN: the last window's heavy choices in this card's layers, row << 20 | layer * n_expert + expert; null when a layer's are missing.
+    virtual const std::vector<int32_t>* heavy_choices(int layers) const { (void) layers; return nullptr; }
     /// The shared expert over the rows of a window.
     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.
