@@ -33,6 +33,8 @@ def extents(fd, size):
         except OSError as e:
             fail(f"the file system does not name this file's extents ({e.strerror})")
         got = struct.unpack_from("=L", buf, 20)[0]
+        if got > n:
+            fail(f"the file system reported {got} extents for {n} slots")
         if not got:
             fail(f"the pack has a hole at byte {at}")
         for i in range(got):
@@ -41,9 +43,34 @@ def extents(fd, size):
                 fail(f"extent flags {flags:#x} at byte {logical}: compressed, encrypted, shared or not written yet")
             if logical != at:
                 fail(f"the pack has a hole at byte {at}")
-            out.append((logical, physical, -(-length // SECTOR) * SECTOR))   # ntfs3 ends the last one with the file
+            if not length:
+                fail(f"the extent at byte {logical} has no length")
+            length = min(length, size - logical)   # ntfs3 ends the last one with the file
+            out.append((logical, physical, length))
             at = logical + length
     return out
+
+
+def check_rows(rows, size):
+    """The map covers the pack exactly: contiguous from byte 0, no row past its end."""
+    if size <= 0:
+        fail("the pack is empty")
+    at = 0
+    for i, (file, length, d, raw) in enumerate(rows):
+        if file != at:
+            fail(f"map piece at byte {file} leaves a hole at byte {at}")
+        if length <= 0 or file + length > size:
+            fail(f"map piece at byte {file} has length {length}, past the pack's {size} bytes")
+        if raw % SECTOR:
+            fail(f"map piece at byte {file} is not on a sector boundary")
+        # Only the pack's last extent may end inside a sector (ntfs3 ends the file there).
+        if length % SECTOR and (i != len(rows) - 1 or file + length != size):
+            fail(f"map piece at byte {file} ends at {file + length}, inside a sector")
+        at = file + length
+    if at != size:
+        fail(f"the map covers {at} of the pack's {size} bytes")
+    if len(rows) > size // SECTOR + 1:
+        fail(f"{len(rows)} pieces would exceed the reader's limit of {size // SECTOR + 1}")
 
 
 def sysfs(dev):
@@ -139,11 +166,12 @@ def main():
             logical += n
     if len(drives) > 8:
         fail(f"{len(drives)} drives: at most 8")
-    if any(r[1] % SECTOR or r[3] % SECTOR for r in rows):
-        fail("a piece does not start and end at a sector")
+    check_rows(rows, info.st_size)
     raw, pick = [os.open("/dev/" + d, os.O_RDONLY) for d in drives], random.Random(1)
+    for file, n, d, at in rows:
+        if at + n > os.lseek(raw[d], 0, os.SEEK_END):
+            fail(f"map piece at byte {file} lies past the end of {drives[d]}")
     for file, n, d, at in pick.sample(rows, min(300, len(rows))):
-        n = min(n, info.st_size - file)
         if os.pread(raw[d], n, at) != os.pread(fd, n, file):
             fail(f"the drive's bytes at {drives[d]}:{at} are not the pack's at {file}")
     with open(out, "wb") as f:
@@ -154,4 +182,5 @@ def main():
     print(f"map: {len(rows)} pieces on {', '.join(drives)}; {min(300, len(rows))} random ones compared, all equal")
 
 
-main()
+if __name__ == "__main__":
+    main()
