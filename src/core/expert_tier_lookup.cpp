@@ -824,7 +824,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // Single-miss PCIe fetches in short windows (m == 1, T <= 3) stream through non-evicting fetch_scratch
     // on cold first misses so they offload the CPU without evicting warm VRAM slots; repeat misses still admit.
     const bool single_miss_scratch = use_scratch && np == 1 && nf == 0 && win_tok < 4;
-    int left = core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
+    const float bus_share = bus_share_[regime].load(std::memory_order_relaxed);
+    int left = core::policy::adaptive_bus_count(np, nf, bus_share);
+    // A lone spill miss stays on the CPU until the adaptive PCIe share is high enough to justify the transfer.
+    if (spilling && s_.fetch_spill_hits && use_scratch && np + nf == 1 && bus_share < 0.80f) left = 0;
     // A layer that sends every pinned miss over the bus pairs no CPU batch with it, so finish_cpu learns nothing and the
     // share freezes. Every 32nd such layer keeps its smallest miss on the CPU (near-zero overhead) to re-probe the split.
     if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
