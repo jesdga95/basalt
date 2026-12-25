@@ -20,7 +20,7 @@ namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
 bool Session::mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h,
-                              std::string& err, int mtp_slot) {
+                              std::string& err, int mtp_slot, int state) {
     const MtpWeights& mt = *m_.mtp(rank);
     const int E = g_.n_embd;
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
@@ -34,7 +34,7 @@ bool Session::mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged
     bk::native_quantize_q8_1(w.proj, w.xq, (int) mt.eh.K, rows, st);
     bk::native_mxfp8_mmvq(mt.eh.w, w.xq, w.xf, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
     bk::rms_norm_rows(w.xf, mt.attn_norm, rows, E, g_.rms_eps, w.xa, st);
-    sdsa_keys_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, true, false);
+    sdsa_keys_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, true, false, state);
     const cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
         err = std::string("tensor-mode mtp_history rank ") + std::to_string(rank) + ": " + cudaGetErrorString(ce);

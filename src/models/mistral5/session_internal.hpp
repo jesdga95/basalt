@@ -449,7 +449,7 @@ private:
     void kv_trim_tp2(int64_t positions);
     bool settle_tp2(int64_t pos, std::string& err);
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
-                         int mtp_slot = -1);
+                         int mtp_slot = -1, int state = -1);
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
                      int vhead_mode = 0, bool div = false, const float* embeds = nullptr);
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
@@ -474,6 +474,7 @@ private:
     bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
     bool prefill_tp2(const model::PrefillRequest& r, std::string& err);
     // session_tp2_batch.cpp: tensor-mode batch windows and lazy logit re-gather
+    bool settle_batch_tp2(Session* const* peers, const int64_t* pos, int count, std::string& err);
     void head_batch_tp2(int rank, Work& w, int rows, int vhead_mode);
     void scatter_batch_tp2(int rank, const Work& w, int vhead_mode);
     bool batch_reserve_tp2(const model::DecodeRequest& r, std::string& err);

@@ -181,6 +181,22 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         BatchScratch& b0 = m_.batch(0);
         BatchScratch& b1 = m_.batch(1);
         const int S = kTpMaxSlots;
+        // Pre-settle all valid peers in one batched dispatch so their MTP history rows read mt.eh/sdsa.qkv once.
+        {
+            std::string serr;
+            if (!prompt_end(serr)) return {model::Status::Error, "mistral5: " + serr};
+            std::vector<Session*> sp;
+            std::vector<int64_t> spos;
+            for (int i = 0; i < count; ++i) {
+                Session* s = static_cast<Session*>(peers[i]);
+                const int k = std::min({n[i], m_.drafts(), kMaxDrafts});
+                if (k >= 1 && pos[i] >= 1 && pos[i] + k <= m_.context() && !s->stale_ && s->win_rows_ > 0 &&
+                    pos[i] > s->win_pos_ && pos[i] - s->win_pos_ <= s->win_rows_ && s->ensured(pos[i] + k).ok())
+                    sp.push_back(s), spos.push_back(pos[i]);
+            }
+            if (sp.size() > 1 && !settle_batch_tp2(sp.data(), spos.data(), (int) sp.size(), serr))
+                return {model::Status::Error, "mistral5: " + serr};
+        }
         std::vector<Session*> on;
         std::vector<int> at;
         int most = 0;
@@ -317,7 +333,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
                     sh[(size_t) (L - 1) * bk::kWindowSegsMax + si] = SdsaSeg{sc.idx, sg.row0, 1};
                 }
                 cudaMemcpyAsync(br.row_kv + (size_t) (L - 1) * kBatchCap, h + (size_t) (L - 1) * kBatchCap,
-                                (size_t) kBatchCap * sizeof(KvRows), cudaMemcpyHostToDevice, st);
+                                (size_t) rows * sizeof(KvRows), cudaMemcpyHostToDevice, st);
                 cudaMemcpyAsync(br.sseg + (size_t) (L - 1) * bk::kWindowSegsMax,
                                 sh + (size_t) (L - 1) * bk::kWindowSegsMax, segs_.size() * sizeof(SdsaSeg),
                                 cudaMemcpyHostToDevice, st);
