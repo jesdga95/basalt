@@ -12,6 +12,7 @@
 #include "basalt/model/adapter.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/split_run.hpp"
+#include "models/mistral5/prompt.hpp"
 
 #include <cuda_runtime.h>
 
@@ -24,6 +25,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <system_error>
 
 namespace basalt::models::mistral5 {
 std::unique_ptr<model::ModelAdapter> make_adapter();
@@ -109,9 +111,9 @@ std::string resolve_pack(int argc, char** argv, std::string* greedy_dump = nullp
     return "";
 }
 
-std::vector<int32_t> make_prompt(int n) {
+std::vector<int32_t> make_prompt(int n, uint32_t seed = 12345) {
     std::vector<int32_t> out((size_t) n);
-    uint32_t x = 12345;
+    uint32_t x = seed;
     for (int32_t& t : out) {
         x = x * 1664525u + 1013904223u;
         t = 1000 + (int32_t) ((x >> 8) % 256);
@@ -446,20 +448,35 @@ BaselineOut baseline_case(const model::ModelAdapter& a, const std::string& pack,
     if (const auto* mm = dynamic_cast<const models::mistral5::Mistral5Model*>(started.model.get()))
         out.split_same = mm->split_same();
     const int V = (int) started.model->desc().n_vocab;
-    const std::vector<int32_t> prompt = make_prompt(which == BaselineCase::kChunkedPrompt ? 352 : 32);
-    for (auto& s : started.sessions) baseline_prefill(*s, prompt);
+    const int prompt_n = which == BaselineCase::kChunkedPrompt ? 352 : 32;
+    std::vector<std::vector<int32_t>> prompts;
+    for (size_t slot = 0; slot < started.sessions.size(); ++slot)
+        prompts.push_back(make_prompt(prompt_n, 12345u + (uint32_t) slot * 0x9e3779b9u));
+    for (size_t slot = 0; slot < started.sessions.size(); ++slot)
+        baseline_prefill(*started.sessions[slot], prompts[slot]);
+    const std::vector<int32_t>& prompt = prompts[0];
     int64_t pos = (int64_t) prompt.size() - 1;
+    if (which == BaselineCase::kChunkedPrompt) {
+        const auto* mm = dynamic_cast<const models::mistral5::Mistral5Model*>(started.model.get());
+        bool chunked = mm && mm->prompt_count() == su.cards;
+        for (int c = 0; mm && c < mm->prompt_count(); ++c)
+            chunked = chunked && mm->prompt(c).began() && mm->prompt(c).chunk_rows() > models::mistral5::kRows;
+        check(chunked, "baseline 352-row prompt uses prompt chunks on every split card");
+    }
 
     if (which == BaselineCase::kChunkedPrompt) {
         // Save the state at the chunked-prompt boundary before the following decode.
         out.states.push_back(baseline_state_hash(*started.sessions[0], pos));
         int32_t tok = prompt.back();
-        window(*started.sessions[0], &tok, 1, pos, V, out.picks, out.logits);
+        window(*started.sessions[0], &tok, 1, pos++, V, out.picks, out.logits);
+        out.states.push_back(baseline_state_hash(*started.sessions[0], pos));
         return out;
     }
 
     if (which == BaselineCase::kBatch) {
-        std::vector<int32_t> t0 = make_prompt(4), t1 = make_prompt(4);
+        std::vector<int32_t> t0 = make_prompt(4, 777), t1 = make_prompt(4, 778);
+        const Saved before0 = save_state(*started.sessions[0], pos);
+        const Saved before1 = save_state(*started.sessions[1], pos);
         std::vector<int32_t> rows0(t0.size(), -1), rows1(t1.size(), -1);
         std::vector<float> l0((size_t) V, 0.f), l1((size_t) V, 0.f);
         model::DecodeRequest r[2];
@@ -482,6 +499,26 @@ BaselineOut baseline_case(const model::ModelAdapter& a, const std::string& pack,
         out.logits.push_back(fnv(l1.data(), (size_t) V * sizeof(float)));
         out.states.push_back(baseline_state_hash(*started.sessions[0], pos + 4));
         out.states.push_back(baseline_state_hash(*started.sessions[1], pos + 4));
+        const auto validate_slot = [&](int slot, model::ModelSession& s, const Saved& before,
+                                       const model::DecodeRequest& request,
+                                       const std::vector<int32_t>& expected_rows, uint64_t expected_logits) {
+            restore_state(s, pos, before);
+            std::vector<int32_t> ref_rows(request.n_tokens, -1);
+            std::vector<float> ref_logits((size_t) V, 0.f);
+            model::DecodeRequest ref = request;
+            ref.row_tokens = ref_rows.data();
+            ref.logits = ref_logits.data();
+            if (const model::Result e = s.decode_window(ref); !e.ok())
+                die("baseline batch reference", e.message);
+            const std::string tag = "baseline batch slot " + std::to_string(slot);
+            check(ref_rows == expected_rows, tag + " picks match independent decode");
+            check(fnv(ref_logits.data(), (size_t) V * sizeof(float)) == expected_logits,
+                  tag + " logits hash matches independent decode");
+            check(baseline_state_hash(s, pos + request.n_tokens) == out.states[(size_t) slot],
+                  tag + " running-state hash matches independent decode");
+        };
+        validate_slot(0, *started.sessions[0], before0, r[0], rows0, out.logits[0]);
+        validate_slot(1, *started.sessions[1], before1, r[1], rows1, out.logits[1]);
         return out;
     }
 
@@ -530,6 +567,12 @@ void compare_baseline(const BaselineOut& ref, const BaselineOut& got, const std:
 }
 
 void write_baseline_dump(const std::string& path, const std::vector<BaselineOut>& cases) {
+    const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(parent, ec);
+        if (ec) die("greedy-dump", "cannot create parent directory for " + path + ": " + ec.message());
+    }
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) die("greedy-dump", "cannot open " + path);
     for (size_t i = 0; i < cases.size(); ++i) {
