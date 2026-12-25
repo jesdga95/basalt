@@ -27,7 +27,7 @@ from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
 from serve.util.ui_state import stream_state
-from serve.handler_body import BadBody, _json_object, body_reading
+from serve.handler_body import BadBody, _json_object, body_reading, request_path
 from serve.handler_chat import ChatRoutes
 from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes, stream_request
@@ -96,9 +96,6 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 HTTP_BODY_S = 60.0
 # A refusal's drain holds the connection this long for a body that stops arriving, as _control_body does.
 DRAIN_BODY_S = 2.0
-# Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
-# post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
-V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
 # The page and its own data: with --web-port split from --port, these routes live on the web listener and the API
 # listener answers 404 for them (a client with the key through a tunnel must not open the monitor), while the web
 # listener answers 404 for the client APIs. The model controls (/load, /v1/load, /sleep, /wake, ...) belong to the
@@ -125,12 +122,6 @@ def _serves(path: str, surface) -> bool:
         return True
     web = path in WEB_PATHS or path.startswith(WEB_PREFIXES)
     return web if surface == "web" else not web
-
-
-def request_path(target: str) -> str:
-    """The route of a request target: no query, no trailing slash, and a doubled /v1 of the two Anthropic paths undone."""
-    path = target.split("?")[0].rstrip("/")
-    return V1_V1_ALIASES.get(path, path)
 
 
 def starting_guard(method):
@@ -187,6 +178,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             v = req.get("session_id") if isinstance(req, dict) else None
             return v if isinstance(v, str) and v else None
 
+        def _response_store(self):
+            return getattr(shared, "response_store", None)
+
+        def do_DELETE(self):
+            path = request_path(self.path)
+            if not _serves(path, surface) or not self._stored_response(path, delete=True):
+                self._json(404, responses_error_body("not found", code="not_found"))
+
         def _pin_session(self) -> bool:
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
             return (self.headers.get("x-session-conversations") or "").strip() == "1"
@@ -228,8 +227,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             return False
 
         def _foreign_page(self) -> bool:
-            """Without an API key, refuse a /v1 or MODEL_PATHS POST from another site's page: its Origin must be
-            allowed (no Origin is fine) and, with one, the body must be JSON."""
+            """Without an API key, require an allowed Origin; browser POST bodies must also be JSON."""
             origin = self.headers.get("Origin")
             if shared.api_key or not origin:
                 return False
@@ -241,7 +239,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                  f"web pages of {origin} may not use this server without an API key; start the server with --api-key KEY, "
                                  f"or add the page's host with --allowed-host (or its origin with --cors-origin)"}})
                 return True
-            if not self._is_json_content_type():
+            if self.command == "POST" and not self._is_json_content_type():
                 self._json(415, {"error": {"message": "send application/json"}})
                 return True
             return False
@@ -304,7 +302,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             else:
                 return
             self.send_header("Access-Control-Allow-Origin", allow)
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             # echo the requested headers: "*" does not cover Authorization
             asked = (self.headers.get("Access-Control-Request-Headers") or "").strip()
             if not asked or len(asked) > 4096 or not _CORS_HEADER_RE.fullmatch(asked):
@@ -321,20 +319,6 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self._cors()
             self.send_header("Content-Length", "0")
             self.end_headers()
-
-        def _stream_error(self, obj) -> None:
-            """An error after the stream's headers went out, in the API's own form."""
-            path = request_path(self.path)
-            err = obj.get("error") if isinstance(obj.get("error"), dict) else {"message": str(obj)}
-            if path == "/v1/messages":
-                data = b"event: error\ndata: " + json.dumps({"type": "error", "error": err}, ensure_ascii=False).encode() + b"\n\n"
-            elif path == "/v1/responses":
-                data = b"event: error\ndata: " + json.dumps({"type": "error", "code": err.get("code"), "message": err.get("message")},
-                                                            ensure_ascii=False).encode() + b"\n\n"
-            else:
-                data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
-            self.wfile.write(data)
-            self.wfile.flush()
 
         def _queue_refused(self, e) -> None:
             """A queue limit's answer, in the shape of the API called: 429 for a full queue, 503 for a wait that ran
@@ -413,6 +397,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         @starting_guard
         def do_GET(self):
             path = request_path(self.path)
+            if _serves(path, surface) and self._stored_response(path):
+                return
             if not _serves(path, surface):
                 self._drain_body()
                 return self._json(404, {"error": {"message": "not found"}})
@@ -592,6 +578,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     req, stream_lines = stream_request(self)     # the first NDJSON line; the rest streams in
                 else:
                     req, stream_lines = _json_object(self._body(body_limit) or b"{}"), None
+                if path == "/v1/conversations" and getattr(shared, "response_store", None) is not None:
+                    if set(req) - {"model", "metadata", "items"} or req.get("metadata") not in (None, {}) or req.get("items") not in (None, []):
+                        return self._json(400, responses_error_body("conversation creation accepts no initial items or metadata", code="unsupported_parameter"))
+                    return self._json(200, shared.response_store.create_conversation(self._response_scope()))
                 if path in ("/api/salty/propose", "/api/salty/save"):
                     return self._salty_change(path, req)
                 if path in CONFIG_ROUTES:

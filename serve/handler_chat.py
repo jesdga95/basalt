@@ -21,7 +21,7 @@ from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
-from serve.handler_body import _checked_max_tokens, _clean_log_token
+from serve.handler_body import _checked_max_tokens, _clean_log_token, request_path
 
 
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
@@ -29,6 +29,41 @@ HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool na
 
 class ChatRoutes:
     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
+
+    def _response_scope(self):
+        auth = self.headers.get("Authorization", "")
+        credential = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
+        return (credential, self.headers.get("Origin", ""), self._session_id({}) or "")
+
+    def _stored_response(self, path, delete=False):
+        store = self._response_store()
+        if store is None or not path.startswith("/v1/responses/"):
+            return False
+        if not self._authorized() or self._foreign_page():
+            return True
+        rid = path[len("/v1/responses/"):]
+        try:
+            if "/" in rid or not rid.startswith("resp_"):
+                raise ResponsesError("response not found", code="not_found", status=404)
+            result = store.delete(self._response_scope(), rid) if delete else store.get(self._response_scope(), rid)["response"]
+            self._json(200, result)
+        except ResponsesError as e:
+            self._json(e.status, e.body())
+        return True
+
+    def _stream_error(self, obj) -> None:
+        """An error after the stream's headers went out (a request that waited for a swap), in the API's own form."""
+        path = request_path(self.path)
+        err = obj.get("error") if isinstance(obj.get("error"), dict) else {"message": str(obj)}
+        if path == "/v1/messages":
+            data = b"event: error\ndata: " + json.dumps({"type": "error", "error": err}, ensure_ascii=False).encode() + b"\n\n"
+        elif path == "/v1/responses":
+            data = b"event: error\ndata: " + json.dumps({"type": "error", "code": err.get("code"), "message": err.get("message")},
+                                                        ensure_ascii=False).encode() + b"\n\n"
+        else:
+            data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
+        self.wfile.write(data)
+        self.wfile.flush()
 
     def _openai(self, req):
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
@@ -86,6 +121,16 @@ class ChatRoutes:
             self._json(500, {"error": {"type": "server_error", "message": str(e)}})
 
     def _responses(self, req):
+        # Only the request that acquired the conversation lease may release it.
+        self._response_lease = False
+        try:
+            return self._responses_run(req)
+        finally:
+            store = self._response_store() if hasattr(self, "_response_store") else None
+            if store is not None and self._response_lease:
+                store.release(self._response_scope(), req)
+
+    def _responses_run(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
         try:
             ids, thinking, tools, max_new, asm, req, force, session, commit = self._responses_prepare(req)
@@ -113,7 +158,10 @@ class ChatRoutes:
                     elif kind == "done":
                         done = x
             if done is not None and done["finish"] != "cancel" and not cancel.is_set():
-                yield from asm.finish(done)
+                final_events = asm.finish(done)
+                if getattr(self, "_response_store", lambda: None)() is not None:
+                    self._response_store().put(self._response_scope(), req, asm.snapshot())
+                yield from final_events
 
         generation = events()
         try:
@@ -194,7 +242,11 @@ class ChatRoutes:
             pass
 
     def _responses_prepare(self, req):
-        responses_api.check_request(req)
+        store = self._response_store() if hasattr(self, "_response_store") else None
+        if store is not None:
+            req = store.prepare(self._response_scope(), req)
+            self._response_lease = bool(req.get("conversation"))
+        responses_api.check_request(req, stateful=store is not None)
         session = self._session_id(req)
         messages = responses_api.input_messages(req, self.svc.dialect.late_system)
         items = req.get("input")

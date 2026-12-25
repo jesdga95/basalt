@@ -22,6 +22,28 @@ def trim_raw_keys(raw_keys: dict[str, str], max_entries: int = 512) -> None:
         raw_keys.pop(next(iter(raw_keys)))
 
 
+def evict_media(cache, pinned, videos, limits, forget) -> None:
+    """Evict unpinned entries in LRU order, with a separate video budget when configured."""
+    sizes = [0, 0]
+    separate_video = bool(limits[1])
+    for key, entry in cache.items():
+        sizes[int(separate_video and key in videos)] += entry[2]
+    for key, entry in list(cache.items()):
+        tier = int(separate_video and key in videos)
+        if key not in pinned and sizes[tier] > limits[tier]:
+            sizes[tier] -= entry[2]
+            forget(key)
+
+
+def trim_verified_blobs(blobs, limit: int) -> None:
+    """Keep immutable embedding bytes within the RAM cache budget."""
+    resident = sum(map(len, blobs.values()))
+    for key in list(blobs):
+        if resident <= limit:
+            break
+        resident -= len(blobs.pop(key))
+
+
 class DataUriHashCache:
     """Bounded LRU caching decoded bytes + SHA-256 prefix for exact `data:` URIs.
 
