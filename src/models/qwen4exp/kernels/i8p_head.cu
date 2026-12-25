@@ -644,7 +644,7 @@ void launch(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int 
     grids<NC>(screen, exact, grid);
     if (ids == nullptr && k == nullptr) {
         const int n_sb = n_rows / i8p::kSuperRows;
-        const int eg = min(exact, max(n_sb, 1));
+        const int eg = std::min(exact, std::max(n_sb, 1));
         launch_pdl(i8p_exact_kernel<NC>, dim3((unsigned) eg), dim3(kTcNT), kExactSmem, s, w, sw, x.codes, x.scales, y,
                    n_rows, ld);
         return;

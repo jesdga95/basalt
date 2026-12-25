@@ -123,8 +123,10 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         i8_scales_ = reinterpret_cast<const float*>(i8_planes_ + (((size_t) n_vocab * (size_t) n_embd_ + 15) & ~(size_t) 15));
         if (!vocab_map_.init(vocab_, n_vocab, c_.top_k, "dflash2", err, i8_planes_, i8_scales_)) return false;
         const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab;
-        const size_t scr = std::max(kernels::head_topk::scratch_bytes(scored, rows_max_),
-                                    kernels::head_topk::screen_scratch_bytes(scored, rows_max_));
+        const size_t scr = vocab_map_.screen() != nullptr
+                               ? std::max(kernels::head_topk::scratch_bytes(scored, rows_max_),
+                                          kernels::head_topk::screen_scratch_bytes(scored, rows_max_))
+                               : kernels::head_topk::scratch_bytes(scored, rows_max_);
         topk_scr_ = dev(scr, ok);
         if (!ok) { err = "dflash2: out of device memory for the head's top-k scratch"; return false; }
         return true;

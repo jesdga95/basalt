@@ -314,7 +314,7 @@ void launch_cfg(const Segment& s, int64_t w_cols, const void* act, int64_t token
 void gemm_planes_dispatch(const Segment& s, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
                           cudaStream_t stream, const float* act_scales, int group) {
     namespace i8p = basalt::kernels::i8p;
-    if (w_cols != i8p::kIn || s.rows % i8p::kSuperRows != 0) {
+    if (w_cols != i8p::kIn || s.rows % (2 * i8p::kSuperRows) != 0) {
         basalt::log::error("basalt", "i8 gemm planes: unsupported shape [%lld x %lld]", (long long) s.rows, (long long) w_cols);
         std::exit(1);
     }

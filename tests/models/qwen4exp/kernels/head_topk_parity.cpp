@@ -158,10 +158,10 @@ int main(int argc, char** argv) {
         if (got != record.size() || differ != 0) ++fails;
     }
 
-    // Screened two-stage top-k checks: incremental context packing, batch-size invariance, planted top-16 agreement,
-    // >128 ties repeatability, and all-masked fallback.
+    // Screened two-stage top-k checks: incremental context packing across a non-32-aligned boundary, batch-size
+    // invariance, planted top-16 agreement, >128 ties radix-select repeatability, and all-masked fallback.
     {
-        const int64_t nlist = (int64_t) ids.size(), nbase = 12288, nctx = nlist - nbase;
+        const int64_t nlist = (int64_t) ids.size(), nbase = 12282, nctx = nlist - nbase;
         const size_t sb = ht::screen_bytes(nlist);
         void *sc_a = nullptr, *sc_b = nullptr;
         CK(cudaMalloc(&sc_a, sb));
@@ -257,6 +257,27 @@ int main(int argc, char** argv) {
                 sworst = std::max(sworst, std::fabs(dot - sc) / (std::fabs(dot) + 1e-3));
             }
         }
+        // >128 ties repeatability (zero activations force every candidate to tie at 0.0, exercising radix select).
+        __nv_bfloat16* dzero = nullptr;
+        CK(cudaMalloc(&dzero, (size_t) 35 * K * 2));
+        CK(cudaMemset(dzero, 0, (size_t) 35 * K * 2));
+        std::vector<float> z7((size_t) 7 * stride);
+        CK(cudaMemset(out, 0xff, (size_t) CMAX * stride * 4));
+        ht::run_screened(reinterpret_cast<const uint16_t*>(dzero), 7, 7, 7, sc_a, plane, dscales, dids, nlist, out,
+                         stride, scratch, s);
+        CK(cudaStreamSynchronize(s));
+        CK(cudaMemcpy(z7.data(), out, z7.size() * 4, cudaMemcpyDeviceToHost));
+        int tie_diff = 0;
+        for (int cols : {7, 14, 35}) {
+            CK(cudaMemset(out, 0xff, (size_t) CMAX * stride * 4));
+            ht::run_screened(reinterpret_cast<const uint16_t*>(dzero), cols, cols, cols, sc_a, plane, dscales, dids,
+                             nlist, out, stride, scratch, s);
+            CK(cudaStreamSynchronize(s));
+            std::vector<float> zc((size_t) 7 * stride);
+            CK(cudaMemcpy(zc.data(), out, zc.size() * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < z7.size(); ++i) tie_diff += std::memcmp(&z7[i], &zc[i], 4) != 0;
+        }
+        cudaFree(dzero);
         // All-masked fallback.
         int32_t* dneg = nullptr;
         CK(cudaMalloc(&dneg, (size_t) nlist * 4));
@@ -272,9 +293,9 @@ int main(int argc, char** argv) {
                 std::memcpy(&sr, &os[(size_t) c * stride + 2 + 2 * j], 4);
                 mask_bad += sr != -1;
             }
-        std::printf("head_topk_screen: pack=%s batch_diff=%d planted top1_miss=%d/7 top4_miss=%d/28 max_rel=%.3g all_masked_bad=%d\n",
-                    pack_eq ? "bitwise" : "DIFFERS", batch_diff, top1_miss, top4_miss, sworst, mask_bad);
-        if (top1_miss != 0 || sworst > 1e-3 || mask_bad != 0) ++fails;
+        std::printf("head_topk_screen: pack=%s batch_diff=%d tie_diff=%d planted top1_miss=%d/7 top4_miss=%d/28 max_rel=%.3g all_masked_bad=%d\n",
+                    pack_eq ? "bitwise" : "DIFFERS", batch_diff, tie_diff, top1_miss, top4_miss, sworst, mask_bad);
+        if (tie_diff != 0 || top1_miss != 0 || sworst > 1e-3 || mask_bad != 0) ++fails;
         cudaFree(dneg);
         cudaFree(out_ex);
         cudaFree(dpx);

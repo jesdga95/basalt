@@ -9,13 +9,13 @@
 #include "basalt/kernels/i8p.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
+#include "kernels/cuda/sm_count_cache.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 
@@ -45,17 +45,19 @@ void check(const char* what) {
 }
 
 int sm_count() {
-    static std::atomic<int> cached[64]{};
+    static SmCountCache<64> cache;
     int dev = 0;
-    cudaGetDevice(&dev);
-    const int d = (dev >= 0 && dev < 64) ? dev : 0;
-    int sms = cached[d].load(std::memory_order_relaxed);
-    if (sms == 0) {
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        if (sms <= 0) sms = 1;
-        cached[d].store(sms, std::memory_order_relaxed);
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 1;
     }
-    return sms;
+    return cache.get(dev, [](int d, int& out) {
+        if (cudaDeviceGetAttribute(&out, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return true;
+    });
 }
 
 // One thread per 32-weight group: fit the i8p row's dequantized values into the 2-bit copy (head_proxy.cuh).
@@ -93,6 +95,7 @@ __global__ void __launch_bounds__(128) head_topk_screen_pack_kernel(const uint8_
 __global__ void __launch_bounds__(256) head_topk_quant_bf16_kernel(const __nv_bfloat16* x, Map map, px::X81* __restrict__ out) {
     const int c = (int) blockIdx.x, tid = (int) threadIdx.x, b = tid >> 2, q4 = tid & 3;
     pdl_wait();
+    pdl_launch_dependents();
     const uint4 raw = *reinterpret_cast<const uint4*>(x + (int64_t) map.row(c) * kHidden + b * 32 + q4 * 8);
     const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
     const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
@@ -130,8 +133,8 @@ __global__ void __launch_bounds__(256) head_topk_quant_bf16_kernel(const __nv_bf
 template <int kGroups>
 __global__ void __launch_bounds__(128) head_topk_screen_score_kernel(const uint4* __restrict__ wq,
                                                                      const uint32_t* __restrict__ sc, const px::X81* x,
-                                                                     const int32_t* __restrict__ row_ids, int nc,
-                                                                     int n_rows, int n_tiles, float2* __restrict__ cand) {
+                                                                     const int32_t* row_ids, int nc, int n_rows,
+                                                                     int n_tiles, float2* __restrict__ cand) {
     constexpr int kCols = 8 * kGroups, kNw4 = px::nw4(kHidden), NW = kNw4 / 4;
     static_assert(kHidden % 256 == 0 && kBpr <= 128);
     __shared__ __align__(16) float xs[kBpr][kCols], xdd[kBpr][kCols];
@@ -310,7 +313,7 @@ __device__ __forceinline__ float dot_i8p_f32(const i8p::Block (&b)[2], const flo
 __global__ void __launch_bounds__(512) head_topk_screen_exact_kernel(const __nv_bfloat16* x, Map map,
                                                                      const uint8_t* __restrict__ planes,
                                                                      const float* __restrict__ row_scales,
-                                                                     const int32_t* __restrict__ row_ids, int n_tiles,
+                                                                     const int32_t* row_ids, int n_tiles,
                                                                      const float2* __restrict__ cand_all,
                                                                      float* __restrict__ out_all, int stride) {
     __shared__ __align__(16) float sx[kHidden];
@@ -445,7 +448,7 @@ size_t screen_scratch_bytes(int64_t rows, int max_columns) {
 
 void screen_pack(const uint8_t* planes, const float* row_scales, const int32_t* row_ids, int64_t row0, int64_t n,
                  void* screen, int64_t n_cap, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || row0 < 0 || row0 + n > n_cap) return;
     const int64_t total = n * kBpr;
     head_topk_screen_pack_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, (cudaStream_t) stream>>>(
         planes, row_scales, row_ids, row0, n, static_cast<uint4*>(screen), px::scales(screen, n_cap, kHidden));

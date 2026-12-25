@@ -79,9 +79,12 @@ public:
         if (i8_planes_ != nullptr && i8_scales_ != nullptr) {
             const size_t sb = kernels::head_topk::screen_bytes(n_rows_);
             if (cudaMalloc(&screen_, sb) == cudaSuccess) {
-                cudaMemset(screen_, 0, sb);
-                kernels::head_topk::screen_pack(i8_planes_, i8_scales_, map_, 0, n_base_, screen_, n_rows_, nullptr);
-                if (cudaDeviceSynchronize() != cudaSuccess) {
+                bool pack_ok = cudaMemset(screen_, 0, sb) == cudaSuccess;
+                if (pack_ok) {
+                    kernels::head_topk::screen_pack(i8_planes_, i8_scales_, map_, 0, n_base_, screen_, n_rows_, nullptr);
+                    pack_ok = cudaDeviceSynchronize() == cudaSuccess;
+                }
+                if (!pack_ok) {
                     (void) cudaGetLastError();
                     cudaFree(screen_);
                     screen_ = nullptr;
