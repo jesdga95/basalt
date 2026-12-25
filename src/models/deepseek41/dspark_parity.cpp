@@ -150,16 +150,31 @@ void parity_dspark_validation() {
     }
     matrix.shape = {20480, 24};
     const uint64_t end = matrix.offset + 20480 * 24 * sizeof(float);
-    ok = dspark_tensor_problem(matrix, end).empty() && ok;
-    ok = dspark_tensor_problem(matrix, end - 1).find("runs past") != std::string::npos && ok;
+    ok = dspark_tensor_ranges_problem({matrix}, end).empty() && ok;
+    ok = dspark_tensor_ranges_problem({matrix}, end - 1).find("runs past") != std::string::npos && ok;
     matrix.offset = UINT64_MAX;
-    ok = dspark_tensor_problem(matrix, end).find("runs past") != std::string::npos && ok;
+    ok = dspark_tensor_ranges_problem({matrix}, end).find("runs past") != std::string::npos && ok;
     matrix.type = GGML_TYPE_IQ2_XXS;
     ok = !dspark_fp32_matrix(&matrix, 20480, 24, err) && ok;
     matrix.shape = {20479, 24};
-    ok = dspark_tensor_problem(matrix, end).find("invalid shape") != std::string::npos && ok;
+    ok = dspark_tensor_ranges_problem({matrix}, end).find("invalid shape") != std::string::npos && ok;
     matrix.shape = {20480, UINT64_MAX};
-    ok = dspark_tensor_problem(matrix, end).find("invalid shape") != std::string::npos && ok;
+    ok = dspark_tensor_ranges_problem({matrix}, end).find("invalid shape") != std::string::npos && ok;
+
+    basalt::TensorInfo gate_tensor{"blk.0.ffn_gate_exps.weight", {kIn, kFF, all}, GGML_TYPE_IQ2_XXS, 32};
+    basalt::TensorInfo up_tensor{"blk.0.ffn_up_exps.weight", gate_tensor.shape, gate_tensor.type, 0};
+    const uint64_t expert_tensor_bytes = basalt::tensor_payload_bytes(gate_tensor);
+    up_tensor.offset = gate_tensor.offset + expert_tensor_bytes + 32;
+    const uint64_t data_bytes = up_tensor.offset + expert_tensor_bytes;
+    ok = dspark_tensor_ranges_problem({up_tensor, gate_tensor}, data_bytes).empty() && ok;
+    up_tensor.offset -= 32;
+    ok = dspark_tensor_ranges_problem({up_tensor, gate_tensor}, data_bytes).empty() && ok;
+    for (const uint64_t offset : {gate_tensor.offset + 32, gate_tensor.offset}) {
+        up_tensor.offset = offset;
+        const auto problem = dspark_tensor_ranges_problem({up_tensor, gate_tensor}, data_bytes);
+        ok = problem.find("overlaps") != std::string::npos && problem.find(gate_tensor.name) != std::string::npos &&
+             problem.find(up_tensor.name) != std::string::npos && ok;
+    }
 
     std::map<std::string, basalt::TensorInfo> tensors;
     const auto add = [&](const std::string& n, std::vector<uint64_t> shape, uint32_t type) {

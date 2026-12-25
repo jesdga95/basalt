@@ -2,6 +2,7 @@
 #include "models/deepseek41/dspark_internal.hpp"
 #include "basalt/ggml/ggml.h"
 
+#include <algorithm>
 #include <limits>
 
 namespace basalt::models::deepseek41 {
@@ -18,21 +19,33 @@ std::string gguf_problem(const GgufFile& g) {
     if (u("dflash.block_count") != kStages || u("dflash.embedding_length") != kN || u("dflash.expert_count") != kExperts ||
         u("dflash.expert_used_count") != kUsed || u("dflash.block_size") != kDsparkBlock || !u("dflash.hyper_connection.single_pass"))
         return "the GGUF geometry is not the 3-stage, 128-expert, block-5 DSpark this build runs";
-    const uint64_t data_bytes = g.file_size() - g.data_start();
-    for (const TensorInfo& t : g.tensors()) {
-        if (auto why = dspark_detail::dspark_tensor_problem(t, data_bytes); !why.empty()) return why;
-    }
-    return {};
+    return dspark_detail::dspark_tensor_ranges_problem(g.tensors(), g.file_size() - g.data_start());
 }
 
 }  // namespace
 
 namespace dspark_detail {
 
-std::string dspark_tensor_problem(const TensorInfo& t, uint64_t data_bytes) {
-    const uint64_t bytes = tensor_payload_bytes(t);
-    if (!bytes) return t.name + " has an invalid shape or unsupported storage type";
-    if (t.offset > data_bytes || bytes > data_bytes - t.offset) return t.name + " runs past the drafter section";
+std::string dspark_tensor_ranges_problem(const std::vector<TensorInfo>& tensors, uint64_t data_bytes) {
+    struct Span {
+        const TensorInfo* tensor;
+        uint64_t end;
+    };
+    std::vector<Span> spans;
+    spans.reserve(tensors.size());
+    for (const TensorInfo& t : tensors) {
+        const uint64_t bytes = tensor_payload_bytes(t);
+        if (!bytes) return t.name + " has an invalid shape or unsupported storage type";
+        if (t.offset > data_bytes || bytes > data_bytes - t.offset) return t.name + " runs past the drafter section";
+        spans.push_back({&t, t.offset + bytes});
+    }
+    std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+        return a.tensor->offset < b.tensor->offset;
+    });
+    for (size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i].tensor->offset < spans[i - 1].end)
+            return spans[i - 1].tensor->name + " overlaps " + spans[i].tensor->name;
+    }
     return {};
 }
 

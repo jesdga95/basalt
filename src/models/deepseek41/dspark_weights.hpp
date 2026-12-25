@@ -16,7 +16,7 @@ struct RoutedWeights {
     int n_exp = 0;
 };
 
-std::string dspark_tensor_problem(const TensorInfo& tensor, uint64_t data_bytes);
+std::string dspark_tensor_ranges_problem(const std::vector<TensorInfo>& tensors, uint64_t data_bytes);
 bool dspark_fp32_matrix(const TensorInfo* tensor, uint64_t width, uint64_t rows, std::string& err);
 
 bool dspark_read_ids(const MetaValue* targets, const MetaValue* mask, int64_t layers, int64_t vocab,
