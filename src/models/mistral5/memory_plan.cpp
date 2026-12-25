@@ -216,12 +216,13 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
                            (uint64_t) slots * (8ull << 20);
     const uint64_t tail_cache = sz.resident < want ? (uint64_t) slots * kv_tail_cache_bytes(g.sdsa_layers(), kv, mtp) : 0;
     const uint64_t slots_fixed = (uint64_t) slots * (tp_slot_bytes(lg, mtp, vr) + (4ull << 20));
-    const uint64_t logits[2] = {(uint64_t) slots * (uint64_t) vr * (uint64_t) (V % 256 ? V : V + V / 2) * 4,
-                                (uint64_t) slots * (uint64_t) vr * (uint64_t) (V / 2) * 4};
+    const uint64_t logits[2] = {((uint64_t) slots + (slots > 1 ? 1ull : 0ull)) * (uint64_t) vr * (uint64_t) V * 4 +
+                                    (V % 256 ? 0ull : (uint64_t) vr * (uint64_t) (V / 2) * 4),
+                                (uint64_t) vr * (uint64_t) (V / 2) * 4};
     const uint64_t aux_b = slots > 1 ? tp_batch_aux_bytes(lg, mtp) : 0;
     const uint64_t scratch[2] = {batch_bytes(lg, 0, vr, want, true, true, false) + aux_b,
                                  batch_bytes(lg, 0, vr, want, false, true, false) + aux_b};
-    const uint64_t vhead_scr = vhead ? (uint64_t) basalt::kernels::mx_vhead_scratch_bytes() * (uint64_t) slots : 0;
+    const uint64_t vhead_scr = vhead ? (uint64_t) basalt::kernels::mx_vhead_scratch_bytes() : 0;
     const int def_reserve = models::default_vram_reserve_mib(models::kMistral5Reserve, 2);
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def_reserve, 0);
     const uint64_t floor = (uint64_t) reserve.mib << 20;

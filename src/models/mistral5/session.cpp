@@ -306,6 +306,8 @@ BatchScratch::~BatchScratch() {
     for (cudaEvent_t& e : stage_ev)
         if (e) cudaEventDestroy(e);
     shared.graphs.clear();
+    tp_batch_graphs.clear();
+    tp_draft_graphs.clear();
     for (void* p : bufs) cudaFree(p);
     if (io_h) cudaFreeHost(io_h);
     if (dr.io_h) cudaFreeHost(dr.io_h);
@@ -393,12 +395,17 @@ uint64_t tp_batch_aux_bytes(const Geometry& g, bool mtp) {
     return sum;
 }
 
-bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, bool mtp, std::string& err) {
+bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_rows, bool mtp, std::string& err) {
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
     b.row_kv = (KvRows*) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
     b.sseg = (SdsaSeg*) a((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
+    b.tp_keep_d = (int32_t*) a(sizeof(int32_t));
+    if (rank == 0) {
+        b.logits = (float*) a((size_t) verify_rows * (size_t) g.n_vocab * sizeof(float));
+        b.picks = (int32_t*) a((size_t) verify_rows * sizeof(int32_t));
+    }
     if (mtp) {
         const int64_t E = g.n_embd, rows = kTpMaxSlots;
         auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };

@@ -140,15 +140,11 @@ bool Session::init_tp2(std::string& err) {
                        tap_, h_last_, pick_, stage_ev_, bufs_, err))
         return false;
     bool ok0 = true;
-    const size_t vhs = (m_.vproxy(0) && m_.vproxy(1)) ? bk::mx_vhead_scratch_bytes() : 0;
     logits_ = (float*) alloc((size_t) R * (size_t) g_.n_vocab * sizeof(float), ok0);
-    if (bk::tp_head_striped(g_.n_vocab)) r0_logits_ = (float*) alloc((size_t) R * (size_t) m_.head(0).rows * 4, ok0);
+    r0_logits_ = m_.batch(0).r0_logits;
+    vhead_scr_[0] = m_.batch(0).tp_vhead_scr;
     keep_d_[0] = (int32_t*) alloc(sizeof(int32_t), ok0);
     div_d_[0] = (int32_t*) alloc(4 * sizeof(int32_t), ok0);
-    if (vhs > 0) {
-        vhead_scr_[0] = alloc(vhs, ok0);
-        ok0 = ok0 && cudaMemset(vhead_scr_[0], 0, vhs) == cudaSuccess;
-    }
     for (int s = 0; s < kStage; ++s)
         ok0 = ok0 && cudaEventCreateWithFlags(&mtp_io_ev_[0][s], cudaEventDisableTiming) == cudaSuccess;
     if (!ok0) { cudaGetLastError(); err = "out of VRAM for Rank 0 tensor-mode logits"; return false; }
@@ -161,13 +157,10 @@ bool Session::init_tp2(std::string& err) {
                             r1_.rec_in, r1_.rec_conv, r1_.rec_ab, r1_.tap, r1_.h_last, r1_.pick, r1_.stage_ev, r1_.bufs, e1);
         if (!ok1) return;
         bool mem_ok = true;
-        r1_.logits = (float*) core::device_take(r1_.bufs, (size_t) R * (size_t) m_.head(1).rows * sizeof(float), mem_ok);
+        r1_.logits = m_.batch(1).r0_logits;
+        vhead_scr_[1] = m_.batch(1).tp_vhead_scr;
         keep_d_[1] = (int32_t*) core::device_take(r1_.bufs, sizeof(int32_t), mem_ok);
         div_d_[1] = (int32_t*) core::device_take(r1_.bufs, 4 * sizeof(int32_t), mem_ok);
-        if (vhs > 0) {
-            vhead_scr_[1] = core::device_take(r1_.bufs, vhs, mem_ok);
-            mem_ok = mem_ok && cudaMemset(vhead_scr_[1], 0, vhs) == cudaSuccess;
-        }
         for (int s = 0; s < kStage; ++s)
             mem_ok = mem_ok && cudaEventCreateWithFlags(&mtp_io_ev_[1][s], cudaEventDisableTiming) == cudaSuccess;
         if (!mem_ok) { cudaGetLastError(); e1 = "out of VRAM for Rank 1 tensor-mode logits"; ok1 = false; }
@@ -999,7 +992,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     }
 
     head_full_ = (head == 0 || keep_mode == 0);
-    head_exact_ = (head == 0 || vm == 0);
+    head_exact_ = (head == 0 || (vm == 0 && (m_.slots() == 1 || keep_mode == 0)));
     last_tp_greedy_ = (head > 0 && keep_mode == 1);
     win_pos_ = pos0, win_rows_ = rows, win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);

@@ -759,14 +759,15 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const uint64_t slots_fixed = (uint64_t) slots_ * (slot_fixed + (4ull << 20));
     kv_pool_[0].pool.set_budget(cells + slots_fixed);
     kv_pool_[1].pool.set_budget(cells + slots_fixed);
-    const uint64_t logits_r0 = (uint64_t) slots_ * (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;
-    const uint64_t logits_r1 = (uint64_t) slots_ * (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
+    const uint64_t logits_r0 = ((uint64_t) slots_ + (batch_rows_ > 0 ? 1ull : 0ull)) * (uint64_t) verify_rows_ * (uint64_t) V * 4 +
+                               (V % 256 ? 0ull : (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4);
+    const uint64_t logits_r1 = (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
     const uint64_t aux_b = batch_rows_ > 0 ? tp_batch_aux_bytes(local_geo_, mtp_) : 0;
     const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
                                             /*need_draft_logits=*/false) + aux_b;
     const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
                                             /*need_draft_logits=*/false) + aux_b;
-    const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() * (uint64_t) slots_ : 0;
+    const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
     const uint64_t need0 = cells + slots_fixed + tail_cache + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
     const uint64_t need1 = cells + slots_fixed + tail_cache + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
 
@@ -851,7 +852,21 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
         if (!batch_init(*batch_[r], local_geo_, 0, verify_rows_, ctx_, slots_, mtp_, er, /*need_lp=*/r == 0,
                         /*need_draft_screen=*/true, /*need_draft_logits=*/false))
             return false;
-        if (batch_rows_ > 0 && !tp_batch_aux_init(*batch_[r], local_geo_, mtp_, er)) return false;
+        bool mem_ok = true;
+        if (r == 1 || bk::tp_head_striped(pack_.geo.n_vocab))
+            batch_[r]->r0_logits =
+                (float*) core::device_take(batch_[r]->bufs, (size_t) verify_rows_ * (size_t) head_[r].rows * sizeof(float), mem_ok);
+        if (vproxy_[0] && vproxy_[1]) {
+            const size_t vhs = bk::mx_vhead_scratch_bytes();
+            batch_[r]->tp_vhead_scr = core::device_take(batch_[r]->bufs, vhs, mem_ok);
+            mem_ok = mem_ok && cudaMemset(batch_[r]->tp_vhead_scr, 0, vhs) == cudaSuccess;
+        }
+        if (!mem_ok) {
+            cudaGetLastError();
+            er = "out of VRAM for shared tensor-mode head buffers on GPU " + std::to_string(device(r));
+            return false;
+        }
+        if (batch_rows_ > 0 && !tp_batch_aux_init(*batch_[r], local_geo_, r, verify_rows_, mtp_, er)) return false;
         return true;
     };
     tp_worker_->run_pair([&] { ok0 = init_rank(0, e0); }, [&] { ok1 = init_rank(1, e1); });

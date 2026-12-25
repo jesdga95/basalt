@@ -114,7 +114,6 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
 void Session::draft_rows_tp2(int rank, int rows, int n, int64_t keys) {
     const MtpWeights& mt = *m_.mtp(rank);
     BatchScratch& b = m_.batch(rank);
-    Drafts& ds = rank == 0 ? ds_ : r1_.ds;
     Work& w = b.solo;
     const int S = kTpMaxSlots;
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream, side = rank == 0 ? side_ : r1_.side;
@@ -126,7 +125,8 @@ void Session::draft_rows_tp2(int rank, int rows, int n, int64_t keys) {
     const float eps = g_.rms_eps;
     const Mx8& head = m_.draft_head(rank);
     const size_t partial_off = (bk::mx_screen_scratch_bytes(head.rows) + 255) & ~(size_t) 255;
-    auto* partial = reinterpret_cast<bk::MxScreenPartial*>(static_cast<uint8_t*>(ds.screen) + partial_off);
+    void* screen_scr = b.draft.screen;
+    auto* partial = reinterpret_cast<bk::MxScreenPartial*>(static_cast<uint8_t*>(screen_scr) + partial_off);
     const size_t q8_row_bytes = (size_t) (E / 32) * 36;
 
     for (int j = 0; j < n; ++j) {
@@ -170,7 +170,7 @@ void Session::draft_rows_tp2(int rank, int rows, int n, int64_t keys) {
         for (int r = 0; r < rows; ++r) {
             bk::mx_screen_top1_partial(m_.head_screen(rank), head.w,
                                        static_cast<const uint8_t*>(w.xq) + (size_t) r * q8_row_bytes, E, head.rows,
-                                       m_.draft_map(rank), ds.screen, partial, st);
+                                       m_.draft_map(rank), screen_scr, partial, st);
             tp_draft_screen_reduce(partial, out_ids + r, rank == 0 ? out_lp + (size_t) r * bk::kLogprobStride : nullptr,
                                    sync, st);
         }

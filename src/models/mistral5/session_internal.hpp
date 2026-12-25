@@ -146,13 +146,21 @@ struct BatchScratch {
     int32_t* picks = nullptr;             // device [kBatchCap]: the picks of that call
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
-    float* r0_logits = nullptr;       // TP=2 striped rank-0 batch logits [rows, V/2]
+    float* r0_logits = nullptr;       // TP=2 striped rank-0 (or rank-1) shared head logits [rows, V/2]
     float* r1_logits_host = nullptr;  // TP=2 non-P2P mapped host batch logits [rows, V/2]
     float* r1_logits_dev0 = nullptr;
     float* r1_logits_dev1 = nullptr;
     int32_t* keep0_d = nullptr;       // TP=2 device int32(0): keep_mode = 0 for full batch logits
+    int32_t* tp_keep_d = nullptr;     // TP=2 shared batch keep_mode on device [1]
+    void* tp_vhead_scr = nullptr;     // TP=2 shared mx_vhead scratch (zeroed once per rank)
     uint64_t stage_n = 0;
     std::set<std::vector<int64_t>> tp_warmed;   // TP=2 batch shapes whose kernels a throwaway capture already loaded
+    std::map<uint64_t, core::CapturedGraph> tp_batch_graphs;   // TP=2 shared composition-agnostic batch graphs
+    std::unordered_map<uint64_t, uint64_t> tp_batch_lru;
+    uint64_t tp_batch_use = 0;
+    std::set<uint64_t> tp_batch_nocapture;
+    std::map<uint64_t, core::CapturedGraph> tp_draft_graphs;   // TP=2 batched drafter graphs (rank-owned)
+    std::set<uint64_t> tp_draft_nocapture;
     std::vector<void*> bufs;
     model::BatchShared shared;
     ~BatchScratch();
@@ -161,8 +169,8 @@ struct BatchScratch {
 /// Without `need_lp` / `need_draft_screen` / `need_draft_logits`, as batch_bytes.
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
                 bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true);
-/// --gpu-mode tensor: initialize fused batch auxiliary tables (gseg, row_kv, and multi-slot draft rows).
-bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, bool mtp, std::string& err);
+/// --gpu-mode tensor: initialize fused batch auxiliary tables (gseg, row_kv, shared head outputs, and multi-slot draft rows).
+bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_rows, bool mtp, std::string& err);
 /// --gpu-mode tensor: run an MXFP8 projection (paired or full32 when eligible).
 void mx8_tp2(const Mx8& m, const Work& w, const void* xq, int rows, float* y, cudaStream_t st);
 
@@ -462,6 +470,7 @@ private:
     bool prefill_tp2(const model::PrefillRequest& r, std::string& err);
     // session_tp2_batch.cpp: tensor-mode batch windows and lazy logit re-gather
     void head_batch_tp2(int rank, Work& w, int rows, int vhead_mode);
+    void scatter_batch_tp2(int rank, const Work& w, int vhead_mode);
     bool batch_reserve_tp2(const model::DecodeRequest& r, std::string& err);
     bool batch_stage_tp2(const model::BatchView& v, std::string& err);
     bool batch_forward_tp2(const model::BatchView& v, std::string& err);
@@ -584,6 +593,8 @@ private:
     int batch_slot_ = 0;                     // tensor mode: leader staging slot for io_h_ / keep_h_
     int batch_n_sseg_ = 0;                   // tensor mode: 4-row indexer segments staged in BatchScratch::sseg
     bool batch_any_paged_ = false;           // tensor mode: any segment in the batch exceeds kv-resident
+    bool batch_all_head_ = false;            // tensor mode: every segment has sg.head == sg.rows (H == rows)
+    bool batch_no_head_ = false;             // tensor mode: every segment has sg.head == 0 (H == 0)
 };
 
 }  // namespace basalt::models::mistral5

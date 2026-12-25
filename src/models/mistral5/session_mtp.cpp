@@ -215,6 +215,72 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             most_keys = std::max(most_keys, sg_keys);
             segs_.push_back({on[r], (int) r, 1, pos[i], sg_keys});
         }
+        batch_n_sseg_ = rows;
+        const bool any_paged = mtp_cache_.pages && most_keys > mtp_cache_.resident;
+        const bool can_cap = rows <= kTpMaxSlots && (int64_t) rows * most_keys <= b0.solo.score_cap;
+        const uint64_t dkey = ((uint64_t) most_keys << 12) | ((uint64_t) (any_paged ? 1 : 0) << 11) |
+                              ((uint64_t) most << 5) | (uint64_t) rows;
+        enum class DMode { Replay, Direct, Capture };
+        DMode dmode = !can_cap ? DMode::Direct
+                      : (b0.tp_draft_graphs.count(dkey) && b1.tp_draft_graphs.count(dkey)) ? DMode::Replay
+                      : b0.tp_draft_nocapture.count(dkey) != 0 ? DMode::Direct
+                                                               : DMode::Capture;
+        if (dmode == DMode::Capture) {
+            if (b0.tp_draft_graphs.size() >= 8) {
+                bool pruned = false;
+                for (auto it = b0.tp_draft_graphs.begin(); it != b0.tp_draft_graphs.end();)
+                    if ((it->first >> 12) != (uint64_t) most_keys) { it = b0.tp_draft_graphs.erase(it); pruned = true; }
+                    else ++it;
+                if (pruned)
+                    m_.tp_worker().run([&] {
+                        for (auto it = b1.tp_draft_graphs.begin(); it != b1.tp_draft_graphs.end();)
+                            if ((it->first >> 12) != (uint64_t) most_keys) it = b1.tp_draft_graphs.erase(it); else ++it;
+                    });
+            }
+            if (b0.tp_draft_graphs.size() >= 16) {
+                b0.tp_draft_graphs.clear();
+                m_.tp_worker().run([&] { b1.tp_draft_graphs.clear(); });
+            }
+            auto do_cap = [&](int rank, core::CapturedGraph& gr, std::string& er) -> bool {
+                const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
+                try {
+                    const bk::PdlScope pdl(true, true);
+                    if (!gr.begin(st, er)) return false;
+                    draft_rows_tp2(rank, rows, most, most_keys);
+                    return gr.end(st, er, core::CapturedGraph::Priority::Captured);
+                } catch (const std::exception& e) { er = e.what(); return false; }
+            };
+            core::CapturedGraph gr0, gr1;
+            bool cap0 = false, cap1 = false;
+            std::string ce0, ce1;
+            m_.tp_worker().run_pair([&] { cap0 = do_cap(0, gr0, ce0); }, [&] { cap1 = do_cap(1, gr1, ce1); });
+            const auto is_oom = [&] {
+                return (!cap0 && gr0.status() == cudaErrorMemoryAllocation) ||
+                       (!cap1 && gr1.status() == cudaErrorMemoryAllocation);
+            };
+            if (!(cap0 && cap1) && is_oom() && !b0.tp_draft_graphs.empty()) {
+                (void) cudaGetLastError();
+                m_.tp_worker().run([&] { (void) cudaGetLastError(); b1.tp_draft_graphs.clear(); });
+                b0.tp_draft_graphs.clear();
+                gr0 = {}; gr1 = {}; ce0.clear(); ce1.clear();
+                m_.tp_worker().run_pair([&] { cap0 = do_cap(0, gr0, ce0); }, [&] { cap1 = do_cap(1, gr1, ce1); });
+            }
+            if (cap0 && cap1) {
+                b0.tp_draft_graphs.emplace(dkey, std::move(gr0));
+                b1.tp_draft_graphs.emplace(dkey, std::move(gr1));
+                dmode = DMode::Replay;
+            } else if (is_oom()) {
+                (void) cudaGetLastError();
+                m_.tp_worker().run([&] { (void) cudaGetLastError(); b1.tp_draft_graphs.clear(); });
+                b0.tp_draft_graphs.clear();
+                b0.tp_draft_nocapture.insert(dkey);
+                dmode = DMode::Direct;
+            } else {
+                segs_.clear();
+                for (Session* s : on) s->ds_.pending = 0;
+                return {model::Status::Error, "mistral5: tensor-mode batch drafter capture: " + (!cap0 ? ce0 : ce1)};
+            }
+        }
         const int slot = (int) (b0.stage_n++ % kStage);
         m_.tp_worker().run_pair([&] { core::window_sync::host_sync(b0.stage_ev[slot]); },
                                 [&] { core::window_sync::host_sync(b1.stage_ev[slot]); });
@@ -244,7 +310,11 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode batch drafter gate aborted"; return false; }
             try {
                 const bk::PdlScope pdl(true, true);
-                draft_rows_tp2(rank, rows, most, most_keys);
+                if (dmode == DMode::Replay) {
+                    if (!br.tp_draft_graphs.at(dkey).launch(st, er)) { m_.tp_abort_all(); return false; }
+                } else {
+                    draft_rows_tp2(rank, rows, most, most_keys);
+                }
             } catch (const std::exception& e) {
                 m_.tp_abort_all();
                 er = e.what();
@@ -257,7 +327,6 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             }
             return true;
         };
-        batch_n_sseg_ = rows;
         bool ok0 = false, ok1 = false;
         std::string e0, e1;
         m_.tp_worker().run_pair([&] { ok0 = stage_and_run(0, b0, stream_, e0); },
