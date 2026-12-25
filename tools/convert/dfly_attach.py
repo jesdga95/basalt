@@ -169,15 +169,13 @@ def shared_head_config(path: Path, target: dict) -> dict | None:
 
 def add_dfly(a, source_record=None) -> None:
     """--dfly with --into: the drafter joins a pack that exists, whose other sections stay where and as they are."""
-    from model_file import ModelFile, append_section
+    from convert_job import attachment_target
+    from model_file import append_section
     pack = Path(a.into)
-    if not pack.is_file():
-        die(f"missing input: {pack}")
+    m, meta = attachment_target(pack)
     src = Path(a.dfly)
     if not src.is_file():
         die(f"missing input: {src}")
-    m = ModelFile(str(pack))
-    meta = json.loads(m.read("meta"))
     if meta.get("arch") != "hy4flash":
         die(f"{pack} is no hy4flash pack")
     if SECTION in m.names() or meta.get("dfly2"):

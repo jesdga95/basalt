@@ -260,7 +260,7 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
     inputs can bind the append to the source (size, SHA-256) and the old metadata SHA-256.
     Returns the verified header snapshot for reporting names and size."""
     with _pack_writer(path) as f:
-        if os.path.exists(_split_journal(path)):
+        if os.path.exists(split_journal(path)):
             raise ValueError(f"{path}: resume the in-place split before appending a section")
         info = _pack_stat(path, f)
         head = f.read(HEADER_BYTES)
@@ -382,7 +382,7 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
 def undo_append(path: str, undo_dir: str) -> int:
     """Restores the file append_section changed, bit for bit, and returns its restored size."""
     with _pack_writer(path) as f:
-        if os.path.exists(_split_journal(path)):
+        if os.path.exists(split_journal(path)):
             raise ValueError(f"{path}: resume the in-place split before rolling back an append")
         info = _pack_stat(path, f)
         with open(os.path.join(undo_dir, "header.bin"), "rb") as u:
@@ -724,7 +724,8 @@ def _sync_dir(folder: str) -> None:
         os.close(fd)
 
 
-def _split_journal(path: str) -> str:
+def split_journal(path: str) -> str:
+    """The journal path used by an in-place split of this pack."""
     return os.path.join(os.path.dirname(os.path.abspath(path)), stem_of(path) + ".split")
 
 
@@ -739,7 +740,7 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
     folder = os.path.dirname(absolute)
     stem = stem_of(path)
     first = os.path.join(folder, stem + FIRST_SUFFIX)
-    journal = _split_journal(path)
+    journal = split_journal(path)
     renamed = not os.path.exists(path) and os.path.exists(journal) and os.path.exists(first)
     if renamed:
         path = absolute = first
@@ -767,7 +768,7 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
 
 
 def _split_locked(path: str, src, limit: int, chunk: int, *, renamed: bool) -> list[str]:
-    journal = _split_journal(path)
+    journal = split_journal(path)
     current_size = os.fstat(src.fileno()).st_size
     current_head = _read_at(src, 0, HEADER_BYTES)
     magic, version, _, _, part, extra, _, _ = HEADER.unpack_from(current_head, 0)
