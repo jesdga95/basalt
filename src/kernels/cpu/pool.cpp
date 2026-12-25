@@ -308,6 +308,11 @@ void ExpertPool::stalled() {
     basalt::core::end_engine(basalt::core::kStallExit);
 }
 
+void ExpertPool::host_idle() {
+    hstate_.store(kIdle, std::memory_order_relaxed);
+    hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+}
+
 void ExpertPool::wait_parked(const char* what) {
     hstate_.store(kWaitParked, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
@@ -322,6 +327,7 @@ void ExpertPool::wait_parked(const char* what) {
             stalled();
         }
     }
+    host_idle();
 }
 
 void ExpertPool::wait_done(int n) {
@@ -331,7 +337,7 @@ void ExpertPool::wait_done(int n) {
     YieldSpin spin(kYieldEvery);
     for (;;) {
         const uint32_t d = done_.load(std::memory_order_acquire);
-        if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
+        if (d >= (uint32_t) n) break;                                 // `>=`: never a wait that an overshoot outlives
         spin();
         if (clock.expired(d)) {                                       // progress restarts the clock
             basalt::log::error("basalt", "the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
@@ -340,6 +346,7 @@ void ExpertPool::wait_done(int n) {
             stalled();
         }
     }
+    host_idle();
 }
 
 void ExpertPool::wait_ready(int e) {
@@ -583,8 +590,6 @@ bool ExpertPool::idle_finish(const void* ctx) {
     if (ours) {
         wait_done(njobs_);
         idle_stop();
-        hstate_.store(kIdle, std::memory_order_relaxed);
-        hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     }
     batch_gate_.release();
     return ours;
@@ -615,8 +620,6 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
     const uint32_t e = begin_batch(n_tasks);
     drain(-1, e);
     wait_done(n_tasks);
-    hstate_.store(kIdle, std::memory_order_relaxed);
-    hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
 
 int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share) {
@@ -779,8 +782,6 @@ void ExpertPool::finish_split_multi_native() {
     if (pend_tasks_ > 0) {
         drain(-1, pend_epoch_);
         wait_done(pend_tasks_);
-        hstate_.store(kIdle, std::memory_order_relaxed);
-        hstate_ms_.store(now_ms(), std::memory_order_relaxed);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
         ms_multi_gu += ms * pend_gu_share_;
         ms_multi_down += ms * (1.0 - pend_gu_share_);
