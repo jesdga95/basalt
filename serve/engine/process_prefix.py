@@ -20,6 +20,7 @@ class PrefixFlight:
     pending: bool = True
     ready: bool = False
     available: int = 0
+    read: int = 0                 # how far its own read has come
 
 
 def prefix_key(sampling, embeddings, session, pin_session):
@@ -147,7 +148,8 @@ class EnginePrefixes:
                 flight = PrefixFlight(handle, held["gen"], size, key, heads)
                 with self.slot_cv:
                     flight.available = max((min(f.size - 1, size - 1, heads.get(f.handle, 0))
-                                            for f in peers if f.ready), default=0)
+                                            for f in peers if f.ready or f.read >= min(f.size - 1, size - 1, heads.get(f.handle, 0))),
+                                           default=0)
                     flights.append(flight)
                     held["flight"] = flight
                     self.slot_cv.notify_all()
@@ -243,6 +245,20 @@ class EnginePrefixes:
                         shared = min(flight.size - 1, follower.size - 1, follower.heads.get(flight.handle, 0))
                         follower.available = max(follower.available, shared)
                 self.slot_cv.notify_all()
+
+    def _prefix_read(self, held, at):
+        """This prompt's read has reached `at`: the starts it shares up to there are ready, before its first token."""
+        flight = held.get("flight")
+        if flight is None or at <= flight.read:
+            return
+        with self.slot_cv:
+            flight.read = at
+            for follower in self.prefix_flights:
+                if follower.born == flight.born and follower.key == flight.key:
+                    shared = min(flight.size - 1, follower.size - 1, follower.heads.get(flight.handle, 0))
+                    if follower.available < shared <= at:
+                        follower.available = shared
+                        self.slot_cv.notify_all()
 
     def _prefix_release(self, held):
         flight = held.get("flight")
