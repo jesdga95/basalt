@@ -143,6 +143,44 @@ int main() {
     areads.start({});
     CHECK(areads.wait(err));
 
+    // A file that cannot be opened for direct reads falls back to fd reads. It publishes landed ranges the same way,
+    // so a late low-RAM transfer can copy a blob that has landed before the rest of the batch finishes.
+    {
+        const std::string missing = path + ".missing";
+        std::remove(missing.c_str());
+        FileReads cached;
+        CHECK(cached.open(missing, fd, err));
+        CHECK(!cached.unbuffered());
+        std::vector<std::vector<uint8_t>> bdst(3);
+        const uint64_t boffs[] = {1, 123457, kBytes - 777};
+        const uint64_t blens[] = {2500001, 4095, 777};
+        std::vector<FileReads::Blob> blobs;
+        for (size_t i = 0; i < bdst.size(); ++i) {
+            bdst[i].resize(blens[i], 0);
+            blobs.push_back({boffs[i], blens[i], bdst[i].data()});
+        }
+        cached.start(blobs);
+        CHECK(cached.wait(err));
+        CHECK(cached.landed() == 3);
+        for (int n = 0; n < cached.landed(); ++n) {
+            const uint8_t* at = nullptr;
+            uint64_t bytes = 0;
+            cached.landed_range(n, at, bytes);
+            CHECK(n < 3 && at == bdst[(size_t) n].data() && bytes == blens[n]);
+            if (n < 3) CHECK(std::memcmp(at, data.data() + boffs[n], bytes) == 0);
+        }
+        // a failed blob is not announced as landed; the good blob beside it still is
+        std::vector<uint8_t> tail(100);
+        cached.start({blobs[0], {kBytes - 50, tail.size(), tail.data()}});
+        CHECK(!cached.wait(err));
+        CHECK(cached.landed() == 1);
+        const uint8_t* at = nullptr;
+        uint64_t bytes = 0;
+        cached.landed_range(0, at, bytes);
+        CHECK(at == bdst[0].data() && bytes == blens[0]);
+        CHECK(std::memcmp(at, data.data() + boffs[0], bytes) == 0);
+    }
+
     basalt::platform::close_fd(afd);
     std::remove(apath.c_str());
     basalt::platform::close_fd(fd);

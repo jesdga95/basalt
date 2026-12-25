@@ -112,12 +112,39 @@ void FileReads::run() {
     }
 }
 
+// The buffered fallback publishes the same landed ranges as the direct path, so an expert still on its way to a card
+// scratch place can be copied as soon as its whole blob lands. A blob longer than one piece field is read in pieces.
 bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
+    constexpr uint64_t kMostPiece = ~(uint32_t) 0;
+    struct Progress {
+        size_t pending = 0;
+        bool ok = true;
+    };
+    std::vector<Progress> progress(blobs.size());
+    pieces_.clear();
+    for (size_t i = 0; i < blobs.size(); ++i) {
+        const Blob& b = blobs[i];
+        if (b.bytes == 0) { complete(b, true); continue; }
+        for (uint64_t at = 0; at < b.bytes; at += kMostPiece) {
+            const uint32_t n = (uint32_t) std::min<uint64_t>(kMostPiece, b.bytes - at);
+            pieces_.push_back({b.off + at, 0, 0, n, b.dst + at, false, i});
+            ++progress[i].pending;
+        }
+    }
+    order_.assign(pieces_.size(), 0);
     bool ok = true;
-    for (const Blob& b : blobs) {
-        const bool landed = b.bytes == 0 || platform::pread_all(fd_, b.dst, b.bytes, b.off);
-        complete(b, landed);
+    int n_landed = 0;
+    for (size_t i = 0; i < pieces_.size(); ++i) {
+        const Piece& p = pieces_[i];
+        const bool landed = platform::pread_all(fd_, p.dst, p.copy, p.at);
+        Progress& b = progress[p.blob];
+        b.ok = b.ok && landed;
         ok = ok && landed;
+        if (landed) {
+            order_[(size_t) n_landed] = (int) i;
+            landed_.store(++n_landed, std::memory_order_release);
+        }
+        if (--b.pending == 0) complete(blobs[p.blob], b.ok);
     }
     return ok;
 }
