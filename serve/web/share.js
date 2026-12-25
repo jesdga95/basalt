@@ -239,6 +239,8 @@ const BTShare = (function () {
   function close() {
     if (!host) return;
     clearTimeout(timer); clearTimeout(moving); removeEventListener("resize", resize);
+    const dl = host.querySelector("#sh-dl");
+    if (dl && dl.href.startsWith("blob:")) URL.revokeObjectURL(dl.href);
     host.remove(); host = null; blob = null;
     document.removeEventListener("keydown", onKey, true);
     if (returnTo && document.contains(returnTo)) returnTo.focus();
