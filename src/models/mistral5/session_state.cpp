@@ -487,6 +487,13 @@ size_t Session::park_cells_bytes(int64_t positions, size_t& full_segments) const
     return bytes;
 }
 
+// An FP8 row and an int8 row have the same bytes: nothing in a conversation's file tells which its cells hold. A file
+// without words is from before there were any, and may be of either format.
+bool Session::disk_identity_extra(std::string& out) const {
+    out = std::string("kv ") + kv_name(m_.kv_fmt());
+    return true;
+}
+
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     return save_park_cells(kv, positions, nullptr);
 }

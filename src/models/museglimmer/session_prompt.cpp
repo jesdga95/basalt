@@ -86,8 +86,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 model::Result Session::lend_encoder() {
     vision::ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without --vision"};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the session stream failed"};
-    // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
+    // ENC runs between calls. Drain prompt and decode streams before reusing their shared staging planes.
+    if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "museglimmer: the session streams failed"};
     Shared* sh = sh_.get();
     const uint64_t spare = m_.card_spare();
     const bool drop_graphs = m_.kv_host_vmm() && m_.kv_alias_prompt() && alone();
@@ -111,7 +111,7 @@ model::Result Session::lend_encoder() {
                                                "the prompt path's buffers lent to the image encoder cannot come back: %s", e.c_str());
                             std::abort();
                         }
-                    }});
+                    }}, sh->prompt.vision_scratch());
     return {};
 }
 
@@ -123,8 +123,8 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     return {};
 }
 
-// A video as MuseGlimmerVideoProcessor reads it: frames sampled at `fps` (at most max_frames, an even count), decoded at
-// their own size, each pair resized to the video plan and encoded as one group; a group's time is its first frame's.
+// A video as MuseGlimmerVideoProcessor reads it: frames sampled at `fps` (at most max_frames, an even count), each resized
+// to the video plan as it is decoded, each pair encoded as one group; a group's time is its first frame's.
 model::Result Session::encode_video(const std::string& path, double fps, int max_frames,
                                     const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
                                     model::ImageGrid& grid, std::vector<double>& times) {
@@ -134,9 +134,17 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     basalt::vision::VideoOptions vo;
     const int most = std::min(max_frames, vg.video_max_frames);
     const double rate = vision::sample_rate(fps, vg);
+    const int cell = vg.video_cell();
     vo.sample = [&](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, rate, most); };
-    vo.source_size = true;
-    vo.max_held_pixels = 1ll << 30;   // the frames at their own size, 3 GiB of RGB at most
+    vo.canvas = [&](int w, int h) {
+        const vision::ImagePlan p = vision::plan_video(w, h, vg);
+        return basalt::vision::Size{p.w(cell), p.h(cell)};
+    };
+    vo.resize = [](basalt::vision::Image f, basalt::vision::Size to) {
+        vision::Rgb r = vision::resize_lanczos({f.w, f.h, std::move(f.rgb)}, to.w, to.h, vision::Lanczos::Pillow);
+        return basalt::vision::Image{r.w, r.h, std::move(r.px)};
+    };
+    vo.max_held_pixels = 1ll << 30;   // twice what 600 frames of the plan's largest size hold
     basalt::vision::Video v;
     std::string err;
     if (!basalt::vision::read_video(path, vo, v, err)) return {model::Status::Error, "museglimmer: " + err};
@@ -144,8 +152,7 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     int per = 0;
     if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, group, per, err)) return {model::Status::Error, "museglimmer: " + err};
     groups = (n + 1) / 2;
-    const vision::ImagePlan p = vision::plan_video(v.canvas.w, v.canvas.h, vg);
-    grid = {p.cols, p.rows};
+    grid = {v.canvas.w / cell, v.canvas.h / cell};
     times.clear();
     for (int g = 0; g < groups; ++g) times.push_back((double) v.indices[(size_t) (2 * g)] / (v.fps > 0 ? v.fps : 24.0));
     return {};

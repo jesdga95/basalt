@@ -798,7 +798,7 @@ class OutputParser(CodeTracker):
                 self._buf = self._buf[i + len(self.call_close):]
                 name = body.strip()[len("<function="):].split(">", 1)[0]
                 try:
-                    call = parse_tool_call(body, self.schemas.get(name))
+                    call = parse_tool_call(body, self.schemas.get(name), self.call_close, self.call_open)
                 except ValueError:
                     out.append(Event("reasoning" if self.think_open else "content", self.call_open + body + self.call_close))
                     self._reset_scan()
@@ -818,7 +818,8 @@ class OutputParser(CodeTracker):
         if self.state == "call" and self.stream_tools and self.scall is not None:
             if self.ss == "done":               # only </tool_call> is missing
                 try:
-                    call = parse_tool_call(self.buf, self.schemas.get(self.scall.name))
+                    call = parse_tool_call(self.buf, self.schemas.get(self.scall.name), self.call_close,
+                                           self.call_open)
                     call.id = self.scall.id
                 except ValueError:
                     call = self.scall

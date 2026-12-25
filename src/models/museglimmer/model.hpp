@@ -131,6 +131,8 @@ struct LayerSlab {
 
 LayerSlab make_layer_slab(const Geometry& g);
 bool layer_nvfp4_packable(const Pack& pack, int l);
+/// Whether a layer's gate, up and down are not all STQ or all NVFP4: an adapted MLP runs them as one format's products.
+bool mlp_formats_mixed(const Pack& pack);
 /// Each layer's device weight bytes after slab packing, shared by single-card planning and split accounting.
 std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack);
 /// Total device weight bytes for a single-card load before any host embedding mapping.
@@ -156,13 +158,38 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
                                                uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
                                                uint64_t adapter_bytes = 0);
 
+/// plan_single_card_placement for `--kv-resident auto`: every cell in VRAM, less what the check after it counts past that.
+SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
+                                        bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes);
+/// One conversation's device caches and fixed region at `context` positions.
+uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm = false);
+/// Whether an optional second staging buffer (counted in `need`) leaves room for the rest of the requested KV pool.
+bool staging_fits(uint64_t need, uint64_t free_b, const core::KvFloorPlan& plan, int64_t floor);
+int global_layers(const Geometry& g);
+/// Whether the prompt path's staging planes hold two decode staging slots at `context` positions.
+bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv);
+
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
-/// Selects how many global layers stay in VRAM under `--kv-resident auto` using the exact `kv_floor_shape` helper,
-/// then recomputes `floor_shape`/`floor_shapes`/`floor_extra` for the chosen mixed layout.
+/// What a start allocates after `--kv-resident auto` has measured the free memory and decided, and no plan counts: the
+/// prompt path's cuBLAS handle, kernel modules, stream resources (about 120 MiB seen). attach() cannot spill any more, so
+/// auto leaves this free.
+inline constexpr uint64_t kAutoUncounted = 192ull << 20;
+
+/// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
+/// `free_b`, the card's free bytes beside its weights (no CUDA calls; CPU-testable). As there, several slots share the
+/// pool: one conversation of the whole context must fit (its window graphs counted), and the KV floor asked for.
+/// `dev`: the floor shape with every cell in VRAM; `workspace`, `reserve`, `conv`: SingleCardPlacement's for that layout.
+bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t workspace, uint64_t reserve, uint64_t conv,
+                    uint64_t free_b);
+
+/// Holds the KV floor (--kv-pool) beside one conversation of `one_conv` bytes, then selects how many global layers stay in
+/// VRAM once `--kv-resident auto` spills (device_kv_fits is false), with the exact `kv_floor_shape` helper, and recomputes
+/// `floor_shape`/`floor_shapes`/`floor_extra` for the chosen mixed layout. `err`: why the start refuses, for plan() and for
+/// --gpu-plan alike; empty: it does not. `spare`: least_spare, part of `one_conv`.
 int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_drafter, int verify_rows,
-                           uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, int64_t kv_floor,
+                           uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, uint64_t spare, int64_t kv_floor,
                            bool kv_host_vmm, bool kv_host_vmm_auto, std::vector<uint8_t>& host_vmm_layer,
                            core::KvFloorShape& floor_shape, std::vector<core::KvFloorShape>& floor_shapes,
                            uint64_t& floor_extra, std::string& err);
@@ -329,6 +356,21 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+/// A cell of a window layer (`window`) or a global one under --kv `kv`.
+inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
+/// The prompt path's two prefetch planes (prompt.cpp's kv_k_ and kv_v_): the keys and the values of one spilled global layer
+/// over `cells` positions. It makes them only while they leave kPrefetchKeep (or the card's spare, if larger) free, and
+/// otherwise reads the host cells directly, which is slower.
+inline constexpr uint64_t kPrefetchKeep = 256ull << 20;
+inline uint64_t prefetch_bytes(const Geometry& g, KvType kv, int64_t cells) { return 2 * cell_bytes(g, kv, false) * (uint64_t) cells; }
+/// What that takes free beside the card's spare: the planes, and as much of kPrefetchKeep as `spare` does not already hold.
+inline uint64_t prefetch_room(const Geometry& g, KvType kv, int64_t cells, uint64_t spare) {
+    return prefetch_bytes(g, kv, cells) + (spare < kPrefetchKeep ? kPrefetchKeep - spare : 0);
+}
+/// The least the card's spare is once `asked` bytes are to stay free, known before an image encoder is staged: its kernels take
+/// at most half of them (plan() holds them to it), and `room` (vision_room) comes on top. plan() and --gpu-plan size the
+/// layers they keep with it, so that both keep the same ones.
+inline uint64_t least_spare(uint64_t asked, bool vision, uint64_t room) { return asked - (vision ? asked / 2 : 0) + room; }
 /// Minimum per-plane PromptPath staging bytes to alias 2-slot host-VMM ping-pong (bumps `int8` from 512 to 544 B/token).
 inline size_t host_vmm_alias_bytes(const Geometry& g, int64_t context, KvType kv) {
     if (kv != KvType::I8 || context <= 0) return 0;

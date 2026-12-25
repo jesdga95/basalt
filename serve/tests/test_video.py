@@ -20,6 +20,7 @@ from serve.frontend import ChatTemplate, anthropic_to_messages, media_of, openai
 from serve.models.deepseek41 import DeepSeek41
 from serve.models.qwen4 import Qwen4
 from serve.service import Service
+from serve.service_prompt import OMITTED_VIDEO
 from serve.tool_calls import forced_call
 from serve.util.text import ByteTokenizer
 
@@ -237,6 +238,70 @@ class Refusals(unittest.TestCase):
                                        {"type": "video", "source": "b.mp4"},
                                        {"type": "video", "source": "c.mp4"}), "videos are larger than")
             self.assertEqual(reads, ["a.mp4", "b.mp4"])  # stopped as soon as the cap was crossed; c.mp4 was never read
+
+
+class Earlier(unittest.TestCase):
+    """Clients resend the whole conversation: an earlier video the encoder refuses becomes a note, not a 400 on every later
+    turn; a video in the turn being asked keeps its refusal."""
+
+    LONG = {"type": "video", "source": "long.mp4"}
+    REPLY = {"role": "assistant", "content": "ok"}
+
+    def service(self, d, refuses=lambda data, options: data == b"long.mp4"):
+        vision = FakeVision(d)
+        encode = vision.encode_media
+
+        def encode_media(jobs):
+            if any(kind == "video" and refuses(data, options) for kind, data, options in jobs):
+                raise ValueError("the video could not be read: past the limit")
+            return encode(jobs)
+        vision.encode_media = encode_media
+        return vision, *service(vision)
+
+    def prompt(self, tok, svc, messages):
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            ids, _, _ = svc.prepare(messages, None, {})
+        self.assertNotIn("[server] error: ", log.getvalue())
+        return tok.decode(ids), [line for line in log.getvalue().splitlines() if "was left out of the prompt" in line]
+
+    def test_an_earlier_video_the_encoder_refuses_becomes_a_note(self):
+        picture = {"type": "image", "source": "a.png"}
+        with tempfile.TemporaryDirectory() as d:
+            vision, tok, svc = self.service(d)
+            text, log = self.prompt(tok, svc, user({"type": "text", "text": "one"}, self.LONG, picture) + [self.REPLY]
+                                    + user({"type": "text", "text": "two"}, VIDEO))
+            self.assertIn("one" + OMITTED_VIDEO + "<|vision_start|>" + "<|image_pad|>" * 4, text)
+            self.assertIn("two" + svc.dialect.video_text([0.25, 1.375], 3), text)
+            self.assertEqual(log, ["[server] warning: an earlier user video was left out of the prompt: the video could not "
+                                   "be read: past the limit"])
+            self.assertEqual([data for _, data, _ in vision.jobs], [b"a.png", b"clip.mp4"])
+
+    def test_a_tools_video_the_model_replied_after_becomes_a_note(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision, tok, svc = self.service(d)
+            text, log = self.prompt(tok, svc, [{"role": "user", "content": "go"}, self.REPLY, {"role": "tool", "content": [self.LONG]},
+                                               self.REPLY, {"role": "tool", "content": [VIDEO]}])
+            self.assertEqual(text.count(OMITTED_VIDEO), 1)
+            self.assertEqual(len(log), 1)
+            self.assertEqual([data for _, data, _ in vision.jobs], [b"clip.mp4"])
+
+    def test_the_same_video_at_another_rate_is_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision, tok, svc = self.service(d, lambda _, options: options.get("fps") == 8)
+            text, log = self.prompt(tok, svc, user(dict(VIDEO, fps=8), dict(VIDEO, fps=1)) + [self.REPLY] + user(
+                {"type": "text", "text": "and?"}))
+            self.assertEqual((text.count(OMITTED_VIDEO), len(log)), (1, 1))
+            self.assertEqual([options["fps"] for _, _, options in vision.jobs], [1])
+
+    def test_a_video_in_the_turn_being_asked_keeps_its_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, _, svc = self.service(d)
+            for messages in (user(self.LONG), [{"role": "user", "content": "go"}, self.REPLY, {"role": "tool", "content": [self.LONG]}],
+                             user(self.LONG) + [self.REPLY] + user(self.LONG)):
+                with self.subTest(roles=[m["role"] for m in messages]), contextlib.redirect_stdout(io.StringIO()), \
+                        self.assertRaisesRegex(ValueError, "past the limit"):
+                    svc.prepare(messages, None, {})
 
 
 class CountVision:
