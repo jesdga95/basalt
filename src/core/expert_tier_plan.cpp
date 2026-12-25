@@ -931,7 +931,8 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
 void ExpertTier::grow_start() {
     if (ext_per_layer_ >= ext_n_ || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
     const int64_t n = fit_ext_slots(ext_n_);
-    if (n <= ext_per_layer_) return; if (ext_per_layer_ > 0) shrink_ext(0);
+    if (n <= ext_per_layer_) return;
+    if (ext_per_layer_ > 0) shrink_ext(0);
     std::vector<int64_t> slot_bytes;
     std::vector<uint64_t> caps;
     bool any_tiered = false;
@@ -974,7 +975,6 @@ void ExpertTier::grow() {
     grow_start();
     grow_finish();
 }
-
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
