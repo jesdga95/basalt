@@ -18,6 +18,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/adapter/apply.hpp"
+#include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/places.hpp"
 
@@ -36,6 +37,7 @@
 namespace basalt::models::mistral5 {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+constexpr int kHistoryRows = 40;   // the MTP rows of the slots of one draft_batch, at most, in one call (the matvec parity test's widest window)
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
@@ -100,6 +102,8 @@ struct Drafts {
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
 /// the drafter's chain scratch, the log probabilities' scratch; and the batch window's: the forward's rows, the head's logits
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
+class Session;
+
 struct BatchScratch {
     Work solo;
     Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
@@ -114,6 +118,18 @@ struct BatchScratch {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
     } dr;
+    /// The MTP caches' rows of the slots a draft_batch settles, gathered into one call: each slot's rows (their states
+    /// copied into dr.cat in order, their tokens and positions here) wait for history_flush.
+    struct History {
+        struct Item {
+            Session* s;
+            int row0, rows;
+        };
+        bool on = false;
+        int rows = 0, cap = 0;
+        std::vector<int32_t> tok, pos;
+        std::vector<Item> items;
+    } hist;
     cudaEvent_t stage_ev[kStage] = {};
     const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
     const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
@@ -355,6 +371,9 @@ private:
                         bool* compact = nullptr);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    /// While a draft_batch settles its slots, a slot's history rows join the batch's one call (false: no room, run them now).
+    bool history_queue(int64_t pos0, int rows, const int32_t* next, const float* h);
+    bool history_flush(std::string& err);
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);

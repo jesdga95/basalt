@@ -338,7 +338,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
             err = "cannot create an event";
             return false;
         }
-    if (cudaHostAlloc((void**) &b.io_h, (size_t) kStage * 3 * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc((void**) &b.io_h, batch_io_slot_offset(kStage, rows) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
         b.io_h = nullptr;
         err = "cannot pin the batch window's staging";
         return false;
@@ -563,7 +563,9 @@ bool Session::settle(int64_t pos, std::string& err) {
             // State i predicts token i+1. The previous state sits immediately before the window's taps.
             const size_t first = (size_t) (from + 1 - win_pos_);
             const float* h = h_last_ + first * g_.n_embd;
-            if (!mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) return false;
+            if (!history_queue(from, (int) (to - from), win_tok_.data() + first, h) &&
+                !mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err))
+                return false;
         }
         cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
         mtp_next_ = to;
