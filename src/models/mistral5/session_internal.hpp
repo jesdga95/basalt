@@ -348,6 +348,12 @@ private:
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }
     // session_state.cpp
+    /// Evict captured graphs: the single-card window/draft maps by `keep_keys`
+    /// bucket, and the per-card split decode/serial-batch caches (decode keeps
+    /// the `{keep_keys}` bucket; serial-batch buckets are segment-key lists, so
+    /// they drop on any eviction). Split caches are cleared only after
+    /// `SplitShared::sync_all()`, and graph memory is trimmed on each device
+    /// that lost graphs.
     bool evict_graphs(int64_t keep_keys = -1);
     // session.cpp
     // per-card state and its indexes (one card: identity, card 0)
@@ -585,8 +591,8 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
-    std::vector<std::unique_ptr<SplitGraphCache>> split_decode_graphs_;        ///< [card] prototype decode graphs
-    std::vector<std::unique_ptr<SplitGraphCache>> split_serial_batch_graphs_; ///< [card] prototype serial batch graphs
+    std::vector<std::unique_ptr<SplitGraphCache>> split_decode_graphs_;        ///< [card] decode graphs; one cache per card, never shared
+    std::vector<std::unique_ptr<SplitGraphCache>> split_serial_batch_graphs_; ///< [card] serial batch graphs; one cache per card, distinct from decode
 };
 
 }  // namespace basalt::models::mistral5

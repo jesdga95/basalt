@@ -1,10 +1,12 @@
 // src/models/mistral5/residency_test.cpp - checks on_card_count / all_on_card accounting and graph keys across
 // full -> partial lend -> incremental swaps -> full refill transitions, failed refreshes, and boundary cases.
 #include "models/mistral5/residency.hpp"
+#include "models/mistral5/split_graph.hpp"
 
 #include <cstdio>
+#include <memory>
+#include <type_traits>
 #include <vector>
-
 namespace {
 using basalt::models::mistral5::DecodePlan;
 using basalt::models::mistral5::ResidencyState;
@@ -13,7 +15,14 @@ using basalt::models::mistral5::single_window_graph_key;
 using basalt::models::mistral5::single_window_graph_keys;
 using basalt::models::mistral5::draft_graph_key;
 using basalt::models::mistral5::draft_graph_keys;
-
+using basalt::models::mistral5::draft_graph_keys;
+using basalt::models::mistral5::SplitBatchGraphInput;
+using basalt::models::mistral5::SplitGraphCache;
+using basalt::models::mistral5::SplitGraphKey;
+using basalt::models::mistral5::SplitGraphSet;
+using basalt::models::mistral5::SplitHopTransport;
+using basalt::models::mistral5::split_batch_graph_key;
+using basalt::models::mistral5::split_decode_graph_key;
 int g_fail = 0;
 
 void check(bool ok, const char* msg) {
@@ -105,11 +114,176 @@ void test_decode_plan() {
     check(p.size == layer && p.reserved == (1u << 2) && p.copies.size() == 2,
           "already resident draft, skip partly pinned layer without reserving it");
 }
+void test_split_decode_graph_key_fields() {
+    // Every scalar in `fields` (in order), `keys` alone in `bucket`.
+    const SplitGraphKey base = split_decode_graph_key(1, 2048, true, false, 1, 2, 0, false, SplitHopTransport::kAsyncMapped);
+    check(base.fields == std::vector<uint64_t>{1, 1, 0, 1, 2, 0, 0, 1} && base.bucket == std::vector<int64_t>{2048},
+          "split_decode_graph_key stores every scalar in order and keys as the bucket");
+    check(split_decode_graph_key(1, 2048, true, false, 1, 2, 0, false, SplitHopTransport::kAsyncMapped) == base,
+          "split_decode_graph_key is deterministic for identical scalars");
+    check(split_decode_graph_key(1, 4096, true, false, 1, 2, 0, false, SplitHopTransport::kAsyncMapped).fields == base.fields &&
+              split_decode_graph_key(1, 4096, true, false, 1, 2, 0, false, SplitHopTransport::kAsyncMapped).bucket == std::vector<int64_t>{4096},
+          "decode keys change only the bucket when only keys change");
+    check(split_decode_graph_key(0, 2048, true, false, 1, 2, 0, false, SplitHopTransport::kAsyncMapped) != base,
+          "split_decode_graph_key distinguishes card");
+    check(split_decode_graph_key(1, 4096, true, false, 1, 2, 0, false, SplitHopTransport::kAsyncMapped) != base,
+          "split_decode_graph_key distinguishes keys bucket");
+    check(split_decode_graph_key(1, 2048, false, false, 1, 2, 0, false, SplitHopTransport::kAsyncMapped) != base,
+          "split_decode_graph_key distinguishes all_on_card");
+    check(split_decode_graph_key(1, 2048, true, true, 1, 2, 0, false, SplitHopTransport::kAsyncMapped) != base,
+          "split_decode_graph_key distinguishes off_card");
+    check(split_decode_graph_key(1, 2048, true, false, 2, 2, 0, false, SplitHopTransport::kAsyncMapped) != base,
+          "split_decode_graph_key distinguishes head");
+    check(split_decode_graph_key(1, 2048, true, false, 0, 2, 0, false, SplitHopTransport::kAsyncMapped) != base,
+          "split_decode_graph_key distinguishes head 0");
+    check(split_decode_graph_key(1, 2048, true, false, 1, 3, 0, false, SplitHopTransport::kAsyncMapped) != base,
+          "split_decode_graph_key distinguishes rows");
+    check(split_decode_graph_key(1, 2048, true, false, 1, 2, 1, false, SplitHopTransport::kAsyncMapped) != base &&
+              split_decode_graph_key(1, 2048, true, false, 1, 2, 2, false, SplitHopTransport::kAsyncMapped) != base,
+          "split_decode_graph_key distinguishes vhead");
+    check(split_decode_graph_key(1, 2048, true, false, 1, 2, 0, true, SplitHopTransport::kAsyncMapped) != base,
+          "split_decode_graph_key distinguishes adapted");
+    check(split_decode_graph_key(1, 2048, true, false, 1, 2, 0, false, SplitHopTransport::kLegacyMapped) != base &&
+              split_decode_graph_key(1, 2048, true, false, 1, 2, 0, false, SplitHopTransport::kPeer) != base,
+          "split_decode_graph_key distinguishes scalar copy_out transport");
+}
+
+void test_split_batch_graph_key_fields() {
+    // Every staged scalar in `fields` (in order), the ordered segment-key list in `bucket`.
+    SplitBatchGraphInput in;
+    in.card = 0;
+    in.session_ids = {11, 22};
+    in.row0 = {0, 4};
+    in.rows = {4, 2};
+    in.heads = {1, 0};
+    in.adapters = {-1, 3};
+    in.positions = {31, 47};
+    in.keys = {1024, 2048};
+    in.all_on_card = true;
+    in.off_card = false;
+    in.total_rows = 6;
+    in.copy_out = SplitHopTransport::kLegacyMapped;
+    const SplitGraphKey bbase = split_batch_graph_key(in);
+    check(bbase.fields == std::vector<uint64_t>{0, 11, 22, 0, 4, 4, 2, 1, 0, 0xFFFFFFFFull, 3, 31, 47, 1, 0, 6, 0} &&
+              bbase.bucket == std::vector<int64_t>{1024, 2048},
+          "split_batch_graph_key stores every staged scalar in order and segment keys as the bucket");
+    check(split_batch_graph_key(in) == bbase, "split_batch_graph_key is deterministic for identical input");
+    const auto mutated = [&](auto fn) {
+        SplitBatchGraphInput m = in;
+        fn(m);
+        return split_batch_graph_key(m);
+    };
+    check(mutated([](SplitBatchGraphInput& m) { m.keys[1] = 1024; }).fields == bbase.fields,
+          "batch keys change only the bucket when only segment keys change");
+    check(mutated([](SplitBatchGraphInput& m) { m.card = 1; }) != bbase, "split_batch_graph_key distinguishes card");
+    check(mutated([](SplitBatchGraphInput& m) { m.session_ids[0] = 12; }) != bbase &&
+              mutated([](SplitBatchGraphInput& m) { m.session_ids[1] = 23; }) != bbase,
+          "split_batch_graph_key distinguishes session ids");
+    check(mutated([](SplitBatchGraphInput& m) { m.row0[0] = 1; }) != bbase &&
+              mutated([](SplitBatchGraphInput& m) { m.row0[1] = 5; }) != bbase,
+          "split_batch_graph_key distinguishes row ranges (row0)");
+    check(mutated([](SplitBatchGraphInput& m) { m.rows[0] = 3; }) != bbase &&
+              mutated([](SplitBatchGraphInput& m) { m.rows[1] = 3; }) != bbase,
+          "split_batch_graph_key distinguishes row ranges (rows)");
+    check(mutated([](SplitBatchGraphInput& m) { m.heads[0] = 0; }) != bbase &&
+              mutated([](SplitBatchGraphInput& m) { m.heads[1] = 1; }) != bbase,
+          "split_batch_graph_key distinguishes heads");
+    check(mutated([](SplitBatchGraphInput& m) { m.adapters[0] = 3; }) != bbase &&
+              mutated([](SplitBatchGraphInput& m) { m.adapters[1] = -1; }) != bbase,
+          "split_batch_graph_key distinguishes adapters");
+    check(mutated([](SplitBatchGraphInput& m) { m.positions[0] = 30; }) != bbase &&
+              mutated([](SplitBatchGraphInput& m) { m.positions[1] = 48; }) != bbase,
+          "split_batch_graph_key distinguishes staged positions");
+    check(mutated([](SplitBatchGraphInput& m) { m.keys[0] = 512; }) != bbase &&
+              mutated([](SplitBatchGraphInput& m) { m.keys[1] = 1024; }) != bbase,
+          "split_batch_graph_key distinguishes segment keys");
+    const SplitGraphKey swapped = mutated([](SplitBatchGraphInput& m) { std::swap(m.keys[0], m.keys[1]); });
+    check(swapped != bbase && swapped.bucket == std::vector<int64_t>{2048, 1024},
+          "split_batch_graph_key bucket order is the segment order");
+    check(mutated([](SplitBatchGraphInput& m) { m.all_on_card = false; }) != bbase,
+          "split_batch_graph_key distinguishes that card's all_on_card");
+    check(mutated([](SplitBatchGraphInput& m) { m.off_card = true; }) != bbase,
+          "split_batch_graph_key distinguishes that card's off_card");
+    check(mutated([](SplitBatchGraphInput& m) { m.total_rows = 7; }) != bbase, "split_batch_graph_key distinguishes total_rows");
+    check(mutated([](SplitBatchGraphInput& m) { m.copy_out = SplitHopTransport::kAsyncMapped; }) != bbase &&
+              mutated([](SplitBatchGraphInput& m) { m.copy_out = SplitHopTransport::kPeer; }) != bbase,
+          "split_batch_graph_key distinguishes copy_out");
+}
+
+void test_split_graph_cache_ownership() {
+    static_assert(std::is_move_constructible_v<SplitGraphSet> && !std::is_copy_constructible_v<SplitGraphSet>,
+                  "SplitGraphSet is move-only: a cache owns its graphs, they are never copied between cards/stages");
+    static_assert(std::is_same_v<decltype(SplitGraphSet::finish_head), std::optional<basalt::core::CapturedGraph>>,
+                  "finish_head is optional: only card 0's set may hold one");
+    // One cache per card for decode and for serial batch, plus two stage caches:
+    // none of these containers may share entries, marks or evictions.
+    std::vector<std::unique_ptr<SplitGraphCache>> decode(2), serial(2), stage0, stage1;
+    for (auto& c : decode) c = std::make_unique<SplitGraphCache>();
+    for (auto& c : serial) c = std::make_unique<SplitGraphCache>();
+    stage0.push_back(std::make_unique<SplitGraphCache>());
+    stage1.push_back(std::make_unique<SplitGraphCache>());
+    const SplitGraphKey k0 = split_decode_graph_key(0, 1024, true, false, 1, 1, 0, false, SplitHopTransport::kLegacyMapped);
+    const SplitGraphKey k1 = split_decode_graph_key(1, 1024, true, false, 1, 1, 0, false, SplitHopTransport::kLegacyMapped);
+    check(k0 != k1, "decode keys for different cards differ");
+    // Card 0 alone may hold a finish_head: its set carries one, card 1's does not.
+    SplitGraphSet head_set;
+    head_set.finish_head = basalt::core::CapturedGraph{};
+    const SplitGraphSet& inserted0 = decode[0]->insert(k0, std::move(head_set));
+    check(inserted0.finish_head.has_value() && !inserted0.body.valid(), "card 0's set holds an (uncaptured) finish_head");
+    SplitGraphSet plain;
+    const SplitGraphSet& inserted1 = decode[1]->insert(k1, std::move(plain));
+    check(!inserted1.finish_head.has_value(), "a nonzero card's set holds no finish_head");
+    check(decode[0]->any_finish_head() && !decode[1]->any_finish_head(), "only the card-0 cache holds a finish_head");
+    check(decode[0]->find(k0) != nullptr && decode[0]->find(k1) == nullptr && decode[1]->find(k0) == nullptr &&
+              decode[1]->find(k1) != nullptr,
+          "each card's cache finds only its own key");
+    check(decode[0]->size() == 1 && decode[1]->size() == 1 && serial[0]->size() == 0 && serial[1]->size() == 0,
+          "decode and serial-batch caches start independent");
+    check(decode[0]->evict_bucket({2048}) == 1 && decode[0]->size() == 0 && decode[1]->size() == 1,
+          "evicting one card's stale bucket leaves the other card's cache alone");
+    // Stage caches are distinct: entries and marks do not leak between stages.
+    stage0[0]->mark_direct(k0);
+    stage1[0]->mark_nocapture(k0);
+    check(stage0[0]->direct(k0) && !stage0[0]->nocapture(k0) && !stage1[0]->direct(k0) && stage1[0]->nocapture(k0),
+          "direct/nocapture marks are per stage cache");
+    stage0[0]->insert(k0, SplitGraphSet{});
+    check(stage0[0]->find(k0) != nullptr && stage1[0]->find(k0) == nullptr && serial[0]->find(k0) == nullptr,
+          "a stage-0 entry is invisible to stage 1 and to the serial batch cache");
+    // Serial batch keys live in their own cache, not in the decode caches.
+    SplitBatchGraphInput bin;
+    bin.card = 0;
+    bin.session_ids = {11};
+    bin.row0 = {0};
+    bin.rows = {1};
+    bin.heads = {1};
+    bin.adapters = {-1};
+    bin.positions = {31};
+    bin.keys = {1024};
+    bin.total_rows = 1;
+    const SplitGraphKey kb = split_batch_graph_key(bin);
+    serial[0]->insert(kb, SplitGraphSet{});
+    check(serial[0]->find(kb) != nullptr && decode[0]->find(kb) == nullptr && decode[1]->find(kb) == nullptr &&
+              stage0[0]->find(kb) == nullptr,
+          "a serial-batch entry is invisible to decode and stage caches");
+    SplitBatchGraphInput bin2 = bin;
+    bin2.keys = {2048};
+    serial[0]->insert(split_batch_graph_key(bin2), SplitGraphSet{});
+    check(serial[0]->size() == 2 && serial[0]->evict_bucket({1024}) == 1 && serial[0]->size() == 1 &&
+              serial[0]->find(kb) != nullptr,
+          "serial-batch evict_bucket keeps only the retained segment-key bucket");
+    stage0[0]->clear();
+    check(stage0[0]->size() == 0 && !stage0[0]->direct(k0) && serial[0]->size() == 1 && decode[1]->size() == 1,
+          "clearing one stage cache leaves the other caches and marks alone");
+}
+
 
 }  // namespace
 
 int main() {
     test_decode_plan();
+    test_split_decode_graph_key_fields();
+    test_split_batch_graph_key_fields();
+    test_split_graph_cache_ownership();
     for (int64_t bucket : {1024, 2048, 8192, 16384, 262144}) {
         for (int steps = 1; steps <= 3; ++steps) {
             const auto gpu = draft_graph_key(bucket, steps, false);

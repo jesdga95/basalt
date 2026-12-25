@@ -115,6 +115,10 @@ struct SplitShared {
     /// --diag-gpu-same). Off by default; shipped behaviour is unchanged.
     void set_prototype_mode(bool on) { prototype_mode_ = on; }
     bool prototype_mode() const { return prototype_mode_; }
+    /// Drain every card's main and MoE-fork streams: all-card, head (card 0's
+    /// stream) and transport (hops run on the card streams) work. `sync()` is
+    /// the same drain, kept as a wrapper for existing callers.
+    bool sync_all() const;
     bool sync() const;
     Card& card(int card) { return cards[(size_t) card]; }
     const Card& card(int card) const { return cards[(size_t) card]; }

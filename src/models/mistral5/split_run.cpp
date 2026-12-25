@@ -225,15 +225,17 @@ SplitShared::~SplitShared() {
     }
 }
 
-bool SplitShared::sync() const {
+bool SplitShared::sync_all() const {
     bool ok = true;
     for (const Card& cd : cards) {
-        if (!cd.stream) continue;
         const core::OnDevice on(cd.dev);
-        if (cudaStreamSynchronize(cd.stream) != cudaSuccess) ok = false;
+        if (cd.stream && cudaStreamSynchronize(cd.stream) != cudaSuccess) ok = false;
+        if (cd.side && cudaStreamSynchronize(cd.side) != cudaSuccess) ok = false;
     }
     return ok;
 }
+
+bool SplitShared::sync() const { return sync_all(); }
 
 bool SplitShared::init(const Mistral5Model& m, cudaStream_t main_stream, std::string& err) {
     const int n = m.cards();
