@@ -115,6 +115,28 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
     return true;
 }
 
+// On a small card the experts are worth more than the drafter: below this many copies a layer it stays out.
+constexpr uint64_t kLeastCopiesDrafting = 8;
+
+uint64_t DsModel::prompt_keep(uint64_t room) const {
+    const auto bytes = [&](int chunk) { return prefillp::chunk_bytes(prompt_dims(), chunk, chunk) + prefillp::kMargin; };
+    int chunk = prefillp::kGridChunk;
+    if (low_ram())
+        for (const uint64_t whole = kv_floor_shape(0).plan.conv(context()); chunk > prefillp::kShortChunk && bytes(chunk) + whole > room;) chunk /= 2;
+    return bytes(chunk);
+}
+
+bool DsModel::drafter_fits(uint64_t free_b, uint64_t weights) const {
+    const uint64_t taken = weights + kDrafterScratch / 2 + session_bytes();   // one session's scratch: 0.4 GiB
+    const uint64_t left = free_b > taken ? free_b - taken : 0;
+    const uint64_t reserve = (uint64_t) tiers_.vram_reserve_mib << 20;
+    const uint64_t keep = reserve + prompt_keep(left > reserve ? left - reserve : 0) + (uint64_t) (sessions() - 1) * slot_buffer_bytes(0);
+    if (left < keep + kv_floor_shape(0).plan.conv(1)) return false;
+    uint64_t one_each = 0;
+    for (const ExpertLayer& e : pack_.experts) one_each += e.blob_bytes;
+    return left >= reserve + tier_reserve(0).copies + kLeastCopiesDrafting * one_each;
+}
+
 DsModel::~DsModel() {
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
@@ -834,6 +856,17 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
     // made once the tier is placed: the start's placement is the one-slot placement, and their own buffers come out of
     // the pool's budget
+    if (low_ram() && tiers_.draft && !pack_.dspark.empty()) {
+        core::OnDevice here(card_device(0));
+        uint64_t weights = 0, free_b = 0, total_b = 0;
+        std::string why;
+        if (dspark_weight_bytes(pack_, tiers_.draft_experts, tiers_.profile_dir, weights, why) && core::device_memory(-1, free_b, total_b, why) &&
+            !drafter_fits(free_b, weights)) {
+            tiers_.draft = false;
+            tiers_.spec = 0;   // windows of one token
+            basalt::log::info("basalt deepseek41", "no drafter: %.1f GiB of the card are free, and the experts need them more", (double) free_b / (1ull << 30));
+        }
+    }
     planning_ = &reads;
     model::Result r;
     {
@@ -855,8 +888,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
+        const uint64_t reserve = (uint64_t) tiers_.vram_reserve_mib << 20;
+        const uint64_t keep = reserve + prompt_keep(free_b > reserve ? free_b - reserve : 0);
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left

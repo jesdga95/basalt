@@ -74,8 +74,9 @@ private:
 };
 
 /// WDDM keeps host VMM mapped into a card up to a multiple of the VRAM that is free there, less a headroom.
-/// One card holds more pinned RAM than a peer mapping on every card, so it gets the larger ratio.
-inline constexpr uint64_t kNvmlHeadroom = 512ull << 20, kNvmlPinRatio = 24, kNvmlPinRatioAlone = 40;
+/// One card gets the larger ratio: its page tables for host memory take at most 1/512 of it (41 GiB took 56 MiB), so half of
+/// that is assumed and a desktop on the card does not cost the tier its pins. A refused span stays pageable.
+inline constexpr uint64_t kNvmlHeadroom = 512ull << 20, kNvmlPinRatio = 24, kNvmlPinRatioAlone = 256;
 
 /// The free VRAM of the cards a host VMM span is mapped into: the least of NVML's readings and of cudaMemGetInfo's.
 struct MappedVram {

@@ -157,6 +157,12 @@ public:
     void set_tiers(const model::LoadRequest& req) { tiers_ = req; }
     /// --low-ram: one card, with the pack's drives beside RAM as a source of a window's experts.
     bool low_ram() const { return tiers_.low_ram && cards() == 1 && tiers_.gpus.mode == program::GpuMode::One; }
+    /// --low-ram: whether the drafter (`weights` bytes) may take its place on a card with `free_b` left beside the dense
+    /// tensors: the caches start, and the expert tier keeps a few copies a layer. Otherwise the start goes on without it.
+    bool drafter_fits(uint64_t free_b, uint64_t weights) const;
+    /// What a prompt's workspaces keep out of the KV pool on a card with `room` left above the reserve: a kGridChunk chunk's. With
+    /// --low-ram a smaller chunk's where that would leave no whole conversation (a prompt then reads in smaller chunks).
+    uint64_t prompt_keep(uint64_t room) const;
     /// The CUDA device the dense tensors live on.
     int device() const { return device_; }
     /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.
