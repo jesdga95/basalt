@@ -379,14 +379,13 @@ bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int 
         return false;
     }
     const Geometry& g = impl_->g;
-    const ImagePlan p = plan_video(w, h, g);
-    per_group = p.cells();
+    per_group = (w / g.video_cell()) * (h / g.video_cell());
     auto frame = [&](int i) {
         Rgb f;
         f.w = w;
         f.h = h;
         f.px.assign(frames.begin() + (ptrdiff_t) (bytes * i), frames.begin() + (ptrdiff_t) (bytes * (i + 1)));
-        return resize_lanczos(f, p.w(g.video_cell()), p.h(g.video_cell()), Lanczos::Pillow);
+        return f;
     };
     std::vector<float> rows;
     for (int i = 0; i < n; i += 2) {
