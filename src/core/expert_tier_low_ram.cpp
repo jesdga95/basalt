@@ -535,6 +535,7 @@ bool ExpertTier::send_late(Lookup& lk, cudaStream_t main, std::string& err) {
             tier_failed_ = true;
             return false;
         }
+        ok = card_.order(fetch_stream_) && card_.order(fill_stream_) && ok;
         // the RAM places take their experts from the card, beside its work, over the link's idle direction
         for (int i = 0; i < lk.k; ++i) {
             if (!lk.late[i] || card_at_[i] < 0) continue;

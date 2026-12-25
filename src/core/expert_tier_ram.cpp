@@ -513,7 +513,7 @@ void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     if (ev_ok && !s_.drive_map.empty() && reads_.is_open() && !card_.is_open()) {
         std::string why_not;
         const uint64_t room = ((uint64_t) total_alloc + (2ull << 20) - 1) / (2ull << 20) * (2ull << 20);
-        if (!card_.open(s_.drive_map, s_.fd, room, why_not)) basalt::log::warn(s_.area.c_str(), "file experts go through RAM: %s", why_not.c_str());
+        if (!card_.open(s_.drive_map, s_.path, s_.fd, room, why_not)) basalt::log::warn(s_.area.c_str(), "file experts go through RAM: %s", why_not.c_str());
         else {
             fill_ev_.assign((size_t) n_layers_, nullptr);
             filling_.assign((size_t) n_layers_, 0);

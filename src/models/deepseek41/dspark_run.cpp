@@ -130,6 +130,7 @@ void DsparkDrafter::Impl::swap_apply() {
         swap_fd = -2;
         return;
     }
+    (void) swap_in.order(st);
     void* to[3] = {s.gate_exps.p, s.up_exps.p, s.down_exps.p};
     for (int k = 0; k < 3; ++k)
         cudaMemcpyAsync((uint8_t*) to[k] + (size_t) swap_slot * piece_bytes[k], swap_in.data() + swap_to[k] + swap_skip[k], piece_bytes[k], cudaMemcpyDeviceToDevice, st);
@@ -146,9 +147,9 @@ void DsparkDrafter::Impl::swap_start() {
     if (std::exchange(swap_moved, false) || swap_fd == -2 || swap_stage >= 0) return;
     if (swap_fd == -1) {
         std::string why;
-        swap_fd = platform::open_fd_utf8(pack_path);
+        swap_fd = platform::open_fd_around_cache(pack_path);
         const uint64_t room = ((piece_bytes[0] + piece_bytes[1] + piece_bytes[2] + 3 * 8192) / (2u << 20) + 1) * (2u << 20);
-        if (swap_fd < 0 || !swap_in.open(main.tiers().drive_map, swap_fd, room, why)) {
+        if (swap_fd < 0 || !swap_in.open(main.tiers().drive_map, pack_path, swap_fd, room, why)) {
             basalt::log::warn("basalt deepseek41", "drafter: its experts stay as they are: %s", why.c_str());
             swap_fd = -2;
             return;

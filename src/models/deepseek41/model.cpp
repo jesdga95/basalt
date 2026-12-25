@@ -22,6 +22,7 @@
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/region_reads.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -184,7 +185,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
                 err = "not enough RAM for --ple-row-cache";
                 return false;
             }
-            if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes)) return false;
+            if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes, /*around_cache=*/low_ram())) return false;
         }
     }
     return true;
@@ -790,8 +791,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     for (const auto& [name, t] : dev_)
         if (core::kCudaCC < 120 && t.type == kMxfp8 && !no_mxfp8(name)) return {model::Status::Error, "deepseek41: " + err};
     // each section is read from the part that holds it: the tensors of `gguf` from one, the experts from another
-    embd_fd_ = platform::open_fd_utf8(pack_.gguf_path);
-    experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);
+    const auto open_part = req.low_ram ? platform::open_fd_around_cache : platform::open_fd_utf8;
+    embd_fd_ = open_part(pack_.gguf_path);
+    experts_fd_ = open_part(pack_.experts_range.path);
     if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + (embd_fd_ < 0 ? pack_.gguf_path : pack_.experts_range.path)};
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
@@ -819,6 +821,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
     if (tiers_.low_ram && !low_ram()) basalt::log::warn("basalt deepseek41", "--low-ram works with one card: it is off");
     if (!tiers_.drive_map.empty() && !low_ram()) basalt::log::warn("basalt deepseek41", "--drive-map does nothing without --low-ram");
+    // where a map is not needed the direct path is a part of --low-ram; `none` leaves it out
+    if (tiers_.drive_map == "none") tiers_.drive_map.clear();
+    else if (platform::kRegionReads) tiers_.drive_map = low_ram() ? "file" : "";
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
     for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
         core::OnDevice here(card_device(c));
