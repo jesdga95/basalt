@@ -213,8 +213,7 @@ bool PromptPath::unpark(std::string& err) {
     const bool use_draft = m_->has_drafter();
     const bool has_stq = m_->pack().has_stq, mx8 = m_->pack().mx8;
     Carve c;
-    const int64_t cells =
-        (m_->kv_host_vmm() || (!m_->multi_card() && m_->kv_type() != KvType::F16)) ? m_->context() : 0;
+    const int64_t cells = m_->kv_host_vmm() ? m_->context() : 0;
     const size_t min_stage_bytes =
         (m_->kv_host_vmm() && !m_->cut().split() && m_->sessions() == 1)
             ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
@@ -583,6 +582,10 @@ void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int3
         a.stage_k = tmp_;
         a.stage_v = mlp_;
         a.stage_bytes = stage_bytes_;
+        if (!s.window) {
+            a.stage_state = a4d_;
+            a.stage_state_bytes = fp4d::act_bytes(kChunk, g.n_ff);
+        }
     }
     attn_prompt(a, rows, st);
     cudaEventRecord(read, st);

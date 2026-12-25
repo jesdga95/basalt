@@ -70,6 +70,10 @@ bool tensor_fits(const Geometry& g, std::string& err) {
 }
 
 bool MuseGlimmerModel::tensor_open(const model::GpuCards& cards, std::string& err) {
+    if (flags_.kv_host_vmm_auto) {
+        err = "gpu-mode tensor: --kv-resident auto runs on one card";
+        return false;
+    }
     if (kv_host_vmm_) {
         err = "gpu-mode tensor: --kv-resident host runs on one card or split mode";
         return false;
@@ -329,6 +333,10 @@ std::string MuseGlimmerModel::tensor_report(int card) const {
 
 void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p) {
     const Geometry& g = pack.geo;
+    if (ask.req.kv_host_vmm_auto) {
+        p.why = "gpu-mode tensor: --kv-resident auto runs on one card";
+        return;
+    }
     if (ask.req.kv_host_vmm && core::vmm::host_granularity() > 0) {
         p.why = "gpu-mode tensor: --kv-resident host runs on one card or split mode";
         return;

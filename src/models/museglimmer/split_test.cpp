@@ -766,6 +766,14 @@ int main() {
               "hybrid auto 16-slot --kv-pool full never double-credits first slot pages");
         std::printf("   16-slot auto: kept=%d/%d, full_need=%llu <= room=%llu\n", kept, globals,
                     (unsigned long long) full_need, (unsigned long long) actual_room);
+
+        basalt::model::MemoryAsk task;
+        task.req.kv_host_vmm = true;
+        task.req.kv_host_vmm_auto = true;
+        basalt::model::MemoryPlan tp;
+        plan_tensor_memory(task, mp, ctx, kv, tp);
+        check(tp.why == "gpu-mode tensor: --kv-resident auto runs on one card",
+              "tensor memory plan refuses --kv-resident auto as single-card only");
     }
     return fail ? 1 : 0;
 }

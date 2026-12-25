@@ -191,7 +191,7 @@ already present, 256 suffice. A current copy or one behind by at most 16 positio
 at the end of a reply. Rewinding discards the copy from the first rewritten position onward.
 
 The release NVFP4 pack runs tensor with `--gpu 0,1 --gpu-mode tensor` on exactly two cards. STQ-Trellis and 8-bit (MXFP8)
-packs, and `--kv-resident host`, run on one card or with `--gpu-mode split` only, not tensor. The shard is 50/50 (an explicit `--gpu-share` is refused):
+packs and `--kv-resident host` run on one card or with `--gpu-mode split` only, and `--kv-resident auto` runs on one card only, not tensor. The shard is 50/50 (an explicit `--gpu-share` is refused):
 each card holds half the attention heads, KV heads and MLP width, and half of every layer's KV cache; the norms and input
 scales are repeated on both cards. The embedding, head, final norm and drafter stay on the main card; the image encoder runs
 there. Decode windows run both cards (the drafter's tree is verified over both halves) and prompt chunks run two at a time
