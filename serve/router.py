@@ -660,18 +660,21 @@ class Router(RouterStatus):
         with self.cv:
             others = [s for s in self.active if s is not active] if len(self.active) > 1 else []
         rows, totals = [], {"conversations": 0, "ram_mib": 0, "disk_conversations": 0, "disk_mib": 0}
+        primary_error = None
         for svc in (active, *others):
             for r in self.replicas_for(svc):
                 try:
                     got = r.clear_cache()
                 except (ValueError, EngineDied, TimeoutError) as e:
                     if r is active and not others:
-                        raise
+                        primary_error = e   # An idle primary can be unloaded while another replica still serves.
                     rows.append({"model": r.model, "status": "error", "error": str(e)})
                     continue
                 rows.append({"model": r.model, "status": "ok", **got})
                 for k in totals:
                     totals[k] += int(got.get(k) or 0)
+        if primary_error is not None and all(row["status"] == "error" for row in rows):
+            raise primary_error
         return {"status": "ok", **totals, "models": rows}
 
     def start_telemetry(self) -> None:
