@@ -33,6 +33,9 @@ void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1
 /// Workspace bytes required by `dspark_moe_group` (holds up to 256 grouped expert pairs).
 size_t dspark_moe_group_workspace_bytes();
 
+/// lab: LAB_DRAFT_COUNT: ++counts[ids[i]] for every id of [n] that is not negative
+void dspark_count(const int32_t* ids, int n, unsigned* counts, void* stream);
+
 /// Groups active routed expert pairs (`n_tokens * k <= 256`) by expert id on-device for `dspark_moe_gate_up_grouped`
 /// and `dspark_moe_down_grouped`, recording inactive pairs (per `live_rows` / `live_stride`) for zeroing.
 void dspark_moe_group(const int32_t* ids, int n_tokens, int k, const int32_t* live_rows, int live_stride,

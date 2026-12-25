@@ -49,6 +49,9 @@ void raise_number(uint32_t* word, const uint32_t* from, int add, void* stream);
 void count_differing(const void* a, const void* b, int n, unsigned long long* counts, void* stream);
 /// lab: sets bit r of *mask (64 bit, mapped) where row r < 64 of x (n floats a row) holds a value that is not finite.
 void mark_broken_rows(const float* x, int n_rows, int n, unsigned long long* mask, void* stream);
+struct WindowRowPtrs;
+/// lab: LAB_SIZES: to mapped host memory: [r] the squared length of row r of `rows` (n_tokens * k of them), [n_tokens * k + r] its weight, then the squared length of each row of `out`.
+void row_sizes(const WindowRowPtrs& rows, const float* w, int n_tokens, int k, int n, const float* out, float* host, void* stream);
 
 /// Replicates each token row src[t][0..n_embd) into all kHcMult streams dst[t][s][0..n_embd) (n_embd a multiple of 4).
 void broadcast_streams(const float* src, float* dst, int n_tokens, int n_embd, void* stream);

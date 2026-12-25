@@ -7,6 +7,21 @@
 
 namespace basalt::lab {
 
+inline long windows_begun = 0;   // decode windows since the start (Session::step_impl)
+
+/// LAB_SENS=S:KEEP: how much does each group of S layers matter? In every window another group (the last turn: none) keeps only the KEEP heaviest experts of a token. LAB_SENS_LOG=file: position, rows and turn of every window.
+struct Sens {
+    int size = 0, keep = 1;
+    static const Sens& get() {
+        static const Sens s = [] {
+            Sens o;
+            if (const char* v = std::getenv("LAB_SENS")) std::sscanf(v, "%d:%d", &o.size, &o.keep);
+            return o;
+        }();
+        return s;
+    }
+};
+
 enum Part { kIds, kLaunch, kCpu, kReadWait, kReadCpu, kRest, kParts };
 
 struct Clock {
@@ -18,7 +33,8 @@ struct Clock {
     long quick = 0;   // LAB_AUTO: windows under the quick rules
     double ms[kParts] = {}, layer_reads[4] = {};
     long windows = 0, reads = 0, rows = 0, cpu_layers = 0, now_ = 0, late = 0;   // now_, late: the processor's experts in time and a layer late (LAB_LATE_RAM)
-    C::time_point began = C::now();
+    C::time_point began = C::now(), first;           // first: when the window's first layer began
+    double before = 0, after = 0;                    // ms from the window's start to there, and from its last layer to the picks (LAB_WLOG)
     static Clock& get() { static Clock c; return c; }
     /// Adds the time since `t` to a part and sets `t` to now.
     void lap(Part p, C::time_point& t) {
@@ -29,6 +45,7 @@ struct Clock {
         t = now;
     }
     void window(int n_rows) {   // the first layer of a window
+        if (wlog) first = C::now();
         if (!every) return;
         if (windows == every) {
             const auto now = C::now();

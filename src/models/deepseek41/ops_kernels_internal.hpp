@@ -369,6 +369,16 @@ public:
     void learn_wants(int tl, int T, const int32_t* ids, int k);   // lab
     void take_wants(int T);
     void lab_quiet(int il) const;
+    // lab: LAB_SIZES
+    struct SizeNote {
+        std::vector<int32_t> ids;
+        bool out = false;
+    };
+    static constexpr size_t kSizeFloats = 256;
+    std::vector<SizeNote> size_;
+    float *size_host_ = nullptr, *lab_zero_ = nullptr;
+    void size_note(int il, int T);
+    float* size_out(int il);
     int32_t want_[kLookupK] = {};   // the window's wishes, taken before a look ahead writes its own
     int n_want_ = 0;
     void take_choices(int T);   // lab: LAB_RULE=1: what the router chose, by place, computed or left out

@@ -278,7 +278,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         for (;;) {
             if (cares) set_care(care, r.pos);
             const auto t0 = std::chrono::steady_clock::now();
-            auto& lab = lab::Clock::get();   // LAB_WLOG: position, rows, rows with care, how many cards planned, ms; of them ids, launch, processor, drive, its experts, rest, the word table's rows; experts waited for, layers with the processor's experts
+            auto& lab = lab::Clock::get();   // LAB_WLOG: position, rows, rows with care, how many cards planned, ms; of them ids, launch, processor, drive, its experts, rest, the word table's rows; experts waited for, layers with the processor's experts; ms before the first layer, behind the last one
             double part[lab::kParts];
             std::copy(lab.part, lab.part + lab::kParts, part);
             const long reads = lab.n_reads_, cpus = lab.n_cpu_;
@@ -287,7 +287,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             if (lab.wlog != nullptr) {
                 std::fprintf(lab.wlog, "%lld %d %x %ld %.2f", (long long) (r.pos - reply_from_), r.n_tokens, cares ? care : 0u, lab.planned, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
                 for (int i = 0; i < lab::kParts; ++i) std::fprintf(lab.wlog, " %.2f", lab.part[i] - part[i]);
-                std::fprintf(lab.wlog, " %.2f %ld %ld\n", ((double) m_.engram_reader().snapshot().wait_us - table) / 1000, lab.n_reads_ - reads, lab.n_cpu_ - cpus);
+                std::fprintf(lab.wlog, " %.2f %ld %ld %.2f %.2f\n", ((double) m_.engram_reader().snapshot().wait_us - table) / 1000, lab.n_reads_ - reads, lab.n_cpu_ - cpus, lab.before, lab.after);
                 std::fflush(lab.wlog);
             }
             noted(r.n_tokens, r.pos, t0);

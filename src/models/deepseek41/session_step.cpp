@@ -362,6 +362,13 @@ void Session::sync_rewind(int64_t pos) {
 // `T` rows at pos..; with T > 1 every row's pick lands in next[T] and the rows stay until a later call drops those past it.
 bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out) {
     const size_t n = (size_t) g_.n_embd;
+    auto& lab = lab::Clock::get();
+    const auto lab_in = lab::Clock::C::now();
+    ++lab::windows_begun;
+    if (lab::Sens::get().size > 0) {   // lab
+        static std::FILE* const f = [] { const char* v = std::getenv("LAB_SENS_LOG"); return v != nullptr ? std::fopen(v, "w") : nullptr; }();
+        if (f != nullptr) std::fprintf(f, "%lld %d %ld\n", (long long) pos, T, lab::windows_begun), std::fflush(f);
+    }
     struct EndOnFirst {   // every entry point is served from the first card: the window ends where it began
         Session& s;
         ~EndOnFirst() { s.set_card(0); }
@@ -451,7 +458,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         if (lossy_) lossy_->set_published(plan);
         planned += plan;
     }
-    lab::Clock::get().planned = planned;
+    lab.planned = planned;
     far_ = planned == 2 && m_.far() != nullptr && T <= FarShared::kRows;   // lab: LAB_FAR
     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_far(far_ ? m_.far() : nullptr);
     if (far_ && !m_.far()->begin(0, T, stream_)) return fail("deepseek41: the other card's shared experts did not start");
@@ -613,6 +620,15 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (deferred_eng < en.layers.size() && !def_eng.ran && !run_deferred(&def_eng)) return fail(err);
         }
     }
+    const auto lab_out = lab::Clock::C::now();
+    struct LabEnds {   // LAB_WLOG: the step before its first and behind its last layer
+        lab::Clock& c;
+        lab::Clock::C::time_point in, out;
+        ~LabEnds() {
+            const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            if (c.wlog) c.before = ms(in, c.first), c.after = ms(out, lab::Clock::C::now());
+        }
+    } lab_ends{lab, lab_in, lab_out};
     if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
     if (!want_out && !next && !logits_out) {
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }

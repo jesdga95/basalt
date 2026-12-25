@@ -218,7 +218,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         lk.again[i] = false;
         lk.fetched[i] = false;
         lk.guest[i] = false;
-        lk.dropped[i] = e == -1 && route_tail_skip_ > 0;
+        lk.dropped[i] = e == -1 && (route_tail_skip_ > 0 || lab::Sens::get().size > 0);
         if (lk.dropped[i]) {
             lk.dev[i] = lk.peer[i] = lk.host[i] = nullptr;
             continue;

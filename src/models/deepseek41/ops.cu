@@ -204,6 +204,26 @@ void mark_broken_rows(const float* x, int n_rows, int n, unsigned long long* mas
     if (n_rows > 0) k_mark_broken_rows<<<std::min(n_rows, 64), 256, 0, (cudaStream_t) stream>>>(x, n, mask);
 }
 
+__global__ void k_row_sizes(WindowRowPtrs rows, const float* w, int N, int n, const float* out, float* host) {
+    const int r = blockIdx.x;
+    const float* const x = r < N ? rows.p[r] : out + (size_t) (r - N) * n;
+    __shared__ float s_sum[256];
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += 256) s += x[i] * x[i];
+    s_sum[threadIdx.x] = s;
+    for (int h = 128; h > 0; h >>= 1) {
+        __syncthreads();
+        if (threadIdx.x < h) s_sum[threadIdx.x] += s_sum[threadIdx.x + h];
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    host[r < N ? r : r + N] = s_sum[0];
+    if (r < N) host[N + r] = w[r];
+}
+void row_sizes(const WindowRowPtrs& rows, const float* w, int n_tokens, int k, int n, const float* out, float* host, void* stream) {
+    k_row_sizes<<<n_tokens * k + n_tokens, 256, 0, (cudaStream_t) stream>>>(rows, w, n_tokens * k, n, out, host);
+}
+
 __global__ void k_count_differing(const uint32_t* a, const uint32_t* b, int n, unsigned long long* counts) {
     unsigned long long d = 0;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) d += a[i] != b[i];

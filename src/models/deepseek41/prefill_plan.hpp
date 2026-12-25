@@ -209,8 +209,16 @@ inline uint64_t narrow_saving(const Dims& d, int chunk, int past) {
     return fixed_bytes(d, chunk) - fixed_bytes(d, past) - d.attn_bytes(chunk) + d.attn_bytes(past) + (per_token_bytes(d) - all) * (uint64_t) (chunk - past);
 }
 
+/// lab: whether long chunks stage their groups ahead at all (PrefillFfnImpl::reads_ahead): not with LAB_PROMPT_SKIP or LAB_TILES=2, whose queue of single experts takes their place
+inline bool stages_ahead() {
+    static const bool on = [] {
+        const char *s = std::getenv("LAB_PROMPT_SKIP"), *t = std::getenv("LAB_TILES");
+        return !(s != nullptr && std::atof(s) > 0.0) && !(t != nullptr && std::atoi(t) >= 2);
+    }();
+    return on;
+}
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products.
-inline uint64_t ahead_bytes(const Dims& d) { return (uint64_t) ahead_slots() * d.expert_blob_bytes * kStageExperts; }
+inline uint64_t ahead_bytes(const Dims& d) { return stages_ahead() ? (uint64_t) ahead_slots() * d.expert_blob_bytes * kStageExperts : 0; }
 
 struct Fit {
     int chunk = 0;       ///< tokens per chunk; 0 when even the least does not fit

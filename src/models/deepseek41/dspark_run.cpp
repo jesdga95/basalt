@@ -60,6 +60,11 @@ void DsparkDrafter::Impl::run_body() {
         hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, nullptr, normed, st);
         ra.n_expert = s.n_exp;
         router(normed, s.router, s.router_bias, kT, ra, rlogits, ids, rw, st);
+        if (wanted != nullptr) {   // lab: LAB_DRAFT_COUNT
+            kernels::f32_rows_dot(normed, s.router_all, all_logits, kT, kExperts, kN, st);
+            kernels::route_wants(all_logits, s.bias_all, kernels::ResidentTabs{}, kT, kExperts, kUsed, all_ids, st);
+            dspark_count(all_ids, kT * kUsed, wanted + l * kExperts, st);
+        }
         kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
         after(st, br_st, ev_br[0]);
         // the last stage's routed experts run for the rows the head reads only: its other rows feed nothing

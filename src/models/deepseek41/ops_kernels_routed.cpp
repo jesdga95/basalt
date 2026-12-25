@@ -27,10 +27,12 @@ static void lab_trace(int il, int rows, int k, int width, const int32_t* ids, co
     static const bool with_l = std::getenv("LAB_TRACE_L") != nullptr, with_x = std::getenv("LAB_TRACE_X") != nullptr || with_l;
     if (f == nullptr) return;
     if (with_l) width = logits != nullptr ? n_expert : 0, x = logits;
-    const int32_t head[4] = {il, rows, k, with_x ? width : 0};
+    static const std::string only = [] { const char* v = std::getenv("LAB_TRACE_XL"); std::string s = v != nullptr ? "," + std::string(v) + "," : std::string(); std::replace(s.begin(), s.end(), '+', ','); return s; }();   // LAB_TRACE_XL=3+10: the rows of these layers alone
+    const bool wide = with_x && (only.empty() || only.find("," + std::to_string(il) + ",") != std::string::npos);
+    const int32_t head[4] = {il, rows, k, wide ? width : 0};
     std::fwrite(head, sizeof head, 1, f);
     std::fwrite(ids, 4, (size_t) rows * k, f);
-    if (!with_x) return;
+    if (!wide) return;
     static std::vector<_Float16> h;
     h.resize((size_t) rows * width);
     for (size_t i = 0; i < h.size(); ++i) h[i] = (_Float16) x[i];
@@ -41,6 +43,35 @@ static bool finite_row(const float* x, int n) {
     bool ok = true;
     for (int i = 0; i < n; ++i) ok = ok && std::isfinite(x[i]);
     return ok;
+}
+
+// lab: LAB_SIZES=file: for every expert of a window {int32 layer, int32 expert, fp32 weight, fp32 squared length of its output, fp32 squared length of the layer's whole sum}: written when the layer comes round again
+// (the words of its last window have landed by then). For exact runs without the look ahead (LAB_GHOST=0): with it a layer that waits sums in two parts
+static std::FILE* size_file() {
+    static std::FILE* const f = [] { const char* v = std::getenv("LAB_SIZES"); return v != nullptr ? std::fopen(v, "wb") : nullptr; }();
+    return f;
+}
+void KernelOps::size_note(int il, int T) {
+    std::FILE* const f = size_file();
+    if (f == nullptr) return;
+    if (size_.empty()) {
+        size_.resize((size_t) g_.n_layers);
+        if (cudaHostAlloc((void**) &size_host_, (size_t) g_.n_layers * kSizeFloats * 4, cudaHostAllocMapped) != cudaSuccess) std::abort();
+    }
+    SizeNote& s = size_[(size_t) il];
+    const float* const h = size_host_ + (size_t) il * kSizeFloats;
+    const int K = g_.n_used, N = (int) s.ids.size();
+    for (int r = 0; s.out && r < N; ++r) {
+        const struct { int32_t il, e; float w, e2, out2; } rec{il, s.ids[(size_t) r], h[N + r], h[r], h[2 * N + r / K]};
+        if (rec.e >= 0) std::fwrite(&rec, sizeof rec, 1, f);
+    }
+    s.ids.assign(h_ids_, h_ids_ + T * K);
+    s.out = false;
+}
+float* KernelOps::size_out(int il) {
+    if (size_file() == nullptr || size_.empty() || size_[(size_t) il].ids.size() * 2 + 32 > kSizeFloats) return nullptr;
+    size_[(size_t) il].out = true;
+    return size_host_ + (size_t) il * kSizeFloats;
 }
 
 void KernelOps::nan_inputs(int il, int T, int planned) {
@@ -387,6 +418,12 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     lab.lap(lab::kIds, lap);
     take_choices(T);
     lab_trace(il, T, K, n, h_ids_, h_x_, g_.n_expert, sc_->h_logits);
+    if (const lab::Sens& q = lab::Sens::get(); q.size > 0) {   // lab: this window's group of layers keeps the heaviest experts only
+        const int groups = (g_.n_layers + q.size - 1) / q.size, turn = (int) (lab::windows_begun % (groups + 1));
+        for (int t = 0; turn < groups && il / q.size == turn && t < T; ++t)
+            for (int k = q.keep; k < K; ++k) h_ids_[t * K + k] = -1;
+    }
+    size_note(il, T);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
@@ -702,8 +739,13 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
     WindowRowPtrs rp{};
+    const float* zero = tier_->zero_row();
+    if (zero == nullptr && lab::Sens::get().size > 0) {   // lab: the exact mode has none
+        if (lab_zero_ == nullptr && (!alloc((void**) &lab_zero_, (size_t) n * 4) || cudaMemset(lab_zero_, 0, (size_t) n * 4) != cudaSuccess)) return oom(err);
+        zero = lab_zero_;
+    }
     for (int r = 0; r < T * K; ++r)
-        rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] || late[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+        rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] || late[uidx[r]] ? zero : d_rows_ + (size_t) r * n;
     if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
@@ -711,6 +753,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         kernels::wait_word(d_join_, jw.value, stream);
     }
     weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+    if (float* const h = size_out(il)) row_sizes(rp, w, T, K, n, out, h, stream);
     if (nan_on()) nan_card(il, T, lk, uidx, out, stream);
     if (!reading && !peer) next_head(tl, cpu || n_late > 0, st);
     // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.

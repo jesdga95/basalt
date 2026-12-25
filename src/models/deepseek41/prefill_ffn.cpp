@@ -482,7 +482,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         std::fwrite(hw.data(), 4, hw.size(), lab);
         std::fflush(lab);
     }
-    // lab: LAB_PTRACE_X names a file; for the layers in LAB_PTRACE_L (3,12,22,32,38) {layer, tokens, n_embd, 2} int32, the ids int32, their weights fp32 and the rows the experts read, fp32
+    // lab: LAB_PTRACE_X names a file; for the layers in LAB_PTRACE_L (3,12,22,32,38) {layer, tokens, n_embd, 2} int32, the ids int32, their weights fp32 and the rows the experts read, fp16
     static std::FILE* const labx = [] { const char* v = std::getenv("LAB_PTRACE_X"); return v != nullptr ? std::fopen(v, "wb") : nullptr; }();
     if (labx != nullptr) {
         static const std::string layers = [] { const char* v = std::getenv("LAB_PTRACE_L"); return "," + std::string(v != nullptr ? v : "3,12,22,32,38") + ","; }();
@@ -496,7 +496,9 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             std::fwrite(head, sizeof head, 1, labx);
             std::fwrite(h_ids_, 4, (size_t) T * K, labx);
             std::fwrite(hw.data(), 4, hw.size(), labx);
-            std::fwrite(hx.data(), 4, hx.size(), labx);
+            std::vector<_Float16> half(hx.size());
+            for (size_t i = 0; i < half.size(); ++i) half[i] = (_Float16) hx[i];
+            std::fwrite(half.data(), 2, half.size(), labx);
             std::fflush(labx);
         }
     }
