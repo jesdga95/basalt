@@ -1,9 +1,13 @@
 // tests/kernels/stq_pair1_parity.cpp - the STQ-Trellis (PAIR1) codec and rows: the shipped fixture tiles at every even
 // rate (Sushi's exl3_pair1_tiles.safetensors, decoded checksums), exhaustive codebook overflow-bound check across all
-// 21 rates, SIMD ISA parity (AVX2 / AVX2-VNNI / AVX-512 / NEON bit-exact with scalar),
-// the expert against a double-precision reference, and every token position of every group size.
+// 25 W16 and 11 W18 rates, SIMD ISA parity (AVX2 / AVX2-VNNI / AVX-512 / NEON bit-exact with scalar),
+// the expert against a double-precision reference, every token position of every group size, and no access outside the
+// buffers (guard pages).
+//
+//     build/stq_pair1_parity [--bench | --bench-w18]
 #include "exl3_reference.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "../platform/guard_pages.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -675,7 +679,7 @@ int parity(int n, int window = 16) {
     cpu_expert(f, cpu::Exl3Isa::scalar, blob.data(), x.data(), NT, 1, sc);
     auto same = [&](const std::string& what, const std::vector<float>& a, const float* b) {
         if (std::memcmp(a.data(), b, a.size() * sizeof(float)) != 0) {
-            std::printf("  n %d %s: DIFFER\n", n, what.c_str());
+            std::printf("  n %d w%d %s: DIFFER\n", n, window, what.c_str());
             ++failures;
         }
     };
@@ -709,7 +713,7 @@ int parity(int n, int window = 16) {
                                 (size_t) H * sizeof(float));
                 cpu_expert(f, isa, blob.data(), grp.data(), nt, 1, got);
                 if (std::memcmp(got.data() + (size_t) p * H, alone.data(), (size_t) H * sizeof(float)) != 0) {
-                    std::printf("  n %d %s token alone vs at %d of %d: DIFFER\n", n, name.c_str(), p, nt);
+                    std::printf("  n %d w%d %s token alone vs at %d of %d: DIFFER\n", n, window, name.c_str(), p, nt);
                     ++failures;
                 }
             }
@@ -722,7 +726,7 @@ int parity(int n, int window = 16) {
             cpu_expert(f, cpu::Exl3Isa::scalar, blob.data(), pool.data(), nt, 1, a);
             cpu_expert(f, isa, blob.data(), pool.data(), nt, 1, b);
             if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) {
-                std::printf("  n %d %s NT=%d: DIFFER\n", n, cpu::exl3_isa_name(isa), nt);
+                std::printf("  n %d w%d %s NT=%d: DIFFER\n", n, window, cpu::exl3_isa_name(isa), nt);
                 ++failures;
             }
         }
@@ -785,12 +789,6 @@ int type_pair_parity(int gu_type, int d_type, unsigned seed, const std::string& 
     std::printf("%-38s scalar vs double: rel %.3e worst %.3e %s, ISAs bit-exact %s\n", label.c_str(), e.rel, e.row,
                 ok ? "ok" : "FAIL", failures ? "FAIL" : "ok");
     return failures;
-}
-
-int parity_w18(int n) {
-    char b[48];
-    std::snprintf(b, sizeof b, "W18 n%d", n);
-    return type_pair_parity(pair_type_of(n, 18), pair_type_of(n, 18), 2000u + (unsigned) n, b);
 }
 
 int mixed_parity() {
@@ -921,10 +919,10 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench-w18") return bench_stq_w16_w18();
     int failures = fixture_checks() + fixture_w18_checks() + type_window_checks() + dequant_checks() +
                    sub24_dequant_checks() + dequant_w18_checks() + fmt_checks() + clamp_checks() +
-                   vnni_bit_exact_check() + simd_direct_check() + codebook_bound_check() + codebook_bound_w18_check() +
-                   mixed_parity();
+                   vnni_bit_exact_check() + simd_direct_check() + guard_check() + codebook_bound_check() +
+                   codebook_bound_w18_check() + mixed_parity();
     for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) failures += parity(n);
-    for (int n = cpu::kStqPairW18MinN; n <= cpu::kStqPairW18MaxN; n += 2) failures += parity_w18(n);
+    for (int n = cpu::kStqPairW18MinN; n <= cpu::kStqPairW18MaxN; n += 2) failures += parity(n, cpu::kStqPairW18Window);
     std::printf("stq_pair1_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }
