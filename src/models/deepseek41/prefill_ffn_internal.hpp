@@ -340,14 +340,29 @@ private:
     };
     std::vector<std::unique_ptr<Next>> next_;   // [ring piece]
     std::unique_ptr<core::LabQueueReads> next_reads_;
-    std::vector<int> need_, guess_;             // this layer's experts from the file in the products' order; the next layer's likeliest
+    struct Guess {
+        int layer, expert;
+    };
+    std::vector<int> need_;                     // this layer's experts from the file in the products' order
+    std::vector<Guess> guess_;                  // the next layers' likeliest, the nearest layer first
     size_t need_at_ = 0, guess_at_ = 0;
     int need_layer_ = -1;
     // LAB_PROMPT_VOTES: what the next layer's router says about this layer's rows
-    float *votes_dev_ = nullptr, *votes_ = nullptr;   // the sums on the card; mapped: [n_expert] and the number of the last ones written
-    uint32_t votes_seq_ = 0;
-    int votes_layer_ = -1;
-    void votes(int il, int T, const float* x, float* logits, float* gate32, void* stream) override;
+    static constexpr int kVotesFar = 4;
+    float *votes_dev_ = nullptr, *votes_ = nullptr;   // the sums on the card; mapped, a layer ahead each: [n_expert] and the number of the last ones written
+    uint32_t votes_seq_ = 0, votes_seqs_[kVotesFar] = {};
+    int votes_layer_ = -1;                      // whose votes the first part holds
+    int votes_layers_[kVotesFar] = {-1, -1, -1, -1};
+    // lab: LAB_VOTES_FAR=N (1 to 4): the freshest votes of each coming layer: a layer's rows say 86% of the surest half of the experts two layers on, 82% three, 78% four (the next: 94%), so the drive reads for several layers at once
+    struct Fresh {
+        int layer = -1, ahead = 0;
+        std::vector<float> v;
+    };
+    Fresh fresh_[8];                            // [layer % 8]
+    int votes_far() const override;
+    void votes(int il, int ahead, int T, const float* x, float* logits, float* gate32, void* stream) override;
+    void votes_take(int il);
+    void guess(int il);
     bool next_open();
     void next_routed(int il, const std::vector<std::vector<int32_t>>& by);
     void next_need(int il, const std::vector<int>& used);

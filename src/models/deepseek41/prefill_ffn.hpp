@@ -79,10 +79,12 @@ public:
         (void) pos0;
         (void) more;
     }
-    /// lab: LAB_PROMPT_VOTES=1: layer `layer`'s router looks at the rows of the layer before it (x: [T][n_embd]) and says which experts will probably matter there: the drive reads the
+    /// lab: how many layers ahead the routers are asked (LAB_VOTES_FAR, 1)
+    virtual int votes_far() const { return 1; }
+    /// lab: LAB_PROMPT_VOTES=1: layer `layer`'s router looks at the rows of a layer `ahead` before it (x: [T][n_embd]) and says which experts will probably matter there: the drive reads the
     /// missing ones among them while this layer is computed. A guess decides nothing: the layer's own router does. `logits`: scratch [T][n_expert], `gate32`: scratch for its gate.
-    virtual void votes(int layer, int n_tokens, const float* x, float* logits, float* gate32, void* stream) {
-        (void) layer, (void) n_tokens, (void) x, (void) logits, (void) gate32, (void) stream;
+    virtual void votes(int layer, int ahead, int n_tokens, const float* x, float* logits, float* gate32, void* stream) {
+        (void) layer, (void) ahead, (void) n_tokens, (void) x, (void) logits, (void) gate32, (void) stream;
     }
     /// The shared expert over T tokens.
     virtual bool shared(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;

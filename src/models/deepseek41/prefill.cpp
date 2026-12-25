@@ -991,7 +991,8 @@ private:
                 }
                 if (cd.ffn) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err, cd.rw)) return fail(err);
-                    if (Tf >= 256 && n % 32 == 0 && il + 1 < n_run && m_.card_of(il + 1) == card && !embd) cd.ffn->votes(il + 1, Tf, nx, cd.rlogits, cd.gate32, st);   // lab
+                    for (int far = 1; far <= cd.ffn->votes_far() && (Tf >= 256 || (cd.ffn->votes_far() > 1 && Tf >= 48)) && n % 32 == 0 && il + far < n_run && m_.card_of(il + far) == card && !embd; ++far)
+                        cd.ffn->votes(il + far, far, Tf, nx, cd.rlogits, cd.gate32, st);   // lab
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {
