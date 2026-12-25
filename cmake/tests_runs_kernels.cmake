@@ -646,7 +646,7 @@ endif()
 
 add_executable(elementwise_parity tests/kernels/elementwise_parity.cpp)
 target_include_directories(elementwise_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(elementwise_parity PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(elementwise_parity PRIVATE core kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME elementwise_parity COMMAND elementwise_parity --selftest)
 
 # the device layernorm of a row, and the fused rms_norm_rows + q8_1, against the host loop and the two calls they

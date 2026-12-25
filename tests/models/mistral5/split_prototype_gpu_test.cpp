@@ -58,12 +58,17 @@ bool verify_ring_order(const TransportRingObserver& obs, bool peer, std::string&
         why = "unexpected cudaStreamSynchronize inside slice loop: " + std::to_string(obs.slice_loop_stream_syncs);
         return false;
     }
-    for (const auto& ev : obs.events) {
-        if (ev.kind == TransportRingEventKind::kStreamSynchronize) {
-            why = "recorded kStreamSynchronize inside slice loop";
-            return false;
-        }
+    if (obs.drain_stream_syncs != 2) {
+        why = "expected 2 drain cudaStreamSynchronize calls, got " + std::to_string(obs.drain_stream_syncs);
+        return false;
     }
+    if (obs.total_stream_syncs != obs.slice_loop_stream_syncs + obs.drain_stream_syncs) {
+        why = "stream sync count mismatch: total=" + std::to_string(obs.total_stream_syncs) +
+              " loop=" + std::to_string(obs.slice_loop_stream_syncs) +
+              " drain=" + std::to_string(obs.drain_stream_syncs);
+        return false;
+    }
+    int last_consumed = -1;
     for (int s = 0; s < obs.slices_run; ++s) {
         const int slot = s % 2;
         const int src_copy = find_event(obs.events, TransportRingEventKind::kSourceCopy, s, slot);
@@ -99,6 +104,25 @@ bool verify_ring_order(const TransportRingObserver& obs, bool peer, std::string&
                 return false;
             }
         }
+        if (s == obs.slices_run - 1) last_consumed = consumed;
+    }
+    int loop_sync_events = 0;
+    int drain_sync_events = 0;
+    for (size_t i = 0; i < obs.events.size(); ++i) {
+        if (obs.events[i].kind != TransportRingEventKind::kStreamSynchronize) continue;
+        if ((int) i <= last_consumed || obs.events[i].slice >= 0) {
+            ++loop_sync_events;
+        } else {
+            ++drain_sync_events;
+        }
+    }
+    if (loop_sync_events != 0) {
+        why = "recorded kStreamSynchronize inside slice loop: " + std::to_string(loop_sync_events);
+        return false;
+    }
+    if (drain_sync_events != 2) {
+        why = "expected 2 kStreamSynchronize events during drain, got " + std::to_string(drain_sync_events);
+        return false;
     }
     return true;
 }
@@ -119,38 +143,55 @@ void test_transport_ring_probe(const std::vector<int>& devs) {
         }
     }
     const int row_cases[] = {16, 352};
-    const bool mode_cases[] = {false, true};
+    for (int rows : row_cases) {
+        const std::string tag = "transport_ring_probe mapped rows=" + std::to_string(rows) + " (" +
+                                std::to_string(src_dev) + "->" + std::to_string(dst_dev) + ")";
+        std::string err;
+        TransportRingObserver obs;
+        const bool ok = basalt::models::mistral5::split_prototype::transport_ring_probe(
+            src_dev, dst_dev, rows, kEmbd, false, err, &obs);
+        check(ok && err.empty(), tag + " runs cleanly" + (err.empty() ? "" : " (" + err + ")"));
+        check(obs.bitwise_match, tag + " bitwise parity vs synchronous reference");
+        std::string order_why;
+        const bool ordered = verify_ring_order(obs, false, order_why);
+        check(ordered, tag + " event ordering, zero slice-loop sync, and drain syncs" +
+                           (order_why.empty() ? "" : " (" + order_why + ")"));
+    }
 
-    for (bool peer : mode_cases) {
-        const int eff_dst = (peer && !peer_ok) ? src_dev : dst_dev;
-        if (peer && !peer_ok) {
-            std::printf("note transport_ring_probe peer mode: no verified cross-GPU P2P; exercising same-device %d->%d\n",
-                        src_dev, eff_dst);
-        }
+    if (peer_ok) {
         for (int rows : row_cases) {
-            const std::string tag = std::string("transport_ring_probe ") + (peer ? "peer" : "mapped") +
-                                    " rows=" + std::to_string(rows) + " (" + std::to_string(src_dev) + "->" +
-                                    std::to_string(eff_dst) + ")";
+            const std::string tag = "transport_ring_probe peer rows=" + std::to_string(rows) + " (" +
+                                    std::to_string(src_dev) + "->" + std::to_string(dst_dev) + ")";
             std::string err;
             TransportRingObserver obs;
             const bool ok = basalt::models::mistral5::split_prototype::transport_ring_probe(
-                src_dev, eff_dst, rows, kEmbd, peer, err, &obs);
+                src_dev, dst_dev, rows, kEmbd, true, err, &obs);
             check(ok && err.empty(), tag + " runs cleanly" + (err.empty() ? "" : " (" + err + ")"));
             check(obs.bitwise_match, tag + " bitwise parity vs synchronous reference");
             std::string order_why;
-            const bool ordered = verify_ring_order(obs, peer, order_why);
-            check(ordered, tag + " event ordering & zero slice-loop sync" +
+            const bool ordered = verify_ring_order(obs, true, order_why);
+            check(ordered, tag + " event ordering, zero slice-loop sync, and drain syncs" +
                                (order_why.empty() ? "" : " (" + order_why + ")"));
         }
+    } else {
+        for (int rows : row_cases) {
+            std::printf("skip transport_ring_probe peer parity rows=%d (%d->%d): unverified — no verified cross-GPU P2P pair\n",
+                        rows, src_dev, dst_dev);
+        }
+        std::string reject_err;
+        const bool rejected = !basalt::models::mistral5::split_prototype::transport_ring_probe(
+            src_dev, dst_dev, 16, kEmbd, true, reject_err);
+        check(rejected && !reject_err.empty(),
+              "transport_ring_probe rejects unverified cross-GPU peer mode");
     }
 
-    // Exercise the 6-argument public prototype signature directly.
+    // Exercise the 6-argument public prototype signature directly (cross-GPU mapped).
     std::string err;
-    const int sig_dst = peer_ok ? dst_dev : src_dev;
     const bool direct_ok = basalt::models::mistral5::split_prototype::transport_ring_probe(
-        src_dev, sig_dst, 16, kEmbd, true, err);
+        src_dev, dst_dev, 16, kEmbd, false, err);
     check(direct_ok && err.empty(),
-          std::string("transport_ring_probe 6-arg signature") + (err.empty() ? "" : " (" + err + ")"));
+          std::string("transport_ring_probe 6-arg signature (mapped ") + std::to_string(src_dev) + "->" +
+              std::to_string(dst_dev) + ")" + (err.empty() ? "" : " (" + err + ")"));
 }
 
 }  // namespace

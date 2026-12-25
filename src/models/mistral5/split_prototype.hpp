@@ -27,11 +27,14 @@ struct TransportRingEvent {
 
 struct TransportRingObserver {
     std::vector<TransportRingEvent> events;
+    int total_stream_syncs = 0;
     int slice_loop_stream_syncs = 0;
+    int drain_stream_syncs = 0;
     bool bitwise_match = false;
     int slices_run = 0;
 
     void record(TransportRingEventKind kind, int slice, int slot, int dev) {
+        if (kind == TransportRingEventKind::kStreamSynchronize) ++total_stream_syncs;
         events.push_back(TransportRingEvent{kind, slice, slot, dev});
     }
 };

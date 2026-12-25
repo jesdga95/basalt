@@ -16,6 +16,12 @@
 namespace basalt::models::mistral5::split_prototype {
 namespace {
 
+cudaError_t observed_stream_synchronize(cudaStream_t stream, int dev, int slice, int slot,
+                                        TransportRingObserver* observer) {
+    if (observer) observer->record(TransportRingEventKind::kStreamSynchronize, slice, slot, dev);
+    return cudaStreamSynchronize(stream);
+}
+
 struct RingResources {
     int src_dev = 0;
     int dst_dev = 0;
@@ -25,11 +31,22 @@ struct RingResources {
     float* d_in_all = nullptr;
     float* d_out_all = nullptr;
     float* d_ref_dst = nullptr;
+    TransportRingObserver* observer = nullptr;
+    bool src_drained = false;
+    bool dst_drained = false;
 
     ~RingResources() {
+        // Drain both source and destination streams before destroying any shared events or buffers.
+        if (src_stream && !src_drained) {
+            const core::OnDevice on(src_dev);
+            (void) observed_stream_synchronize(src_stream, src_dev, -1, -1, observer);
+        }
+        if (dst_stream && !dst_drained) {
+            const core::OnDevice on(dst_dev);
+            (void) observed_stream_synchronize(dst_stream, dst_dev, -1, -1, observer);
+        }
         {
             const core::OnDevice on(src_dev);
-            if (src_stream) (void) cudaStreamSynchronize(src_stream);
             for (int i = 0; i < 2; ++i) {
                 if (hop.ready[i]) (void) cudaEventDestroy(hop.ready[i]);
                 if (hop.src_dev[i]) (void) cudaFree(hop.src_dev[i]);
@@ -40,7 +57,6 @@ struct RingResources {
         }
         {
             const core::OnDevice on(dst_dev);
-            if (dst_stream) (void) cudaStreamSynchronize(dst_stream);
             for (int i = 0; i < 2; ++i) {
                 if (hop.consumed[i]) (void) cudaEventDestroy(hop.consumed[i]);
                 if (hop.dst_dev[i]) (void) cudaFree(hop.dst_dev[i]);
@@ -105,6 +121,7 @@ bool transport_ring_probe(int src_dev, int dst_dev, int rows, int n_embd, bool p
     res.hop.transport = peer ? SplitHopTransport::kPeer : SplitHopTransport::kAsyncMapped;
     res.hop.bytes = bytes;
     res.hop.slot = 0;
+    res.observer = observer;
 
     {
         const core::OnDevice on(src_dev);
@@ -141,6 +158,7 @@ bool transport_ring_probe(int src_dev, int dst_dev, int rows, int n_embd, bool p
         }
     }
 
+    const int syncs_before_loop = observer ? observer->total_stream_syncs : 0;
     // Slice loop: strictly asynchronous event-ordered 2-slot ring with zero cudaStreamSynchronize calls.
     for (int s = 0; s < kSlices; ++s) {
         const int slot = res.hop.slot & 1;
@@ -207,15 +225,26 @@ bool transport_ring_probe(int src_dev, int dst_dev, int rows, int n_embd, bool p
         res.hop.slot = (res.hop.slot + 1) & 1;
     }
 
+    const int syncs_after_loop = observer ? observer->total_stream_syncs : 0;
+
     // Drain streams after the slice loop.
     {
         const core::OnDevice on(src_dev);
-        if (!check_cuda(cudaStreamSynchronize(res.src_stream), "drain src_stream", err)) return false;
+        if (!check_cuda(observed_stream_synchronize(res.src_stream, src_dev, -1, -1, observer),
+                        "drain src_stream", err)) {
+            return false;
+        }
+        res.src_drained = true;
     }
     {
         const core::OnDevice on(dst_dev);
-        if (!check_cuda(cudaStreamSynchronize(res.dst_stream), "drain dst_stream", err)) return false;
+        if (!check_cuda(observed_stream_synchronize(res.dst_stream, dst_dev, -1, -1, observer),
+                        "drain dst_stream", err)) {
+            return false;
+        }
+        res.dst_drained = true;
     }
+    const int syncs_after_drain = observer ? observer->total_stream_syncs : 0;
 
     std::vector<float> h_got(total_elems, 0.0f);
     {
@@ -265,7 +294,8 @@ bool transport_ring_probe(int src_dev, int dst_dev, int rows, int n_embd, bool p
     const bool bitwise_match = std::memcmp(h_got.data(), h_ref.data(), total_bytes) == 0;
     if (observer) {
         observer->slices_run = kSlices;
-        observer->slice_loop_stream_syncs = 0;
+        observer->slice_loop_stream_syncs = syncs_after_loop - syncs_before_loop;
+        observer->drain_stream_syncs = syncs_after_drain - syncs_after_loop;
         observer->bitwise_match = bitwise_match;
     }
     if (!bitwise_match) {

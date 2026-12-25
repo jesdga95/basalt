@@ -12,6 +12,7 @@
 //      instead of decaying, so the sign is checked as a property and not assumed.
 //   3. `silu` IS COMPUTED IN DOUBLE then cast, because the Python reference's numpy does.  f32 `expf` differs in the
 //      last bits, and the test measures that rather than asserting it away.
+#include "basalt/core/card_link.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -60,21 +61,16 @@ int test_copy_peer_parity_and_bench(bool bench) {
     for (int a = 0; a < ndev && !peer_active; ++a) {
         for (int b = 0; b < ndev && !peer_active; ++b) {
             if (a == b) continue;
-            int can = 0;
-            if (cudaDeviceCanAccessPeer(&can, a, b) == cudaSuccess && can) {
-                if (cudaSetDevice(a) == cudaSuccess) {
-                    const cudaError_t pe = cudaDeviceEnablePeerAccess(b, 0);
-                    if (pe == cudaSuccess || pe == cudaErrorPeerAccessAlreadyEnabled) {
-                        if (pe == cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
-                        src_dev = a;
-                        dst_dev = b;
-                        peer_active = true;
-                    } else {
-                        (void) cudaGetLastError();
-                    }
-                }
+            if (basalt::core::can_access_peer(a, b)) {
+                src_dev = a;
+                dst_dev = b;
+                peer_active = true;
             }
         }
+    }
+    if (!peer_active) {
+        std::printf("  %-44s skip (unverified — no verified cross-GPU P2P pair; running same-device fallback %d->%d)\n",
+                    "copy_peer cross-GPU P2P", src_dev, dst_dev);
     }
 
     check(cudaSetDevice(src_dev), "copy_peer set src_dev");
@@ -127,7 +123,8 @@ int test_copy_peer_parity_and_bench(bool bench) {
             const double us = 1e3 * (double) ms / (double) reps;
             const double gbps = (double) bytes / (us * 1e3);
             std::printf("  copy_peer %dx%dx%d (%s %d->%d): %.2f us/call (%.1f GB/s)\n",
-                        rows, kStreams, kEmbd, peer_active ? "peer" : "device", src_dev, dst_dev, us, gbps);
+                        rows, kStreams, kEmbd, peer_active ? "verified peer" : "same-device fallback, P2P unverified",
+                        src_dev, dst_dev, us, gbps);
             check(cudaEventDestroy(e0), "copy_peer destroy e0");
             check(cudaEventDestroy(e1), "copy_peer destroy e1");
         }
@@ -141,8 +138,10 @@ int test_copy_peer_parity_and_bench(bool bench) {
     check(cudaSetDevice(src_dev), "copy_peer destroy stream dev");
     check(cudaStreamDestroy(stream), "copy_peer destroy stream");
     check(cudaSetDevice(prev_dev), "copy_peer restore dev");
-    std::printf("  %-44s %s (%d wrong)\n", "copy_peer parity",
-                wrong ? "*** FAIL ***" : "bitwise", wrong);
+    std::printf("  %-44s %s (%d wrong%s)\n",
+                peer_active ? "copy_peer parity (verified peer)" : "copy_peer parity (same-device fallback)",
+                wrong ? "*** FAIL ***" : "bitwise", wrong,
+                peer_active ? "" : "; cross-GPU P2P unverified");
     return wrong ? 1 : 0;
 }
 
