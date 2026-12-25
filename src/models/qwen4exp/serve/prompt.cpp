@@ -286,6 +286,10 @@ int Engine::init_prompt() {
                 int64_t n2 = 0, f2 = 0;
                 if (s < o.prefill_chunk && own_fits(s, d2, n2, f2)) { c = s; break; }
             }
+            // If no chunk leaves the headroom on both cards, take the smallest before the sync buffers are allocated:
+            // later retries shrink only the prompt buffers and can leave too little room for the rest of startup.
+            constexpr int64_t kSmallest = kStepChunks[std::size(kStepChunks) - 1];
+            if (c == 0 && tp.active && o.prefill_chunk > kSmallest) c = kSmallest;
             if (c > 0) {
                 basalt::log::warn("basalt serve", "a %lld-token chunk's prompt buffers need %lld MiB on CUDA%d, "
                                      "%lld MiB free: %lld-token chunks", (long long) o.prefill_chunk,

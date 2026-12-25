@@ -103,11 +103,15 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         answered = False                               # any content or tool event emitted (for block-structured dialects)
         call_start = None                              # first buffered call in this reply, across passes
         rejected = []                                  # earlier rejected calls and their logprobs, in wire order
+        fallback = []                                  # original text and logprobs until the retry answers
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
 
         def cut(evs):
             """The events with the answer text cut at a stop string, and the answer's own call markup held back."""
+            if fallback and any(ev.kind in ("tool_start", "tool_call") or (ev.kind == "content" and ev.text)
+                                for ev in evs):
+                fallback.clear()
             if stops is None:
                 return hold.push(evs)
             out = []
@@ -355,6 +359,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     if isinstance(ids, PromptText) and ids.n is not None and st.get("prompt_tokens") != ids.n:
                                         with self.status_lock:  # the engine has counted the prompt
                                             st.update(prompt_tokens=ids.n, max_tokens=max_new)
+                                    self._note_read_reused(st)
                                     last_print = self._progress(last_print, st=st)
                                     last_out = time.monotonic()
                                     yield "ping", None
@@ -649,28 +654,34 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                                             + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
                                                             parse_special=True)
                                 if room_left - len(extra) >= TOOL_RETRY_MIN_ROOM:
+                                    # Send the progress now. Keep the rejected tail as text until the retry replaces it.
                                     if rewrite:
-                                        discarded = [ev for channel, ev in rejected if channel == "event"]
-                                        rejected.clear()
-                                        retry_evs, dropped = [], "".join(ev.text or "" for ev in discarded + deferred_evs)
+                                        fallback, rejected = rejected, []
+                                        retry_evs, held_evs = [], deferred_evs
                                     else:
                                         retry_evs = deferred_evs + hold.split(dead[0])
-                                        dropped = hold.drop()
+                                        held_evs = [Event("content", hold.drop())]
+                                    held_chars = sum(len(ev.text or "") for channel, ev in fallback if channel == "event")
+                                    held_chars += sum(len(ev.text or "") for ev in held_evs)
                                     if lp_channels is not None:
                                         if retry_evs:
-                                            lp_channels.drop_tail(len(dropped))
+                                            held_lp = lp_channels.drop_tail(held_chars)
                                             for item in lp_channels.finish(retry_evs):
                                                 yield "logprobs", item
+                                        else:
+                                            held_lp = lp_channels.pending
+                                        fallback.extend(("logprobs", ("content", entry, None)) for entry in held_lp)
                                         lp_channels.pending.clear()
                                         lp_channels.frame.clear()
+                                    fallback.extend(("event", ev) for ev in held_evs)
                                     for ev in retry_evs:
                                         yield "event", ev
                                     deferred_evs = []
                                     hold.armed = False          # one retry: its own reply goes out as it is written
-                                    markup_retried = {"reason": kind, "chars": len(dropped), "names": names[:3]}
+                                    markup_retried = {"reason": kind, "chars": held_chars, "names": names[:3]}
                                     print(f"[server] the reply ended in tool-call markup that is no call ({kind}"
                                           + (f": {', '.join(names[:3])}" if names else "")
-                                          + f"; {len(dropped)} characters held back): writing the reply's end again"
+                                          + f"; {held_chars} characters held back): writing the reply's end again"
                                           " once", flush=True)
                                     eos_dropped = max(0, (n - n_pass0) - len(seg))
                                     # the note replaces any uncounted EOS with its leading turn marker
@@ -792,6 +803,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                 yield "logprobs", item
         for ev in last_evs:
             yield "event", ev
+        if fallback and finish in ("stop", "length"):
+            yield from fallback
         if stops is not None and stops.hit is None and stops.held:
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string
         # prompt_tokens: the engine's count, now known; a text prompt's length before the engine reads it is an estimate
