@@ -24,6 +24,9 @@ check that both pages still render.
   `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can
   include the matching schemas. Expanded references together may take up to 64 MiB per request.
   The grammar and reply parser use the full tool list.
+- A [video part](running.md#video) can set `timestamp_offset` to the clip's start time in seconds (finite,
+  nonnegative, default 0). With `"timestamp_offset": 450`, a group at 3 seconds is labelled 453 seconds in the
+  prompt. Sampling and cached video embeddings are unchanged.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.

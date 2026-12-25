@@ -57,6 +57,8 @@ def _schemas() -> dict:
             "type": {"type": "string"},
             "video_url": {"oneOf": [{"type": "string"},
                                     {"type": "object", "properties": {"url": {"type": "string"}}}]},
+            "timestamp_offset": {"type": "number", "minimum": 0, "default": 0,
+                                 "description": "Seconds added to this video's time labels in the prompt."},
             "file_data": {"type": "string"}, "file_url": {"type": "string"}}}]},
         "ChatMessage": {"type": "object", "properties": {
             "role": {"type": "string", "enum": ["system", "developer", "user", "assistant", "tool"]},
