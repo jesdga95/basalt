@@ -156,6 +156,17 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
                                                uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
                                                uint64_t adapter_bytes = 0);
 
+/// plan_single_card_placement for `--kv-resident auto`: every cell in VRAM, less what the check after it counts past that.
+SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
+                                        bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes);
+/// One conversation's device caches and fixed region at `context` positions.
+uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm = false);
+/// Whether an optional second staging buffer (counted in `need`) leaves room for the rest of the requested KV pool.
+bool staging_fits(uint64_t need, uint64_t free_b, const core::KvFloorPlan& plan, int64_t floor);
+int global_layers(const Geometry& g);
+/// Whether the prompt path's staging planes hold two decode staging slots at `context` positions.
+bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv);
+
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
@@ -341,6 +352,8 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+/// A cell of a window layer (`window`) or a global one under --kv `kv`.
+inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 /// Minimum per-plane PromptPath staging bytes to alias 2-slot host-VMM ping-pong (bumps `int8` from 512 to 544 B/token).
 inline size_t host_vmm_alias_bytes(const Geometry& g, int64_t context, KvType kv) {
     if (kv != KvType::I8 || context <= 0) return 0;
