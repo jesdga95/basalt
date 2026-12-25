@@ -296,6 +296,12 @@ static bool stage_ok(cudaError_t rc, std::string& err) {
     return false;
 }
 
+// Whether a chunk of T tokens stages its groups ahead of the routing. lab: not with LAB_TILES=2: a layer's experts then come through a queue that is always full (LAB_NEXT) and the kernels of iq1s_tiles.cu, 31 instead of
+// 36 s for 19,593 tokens in exact mode. And not above kMaxChunk (LAB_MAX_CHUNK): with 19,592 tokens in one chunk this path left broken values in the caches, one row in 15 of the reply was nan (Dec 25); with 16,384 it does not
+bool PrefillFfnImpl::reads_ahead(int T) const {
+    return prompt_skip() <= 0.0 && lab_tiles() < 2 && T <= prefillp::kMaxChunk && (int64_t) T * g_.n_used >= prefillp::kAheadPairs;
+}
+
 bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err, const float* w) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
@@ -321,7 +327,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         stop_prefetch();
         ahead_ = false;
         ahead_primed_ = true;
-        if (!has_stq_ && tier_ && prompt_skip() <= 0.0 && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
+        if (!has_stq_ && tier_ && reads_ahead(T)) {
             ahead_ = start_ahead();
             if (ahead_) {
                 const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
@@ -508,7 +514,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
         stop_prefetch();
         ahead_ = false;
-        if (tier_ && prompt_skip() <= 0.0 && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+        if (tier_ && reads_ahead(T)) ahead_ = start_ahead();
     }
     ahead_primed_ = false;
     const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;

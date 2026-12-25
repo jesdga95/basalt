@@ -202,6 +202,7 @@ private:
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
     bool stage_next(int il, std::string& err);
+    bool reads_ahead(int T) const;
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
 
     template <class P>
