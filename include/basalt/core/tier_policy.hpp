@@ -696,4 +696,16 @@ inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, 
     return best;
 }
 
+/// Peer VRAM budget for prompt-share tuning: protects `peer_reserve` (plus `prefill_keep`) and `acc_keep` before
+/// growing above `base_peer`. Candidates that stay at or below `base_peer` strictly free VRAM and never spend reserve.
+inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, uint64_t peer_reserve,
+                                       uint64_t acc_keep, uint64_t prefill_keep) {
+    const uint64_t avail = free_bytes + base_peer;
+    const uint64_t base_keep = acc_keep + prefill_keep;
+    const uint64_t grow_keep = peer_reserve + base_keep;
+    const uint64_t acc_budget = avail > base_keep ? avail - base_keep : 0;
+    const uint64_t grow_budget = avail > grow_keep ? avail - grow_keep : 0;
+    return std::min(acc_budget, std::max(base_peer, grow_budget));
+}
+
 }  // namespace basalt::core::policy

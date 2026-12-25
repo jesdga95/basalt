@@ -15,8 +15,9 @@ from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlin
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
 
-# what an earlier picture that cannot be read becomes in the prompt
+# what an earlier picture or video that cannot be read becomes in the prompt
 OMITTED_IMAGE = "[image omitted: it could not be read]"
+OMITTED_VIDEO = "[video omitted: it could not be read]"
 
 
 def continued_reply(messages, thinking: bool) -> tuple[list, str]:
@@ -90,9 +91,16 @@ class ServicePrompt:
                 return kwargs, self.render_text(probe, None, kwargs)[0]
             except ValueError:
                 return kwargs, None
+
+        rejected = []
         levels: dict[str, str] = {}                  # rendered prompt -> the dialect's own tier name (highest first)
         for tier in EFFORT_TIERS:
             kwargs, rendered = request(tier)
+            native_kwargs = self.dialect.template_kwargs({"enable_thinking": True, "reasoning_effort": tier})
+            try:
+                self.template.render(probe, None, **native_kwargs)
+            except ValueError:
+                rejected.append(tier)
             if rendered is not None and kwargs.get("enable_thinking") is not False:
                 eff = kwargs.get("reasoning_effort")
                 native = self.dialect.effort_level(eff) if eff not in (None, "") else tier
@@ -106,7 +114,7 @@ class ServicePrompt:
         if none_same and default == "none":
             default = levels[request("none")[1]]
         result = ([*levels.values(), *([] if none_same else ["none"])], default)
-        self._effort_probe = (key, result)
+        self._effort_probe = (key, result, tuple(reversed(rejected)))
         return result
 
     def supported_efforts(self) -> list[str]:
@@ -119,6 +127,15 @@ class ServicePrompt:
         """The `reasoning` object of this model's row in /v1/models."""
         supported, default = self.effort_tiers()
         return {"supported_efforts": supported, "default_effort": default}
+
+    def effort_caps(self) -> dict:
+        """The reasoning-effort fields from llama.cpp's /props `chat_template_caps`."""
+        if not self.dialect.caps["supports_reasoning_effort"]:
+            return {"reasoning_effort_levels": [], "reasoning_effort_rejected": []}
+        supported = self.supported_efforts()
+        levels = [tier for tier in reversed(supported) if tier != "none"]
+        return {"reasoning_effort_levels": levels,
+                "reasoning_effort_rejected": list(self._effort_probe[2]) if levels else []}
 
     def render_prompt(self, messages, tools, kwargs) -> str:
         """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
@@ -344,7 +361,7 @@ class ServicePrompt:
             try:
                 results, ms = self._encode_media(media, images, videos, image_access)
             except ValueError as e:                     # a refused image or video: the client gets the 400
-                kept = self._without_unreadable(messages, image_access) if retry and images else None
+                kept = self._without_unreadable(messages, image_access) if retry else None
                 if kept is None:
                     print(f"[server] error: {e.log_line if isinstance(e, ImageRefused) else e}", flush=True)
                     raise
@@ -495,15 +512,15 @@ class ServicePrompt:
         return now
 
     def _without_unreadable(self, messages, image_access) -> list | None:
-        """The conversation with each earlier picture that cannot be read on its own replaced by a note; None when
-        there is none. Clients resend the whole conversation every turn, so one picture that no longer reads (a file
-        gone, a link expired, a format another server took) would fail every later request. Pictures from the last
-        user message on, when the model has not replied after them, are the turn being asked and keep the refusal, as
-        does a source the server's policy refuses in any turn. The note is the same every turn, so a reused prompt
-        prefix stays valid."""
+        """The conversation with each earlier picture or video that cannot be read on its own replaced by a note; None
+        when there is none. Clients resend the whole conversation every turn, so one that does not read (a file gone, a
+        link expired, a format another server took, a video past the encoder's limits) would fail every later request.
+        Those from the last user message on, when the model has not replied after them, are the turn being asked and keep
+        the refusal, as does a source the server's policy refuses in any turn. The note is the same every turn, so a
+        reused prompt prefix stays valid."""
         replied = max((i for i, m in enumerate(messages[:-1]) if m.get("role") == "assistant"), default=-1)
         asked = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
-        refusal_of: dict[str, ValueError | None] = {}
+        refusal_of: dict[tuple, ValueError | None] = {}
         out, left_out = list(messages), False
         for i, m in enumerate(messages[:max(asked, replied + 1)]):
             content = m.get("content")
@@ -511,27 +528,30 @@ class ServicePrompt:
                 continue
             parts = list(content)
             for n, item in enumerate(parts):
-                if not isinstance(item, dict) or item.get("type") != "image":
+                if not isinstance(item, dict) or item.get("type") not in ("image", "video"):
                     continue
-                source = item["source"]
-                if source not in refusal_of:
-                    refusal_of[source] = self._unreadable(item, image_access)
-                e = refusal_of[source]
+                key = tuple(sorted(item.items()))         # a video's sampling is part of what is read
+                if key not in refusal_of:
+                    refusal_of[key] = self._unreadable(item, image_access)
+                e = refusal_of[key]
                 if e is None:
                     continue
                 if str(e).startswith(POLICY):
                     return None
                 why = e.log_line if isinstance(e, ImageRefused) else e
-                print(f"[server] warning: an earlier {m.get('role')} picture was left out of the prompt: {why}", flush=True)
-                parts[n] = {"type": "text", "text": OMITTED_IMAGE}
+                what, note = ("picture", OMITTED_IMAGE) if item["type"] == "image" else ("video", OMITTED_VIDEO)
+                print(f"[server] warning: an earlier {m.get('role')} {what} was left out of the prompt: {why}", flush=True)
+                parts[n] = {"type": "text", "text": note}
                 out[i] = {**m, "content": parts}
                 left_out = True
         return out if left_out else None
 
     def _unreadable(self, item, image_access) -> ValueError | None:
-        """The refusal one picture gets when read and encoded alone; None when it reads (its rows are then cached)."""
+        """The refusal one picture or video gets when read and encoded alone; None when it reads (its rows are then
+        cached)."""
+        images, videos = ([item["source"]], []) if item["type"] == "image" else ([], [item])
         try:
-            self._encode_media([item], [item["source"]], [], image_access)
+            self._encode_media([item], images, videos, image_access)
         except ValueError as e:
             return e
         finally:

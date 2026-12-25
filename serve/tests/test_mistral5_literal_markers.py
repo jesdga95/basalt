@@ -9,7 +9,7 @@ from serve.tests.test_mistral5_calls import TOOLS, Base
 
 
 def parse(text, chunk):
-    p = Mistral5Parser(tools=TOOLS)
+    p = Mistral5Parser(tools=[{"name": n} for n in ("f", "g", "send_message")])
     evs = []
     for i in range(0, len(text), chunk):
         evs += p.feed(text[i:i + chunk])
@@ -42,7 +42,7 @@ class LiteralMarkers(unittest.TestCase):
 
     def test_a_marker_split_across_chunks_inside_a_string(self):
         text = CALL + "f" + ARGS + '{"a": "x[TOOL_C'
-        p = Mistral5Parser(tools=TOOLS)
+        p = Mistral5Parser(tools=[{"name": "f"}])
         evs = p.feed(text) + p.feed('ALLS]y"}') + p.finish()
         self.assertEqual(calls(evs), [("f", {"a": "x[TOOL_CALLS]y"})])
 
@@ -67,6 +67,18 @@ class LiteralMarkers(unittest.TestCase):
         evs = parse(text, 3)
         self.assertEqual(calls(evs), [("g", {})])
         self.assertIn(CALL + "f" + ARGS + '{"a": 1', "".join(e.text for e in evs if e.kind == "content"))
+
+    def test_unoffered_name_or_duplicate_key_stays_text(self):
+        # An object with a name no tool offered, or a key repeated at any depth, is not a call: keep the span as text.
+        # A key repeated with the same value, or spelled with an escape, is a duplicate too.
+        for tail in ("ghost[ARGS]{}", 'f[ARGS]{"k":1,"k":2}', 'f[ARGS]{"k":1,"k":1}',
+                     r'f[ARGS]{"k":1,"\u006b":1}', 'g[ARGS]{"x":[{"k":1,"k":2}]}',
+                     'g[ARGS]{"x":{"y":{"k":1,"k":2}}}'):
+            evs = parse(CALL + tail, 1)
+            self.assertEqual([(e.kind, e.text) for e in evs], [("content", CALL + tail)], tail)
+        # Sibling objects may each carry the same key: one object holds it once, so the call stands.
+        self.assertEqual(calls(parse(CALL + 'g[ARGS]{"x":[{"k":1},{"k":2}]}', 1)),
+                         [("g", {"x": [{"k": 1}, {"k": 2}]})])
 
     def test_plain_calls_are_unchanged(self):
         text = "hello " + CALL + "f" + ARGS + '{"a": "b"}'
@@ -166,9 +178,11 @@ class RetryRejectedCall(Base):
         self.assertEqual(self.engine.turns, 2)
 
     def test_retry_preserves_progress_and_drops_all_rejected_calls(self):
-        malformed = CALL + "time[ARGS]bad"
+        malformed, unoffered, repeated = (CALL + c for c in ("time[ARGS]bad", "ghost[ARGS]{}", 'time[ARGS]{"k":1,"k":2}'))
         for note, calls in (("Here ", self.bad), ("", self.bad * 2), ("Checking. ", self.bad * 2),
-                            ("", self.bad + malformed), ("", malformed + self.bad), ("", self.bad + CALL + "time")):
+                            ("", self.bad + malformed), ("", malformed + self.bad), ("", self.bad + CALL + "time"),
+                            ("", self.bad + unoffered), ("", unoffered + self.bad),
+                            ("", self.bad + repeated), ("", repeated + self.bad)):
             for stream in (False, True):
                 with self.subTest(note=note, calls=calls, stream=stream):
                     self.serve(note + calls, self.good)
@@ -208,10 +222,12 @@ class RetryRejectedCall(Base):
         self.assertEqual(self.engine.turns, 2)
 
     def test_plain_malformed_calls_do_not_trigger_a_retry(self):
-        reply = CALL + "time[ARGS]bad" + CALL + "time[ARGS]also bad"
-        self.serve(reply, self.good)
-        self.assertEqual(self.streamed(self.body), ("", reply, [], "stop"))
-        self.assertEqual(self.engine.turns, 1)
+        for reply in (CALL + "time[ARGS]bad" + CALL + "time[ARGS]also bad",
+                      CALL + "ghost[ARGS]{}" + CALL + 'time[ARGS]{"k":1,"k":2}'):
+            with self.subTest(reply=reply):
+                self.serve(reply, self.good)
+                self.assertEqual(self.streamed(self.body), ("", reply, [], "stop"))
+                self.assertEqual(self.engine.turns, 1)
 
     def test_retry_keeps_the_requests_thinking_budget(self):
         self.serve(self.bad, "[THINK]" + "x" * 100 + "[/THINK]Too late.", self.good)

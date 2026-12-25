@@ -45,9 +45,9 @@ public:
     /// patches is averaged (fp32, vLLM's _pool_video_features) before the 2 x 2 shuffle: a cell is one row. `shuffled`
     /// (diagnostic, may be null): the adapter's input rows [cells][4 x width] (bf16 values) as well.
     bool run(const Rgb& a, const Rgb* b, int pool, std::vector<float>& rows, std::string& err, std::vector<float>* shuffled = nullptr);
-    /// A video's sampled frames (`n` frames of w x h, RGB, in time order) a two-frame group at a time, each pair resized
-    /// with Pillow's LANCZOS to the video plan (plan_video; an odd last frame paired with itself) and pooled by the
-    /// geometry's video_pool: `group(rows, n)` takes each group's rows (false: stop). `per_group` the rows of a group.
+    /// A video's sampled frames (`n` frames of w x h, the video plan's size, RGB, in time order) a two-frame group at a
+    /// time (an odd last frame paired with itself), pooled by the geometry's video_pool: `group(rows, n)` takes each
+    /// group's rows (false: stop). `per_group` the rows of a group.
     bool encode_frames(const std::vector<uint8_t>& frames, int n, int w, int h,
                        const std::function<bool(const std::vector<float>&, int)>& group, int& per_group, std::string& err);
     /// The region goes back to the driver and its room to the lender.

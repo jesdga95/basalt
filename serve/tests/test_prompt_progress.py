@@ -333,6 +333,8 @@ class EngineLines(unittest.TestCase):
             "DONE 1 800 90 1 stop 0 0 550 0 0 0 0 0 250 0 0 70", "BADM 0 0",
         ):
             eng.lines.put(line)
+        prefix_reads = []
+        eng._prefix_read = lambda held, at: prefix_reads.append(at)
         eng._shorter_waiting = lambda *args: True
         req = {"stream": True, "return_progress": True}
         chunks = list(openai_chunks(svc, req, [84] * 800, False, [], 4, threading.Event(), include_usage=True))
@@ -340,6 +342,7 @@ class EngineLines(unittest.TestCase):
         self.assertEqual([(p["cache"], p["processed"], p["time_ms"]) for p in progress],
                          [(100, 500, 100), (100, 650, 155), (100, 650, 185), (100, 800, 240)])
         self.assertEqual(chunks[-1]["usage"]["prompt_tokens_details"]["cached_tokens"], 100)
+        self.assertIn(600, prefix_reads)  # the engine is back at 600 while the stream still shows 650
         self.assertEqual(eng.net_read, (205, 800))  # the 100 re-read tokens still count towards throughput
         eng._start_read()                           # a new request on the same thread starts from scratch
         eng._note_resume("RESUME 20")
