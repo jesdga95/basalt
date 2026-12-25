@@ -115,5 +115,27 @@ int main() {
         check(run(ev, res, 8, d, fills, e) && fills.empty() && ev == Evicted({{0, 9}}) && !regrow_refill_due(ev, 8),
               "an entry past the live count waits for a grow");
     }
+    {   // padding-only tail shrink: mapped_bytes == full_bytes < full_mapped_bytes leaves only the final slot
+        // evicted above `live`, so regrow_refill_due() is false while regrow_needed() stays true until the
+        // kReadPast tail granule is mapped again and the final slot is refilled.
+        constexpr int64_t kFullBytes = 96ll << 20, kFullMapped = 98ll << 20;
+        std::vector<int32_t> res = {0, kOut, 2, 3};
+        Evicted ev = {{1, 95}};
+        check(!regrow_refill_due(ev, 95), "padding-only tail eviction lies above live");
+        check(regrow_needed(kFullBytes, kFullMapped, ev, 95), "regrow_needed stays true while padding tail is unmapped");
+        check(!regrow_needed(kFullMapped, kFullMapped, ev, 95), "fully mapped with no live owed slot needs no regrow");
+        Device d;
+        RegrowFills fills;
+        std::string e;
+        check(regrow_needed(kFullMapped, kFullMapped, ev, 96) && regrow_refill_due(ev, 96),
+              "once the padding tail remaps, the final slot is owed");
+        check(run(ev, res, 96, d, fills, e) && res[1] == 95 && fills.size() == 1 && ev.empty(),
+              "regrow_refill restores the final slot after the padding tail remaps");
+        // Even with an empty eviction list, an unmapped tail/padding segment still needs regrow until full_mapped_bytes.
+        check(regrow_needed(kFullBytes, kFullMapped, ev, 95),
+              "regrow_needed stays true with empty evicted list while mapped_bytes < full_mapped_bytes");
+        check(!regrow_needed(kFullMapped, kFullMapped, ev, 96),
+              "regrow_needed clears once mapped_bytes reaches full_mapped_bytes with empty evicted list");
+    }
     return failures == 0 ? 0 : 1;
 }

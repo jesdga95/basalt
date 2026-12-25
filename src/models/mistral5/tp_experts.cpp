@@ -321,8 +321,8 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
         const bool hm = p.mtp_cache[r].valid() && p.mtp_cache[r].segmented();
         const bool hc = p.cache[r].valid() && p.cache[r].segmented();
         if (!hm && !hc) return;
-        const int64_t mm = hm ? p.mtp_cache[r].mapped_bytes() : 0, fm = hm ? p.mtp_cache[r].full_bytes() : 0;
-        const int64_t mc = hc ? p.cache[r].mapped_bytes() : 0, fc = hc ? p.cache[r].full_bytes() : 0;
+        const int64_t mm = hm ? p.mtp_cache[r].mapped_bytes() : 0, fm = hm ? p.mtp_cache[r].full_mapped_bytes() : 0;
+        const int64_t mc = hc ? p.cache[r].mapped_bytes() : 0, fc = hc ? p.cache[r].full_mapped_bytes() : 0;
         const int64_t lent = (fm - mm) + (fc - mc);
         if (lent <= 0) { p.shrunk[r] = false; return; }
         int64_t room = fr[r] > p.floor_bytes ? (int64_t) (fr[r] - p.floor_bytes) : 0;
@@ -381,8 +381,8 @@ uint64_t TpExpertStore::closed_wanted(uint64_t free0, uint64_t free1) const {
     uint64_t need = 0;
     for (int r = 0; r < 2; ++r) {
         int64_t gap = 0;
-        if (p.cache[r].valid() && p.cache[r].segmented()) gap += p.cache[r].full_bytes() - p.cache[r].mapped_bytes();
-        if (p.mtp_cache[r].valid() && p.mtp_cache[r].segmented()) gap += p.mtp_cache[r].full_bytes() - p.mtp_cache[r].mapped_bytes();
+        if (p.cache[r].valid() && p.cache[r].segmented()) gap += p.cache[r].full_mapped_bytes() - p.cache[r].mapped_bytes();
+        if (p.mtp_cache[r].valid() && p.mtp_cache[r].segmented()) gap += p.mtp_cache[r].full_mapped_bytes() - p.mtp_cache[r].mapped_bytes();
         if (gap > 0 && (uint64_t) gap + p.floor_bytes > fr[r])
             need = std::max(need, (uint64_t) gap + p.floor_bytes - fr[r]);
     }

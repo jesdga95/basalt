@@ -15,6 +15,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <atomic>
 #include <cstdint>
@@ -176,6 +177,8 @@ public:
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
+    /// Full bytes backed when every segment is mapped (the reserved range when segmented, else full_bytes).
+    int64_t full_mapped_bytes() const { return !segs_.empty() ? (int64_t) reserved_ : (base_ != nullptr ? full_bytes() : 0); }
     /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary): `slots()` becomes the
     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
     /// call failed.
@@ -190,8 +193,15 @@ public:
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.
     bool grow(int64_t want_bytes, std::string& err);
-    /// The number of leading slots that fit wholly inside the first `bytes` bytes.
+    /// The number of leading slots that fit wholly inside the first `bytes` bytes (including `kReadPast` for open_sized).
     int64_t slots_within(int64_t bytes) const;
+    /// Leading sized slots (cumulative ends `off[1..n]`) that retain `kReadPast` mapped bytes inside `bytes`.
+    static int64_t sized_slots_within(const std::vector<uint64_t>& off, int64_t bytes) {
+        if (bytes <= (int64_t) kReadPast || off.size() < 2) return 0;
+        const uint64_t limit = (uint64_t) bytes - kReadPast;
+        if (limit >= off.back()) return (int64_t) off.size() - 1;
+        return (int64_t) (std::upper_bound(off.begin() + 1, off.end(), limit) - (off.begin() + 1));
+    }
     /// The bytes the first `n` slots span.
     int64_t bytes_of(int64_t n) const { return slot_end(n < 0 ? 0 : n > slots_ ? slots_ : n); }
 

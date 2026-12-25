@@ -27,7 +27,8 @@ const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
     const int64_t nb = base_slots();
     if (slot < nb) return cache_.device_slot(phys_.empty() ? slot : phys_[(size_t) slot]);
     const int32_t i = (int32_t) (slot - nb);
-    return ext_.device_slot(direct_phys_.empty() ? i : direct_phys_[(size_t) i]);
+    return ext_.device_slot(!ext_phys_.empty() ? ext_phys_[(size_t) i]
+                          : (!direct_phys_.empty() ? direct_phys_[(size_t) i] : i));
 }
 
 void ExpertTier::apply(const Pending& p) {
@@ -620,7 +621,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     };
     if (homes_.main == 0 || (homes_too && (spare_[(size_t) layer] >= 0 || direct_vram_ssd_)))
         scan(base_lo_[(size_t) layer], live_n(layer));
-    if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
+    if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_live_n(layer));
     if (slot < 0 && !looks_.empty()) best = tick_;
     return slot;
 }

@@ -10,6 +10,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "expert_tier_loan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -844,6 +845,117 @@ int main() {
             }
             platform::close_fd(mfd);
         }
+    }
+
+    // 8. Segmented elastic ext_ partial lend: preserves base cache and hottest ext_ prefix, remaps & restores tail.
+    if (core::vmm::supported()) {
+        for (const bool keep_homes : {true, false}) {
+            auto sp = make_spec(0, keep_homes, keep_homes ? "ext-partial-homes" : "ext-partial-copies");
+            sp.lend_segment = core::vmm::granularity();
+            auto tier_p = std::make_unique<core::ExpertTier>(sp);
+            auto& tier = *tier_p;
+            if (!open_with_ext(tier, 0, keep_homes)) return 1;
+            const int64_t full_slots = tier.slots();
+            const int64_t full_ext = tier.ext_live_slots();
+            CHECK(full_ext == (int64_t) kLayers * (kTotalTarget - kBaseTarget));
+            CHECK(tier.partial_lend());
+            int hot_ext[2] = {-1, -1};
+            for (int e = kBaseTarget; e < kExperts && hot_ext[1] < 0; ++e) {
+                if (tier.locate(0, e).dev != nullptr) {
+                    if (hot_ext[0] < 0) hot_ext[0] = e;
+                    else hot_ext[1] = e;
+                }
+            }
+            CHECK(hot_ext[0] >= 0 && hot_ext[1] >= 0);
+            std::string err;
+            for (int l = 0; l < kLayers; ++l) {
+                const int32_t ids[2] = {hot_ext[0], hot_ext[1]};
+                core::ExpertTier::Lookup lk;
+                tier.begin_token();
+                CHECK(tier.lookup(l, ids, 2, lk, err));
+            }
+            tier.settle();
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            CHECK(core::device_memory(-1, free_b, total_b, why));
+            const uint64_t gran = core::vmm::granularity();
+            const uint64_t want_free = (free_b > tier.free_floor() ? free_b - tier.free_floor() : 0) + gran;
+            CHECK(tier.lend(want_free));
+            const int64_t after_ext = tier.ext_live_slots();
+            const int64_t after_slots = tier.slots();
+            CHECK(after_ext < full_ext && after_ext > 0);
+            CHECK(full_slots - after_slots == full_ext - after_ext);
+            for (int l = 0; l < kLayers; ++l) {
+                CHECK(tier.locate(l, hot_ext[0]).dev != nullptr);
+                CHECK(tier.locate(l, hot_ext[1]).dev != nullptr);
+            }
+            int n_mid = 0;
+            CHECK(verify_all_resident(tier, 0, data, blob, n_mid));
+            CHECK(n_mid == after_slots);
+            tier.grow_start();
+            CHECK(tier.grow_finish());
+            CHECK(tier.slots() == full_slots && tier.ext_live_slots() == full_ext);
+            int n_after = 0;
+            CHECK(verify_all_resident(tier, 0, data, blob, n_after));
+            CHECK(n_after == full_slots);
+            CHECK(core::device_memory(-1, free_b, total_b, why));
+            const uint64_t want2 = (free_b > tier.free_floor() ? free_b - tier.free_floor() : 0) + gran;
+            CHECK(tier.lend(want2));
+            CHECK(tier.ext_live_slots() < full_ext);
+            CHECK(tier.closed_wanted(0) > tier.free_floor());
+            CHECK(tier.reclaim(err, /*restore=*/true));
+            CHECK(tier.slots() == full_slots && tier.ext_live_slots() == full_ext);
+            int n_rec = 0;
+            CHECK(verify_all_resident(tier, 0, data, blob, n_rec));
+            CHECK(n_rec == full_slots);
+            if (keep_homes) {
+                CHECK(core::device_memory(-1, free_b, total_b, why));
+                const uint64_t too_much = (free_b > tier.free_floor() ? free_b - tier.free_floor() : 0) + (64ull << 20);
+                CHECK(!tier.lend(too_much));
+                CHECK(tier.slots() == full_slots && tier.ext_live_slots() == full_ext);
+            }
+        }
+    }
+
+    // 9. Mixed-size relocation while an extension tail is partially lent.
+    if (core::vmm::supported()) {
+        const std::string path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_mc_ext_lent_reloc.bin";
+        CHECK(check_ext_mixed_relocation(path, h_rows, Lcg{0x9e3779b97f4a7c15ull}));
+    }
+
+    // 10. Nested lend_bytes() / mapped_base() / reclaim_to() contract with live VMM-segmented ext_ (homes and copies).
+    if (core::vmm::supported()) {
+        const uint64_t gran = core::vmm::granularity();
+        constexpr int kBase10 = 24;   // 96 base slots (~10.1 MiB) + 64 ext slots (~6.8 MiB) -> multiple 2 MiB granules each
+        for (const bool keep_homes : {true, false}) {
+            auto sp = make_spec(0, keep_homes, keep_homes ? "ext-nested-homes" : "ext-nested-copies");
+            sp.lend_segment = gran;
+            auto tier_p = std::make_unique<core::ExpertTier>(sp);
+            auto& tier = *tier_p;
+            uint64_t free_b = 0, total_b = 0;
+            std::string why, oerr;
+            CHECK(core::device_memory(-1, free_b, total_b, why));
+            const uint64_t base_room = (uint64_t) kBase10 * one_each + one_each / 2;
+            core::ExpertTier::Reserve res;
+            if (keep_homes) res.homes = free_b - base_room;
+            else res.copies = free_b - base_room;
+            core::LoadPlan plan;
+            core::Loader ld;
+            const bool ok = tier.open(res, h_rows, plan, oerr) && ld.run(plan, oerr) && tier.attach(oerr);
+            CHECK(ok);
+            if (ok) {
+                const uint64_t ext_bytes =
+                    ((uint64_t) tier.ext_live_slots() * aligned + core::ExpertCache::kReadPast + gran - 1) / gran * gran;
+                auto check_res = [&](int64_t want) { int n = 0; return verify_all_resident(tier, 0, data, blob, n) && n == want; };
+                CHECK(check_ext_nested_loan(tier, gran, ext_bytes, keep_homes, check_res));
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+                CHECK(check_ext_cow_constrained_regrow(tier, gran, &fail_bulk_sync, check_res));
+#else
+                CHECK(check_ext_cow_constrained_regrow(tier, gran, nullptr, check_res));
+#endif
+            }
+        }
+        CHECK(check_ext_read_past_guard(std::string(BASALT_TEST_TMPDIR) + "/expert_tier_seg_aligned.bin"));
     }
 
     cudaFreeHost(h_rows);
