@@ -149,6 +149,19 @@ int main() {
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
+    {
+        Dims flash = d;
+        flash.n_expert = 384;
+        CHECK(stage_rows(6, 8192, 384) == 12288);
+        CHECK(stage_rows(6, 4096, 384) == kStageRows);
+        CHECK(stage_rows(6, 16384, 384) == kStageRows);
+        CHECK(stage_rows(6, 8192, 256) == kStageRows);
+        CHECK(fixed_bytes(flash, 8192) + (100ull << 20) < fixed_bytes(flash, 4096));
+        CHECK(workspace_bytes(flash, 4096) < workspace_bytes(flash, 8192));
+        const auto budget = workspace_bytes(flash, 8192) + kMargin;
+        CHECK(plan_chunk(flash, budget, kMargin, 32000).chunk == 8192);
+        CHECK(plan_chunk(flash, budget - 1, kMargin, 32000).chunk == 4096);
+    }
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
     // plenty of memory: the full chunk
     Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);

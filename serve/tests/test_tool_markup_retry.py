@@ -222,6 +222,14 @@ class Retry(unittest.TestCase):
         self.assertIn("unread_tool_markup", done)
         self.assertIn(done["unread_tool_markup"]["reason"], ("fence", "unreadable"))
 
+    def test_empty_retry_restores_dsml_as_text_once(self):
+        for stream, prefix, closer in itertools.product((False, True), ("", "Checking."), ("", "</tool_call>")):
+            with self.subTest(stream=stream, prefix=prefix, closer=closer):
+                reply = prefix + DSML_BLOCK + closer
+                engine, text, calls, done, _ = self.run_reply([reply, ""], stream_tools=stream)
+                self.assertEqual(len(engine.prompts), 2)
+                self.assertEqual((text, calls, done["finish"]), (reply, [], "stop"))
+
     def test_qwen4_dsml_after_prose_or_newline_is_retried_with_or_without_closer(self):
         from serve.models.qwen4 import MARK, Qwen4
 
