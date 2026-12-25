@@ -330,6 +330,7 @@ int main() {
         CHECK(a.cards[0].free == 16384 * kMiB && a.cards[0].reclaimed == 8192 * kMiB);
         const std::string j = memory_json(planner, a);
         CHECK(has(j, "\"verdict\":\"fits\""));
+        CHECK(j.find("offload_cards") == std::string::npos);   // no offload flags: the default plan carries no offload data
         CHECK(has(j, "\"free\":17179869184,\"total\":17179869184,\"reclaimed\":8589934592,"));
         CHECK(has(j, "\"largest_context\":{\"fp16\":{\"starts\":114688,\"fits\":81920},\"fp8\":{\"starts\":229376,\"fits\":163840}}"));
         CardRoom r{0, 0, 15000 * kMiB, 16384 * kMiB};

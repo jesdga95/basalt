@@ -169,7 +169,7 @@ int main() {
         v_ask.req.vision = false;
         basalt::models::mistral5::plan_memory(v_ask, plain);
         if (!fits.why.empty() || fits.offload_cards.size() != 1 || fits.offload_cards[0].role != "vision" ||
-            fits.offload_cards[0].used() != 4 * GiB || fits.host.pinned != plain.host.pinned)
+            fits.offload_cards[0].used() != 4 * GiB || fits.host.pinned != plain.host.pinned || !plain.offload_cards.empty())
             std::fprintf(stderr, "vision offload plan: why=%s cards=%zu pinned=%llu vs %llu\n", fits.why.c_str(),
                          fits.offload_cards.size(), (unsigned long long) fits.host.pinned,
                          (unsigned long long) plain.host.pinned),
