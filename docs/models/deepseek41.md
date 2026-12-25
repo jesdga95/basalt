@@ -88,7 +88,8 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
   rows, and a chunk's Engram reads. A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
   is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest, so the RAM tier,
   the homes and the copies are planned exactly as with `--vision off`. The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
-  pinned pages (`RAM floor X GiB of N GiB free`). In a split each card's tier reads the free RAM less what the tiers
+  pinned pages (`RAM floor X GiB of N GiB free`). The tier reserves the VRAM mapping of its pinned pages on every card
+  before it places its slots. In a split each card's tier reads the free RAM less what the tiers
   before it planned, so the two share one machine's RAM: the second sizes itself against what is left, and what still
   falls short goes to the file. N places short puts N experts of every layer in the file, with a warning naming
   the RAM to free.

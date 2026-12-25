@@ -148,6 +148,16 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
     const uint64_t asked_free = (uint64_t) s_.vram_reserve_mib << 20;
     const uint64_t vram_floor = unified ? std::max(asked_free, eff_ram_reserve) : asked_free;
+    uint64_t pin_map_reserve = 0;
+    {
+        platform::HostMemory hm0;
+        if (s_.diag_tier_ram != 0 && platform::host_available_memory(hm0)) {
+            uint64_t room = core::ram_tier_room(hm0, ram_reserve, true, plan_extra);
+            if (s_.resident_budget > 0) room = std::min(room, s_.resident_budget);
+            pin_map_reserve = core::pin_mapping_bytes(std::min(room, compact_ram_total));
+        }
+    }
+    auto main_room = [&](uint64_t room) { return room > pin_map_reserve ? room - pin_map_reserve : 0; };
     auto copies_in = [&](uint64_t room) {
         int n = slots_in(room, reserve.copies + vram_floor);
         if (any_per_expert)
@@ -171,8 +181,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const auto floor_credit = [&](uint64_t beside) {
         return core::policy::kv_floor_credit(s_.kv_floor_bytes, s_.kv_floor_one_conv, reserve.caches, beside, reserve.modules);
     };
-    int copies = copies_in(free_b + floor_credit(reserve.copies));
-    int main_homes = main_homes_in(free_b + floor_credit(reserve.homes));
+    int copies = copies_in(main_room(free_b + floor_credit(reserve.copies)));
+    int main_homes = main_homes_in(main_room(free_b + floor_credit(reserve.homes)));
     start_floor_ = free_floor_ = vram_floor;
     if (s_.expert_cache > 0) {
         cap_per_layer_ = s_.expert_cache / n_layers_;
@@ -192,8 +202,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     main_homes_ = main_homes;
     peer_compact_ = false;
     peer_init_room_.clear();
-    if (!peer_open(s_.gpus, err)) return false;
-    for (const auto& p : peers_) peer_init_room_.push_back(p->room());
+    if (!peer_open(s_.gpus, err, pin_map_reserve)) return false;
+    for (const auto& p : peers_) peer_init_room_.push_back(p->room() > pin_map_reserve ? p->room() - pin_map_reserve : 0);
     const int uniform_peer_slots = peers_.empty() ? 0 : split_.on() ? split_.total() : peer_placement().homes;
     std::vector<std::vector<uint64_t>> ranked_bytes;
     auto peer_compact_count = [&](const std::vector<int>& rank_offset) -> int {
