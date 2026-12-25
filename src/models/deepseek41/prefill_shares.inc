@@ -164,6 +164,7 @@
             d.max_tokens = cap_;
             d.max_rows = (int64_t) cap_ * g_.n_used;
             d.n_expert = g_.n_expert;
+            d.scratch_now = true;
             return d;
         };
         const auto try_open = [&](int c, int lexp, int lrows, int bufs) -> bool {
