@@ -24,8 +24,18 @@ same command; how each compares against BF16: [precision](../precision/qwen38-27
 
 The `qwen35` architecture (Qwen3.5, 3.6 and 3.8 dense): 64 layers, 3 gated delta-net layers to 1 gated attention layer, a dense
 SwiGLU FFN in each, interleaved M-RoPE for pictures. It runs on Basalt's shared dense stack (`src/dense`), which reads every
-width from the pack; the GDN and attention kernels are shared with Flash-Next. Qwen3.5-9B runs on it too: 32 layers, hidden
-size 4,096 and 32 GDN value heads, converted from an NVFP4 checkpoint with the same `--checkpoint` command.
+width from the pack; the GDN and attention kernels are shared with Flash-Next. The smaller Qwen3.5 models run on it too,
+converted from an NVFP4 checkpoint with the same `--checkpoint` command:
+
+| Model | Layers | Hidden size | GDN value heads | Output head |
+| --- | --- | --- | --- | --- |
+| Qwen3.5-9B | 32 | 4,096 | 32 | its own |
+| Qwen3.5-4B | 32 | 2,560 | 32 | tied |
+| Qwen3.5-2B | 24 | 2,048 | 16 | tied |
+| Qwen3.5-0.8B | 24 | 1,024 | 16 | tied |
+
+A tied head is the token embedding: the converter rounds it once and writes it as the pack's output head. The 4B, 2B and 0.8B
+run on text only: the image encoder does not take their vision towers. `--spec` goes up to 16 on all four.
 
 ## Memory
 
