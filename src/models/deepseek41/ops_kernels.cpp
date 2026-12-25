@@ -574,7 +574,8 @@ uint64_t DsModel::slot_buffer_bytes(int) const { return 2 * core::cuda_malloc_by
 
 core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     const prefillp::Dims d = prompt_dims();
-    const uint64_t mod_room = low_ram() ? kLowRamModuleRoom : d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
+    const uint64_t slots_room = low_ram() ? (uint64_t) (sessions() - 1) * kLowRamSlotRoom : 0;
+    const uint64_t mod_room = low_ram() ? kLowRamModuleRoom + slots_room : d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
     const uint64_t caches = context_bytes(card);
     core::ExpertTier::Reserve r;
     // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
@@ -582,7 +583,7 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
     r.copies = caches + mod_room;
     // low_ram: a short context's caches leave no slack for the banks a window's experts cross into
-    if (low_ram()) r.copies = std::max<uint64_t>(r.copies, 2ull * (prefillp::kLowRamScratch + core::ExpertTier::kPushMost) * d.expert_blob_bytes + kLowRamRoom);
+    if (low_ram()) r.copies = std::max<uint64_t>(r.copies, 2ull * (prefillp::kLowRamScratch + core::ExpertTier::kPushMost) * d.expert_blob_bytes + kLowRamRoom + slots_room);
     r.caches = caches;
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows
