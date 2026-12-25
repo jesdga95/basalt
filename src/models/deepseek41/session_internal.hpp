@@ -168,6 +168,11 @@ public:
     // session_pipe.cpp - lab: LAB_PIPE=1: a lone chat on both cards at once. While the second card runs its layers for a window, the first runs its own for the token the drafter expects next, and for
     // those behind it that it is sure of (LAB_PIPE_SURE, LAB_PIPE_ROWS); if the first of them is what the model says, half of the next window is done.
     int piped_rows() const override { return !pipe_wanted() ? 0 : pipe_ && pipe_->live && pipe_->n > 0 ? pipe_->n : 1; }
+    int own_window(const float* chance, int n) const override {   ///< a chat in a slot of the server: the rows whose first half is under way
+        (void) chance;
+        const int k = piped_rows();
+        return k > 0 ? std::min(k, n + 1) : 0;
+    }
     bool pipe_wanted() const;
     model::Result pipe_window(const model::DecodeRequest& r);
     void settle() {   ///< every way into a session but its windows and drafts: no half may be running
