@@ -7,7 +7,7 @@ import time
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
 from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
-from serve.prompt import PromptText, room_error
+from serve.prompt import ADAPTER_KEY, PromptText, room_error
 
 
 SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond prompt and answer
@@ -63,6 +63,7 @@ class EngineBatch:
         extra: list[int] = []         # the tokens an earlier run of this request generated: the held prompt, then these
         meet, epoch = [], []          # per slot: the tokens of the prompt it covers, and the slot's epoch when it said so
         turns = set()                 # a match of the latest turn belongs to this prompt and epoch only
+        adapter = (sampling or {}).get(ADAPTER_KEY) or ""
         handle = held["handle"]
 
         def attach(match: bool = True) -> None:       # the control lines are held: the prompt on this engine, and what its slots cover of it
@@ -73,7 +74,7 @@ class EngineBatch:
                 handle, meet, epoch, turns = held["handle"], [], [], set()
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
-                meet, turns = self._meet(handle, self.gen)
+                meet, turns = self._meet(handle, self.gen, adapter) if adapter else self._meet(handle, self.gen)
                 epoch = snap
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends

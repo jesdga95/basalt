@@ -666,6 +666,20 @@ class SessionAffinity(PickSlot):
         self.assertEqual(e.pick_slot(meet, 1250, "s"), 1)  # a different prompt with only the shared head
         self.assertEqual(e.pick_slot([1216, 0, 0], 1250, "s", turns=turns), 1)  # the slot changed
 
+    def test_another_adapters_slot_is_spared_and_not_continued(self):
+        """The engine tells a slot of another adapter as 0:<held>: no prefix to go on from, but a conversation to keep."""
+        e = self.engine(3)
+        sent = []
+        e._send = sent.append
+        e._drain_control = lambda *a, **kw: "PMATCH 7 0:9000 0:0 1216:1216"
+        meet, turns = e._meet(7, born=1, adapter="Qwen4%20pi")
+        self.assertEqual((meet, turns, e.slot_held), ([0, 0, 1216], set(), [9000, 0, 1216]))
+        self.assertEqual(e.pick_slot(meet, 9100, turns=turns), 2)
+        e._drain_control = lambda *a, **kw: "PMATCH 7 0:9000 0:0 0:1216"
+        meet, turns = e._meet(7, born=1)
+        self.assertEqual(e.pick_slot(meet, 9100, turns=turns), 1)        # the empty one
+        self.assertEqual(sent, ["PMATCH 7 adapter=Qwen4%20pi", "PMATCH 7"])
+
     def test_a_move_off_the_sessions_slot_is_logged(self):
         # #2885: a turn that parts from its own slot inside the slot's last reply, with no turn checkpoint there, goes
         # to an empty slot and reads everything again; the server log says so and why.
