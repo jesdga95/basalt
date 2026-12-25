@@ -331,6 +331,9 @@ public:
                     const uint64_t* before);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
+    /// Waits until more of the experts that the last lookup or fetch marked in `reading` have landed, and moves their marks
+    /// to `landed`. How many; 0 when none was left, -1 when one could not be read: the whole batch is over then.
+    int next_landed(bool* reading, bool* landed, int k, std::string& err);
     /// Run the reading experts on the CPU as each blob lands. `start`/`tok`/`row` are null for single-token decode.
     bool run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
                          float* rows, std::string& err);

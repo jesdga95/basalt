@@ -513,6 +513,11 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     return true;
 }
 
+int ExpertTier::next_landed(bool* reading, bool* landed, int k, std::string& err) {
+    const int n = reads_.next_landed(read_states_, read_index_, reading, landed, k);
+    return (n > 0 || await_reads(err)) ? n : -1;
+}
+
 bool ExpertTier::await_reads(std::string& err) {
     if (reads_.wait(err)) return true;
     if (direct_vram_ssd_) return false;   // staging slots have no RAM-tier mapping to invalidate
@@ -529,43 +534,16 @@ bool ExpertTier::await_reads(std::string& err) {
 
 bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok,
                                  const int* row, float* rows, std::string& err) {
-    bool dispatched[kMaxK] = {};
+    bool left[kMaxK];
+    std::copy(lk.reading, lk.reading + lk.k, left);
     Lookup sub = lk;
-    for (;;) {
-        const FileReads::ReadState* first_pending = nullptr;
-        bool any_ready = false;
-        for (int i = 0; i < lk.k; ++i) {
-            sub.reading[i] = false;
-            if (!lk.reading[i] || dispatched[i]) continue;
-            const auto& state = read_states_[read_index_[i]];
-            switch (state.load(std::memory_order_acquire)) {
-                case FileReads::State::Pending:
-                    if (!first_pending) first_pending = &state;
-                    break;
-                case FileReads::State::Ready:
-                    sub.reading[i] = true;
-                    any_ready = true;
-                    break;
-                case FileReads::State::Failed:
-                    (void) await_reads(err);
-                    return false;
-            }
-        }
-        if (!any_ready) {
-            if (!first_pending) break;
-            if (!reads_.wait_one(*first_pending, err)) {
-                (void) await_reads(err);
-                return false;
-            }
-            continue;
-        }
-        for (int i = 0; i < lk.k; ++i)
-            if (sub.reading[i]) dispatched[i] = true;
+    int n;
+    while ((n = next_landed(left, sub.reading, lk.k, err)) > 0) {
         if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true);
         else start_cpu(layer, x, sub, rows, /*reading=*/true);
         finish_cpu();
     }
-    return await_reads(err);
+    return n == 0;
 }
 
 int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes) const {
