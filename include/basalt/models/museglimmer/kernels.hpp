@@ -158,6 +158,7 @@ struct Attn {
     float* stq_inv = nullptr;            ///< StqDecodeScratch::act_inv (stride stq_T rows)
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
+    bool first_group = false;            ///< split attention: just KV head zero, keeping the full row strides
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
@@ -193,6 +194,14 @@ struct StageHostKv {
 void stage_host_kv(const StageHostKv& s, void* stream);
 size_t attn_scratch_floats(int rows, int n_head, int hd);
 void attn_decode(const Attn& a, int rows, void* stream);
+// A two-card split: pass the second of two INT8 KV heads (128 codes and 2 scales), its queries and gates.
+constexpr int kPeerHeads = 16, kPeerWidth = kPeerHeads * kHeadDim;
+constexpr int kPeerCellWords = 2 * (kHeadDim / 4 + 1);  ///< K and V together
+constexpr int kPeerPacketWords = 2 * kPeerWidth + (kPeerCellWords + 31) / 32 * 32;
+void seed_peer_heads(bool send, SegKv pool, int64_t first, int rows, unsigned* packet, void* stream);
+void hand_off_heads(const Attn& a, int rows, unsigned* packet, void* stream);
+void take_heads(SegKv pool, int rows, const int32_t* pos, float* q, float* gate, unsigned* packet, void* stream);
+
 
 /// The prompt attention: `rows` consecutive positions pos0.. of one conversation, each over the keys attn_decode gives it,
 /// read from the cache (the rows' own keys written by attn_prep first: a window layer's ring holds the window and the

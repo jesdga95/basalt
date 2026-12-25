@@ -149,7 +149,7 @@ std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool sol
 /// in VRAM, as park_idle_slot keeps it, noted for its idle spell (park_refused). True when the conversation left VRAM.
 /// Written from the session outside a window, the batch slots decode beside the write (write_beside); `failed`, when
 /// given, is set when one of those windows failed (the conversation has left VRAM then, too).
-bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
+bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     const auto t0 = Clock::now();
     std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : live;
@@ -265,8 +265,17 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     else if (written) std::snprintf(where, sizeof where, "to disk from the session");
     else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
     else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (no RAM or disk park)" : "dropped (below the token minimum)");
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    // A write can run windows beside it. Only charge the requester if its decode still spans this park.
+    if (requester >= 0 && (size_t) requester < bs.size()) {
+        BSlot& sl = bs[(size_t) requester];
+        if (sl.active && sl.decode_timing && sl.t0 <= t0) {
+            sl.decode_timing->kv_park_ms += ms;
+            ++sl.decode_timing->kv_parks;
+        }
+    }
     basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
-                      (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                      (long long) tokens, where, ms,
                       sessions_[0]->kv_pool_line().c_str());
     if (to_ram || written || to_disk) report_conversations();
     return true;
@@ -323,7 +332,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             if (now - it.first < kParkAfterBusy && !idle_expired(it.second)) continue;
             if (park_refused(it.second) && !idle_expired(it.second)) continue;
             bool beside_failed = false;
-            if (pool_park(it.second, true, &beside_failed)) ++parked;
+            if (pool_park(it.second, true, &beside_failed, b)) ++parked;
             failed = beside_failed;
             if (failed) return {basalt::model::Status::Error, kBesideFailed};
             r = s.kv_back(positions);
@@ -358,7 +367,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         }
         noted = true;
         bool beside_failed = false;
-        pool_park(idle.second, false, &beside_failed);
+        pool_park(idle.second, false, &beside_failed, b);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
         if (r.status != basalt::model::Status::Refused) {
@@ -403,7 +412,7 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
         if (s.kv_room_wanted(positions) == 0) break;
         if (park_refused(it.second) && !idle_expired(it.second)) continue;
         bool beside_failed = false;
-        if (pool_park(it.second, true, &beside_failed)) ++parked;
+        if (pool_park(it.second, true, &beside_failed, b)) ++parked;
         failed = beside_failed;
         if (failed) break;
     }

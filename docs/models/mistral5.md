@@ -87,10 +87,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   only intact rows before the affected draft key can be reused. The cache counts the whole allocation
   once and still checks available RAM for a full capture. Restores finish on the session stream before
   the next write.
-- **Verification** can use 32 positions for a single text session at `--spec 4`. A long suffix match or a
-  repeating record supplies up to 31 history proposals after the anchor. Repeated fields can also supply
-  tokens when nearby records have the same structure. The neural draft limit stays at
-  three. A confident chain can also match a previous passage and extend to 8 or 16 positions.
+- **Verification** can use 32 positions for a single text session at `--spec 4` on one card, with peer
+  experts or in tensor mode. Without thread-block clusters the drafter makes the same greedy pick
+  in separate steps. A long suffix match or a repeating record supplies up to 31 proposals after the
+  anchor. Repeated fields can also supply tokens from nearby records with the same structure. The neural
+  draft limit stays at three. A confident chain can match a previous passage and extend to 8 or 16 positions.
   A partial acceptance replays only the kept prefix from the recorded inputs. The remaining proposals
   are discarded. Batched sessions retain the ordinary per-session width.
 - **Memory pressure** limits long history windows to 16 positions while the RAM guard is active. If a cached
@@ -257,7 +258,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 ## Flags
 
-- `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
+- `--max-context N`: default 8,192, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in

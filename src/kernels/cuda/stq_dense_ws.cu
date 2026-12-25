@@ -1,5 +1,5 @@
-// src/models/museglimmer/kernels/stq_dense_ws.cu - weight-stationary dense STQ-Trellis (PAIR1) decode kernels for
-// T = 9..64: unified 4-warp 32-row band-pair all-register kernels (ws16 for T = 9..16 at 6 blk/SM, ws32 for
+// src/kernels/cuda/stq_dense_ws.cu - weight-stationary dense STQ-Trellis (PAIR1) decode kernels for
+// T = 9..64: unified 4-warp 32-row band-pair all-register kernels (ws16 for T = 9..16 at 4 blk/SM, ws32 for
 // T = 17..32 with grid.y = 1 and T = 33..64 with grid.y = 2 at 4 blk/SM). Every variant executes the exact same 4
 // K-block partition, mma.m16n8k16 order, FP16 block accumulation, FP32 fold order, and warp reduction order as
 // stq_dense.cu (T = 1..8), guaranteeing 32-bit row identity across T = 1..64.
@@ -12,13 +12,13 @@
 
 #include <cstdint>
 
-namespace basalt::models::museglimmer::stq_detail {
+namespace basalt::kernels::stq_detail {
 namespace {
 
 namespace bk = basalt::kernels;
 
-// The decode policies of stq_dense.cu's twin kernels here: the dynamic policy resolves the rate and decode
-// parameters per matrix (m = 0: w0, m = 1: w1) of a dual launch, the static one ignores m.
+// The decode policies of stq_dense.cu's twin kernels here: both take a dual launch's per-matrix (m = 0: w0,
+// m = 1: w1) parameters; the dynamic policy resolves the rate at run time, the static one has it at compile time.
 template<int N>
 struct StaticWsPolicy {
     using LW = StaticPairWin<N>;
@@ -26,9 +26,9 @@ struct StaticWsPolicy {
     static constexpr int kN = N;
     static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
     static __device__ __forceinline__ int rate_n(const DenseRowsArgs&, int) { return N; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams&,
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, af);
+        lw.frag(w, pp.cw_mask, af);
     }
 };
 
@@ -41,13 +41,13 @@ struct DynWsPolicy {
     static __device__ __forceinline__ int rate_n(const DenseRowsArgs& a, int m) { return m == 0 ? a.n : a.n1; }
     static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, pp.mult, pp.mask0, pp.mask1, af);
+        lw.frag(w, pp.mult, pp.mask0, pp.mask1, pp.cw_mask, af);
     }
 };
 
 // ---- WS16 (T = 9..16) / WS32 (T = 17..64 via grid.y = 1 or 2): unified 4-warp 32-row band-pair kernel ---------------
 // Each warp owns one K-slice (b0..b1) and G_MAX * 8 tokens starting at tok0 = blockIdx.y * T_MAX, decoding every weight
-// tile once with no cross-warp barriers inside the K-loop (ws16: 6 blk/SM, 8 KiB SMEM; ws32: 4 blk/SM, 16 KiB SMEM).
+// tile once with no cross-warp barriers inside the K-loop (ws16: 4 blk/SM, 8 KiB SMEM; ws32: 4 blk/SM, 16 KiB SMEM).
 
 template<int T_MAX>
 union Ws4Smem {
@@ -55,7 +55,9 @@ union Ws4Smem {
     float part[2][kDecodeWarps][T_MAX][16];  // 8 KiB (ws16) or 16 KiB (ws32), live after the K-loop
 };
 
-template<int G_MAX, int T_MAX, class Policy>
+// AHEAD: the activations of a half K-block's four tiles are read into registers a half block before their products, so a
+// warp does not wait on global memory at every tile.
+template<int G_MAX, int T_MAX, bool AHEAD, class Policy>
 __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, unsigned by, int warp, int lane,
                                           Ws4Smem<T_MAX>& sm) {
     using LW = typename Policy::LW;
@@ -64,7 +66,8 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     const int n = Policy::rate_n(a, m);
     const int W = n >> 1;
     const LW lw = Policy::make(lane, n);
-    const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1};
+    const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1,
+                        (m == 0) ? a.cw_mask : a.cw_mask1};
     const int kt_n = a.K / 16, nb = a.K / kHad;
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
@@ -94,24 +97,38 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
 
     if (b0 < b1) {
         int stage = 0;
+        uint2 hvb[AHEAD ? 2 : 1][AHEAD ? 4 : 1][G_MAX];
+        const auto load_ahead = [&](uint2 (&v)[AHEAD ? 4 : 1][G_MAX], int hidx) {
+            const uint2* x = hi_m + (size_t) (4 * hidx) * (size_t) kt_stride;
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int g = 0; g < G_MAX; ++g) v[i][g] = __ldg(x + i * kt_stride + t_off[g]);
+        };
+        if constexpr (AHEAD) load_ahead(hvb[0], 2 * b0);
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
             uint32_t dh0[G_MAX][2] = {};
             uint32_t dh1[G_MAX][2] = {};
-#pragma unroll 1
+#pragma unroll (AHEAD ? 2 : 1)
             for (int half = 0; half < 2; ++half) {
                 const bool has_next = (half == 0) || (b + 1 < b1);
                 if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
+                if constexpr (AHEAD)
+                    if (has_next) load_ahead(hvb[half ^ 1], 2 * b + half + 1);
                 if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
                 const uint32_t* cur = sm.wsmem[warp][stage];
                 const uint2* xh_i = hi_m + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
-#pragma unroll 1
+#pragma unroll (AHEAD ? 4 : 1)
                 for (int i = 0; i < 4; ++i) {
                     uint2 hv[G_MAX];
 #pragma unroll
-                    for (int g = 0; g < G_MAX; ++g) hv[g] = __ldg(xh_i + t_off[g]);
+                    for (int g = 0; g < G_MAX; ++g) {
+                        if constexpr (AHEAD) hv[g] = hvb[half][i][g];
+                        else hv[g] = __ldg(xh_i + t_off[g]);
+                    }
                     xh_i += kt_stride;
                     const uint32_t* t0 = cur + i * n;
                     const uint32_t* t1 = t0 + W;
@@ -171,20 +188,20 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
 }
 
 template<class Policy>
-__global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_ws16_kernel(DenseRowsArgs a) {
+__global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws16_kernel(DenseRowsArgs a) {
     alignas(16) __shared__ Ws4Smem<16> sm;
-    ws4_stage<2, 16, Policy>(a, blockIdx.x, 0u, threadIdx.x >> 5, threadIdx.x & 31, sm);
+    ws4_stage<2, 16, true, Policy>(a, blockIdx.x, 0u, threadIdx.x >> 5, threadIdx.x & 31, sm);
 }
 
 template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws32_kernel(DenseRowsArgs a) {
     alignas(16) __shared__ Ws4Smem<32> sm;
-    ws4_stage<4, 32, Policy>(a, blockIdx.x, blockIdx.y, threadIdx.x >> 5, threadIdx.x & 31, sm);
+    ws4_stage<4, 32, false, Policy>(a, blockIdx.x, blockIdx.y, threadIdx.x >> 5, threadIdx.x & 31, sm);
 }
 
 template<class Kernel>
 void launch_ws_grid(Kernel kernel, dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
-    // Same Blackwell sub-wave PDL load-imbalance guard as stq_dense.cu (launch_t8_grid): grids smaller than 1 full
+    // Same sub-wave PDL load-imbalance guard as stq_dense.cu (launch_t8_grid): grids smaller than 1 full
     // wave (sm_count * blk_per_sm) launch plain so all SMs receive an even share of blocks.
     const unsigned wave = (unsigned) current_device_sm_count() * (unsigned) blk_per_sm;
     if (grd.x * grd.y < wave) {
@@ -242,11 +259,11 @@ void launch_dense_ws(const DenseRowsArgs& a, cudaStream_t st) {
     const unsigned gx = (unsigned) (a.n_mat * (a.rows / 32));
     const dim3 blk(32 * kDecodeWarps);
     if (a.T <= 16) {
-        dispatch_ws<LaunchWs16>(a, dim3(gx, 1u), blk, 6, st);
+        dispatch_ws<LaunchWs16>(a, dim3(gx, 1u), blk, 4, st);
     } else {
         const unsigned gy = a.T <= 32 ? 1u : 2u;
         dispatch_ws<LaunchWs32>(a, dim3(gx, gy), blk, 4, st);
     }
 }
 
-}  // namespace basalt::models::museglimmer::stq_detail
+}  // namespace basalt::kernels::stq_detail

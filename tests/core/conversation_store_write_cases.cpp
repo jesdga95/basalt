@@ -610,8 +610,9 @@ void refusal_releases_after_lru_trim(const std::string& dir, uint64_t id) {
 }
 
 // A conversation queued again under the name of the file a read holds open: written, its new file stays when the read
-// closes; not written, the old file goes then.  A write from a source of a conversation that is queued takes its place
-// in the queue's books.  The RAM figures of a write and of a read that leaves the K/V in its files.
+// closes; not written, the old file stays too - a failed replacement never drops the snapshot it would replace.
+// A write from a source of a conversation that is queued takes its place in the queue's books.  The RAM figures
+// of a write and of a read that leaves the K/V in its files.
 void same_name_again(const std::string& dir, uint64_t id) {
     std::string err;
     std::vector<int32_t> ids;
@@ -635,8 +636,8 @@ void same_name_again(const std::string& dir, uint64_t id) {
         if (fails) CHECK(basalt::platform::make_dirs(blocker));
         CHECK(st.put(SavedConversation(x), 1ull << 30));
         st.flush();
-        const bool again = st.stats().files == 1;   // (not where a file open for a read cannot be replaced)
-        CHECK(!(fails && again));
+        const bool again = st.stats().files == 1;   // written or not, exactly one conversation stays
+        CHECK(again);
         std::vector<ConversationKv> got;
         CHECK(kv && read_kv(*kv, part.kv, got, err) && same_kv(got, whole.kv));
         kv.reset();
@@ -979,4 +980,5 @@ void xxh64_and_parallel_hash_parity() {
         CHECK(!fmt::hash_srcs(failing, stage, bad_hashes));
     }
 }
+
 }  // namespace conversation_store_test

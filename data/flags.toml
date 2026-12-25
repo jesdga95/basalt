@@ -182,7 +182,7 @@ conversation-cache-page-lock.help = "--serve: page-lock parked conversations whi
 conversation-cache-page-lock.doc = {type = "`\"on\"` or `\"off\"`", default = "on", text = "Page-lock the parked conversation RAM tier. With `\"off\"` the tier still works and the OS can swap its pages out."}
 conversation-cache-prefault-mib.flag = {value = "N", type = "count", limit = "mib", default = 0}
 conversation-cache-prefault-mib.help = "--serve: background RAM buffer budget for parking (default {default})"
-conversation-cache-prefault-mib.doc = {type = "MiB", default = "0 (off)", text = "Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled."}
+conversation-cache-prefault-mib.doc = {type = "MiB", default = "0 (off)", text = "Optional background preparation of host buffers for Qwen4 and Mistral 5 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled."}
 conversation-cache-slots.flag = {value = "N", type = "count", limit = "i32", default = 4}
 conversation-cache-slots.help = "--serve: at most N parked conversations (default {default})"
 conversation-cache-slots.doc = {type = "integer", default = "4", text = "Most ordinary parked conversations; idle slots have their own count limit within the same RAM budget."}

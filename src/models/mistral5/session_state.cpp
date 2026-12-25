@@ -441,6 +441,14 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     return save_park_cells(kv, positions, nullptr);
 }
 
+std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
+    // The prompt may not have backed these positions yet. Its cells form one contiguous range.
+    std::vector<size_t> sizes;
+    if (positions > 0 && positions <= m_.context())
+        core::ConversationBuffer::append_prefault_sizes(sizes, cells_bytes(positions));
+    return sizes;
+}
+
 model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                       core::ConversationSegmentPool* pool) {
     return save_branch_cells(kv, positions, pool, 0, false);

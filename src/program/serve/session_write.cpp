@@ -436,6 +436,8 @@ bool SessionRuntime::park_untiered(int64_t kept, bool exchanging, bool handoff) 
                         !disk.enabled() && !conversations->enabled();
     const bool share = single && kept >= 4096 && kept <= (int64_t) live.size();
     const size_t target = std::min(full_segments, est / segment);
+    // A sized prefault can publish its tail first, ahead of the full segments we can lend.
+    if (single && o.conversation_cache_prefault_mib > 0) pool.discard_tails();
     pool.trim(target, /*reclaim_heap=*/false);
     // Do not grow the idle reserve. Only existing segments in the outgoing
     // park can fund the synchronous replacement. Clear leftovers before return.

@@ -767,7 +767,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
 }
 
 bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                          bool exact_logits, bool div) {
+                          bool exact_logits, bool div, const float* embeds) {
     TpExpertStore* ex = m_.tp_experts();
     div_win_ = div_ready_ = false;
     div = div && head == rows && div_fits(rows);
@@ -805,11 +805,11 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                               ((uint32_t) ((int64_t) rows * keys * 4 > (32ll << 20)) << 20);
     const bool skip_first = tp_warmed_.count(warm_key) != 0 && (head == 0 || (rows > m_.drafts() + 1 && rows < w_.R));
     enum class Mode { Replay, Direct, Capture };
-    Mode mode = Mode::Capture;
-    if (graphs_.count(key) && r1_.graphs.count(key)) {
+    Mode mode = embeds ? Mode::Direct : Mode::Capture;
+    if (!embeds && graphs_.count(key) && r1_.graphs.count(key)) {
         mode = Mode::Replay;
         graph_lru_[key] = ++graph_use_;
-    } else if (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second)) {
+    } else if (!embeds && (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second))) {
         mode = Mode::Direct;
     }
 
@@ -911,7 +911,10 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                 auto& gmap = rank == 0 ? graphs_ : r1_.graphs;
                 if (!gmap.at(key).launch(st, er)) { m_.tp_abort_all(); return false; }
             } else {
-                embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
+                if (embeds) {
+                    cudaMemcpyAsync(w.hn, embeds, (size_t) rows * g_.n_embd * 4, cudaMemcpyHostToDevice, st);
+                    replicate_streams(w.hn, rows, g_.n_embd, w.streams, st);
+                } else embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                 body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
                 if (div) div_rows_tp2(rank, w, rows, keys);
             }

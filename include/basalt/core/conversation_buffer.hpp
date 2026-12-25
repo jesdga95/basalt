@@ -22,6 +22,12 @@ class ConversationSegmentPool;
 class ConversationBuffer {
 public:
     static constexpr size_t segment_bytes = 16 * 1024 * 1024;
+    // A fresh capture splits each buffer independently, including its exact tail.
+    static void append_prefault_sizes(std::vector<size_t>& sizes, size_t bytes) {
+        sizes.insert(sizes.end(), bytes / segment_bytes, segment_bytes);
+        if (bytes % segment_bytes) sizes.push_back(bytes % segment_bytes);
+    }
+
     ConversationBuffer() = default;
     ConversationBuffer(std::initializer_list<uint8_t> values) {
         resize(values.size());
@@ -257,6 +263,12 @@ public:
         const bool freed = !free_.empty();
         std::vector<ConversationBuffer::Segment>().swap(free_);
         if (freed && reclaim_heap) basalt::platform::release_free_heap();
+    }
+    // A branch reserve lends whole segments. A smaller ready tail cannot fund one.
+    void discard_tails() {
+        free_.erase(std::remove_if(free_.begin(), free_.end(), [](const auto& s) {
+            return s.capacity() != ConversationBuffer::segment_bytes;
+        }), free_.end());
     }
     void trim(size_t segments, bool reclaim_heap = true) {
         if (segments == 0) clear(reclaim_heap);
