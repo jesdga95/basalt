@@ -3,11 +3,12 @@
 #   sudo tools/direct/setup.sh PACK.basalt MAP     for the user who called sudo, until the next restart
 #   sudo tools/direct/setup.sh off MAP             takes the access back and unloads the module
 # Writes views that expose only the pack's extents; refuses if it cannot. Read docs/low-ram.md on a shared machine.
+# A raw-drive map written by the old script has its raw ACLs removed once the new map is published.
 set -euo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 [ $# -eq 2 ] && [ "$(id -u)" = 0 ] || { sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 1; }
 user=${SUDO_USER:-root}
-build= tmp= published=0 finished=0
+build= tmp= published=0 finished=0 oldd=
 views=()
 cleanup() {
     if [ -n "$tmp" ]; then rm -f "$tmp"; fi
@@ -54,6 +55,7 @@ if [ "$1" = off ]; then
 fi
 command -v setfacl >/dev/null || { echo "setup: setfacl is missing (package acl)" >&2; exit 1; }
 command -v dmsetup >/dev/null || { echo "setup: dmsetup is missing (package lvm2 or libdevmapper)" >&2; exit 1; }
+if [ -f "$2" ]; then oldd=$(drives "$2" 2>/dev/null || true); fi
 if ! grep -q '^bardma ' /proc/modules; then
     # built for the running kernel in a folder only root writes
     build=$(mktemp -d /run/bardma.XXXXXX)
@@ -77,4 +79,10 @@ if [ "$acl_ok" != 1 ]; then echo "setup: cannot grant access to the pack's views
 chown "$user" "$tmp" /dev/bardma
 mv -f "$tmp" "$2"
 tmp= published=1 finished=1
+for d in $oldd; do
+    case "$d" in
+        /dev/mapper/basalt-*) ;;
+        /dev/[A-Za-z0-9._-]*) setfacl -x "u:$user" "$d" || true ;;
+    esac
+done
 echo "ready: basalt serve ... --low-ram --drive-map $2"
