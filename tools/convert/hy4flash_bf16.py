@@ -227,8 +227,13 @@ def q5k_layers(option, layers):
     """--experts-q5k: the layers it names, none of them for "none"; not given, the default for a model with Hy4.1-flash's layers."""
     if option is None:
         return HY41_Q5K_LAYERS if list(layers) == list(HY41_LAYERS) else ()
+    if option == "none":
+        return ()
     from checkpoint_gemma4 import parse_layers
-    return () if option == "none" else parse_layers(option)
+    chosen = parse_layers(option)
+    if not chosen:
+        raise S.ConvertError("--experts-q5k names no layer (none: all Q6_K)")
+    return chosen
 
 
 def die_on(x):
@@ -472,6 +477,8 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
             raise SystemExit(f"convert: {mmproj} is not a {ARCH.projector_type} projector GGUF")
     dfly_meta = dfly_record(dfly, hf_meta["hf_config"]) if dfly is not None else None
     name = a.name or f"{family} {variant}" + (" Q6K" if q6k else "")
+    print(f"routed experts: {plan.expert_variant}" +
+          (f", Q5_K in layers {', '.join(map(str, plan.q5k_layers))}" if plan.q5k_layers else ""), flush=True)
     partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     hist = [None]

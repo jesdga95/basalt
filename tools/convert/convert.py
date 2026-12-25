@@ -733,6 +733,8 @@ def main():
         ap.error("--chat-template goes with --exl3; a --checkpoint pack takes the checkpoint's own chat_template.jinja")
     if a.mlp_nvfp4 and (not a.checkpoint or a.sections_from or a.requant_dense_q6k):
         ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
+    if (a.dense_q6k and not a.nvfp4) or (a.experts_q5k is not None and (a.nvfp4 or a.verify or not a.gguf)):
+        ap.error("--dense-q6k needs --nvfp4; --experts-q5k takes a Hy4.1 BF16 GGUF, without --nvfp4 or --verify")
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a --checkpoint (gemma4 or Qwen4 MoE) and no --sections-from, or with --splice and a qwen4exp --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
@@ -802,8 +804,6 @@ def main():
         ap.error("--dmtp takes --into and --undo-dir")
     if a.dfly and (not a.gguf or a.verify or a.checkpoint):
         ap.error("--dfly takes --into and --undo-dir, or a Hy4 BF16 GGUF")
-    if (a.dense_q6k and not a.nvfp4) or (a.experts_q5k and (a.nvfp4 or a.verify or not a.gguf)):
-        ap.error("--dense-q6k needs --nvfp4; --experts-q5k takes a Hy4.1 BF16 GGUF, without --nvfp4 or --verify")
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
         if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):
@@ -958,7 +958,7 @@ def main():
             ap.error("--mmproj is required unless --no-vision")
         convert_bf16(a)
         return
-    if a.dfly or a.experts_q5k:
+    if a.dfly or a.experts_q5k is not None:
         ap.error("--dfly requires a Hy4.1-flash BF16 GGUF or --nvfp4, --experts-q5k a Hy4.1-flash BF16 GGUF")
     if src_arch in ("inkling2_loop", "inkling2"):
         if a.dry_run:
