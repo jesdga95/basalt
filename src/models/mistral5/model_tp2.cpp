@@ -748,7 +748,10 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     program::log_vram_reserve("basalt mistral5", reserve);
     reserve_mib_ = reserve.mib;
 
-    batch_rows_ = slots_ > 1 && tp_link_ == bk::TpLink::P2P && bk::tp_head_striped(g.n_vocab) ? verify_rows_ - 1 : 0;
+    // Stay below kSoloRows (32) so mx8_tp2 never takes the 32-row full32 path in a batch, while keeping kRows (16) intact.
+    batch_rows_ = slots_ > 1 && tp_link_ == bk::TpLink::P2P && bk::tp_head_striped(g.n_vocab)
+                      ? std::min(verify_rows_, kSoloRows - 1)
+                      : 0;
     // KV pool on each rank: index keys + one resident prefix per slot + halved GDP states (logits outside VMM).
     const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv_) + (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0);
     const int64_t offload = std::max<int64_t>(0, want - (int64_t) slots_ * resident_);
