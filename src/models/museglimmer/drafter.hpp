@@ -91,6 +91,11 @@ struct DraftState {
     int32_t* tok_h = nullptr;        ///< pinned staging: a block's tokens [kRows], positions [kRows][3], a commit's positions
     int32_t* pos_h = nullptr;
     int32_t* cpos_h = nullptr;       ///< [kBatchRows][3]
+    static constexpr int kPosSlots = 8;   ///< in-flight commit position buffers (a long prompt queues windows without a sync)
+    int32_t* pos_ring_h = nullptr;        ///< pinned [kPosSlots][kBatchRows][3]
+    cudaEvent_t pos_ev[kPosSlots] = {};
+    bool pos_ev_used[kPosSlots] = {};
+    int pos_next = 0;
     int pending = 0;                 ///< drafts the last draft_begin started
     /// The block's drafts as a best-first tree (kernels::candidate_tree over the same candidates, the anchor its root): a
     /// solo window's drafts are its first nodes (draft_end), verified as a tree (tree_window). Device, then its pinned copy.

@@ -454,6 +454,8 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.spec = o.spec;
     lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
     lreq.drafter_device = o.drafter_device;
+    lreq.vision_device = o.vision_device;
+    lreq.drafter_gpu = o.drafter_gpu;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
@@ -500,6 +502,26 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
         r.total = total_b;
         basalt::model::reclaim(r, basalt::program::reclaim_of(o.plan_reclaim, c.index));
         ask.cards.push_back(r);
+    }
+    for (const basalt::program::OffloadPlacement& p : o.gpus.offloads) {
+        basalt::model::OffloadRoom r;
+        r.role = p.role;
+        r.device = p.device;
+        r.visible = p.visible;
+        const basalt::core::OnDevice on(p.device);
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return basalt::model::memory_null_json(p.label + ": its free memory cannot be read");
+        }
+        r.free = free_b;
+        r.total = total_b;
+        // --plan-reclaim-mib names cards as --gpu does: the number the user gave the offload flag
+        const uint64_t add = std::min<uint64_t>(basalt::program::reclaim_of(o.plan_reclaim, p.card),
+                                                r.total > r.free ? r.total - r.free : 0);
+        r.free += add;
+        r.reclaimed = add;
+        ask.offloads.push_back(r);
     }
     if (!load_request(o, file, adapter, ask.req, err)) return basalt::model::memory_null_json(err);
     return basalt::model::memory_json(adapter, std::move(ask));

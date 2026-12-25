@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::program {
@@ -110,6 +111,28 @@ std::vector<GpuCard> visible_gpus(bool& known);
 /// Narrows this process's CUDA view to `cards` of `visible`, main first; children inherit it. Call before any CUDA call.
 void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& cards);
 
+/// One card an offload flag placed after the model's cards (--vision-gpu, --drafter-gpu).
+struct OffloadPlacement {
+    std::string role;   ///< "vision" or "drafter" (or the flag text for an unknown flag)
+    std::string flag;   ///< the flag that named the card: "--vision-gpu" or "--drafter-gpu"
+    int card = -1;      ///< the card number as the user gave it
+    int visible = -1;   ///< its place in the visible table
+    int device = -1;    ///< its CUDA ordinal in the narrowed view
+    GpuCard info;       ///< its card record
+    std::string label;  ///< gpu_label(visible, visible)
+};
+
+/// Adds the cards named by offload flags (e.g. `--vision-gpu N`, `--drafter-gpu N`) to the process's CUDA view after the
+/// model's chosen cards. `requested` pairs (nvidia-smi number, flag name); `applied` starts as the chosen cards' visible
+/// indices. On success `ordinals[i]` is the CUDA device of requested[i] (duplicates share one card). When `placed` is
+/// given it receives one entry per requested flag, in the same order. A card of another compute capability is refused:
+/// the encoder and drafter kernels are built for this build's Blackwell architecture. Empty: ok; else the error naming
+/// the flag and card.
+std::string place_offload_cards(const std::vector<GpuCard>& visible, const std::vector<int>& chosen,
+                                const std::vector<std::pair<int, std::string>>& requested,
+                                std::vector<int>& applied, std::vector<int>& ordinals,
+                                std::vector<OffloadPlacement>* placed = nullptr);
+
 /// The `gpu` value that means "every visible card, in order": what a launcher passes the engine once it narrowed the view.
 std::string gpu_identity(size_t n);
 
@@ -121,7 +144,8 @@ std::string gpu_identity(size_t n);
 std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& c, const std::string& arch = {},
                           const std::string& quality_flags = {}, int quality_window = 1, int spec = 0, int64_t max_context = 0,
                           const std::string& model_name = {}, const std::string& lossy = {},
-                          const std::string& community_kv = {}, const std::string& kv = {}, const std::string& memory = {});
+                          const std::string& community_kv = {}, const std::string& kv = {}, const std::string& memory = {},
+                          const std::vector<OffloadPlacement>& offloads = {});
 
 /// For a launcher (basalt-bench): resolves the three settings ("" = unset), prints its lines under `label`,
 /// narrows the environment the engine inherits, and returns the engine's `gpu` value in `engine_value` and the chosen cards

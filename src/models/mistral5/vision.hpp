@@ -47,10 +47,15 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Stages the pack's v.* tensors (read from `fd`).
-    bool stage(const Pack& pack, int fd, std::string& err, uint64_t ram_reserve = 0,
+    /// Stages the pack's v.* tensors (read from `fd`) into page-locked RAM (all layers when host memory allows, else a
+    /// 2-layer streaming ring), or with `resident` into VRAM on `device` and releases the host copy; an offloaded
+    /// (resident) encoder keeps its weights, streams, cuBLAS handle and region there.
+    bool stage(const Pack& pack, int fd, std::string& err, int device = -1, bool resident = false, uint64_t ram_reserve = 0,
                const platform::HostMemory* hm_override = nullptr);
     bool staged() const { return impl_ != nullptr; }
+    /// True: the encoder runs on another card with its weights and persistent region in that card's VRAM.
+    bool offloaded() const;
+    int device() const;
     uint64_t weights_bytes() const;
     /// Full pinned size (all layers) and minimum 2-layer streaming ring size.
     static uint64_t staged_bytes_full(const Geometry& g) {
@@ -89,6 +94,9 @@ public:
     }
     /// The device bytes an encode of the largest picture takes.
     uint64_t region_bytes() const;
+    /// The device bytes a resident (offloaded) encoder needs on its card: its weights, the largest picture's work
+    /// region, the rotary table and the encoder's runtime overhead.
+    static uint64_t resident_bytes(const Geometry& g);
 
     /// A picture file's prompt block rows [block_rows][text width]: the [IMG] rows the encoder's, the [IMG_BREAK] and
     /// [IMG_END] rows `brk` and `end` (those tokens' embeddings).

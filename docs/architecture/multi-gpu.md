@@ -216,6 +216,32 @@ Model-specific peer behaviour worth knowing when extending:
   later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
   there after the main card's own taps, in their order, so the drafts are those of one card.
   A lone request's window verifies the drafter's tree, each card on its own layers' cells.
+  card, no split) the DFlash 2 drafter instead runs on card N: its weights except the tap projection and selector, its
+  per-session rings, its context commits and block passes live there, while the target card keeps the tap projection, the
+  selector and the head. Cross-card rows, positions and drafts cross in pinned host staging ordered by events, with no
+  peer-access assumption, and the drafts stay bitwise the main-card run's. Batch windows keep their captured graph for the
+  body; the cross-device context commit runs outside the graph after each window. Window products plan by the main card's
+  SM count on both cards. Because its handoff makes drafting cost different, the offloaded drafter's batch rounds use the
+  measured round policy (`measured_rounds()`): from four concurrent slots the batch `SpecPolicy` compares drafting and
+  one-row rounds for each slot class and turns drafting off where plain rounds give more tokens a millisecond.
+- **Mistral 5** peer and `--vision-gpu N`: the in-engine encoder on card N keeps its weights, stream, cuBLAS handle and
+  picture region resident there and runs on a worker, so the main-card decode slots keep running during an encode (the
+  host-staged main-card path borrows tier slots and pins its weights in system memory). Its attention is a fused BF16 flash
+  pass over token-major Q/K/V, its rotary table is built once at stage, and `stage` warms the resident card's cuBLAS and
+  encoder kernels with one picture so the first request does not pay driver/kernel setup.
+- **Muse Glimmer** `--vision-gpu N` (one card, no split): the image encoder runs on card N: its streams, cuBLAS handle,
+  picture region, tower weights and first MLP's BF16 cache stay resident in that card's VRAM, releasing their pinned
+  host copy, while the main-card streaming path stays for vision on the main card. An encode runs on a worker beside the
+  decode slots and checks its own card's room; cuBLAS picks device-specific algorithms, so the encoded rows are
+  equivalent across cards, not bitwise.
+- **Offload placement and planning**: `place_offload_cards` resolves `--vision-gpu` / `--drafter-gpu` to CUDA ordinals
+  after the model's cards, rejects cards of another architecture, and returns `OffloadPlacement` records the start line,
+  `--gpu-plan` JSON (`"offload"`) and server environment use. `plan_memory` reads each offload card's free memory into
+  `MemoryAsk::offloads`; the models add the resident encoder/drafter weights, work region and scratch there
+  (`plan_offload`) and refuse with the numbers when they do not fit (`offload_cards` in the memory JSON). The runtime
+  makes the same check before staging the resident weights. The vision worker's job queue is bounded (twice
+  `max-running`, at least four in flight) and refuses with `ENC ERR ... retry` when saturated, so decode never waits on
+  a growing encode backlog.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.

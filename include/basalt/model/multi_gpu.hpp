@@ -25,6 +25,9 @@ struct GpuCards {
     };
     program::GpuMode mode = program::GpuMode::One;
     std::vector<Card> cards;
+    /// The cards named by `--vision-gpu` / `--drafter-gpu` beside the model's cards, in the narrowed CUDA view (their
+    /// `device` is the CUDA ordinal the model request receives).
+    std::vector<program::OffloadPlacement> offloads;
     std::vector<double> given;          ///< gpu-share normalized to sum 1, one per card; empty when not given
     int diag_cut = 0;                   ///< --diag-gpu-cut: a two-card split's cut taken as given (0: from the shares)
     bool diag_same = false;             ///< --diag-gpu-same: a split's every part on the main card (the split's bitwise reference)

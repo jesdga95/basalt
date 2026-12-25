@@ -398,14 +398,37 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "mistral5: " + d.missing + " is missing";
         return;
     }
-    if (req.vision) {
+    std::vector<model::CardRoom> tier_rooms = ask.cards;
+    uint64_t peer_vision = 0;
+    int peer_vision_at = -1;
+    if (req.vision && p.why.empty()) {
         if (!g.vision) {
             p.why = "mistral5: --vision: the pack has no image encoder";
-        } else {
+        } else if (req.vision_device < 0 || req.vision_device == ask.cards[0].device) {
             platform::HostMemory vis_hm;
             const bool have_hm = platform::host_available_memory(vis_hm);
             p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
                                      : ImageEncoder::staged_bytes_ring(g);
+        } else {
+            // resident on its own card: its weights and work region live there, not in pinned host RAM
+            const uint64_t weights = ImageEncoder::staged_bytes_full(g);
+            const uint64_t need = ImageEncoder::resident_bytes(g);
+            int at = -1;
+            for (size_t i = 1; i < ask.cards.size(); ++i)
+                if (ask.cards[i].device == req.vision_device) at = (int) i;
+            if (at >= 0) {   // a peer card: the encoder's bytes come out of the room its expert slots are dealt from
+                if (need > ask.cards[(size_t) at].free) {
+                    p.why = "--vision-gpu " + std::to_string(req.vision_device) + " needs " + std::to_string(need >> 20) +
+                            " MiB, " + std::to_string(ask.cards[(size_t) at].free >> 20) + " MiB are free on GPU " +
+                            std::to_string(req.vision_device);
+                } else {
+                    tier_rooms[(size_t) at].free -= need;
+                    peer_vision = need;
+                    peer_vision_at = at;
+                }
+            } else {
+                plan_offload(p, ask, "vision", req.vision_device, weights, need > weights ? need - weights : 0);
+            }
         }
     }
     c.weights = d.bytes + adapters.dense;
@@ -462,7 +485,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
-    peers.rooms = ask.cards;
+    peers.rooms = tier_rooms;
     core::PeerExperts::set_capacity((sz.batch_rows ? sz.batch_rows : sz.verify_rows) * g.n_used);   // a second card takes a whole window's pairs in one launch
     peers.keep = core::PeerExperts::device_overhead_bytes(g.n_latent, g.n_ff_exp) + kContextBytes;
     peers.reserve = (uint64_t) req.peer_reserve_mib << 20;
@@ -477,6 +500,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (p.why.empty()) {
         m.runtime = kRuntimeBytes - (peer ? kPeerMainLess : 0);
         for (size_t i = 1; i < p.cards.size(); ++i) p.cards[i].runtime += kPeerCardBytes;
+        if (peer_vision_at >= 0 && peer_vision_at < (int) p.cards.size()) {   // its expert room already excludes these bytes
+            p.cards[(size_t) peer_vision_at].free = ask.cards[(size_t) peer_vision_at].free;
+            p.cards[(size_t) peer_vision_at].vision += peer_vision;
+        }
     }
 }
 

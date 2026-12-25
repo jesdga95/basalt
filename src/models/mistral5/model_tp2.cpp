@@ -544,6 +544,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     if (req.sessions > 1) return fail("--gpu-mode tensor supports --max-running 1 only");
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
+        if (req.vision_device >= 0 && req.vision_device != device_)
+            return fail("--vision-gpu is not supported with gpu-mode tensor");
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
         basalt::log::info("basalt mistral5",
                           "image encoder (tp2): %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of GPU 0 while read",

@@ -4,6 +4,7 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/spec/dflash2_block.hpp"
+#include "models/museglimmer/drafter_device.hpp"
 #include "models/museglimmer/session_internal.hpp"
 #include "models/museglimmer/split_run.hpp"
 
@@ -31,6 +32,24 @@ void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const
     wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s);
     note_commit(ds, pos, n);
+}
+
+// A prompt chunk's context in slices of one window-gemm group (the same arithmetic as decode rows, on either card).
+void commit_slices(const DraftWeights& w, const Geometry& g, const void* act, float* k, float* v, const int32_t* cpos, int rows,
+                   int64_t pos0, DraftState& ds, const wg::Workspace& ws, cudaStream_t s) {
+    const int E = g.n_embd;
+    const spec::dflash2::Shape shp = draft_shape(g);
+    DraftOps ops{w, g, nullptr, nullptr, ws, s};
+    const int step = kernels::wgemm::kRows;
+    for (int l = 0; l < w.g.layers; ++l) {
+        for (int r0 = 0; r0 < rows; r0 += step) {
+            const int n = std::min(step, rows - r0);
+            ops.kv(l, static_cast<const uint16_t*>(act) + (size_t) r0 * (size_t) E, k, v, n);
+            kernels::attn_qk_prepare(nullptr, k, v, nullptr, ops.layer(l).k_norm, shp.eps, shp.rope, cpos + (size_t) r0 * 3, n, 0,
+                                     shp.n_kv, nullptr, ds.dk[(size_t) l], ds.dv[(size_t) l], pos0 + r0, s, shp.head_dim, false,
+                                     ds.cells);
+        }
+    }
 }
 
 }  // namespace
@@ -94,34 +113,78 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
     if (!m_->has_drafter()) return;
     const Geometry& g = m_->geo();
     const DraftWeights& w = m_->drafter();
-    struct Ops {   // spec::dflash2::context_layers' products: the prompt path's
-        PromptPath& p;
-        const DraftWeights& w;
-        int64_t kd;
-        cudaStream_t s;
-        spec::dflash2::LayerVecs layer(int l) const {
-            const DraftLayer& L = w.layers[(size_t) l];
-            return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
+    if (m_->drafter_offloaded()) {
+        DrafterOffload& off = *m_->offload();
+        DrafterOffload::PromptScratch& ps = off.prompt;
+        const int E = g.n_embd;
+        if (ps.stage_used) {
+            if (const cudaError_t e = cudaEventSynchronize(ps.free); e != cudaSuccess) off.fail("waiting for prompt staging", e);
+            ps.stage_used = false;
         }
-        void kv(int l, const void* a, float* k, float* v, int n) {
-            p.product(w.layers[(size_t) l].k, k, kd, a, n, s);
-            p.product(w.layers[(size_t) l].v, v, kd, a, n, s);
+        if (off.failed()) return;
+        const size_t off_pos = ((size_t) kChunk * (size_t) E * 4 + 255) & ~size_t{255};
+        int32_t* ph = reinterpret_cast<int32_t*>(ps.stage_h + off_pos);
+        for (int i = 0; i < rows; ++i) ph[i * 3] = ph[i * 3 + 1] = ph[i * 3 + 2] = (int32_t) (pos0 + i);
+        const size_t row_bytes = (size_t) rows * (size_t) E * 2;
+        {
+            const core::OnDevice on(m_->device());
+            wg::norm_pack(dacc_, w.hidden_norm, w.g.eps, E, rows, dact_, nullptr, st);
+            if (const cudaError_t e = cudaMemcpyAsync(ps.stage_h, dact_, row_bytes, cudaMemcpyDeviceToHost, st);
+                e != cudaSuccess || cudaEventRecord(ps.ready, st) != cudaSuccess) {
+                off.fail("copying the prompt's normed taps", cudaGetLastError());
+                return;
+            }
         }
-    };
-    const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
-    Ops ops{*this, w, kd, st};
+        const core::OnDevice on(off.device);
+        cudaError_t e = cudaStreamWaitEvent(off.stream, ps.ready, 0);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(ps.dact, ps.stage_h, row_bytes, cudaMemcpyHostToDevice, off.stream);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(ps.cpos, ph, (size_t) rows * 3 * 4, cudaMemcpyHostToDevice, off.stream);
+        if (e == cudaSuccess) e = cudaEventRecord(ps.free, off.stream);
+        if (e != cudaSuccess) {
+            off.fail("copying the prompt's tap sum to the drafter", e);
+            return;
+        }
+        ps.stage_used = true;
+        commit_slices(w, g, ps.dact, ps.bk, ps.bv, ps.cpos, rows, pos0, ds, ps.ws, off.stream);
+        note_commit(ds, pos0, rows);
+        return;
+    }
     upload_positions(cpos_h_, cpos_, rows, pos0, st);
     // The norm consumes the earlier sum before the context layers reuse its rows.
     wg::norm_pack(earlier ? tmp_ : dacc_, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
-    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos_, rows, ds.dk.data(),
-                                  ds.dv.data(), pos0, ds.cells, st);
+    commit_slices(w, g, dact_, tmp_, mlp_, cpos_, rows, pos0, ds, d_ws_, st);
     note_commit(ds, pos0, rows);
 }
 
 void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s) {
     if (!ds_) return;
+    if (m_.drafter_offloaded()) {
+        DrafterOffload& off = *m_.offload();
+        DraftScratch& d = off.scratch;
+        const int E = g_.n_embd;
+        wg::norm_pack(dacc, m_.drafter().hidden_norm, m_.drafter().g.eps, E, n, x_->draft.dact, nullptr, s);
+        if (!off.to_device(x_->draft.dact, d.dact, (size_t) n * (size_t) E * 2, s)) return;
+        for (int i = 0; i < n; ++i)
+            ds_->cpos_h[i * 3] = ds_->cpos_h[i * 3 + 1] = ds_->cpos_h[i * 3 + 2] = (int32_t) (pos + i);
+        if (!off.host_to_device(ds_->cpos_h, d.cpos, (size_t) n * 3 * 4)) return;
+        const core::OnDevice on(off.device);
+        DraftOps ops{m_.drafter(), g_, d.dact, nullptr, off.ws, off.stream};
+        spec::dflash2::context_layers(ops, m_.drafter().g.layers, draft_shape(g_), d.dact, d.dk, d.dv, d.cpos, n, ds_->dk.data(),
+                                      ds_->dv.data(), pos, ds_->cells, off.stream);
+        note_commit(*ds_, pos, n);
+        return;
+    }
     DraftScratch& d = x_->draft;
-    upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
+    const int slot = ds_->pos_next++ % DraftState::kPosSlots;
+    if (ds_->pos_ev_used[slot]) {
+        cudaEventSynchronize(ds_->pos_ev[slot]);
+        ds_->pos_ev_used[slot] = false;
+    }
+    int32_t* ph = ds_->pos_ring_h + (size_t) slot * kBatchRows * 3;
+    for (int i = 0; i < n; ++i) ph[i * 3] = ph[i * 3 + 1] = ph[i * 3 + 2] = (int32_t) (pos + i);
+    cudaMemcpyAsync(d.cpos, ph, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
+    cudaEventRecord(ds_->pos_ev[slot], s);
+    ds_->pos_ev_used[slot] = true;
     commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
 }
 
@@ -140,9 +203,12 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     n = 0;
     if (!ds_) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
+    if (m_.drafter_offloaded() && m_.offload()->failed())
+        return {model::Status::Error, "museglimmer: " + m_.offload()->error};
     DraftState& ds = *ds_;
     if (ds.pending == 0) return {};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the drafter failed"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || (m_.drafter_offloaded() && m_.offload()->failed()))
+        return {model::Status::Error, "museglimmer: the drafter failed"};
     if (ds.tree_ready) {
         // a solo window: the whole tree (a row costs a window about 1% of a plain step's time, less than a node far down
         // a likely path is worth), its nodes marked as a tree's by the chance 2: the window takes them all, and its verify

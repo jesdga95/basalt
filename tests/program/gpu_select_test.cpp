@@ -366,6 +366,57 @@ int main() {
         basalt::platform::set_env("CUDA_VISIBLE_DEVICES", "-1");
         CHECK(visible_gpus(known).empty() && known);
     }
+    // Offload flags name an nvidia-smi card; each extra card is appended after the model's cards and its flag becomes
+    // its CUDA ordinal. Cards of different capacities are just numbers here.
+    {
+        const std::vector<GpuCard> v = {card(0, "Card 0", 12, kOursMinor, 1792, 32),
+                                        card(1, "Card 1", 12, kOursMinor, 960, 16),
+                                        card(2, "Card 2", 12, kOursMinor, 504, 12),
+                                        card(3, "Card 3", 12, kOursMinor, 272, 8)};
+        std::vector<int> applied, ord;
+        CHECK_STR(place_offload_cards(v, {0}, {{1, "--vision-gpu"}}, applied, ord), "");
+        CHECK(applied == std::vector<int>({0, 1}) && ord == std::vector<int>({1}));
+        // Main card is not appended again: the flag resolves to CUDA device 0.
+        CHECK_STR(place_offload_cards(v, {0}, {{0, "--vision-gpu"}}, applied, ord), "");
+        CHECK(applied == std::vector<int>({0}) && ord == std::vector<int>({0}));
+        // A card already chosen as the model's second card keeps its chosen ordinal.
+        CHECK_STR(place_offload_cards(v, {0, 2}, {{2, "--drafter-gpu"}}, applied, ord), "");
+        CHECK(applied == std::vector<int>({0, 2}) && ord == std::vector<int>({1}));
+        // A different main card: nvidia-smi 2 is ordinal 0, the appended card is ordinal 1.
+        CHECK_STR(place_offload_cards(v, {2}, {{3, "--vision-gpu"}}, applied, ord), "");
+        CHECK(applied == std::vector<int>({2, 3}) && ord == std::vector<int>({1}));
+        // The same card requested twice shares one entry.
+        CHECK_STR(place_offload_cards(v, {0}, {{1, "--drafter-gpu"}, {1, "--drafter-gpu"}}, applied, ord), "");
+        CHECK(applied == std::vector<int>({0, 1}) && ord == std::vector<int>({1, 1}));
+        // Requests on different cards each keep their own ordinal, in the requested order.
+        CHECK_STR(place_offload_cards(v, {0}, {{1, "--vision-gpu"}, {3, "--drafter-gpu"}}, applied, ord), "");
+        CHECK(applied == std::vector<int>({0, 1, 3}) && ord == std::vector<int>({1, 2}));
+        // A hidden or nonexistent card is refused with its flag's name.
+        CHECK_STR(place_offload_cards(v, {0}, {{9, "--drafter-gpu"}}, applied, ord),
+                  "--drafter-gpu 9: GPU 9 not visible in this process");
+        CHECK_STR(place_offload_cards(v, {0}, {{7, "--vision-gpu"}}, applied, ord),
+                  "--vision-gpu 7: GPU 7 not visible in this process");
+        // The placements carry the role, the card the user named, its visible index and CUDA ordinal, and the plan
+        // JSON names them when present (absent when empty, so existing plans stay as they were).
+        std::vector<OffloadPlacement> placed;
+        CHECK_STR(place_offload_cards(v, {0}, {{1, "--vision-gpu"}, {3, "--drafter-gpu"}}, applied, ord, &placed), "");
+        CHECK(placed.size() == 2 && placed[0].role == "vision" && placed[0].flag == "--vision-gpu" &&
+              placed[0].card == 1 && placed[0].visible == 1 && placed[0].device == 1 &&
+              placed[0].info.name == "Card 1" && placed[0].label == "GPU 1 (Card 1)");
+        CHECK(placed.size() == 2 && placed[1].role == "drafter" && placed[1].card == 3 && placed[1].device == 2);
+        const GpuChoice one = pick("0", v);
+        const std::string with_off = gpu_plan_json(v, one, {}, {}, 1, 0, 0, {}, {}, {}, {}, {}, placed);
+        CHECK(with_off.find("\"offload\":[{\"role\":\"vision\",\"flag\":\"--vision-gpu\",\"card\":1,\"visible\":1,"
+                            "\"device\":1,\"name\":\"Card 1\",\"label\":\"GPU 1 (Card 1)\"},") != std::string::npos);
+        CHECK(gpu_plan_json(v, one).find("offload") == std::string::npos);
+        // An offload card of an older architecture cannot run the encoder/drafter kernels built for this build.
+        const std::vector<GpuCard> mixed = {card(0, "RTX 5090", 12, kOursMinor, 1792, 32),
+                                            card(1, "RTX 4060 Ti", 8, 9, 288, 16)};
+        CHECK_STR(place_offload_cards(mixed, {0}, {{1, "--vision-gpu"}}, applied, ord, &placed),
+                  "--vision-gpu 1: GPU 1 (RTX 4060 Ti) is sm_89; the vision runs on " + basalt::core::cuda_cc_name() + " cards");
+        CHECK_STR(place_offload_cards(mixed, {0}, {{1, "--drafter-gpu"}}, applied, ord, &placed),
+                  "--drafter-gpu 1: GPU 1 (RTX 4060 Ti) is sm_89; the drafter runs on " + basalt::core::cuda_cc_name() + " cards");
+    }
     CHECK_STR(gpu_identity(3), "0,1,2");
     if (g_fail) { std::printf("gpu_select_test: %d failures\n", g_fail); return 1; }
     std::printf("gpu_select_test: ok\n");

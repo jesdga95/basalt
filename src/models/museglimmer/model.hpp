@@ -156,11 +156,12 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
 
 SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
                                                uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
-                                               uint64_t adapter_bytes = 0);
+                                               uint64_t adapter_bytes = 0, int main_device = -1);
 
 /// plan_single_card_placement for `--kv-resident auto`: every cell in VRAM, less what the check after it counts past that.
 SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
-                                        bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes);
+                                        bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes,
+                                        int main_device = -1);
 /// One conversation's device caches and fixed region at `context` positions.
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm = false);
 /// Whether an optional second staging buffer (counted in `need`) leaves room for the rest of the requested KV pool.
@@ -196,6 +197,7 @@ int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_d
 
 class PromptPath;
 struct DraftWeights;
+struct DrafterOffload;
 
 class MuseGlimmerModel final : public model::LoadedModel, public model::SplitHooks {
 public:
@@ -228,6 +230,8 @@ public:
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
     KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l]); }
     int device() const { return device_; }
+    /// [vision] The CUDA device the in-engine image encoder runs on (the main card unless --vision-gpu names another).
+    int vision_device() const { return vision_device_ != -1 ? vision_device_ : device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
     /// The pack holds a drafter (its dflash.* tensors) and it is loaded (drafter.hpp; --spec 2 or more).
@@ -245,6 +249,12 @@ public:
     const CardCut& cut() const { return cut_; }
     int card_of(int l) const { return cut_.card_of(l); }
     int device_of(int card) const { return cut_.device_of(card); }
+    /// The CUDA device the DFlash 2 drafter runs on (the main card unless --drafter-gpu names another).
+    int drafter_device() const { return drafter_device_ >= 0 ? drafter_device_ : device_; }
+    /// True when the drafter (weights, rings, context commit and block passes) runs on another card.
+    bool drafter_offloaded() const { return draft_ != nullptr && drafter_device() != device_; }
+    /// The drafter's other-card working set when `drafter_offloaded()`, else null.
+    DrafterOffload* offload() const { return draft_off_.get(); }
     /// Card `card`'s KV pool: the cells of its layers (and on the main card the sessions' fixed regions).
     core::SharedKvPool& kv_pool(int card = 0) { return *pools_[(size_t) card]; }
     const core::SharedKvPool& kv_pool(int card = 0) const { return *pools_[(size_t) card]; }
@@ -313,6 +323,9 @@ private:
     int kv_stage_slots_ = 0;                 ///< dedicated Shared kv_k/v staging slots (0 when aliased to PromptPath)
     bool kv_alias_prompt_ = false;           ///< alone(): decode staging reuses PromptPath::tmp_/mlp_ (0 extra VRAM)
     int device_ = 0, fd_ = -1;
+    int vision_device_ = -1;
+    int drafter_device_ = -1;
+    std::unique_ptr<DrafterOffload> draft_off_;
     int64_t ctx_ = kDefaultContext;
     std::weak_ptr<void> shared_;
     int64_t kv_floor_ = 0;
@@ -340,6 +353,10 @@ inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int r
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
 /// with a pack without the tower).
 uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0);
+KvType kv_type_of(const std::string& kv);
+uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv);
+bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv);
+const char* no_adapters(const Pack& pack, const model::LoadRequest& req);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);
@@ -407,6 +424,13 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
 int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, model::GpuCards& cards);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
+/// The part of the drafter's weights that stays on the main card with --drafter-gpu: the tap projection, hidden_norm
+/// and the selector (input projection and codebooks).
+uint64_t drafter_main_card_bytes(const Pack& pack);
+/// The device bytes the drafter needs on its own card with --drafter-gpu at `sessions` slots and `rows` window rows:
+/// its weights (everything but the main-card part), the context/block scratch, the prompt-commit scratch and every
+/// session's rings.
+uint64_t drafter_offload_device_bytes(const Pack& pack, int sessions, int rows);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4
 /// products (an 8-bit pack's, `mx8`, take none) and the drafter's.
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8 = false);

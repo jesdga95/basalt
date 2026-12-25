@@ -904,11 +904,13 @@ def gpu_list(cfg: dict) -> list:
 
 
 def gpus_in_play(cfg: dict, args: list[str] | None = None) -> list[int]:
-    """The nvidia-smi numbers of the GPUs the engine uses, its main card first; [0] if none."""
-    smi = [i for i in cfg.get("gpu_smi") or [] if isinstance(i, int) and i >= 0]
-    if smi:
-        return smi
-    return [i for i in gpu_list(cfg) if isinstance(i, int)] or [0]
+    """The nvidia-smi numbers of the GPUs the engine uses, its main card first, then any offload cards; [0] if none."""
+    cards = [i for i in cfg.get("gpu_smi") or [] if isinstance(i, int) and i >= 0] or [i for i in gpu_list(cfg) if isinstance(i, int)] or [0]
+    words = list(args if args is not None else cfg.get("args") or [])
+    for flag in ("--vision-gpu", "--drafter-gpu"):
+        card = offload_gpu_card({"args": words}, flag)
+        if card is not None and card not in cards: cards.append(card)
+    return cards
 
 
 def engine_args(cfg: dict) -> list[str]:
@@ -916,12 +918,24 @@ def engine_args(cfg: dict) -> list[str]:
     return list(cfg["args"])
 
 
+def offload_gpu_card(cfg: dict, flag: str) -> int | None:
+    """The nvidia-smi card named by an engine offload flag; None when unset or negative."""
+    from serve.engine.flags import flag_int
+    value = flag_int(list(cfg.get("args") or []), flag)
+    return value if value is not None and value >= 0 else None
+
+
 def child_env(cfg: dict) -> dict:
-    """The engine environment: only the --gpu cards are visible."""
+    """The engine environment: the --gpu cards, plus every offload card named in the args."""
     env = dict(os.environ)
-    if gpu_list(cfg):                              # number cards as nvidia-smi does
+    cards = gpu_list(cfg)
+    if cards:                                      # number cards as nvidia-smi does
+        for flag in ("--vision-gpu", "--drafter-gpu"):
+            extra = offload_gpu_card(cfg, flag)
+            if extra is not None and extra not in cards:
+                cards = [*cards, extra]
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in cards)
     if cfg.get("ram_table_share"):
         env["BASALT_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
     return env
