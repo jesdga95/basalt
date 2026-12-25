@@ -2,6 +2,7 @@
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/loop_adapter_load.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -327,15 +328,41 @@ int weights(Context& context) {
             basalt::kernels::mrope_table_set(context.tp->mrope);
         }
     }
-    if (context.adapters != nullptr) {   // a layer split's cards take their layers' experts once the cut is known (sessions)
-        bool ok = *context.multi_gpu ? context.adapters->upload(err) : context.adapters->upload_experts(0, g.n_layers, err) && context.adapters->upload(err);
-        for (const int d : o.peer_devices) {
-            const basalt::core::OnDevice on(d);
-            ok = ok && context.adapters->upload_experts(0, g.n_layers, err);
+    // the loop adapter before session_init: the session's state slots and every captured graph follow its schedule
+    if (!o.loop_adapter.empty()) {
+        if (!o.cvec_files.empty()) {
+            basalt::log::error("basalt generate", "--loop-adapter cannot run with a control vector");
+            return 2;
         }
-        if (!ok) {
-            basalt::log::error("basalt generate", "%s", err.c_str());
-            return 1;
+        LoopLoadOptions lo;
+        lo.path = o.loop_adapter;
+        lo.passes = o.loop_passes;
+        lo.cd_omega = o.loop_cd_omega;
+        lo.cd_ref = o.loop_cd_ref;
+        std::string summary, le;
+        if (!loop_adapter_load(lo, g.n_layers, g.n_embd, g.hc, summary, le)) {
+            basalt::log::error("basalt generate", "%s", le.c_str());
+            return 2;
+        }
+        basalt::log::info("basalt generate", "%s", summary.c_str());
+    } else if (o.loop_passes > 0 || o.loop_cd_omega >= 0.0f || o.loop_cd_ref >= 0) {
+        basalt::log::error("basalt generate", "--loop-passes / --loop-cd-* need --loop-adapter");
+        return 2;
+    }
+    // before session_init: every graph captured from here on has the vector's kernels where it applies
+    std::string cvec_summary = "0";
+    if (!o.cvec_files.empty()) {
+        std::string ce;
+        if (!cli::load_control_vectors(o, g, cvec_summary, ce)) {
+            basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
+            return 2;
+        }
+        if (tp_on) {
+            const basalt::core::OnDevice on1(context.tp->dev);
+            if (!basalt::kernels::cvec_replicate(ce)) {
+                basalt::log::error("basalt generate", "TP=2 rank 1 control vector: %s", ce.c_str());
+                return 1;
+            }
         }
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
@@ -379,6 +406,7 @@ int weights(Context& context) {
     context.wt = &wt;
     context.d_mrope = &d_mrope;
     context.mrope_host = &mrope_host;
+    context.cvec_summary = &cvec_summary;
     context.ss = &ss;
     context.sbuf = &sbuf;
     context.main_stream = &main_stream;
