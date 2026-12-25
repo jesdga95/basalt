@@ -46,9 +46,10 @@ its own system turn after the effort/tools turn when none leads); off by default
 Turning it on, or changing it within a conversation, changes the first system turn, so a stored conversation or its
 checkpoint misses once and the prompt is read again.
 
-When the server closes the thinking itself, the usage says why in `reasoning_wrap_up`: `budget` (the token budget was reached) or
-`loop` (a repeated token or code block). It is in `usage.completion_tokens_details` on the chat endpoint, in `usage.output_tokens_details` on
-`/v1/responses` and in `usage` on the Messages endpoint, and is absent when the thinking ended on its own. It adds no text to the reply.
+`reasoning_wrap_up` reports the first budget or loop stop in a reply: `budget` for the token budget, `loop` for a repeated
+token, the code-block limit or thinking reopened after the server closed it. It is in `usage.completion_tokens_details` on
+the chat endpoint, `usage.output_tokens_details` on `/v1/responses` and `usage` on the Messages endpoint. It is absent
+when neither stop occurred and adds no text to the reply.
 
 A conversation whose last message is the assistant's own text (no tool calls), with thinking off, is a prefill: the reply goes on
 from that text, as llama.cpp's server and Anthropic's Messages API continue it. With thinking on, or on a template whose thinking
