@@ -217,12 +217,13 @@ void wait_word(const uint32_t* word, uint32_t value, void* stream) {
 }
 
 __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value, unsigned long long* abort) {
-    host_wait([&] { return *flag >= value; }, abort, 1u);
+    if (abort != nullptr) host_wait([&] { return *flag >= value; }, abort, 1u);
+    else while (*flag < value) spin_pause();
     __threadfence_system();
 }
 
-void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
-    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, wait_abort_device_word());
+void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, unsigned long long* abort) {
+    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, abort);
     check_launch("wait_flag_ge");
 }
 

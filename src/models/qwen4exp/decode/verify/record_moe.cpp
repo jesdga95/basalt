@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
+#include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -144,7 +145,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             wait_flag_ge_or(v_.m_flagA_, ring, v_.skip_, cs);
             copy_i32_from_mapped_unless(pl, v_.m_plan_, v_.plan_i32_, v_.skip_, ring, cs);
         } else {
-            wait_flag_ge(v_.m_flagA_, ring, cs);                  // the pool published this group's GPU plan
+            wait_flag_ge(v_.m_flagA_, ring, cs, wait_abort_device_word());   // the pool published this group's GPU plan
             copy_i32_from_mapped(pl, v_.m_plan_, v_.plan_i32_, cs);
         }
         stamp(l, 19);
@@ -152,7 +153,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         else grouped(p_ptr, p_start, p_counts, 0, hit_out);
         stamp(l, 20);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
-        else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
+        else wait_flag_ge(v_.m_flagB_, ring, cs, wait_abort_device_word());   // the PCIe groups are planned
         {   // stage them with a copy kernel, then point at staging (timed in a batch window: the rate the copies reach beside the pool)
             const int64_t per = kStagingBlobs;
             uint8_t* stage = v_.staging_;
@@ -173,7 +174,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             copy_or_zero_from_mapped(parts_out, v_.m_ymiss_, (long long) n * K * N,
                                      v_.skip_, ring, cs);
         } else {
-            wait_flag_ge(v_.m_flag_, ring, cs);               // the CPU's share is in the mapped rows
+            wait_flag_ge(v_.m_flag_, ring, cs, wait_abort_device_word());   // the CPU's share is in the mapped rows
             stamp(l, 23);
             // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
             copy_rows_from_mapped(parts_out, v_.m_ymiss_, (int64_t) n * K, N,

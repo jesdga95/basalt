@@ -93,7 +93,9 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
 void wait_word(const uint32_t* word, uint32_t value, void* stream);
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
-void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
+/// `abort` (wait_abort_device_word()): the wait gives up through that word (host_wait.cuh), for a caller that reads
+/// wait_abort_code() before it uses the rows; null: no end.
+void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, unsigned long long* abort = nullptr);
 /// Sets *flag = value (a mapped host flag) behind everything queued on the stream, written out to the system first: the
 /// other end of a wait_flag_ge on another device.
 void signal_flag(uint32_t* flag, uint32_t value, void* stream);
