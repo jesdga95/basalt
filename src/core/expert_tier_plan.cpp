@@ -929,9 +929,9 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     return true;
 }
 void ExpertTier::grow_start() {
-    if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
+    if (ext_per_layer_ >= ext_n_ || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
     const int64_t n = fit_ext_slots(ext_n_);
-    if (n < 1) return;
+    if (n <= ext_per_layer_) return; if (ext_per_layer_ > 0) shrink_ext(0);
     std::vector<int64_t> slot_bytes;
     std::vector<uint64_t> caps;
     bool any_tiered = false;
@@ -970,7 +970,6 @@ void ExpertTier::grow_start() {
 }
 
 bool ExpertTier::grow_finish() { return finish_bulk(); }
-
 void ExpertTier::grow() {
     grow_start();
     grow_finish();
@@ -988,8 +987,9 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
         closed += tiered_copies ? (tiered_base_bytes(planned_per_layer_) - tiered_base_bytes(per_layer_))
                                 : (uint64_t) (planned_per_layer_ - per_layer_) * one_each_;
     }
-    if (ext_per_layer_ == 0 && ext_n_ > 0)
-        closed += any_per_expert() ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_;
+    if (ext_per_layer_ < ext_n_ && ext_n_ > 0)
+        closed += any_per_expert() ? tiered_ext_bytes(ext_n_) - (ext_per_layer_ ? tiered_ext_bytes(ext_per_layer_) : 0)
+                                   : (uint64_t) (ext_n_ - ext_per_layer_) * one_each_;
     if (!kept_direct_.empty()) closed -= std::min(closed, (uint64_t) ext_.mapped_bytes());
     if (closed == 0) return 0;
     return closed + free_floor_ > free_bytes ? closed + free_floor_ - free_bytes : 0;
