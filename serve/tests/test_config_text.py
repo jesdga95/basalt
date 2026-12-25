@@ -256,11 +256,39 @@ class Routes(unittest.TestCase):
     """Who reaches the tab's routes: the rules of the Salty card's, tested in test_salty_api; here what differs."""
     post, start = test_salty_api.Changes.post, test_salty_api.Changes.start
 
-    def test_who_reads_shows_and_saves(self):
+    def start_editor(self, web_port=None):
         test_salty_api.Changes.setUp(self)
-        self.start()
+        self.start(web_port=web_port)
         shared = self.httpd.router.shared
         shared.config_text = ConfigText(shared.config_editor)
+
+    def test_config_paths_on_split_ports(self):
+        self.start_editor(web_port=0)
+        api = self.httpd.server_address[1]
+        code, mine = self.post("/api/config/read", {})
+        self.assertEqual(code, 200)
+        body = {"text": mine["text"].replace('"a"', '"b"'), "revision": mine["revision"]}
+        before = self.path.read_bytes()
+        for action in ("read", "check", "merge", "save"):
+            with self.subTest(action=action):
+                self.assertEqual(self.post("/api/config/" + action, body, port=api)[0], 404)
+                self.assertEqual(self.post("/api/config/extra/" + action, body, port=api)[0], 404)
+        self.assertEqual(self.post("/api/config/invalid", body)[0], 404)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_unknown_config_action_never_saves(self):
+        self.start_editor()
+        before = self.path.read_bytes()
+        mine = self.post("/api/config/read", {})[1]
+        body = {"text": mine["text"].replace('"a"', '"b"'), "revision": mine["revision"]}
+        for path in ("/api/config/", "/api/config/invalid"):
+            with self.subTest(path=path), mock.patch.object(self.httpd.router, "await_model") as lookup:
+                self.assertEqual(self.post(path, body)[0], 404)
+                lookup.assert_not_called()
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_who_reads_shows_and_saves(self):
+        self.start_editor()
         code, mine = self.post("/api/config/read", {})
         self.assertEqual((code, mine["why"]), (200, ""))
         code, far = self.post("/api/config/read", {}, peer="8.8.8.8")

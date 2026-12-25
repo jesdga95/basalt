@@ -652,6 +652,8 @@ void DsparkHook::running_state(int64_t pos, bool save, core::RunningState& st) c
 }
 
 bool DsparkHook::running_restored(int64_t pos, const uint8_t* head) {
+    drawn_active_ = false;
+    drawn_n_ = 0;
     if (df2_) return df2_->running_restored(pos, head);
     if (!w_) return true;
     static_assert(kFrRing > kDecodeRows, "fr_ ring must hold a full decode window rewind margin");
@@ -662,6 +664,38 @@ bool DsparkHook::running_restored(int64_t pos, const uint8_t* head) {
     const int64_t p = std::max<int64_t>(0, pos);
     lo_ = std::max<int64_t>(0, p - (kFrRing - kDecodeRows));
     hi_ = p;
+    return true;
+}
+
+bool DsparkHook::cells_plan(const DsparkHook& from, int64_t positions, core::CellCopyPlan& plan, int device,
+                            cudaStream_t to_stream, cudaStream_t from_stream) const {
+    if (&from == this || w_ != from.w_ || context_ != from.context_ || int8_ != from.int8_ ||
+        bool(df2_) != bool(from.df2_) || cache_.size() != from.cache_.size() || positions < 0 ||
+        (on() && (positions > context_ || positions > from.backed_cells() || !usable() || !from.usable()))) return false;
+    if (df2_) return df2_->cells_plan(*from.df2_, positions, plan, device);
+    for (const DsparkHook* h : {this, &from})
+        if (h->pending_ > 0)
+            plan.add_stream(device, (cudaStream_t) (h->batch_owner_ ? h->batch_owner_->pending_stream() : h->draft_stream_));
+    for (size_t l = 0; l < cache_.size(); ++l) {
+        const Cache& a = cache_[l];
+        const Cache& b = from.cache_[l];
+        if (a.cap != b.cap || a.ring != b.ring || bool(a.q8.k) != bool(b.q8.k) || a.q8.cs != b.q8.cs ||
+            a.q8.fp4 != b.q8.fp4 || a.q8.k8v5 != b.q8.k8v5) return false;
+        if (a.ring) continue;
+        if (positions > a.cap) return false;
+        const auto rows = [&](void* to, const void* src, size_t row) {
+            plan.rows(to, src, row, positions, a.q8.cs, b.q8.cs, device, to_stream, from_stream);
+        };
+        if (a.q8.k) {
+            rows(a.q8.k, b.q8.k, kKV);
+            rows(a.q8.v, b.q8.v, kKV);
+            rows(a.q8.ks, b.q8.ks, kKvScaleBytes);
+            rows(a.q8.vs, b.q8.vs, kKvScaleBytes);
+        } else {
+            rows(a.k, b.k, (size_t) kKV * 2);
+            rows(a.v, b.v, (size_t) kKV * 2);
+        }
+    }
     return true;
 }
 

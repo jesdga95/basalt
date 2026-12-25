@@ -55,10 +55,14 @@ blocks hold at most one checkpoint per slot, the server warns at startup. The fi
 is evicted last. Together they can fill the pool and leave no room for even the newest turn.
 Use fewer slots, or raise `--checkpoint-pool-mib` if the pool limit is binding and host RAM permits.
 
-With `--prompt-cache-every N` (off by default) and an expert cache that holds every expert, qwen4exp packs (Flash-Next, Qwen4-35B-A3B)
-also keep up to four checkpoints inside a long message, at multiples of N: the same document with another question or a changed line is read again only from the checkpoint
-before the change. They take what the checkpoint pool has left (none with `--prompt-cache 0`) and are the first to leave it. A message read in parts cut at them rounds differently
-from one read whole, so a reply can differ where two tokens are nearly tied. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another prefix
+On one card, `--prompt-cache-every N` (off by default) keeps up to four checkpoints inside a long message at multiples of N.
+If a client shortens an earlier tool result or changes a question after a long document, the next read can resume at the last
+checkpoint before the edit. These checkpoints use spare space in the pool, are evicted first and require `--prompt-cache` above zero.
+Muse Glimmer accepts multiples of 2048, such as `--prompt-cache-every 4096`, so each checkpoint falls between prompt chunks.
+Qwen4-exp packs (Flash-Next, Qwen4-35B-A3B) require an expert cache that holds every expert. Cutting a Qwen4-exp read into parts
+can change rounding and the reply when two tokens are nearly tied.
+
+With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another prefix
 moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of `--conversation-cache-min-free-mib`
 (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
@@ -431,6 +435,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
 identical embeddings. All of them read the projector in place from the model file's `vision/mmproj` section. The text can still
 differ between modes: the sidecar's VRAM cost shrinks the expert cache, and which experts run on the GPU or the CPU shifts the
 last bits of the logits, so a greedy answer can fork after some tokens (`dynamic` does the same with a different cache size).
+The Qwen models read a picture's transparent pixels over white.
 
 | Mode | Encoder runs | VRAM cost | Fresh-image latency |
 | --- | --- | --- | --- |
@@ -453,8 +458,8 @@ images a request may name: [image sources](configuration/image-sources.md). An i
 
 ## Video
 
-With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 30B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and Mistral 5 Nano do not). A user message names a video as it names an image, from
-the same [sources](configuration/image-sources.md):
+With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 30B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and Mistral 5 Nano do not). A user message or a tool result names a video as it names an
+image, from the same [sources](configuration/image-sources.md):
 
 | API | Part |
 | --- | --- |
@@ -462,13 +467,13 @@ the same [sources](configuration/image-sources.md):
 | Responses | `{"type": "input_video", "video_url": "..."}` |
 | Anthropic | `{"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "..."}}`, or a `url` source |
 
-Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced. A part may set `fps` (up to 60)
+Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced, each the frame on screen at its time. A part may set `fps` (up to 60)
 and `max_frames` (4 to 768). All frames are scaled to one size so the whole video fits `video-max-tokens` (default the model's own
 video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair of frames is read as one picture with its time in the prompt.
 Muse Glimmer reads video as Meta's vLLM port does: 2 frames a second (at most 600), each frame scaled to at most 256 cells of
 56 pixels, and each 2 x 2 square of a frame pair's patches averaged (the release's video compression ratio of 4), so a pair is
-at most 256 tokens; `video-max-tokens` does not apply to it. Audio and rotation metadata are not read: a
-phone's portrait clip arrives sideways.
+at most 256 tokens; `video-max-tokens` does not apply to it. A clip that is stored turned, as a
+phone's portrait clip is, is read upright. Audio is not read.
 
 Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffmpeg-for-video)). At start the server prints
 `video  on, FFmpeg 8 (...)`, or `video  off` with the reason, and then a video is refused with that reason. A video may be 1 GiB, in a container that holds the whole video (MP4/MOV,

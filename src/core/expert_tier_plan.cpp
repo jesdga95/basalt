@@ -15,6 +15,14 @@
 
 namespace basalt::core {
 
+static bool query_free_mem(const std::string& name, uint64_t& free_b, std::string& err) {
+    uint64_t total_b = 0;
+    std::string why;
+    if (core::device_memory(-1, free_b, total_b, why)) return true;
+    err = name + ": cannot query the free device memory: " + why;
+    return false;
+}
+
 void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
     std::vector<int32_t>& r = recall_[(size_t) layer];
@@ -204,6 +212,7 @@ bool ExpertTier::finish_bulk() {
         }
         if (ext_zero_pending_) {   // its zeroing was part of the failed batch; a later grow opens it again
             ext_.close();
+            direct_phys_.clear();
             ext_cap_.clear();
             ext_per_layer_ = 0;
             owner_.resize((size_t) nb);
@@ -303,18 +312,36 @@ bool ExpertTier::restore(bool ranked_too) {
     return finish_bulk();
 }
 
-void ExpertTier::shrink() {
+void ExpertTier::shrink() { shrink_ext(0); }
+
+void ExpertTier::shrink_ext(int64_t keep_bytes) {
+    if (!kept_direct_.empty()) {
+        kept_direct_.clear();
+        ext_.close();
+    }
     if (ext_per_layer_ == 0) return;
     settle();
     const int64_t nb = base_slots();
     for (int l = 0; l < n_layers_; ++l) recall(l, nb + (int64_t) l * ext_per_layer_, ext_per_layer_);
+    int64_t kept = 0;
+    if (keep_bytes > 0 && !tier_failed_) {
+        std::string err;
+        if (keep_bytes >= ext_.mapped_bytes()) kept = ext_.slots();
+        else if (ext_.shrink(keep_bytes, err)) kept = ext_.slots_within(ext_.mapped_bytes() - ExpertCache::kReadPast);
+        if (kept) kept_direct_.assign(res_.size(), -1);
+    }
     for (int64_t s = nb; s < (int64_t) owner_.size(); ++s) {
         const int32_t o = owner_[(size_t) s];
-        if (o >= 0) res_[(size_t) ((s - nb) / ext_per_layer_) * n_expert_ + o] = -1;
+        if (o < 0) continue;
+        const size_t idx = (size_t) ((s - nb) / ext_per_layer_) * n_expert_ + o;
+        const int32_t phys = direct_phys_.empty() ? (int32_t) (s - nb) : direct_phys_[(size_t) (s - nb)];
+        if (phys < kept) kept_direct_[idx] = phys;
+        res_[idx] = -1;
     }
     owner_.resize((size_t) nb);
     busy_.resize((size_t) nb);
-    ext_.close();
+    direct_phys_.clear();
+    if (!kept) ext_.close();
     ext_cap_.clear();
     ext_per_layer_ = 0;
 }
@@ -639,9 +666,9 @@ const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) 
 
 bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers) {
     if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
-    uint64_t free_b = 0, total_b = 0;
+    uint64_t free_b = 0;
     std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return false;
+    if (!query_free_mem(s_.name, free_b, why)) return false;
     free_b += lent_bytes_;
     if (free_b >= bytes + free_floor_) return true;
     return lend_bytes(bytes + free_floor_ - free_b, scratch, preserve, staged_layers);
@@ -729,12 +756,8 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     const uint64_t mod_room = (v8_tier && token_ > 0) ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
     const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (mod_room > 0 ? std::min(reserve_, mod_room) : reserve_);
     if (partial_lend() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_bytes()) {   // a bounded lend: map the tail again
-        uint64_t free_b = 0, total_b = 0;
-        std::string why;
-        if (!core::device_memory(-1, free_b, total_b, why)) {
-            err = s_.name + ": cannot query the free device memory: " + why;
-            return false;
-        }
+        uint64_t free_b = 0;
+        if (!query_free_mem(s_.name, free_b, err)) return false;
         const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
         const bool all = free_b >= free_floor_ + (uint64_t) lent;
         const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
@@ -751,9 +774,8 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     }
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
     if (lent_per_layer_ == 0 && per_layer_ > 0 && per_layer_ < planned_per_layer_) {
-        uint64_t free_b = 0, total_b = 0;
-        std::string why;
-        if (core::device_memory(-1, free_b, total_b, why)) {
+        uint64_t free_b = 0; std::string why;
+        if (query_free_mem(s_.name, free_b, why)) {
             const uint64_t scratch_b = (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_;
             const uint64_t avail = free_b + (uint64_t) cache_.mapped_bytes() + scratch_b;
             const int64_t could = tiered_copies
@@ -767,12 +789,8 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         return true;
     }
     const int64_t want = std::max(lent_per_layer_, planned_per_layer_);
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
-        return false;
-    }
+    uint64_t free_b = 0;
+    if (!query_free_mem(s_.name, free_b, err)) return false;
     const int64_t n = tiered_copies
         ? fit_tiered_slots(free_b, reclaim_room, free_floor_, want)
         : core::policy::reclaim_slots(free_b, reclaim_room, free_floor_, one_each_, want);
@@ -824,12 +842,7 @@ bool ExpertTier::resize_weighted_base(uint64_t& free_b, uint64_t room, std::stri
     base_cap_.clear();
     cache_.close();
     if (!reopen_base(per_layer_, err)) return false;
-    uint64_t total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
-        return false;
-    }
+    if (!query_free_mem(s_.name, free_b, err)) return false;
     const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
     const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
     const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
@@ -838,12 +851,8 @@ bool ExpertTier::resize_weighted_base(uint64_t& free_b, uint64_t room, std::stri
 }
 
 bool ExpertTier::plan_ext(std::string& err) {
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
-        return false;
-    }
+    uint64_t free_b = 0;
+    if (!query_free_mem(s_.name, free_b, err)) return false;
     const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !direct_vram_ssd_ && exact_per_layer_ <= 0;
     // a lead-copies tier holds every expert its copy slots can take in the base slots (its RAM holds no more), so extra slots
     // beside the prompt workspaces could not be filled; an exact --expert-cache still opens them to honour the count
@@ -867,7 +876,7 @@ bool ExpertTier::plan_ext(std::string& err) {
     grow_start();
     if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
     if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_per_layer_)) {
-        (void) core::device_memory(-1, free_b, total_b, why);
+        std::string why; (void) query_free_mem(s_.name, free_b, why);
         err = core::exact_slots_refusal(s_.expert_cache, per_layer_ + ext_per_layer_, " per layer", free_b,
                                         s_.vram_reserve_mib);
         return false;
@@ -880,12 +889,8 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     set_free_floor(mib);
     lend_all();
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
-        return false;
-    }
+    uint64_t free_b = 0;
+    if (!query_free_mem(s_.name, free_b, err)) return false;
     base_layer_cap_ = 0;
     if (lent_per_layer_ > 0) {
         const int64_t n = (homes_.main == 0 && any_per_expert())
@@ -893,10 +898,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
             : core::policy::reclaim_slots(free_b, reserve_, free_floor_, one_each_, lent_per_layer_);
         if (n >= 1 && !reopen_base(n, err)) return false;   // nothing fits above the new reserve: the slots stay lent
         if (n >= 1) planned_per_layer_ = n;
-        if (!core::device_memory(-1, free_b, total_b, why)) {
-            err = s_.name + ": cannot query the free device memory: " + why;
-            return false;
-        }
+        if (!query_free_mem(s_.name, free_b, err)) return false;
     }
     const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !direct_vram_ssd_ && exact_per_layer_ <= 0;
     const bool no_ext_filler = lead_on_ && exact_per_layer_ <= 0;   // as in plan_ext
@@ -919,10 +921,9 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
 void ExpertTier::grow_start() {
     if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
     // KV growth may have reduced free VRAM after attach(); clamp regrowth so it never violates free_floor_.
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot query free device memory before growing: %s", why.c_str());
+    uint64_t free_b = 0; std::string why;
+    if (!query_free_mem(s_.name, free_b, why)) {
+        basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot grow yet: %s", why.c_str());
         return;
     }
     const int64_t uniform_fit = core::policy::grow_slots(
@@ -950,7 +951,7 @@ void ExpertTier::grow_start() {
             for (int64_t s = 0; s < n; ++s) slot_bytes.push_back((int64_t) s_.layers[(size_t) l].blob_bytes);
     }
     std::string err;
-    if (!ext_.open_sized(slot_bytes, n_layers_, n_expert_, err, copy_stream_)) {
+    if (!open_extension(slot_bytes, err)) {
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot take back its %lld slots per layer beside the prompt workspaces: %s",
                           (long long) n, err.c_str());
         return;
@@ -988,6 +989,7 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     }
     if (ext_per_layer_ == 0 && ext_n_ > 0)
         closed += any_per_expert() ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_;
+    if (!kept_direct_.empty()) closed -= std::min(closed, (uint64_t) ext_.mapped_bytes());
     if (closed == 0) return 0;
     return closed + free_floor_ > free_bytes ? closed + free_floor_ - free_bytes : 0;
 }

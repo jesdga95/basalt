@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels.cpp - KernelOps setup, cache save and restore, batch opening and position staging.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/adapter/apply.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
 
@@ -105,6 +106,12 @@ bool KernelOps::shared_scratch() {
             !c->alloc((void**) &c->sh_h, (size_t) nf * R * 4) || !c->alloc(&c->sh_q1, kernels::native_q8_1_bytes(kAttnEmbd, R)) ||
             !c->alloc(&c->sh_q2, kernels::native_q8_1_bytes(nf, R)))
             return false;
+        if (const int rank = g_.adapter_rank; rank > 0) {
+            namespace ka = kernels::adapter;
+            if (!c->alloc((void**) &c->ad_rows, (size_t) R * 4) || !c->alloc((void**) &c->ad_z[0], ka::scratch_floats(2, R * kHcMult, rank) * 4) ||
+                !c->alloc((void**) &c->ad_z[1], ka::scratch_floats(1, R, rank) * 4) || !c->alloc((void**) &c->ad_z[2], ka::scratch_floats(1, R, rank) * 4))
+                return false;
+        }
         cudaMemset(c->ids, 0xff, (size_t) R * kTopK * 4);
         w = c;
     }
@@ -128,6 +135,32 @@ bool KernelOps::shared_scratch() {
     sh_q1_ = sc_->sh_q1;
     sh_q2_ = sc_->sh_q2;
     return true;
+}
+
+void KernelOps::stage_adapters(std::span<const int32_t> rows, void* stream) {
+    adapted_ = std::any_of(rows.begin(), rows.end(), [](int32_t a) { return a >= 0; });
+    if (adapted_) put_words(rows.data(), sc_->ad_rows, (int) rows.size(), stream);
+}
+
+void KernelOps::adapt(int il, std::initializer_list<std::pair<At, float*>> to, const float* x, int rows, int region, void* stream) {
+    if (!adapted_) return;
+    const adapter::Bank& bank = *m_.adapters();
+    std::vector<adapter::Step> steps;
+    for (const auto& [at, y] : to) steps.push_back({place_of(il, at), y, bank.places().list[(size_t) place_of(il, at)].out});
+    const int streams = to.begin()->first == At::Stream ? kHcMult : 1;
+    adapter::window(bank, dev_, steps, x, adapter::Num::F32, adapter::Num::F32, rows * streams, sc_->ad_rows, sc_->ad_z[region], stream, streams);
+}
+
+void KernelOps::adapt_chunk(int il, At at, const float* x, float* y, int64_t rows, void* stream) {
+    if (!adapts_chunk(il, at)) return;
+    const adapter::Place& p = m_.adapters()->places().list[(size_t) place_of(il, at)];
+    if (at == At::Stream) rows *= kHcMult;
+    const int64_t most = batch_ ? kAttnBatchRows : m_.batch_rows();
+    for (int64_t t = 0; t < rows; t += most) {
+        const adapter::Step s{place_of(il, at), y + t * p.out, p.out};
+        adapter::chunk(*m_.adapters(), dev_, adapter_, {&s, 1}, x + t * p.in, adapter::Num::F32, adapter::Num::F32, std::min(most, rows - t),
+                       batch_ ? batch_->adapter_scratch() : sc_->ad_z[2], stream);
+    }
 }
 
 size_t KernelOps::cache_bytes(int64_t positions) const {
@@ -291,6 +324,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[0] = freq_[0];
     c.freq[1] = freq_[1];
     c.rope = rope_;
+    c.adapter = &adapter_;
     batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
     return batch_ != nullptr;
 }
@@ -380,13 +414,18 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
         if (fixed_.backed() < 1) {
             bool refused = false;
             ok = fixed_.back(1, pool, nullptr, refused, e, keep);
+            if (!ok) pool_short_ = refused || fixed_.out_of_memory();
+            if (!fixed_.usable()) { err = e; return false; }
         }
         for (int il = 0; il < g_.n_layers && ok; ++il) {
             if (pk_[(size_t) il].empty()) continue;
             bool refused = false;
             ok = pk_[(size_t) il].back(rows_of(il, positions), pool, nullptr, refused, e, keep);
+            if (!ok) pool_short_ = refused || pk_[(size_t) il].out_of_memory();
+            if (!pk_[(size_t) il].usable()) { err = e; return false; }
         }
         if (ok) {
+            pool_short_ = false;
             backed_positions_ = positions;
             return true;
         }

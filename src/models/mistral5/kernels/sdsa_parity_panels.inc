@@ -310,3 +310,164 @@ void bench_rows_tc(cudaStream_t st) {
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
     for (void* p : {(void*) dk, (void*) dv, (void*) dq, (void*) dout, (void*) d_all, (void*) d_pos, (void*) d_sel}) cudaFree(p);
 }
+
+// Compare one or four screened panels with separate dense passes. Vary one-hot
+// query amplitudes across panels while keeping the first and last queries equal.
+void test_idx_panel_shape(cudaStream_t st, bool bench, int rows, int ld) {
+    constexpr int heads = 4, k = 2048;
+    auto* keys = zeros<uint32_t>(size_t(ld) * kIdxRowBytes / 4);
+    auto* queries = zeros<float>(rows * kIdxDim);
+    auto* scores = zeros<float>(size_t(32) * ld);
+    auto* sel = zeros<int32_t>(rows * k);
+    const size_t scratch_bytes = idx_topk_scratch_bytes(32, k, ld);
+    auto* scratch = zeros<uint8_t>(scratch_bytes);
+    std::vector<float> q(rows * heads * kIdxDim);
+    for (int r = 0; r < rows; ++r)
+        for (int h = 0; h < heads; ++h)
+            q[(r * heads + h) * kIdxDim + 32 * h] = r == rows - 1 || !r ? 1.f : float(1 << (h * (r / 32) % 4));
+    auto* d_q = dev(q);
+    std::mt19937 rng(749);
+    for (int live : {ld / 2 + rows - 31, ld}) {
+        const bool edge = live != ld;
+        std::vector<uint8_t> raw(size_t(live) * kIdxRowBytes);
+        std::vector<float> w(rows * heads);
+        std::vector<int32_t> pos(rows);
+        std::iota(pos.begin(), pos.end(), live - rows);
+        for (int i = 0; i < live; ++i) {
+            auto* p = raw.data() + size_t(i) * kIdxRowBytes;
+            for (int h = 0; h < heads; ++h) p[h * 32] = uint8_t(32 + rng() % 64);
+            const float scale = 1.f;
+            std::memcpy(p + kIdxDim, &scale, sizeof(scale));
+            if (edge) {
+                p[0] = 0;
+                p[32] = (i / 128) % 16 == 0 ? 0x38 : 0;   // concentrate winners in one stripe
+            }
+        }
+        if (edge) {
+            // Each panel samples many winners, but the whole prefix has at most 1,024.
+            for (int r = 0; r < rows; r += 32) {
+                for (unsigned j = 0; j < 1024u / unsigned(rows / 32); ++j) {
+                    const unsigned tick = j * 64 + ((j * 2654435761u + 980026789u) >> 26);
+                    const auto band = (uint64_t(tick) * ((live - rows + r + 1) / 8)) >> 16;
+                    raw[band * 8 * kIdxRowBytes] = 0x38;
+                }
+            }
+        }
+        for (int r = 0; r < rows; ++r) {
+            for (int h = 0; h < heads; ++h) {
+                // Interleave short lists, overflowing stripes and exact ties in one panel.
+                w[r * heads + h] = edge ? float(r % 3 < 2 && r % 3 == h) : float(1 << ((h + r) % 4));
+            }
+        }
+        SdsaCache cache{};
+        cache.idx = dev(raw);
+        auto* d_pos = dev(pos);
+        auto* d_w = dev(w);
+        idx_panels(cache, live, d_q, rows, keys, queries, st);
+        auto separate = [&](bool filter) {
+            for (int r = 0; r < rows; r += 32) {
+                const int end = live - rows + r + 32;
+                if (filter) {
+                    expect(idx_panel_select(queries + r * kIdxDim, d_w + r * heads, d_pos + r, keys, 32, end, scores,
+                                            ld, sel + r * k, scratch, st), "separate screen selected");
+                } else {
+                    idx_panel_scores(queries + r * kIdxDim, d_w + r * heads, d_pos + r, 32, k, keys, end, scores, ld, st);
+                    idx_topk(scores, ld, d_pos + r, 32, k, end, sel + r * k, scratch, st);
+                }
+            }
+        };
+        auto run = [&](int count, int end, void* tmp) {
+            return idx_panel_select(queries, d_w, d_pos, keys, count, end, scores, ld, sel, tmp, st);
+        };
+        expect(!run(rows, ld / 2 + rows - 32, scratch), "short first panel refused");
+        expect(!run(rows, live, nullptr), "missing scratch refused");
+        expect(!run(rows, live, scratch + 4), "unaligned scratch refused");
+        if (rows == 128) expect(!run(64, live, scratch), "partial panel group refused");
+        if (ld == 524288) expect(!run(32, live, scratch), "solo panel in smaller bucket refused");
+        separate(false);
+        ck(cudaStreamSynchronize(st), "dense panel");
+        const auto baseline = host(sel, rows * k);
+        const bool prior_screen = rows == 128 && ld == 1048576;
+        if (prior_screen) {
+            separate(true);
+            ck(cudaStreamSynchronize(st), "separate screens");
+            expect(host(sel, rows * k) == baseline, "separate screens match dense selection");
+        }
+        ck(cudaMemsetAsync(sel, 0xff, rows * k * sizeof(*sel), st), "clear panel selection");
+        ck(cudaMemsetAsync(scores, 0xff, size_t(32) * ld * sizeof(*scores), st), "clear panel scores");
+        ck(cudaMemsetAsync(scratch, 0xff, scratch_bytes, st), "clear panel scratch");
+        expect(run(rows, live, scratch), "screen selected");
+        ck(cudaStreamSynchronize(st), "screened panel");
+        const auto got = host(sel, rows * k);
+        expect(got == baseline, "screened panel matches all dense selections");
+        const auto retry = host(reinterpret_cast<int32_t*>(scratch), rows);
+        if (edge) {
+            for (int r = 0; r < rows; ++r)
+                expect(retry[r] == (r % 3 == 2 ? -1 : pos[r]), "retry only short or overflowing rows");
+        } else {
+            expect(std::find(retry.begin(), retry.end(), -1) != retry.end(), "screening avoids a full fallback");
+        }
+        for (int r = 0; r < rows; ++r) {
+            if (r % 32 > 2 && r % 32 != 31) continue;
+            std::vector<float> ref(pos[r] + 1);
+            for (int i = 0; i <= pos[r]; ++i) {
+                double dot = 0;
+                for (int h = 0; h < heads; ++h)
+                    dot += double(w[r * heads + h]) * q[(r * heads + h) * kIdxDim + 32 * h] *
+                           host_e4m3(raw[size_t(i) * kIdxRowBytes + 32 * h]);
+                ref[i] = float(dot);
+            }
+            const auto ids = cpu_topk_ref(ref.data(), pos[r] + 1, k);
+            expect(std::equal(ids.begin(), ids.end(), got.begin() + r * k), "screened panel matches CPU selection");
+        }
+        std::printf("TOPKHASH %s_%d %016llx\n", rows == 32 ? "panel" : "group", live,
+                    (unsigned long long) fnv64(reinterpret_cast<const float*>(got.data()), got.size()));
+        if (bench && !edge) {
+            cudaEvent_t start, end;
+            ck(cudaEventCreate(&start), "panel start");
+            ck(cudaEventCreate(&end), "panel end");
+            for (bool filtered : {false, true, true, false}) {
+                ck(cudaEventRecord(start, st), "panel start");
+                for (int i = 0; i < 100; ++i) {
+                    if (filtered) expect(run(rows, live, scratch), "timed screen selected");
+                    else separate(prior_screen);
+                }
+                ck(cudaEventRecord(end, st), "panel end");
+                ck(cudaEventSynchronize(end), "panel sync");
+                float ms = 0;
+                ck(cudaEventElapsedTime(&ms, start, end), "panel elapsed");
+                const double keys_read = double(rows / 32) * (live - (rows - 32) / 2);
+                std::printf("BENCH idx_panel rows=%d ld=%d %-8s %.2f us/call (%.1f GB/s logical key input)\n",
+                            rows, ld, filtered ? "screen" : prior_screen ? "separate" : "dense",
+                            ms * 10, keys_read * kIdxRowBytes / (ms * 1e4));
+            }
+            cudaEventDestroy(start);
+            cudaEventDestroy(end);
+        }
+        if (!edge) {
+            // Replay the first query by itself and as the last row of a panel ending at the same key.
+            const int end = pos.front() + 1;
+            idx_scores(d_q, d_w, d_pos, 1, heads, k, cache, end, scores, ld, st);
+            idx_topk(scores, ld, d_pos, 1, k, end, sel, scratch, st);
+            ck(cudaStreamSynchronize(st), "single query");
+            const auto single = host(sel, k);
+            expect(std::equal(single.begin(), single.end(), got.begin()), "panel matches a single query");
+            std::iota(pos.begin(), pos.end(), end - rows);
+            ck(cudaMemcpyAsync(d_pos, pos.data(), rows * sizeof(*d_pos), cudaMemcpyHostToDevice, st), "shift panel");
+            ck(cudaMemcpyAsync(d_w + (rows - 1) * heads, d_w, heads * sizeof(*d_w), cudaMemcpyDeviceToDevice, st), "move weights");
+            expect(run(rows, end, scratch), "shifted panel selected");
+            ck(cudaStreamSynchronize(st), "shifted panel");
+            expect(host(sel + (rows - 1) * k, k) == single, "selection independent of panel position");
+        }
+        cudaFree(d_pos);
+        cudaFree(d_w);
+        cudaFree(cache.idx);
+    }
+    for (void* p : {(void*) keys, (void*) queries, (void*) scores, (void*) sel, (void*) scratch, (void*) d_q}) cudaFree(p);
+}
+
+void test_idx_panel_select(cudaStream_t st, bool bench) {
+    test_idx_panel_shape(st, bench, 32, 1 << 20);
+    test_idx_panel_shape(st, bench, 128, 1 << 19);
+    test_idx_panel_shape(st, bench, 128, 1 << 20);
+}

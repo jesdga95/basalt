@@ -41,7 +41,7 @@ gpu 0,1: GPU 0 is listed twice
 gpu-mode "auto": expected peer, split or tensor
 gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more
 gpu-share: gpu names one card (gpu "0"); shares need two or more
-gpu-mode split: Hy4-flash does not run it; it runs peer
+gpu-mode split: GLM-5.3-Flash does not run it; it runs peer
 gpu-mode tensor: Qwen3.8-27B does not run it (not built); it runs peer or split
 gpu-mode peer: Hy4-flash takes at most 4 cards (the main card and 3 peers); gpu names 5
 gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: ...; use gpu 0
@@ -106,6 +106,13 @@ The flow is the same for every model: parse and narrow the cards; check `gpu_mod
 mode takes, is refused before the load and in `--gpu-plan`); the model states what it can divide, the shared layer deals or cuts
 it (a split cut that fits is kept; without `gpu-share`, one that does not fit moves layers onto a card with room, and a
 part that still does not fit is refused with its numbers); the model's `*_open` places its part; both start lines print.
+
+Host VMM mappings for a RAM expert tier and its direct-staging ring are scoped to the model's cards (`ExpertTierSpec::gpus`):
+the access descriptors, cumulative pin budget (`host_vmm_pin_budget`) and mapped-VRAM limit
+(`min_mapped_vram`) cover only those cards, and each allocation is tracked per card when only one model card reads it.
+An extra host-mappable card visible to the process for an offloaded encoder or drafter is not a reader, so mapping the
+arena into it would consume that card's residency for nothing. With no card list, the helpers fall back to the previous
+behavior over the active host-mappable cards.
 
 ### What a model declares
 

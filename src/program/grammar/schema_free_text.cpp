@@ -158,7 +158,7 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
         for (const std::string& ch : utf8_chars(text)) state = go[(size_t) state].at(ch);
         return state;
     };
-    for (const std::string& tag : {close, "\n" + close}) {
+    for (const std::string& tag : close.empty() ? std::vector<std::string>{} : std::vector<std::string>{close, "\n" + close}) {
         const int closed = state_of(tag), padded = state_of(tag + "\n");
         for (char ch : close_whitespace) {
             delta[(size_t) closed][std::string(1, ch)] = padded;
@@ -196,10 +196,16 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
 
 }  // namespace
 
-std::string free_text_rule(SchemaConverter& c, const std::string& text_end, const std::string& param_close,
-                           const std::string& param_open, const std::string& fn_close, bool strict, bool reserve_object) {
+std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict, bool reserve_object) {
+    const std::string &text_end = form.text_end, &param_open = form.param_open, &fn_close = form.fn_close;
+    if (!form.text_never.empty() && !text_end.empty()) {
+        if (strict) return std::string();
+        std::vector<std::string> tags = form.text_never;
+        tags.push_back(text_end);
+        return add_free_text_any(c, tags, "free-text-n-", {}, reserve_object, std::string());
+    }
     const std::string nl_close = "\n" + text_end + "\n";
-    if (text_end.empty() || param_close != nl_close || param_open.empty() || fn_close.empty())
+    if (text_end.empty() || form.param_close != nl_close || param_open.empty() || fn_close.empty())
         return strict ? std::string() : add_free_text(c, text_end, reserve_object);
     // A real value close can be inline as well as on its own line. The output parser ignores intervening whitespace.
     // When required parameters remain, also rule out any closing tag after a parameter's close on its own line,

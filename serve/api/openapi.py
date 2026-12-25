@@ -105,6 +105,19 @@ def _schemas() -> dict:
             "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
             "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
             "required": ["prompt"], "additionalProperties": True},
+        # /v1/completions/stream's first body line: what /v1/completions takes, less the prompt - the input
+        # arrives as the lines after it. The raw samplers /v1/completions takes are taken as well.
+        "SessionRequest": {"type": "object", "properties": {
+            "model": {"type": "string"},
+            "stream": {"type": "boolean",
+                       "description": "true (the default): the session answers as text/event-stream events; "
+                                      "false: the whole session as one JSON object"},
+            "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
+            "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
+                     "description": "string stops; a token-id session (prompt_tokens) takes none - a stop can "
+                                    "cut a token, which the session's token-id continuation cannot represent exactly"},
+            "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
+            "additionalProperties": True},
         "ChatRequest": {"type": "object", "properties": {
             "model": {"type": "string", "description": "the loaded model's alias; one model loaded: any name"},
             "messages": {"type": "array", "items": _ref("ChatMessage")},
@@ -238,6 +251,7 @@ def _schemas() -> dict:
         "Model": {"type": "object", "properties": {
             "id": {"type": "string"}, "object": {"const": "model"}, "created": {"type": "integer"},
             "owned_by": {"type": "string"}, "context_length": {"type": "integer"},
+            "parent": {"type": "string", "description": "an adapter entry: the id of the model whose engine it runs on"},
             "reasoning": {"type": "object", "properties": {
                 "supported_efforts": {"type": "array", "items": {"type": "string"}},
                 "default_effort": {"type": ["string", "null"], "description": "the level a request naming no effort gets, one of supported_efforts; null for a model with no effort levels"}}}}},
@@ -287,6 +301,22 @@ def _paths() -> dict:
                                                "text/event-stream": {"schema": _ref("ChatChunk")}}},
                            "400": _err(), "401": _err()}})},
         "/v1/completions": {"post": post("Chat", "createCompletion", "the raw completion path", "CompletionRequest")},
+        "/v1/completions/stream": {"post": {
+            "tags": ["Chat"], "summary": "a streaming-input session: the body's lines feed it as it runs",
+            "operationId": "createCompletionStream",
+            "requestBody": {"required": True, "content": {"application/x-ndjson": {
+                "schema": _ref("SessionRequest"),
+                "description": "NDJSON: the first line is the request object (SessionRequest); every line after "
+                               "is one input chunk, {\"prompt\": text} or {\"prompt_tokens\": [ids]}, optionally "
+                               "with \"sampling\" overrides or a \"max_tokens\" cap; each chunk continues the "
+                               "session's context. The body's end ends the session's input. Chunked or by "
+                               "Content-Length."}}},
+            "responses": {"200": {"description": "the session: text/event-stream events (\"chunk\"/\"text\", "
+                                                  "\"chunk\"/\"done\", \"done\", keep-alives) by default, or one "
+                                                  "JSON object under \"stream\": false",
+                                   "content": {"text/event-stream": {"schema": {"type": "string"}},
+                                               "application/json": {"schema": {"type": "string"}}}},
+                          "400": _err(), "401": _err()}}},
         "/v1/messages": {"post": post("Messages", "createMessage", "one answer, streamed or not", "MessagesRequest",
                                       {"responses": {"200": {"description": "the message, or `text/event-stream` events under `stream`",
                                                              "content": {"application/json": {"schema": _ref("MessagesResponse")},
