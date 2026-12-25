@@ -10,6 +10,7 @@ DsparkDrafter::DsparkDrafter(std::unique_ptr<Impl> i) : p_(std::move(i)) {}
 DsparkDrafter::~DsparkDrafter() {
     const Impl& d = *p_;
     if (d.blocks == 0) return;
+    if (d.wanted > 0) basalt::log::info("basalt deepseek41", "drafter: %.1f%% of the experts its blocks want were held, %lld swaps", 100.0 * (double) d.wanted_held / (double) d.wanted, d.swaps);
     basalt::log::info("basalt deepseek41", "drafter: %lld blocks, %.2f ms each (stages %.2f, head %.2f)", (long long) d.blocks,
                       (d.ms_body + d.ms_head) / (double) d.blocks, d.ms_body / (double) d.blocks, d.ms_head / (double) d.blocks);
 }
@@ -279,6 +280,7 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
                 return false;
             }
         }
+        if (d.h_want) d.swap_apply();
         cudaEventRecord(d.ev0, d.st);
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;
         cudaEventRecord(d.ev_body, d.st);
@@ -290,6 +292,7 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         d.block_pos = pos;
         d.block_anchor = anchor;
         d.n_out = n_out;
+        if (d.h_want) d.swap_start();
     } catch (const std::exception& e) {
         err = std::string("dspark draft: ") + e.what();
         return false;
@@ -310,6 +313,7 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
         err = std::string("dspark draft: ") + cudaGetErrorString(e);
         return false;
     }
+    if (d.h_want) d.swap_note();
     float body = 0, all = 0;
     cudaEventElapsedTime(&body, d.ev0, d.ev_body);
     cudaEventElapsedTime(&all, d.ev0, d.ev1);

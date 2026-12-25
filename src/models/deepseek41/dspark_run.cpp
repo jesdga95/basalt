@@ -2,6 +2,8 @@
 #include "models/deepseek41/dspark_internal.hpp"
 #include "basalt/kernels/pdl.hpp"
 
+#include <utility>
+
 namespace basalt::models::deepseek41 {
 
 // The block's stages: its inputs (the metadata and the anchor's row, read from the mapped staging by a kernel: copy
@@ -71,6 +73,12 @@ void DsparkDrafter::Impl::run_body() {
         hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, nullptr, normed, st);
         ra.n_expert = s.n_exp;
         router(normed, s.router, s.router_bias, kT, ra, rlogits, ids, rw, st);
+        if (s.router_all) {
+            RouterArgs all = ra;
+            all.n_expert = kExperts;
+            router(normed, s.router_all, s.bias_all, kT, all, want_logits, want_ids, want_w, st);
+            copy_words(want_ids, d_want + (size_t) l * kT * kUsed, kT * kUsed, st);
+        }
         kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
         after(st, br_st, ev_br[0]);
         // the last stage's routed experts run for the rows the head reads only: its other rows feed nothing
@@ -95,6 +103,83 @@ void DsparkDrafter::Impl::run_body() {
     }
     // collapse with the last FFN's pre-mix (no head mix), norm
     hc_pre_rms_norm(x, coef_f[(kStages - 1) & 1], kHcCoef, out_norm, kT, kN, kEps, hcout, normed, st);
+}
+
+void DsparkDrafter::Impl::swap_note() {
+    for (int l = 0; l < kStages; ++l) {
+        for (float& v : want[l]) v *= kWantDecay;
+        bool in[kExperts] = {};
+        for (const int e : held[l]) in[e] = true;
+        const int rows = l == kStages - 1 ? n_out : kT;   // the last stage's other rows feed nothing
+        for (int i = 0; i < rows * kUsed; ++i)
+            if (const int e = h_want[(size_t) l * kT * kUsed + (size_t) i]; e >= 0 && e < kExperts) {
+                want[l][e] += 1.f;
+                ++wanted;
+                wanted_held += in[e];
+            }
+    }
+}
+
+void DsparkDrafter::Impl::swap_apply() {
+    if (swap_stage < 0 || !swap_in.idle()) return;
+    Stage& s = stage[swap_stage];
+    const int l = swap_stage;
+    swap_stage = -1;
+    if (!swap_in.wait()) {
+        basalt::log::warn("basalt deepseek41", "drafter: an expert's read failed; its experts stay as they are");
+        swap_fd = -2;
+        return;
+    }
+    void* to[3] = {s.gate_exps.p, s.up_exps.p, s.down_exps.p};
+    for (int k = 0; k < 3; ++k)
+        cudaMemcpyAsync((uint8_t*) to[k] + (size_t) swap_slot * piece_bytes[k], swap_in.data() + swap_to[k] + swap_skip[k], piece_bytes[k], cudaMemcpyDeviceToDevice, st);
+    cudaMemcpyAsync(s.router + (size_t) swap_slot * kN, s.router_all + (size_t) swap_expert * kN, (size_t) kN * 4, cudaMemcpyDeviceToDevice, st);
+    cudaMemcpyAsync(s.router_bias + swap_slot, s.bias_all + swap_expert, 4, cudaMemcpyDeviceToDevice, st);
+    held[l][(size_t) swap_slot] = swap_expert;
+    swap_moved = true;
+    ++swaps;
+}
+
+// Once the block was launched. A block whose launch follows copies out of the landing place may still be reading it: the
+// next read starts a block later (draft_end waits for the stream in between).
+void DsparkDrafter::Impl::swap_start() {
+    if (std::exchange(swap_moved, false) || swap_fd == -2 || swap_stage >= 0) return;
+    if (swap_fd == -1) {
+        std::string why;
+        swap_fd = platform::open_fd_utf8(pack_path);
+        const uint64_t room = ((piece_bytes[0] + piece_bytes[1] + piece_bytes[2] + 3 * 8192) / (2u << 20) + 1) * (2u << 20);
+        if (swap_fd < 0 || !swap_in.open(main.tiers().drive_map, swap_fd, room, why)) {
+            basalt::log::warn("basalt deepseek41", "drafter: its experts stay as they are: %s", why.c_str());
+            swap_fd = -2;
+            return;
+        }
+        basalt::log::info("basalt deepseek41", "drafter: its experts follow the text, read straight to the card");
+    }
+    float best = kSwapMargin;
+    for (int l = 0; l < kStages; ++l) {
+        bool in[kExperts] = {};
+        for (const int e : held[l]) in[e] = true;
+        int out = -1, slot = 0;
+        for (int e = 0; e < kExperts; ++e) if (!in[e] && (out < 0 || want[l][e] > want[l][out])) out = e;
+        for (int i = 1; i < (int) held[l].size(); ++i) if (want[l][held[l][(size_t) i]] < want[l][held[l][(size_t) slot]]) slot = i;
+        if (out >= 0 && want[l][out] - want[l][held[l][(size_t) slot]] > best) {
+            best = want[l][out] - want[l][held[l][(size_t) slot]];
+            swap_stage = l;
+            swap_slot = slot;
+            swap_expert = out;
+        }
+    }
+    if (swap_stage < 0) return;
+    core::CardReads::Blob b[3];
+    uint64_t at = 0;
+    for (int k = 0; k < 3; ++k) {
+        const uint64_t off = piece_at[swap_stage][k] + (uint64_t) swap_expert * piece_bytes[k];
+        swap_skip[k] = off % 512;
+        swap_to[k] = at;
+        b[k] = {off - swap_skip[k], (swap_skip[k] + piece_bytes[k] + 511) / 512 * 512, at};
+        at = (at + b[k].bytes + 4095) / 4096 * 4096;
+    }
+    swap_in.start(b, 3);
 }
 
 // The main model's output matrix and the Markov chain over the first `n` rows (row i is biased by the token before

@@ -155,6 +155,8 @@ public:
     /// What the flags ask of the expert tiers.
     const model::LoadRequest& tiers() const { return tiers_; }
     void set_tiers(const model::LoadRequest& req) { tiers_ = req; }
+    /// --low-ram: one card, with the pack's drives beside RAM as a source of a window's experts.
+    bool low_ram() const { return tiers_.low_ram && cards() == 1 && tiers_.gpus.mode == program::GpuMode::One; }
     /// The CUDA device the dense tensors live on.
     int device() const { return device_; }
     /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.

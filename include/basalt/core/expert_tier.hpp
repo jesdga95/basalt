@@ -25,6 +25,7 @@
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
+#include "basalt/core/card_reads.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/core/tier_policy.hpp"
 
@@ -142,6 +143,13 @@ struct ExpertTierSpec {
     uint64_t lend_segment = 0;
     /// A prompt can read direct-file experts still mapped beside its workspace.
     bool keep_direct = false;
+    /// --low-ram: the file holds experts a decode window needs. The card computes them (their bytes cross as they land), the
+    /// bus takes RAM experts beside them and the next layer's forecast ahead of its lookup, and refills land in page-padded
+    /// RAM places around the file cache. One card, copies only.
+    bool low_ram = false;
+    /// --drive-map: with low_ram, the file's experts go from the drives straight into the card (CardReads). Empty: through RAM.
+    std::string drive_map;
+    bool diag_check_experts = false;   ///< at the end, compare every expert RAM and the card hold with the file
     /// Per-tier device scratch blob slots reserved for non-evicting fetch() transfers of cold RAM misses (0: off,
     /// fetch() claims permanent LRU slots as before). When > 0, all pinned RAM misses are eligible for PCIe fetch:
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
@@ -206,6 +214,7 @@ public:
         bool again[kMaxK] = {};            ///< a miss that repeats one from the last kPromoteWindow tokens
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
+        bool late[kMaxK] = {};             ///< `dev` is a scratch place the file read's pieces cross into as they land
         bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
     };
 
@@ -378,6 +387,25 @@ public:
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
     void release_fetch(cudaStream_t main);
+    /// Gives the experts `lk` is still reading from the file a scratch place on the card (`dev`, marked `late`), so the
+    /// GPU computes them; after fetch, with low_ram. How many it took. Their work is queued after
+    /// send_late, and release_fetch goes behind that work.
+    int reserve_late(int layer, Lookup& lk);
+    /// Copies the late experts' pieces over the bus as the reads land, and makes `main` wait for
+    /// the last of them. `main` must not sit behind a host word meanwhile: on Windows the copies would not start.
+    bool send_late(Lookup& lk, cudaStream_t main, std::string& err);
+    /// Starts reading the best of the experts `ids` (best first) a forecast names for `layer` into its RAM place, when only
+    /// the file holds it and a reader is idle; the layer's lookup finds it there or on its way. A wrong forecast gives its
+    /// place up first. Never waits. Off while the drives reach the card.
+    void read_ahead(int layer, const int32_t* ids, int n);
+    bool reads_ahead() const { return ahead_on_; }
+    /// Sends the experts `ids` (best first) a forecast names for `layer`, held in RAM but not on the card, over the bus
+    /// into a bank of their own before the layer asks for them; its lookup finds them there, landed or on their way. A
+    /// wrong forecast costs the copy only. Never waits. `main` has queued all its reads of the layer before's bank.
+    static constexpr int kPushMost = 5;     ///< experts a layer sends ahead, into one of two banks
+    void push_ahead(int layer, const int32_t* ids, int n, cudaStream_t main);
+    /// The reads the lookup of `layer` marked `reading` have landed.
+    bool await_layer_reads(int layer, std::string& err);
     /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
     /// VRAM tier (side stream, off the token path, in pieces).
     void promote(int layer, const Lookup& lk);
@@ -588,6 +616,7 @@ private:
     uint64_t blob_off_at(int layer, int e) const;
     /// Pointer to expert `e`'s pinned RAM bytes in `layer` (compact offset or slot-strided place).
     uint8_t* ram_ptr(int layer, int e) const;
+    uint64_t refill_stride(int layer) const;
     /// v8: the CPU share of a per-expert layer, in jobs grouped by their format (the uniform path above stays untouched).
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
@@ -738,6 +767,25 @@ private:
     int fetch_scratch_banks_ = 0;           ///< 0 (off), 1 (single-buffered), or 2 (double-buffered)
     int fetch_scratch_bank_ = 0;            ///< active bank for current fetch() -> release_fetch()
     bool fetch_scratch_used_ = false;
+    bool fetch_scratch_waited_ = false;     ///< the last fetch already waited for its bank
+    uint64_t fetch_scratch_off_ = 0;        ///< bytes of the bank the last fetch took
+    int late_layer_ = 0;
+    // drive_map: the late experts come from the drives straight into the scratch bank (CardReads), and their RAM
+    // places are filled from there, off the window's path
+    CardReads card_;
+    bool own_read_[kMaxK] = {};             ///< lookup entry: read_index_ names its blob in blobs_
+    bool reads_held_ = false;               ///< read_misses planned blobs_; reserve_late starts them
+    int card_at_[kMaxK] = {};               ///< lookup entry -> blob of the card's batch, -1: not in it
+    cudaStream_t fill_stream_ = nullptr;
+    std::vector<cudaEvent_t> fill_ev_;      ///< [layer] the last fill of its RAM places
+    std::vector<uint8_t> filling_;          ///< [layer] fill_ev_ was recorded and not yet seen done
+    int bank_fill_[2] = {-1, -1};           ///< the layer whose fill reads the bank
+    int64_t card_n_ = 0;
+    void admit_from_card(int layer, Lookup& lk, int i, const uint8_t* src, cudaStream_t st, bool& copied);
+    int reserve_late_places(int layer, Lookup& lk);
+    void start_held_reads(int layer, Lookup& lk);
+    void wait_fill(int layer);
+    cudaEvent_t late_ev_ = nullptr;         ///< the late copies landed
     bool fetch_scratch_released_[2] = {false, false};
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
@@ -755,6 +803,8 @@ private:
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
+    void check_experts();
+    void map_late() const;
     int ram_places_ = 0;                    ///< RAM places per layer the load holds for the lead copies (past the RAM head); 0: none
     bool lead_on_ = false;                  ///< a lead-copies tier: the copy slots fill from RAM, so no extra slots open beside the prompt workspaces
     std::vector<uint8_t> ram_home_;         ///< [layer * n_expert + e] 1 for an expert only RAM homes, in a lead tier; else empty
@@ -770,6 +820,32 @@ private:
     int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
     int read_layer_ = 0;
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
+    struct Ahead {                                ///< one forecast's reads
+        core::FileReads reads;
+        std::vector<core::FileReads::Blob> blobs;
+        int layer = -1;
+        std::vector<std::pair<int, uint64_t>> experts;   ///< each with the stamp it had before
+    };
+    static constexpr int kAheadReaders = 3;
+    Ahead ahead_[kAheadReaders];
+    bool ahead_on_ = false;
+    int64_t ahead_read_ = 0, ahead_hit_ = 0, ahead_flying_ = 0, ahead_busy_ = 0, late_n_ = 0;
+    double late_wait_ms_ = 0;
+    static constexpr int kLateMost = 12;    ///< file experts a window's layer computes on the card
+    uint8_t* push_buf_ = nullptr;           ///< two banks of kPushMost blobs, by the layer's parity
+    int push_state_ = -1;                   ///< -1 before the first call, 1 open, 0 off
+    cudaStream_t push_stream_ = nullptr;
+    cudaEvent_t push_ev_[2] = {}, push_done_[2] = {};   ///< a bank's copies landed; `main` has read a bank
+    bool push_used_[2] = {};                ///< push_done_ is still to be recorded
+    int push_layer_[2] = {-1, -1}, push_n_[2] = {};
+    int push_e_[2][kPushMost] = {};
+    int push_wait_ = -1;                    ///< the bank await_fetch waits for, -1: none
+    int64_t push_sent_ = 0, push_hit_ = 0, push_flying_ = 0, push_admitted_ = 0;
+    int take_pushed(int layer, Lookup& lk);
+    void close_push();
+    core::FileReads::Blob blob_read(int layer, int e);
+    bool finish_ahead(Ahead& a, std::string& err);
+    void match_ahead(int layer, const int32_t* ids, int k, bool* reading);
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took

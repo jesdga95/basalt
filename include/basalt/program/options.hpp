@@ -152,6 +152,9 @@ struct CommonOptions {
     int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
     int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
+    bool low_ram = false;              ///< --low-ram: the file holds experts a decode window needs
+    std::string drive_map;             ///< --drive-map: the pack's places on the raw drives
+    bool diag_check_experts = false;   ///< --diag-check-experts: compare the held experts with the pack at the end
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
     bool kv_host_vmm = false;          ///< --kv-resident host|auto: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
     bool kv_host_vmm_auto = false;     ///< --kv-resident auto: keep as many global KV layers in VRAM as fit, spill overflow to host VMM

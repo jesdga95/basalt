@@ -310,7 +310,14 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     for (const auto& tl : s.layers) max_layer_blob = std::max(max_layer_blob, tl.blob_bytes);
     if (max_layer_blob > 0)
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
+    s.diag_check_experts = tiers_.diag_check_experts;
+    if (low_ram()) {
+        s.low_ram = true;
+        s.drive_map = tiers_.drive_map;
+        s.fetch_scratch = prefillp::kLowRamScratch;
+    }
     s.ring_pieces = prefillp::kRingPieces;
+    if (low_ram()) s.ring_pieces = prefillp::kRingPieces / prefillp::kRing * prefillp::kLowRamRing;   // the RAM tier takes what a shorter ring leaves
     // The single-card STQ reader stages individual blobs in banks, not whole layers of MMQ groups.
     if (cards() == 1 && s.gpus.mode == program::GpuMode::One && s.share_stride &&
         core::current_device_integrated() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3)) {
@@ -799,6 +806,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
+    if (tiers_.low_ram && !low_ram()) basalt::log::warn("basalt deepseek41", "--low-ram works with one card: it is off");
+    if (!tiers_.drive_map.empty() && !low_ram()) basalt::log::warn("basalt deepseek41", "--drive-map does nothing without --low-ram");
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
     for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
         core::OnDevice here(card_device(c));

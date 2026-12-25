@@ -268,6 +268,18 @@ bool KernelOps::ensure_staging(std::string& err) {
             return false;
         }
         for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
+        if (m_.low_ram()) {
+            const size_t na = (size_t) rows * kAheadK;
+            if (!c.alloc((void**) &c.ah_logits, (size_t) rows * g_.n_expert * 4) || !c.alloc((void**) &c.ah_ids, na * 4) ||
+                !c.alloc((void**) &c.ah_w, na * 4))
+                return oom(err);
+            if (!c.host((void**) &c.h_ahead, na * 4, kMapped) ||
+                cudaHostGetDevicePointer((void**) &c.d_ahead, c.h_ahead, 0) != cudaSuccess) {
+                err = "deepseek41: cannot allocate the pinned expert staging";
+                return false;
+            }
+            for (size_t k = 0; k < na; ++k) c.h_ahead[k] = kIdPending;
+        }
         *c.h_join = 0;
         const size_t join_off = ((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255;
         c.d_peer_join = (uint32_t*) ((uint8_t*) c.ex_rows + join_off);

@@ -39,6 +39,8 @@ namespace basalt::models::deepseek41 {
 namespace ops_kernels_detail {
 
 constexpr uint64_t kModuleRoom = 7ull << 27;    // kernel modules still to load when the tier opens
+constexpr uint64_t kLowRamModuleRoom = 1ull << 27;   // --low-ram: kernel modules, beside the caches of a full context
+constexpr uint64_t kLowRamRoom = 9ull << 25;         // ... and modules and graphs, beside its banks and a short context's
 constexpr uint64_t kStqModuleRoom = 4ull << 27; // smaller module reserve for STQ/EXL3 packs (no MMQ instances)
 constexpr uint64_t kVisionRoom = 3ull << 29;    // what the homes leave beside them when the pack carries a projector, whether or not vision is on: it sets the homes-or-copies plan, so the plan is the same in both; the encoder borrows the copies per picture and holds no memory of its own at rest
 // One layer's GPU plan for the grouped expert kernel, uploaded with a single copy.
@@ -126,6 +128,8 @@ struct CardScratch {
     uint32_t* d_peer_join = nullptr;                 // on-card completion word signaled via P2P (tail of ex_rows)
     uint32_t join_seq = 0;                           // the value h_join was last armed with
     uint32_t peer_join_seq = 0;                      // the value d_peer_join was last armed with
+    float *ah_logits = nullptr, *ah_w = nullptr;     // the next layer's router on this layer's rows (a forecast)
+    int32_t *ah_ids = nullptr, *h_ahead = nullptr, *d_ahead = nullptr;
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     ~CardScratch() {
@@ -281,6 +285,11 @@ public:
     void stage_ids(int T, const int32_t* ids, void* stream) override {
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
     }
+    void stage_ahead(int il, int T, const float* x, void* stream) override;
+    void start_ahead(int il, int T, bool waits, void* stream);
+    static constexpr int kAheadK = 8;      // forecast experts a row
+    static constexpr int kAheadWait = 3;   // of them, those a layer that waits for the file sends ahead
+    static constexpr int kAheadCalm = 2;   // and one that does not
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                         std::string& err) override;
     bool routed_experts_staged(int il, const float*, const int32_t*, const float* w, float* out, void* stream,

@@ -63,6 +63,7 @@ void FileReads::start(const std::vector<Blob>& blobs) {
             if (blob.state) blob.state->store(State::Pending, std::memory_order_relaxed);
         ready_ = true;
         done_ = false;
+        landed_.store(0, std::memory_order_relaxed);
     }
     cv_.notify_all();
     started_ = true;
@@ -145,14 +146,22 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             ++progress[i].pending;
         }
     }
+    order_.assign(pieces_.size(), 0);
     bool ok = true;
-    const auto landed = [&](const Piece& p, bool success) {
+    int n_landed = 0;
+    const auto landed = [&](size_t i, bool success) {
+        const Piece& p = pieces_[i];
         Progress& b = progress[p.blob];
         b.ok = b.ok && success;
         ok = ok && success;
         if (--b.pending == 0) complete(blobs[p.blob], b.ok);
+        order_[(size_t) n_landed] = (int) i;
+        landed_.store(++n_landed, std::memory_order_release);
     };
-    const auto by_cache = [&](const Piece& p) { landed(p, platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip)); };
+    const auto by_cache = [&](size_t i) {
+        const Piece& p = pieces_[i];
+        landed(i, platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip));
+    };
     size_t next = 0;
     int in_flight = 0;
     int piece_of[kDepth] = {};
@@ -169,7 +178,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
                 ++in_flight;
                 return;
             }
-            by_cache(pieces_[i]);
+            by_cache(i);
         }
     };
     for (int buf = 0; buf < kDepth; ++buf) submit(buf);
@@ -180,11 +189,11 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             direct_.close();
             for (int buf = 0; buf < kDepth; ++buf) {
                 if (active[buf]) {
-                    by_cache(pieces_[(size_t) piece_of[buf]]);
+                    by_cache((size_t) piece_of[buf]);
                     active[buf] = false;
                 }
             }
-            while (next < pieces_.size()) by_cache(pieces_[next++]);
+            while (next < pieces_.size()) by_cache(next++);
             break;
         }
         for (int c = 0; c < n; ++c) {
@@ -195,12 +204,12 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const Piece& p = pieces_[(size_t) piece_of[buf]];
             active[buf] = false;
             --in_flight;
-            if (done[c].ok && p.direct && done[c].bytes == p.length) landed(p, true);
+            if (done[c].ok && p.direct && done[c].bytes == p.length) landed((size_t) piece_of[buf], true);
             else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
                 std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
-                landed(p, true);
+                landed((size_t) piece_of[buf], true);
             }
-            else by_cache(p);
+            else by_cache((size_t) piece_of[buf]);
             submit(buf);
         }
     }

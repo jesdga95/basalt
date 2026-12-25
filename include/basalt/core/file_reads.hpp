@@ -54,6 +54,17 @@ public:
     bool wait(std::string& err);
     /// Wait until this blob has landed; false if any of its pieces could not be read. Still call `wait` to drain the batch.
     bool wait_one(const ReadState& state, std::string& err);
+    /// Pieces of the batch that landed so far (0 while a batch is planned), and the RAM range of the n-th of them.
+    int landed() const { return landed_.load(std::memory_order_acquire); }
+    void landed_range(int n, const uint8_t*& at, uint64_t& bytes) const {
+        const Piece& p = pieces_[(size_t) order_[(size_t) n]];
+        at = p.dst;
+        bytes = p.copy;
+    }
+    bool finished() {
+        std::lock_guard<std::mutex> g(mu_);
+        return !started_ || done_;
+    }
 
 private:
     struct Piece {
@@ -74,6 +85,8 @@ private:
     int fd_ = -1;
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
     std::vector<Piece> pieces_;
+    std::vector<int> order_;          ///< the pieces in the order they landed
+    std::atomic<int> landed_{0};
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;

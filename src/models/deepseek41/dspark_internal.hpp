@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/card_reads.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "models/deepseek41/dspark.hpp"
 
@@ -62,6 +63,7 @@ struct Stage {
     float *router = nullptr, *router_bias = nullptr;
     uint16_t* ring = nullptr;   ///< [kWindowSlots][512] fp16
     int n_exp = kExperts;       ///< routed experts kept, the router's choices
+    float *router_all = nullptr, *bias_all = nullptr;   ///< with --drive-map: every expert's row, for what the block would route to
 };
 
 }  // namespace dspark_detail
@@ -130,6 +132,26 @@ struct DsparkDrafter::Impl {
     const float* h_emb_dev = nullptr;
     const int32_t* h_meta_dev = nullptr;
     int32_t* h_out = nullptr;    // tok[5]
+    int32_t *h_want = nullptr, *d_want = nullptr;   // [kStages][kT][kUsed] mapped: the experts all rows would route to
+    int32_t* want_ids = nullptr;
+    // With --drive-map the kept experts follow the text. What the blocks would route to decays into
+    // `want`; an expert wanted clearly more than a kept one takes its place. The drives bring it while a block runs, and it
+    // moves in ahead of the next one. A wrong pick only costs acceptance: the main model verifies every draft.
+    static constexpr float kWantDecay = 0.97f, kSwapMargin = 1.0f;
+    std::vector<int> held[kStages];          // slot -> expert
+    float want[kStages][kExperts] = {};
+    uint64_t piece_at[kStages][3] = {}, piece_bytes[3] = {};   // the tensors in the pack, bytes of one expert in each
+    core::CardReads swap_in;
+    int swap_fd = -1;                        // the pack, for the reads' check; -2: no swaps in this run
+    int swap_stage = -1, swap_slot = 0, swap_expert = 0;
+    uint64_t swap_skip[3] = {}, swap_to[3] = {};
+    bool swap_moved = false;                 // this block's launch follows copies out of the landing place
+    long long swaps = 0, wanted = 0, wanted_held = 0;
+    std::string pack_path;
+    void swap_note();
+    void swap_apply();                       // the expert that landed takes its slot, on `st`
+    void swap_start();
+    float *want_logits = nullptr, *want_w = nullptr;
     float* h_conf = nullptr;
     DsparkDrawMeta* h_draw_meta = nullptr;
     int32_t* h_q_ids = nullptr;  // [kT][kDsparkQMax]

@@ -238,6 +238,28 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             err = "dspark: the routed experts are not MXFP4";
             return false;
         }
+        if (main.low_ram() && !main.tiers().drive_map.empty() && s.n_exp < kExperts) {   // the kept experts will follow the text
+            std::vector<int> every((size_t) kExperts);
+            for (int e = 0; e < kExperts; ++e) every[(size_t) e] = e;
+            if (!rows_of(b + "ffn_gate_inp.weight", s.router_all, (size_t) kN, every) || !rows_of(b + "exp_probs_b.bias", s.bias_all, 1, every)) return false;
+            if (!h_want) {
+                if (cudaHostAlloc((void**) &h_want, kStages * kT * kUsed * 4, cudaHostAllocMapped) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &d_want, h_want, 0) != cudaSuccess || !buf(want_ids, (size_t) kT * kUsed) ||
+                    !buf(want_logits, (size_t) kT * kExperts) || !buf(want_w, (size_t) kT * kUsed)) {
+                    err = "dspark: out of memory";
+                    return false;
+                }
+            }
+            held[l] = kp;
+            const char* names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+            for (int k = 0; k < 3; ++k) {
+                const TensorInfo* t = find(b + names[k]);
+                piece_at[l][k] = section.offset + g->data_start() + t->offset;
+                piece_bytes[k] = bytes_of(*t) / kExperts;
+            }
+            for (const int e : kp) want[l][e] = 0.5f;   // the ranking's start ahead of the rest
+            pack_path = section.path;
+        }
         if (!buf(s.ring, (size_t) kWindowSlots * kLatent)) {
             err = "dspark: out of device memory";
             return false;

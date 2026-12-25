@@ -461,6 +461,9 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.kv_host_vmm = o.kv_host_vmm;
     lreq.kv_host_vmm_auto = o.kv_host_vmm_auto;
     lreq.mmap_experts = o.mmap_experts;
+    lreq.diag_check_experts = o.diag_check_experts;
+    lreq.low_ram = o.low_ram;
+    lreq.drive_map = o.drive_map;
     lreq.kv = o.kv;
     lreq.adapters = o.adapters;
     lreq.ple_io = o.ple_io;

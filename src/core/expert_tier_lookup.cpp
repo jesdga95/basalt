@@ -20,6 +20,7 @@ namespace basalt::core {
 const uint8_t* ExpertTier::blob_of(int layer, int e) const {
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_ptr(layer, e);
+    if (file_.data() == nullptr) map_late();
     return file_.data() + blob_off_at(layer, e);
 }
 
@@ -121,6 +122,12 @@ void ExpertTier::settle() {
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     wait_stage_all();
+    for (Ahead& a : ahead_) {
+        if (!finish_ahead(a, err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
+        a.layer = -1;
+        a.experts.clear();
+    }
+    for (int l = 0; l < (int) filling_.size(); ++l) wait_fill(l);
     land_all();
     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
              {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
@@ -151,6 +158,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     drain_direct_pending();
     land(layer);
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
+    wait_fill(layer);
     const uint64_t now = ++tick_;
     lk.k = k;
     if (reads_.is_open() && !direct_vram_ssd_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
@@ -474,18 +482,24 @@ void ExpertTier::finish_cpu() {
 
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
     if (!await_reads(err)) return false;
-    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
+    for (Ahead& a : ahead_)   // a wrong forecast of this layer's last window is a victim now: its bytes land first
+        if (a.layer == layer && a.experts.empty()) {
+            if (!finish_ahead(a, err)) return false;
+            a.layer = -1;
+        }
     const size_t base = (size_t) layer * n_expert_;
     read_layer_ = layer;
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
+        own_read_[i] = false;
         const int e = ids[i];
         if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_blob(layer, e))) {
             for (int j = 0; j < i; ++j) {
                 if (!reading[j] || ids[j] != e) continue;
                 reading[i] = true;
                 read_index_[i] = read_index_[j];
+                own_read_[i] = own_read_[j];
                 break;
             }
             continue;
@@ -504,17 +518,21 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         const auto read = (int) blobs_.size();
         read_index_[i] = read;
         read_experts_[read] = e;
-        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          ram_[(size_t) layer] + (size_t) slot * el.blob_bytes, &read_states_[read]});
-        reading[i] = true;
+        blobs_.push_back(blob_read(layer, e));
+        blobs_.back().state = &read_states_[read];
+        reading[i] = own_read_[i] = true;
     }
-    if (blobs_.empty()) return true;
-    read_ += (int64_t) blobs_.size();
-    reads_.start(blobs_);
-    return true;
+    if (!blobs_.empty()) {
+        read_ += (int64_t) blobs_.size();
+        reads_held_ = card_.is_open();   // reserve_late decides which go to the card
+        if (!reads_held_) reads_.start(blobs_);
+    }
+    match_ahead(layer, ids, k, reading);
+    return !tier_failed_;
 }
 
 bool ExpertTier::await_reads(std::string& err) {
+    if (std::exchange(reads_held_, false)) reads_.start(blobs_);   // no window took them to the card
     if (reads_.wait(err)) return true;
     if (direct_vram_ssd_) return false;   // staging slots have no RAM-tier mapping to invalidate
     // A failed blob may have partially overwritten its place. Invalidate its mapping after the whole batch settles.
@@ -790,20 +808,19 @@ void ExpertTier::pump(int layer, int pieces) {
     if (layer >= 0) land(layer);
 }
 
-int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) { return fetch_impl(layer, lk, use, nullptr); }
-
-int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fetch_impl(layer, lk, nullptr, start); }
-
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
+    fetch_scratch_waited_ = false;
+    fetch_scratch_off_ = 0;
     if (s_.diag_tier_frozen) return 0;
     if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
     const bool spilling = reads_.is_open();
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
     // with the RAM tier caching the file the bus stays with the reads and the promotions unless fetch_spill_hits
-    // can stage ready RAM hits into non-evicting fetch scratch without evicting warm VRAM slots
-    if (spilling && (!s_.fetch_spill_hits || !use_scratch)) return 0;
+    // can stage ready RAM hits into non-evicting fetch scratch without evicting warm VRAM slots; --low-ram shares the
+    // bus with the file reads.
+    if (spilling && !s_.low_ram && (!s_.fetch_spill_hits || !use_scratch)) return 0;
     int np = 0, nf = 0;
     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
     // every pinned RAM miss is eligible (hot ones claim a permanent slot, cold ones stage in scratch without thrashing LRU).
@@ -813,7 +830,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                (use_scratch || s_.admit_uses == 0 || lk.again[i]);
     };
     for (int i = 0; i < lk.k; ++i)
-        if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i]) ++(eligible(i) ? np : nf);
+        if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i] && !lk.reading[i]) ++(eligible(i) ? np : nf);
     // Learn the PCIe-bus vs. CPU split dynamically in both single-link (one/split) and dual-link (peer) modes so the
     // machine's real PCIe bandwidth(s) and CPU memory throughput stay balanced across narrow and wide windows.
     const int win_tok = window_tokens_.load(std::memory_order_relaxed);
@@ -828,6 +845,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     int left = core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
     // A layer that sends every pinned miss over the bus pairs no CPU batch with it, so finish_cpu learns nothing and the
     // share freezes. Every 32nd such layer keeps its smallest miss on the CPU (near-zero overhead) to re-probe the split.
+    int filling = 0;   // the file's experts land in the bank too
+    for (int i = 0; i < lk.k; ++i) filling += lk.reading[i];
     if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
@@ -888,7 +907,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         const int i = order[idx];
         --left;
         const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
-        const bool admit = !use_scratch
+        const bool admit = use_scratch && s_.low_ram ? (bool) lk.again[i]
+                         : !use_scratch
                                ? true
                                : (spilling ? false
                                            : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
@@ -911,9 +931,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 ++started;
             } else if (use_scratch) {
                 const uint64_t aligned = (e_bytes + 255ull) & ~uint64_t(255u);
-                if (scratch_off + aligned > fetch_scratch_bank_bytes_) continue;
+                if (scratch_off + aligned * (uint64_t) (1 + std::min(filling, 4)) > fetch_scratch_bank_bytes_) continue;
                 if (!waited_scratch && fetch_scratch_released_[bank]) {
                     cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0);
+                    if (bank_fill_[bank] >= 0) cudaStreamWaitEvent(fetch_stream_, fill_ev_[(size_t) bank_fill_[bank]], 0);
                     fetch_scratch_released_[bank] = false;
                     waited_scratch = true;
                 }
@@ -935,25 +956,22 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         ++fetched_;
     }
     fetch_scratch_used_ = scratch_off > 0;
+    fetch_scratch_off_ = scratch_off;
+    fetch_scratch_waited_ = waited_scratch;
     if (started) {
         cudaEventRecord(fetch_ev_, fetch_stream_);
         (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
     }
-    if ((!spilling || nf == 0) && (started > 0 || far_started > 0)) {
+    // low_ram: with no ready CPU work the next join may be a refill's, well after the bus finished. Otherwise a RAM
+    // tier caching the file keeps the bus away from spilling layers unless fetch_spill_hits stages into fetch scratch.
+    if ((s_.low_ram ? (started > 0 || far_started > 0) && started + far_started < np + nf
+                    : (!spilling || nf == 0) && (started > 0 || far_started > 0))) {
         fetch_main_ = started > 0;
         fetch_peer_ = far_started > 0 ? pc : nullptr;
         fetch_active_.store(true, std::memory_order_release);   // finish_cpu weighs the fetch event(s) against the CPU share
     }
     return started;
-}
-
-bool ExpertTier::await_fetch(cudaStream_t main, std::string& err) {
-    if (direct_vram_ssd_) return await_direct_ssd(main, err);
-    const cudaError_t ce = cudaStreamWaitEvent(main, fetch_ev_, 0);
-    if (ce == cudaSuccess) return true;
-    err = std::string("waiting for expert fetch: ") + cudaGetErrorString(ce);
-    return false;
 }
 
 void ExpertTier::release_fetch(cudaStream_t main) {

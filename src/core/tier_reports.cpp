@@ -91,6 +91,14 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
                           direct_vram_ssd_ ? "the staging ring" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (late_n_ > 0)
+        basalt::log::info(s_.area.c_str(), "TIER %s: waited %.0f ms for file experts over %lld layers; ahead: %lld read, %lld used, "
+                          "%lld of them still on their way, %lld times every reader was busy", tag, late_wait_ms_, (long long) late_n_,
+                          (long long) ahead_read_, (long long) ahead_hit_, (long long) ahead_flying_, (long long) ahead_busy_);
+    if (card_n_ > 0) basalt::log::info(s_.area.c_str(), "TIER %s: %lld file experts went straight to the card", tag, (long long) card_n_);
+    if (push_sent_ > 0)
+        basalt::log::info(s_.area.c_str(), "TIER %s: sent ahead: %lld experts, %lld used, %lld of them still on their way, %lld kept", tag,
+                          (long long) push_sent_, (long long) push_hit_, (long long) push_flying_, (long long) push_admitted_);
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
