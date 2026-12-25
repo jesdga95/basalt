@@ -212,6 +212,37 @@ run also had the lowest CPU batch rate, so the timing difference cannot be attri
 to cache size alone. The first larger-cache run left only 676 MiB free on the main GPU
 after loading, compared with 1,130 MiB in the smaller-cache runs.
 
+### NVFP4 and Q6_K on one card
+
+These runs came from engine `c7d05afe2` merged with `main`, before the Q5_K mix: the Q6_K pack held every expert at Q6_K
+(`--experts-q5k none`), so they do not measure the standard pack. RTX 5090 at 400 W, the second card idle or, in the peer rows,
+an RTX 5060 Ti. 121 GiB of RAM with nothing else running and 116 GiB available at the start.
+`basalt-bench -t conv,struct,prose --seed 1` and `-p 2048,16384,65536,120000` with
+`--kv fp16 --max-context 131072 --suffix-draft 0`. Decode is two readings in the order drafting on, off, off, on (ABBA); the
+first three columns are drafting on (the default), the last is `--spec 0`. Tokens/s:
+
+| Pack, cards | Conversation | Structured | Prose | Structured, `--spec 0` |
+| --- | ---: | ---: | ---: | ---: |
+| Q6_K, one card | 32 / 33 | 45 / 46 | 34 / 35 | 36 / 36 |
+| Q6_K, peer | 44 / 38 | 81 / 78 | 43 / 41 | 55 / 56 |
+| NVFP4, one card | 58 / 51 | 95 / 95 | 64 / 62 | 64 / 65 |
+| NVFP4, peer | 89 / 87 | 169 / 169 | 87 / 88 | 92 / 93 |
+
+| Prompt read, tokens/s | 2K | 16K | 64K | 120K |
+| --- | ---: | ---: | ---: | ---: |
+| Q6_K, one card | 485 | 1,505 | 988 | 552 |
+| Q6_K, peer | 810 | 1,915 | 1,435 | 909 |
+| NVFP4, one card | 636 | 3,679 | 5,106 | 4,691 |
+| NVFP4, peer | 979 | 3,903 | 4,353 | 4,199 |
+
+Experts per layer, of 512: Q6_K on one card 77 on the card and 435 in RAM (96.8 GiB, beside the engine's 6.7 GiB RAM floor);
+Q6_K in peer mode 77, 66 on the second card and 369 in RAM; NVFP4 on one card 512 in RAM (78.2 GiB) with 130 copies on the card;
+NVFP4 in peer mode 96 on the second card, 416 in RAM and 130 copies on the main card. None came from the drive. With 84 GiB of
+RAM available instead, 101 of 512 Q6_K experts per layer (4,141 in all) stayed on the drive, one card gave 22 to 39 tokens/s on
+conversation and structured text and read 469 tokens/s at 120K. The least RAM Q6_K needs to keep every expert off the drive was
+not measured. The Q6_K start line reported `cannot open the expert ring (5.9 GB): the prompt stages its experts per layer`,
+which fits its prompt reads slowing above 16K; the NVFP4 ring (4.1 GB) opened. That link was not tested separately.
+
 ## Port checks
 
 The checks below used build `86b32e230f`, an RTX 5090 at 475 W and an RTX 5060 Ti at 180 W, with FP16 KV,
@@ -272,6 +303,10 @@ With the Q6_K pack loaded on the main GPU, the engine's `ENC` request for
 240 finite, nonempty rows of width 3,072, including one newline per group of
 29 merged patches. This checks the encoder path and shape. It does not compare
 the real projector's output against a BF16 reference.
+
+Served with `--vision dynamic` on the NVFP4 pack, the model answered correctly on real pictures: the text "BASALT 4271" drawn
+beside two shapes, the Tencent Hy logo, the DFly2.1 diagram and two charts from Tencent's release, and two images in one message,
+in order. These are single answers read by hand, not a score.
 
 ### Draft cache gather
 
