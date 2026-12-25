@@ -76,6 +76,13 @@ check that both pages still render.
   One request may resolve at most 64 MiB of UUID image bytes, counting each repeated reference.
   Eviction or a server restart makes a reference return HTTP 400 with `Cache miss for image at index N but data
   is not provided.` Resend the image data in that case. Image file and URL access checks apply on upload.
+- To inspect part of a retained image, add `"uuid_crop": [left, top, right, bottom]` to the image part.
+  For example, `{"type":"image_url","image_url":null,"uuid":"frame-1","uuid_crop":[80,40,300,120]}`
+  sends the model a 220 by 80 pixel region. Use integer edges measured from the top left after orientation.
+  Right and bottom are exclusive. An empty or out-of-bounds region fails the request. An upload **retains the
+  entire image** under its UUID even when cropped. Crop locally before uploading to withhold pixels.
+  Each crop counts its source pixels toward a combined 64 megapixel budget (64 × 1024 × 1024).
+  Both source and result count toward the UUID byte budget.
 - Basalt's fields beyond OpenAI's (the reasoning effort tiers, `thinking`, `repetition_penalty`,
   `penalty_last_n`, `session_id`) are named in each request's schema and kept where the model takes them.
 - The three routes answer on both listeners of `--web-port`, as `/health` does: the API's documentation belongs

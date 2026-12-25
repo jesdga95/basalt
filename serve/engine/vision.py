@@ -373,20 +373,20 @@ class Vision:
             return False
 
     @staticmethod
-    def normalize(data: bytes) -> bytes:
+    def normalize(data: bytes, *, crop=None) -> bytes:
         """Formats the decoder reads pass through; others are converted to PNG. A JPEG with an EXIF Orientation
         other than 1 is turned upright first (needs Pillow). An image past IMAGE_MAX_PIXELS is refused before its
         pixels are loaded; the decoder enforces the same budget for the formats it reads itself."""
-        jpeg = data[:3] == b"\xff\xd8\xff"
-        if (jpeg and not Vision._exif_rotated(data)) or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or \
-                data[:6] in (b"GIF87a", b"GIF89a"):
-            return data
+        if crop is None:
+            if data.startswith((b"\x89PNG\r\n\x1a\n", b"BM", b"GIF87a", b"GIF89a")):
+                return data
+            if data.startswith(b"\xff\xd8\xff") and not Vision._exif_rotated(data):
+                return data
         with _decodes:
-            return Vision._converted(data)
+            return Vision._converted(data, crop)
 
     @staticmethod
-    def _converted(data: bytes) -> bytes:
-        """The image through Pillow, as a PNG."""
+    def _converted(data: bytes, crop=None) -> bytes:
         try:
             import io
             from PIL import Image, UnidentifiedImageError
@@ -400,6 +400,8 @@ class Vision:
             if width * height > IMAGE_MAX_PIXELS:
                 raise ValueError(f"the image is {width}x{height} pixels; the limit is "
                                  f"{IMAGE_MAX_PIXELS >> 20} megapixels")
+            if crop is not None:
+                crop.reserve(width * height)
             im.load()
             from PIL import ImageOps
             im = ImageOps.exif_transpose(im)             # the camera's orientation tag, applied
@@ -418,6 +420,8 @@ class Vision:
             im = bg
         elif im.mode != "RGB":
             im = im.convert("RGB")
+        if crop is not None:
+            im = crop.extract(im)
         out = io.BytesIO()
         im.save(out, format="PNG", compress_level=1)
         return out.getvalue()
