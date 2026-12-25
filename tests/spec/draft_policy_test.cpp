@@ -326,6 +326,25 @@ int run_draft_policy_test() {
             finite_after = finite_after && std::isfinite(full.cost_ms(t)) && full.cost_ms(t) > 0.0;
         check(finite_after, "observe_cost(17, 40.0) keeps every cost finite and positive");
     }
+    {
+        // Isolate both cold first-window exclusion (within kStale) and spilled vs resident prior shape.
+        DraftPolicy spilled_excluded(4, 0.03, true, 0.9);
+        DraftPolicy spilled_unexcluded(4, 0.03, true, 0.9);
+        DraftPolicy resident_excluded(4, 0.03, true, 0.0);
+        spilled_excluded.observe_cost(1, 0.0);
+        spilled_unexcluded.observe_cost(1, 35.0);
+        resident_excluded.observe_cost(1, 0.0);
+        const float hi[1] = {0.95f};
+        for (int i = 0; i < 20; ++i) {
+            spilled_excluded.observe_window(hi, 2, 1, 24.0);
+            spilled_unexcluded.observe_window(hi, 2, 1, 24.0);
+            resident_excluded.observe_window(hi, 2, 1, 24.0);
+        }
+        const float low[1] = {0.25f};
+        check(spilled_excluded.window(low, 1) == 1, "spilled prior + cold exclusion: low-confidence draft drops to one row");
+        check(spilled_unexcluded.window(low, 1) == 2, "cold one-row observation keeps low-confidence draft at two rows");
+        check(resident_excluded.window(low, 1) == 2, "resident prior: unmeasured one-row estimate stays at two rows on 0.25");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

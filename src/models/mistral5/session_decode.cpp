@@ -305,11 +305,17 @@ bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vecto
     return core::tier_map({&t, 1}, total, homes, routed);
 }
 
-// The share of the routed experts no card holds (tensor mode; the start's window policy). One card and peer report none.
+// The share of the routed experts no card holds (tensor mode and one-card mode; the start's window policy).
 double Session::off_card_expert_share() const {
-    const TpExpertStore* t = m_.tp2() ? m_.tp_experts() : nullptr;
     const int64_t total = (int64_t) m_.pack().experts.size() * (int64_t) g_.n_expert;
-    if (!t || total <= 0) return 0.0;
+    if (total <= 0) return 0.0;
+    if (m_.tp2()) {
+        const TpExpertStore* t = m_.tp_experts();
+        if (!t) return 0.0;
+        return std::clamp((double) (total - t->gpu_slots()) / (double) total, 0.0, 1.0);
+    }
+    const core::ExpertTier* t = m_.tier();
+    if (!t || !m_.experts_off()) return 0.0;
     return std::clamp((double) (total - t->gpu_slots()) / (double) total, 0.0, 1.0);
 }
 
