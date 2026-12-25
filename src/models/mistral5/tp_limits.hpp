@@ -113,6 +113,13 @@ inline uint64_t tp_lent_alloc_bytes(uint64_t total, bool slack) {
     return (aligned + kRamPad - 1) / kRamPad * kRamPad;
 }
 
+// Compact a live LentStore chunk once dead space dominates (>= 256 MiB reclaimable and < half live) so partial
+// reclaim() leaves a right-sized slab instead of stranding a multi-GiB prefill slab through decode and future lends.
+inline bool tp_lent_should_compact(uint64_t live_bytes, uint64_t cap) {
+    constexpr uint64_t kMinReclaim = 256ull << 20;
+    return live_bytes > 0 && cap > live_bytes && (cap - live_bytes) >= kMinReclaim && live_bytes < cap / 2;
+}
+
 // Overflow-safe check that `bytes` plus driver pin-tracking overhead fits within `usable_pin`.
 inline bool tp_pin_headroom_fits(uint64_t bytes, uint64_t usable_pin) {
     if (bytes == 0) return true;

@@ -521,8 +521,9 @@ public:
         ch.reserved = false;
         for (size_t i = 0; i < ev.size(); ++i) {
             const size_t idx = (size_t) ev[i].layer * n_expert + ev[i].expert;
-            refs_[idx] = Ref{(uint8_t) (r & 1), 1, chunk_idx, offs[i]};
+            refs_[idx] = Ref{(uint8_t) (r & 1), 1, chunk_idx, offs[i], ev[i].bytes};
             ++ch.live;
+            ch.live_bytes += ev[i].bytes;
         }
     }
 
@@ -540,6 +541,75 @@ public:
         rf.live = 0;
         Chunk& ch = chunks_[rf.rank][rf.chunk];
         if (ch.live > 0) --ch.live;
+        ch.live_bytes = ch.live_bytes >= rf.bytes ? ch.live_bytes - rf.bytes : 0;
+        rf.bytes = 0;
+    }
+
+    // Relocates live experts out of sparse slabs (e.g., after partial reclaim() restores most of a multi-GiB prefill
+    // slab) into right-sized chunks so dead host RAM is freed immediately. Caller must ensure no concurrent reader
+    // (CPU doorbell or async H2D copy) is reading lent pointers.
+    void compact_sparse() {
+        for (int r = 0; r < 2; ++r) {
+            const size_t n = chunks_[r].size();
+            for (size_t ci = 0; ci < n; ++ci) {
+                const uint64_t cap = chunks_[r][ci].data.capacity();
+                const uint32_t live = chunks_[r][ci].live;
+                const uint64_t live_b = chunks_[r][ci].live_bytes;
+                if (!chunks_[r][ci].data.data() || chunks_[r][ci].reserved || live == 0) continue;
+                if (!tp_lent_should_compact(live_b, cap)) continue;
+
+                std::vector<size_t> idxs;
+                std::vector<uint64_t> new_offs;
+                idxs.reserve(live);
+                new_offs.reserve(live);
+                uint64_t total = 0;
+                for (size_t idx = 0; idx < refs_.size(); ++idx) {
+                    const Ref& rf = refs_[idx];
+                    if (rf.live && rf.rank == r && rf.chunk == ci) {
+                        total = (total + 63ull) & ~63ull;
+                        new_offs.push_back(total);
+                        idxs.push_back(idx);
+                        total += rf.bytes;
+                    }
+                }
+                if (idxs.empty() || total >= cap) continue;
+                const uint64_t exact_b = alloc_bytes(total, false);
+                if (!tp_lent_should_compact(exact_b, cap)) continue;
+
+                const bool src_pin = chunks_[r][ci].pinned;
+                Chunk dst;
+                bool ok = src_pin && can_pin_bytes(exact_b) && alloc_chunk(dst, exact_b, /*want_pin=*/true, /*require_pin=*/true);
+                if (!ok && pageable_fits(exact_b)) ok = alloc_chunk(dst, exact_b, /*want_pin=*/false, /*require_pin=*/false);
+                if (!ok) continue;
+
+                const uint8_t* src_base = chunks_[r][ci].data.data();
+                uint8_t* dst_base = dst.data.data();
+                for (size_t j = 0; j < idxs.size(); ++j) {
+                    const Ref& rf = refs_[idxs[j]];
+                    std::memcpy(dst_base + new_offs[j], src_base + rf.off, rf.bytes);
+                }
+                const uint64_t dst_cap = dst.data.capacity();
+                uint32_t dst_ci = (uint32_t) chunks_[r].size();
+                for (uint32_t j = 0; j < chunks_[r].size(); ++j) {
+                    if (!chunks_[r][j].data.data()) { dst_ci = j; break; }
+                }
+                dst.live = (uint32_t) idxs.size();
+                dst.live_bytes = total;
+                if (dst_ci == chunks_[r].size()) chunks_[r].push_back(std::move(dst));
+                else chunks_[r][dst_ci] = std::move(dst);
+                for (size_t j = 0; j < idxs.size(); ++j) {
+                    Ref& rf = refs_[idxs[j]];
+                    rf.chunk = dst_ci;
+                    rf.off = new_offs[j];
+                }
+                chunks_[r][ci].live = 0;
+                chunks_[r][ci].live_bytes = 0;
+                chunks_[r][ci].release();
+                basalt::log::info("basalt mistral5",
+                                  "tensor-mode experts (homes): GPU %d compacted lent slab %.2f GiB -> %.1f MiB (%u live experts)",
+                                  r, (double) cap / 1073741824.0, (double) dst_cap / 1048576.0, (unsigned) idxs.size());
+            }
+        }
     }
 
     // Releases idle (live == 0 && !reserved) chunks unconditionally when `force` is true, or whenever system RAM
@@ -586,6 +656,7 @@ private:
         uint8_t live = 0;
         uint32_t chunk = 0;
         uint64_t off = 0;
+        uint64_t bytes = 0;
     };
     struct Chunk {
         core::RamAllocation data;
@@ -593,15 +664,18 @@ private:
         bool pinned = false;
         bool reserved = false;
         uint32_t live = 0;
+        uint64_t live_bytes = 0;
 
         Chunk() = default;
         ~Chunk() { release(); }
         Chunk(Chunk&& o) noexcept
-            : data(std::move(o.data)), pin(std::move(o.pin)), pinned(o.pinned), reserved(o.reserved), live(o.live) {
+            : data(std::move(o.data)), pin(std::move(o.pin)), pinned(o.pinned), reserved(o.reserved), live(o.live),
+              live_bytes(o.live_bytes) {
             o.pin = {};
             o.pinned = false;
             o.reserved = false;
             o.live = 0;
+            o.live_bytes = 0;
         }
         Chunk& operator=(Chunk&& o) noexcept {
             if (this == &o) return *this;
@@ -611,10 +685,12 @@ private:
             pinned = o.pinned;
             reserved = o.reserved;
             live = o.live;
+            live_bytes = o.live_bytes;
             o.pin = {};
             o.pinned = false;
             o.reserved = false;
             o.live = 0;
+            o.live_bytes = 0;
             return *this;
         }
         Chunk(const Chunk&) = delete;

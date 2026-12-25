@@ -386,6 +386,12 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
         }
     }
     auto reserve_lent_pair = [&]() -> bool {
+        if (p.win_armed && p.win_ev) {
+            const core::OnDevice on(p.dev[0]);
+            (void) cudaEventSynchronize(p.win_ev);
+            p.win_armed = false;
+        }
+        p.lent.compact_sparse();
         const uint64_t need[2] = {tp_ex_homes::LentStore::evict_bytes(ev[0]), tp_ex_homes::LentStore::evict_bytes(ev[1])};
         TpLentRankPlan pl[2];
         p.lent.plan_pair(need, pl);
@@ -447,6 +453,12 @@ void TpExpertStore::lend_all(TpWorker& worker) {
     bool lent_pinned[2] = {false, false};
     std::vector<uint64_t> lent_offs[2];
     if (p.homes_mode) {
+        if (p.win_armed && p.win_ev) {
+            const core::OnDevice on(p.dev[0]);
+            (void) cudaEventSynchronize(p.win_ev);
+            p.win_armed = false;
+        }
+        p.lent.compact_sparse();
         const uint64_t need[2] = {tp_ex_homes::LentStore::evict_bytes(ev[0]), tp_ex_homes::LentStore::evict_bytes(ev[1])};
         TpLentRankPlan pl[2];
         p.lent.plan_pair(need, pl);
@@ -549,7 +561,18 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
     }
     p.dirty_mask = p.all_layers_mask();
     ++p.gen;
-    if (restore) return p.refill(worker, err);
+    if (restore) {
+        if (!p.refill(worker, err)) return false;
+        if (p.homes_mode) {
+            if (p.win_armed && p.win_ev) {
+                const core::OnDevice on(p.dev[0]);
+                (void) cudaEventSynchronize(p.win_ev);
+                p.win_armed = false;
+            }
+            p.lent.compact_sparse();
+        }
+        return true;
+    }
     if (!p.homes_mode) { p.evicted[0].clear(); p.evicted[1].clear(); }
     return true;
 }
