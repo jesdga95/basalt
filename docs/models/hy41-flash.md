@@ -77,8 +77,45 @@ of expert lookups in this trace. Removing it raised the CPU share from 51.7% to 
 These trace comparisons measure agreement between placements, separate from
 [quality against BF16](../precision/hy4-flash.md#hy41-flash).
 
+### Long prompts and images
+
+With the pack under `models/Hy4.1-flash-Q6_K.basalt`, run
+`ctest --test-dir build -R '^hy41flash_prompt_steps_test$' -V`. The test reads
+4,500 tokens as one chunk and again in chunks of 1,024. Both picked token 220
+on the last row. KL divergence from the smaller chunks to one chunk was
+0.005040, below the test limit of 0.01. This checks prompt chunking only.
+It does not establish exact logprob agreement during long speculative decoding.
+
 The CPU image test compares the full normalized RGB patch stream of the repository
 logo with Transformers 5.27.1 `HYV4VLImageProcessorPil` and the checkpoint's processor
 configuration. Use Pillow 12.3.0 to reproduce its bicubic resize. Pillow 13.0.0 gave
 different pixels. The 16 × 58 patch grid is reordered into 2 × 2 groups for the encoder.
 The test checks each value within 1e-7 of its normalized byte and hashes all 712,704 bytes.
+
+With the Q6_K pack loaded on the main GPU, the engine's `ENC` request for
+`assets/basalt-lockup-light.png` reported a 928 × 256 canvas. The output held
+240 finite, nonempty rows of width 3,072, including one newline per group of
+29 merged patches. This checks the encoder path and shape. It does not compare
+the real projector's output against a BF16 reference.
+
+### Draft cache gather
+
+Run `ctest --test-dir build -R '^hy4flash_dfly_parity$' -V` for the row checks and
+timings. The test repeats a permutation of 8,192 rows 100 times on a warm cache.
+Each row contributes its source stride, a four-byte cell index and 1,152 bytes of
+FP16 output. These logical rates can exceed the card's physical memory bandwidth
+because the same buffers stay hot. The timings below used an RTX 5090 at 475 W
+with the test from `49959fc1a`.
+
+| Source | µs per call | Logical GB/s |
+| --- | ---: | ---: |
+| FP16 | 10.33 | 1,830.9 |
+| FP32 | 10.51 | 2,696.9 |
+| FP8 | 10.58 | 1,403.1 |
+| INT8 | 10.80 | 1,410.9 |
+| NVFP4 | 11.28 | 1,141.5 |
+
+Compiling the changed CUDA files individually in Release mode with CUDA 13.4
+gave these sums of `nvcc --time` phases on a Core Ultra 9 285K. The drafter
+(`dfly_kernels.cu`, SM 120) took 1.98 s, the indexer (`indexer.cu`, SM 120a)
+1.30 s and attention (`mla.cu`, SM 120a) 7.60 s.
