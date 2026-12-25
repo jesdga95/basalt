@@ -404,8 +404,9 @@ bool ExpertTier::await_direct_ssd(cudaStream_t main, std::string& err) {
 
 bool ExpertTier::save_profile(const char* why) const {
     if (s_.expert_profile_save.empty() || n_layers_ <= 0 || n_expert_ <= 0 || tick_ == 0) return false;
+    const int total_layers = s_.profile_layers > 0 ? s_.profile_layers : n_layers_;
     std::vector<std::pair<int32_t, int32_t>> ranked;
-    ranked.reserve((size_t) n_layers_ * n_expert_);
+    ranked.reserve((size_t) total_layers * n_expert_);
     for (int l = 0; l < n_layers_; ++l) {
         for (int e = 0; e < n_expert_; ++e) {
             ranked.emplace_back(l, e);
@@ -422,14 +423,31 @@ bool ExpertTier::save_profile(const char* why) const {
         if (sa != sb) return sa > sb;
         return a < b;
     });
+    // Preserve full profile shape (e.g. drafter layer when --spec 0 disables MTP in this tier).
+    for (int l = n_layers_; l < total_layers; ++l) {
+        for (int e = 0; e < n_expert_; ++e) {
+            ranked.emplace_back(l, e);
+        }
+    }
     std::string err;
-    if (core::write_expert_profile(s_.expert_profile_save, n_layers_, n_expert_, ranked, err)) {
-        basalt::log::info(s_.area.c_str(), "expert profile saved to %s (%s, %zu pairs, ticks=%llu)",
-                          s_.expert_profile_save.c_str(), why, ranked.size(), (unsigned long long) tick_);
+    if (core::write_expert_profile(s_.expert_profile_save, total_layers, n_expert_, ranked, err)) {
+        last_profile_save_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        basalt::log::info(s_.area.c_str(), "expert profile saved to %s (%s, %dx%d, %zu pairs, ticks=%llu)",
+                          s_.expert_profile_save.c_str(), why, total_layers, n_expert_, ranked.size(), (unsigned long long) tick_);
         return true;
     }
     basalt::log::warn(s_.area.c_str(), "expert profile save failed: %s", err.c_str());
     return false;
+}
+
+bool ExpertTier::maybe_save_profile() const {
+    if (s_.expert_profile_save.empty() || s_.expert_profile_save_every <= 0.0 || tick_ == 0) return false;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t interval_ms = (int64_t) (s_.expert_profile_save_every * 60000.0);
+    if (last_profile_save_ms_ != 0 && now_ms - last_profile_save_ms_ < interval_ms) return false;
+    return save_profile("periodic");
 }
 
 }  // namespace basalt::core

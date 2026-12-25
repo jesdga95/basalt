@@ -19,6 +19,7 @@ namespace bk = basalt::kernels;
 
 void Session::end_prompt() {
     if (!m_.tp2() && m_.slots() == 1) m_.experts()->new_request();
+    if (m_.tier()) m_.tier()->maybe_save_profile();
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
