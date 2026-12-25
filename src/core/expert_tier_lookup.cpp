@@ -578,7 +578,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             const uint64_t cap = slot_cap(layer, (int32_t) s);
             if (need_bytes > 0 && cap < need_bytes) continue;
             const int32_t o = owner_[(size_t) s];
-            if (same_size && blob_bytes_at(layer, o) != need_bytes) continue;
+            if (same_size && (o < 0 || blob_bytes_at(layer, o) != need_bytes)) continue;
             const bool empty = o < 0;
             const uint64_t st = empty ? 0 : stamp_[base + o];
             if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
@@ -633,13 +633,14 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     if (slot < 0 || best == tick_) return -1;   // every fitting slot is in use by this very lookup
     const bool home = homes_.main > 0 && slot < base_slots();
     const int32_t o = owner_[(size_t) slot];
+    const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : s_.layers[(size_t) layer].blob_bytes;
+    const int32_t place = home ? take_place(layer, home_bytes) : -1;
+    if (home && place < 0) return -1;   // nowhere for the home to go: it stays
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
-    const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : s_.layers[(size_t) layer].blob_bytes;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
-    const int32_t place = home ? take_place(layer, home_bytes) : -1;
     uint8_t* const home_to = home ? place_ptr(layer, place) : nullptr;
     const auto pieces = [&](uint8_t* to, const uint8_t* from, uint64_t len, cudaMemcpyKind kind) {
         const uint64_t piece = whole ? len : core::policy::kPieceBytes;
