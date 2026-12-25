@@ -182,7 +182,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | --- | --- | --- | --- |
 | Qwen3.8-Flash-Next | 4 cards: experts dealt one by one, and prompt stages | 8 cards | refused |
 | DeepSeek-V4.1-Flash | 5 cards: experts by layer block | 2 cards | refused |
-| Hy4-flash | 4 cards: experts by layer block | 2 cards | refused |
+| Hy4-flash and Hy4.1-flash | 4 cards: experts by layer block | 2 cards | refused |
 | ERNIE-5.5-Flash | 6 cards: experts by layer block | 2 cards | refused |
 | Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
 | Inkling 2 Mini | 2 cards: the experts that spilled from the main card, held on the peer | 2 cards | refused |
@@ -214,7 +214,8 @@ Model-specific peer behaviour worth knowing when extending:
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
   later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
-  there after the main card's own taps, in their order, so the drafts are those of one card. With `--drafter-gpu N` (one
+  there after the main card's own taps, in their order, so the drafts are those of one card.
+  A lone request's window verifies the drafter's tree, each card on its own layers' cells.
   card, no split) the DFlash 2 drafter instead runs on card N: its weights except the tap projection and selector, its
   per-session rings, its context commits and block passes live there, while the target card keeps the tap projection, the
   selector and the head. Cross-card rows, positions and drafts cross in pinned host staging ordered by events, with no

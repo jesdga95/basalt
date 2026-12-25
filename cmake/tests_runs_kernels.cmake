@@ -274,11 +274,15 @@ if(Python3_Interpreter_FOUND)
   endif()
   if(BASALT_MODEL_HY4FLASH)
   # a long prompt's last-row logits in one chunk and in chunks of one attention step each
-  basalt_gpu_test(NAME hy4flash_prompt_steps_test
-                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/hy4flash/prompt_steps_test.py
-                          --engine $<TARGET_FILE:basalt>
-                          --model ${CMAKE_CURRENT_SOURCE_DIR}/models/Hy4-flash-NVFP4.basalt)
-  set_tests_properties(hy4flash_prompt_steps_test PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
+  function(hy4_prompt_steps name pack)
+    basalt_gpu_test(NAME ${name}
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/hy4flash/prompt_steps_test.py
+                            --engine $<TARGET_FILE:basalt>
+                            --model ${CMAKE_CURRENT_SOURCE_DIR}/models/${pack}.basalt)
+    set_tests_properties(${name} PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
+  endfunction()
+  hy4_prompt_steps(hy4flash_prompt_steps_test Hy4-flash-NVFP4)
+  hy4_prompt_steps(hy41flash_prompt_steps_test Hy4.1-flash-Q6_K-Q5_K)
   endif()
   basalt_cpu_test(NAME community_row_fix_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/community_row_fix_test.py

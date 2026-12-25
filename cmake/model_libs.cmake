@@ -248,6 +248,7 @@ endif()
 if(BASALT_MODEL_HY4FLASH)
 add_library(hy4flash_kernels STATIC src/models/hy4flash/kernels/mla.cu src/models/hy4flash/kernels/ops.cu
   src/models/hy4flash/kernels/indexer.cu)
+set_target_properties(hy4flash_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(hy4flash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hy4flash_kernels PUBLIC prefill_q8 ${_gpu_runtime_target})
 add_library(model_hy4flash STATIC src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp src/models/hy4flash/pack.cpp
@@ -265,7 +266,8 @@ target_sources(model_hy4flash PRIVATE src/models/hy4flash/dfly.cpp src/models/hy
 target_link_libraries(model_hy4flash PUBLIC hy4flash_dfly_kernels)
 if(BUILD_TESTING)
   add_executable(hy4flash_dfly_test src/models/hy4flash/dfly_test.cpp src/models/hy4flash/dfly_meta.cpp)
-  target_include_directories(hy4flash_dfly_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(hy4flash_dfly_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/core)
   target_link_libraries(hy4flash_dfly_test PRIVATE core)
   basalt_cpu_test(NAME hy4flash_dfly_test COMMAND hy4flash_dfly_test)
   add_executable(hy4flash_dfly_parity src/models/hy4flash/dfly_parity.cpp)

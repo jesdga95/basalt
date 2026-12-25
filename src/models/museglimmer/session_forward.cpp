@@ -48,7 +48,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         try {
             const bool share = !tree && !positions && !view_ && head > 0 &&
                                share_head_window(rows, pos0, mirrored_, remaining) && prepare_heads(pos0);
-            if (!split_window(rows, head, logits_, key, err, dma_prefix, share) || !check(err)) return false;
+            if (!split_window(rows, head, logits_, key, err, tree, dma_prefix, share) || !check(err)) return false;
             if (share) mirrored_ = pos0 + rows;
             return true;
         } catch (const std::exception& e) {

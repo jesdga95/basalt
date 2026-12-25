@@ -105,6 +105,8 @@ struct LoadRequest {
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
     int vision_device = -1;           ///< --vision-gpu: the CUDA device of the in-engine image encoder (-1: the main card)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
+    std::string expert_profile_save;  ///< nonempty: learn from the serving session's decode lookups
+    double expert_profile_save_min = 0;
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
@@ -331,6 +333,8 @@ public:
     virtual Result prepare() { return {}; }
     /// Called once on the first session when a request finishes with no slot still decoding.
     virtual void between_requests() {}
+    /// Once on clean serving shutdown, after any split work has drained.
+    virtual void end_serving() {}
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.
