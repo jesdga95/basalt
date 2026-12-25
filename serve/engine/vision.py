@@ -456,7 +456,11 @@ class Vision:
     def _named(self, key: str, needed: bool = False) -> Media | None:
         """A picture or video whose name can stand for it in the request; None when its bytes have to go with it."""
         seen = getattr(self, "seen", None)
-        return None if needed or seen is None or getattr(self, "media_cache", False) else seen.get(key)
+        if needed or seen is None:
+            return None
+        if getattr(self, "media_cache", False) and not (key.startswith("v-") and self._video_references()):
+            return None
+        return seen.get(key)
 
     def _carried(self, key: str, blob: bytes) -> Media:
         """A cached picture or video with its bytes. Encoded again it keeps the name the engine has read it under."""
@@ -465,9 +469,16 @@ class Vision:
         return Media(key, known.name if known else digest, self.videos.get(key, tokens), blob,
                      getattr(self, "_fits", {}).get(key))
 
+    def _video_references(self) -> bool:
+        return getattr(getattr(self, "engine", None), "info", {}).get("media_references") == 1
+
     def _combine(self, jobs: list, media: list[Media]):
         if not getattr(self, "media_cache", False):
             return MediaFile(self, jobs, media)
+        if self._video_references() and any(kind == "video" for kind, _, _ in jobs):
+            with self.lock:
+                handles = dict(self._media_handles)
+            return MediaFile(self, jobs, media, handles=handles)
         blobs = [m.blob for m in media]
         handles = []
         if getattr(self, "in_engine", False):

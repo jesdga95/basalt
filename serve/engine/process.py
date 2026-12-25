@@ -57,6 +57,9 @@ Protocol (one line each):
     by `INFO media_cache=1`, also returns a `media=<handle>` for the engine-owned rows.
     A GENI embeddings file may then contain `SVM1` and one handle per image, each on its own line.
     Missing handles return `ERR media cache miss` before consuming any prompt cells.
+    `INFO media_references=1` also permits `SVH1` records inside mixed embeddings files: magic and handle length
+    (two little-endian uint32), then 1..256 handle bytes. They retain the image hash used by SVM1, and missing
+    handles return `ERR media rows needed <place>` so the server can supply the verified rows.
     In any other GENI embeddings file each picture or video has a head with its identity ahead of its records; one that a
     conversation of the engine has read may have the head alone (docs/architecture/serving.md), and
     `ERR media rows needed <place,...>` asks for the records of those this request has to read again.
