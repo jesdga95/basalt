@@ -2,8 +2,8 @@
 // products, the query and cache-row preparation, and the attention over the shared latent with a per-head sink. A row's
 // result does not depend on the other rows or on how many there are.
 #include "basalt/kernels/mma_f16.cuh"
-#include "basalt/kernels/mqa_chunk.cuh"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "mla_rows.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -20,7 +20,6 @@ namespace {
 constexpr int kThreads = 512;
 constexpr int kAttTok = 8;   // rows of one chunked-attention launch
 constexpr int kMaxChunks = 128;   // chunks of a row (8,192 cells)
-namespace mqa = basalt::kernels::mqa;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -50,7 +49,6 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 // A cache holds rows of rank + rope values as fp32, as fp16 (the BF16 reference's llama.cpp cache rounding; the latent and rope values
 // of the model stay far inside fp16's range), or as the FP8 row the flash-MLA kernels read: 512 E4M3 codes, four fp32 scales (one per
 // 128 codes), 64 BF16 rope values (656 bytes).
-constexpr int kFp8Codes = 512, kFp8ScaleOff = 512, kFp8RopeOff = 528;
 __device__ __forceinline__ uint16_t bf16_bits(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
 __device__ __forceinline__ uint16_t f16_bits(float v) { return __half_as_ushort(__float2half_rn(v)); }
 
@@ -66,10 +64,36 @@ __device__ __forceinline__ void store_cell(uint16_t* cache, size_t cell, const f
     for (int c = threadIdx.x; c < a.rank; c += blockDim.x) row[c] = f16_bits(lat[c]);
     for (int c = threadIdx.x; c < a.rope; c += blockDim.x) row[a.rank + c] = f16_bits(rp[c]);
 }
+// Each thread holds one latent. The warp or half-warp shares one scale; rope is stored separately as BF16.
+template <KvRow F>
+__device__ __forceinline__ void store_packed(uint8_t* cache, size_t cell, const float* lat, const float* rp) {
+    static_assert(kThreads == 512, "one latent value per thread");
+    using K = KvLatent<F>;
+    uint8_t* row = cache + cell * K::bytes;
+    const int c = threadIdx.x;
+    const float v = lat[c];
+    if constexpr (K::int8) {
+        const float amax = warp_max(fabsf(v));
+        const float scale = amax > 0.f ? amax / 127.f : 1.f;
+        if ((c & 31) == 0) reinterpret_cast<float*>(row + K::scales)[c / 32] = scale;
+        reinterpret_cast<int8_t*>(row)[c] = (int8_t) max(-127, min(127, __float2int_rn(v / scale)));
+    } else {
+        const uint32_t s = basalt::kernels::kv4_group_scale(basalt::kernels::kv4_amax16(v));
+        const uint32_t q = basalt::kernels::kv4_group_code(v, basalt::kernels::kv4_e4m3_value(s));
+        const uint32_t other = __shfl_xor_sync(0xffffffffu, q, 1);
+        if ((c & 1) == 0) row[c / 2] = (uint8_t) (q | (other << 4));
+        if ((c & 15) == 0) row[K::scales + c / 16] = (uint8_t) s;
+    }
+    if (c < 64) reinterpret_cast<uint16_t*>(row + K::rope)[c] = bf16_bits(rp[c]);
+    __syncthreads();
+}
+
 // vLLM's fp8_ds_mla row of the BF16 latent (concat_and_cache_ds_mla): per 128 values the scale 2^ceil(log2(max(amax / 448, 1e-4))),
 // codes = E4M3(v / scale) round to nearest, saturating; the rope values BF16. A code times its power-of-two scale is a BF16 value,
 // so the row decodes exactly. Needs a block of at least 512 threads (a quarter of them per scale).
 __device__ __forceinline__ void store_cell(uint8_t* cache, size_t cell, const float* lat, const float* rp, const MlaArgs& a, float* red) {
+    if (a.row == KvRow::Int8) return store_packed<KvRow::Int8>(cache, cell, lat, rp);
+    if (a.row == KvRow::Nvfp4) return store_packed<KvRow::Nvfp4>(cache, cell, lat, rp);
     uint8_t* row = cache + cell * kFp8RowBytes;
     const int c = threadIdx.x, g = c >> 7;
     const float v = c < kFp8Codes ? __bfloat162float(__float2bfloat16_rn(lat[c])) : 0.f;
@@ -261,7 +285,8 @@ __device__ __forceinline__ void cache_row(const float* __restrict__ kv_raw, cons
         rp[2 * i + 1] = o1;
     }
     __syncthreads();
-    store_cell(cache, (size_t) (ring ? pos % ring : pos), lat, rp, a, red);
+    const int cell = a.block_local ? t : (ring ? pos % ring : pos);
+    store_cell(cache, (size_t) cell, lat, rp, a, red);
 }
 
 // Block h < heads: the head's query row; block `heads`: the cache row. y = the token.
@@ -301,74 +326,6 @@ __global__ void __launch_bounds__(kThreads) query_kernel(const uint8_t* __restri
 }
 
 // ---- chunked attention: the shared MQA chunk stage over a window's rows ---------------------------------------------------
-// How the chunk stage reads a cache row (576 values: the latent, then the rope part; mqa_chunk.cuh has the interface).
-struct RowF32 {
-    using Raw4 = float4;
-    using Raw2 = float2;
-    using RawR = float2;
-    using Scales = mqa::NoScales;
-    static constexpr int kRowBytes = 576 * 4;
-    static __device__ __forceinline__ Scales scales(const uint8_t*) { return {}; }
-    static __device__ __forceinline__ Raw4 load4(const uint8_t* r, int i) { return reinterpret_cast<const float4*>(r)[i]; }
-    static __device__ __forceinline__ Raw2 load2(const uint8_t* r, int i) { return reinterpret_cast<const float2*>(r)[i]; }
-    static __device__ __forceinline__ RawR loadr(const uint8_t* r, int i) { return reinterpret_cast<const float2*>(r + 2048)[i]; }
-    static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales&, int, float k[4]) { k[0] = v.x; k[1] = v.y; k[2] = v.z; k[3] = v.w; }
-    static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) { k[0] = v.x; k[1] = v.y; }
-    static __device__ __forceinline__ void cvtr(const RawR& v, float k[2]) { k[0] = v.x; k[1] = v.y; }
-};
-__device__ __forceinline__ void bf16x2(uint32_t v, float* k) {
-    k[0] = __uint_as_float(v << 16);
-    k[1] = __uint_as_float(v & 0xffff0000u);
-}
-__device__ __forceinline__ void f16x2(uint32_t v, float* k) {
-    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&v));
-    k[0] = f.x;
-    k[1] = f.y;
-}
-struct RowF16 {
-    using Raw4 = uint2;
-    using Raw2 = uint32_t;
-    using RawR = uint32_t;
-    using Scales = mqa::NoScales;
-    static constexpr int kRowBytes = 576 * 2;
-    static __device__ __forceinline__ Scales scales(const uint8_t*) { return {}; }
-    static __device__ __forceinline__ Raw4 load4(const uint8_t* r, int i) { return reinterpret_cast<const uint2*>(r)[i]; }
-    static __device__ __forceinline__ Raw2 load2(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r)[i]; }
-    static __device__ __forceinline__ RawR loadr(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r + 1024)[i]; }
-    static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales&, int, float k[4]) { f16x2(v.x, k); f16x2(v.y, k + 2); }
-    static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) { f16x2(v, k); }
-    static __device__ __forceinline__ void cvtr(const RawR& v, float k[2]) { f16x2(v, k); }
-};
-// the FP8 row: a code times its group's scale (load4's j is its group: values 4 (lane + 32 j)..)
-__device__ __forceinline__ float fp8_value(uint32_t code, float scale) {
-    const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) code, __NV_E4M3);
-    return __half2float(__half(h)) * scale;
-}
-struct RowFp8 {
-    using Raw4 = uint32_t;
-    using Raw2 = uint2;   // two codes, the scale's bits
-    using RawR = uint32_t;
-    using Scales = float4;
-    static constexpr int kRowBytes = kFp8RowBytes;
-    static __device__ __forceinline__ Scales scales(const uint8_t* r) { return *reinterpret_cast<const float4*>(r + kFp8ScaleOff); }
-    static __device__ __forceinline__ Raw4 load4(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r)[i]; }
-    static __device__ __forceinline__ Raw2 load2(const uint8_t* r, int i) {
-        return make_uint2(reinterpret_cast<const uint16_t*>(r)[i], __float_as_uint(reinterpret_cast<const float*>(r + kFp8ScaleOff)[i >> 6]));
-    }
-    static __device__ __forceinline__ RawR loadr(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r + kFp8RopeOff)[i]; }
-    static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales& s, int j, float k[4]) {
-        const float sc = j == 0 ? s.x : j == 1 ? s.y : j == 2 ? s.z : s.w;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) k[e] = fp8_value((v >> (8 * e)) & 0xffu, sc);
-    }
-    static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) {
-        const float sc = __uint_as_float(v.y);
-        k[0] = fp8_value(v.x & 0xffu, sc);
-        k[1] = fp8_value((v.x >> 8) & 0xffu, sc);
-    }
-    static __device__ __forceinline__ void cvtr(const RawR& v, float k[2]) { bf16x2(v, k); }
-};
-
 // The rows a window row attends (RowSpans): row t's j-th cell.
 __device__ __forceinline__ int span_cell(const RowSpans& r, int ring, int t, int j) {
     if (r.cells && !(r.fill && r.fill[t] > 0)) return r.cells[(size_t) t * r.cells_stride + j];
@@ -471,6 +428,33 @@ __device__ __forceinline__ uint4 half8(const uint8_t*, uint4 v, int ch) {
     if (ch >= kFp8Codes / 8) return make_uint4(bf2_to_h2(v.x), bf2_to_h2(v.y), bf2_to_h2(v.z), bf2_to_h2(v.w));
     const __half2 s = __float2half2_rn(__uint_as_float(v.z));
     return make_uint4(e4m3x2_to_h2(v.x & 0xffffu, s), e4m3x2_to_h2(v.x >> 16, s), e4m3x2_to_h2(v.y & 0xffffu, s), e4m3x2_to_h2(v.y >> 16, s));
+}
+
+template <KvRow F>
+__device__ __forceinline__ uint4 fetch8(const RowPacked<F>* cache, size_t cell, int ch) {
+    using K = KvLatent<F>;
+    const uint8_t* row = cache[cell].bytes;
+    if (ch >= 64) return reinterpret_cast<const uint4*>(row + K::rope)[ch - 64];
+    if constexpr (K::int8) {
+        const uint2 codes = reinterpret_cast<const uint2*>(row)[ch];
+        return make_uint4(codes.x, codes.y, __float_as_uint(K::scale(row, ch * 8)), 0);
+    } else {
+        return make_uint4(reinterpret_cast<const uint32_t*>(row)[ch], row[K::scales + ch / 2], 0, 0);
+    }
+}
+
+template <KvRow F>
+__device__ __forceinline__ uint4 half8(const RowPacked<F>*, uint4 v, int ch) {
+    if (ch >= 64) return make_uint4(bf2_to_h2(v.x), bf2_to_h2(v.y), bf2_to_h2(v.z), bf2_to_h2(v.w));
+    if constexpr (F == KvRow::Nvfp4) return basalt::kernels::kv4_decode8(v.x, v.y);
+    else {
+        const auto pair = [&](uint32_t q) {
+            const float s = __uint_as_float(v.z);
+            const float x = KvLatent<F>::decode(q, s), y = KvLatent<F>::decode(q >> 8, s);
+            return (uint32_t) f16_bits(x) | ((uint32_t) f16_bits(y) << 16);
+        };
+        return make_uint4(pair(v.x), pair(v.x >> 16), pair(v.y), pair(v.y >> 16));
+    }
 }
 
 // G groups of 16 heads a block share each tile of cells (the cells are the row's for every head: one load, one conversion);
@@ -824,6 +808,7 @@ template <typename C> struct RowOf;
 template <> struct RowOf<float> { using T = RowF32; };
 template <> struct RowOf<uint16_t> { using T = RowF16; };
 template <> struct RowOf<uint8_t> { using T = RowFp8; };
+template <KvRow F> struct RowOf<RowPacked<F>> { using T = RowPacked<F>; };
 
 // 16-head groups a block of the tensor-core kernel takes: 2 when the heads come in 32s
 int mma_groups(int heads) { return heads % 32 == 0 ? 2 : 1; }
@@ -984,7 +969,10 @@ void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const 
 }
 void mla_attend(const float* qcur, const uint8_t* cache, const RowSpans& r, int n_tok, const float* sinks, const MlaArgs& a, int ring,
                 int max_cells, void* work, float* o_lat, void* stream) {
-    attend_impl(qcur, cache, r, n_tok, sinks, a, ring, max_cells, work, o_lat, stream);
+    const auto run = [&](const auto* rows) { attend_impl(qcur, rows, r, n_tok, sinks, a, ring, max_cells, work, o_lat, stream); };
+    if (a.row == KvRow::Int8) run(reinterpret_cast<const RowPacked<KvRow::Int8>*>(cache));
+    else if (a.row == KvRow::Nvfp4) run(reinterpret_cast<const RowPacked<KvRow::Nvfp4>*>(cache));
+    else run(cache);
 }
 void mla_query(const void* w_kb, const float* q, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos, int n_tok,
                int ring, float* qcur, uint8_t* cache, void* stream) {
