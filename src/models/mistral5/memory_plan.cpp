@@ -7,6 +7,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -401,7 +402,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (!g.vision) {
             p.why = "mistral5: --vision: the pack has no image encoder";
         } else {
-            p.host.pinned += ImageEncoder::staged_bytes(g);
+            platform::HostMemory vis_hm;
+            const bool have_hm = platform::host_available_memory(vis_hm);
+            p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
+                                     : ImageEncoder::staged_bytes_ring(g);
         }
     }
     c.weights = d.bytes + adapters.dense;
@@ -425,7 +429,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.pool;
-    c.kv_per_token = cell_bytes(g, kv, mtp);
+    c.kv_per_token = sz.kv_per_token;
+    p.host.pinned += sz.kv_host_bytes;
     const core::ExpertTier::Reserve r = tier_reserve(sz);
 
     model::TierAsk t;
@@ -440,6 +445,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.caches = r.caches;
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
+    t.resident_budget = req.resident_budget;
+    if (req.mmap_experts) t.diag_tier_ram = 0;
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
         t.host_available = hm.shared_room(true);

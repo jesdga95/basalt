@@ -403,7 +403,7 @@ class ConfigFile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "command line: --kvv is not an engine flag"):
             check_engine_flags(["--kv", "int8", "--kvv", "1"], known, "command line")
         # a flag of a model the binary was built without (BASALT_MODELS) is named as such, not as unknown
-        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, museglimmer, which this engine "
+        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, mistral5, museglimmer, which this engine "
                                                 "build left out"):
             check_engine_flags(["--kv-resident", "40960"], known, "x")
 
@@ -438,6 +438,19 @@ class Precedence(unittest.TestCase):
                                             {"engine": {"spec": 7, "max-context": 32768, "kv": "int8"}})
         self.assertEqual(file_words, ["--spec", "7", "--max-context", "32768", "--kv", "int8"])
         self.assertEqual(cli_words, ["--spec", "5", "--kv", "fp16", "--resident-experts"])
+
+    def test_late_edit_checkpoint_per_model(self):
+        path = conf({"engine": {"late-edit-checkpoint": True},
+                     "models": [{"model": "a.basalt"}, {"model": "b.basalt", "late-edit-checkpoint": False}]})
+        settings = model_settings(build_parser(), ["--config", path])
+        self.assertEqual([file_words for _, _, file_words, _ in settings], [["--late-edit-checkpoint"], []])
+
+    def test_late_edit_checkpoint_with_host_kv(self):
+        path = conf({"models": [{"model": "a.basalt", "kv-resident": "host", "late-edit-checkpoint": True},
+                                {"model": "b.basalt", "kv-resident": "host"}]})
+        settings = model_settings(build_parser(), ["--config", path])
+        self.assertEqual([file_words for _, _, file_words, _ in settings],
+                         [["--kv-resident", "host", "--late-edit-checkpoint"], ["--kv-resident", "host"]])
 
     def test_route_tail_skip_config_words(self):
         # the optional-value flag: a number is its value, true is the bare flag, false leaves it off

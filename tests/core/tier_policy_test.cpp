@@ -925,6 +925,26 @@ int main() {
         for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == (int) i);   // newest first is rank order
         CHECK(seed_stamp(3, 5) >= 1);   // never 0, which bulk_place reads as no stamp
     }
+    // prompt-share tuning budget preserves per-card asymmetric reserves before growing above base_peer
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        const uint64_t base_peer = 400 * MiB, acc_keep = 400 * MiB;
+        // Two peers with identical 2,600 MiB free VRAM and asymmetric reserves {450 MiB, 2,600 MiB}:
+        // peer 0 can grow above base_peer while leaving 450 + 400 MiB free; peer 1 is capped at base_peer.
+        const uint64_t b0 = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 0);
+        const uint64_t b1 = peer_share_tune_budget(2600 * MiB, base_peer, 2600 * MiB, acc_keep, 0);
+        CHECK(b0 == 2150 * MiB);
+        CHECK(b1 == base_peer);
+        // When post-pin free VRAM is already below the pre-pin reserve, candidates <= base_peer still fit (freeing VRAM)
+        // while keeping acc_keep intact, and growth above base_peer stays blocked.
+        const uint64_t b_tight = peer_share_tune_budget(359 * MiB, 404 * MiB, 600 * MiB, acc_keep, 0);
+        CHECK(b_tight == 363 * MiB && b_tight < 404 * MiB);
+        // Prefill keep adds to both acc_keep and grow_keep without double counting.
+        const uint64_t b_pf = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 200 * MiB);
+        CHECK(b_pf == 1950 * MiB);
+        // Extreme shortage yields 0.
+        CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
+    }
 
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");

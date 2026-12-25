@@ -5,14 +5,15 @@
 //   - bitwise row identity across T = 1, 2, 4, 5, 8, 9, 16, 17, 32, 33, 64 and neighbor row perturbations
 //   - SwiGLU epilogue (BF16 + FP32) and full fused MLP (gate+up+SwiGLU+down) parity and T-invariance
 //   - mixed-rate fused MLP (the -v2 packs' gate/up/down rates): dual vs fallback gate+up launches, FP64 parity, T-invariance
+//   - W18 (18-bit codeword window, rates 44..64): decode parity, T-invariance, and a same-rate W16/W18 dual fused MLP
 //   - CUDA graph capture and replay bitwise identity
 //   - optional --bench microbenchmark comparing STQ decode GB/s and us/call against NVFP4 wgemm
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
-#include "basalt/models/museglimmer/stq_dense.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -27,6 +28,7 @@
 #include <vector>
 
 namespace mg = basalt::models::museglimmer;
+namespace sk = basalt::kernels;
 namespace cpu = basalt::kernels::cpu;
 namespace wg = basalt::kernels::wgemm;
 namespace nvfp4p = basalt::kernels::nvfp4p;
@@ -52,13 +54,15 @@ struct HostStqMat {
     std::vector<uint16_t> suh, svh;
     int64_t rows = 0, K = 0;
     int rate_n = 0;
+    int window = 16;
     uint8_t* d_trellis = nullptr;
     uint16_t *d_suh = nullptr, *d_svh = nullptr;
 
-    void fill_random(int64_t r, int64_t k, int n, uint32_t seed) {
+    void fill_random(int64_t r, int64_t k, int n, uint32_t seed, int win = 16) {
         rows = r;
         K = k;
         rate_n = n;
+        window = win;
         std::mt19937 rng(seed);
         const size_t tbytes = (size_t) rows * (size_t) K * (size_t) rate_n / 128u;
         trellis.resize(tbytes);
@@ -88,7 +92,7 @@ struct HostStqMat {
         need_cuda(cudaMemcpy(d_svh, svh.data(), svh.size() * 2, cudaMemcpyHostToDevice), "copy svh");
     }
 
-    mg::StqDenseMat dev() const { return {d_trellis, d_suh, d_svh, rows, K, rate_n}; }
+    sk::StqDenseMat dev() const { return {d_trellis, d_suh, d_svh, rows, K, rate_n, window}; }
 
     ~HostStqMat() {
         if (d_trellis) cudaFree(d_trellis);
@@ -136,7 +140,7 @@ std::vector<uint16_t> to_bf16(const std::vector<float>& x, std::vector<float>& r
     return out;
 }
 
-void test_all_rates(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+void test_all_rates(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     constexpr int rows = 256, K = 256, T = 4;
     const int type_base = cpu::kStqPairTypeBase;
     const std::vector<float> x = make_inputs(T, K, 101);
@@ -150,7 +154,7 @@ void test_all_rates(const mg::StqDecodeScratch& sc, cudaStream_t st) {
         HostStqMat m;
         m.fill_random(rows, K, n, (uint32_t) (200 + n));
         m.upload();
-        mg::stq_dense_gemm(m.dev(), d_x, false, d_y, rows, T, sc, st);
+        sk::stq_dense_gemm(m.dev(), d_x, false, d_y, rows, T, sc, st);
         need_cuda(cudaStreamSynchronize(st), "sync");
         need_cuda(cudaMemcpy(y_gpu.data(), d_y, y_gpu.size() * 4, cudaMemcpyDeviceToHost), "copy y");
         const int tid = type_base + (n - 24) / 2;
@@ -172,7 +176,7 @@ void test_all_rates(const mg::StqDecodeScratch& sc, cudaStream_t st) {
     cudaFree(d_y);
 }
 
-void test_geometries_and_t_identity(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+void test_geometries_and_t_identity(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     struct Geo {
         const char* name;
         int64_t rows, K;
@@ -206,7 +210,7 @@ void test_geometries_and_t_identity(const mg::StqDecodeScratch& sc, cudaStream_t
         // Reference on T = 2 rows against CPU f64 + CPU SIMD (covering K = 19968 too!).
         std::vector<float> y_t2((size_t) 2 * (size_t) g.rows);
         std::vector<float> y_f64((size_t) 2 * (size_t) g.rows), y_cpu((size_t) 2 * (size_t) g.rows);
-        mg::stq_dense_gemm(m.dev(), d_x16, true, d_y, g.rows, 2, sc, st);
+        sk::stq_dense_gemm(m.dev(), d_x16, true, d_y, g.rows, 2, sc, st);
         need_cuda(cudaStreamSynchronize(st), "sync t2");
         need_cuda(cudaMemcpy(y_t2.data(), d_y, y_t2.size() * 4, cudaMemcpyDeviceToHost), "copy t2");
         const int tid = cpu::kStqPairTypeBase + (g.rate_n - 24) / 2;
@@ -223,7 +227,7 @@ void test_geometries_and_t_identity(const mg::StqDecodeScratch& sc, cudaStream_t
         // Reference solo row for EVERY position 0..63 via T = 1.
         std::vector<float> solo_all((size_t) 64 * (size_t) g.rows);
         for (int t = 0; t < 64; ++t) {
-            mg::stq_dense_gemm(m.dev(), d_x16 + (size_t) t * (size_t) g.K, true, d_y, g.rows, 1, sc, st);
+            sk::stq_dense_gemm(m.dev(), d_x16 + (size_t) t * (size_t) g.K, true, d_y, g.rows, 1, sc, st);
             need_cuda(cudaStreamSynchronize(st), "sync solo");
             need_cuda(cudaMemcpy(solo_all.data() + (size_t) t * (size_t) g.rows, d_y, (size_t) g.rows * 4,
                                  cudaMemcpyDeviceToHost),
@@ -234,7 +238,7 @@ void test_geometries_and_t_identity(const mg::StqDecodeScratch& sc, cudaStream_t
         int first_bad_T = 0;
         for (int T : Ts) {
             std::vector<float> yT((size_t) T * (size_t) g.rows);
-            mg::stq_dense_gemm(m.dev(), d_x16, true, d_y, g.rows, T, sc, st);
+            sk::stq_dense_gemm(m.dev(), d_x16, true, d_y, g.rows, T, sc, st);
             need_cuda(cudaStreamSynchronize(st), "sync T");
             need_cuda(cudaMemcpy(yT.data(), d_y, yT.size() * 4, cudaMemcpyDeviceToHost), "copy T");
             if (std::memcmp(yT.data(), solo_all.data(), yT.size() * 4) != 0) {
@@ -250,7 +254,7 @@ void test_geometries_and_t_identity(const mg::StqDecodeScratch& sc, cudaStream_t
     }
 }
 
-void test_swiglu_mlp_and_graph(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+void test_swiglu_mlp_and_graph(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     constexpr int E = 512, F = 1024;
     HostStqMat mgate, mup, mdown;
     mgate.fill_random(F, E, 48, 3001);
@@ -273,7 +277,7 @@ void test_swiglu_mlp_and_graph(const mg::StqDecodeScratch& sc, cudaStream_t st) 
     need_cuda(cudaMemcpy(d_x16, x64_u16.data(), x64_u16.size() * 2, cudaMemcpyHostToDevice), "copy x16");
 
     // SwiGLU parity (T = 4) vs FP64 reference.
-    mg::stq_dense_swiglu(mgate.dev(), mup.dev(), d_x16, true, d_act_h, d_yf, 4, sc, st);
+    sk::stq_dense_swiglu(mgate.dev(), mup.dev(), d_x16, true, d_act_h, d_yf, 4, sc, st);
     need_cuda(cudaStreamSynchronize(st), "sync swiglu");
     std::vector<float> h_gpu(4 * F), g_ref(4 * F), u_ref(4 * F), h_ref(4 * F);
     std::vector<uint16_t> h_bf16(4 * F);
@@ -294,7 +298,7 @@ void test_swiglu_mlp_and_graph(const mg::StqDecodeScratch& sc, cudaStream_t st) 
     // Full fused MLP parity + T-invariance across T = 1, 4, 16, 64.
     std::vector<float> mlp_ref(4 * E);
     cpu::stq_dense_ref_f64(tid40, mdown.trellis.data(), mdown.suh.data(), mdown.svh.data(), F, E, h_ref.data(), F, 4, mlp_ref.data(), E);
-    mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 4, sc, st);
+    sk::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 4, sc, st);
     need_cuda(cudaStreamSynchronize(st), "sync mlp4");
     std::vector<float> mlp4(4 * E);
     need_cuda(cudaMemcpy(mlp4.data(), d_ym, mlp4.size() * 4, cudaMemcpyDeviceToHost), "copy mlp4");
@@ -303,13 +307,13 @@ void test_swiglu_mlp_and_graph(const mg::StqDecodeScratch& sc, cudaStream_t st) 
 
     // Compare row 0..3 across T = 1, 16, 64.
     std::vector<float> mlp1(E), mlp16(16 * E), mlp64(64 * E);
-    mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 1, sc, st);
+    sk::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 1, sc, st);
     need_cuda(cudaStreamSynchronize(st), "sync mlp1");
     need_cuda(cudaMemcpy(mlp1.data(), d_ym, E * 4, cudaMemcpyDeviceToHost), "copy mlp1");
-    mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 16, sc, st);
+    sk::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 16, sc, st);
     need_cuda(cudaStreamSynchronize(st), "sync mlp16");
     need_cuda(cudaMemcpy(mlp16.data(), d_ym, 16 * E * 4, cudaMemcpyDeviceToHost), "copy mlp16");
-    mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 64, sc, st);
+    sk::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 64, sc, st);
     need_cuda(cudaStreamSynchronize(st), "sync mlp64");
     need_cuda(cudaMemcpy(mlp64.data(), d_ym, 64 * E * 4, cudaMemcpyDeviceToHost), "copy mlp64");
     const bool mlp_t_eq = std::memcmp(mlp1.data(), mlp4.data(), E * 4) == 0 &&
@@ -318,11 +322,11 @@ void test_swiglu_mlp_and_graph(const mg::StqDecodeScratch& sc, cudaStream_t st) 
     check(mlp_t_eq, "stq_dense_mlp bitwise row identity across T=1, 4, 16, 64");
 
     // CUDA Graph capture + replay must match direct launch bit-for-bit.
-    mg::stq_dense_prepare_device();
+    sk::stq_dense_prepare_device();
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     need_cuda(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "begin capture");
-    mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 16, sc, st);
+    sk::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 16, sc, st);
     need_cuda(cudaStreamEndCapture(st, &graph), "end capture");
     need_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
     need_cuda(cudaMemsetAsync(d_ym, 0, 16 * E * 4, st), "zero ym");
@@ -342,7 +346,7 @@ void test_swiglu_mlp_and_graph(const mg::StqDecodeScratch& sc, cudaStream_t st) 
 
 // Mixed-rate fused MLP (the -v2 packs' gate/up/down rates): a same-bucket pair runs the dual gate+up launch, an
 // across-bucket pair the fallback's one launch per matrix; both against the FP64 reference and across T.
-void test_mixed_rate_mlp(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+void test_mixed_rate_mlp(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     constexpr int E = 512, F = 1024;
     struct Mixed {
         const char* name;
@@ -388,7 +392,7 @@ void test_mixed_rate_mlp(const mg::StqDecodeScratch& sc, cudaStream_t st) {
                                mlp_ref.data(), E);
 
         std::vector<float> mlp4(4 * E);
-        mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 4, sc, st);
+        sk::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 4, sc, st);
         need_cuda(cudaStreamSynchronize(st), "sync mixed mlp4");
         need_cuda(cudaMemcpy(mlp4.data(), d_ym, mlp4.size() * 4, cudaMemcpyDeviceToHost), "copy mixed mlp4");
         const ErrorStats em = compare_vecs(mlp4.data(), mlp_ref.data(), mlp_ref.size());
@@ -400,7 +404,7 @@ void test_mixed_rate_mlp(const mg::StqDecodeScratch& sc, cudaStream_t st) {
         bool t_eq = true;
         for (int T : Ts) {
             std::vector<float> yT((size_t) T * E);
-            mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, T, sc, st);
+            sk::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, T, sc, st);
             need_cuda(cudaStreamSynchronize(st), "sync mixed T");
             need_cuda(cudaMemcpy(yT.data(), d_ym, yT.size() * 4, cudaMemcpyDeviceToHost), "copy mixed T");
             if (!prev.empty() && std::memcmp(prev.data(), yT.data(), prev.size() * 4) != 0) t_eq = false;
@@ -413,9 +417,92 @@ void test_mixed_rate_mlp(const mg::StqDecodeScratch& sc, cudaStream_t st) {
     }
 }
 
+// W18 (18-bit codeword window, rates 44..64, type ids 217..227): decode parity against the f64 reference, bitwise
+// row identity across T, and a same-rate W16/W18 dual gate+up fused MLP (the dual's two matrices differ only in
+// window, so cw_mask and cw_mask1 differ).
+void test_w18(const sk::StqDecodeScratch& sc, cudaStream_t st) {
+    constexpr int rows = 256, K = 256, E = 512, F = 1024;
+    const int Ts[] = {1, 4, 16, 32};
+
+    // Single-matrix parity for every W18 rate; row identity across T for n = 48 (a static hot rate).
+    const std::vector<float> x = make_inputs(32, K, 601);
+    float *d_x = nullptr, *d_y = nullptr;
+    need_cuda(cudaMalloc(&d_x, x.size() * 4), "w18 malloc x");
+    need_cuda(cudaMalloc(&d_y, (size_t) 32 * rows * 4), "w18 malloc y");
+    need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "w18 copy x");
+    double worst = 0.0;
+    bool t_eq = true;
+    std::vector<float> prev;
+    for (int n : {44, 48, 56, 64}) {
+        HostStqMat m;
+        m.fill_random(rows, K, n, (uint32_t) (610 + n), 18);
+        m.upload();
+        sk::stq_dense_gemm(m.dev(), d_x, false, d_y, rows, 4, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "w18 sync");
+        std::vector<float> y4((size_t) 4 * rows), y_f64((size_t) 4 * rows);
+        need_cuda(cudaMemcpy(y4.data(), d_y, y4.size() * 4, cudaMemcpyDeviceToHost), "w18 copy y");
+        const int tid = cpu::kStqPairW18TypeBase + (n - 44) / 2;
+        cpu::stq_dense_ref_f64(tid, m.trellis.data(), m.suh.data(), m.svh.data(), K, rows, x.data(), K, 4, y_f64.data(),
+                               rows);
+        worst = std::max(worst, compare_vecs(y4.data(), y_f64.data(), y4.size()).agg_rel);
+        if (n == 48) {
+            for (int T : Ts) {
+                std::vector<float> yT((size_t) T * rows);
+                sk::stq_dense_gemm(m.dev(), d_x, false, d_y, rows, T, sc, st);
+                need_cuda(cudaStreamSynchronize(st), "w18 sync T");
+                need_cuda(cudaMemcpy(yT.data(), d_y, yT.size() * 4, cudaMemcpyDeviceToHost), "w18 copy T");
+                if (!prev.empty() && std::memcmp(prev.data(), yT.data(), prev.size() * 4) != 0) t_eq = false;
+                prev.swap(yT);
+            }
+        }
+    }
+    check(worst < 1.0e-3, "W18 rates 44..64 match CPU f64 (worst=" + std::to_string(worst) + ")");
+    check(t_eq, "W18 stq_dense_gemm bitwise row identity across T=1, 4, 16, 32");
+    cudaFree(d_x);
+    cudaFree(d_y);
+
+    // Fused MLP: gate W16 n=48 + up W18 n=48 (a same-rate dual whose cw_mask differs), down W18 n=44.
+    HostStqMat mgate, mup, mdown;
+    mgate.fill_random(F, E, 48, 620, 16);
+    mup.fill_random(F, E, 48, 621, 18);
+    mdown.fill_random(E, F, 44, 622, 18);
+    mgate.upload();
+    mup.upload();
+    mdown.upload();
+    const std::vector<float> x64 = make_inputs(4, E, 630);
+    std::vector<float> x64_bf;
+    const std::vector<uint16_t> x64_u16 = to_bf16(x64, x64_bf);
+    uint16_t* d_x16 = nullptr;
+    float* d_ym = nullptr;
+    need_cuda(cudaMalloc(&d_x16, x64_u16.size() * 2), "w18 mlp x16");
+    need_cuda(cudaMalloc(&d_ym, (size_t) 4 * E * 4), "w18 mlp y");
+    need_cuda(cudaMemcpy(d_x16, x64_u16.data(), x64_u16.size() * 2, cudaMemcpyHostToDevice), "w18 mlp copy");
+    const int tg16 = cpu::kStqPairTypeBase + (48 - 24) / 2;
+    const int tu18 = cpu::kStqPairW18TypeBase + (48 - 44) / 2;
+    const int td18 = cpu::kStqPairW18TypeBase + (44 - 44) / 2;
+    std::vector<float> g_ref(4 * F), u_ref(4 * F), h_ref(4 * F), mlp_ref(4 * E);
+    cpu::stq_dense_ref_f64(tg16, mgate.trellis.data(), mgate.suh.data(), mgate.svh.data(), E, F, x64_bf.data(), E, 4,
+                           g_ref.data(), F);
+    cpu::stq_dense_ref_f64(tu18, mup.trellis.data(), mup.suh.data(), mup.svh.data(), E, F, x64_bf.data(), E, 4,
+                           u_ref.data(), F);
+    for (size_t i = 0; i < h_ref.size(); ++i)
+        h_ref[i] = (float) (((double) g_ref[i] / (1.0 + std::exp(-(double) g_ref[i]))) * (double) u_ref[i]);
+    cpu::stq_dense_ref_f64(td18, mdown.trellis.data(), mdown.suh.data(), mdown.svh.data(), F, E, h_ref.data(), F, 4,
+                           mlp_ref.data(), E);
+    std::vector<float> mlp_out(4 * E);
+    sk::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 4, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "w18 mlp sync");
+    need_cuda(cudaMemcpy(mlp_out.data(), d_ym, mlp_out.size() * 4, cudaMemcpyDeviceToHost), "w18 mlp copy");
+    const ErrorStats em = compare_vecs(mlp_out.data(), mlp_ref.data(), mlp_out.size());
+    check(em.agg_rel < 1.5e-3,
+          "W16/W18 same-rate dual fused MLP parity vs f64 (agg_rel=" + std::to_string(em.agg_rel) + ")");
+    cudaFree(d_x16);
+    cudaFree(d_ym);
+}
+
 // Isolated regression test for fused attn_merge + stq_in(attn_o) + stq_dense_gemm_prepped, including multi-chunk
 // attn_rows (stq_r0 / stq_T) at T = 33 > kRows (16) and exact 32-bit row identity across T = 1, 16, 33.
-void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+void test_attn_merge_stq_fusion(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     constexpr int H = 8, KV = 2, HD = mg::kHeadDim, qd = H * HD, E = 512, T_MAX = 33, CAP = 128;
     HostStqMat mo;
     mo.fill_random(E, qd, 48, 5001);
@@ -475,8 +562,8 @@ void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st)
             }
             mg::attn_decode(a, n, st);
         }
-        if (fused) mg::stq_dense_gemm_prepped(mo.dev(), d_y, E, T, sc, st);
-        else mg::stq_dense_gemm(mo.dev(), d_act, true, d_y, E, T, sc, st);
+        if (fused) sk::stq_dense_gemm_prepped(mo.dev(), d_y, E, T, sc, st);
+        else sk::stq_dense_gemm(mo.dev(), d_act, true, d_y, E, T, sc, st);
         need_cuda(cudaStreamSynchronize(st), "sync attn_stq");
         std::vector<float> out((size_t) T * E);
         need_cuda(cudaMemcpy(out.data(), d_y, out.size() * 4, cudaMemcpyDeviceToHost), "cp attn_stq y");
@@ -508,7 +595,7 @@ void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st)
     cudaFree(d_pos);
 }
 
-void run_bench(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     std::printf("\n=== Dense STQ PAIR1 Decode Microbenchmark (vs NVFP4 wgemm) ===\n");
     struct Case {
         const char* name;
@@ -582,11 +669,11 @@ void run_bench(const mg::StqDecodeScratch& sc, cudaStream_t st) {
             m.upload();
             const double bytes = (double) (m.trellis.size() + m.suh.size() * 2 + m.svh.size() * 2);
             for (int T : Ts) {
-                for (int w = 0; w < 5; ++w) mg::stq_dense_gemm(m.dev(), d_x16, true, d_y, c.rows, T, sc, st);
+                for (int w = 0; w < 5; ++w) sk::stq_dense_gemm(m.dev(), d_x16, true, d_y, c.rows, T, sc, st);
                 need_cuda(cudaStreamSynchronize(st), "warm stq");
                 constexpr int kIter = 40;
                 need_cuda(cudaEventRecord(e0, st), "r0");
-                for (int it = 0; it < kIter; ++it) mg::stq_dense_gemm(m.dev(), d_x16, true, d_y, c.rows, T, sc, st);
+                for (int it = 0; it < kIter; ++it) sk::stq_dense_gemm(m.dev(), d_x16, true, d_y, c.rows, T, sc, st);
                 need_cuda(cudaEventRecord(e1, st), "r1");
                 need_cuda(cudaEventSynchronize(e1), "sync");
                 float ms = 0.f;
@@ -621,18 +708,19 @@ int main(int argc, char** argv) {
 
     cudaStream_t st = nullptr;
     need_cuda(cudaStreamCreate(&st), "create stream");
-    mg::stq_dense_prepare_device();
+    sk::stq_dense_prepare_device();
 
-    const size_t sc_bytes = mg::stq_decode_scratch_bytes(64, 19968, 19968);
+    const size_t sc_bytes = sk::stq_decode_scratch_bytes(64, 19968, 19968);
     void* sc_buf = nullptr;
     need_cuda(cudaMalloc(&sc_buf, sc_bytes), "malloc scratch");
-    mg::StqDecodeScratch sc;
-    mg::stq_decode_scratch_init(sc, sc_buf, 64, 19968, 19968);
+    sk::StqDecodeScratch sc;
+    sk::stq_decode_scratch_init(sc, sc_buf, 64, 19968, 19968);
 
     test_all_rates(sc, st);
     test_geometries_and_t_identity(sc, st);
     test_swiglu_mlp_and_graph(sc, st);
     test_mixed_rate_mlp(sc, st);
+    test_w18(sc, st);
     test_attn_merge_stq_fusion(sc, st);
     if (bench) run_bench(sc, st);
 

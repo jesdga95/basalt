@@ -35,6 +35,8 @@ Protocol (one line each):
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it, and a read of it that gave way stays in its slot as an idle
     conversation unless the same prompt is held again under another handle.
+    With `INFO prefix_min=N`, `PHEAD <handle> <other,...>` replies at once with `PHEAD <handle> <other>:<shared> ...`:
+    exact token starts of held prompts, independent of slots and control lines.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `WAIT <slot> <positions>` is a bounded heartbeat while
     no active slot can run beside a disk write (the scheduler waits for room, not hung); `BWAIT <slot>` instead of BADM: the KV pool has no
@@ -96,6 +98,7 @@ from serve.engine.process_control import EngineControl
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
 from serve.engine.process_slots import EngineSlots
 from serve.engine.process_batch import EngineBatch
+from serve.engine.process_prefix import EnginePrefixes
 from serve.engine.process_batch import SLOT_MARGIN  # noqa: F401
 from serve.engine.process_solo import EngineSolo
 
@@ -138,7 +141,7 @@ def _run_field(name):
                     lambda engine, value: setattr(engine._run, name, value))
 
 
-class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
+class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EnginePrefixes):
     """The resident engine process. Per-request sampling goes as `k=v` keys between max_new and the ids;
     an absent or zero temperature is greedy and not forwarded."""
     silence_s = ENGINE_SILENCE_S         # kept across restart()
@@ -244,10 +247,16 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     def prompt_progress(self) -> dict:
         return dict(getattr(self._tl, "state", None) or {})
 
+    @property
+    def owns_progress(self) -> bool:
+        """Only the current reader can show the shared figures on its slot's console line."""
+        return getattr(self._tl, "reading", False)
+
     def _note_read(self, f: list[str]) -> None:
         """A `PP`/`PL <position> <total> <ms> <tok/s>` line: this thread's read, as well as `progress`."""
         self.progress = (int(f[1]), int(f[2]))
         tl = self._tl
+        tl.reading = True
         state = dict(getattr(tl, "state", None) or {})
         state.update(read=int(f[1]), total=int(f[2]))
         try:
@@ -287,6 +296,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def _reset_read(self) -> None:
         self._tl.state = None
+        self._tl.reading = False
 
     def _start_read(self) -> None:
         """Reset shared progress only once this request owns the prompt read."""
@@ -295,6 +305,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def _end_read(self) -> None:
         """Retire the live figures, keeping this thread's final prompt_progress for its stream."""
+        self._tl.reading = False
         self.progress = None
         self.prefill_tok_s_mean = None
 

@@ -40,7 +40,7 @@ cases = {
 
 
 def parse(pieces, capped=False, **kw):
-    p = Mistral5Parser(tools=[tool], **kw)
+    p = Mistral5Parser(tools=[tool, {"name": "get_weather"}], **kw)
     events = []
     for piece in pieces:
         events += p.feed(piece)

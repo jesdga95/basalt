@@ -32,7 +32,7 @@ void Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t
 }
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
-                      bool tree) {
+                      bool tree, int64_t remaining) {
     stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
@@ -42,7 +42,20 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     const int64_t dma_prefix = m_.kv_host_vmm() ? host_dma_prefix(min_pos) : 0;
     const uint64_t key = ((uint64_t) adapted_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) (dma_prefix >> 14) << 40) |
                          ((uint64_t) head << 8) | (uint64_t) rows;
-    if (m_.cut().split()) return split_window(rows, head, logits_, key, err, dma_prefix) && check(err);
+    if (m_.cut().split()) {
+        // A rejection can rewind the next window. Only trust the prefix before its first write.
+        mirrored_ = std::min(mirrored_, min_pos);
+        try {
+            const bool share = !tree && !positions && !view_ && head > 0 &&
+                               share_head_window(rows, pos0, mirrored_, remaining) && prepare_heads(pos0);
+            if (!split_window(rows, head, logits_, key, err, dma_prefix, share) || !check(err)) return false;
+            if (share) mirrored_ = pos0 + rows;
+            return true;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
@@ -238,7 +251,7 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
-void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix) {
+void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix, SplitGraph* share) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
@@ -246,7 +259,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
     const bool async_stage = m_.kv_host_vmm() && x.kv_copy != nullptr && x.kv_stage_slots >= 2;
     const auto next_global = [&](int from) {
         for (int k = from; k < l1; ++k)
-            if (!g_.swa[(size_t) k]) return k;
+            if (m_.layer_host_vmm(k)) return k;
         return l1;
     };
     int g_idx = 0;
@@ -277,10 +290,11 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.q_out = x.qp;
         p.kv = kv_segs(l);
         p.tree = tree_pos;
-        p.warm_keys = (m_.kv_host_vmm() && s.window == 0) ? 0 : kWarmKeys;
+        const bool paired = share && heads_->mirror[(size_t) l].k;
+        p.warm_keys = paired || (m_.layer_host_vmm(l) && s.window == 0) ? 0 : kWarmKeys;
         attn_prep(p, rows, st);
         int used_buf = -1;
-        if (m_.kv_host_vmm() && s.window == 0) {
+        if (m_.layer_host_vmm(l) && s.window == 0) {
             if (async_stage) {
                 used_buf = g_idx & 1;
                 cudaStreamWaitEvent(st, x.kv_copy_done[used_buf], 0);
@@ -310,16 +324,20 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
-        if (w.stq_o.blob) {
+        // The fused STQ epilogue leaves only the product's transformed input, not the rows in x.act an adapter reads.
+        const bool o_fused = w.stq_o.blob && !touched(l, At::O);
+        if (o_fused) {
             a.stq_suh = w.stq_o.suh();
             a.stq_hi = x.stq.act_hi;
             a.stq_inv = x.stq.act_inv;
             a.stq_r0 = 0;
             a.stq_T = rows;
         }
-        attn_rows(a, qd, rows, st);
+        if (paired) capture_heads(*share, a, l, rows, st);
+        else attn_rows(a, qd, rows, st);
         if (used_buf >= 0) cudaEventRecord(x.kv_copy_ready[used_buf], st);
-        if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        if (o_fused) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.act, true, x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
         // the post-attention norm and residual, then the MLP's input
@@ -327,6 +345,14 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
         if (m_.pack().mx8) {
             mx8_mlp(x, w, rows, st);
+        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob &&
+                   (touched(l, At::MlpGate) || touched(l, At::MlpUp) || touched(l, At::Down))) {
+            float* up = x.gu + (size_t) x.R * g_.n_ff;
+            stq_dense_gemm(dense_of(w.stq_gate), x.act, true, x.gu, g_.n_ff, rows, x.stq, st);
+            stq_dense_gemm(dense_of(w.stq_up), x.act, true, up, g_.n_ff, rows, x.stq, st);
+            adapt(x, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
+            bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
+            stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
                           x.stq, st);
