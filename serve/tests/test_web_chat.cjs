@@ -822,6 +822,22 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "and the header follows");
   }
 
+  // a reply grows: the log stays at its end until the reader scrolls up, by however little; back near the end it follows again
+  {
+    const enc = new TextEncoder();
+    let step = null, top = 0;
+    const h = bootChat({ btLock: { key: () => "" }, onFetch: async url => url.startsWith("api/docs/search") ? { ok: true, status: 200, json: async () => ({ results: [] }) }
+      : { ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(res => { step = () => res({ value: enc.encode('data: {"choices":[{"delta":{"content":"more "}}]}\n\n'), done: false }); }) }) } } });
+    const told = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
+    Object.defineProperty(h.log, "scrollTop", { get: () => top, set(v) { const was = top; top = Math.max(0, Math.min(v, h.log.scrollHeight - h.log.clientHeight)); if (top !== was) this.dispatch("scroll"); } });
+    h.ctx.BTChat.toggle(); h.ta.value = "q"; h.click(["data-send"]); await told(); h.flushRaf();
+    const grow = async () => { step(); await told(); h.log.scrollHeight += 20; h.flushRaf(); return top; };      // the text of one frame, 20 px of it
+    assert.equal(await grow(), 20, "follows");
+    h.log.scrollTop = 15; assert.equal(await grow(), 15, "5 px up is enough to stay there");
+    h.log.scrollTop = 10; assert.equal(await grow(), 10, "slowly further up");
+    h.log.scrollTop = 30; assert.equal(await grow(), 80, "down near the end: it follows again");
+  }
+
   // what Salty is told to show: the reply from the first wait to its end, then what outweighs a finished one
   {
     const enc = new TextEncoder(), parts = ['{"reasoning_content":"hm"}', '{"content":"hi"}'];

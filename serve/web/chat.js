@@ -566,13 +566,22 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     });
     while (log.children.length > parts.length) log.lastElementChild.remove();
   }
+  // the log stays at its end while a reply grows, until the reader scrolls up by any amount; close to the end again, it follows again
+  let atEnd = true, wasTop = 0;
+  const left = () => log.scrollHeight - log.scrollTop - log.clientHeight;
+  function scrolled() {
+    const up = log.scrollTop < wasTop;
+    wasTop = log.scrollTop;
+    atEnd = left() <= 1 || !up && (atEnd || left() < 60);
+  }
   function draw(follow = true) {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
-      const near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
       const loc = S.msgs.length ? localeSig() : "";
+      if (left() <= 1) atEnd = true;
       patch(S.msgs.length ? turns().map(g => msgHtml(g, loc)) : [`<p class="nil">${chatEsc(t("chat.empty"))}</p>`]);
-      if (follow && near) log.scrollTop = log.scrollHeight;
+      if (!follow) atEnd = left() < 60;                 // a row was opened or shut: the reader stays with it
+      else if (atEnd) log.scrollTop = log.scrollHeight;
       buddy(); usage();
       if (typeof BTConfig !== "undefined") BTConfig.cards();
     });
@@ -813,6 +822,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     BTI18N.apply(root);
     log = root.querySelector(".clog"); ta = root.querySelector("textarea");
     BTBuddy.attach(root, { log, box: root.querySelector(".cbox"), send: root.querySelector("[data-send]"), bub: root.querySelector(".bub"), tip: nextTip, changed: buddy });
+    log.addEventListener("scroll", scrolled, { passive: true });
     ta.value = S.draft || "";
     ta.addEventListener("input", () => { S.draft = ta.value; save(); resize(); usage(); BTBuddy.typed(ta); });
     ta.addEventListener("keydown", e => {
