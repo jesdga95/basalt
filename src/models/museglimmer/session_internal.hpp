@@ -31,6 +31,8 @@
 #include "models/museglimmer/places.hpp"
 #include "models/museglimmer/prompt.hpp"
 #include "models/museglimmer/split_run.hpp"
+#include "models/museglimmer/tensor.hpp"
+#include <array>
 
 #include <cuda_runtime.h>
 
@@ -101,6 +103,7 @@ struct Shared {
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
+    std::unique_ptr<TensorShared> tensor;                                // [tensor] two-card exchange and rank 1 scratch (tensor.hpp)
     std::vector<void*> bufs;
     // session.cpp; `head`: the head's rows (not on a split's later card)
     ~Shared();
@@ -160,8 +163,8 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
-    // A split submits the per-card graphs and optional head in split_window.
-    bool batch_captured() const override { return !m_.cut().split(); }
+    // a split runs its windows' graphs itself, one a card (split_window)
+    bool batch_captured() const override { return !m_.multi_card(); }
     void batch_take(const model::BatchView& v, int i) override;
     bool batch_draw_together(const model::BatchView& v) override;
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
@@ -241,8 +244,8 @@ public:
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
-    int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
+    int prefill_window_rows() const override { return m_.multi_card() ? 0 : kChunk; }
+    int64_t prompt_checkpoint_rows() const override { return m_.multi_card() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return 1; }
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
     int64_t beside_step_tokens() const override { return m_.pack().has_stq ? 256 : model::kStepTokens; }
@@ -310,6 +313,15 @@ private:
     void split_head_body(int rows, int head, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
     bool split_sync() const;
+    // [tensor] tensor_forward.cpp: two-card tensor parallelism
+    bool tensor_init(std::string& err);
+    bool tensor_sync() const;
+    KvSegs kv_segs_rank(int l, int rank) const;
+    void tensor_layers(Shared& x, int rank, int rows, cudaStream_t st, bool tree);
+    void tensor_rank_body(int rank, int rows, int head, float* logits, bool tree);
+    bool tensor_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree = false);
+    void tensor_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, int lane = 0);
+    int tensor_read(const model::PrefillRequest& r, int t0);
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
@@ -322,12 +334,14 @@ private:
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
+    std::vector<SegKv> tensor_caches_;       // [tensor] rank 1's [layer]
     std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's the logits too
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: tree, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
     std::map<uint64_t, std::vector<SplitGraph>> split_graphs_;   // [split] by window shape, including the optional head
+    std::map<uint64_t, std::array<core::CapturedGraph, kTensorCards>> tensor_graphs_;   // [tensor] by window shape
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;

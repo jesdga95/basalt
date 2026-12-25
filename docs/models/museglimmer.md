@@ -190,6 +190,19 @@ Copying a full prefix needs at least 512 reply tokens left in the request budget
 already present, 256 suffice. A current copy or one behind by at most 16 positions stays usable even
 at the end of a reply. Rewinding discards the copy from the first rewritten position onward.
 
+The release NVFP4 pack runs tensor with `--gpu 0,1 --gpu-mode tensor` on exactly two cards. STQ-Trellis and 8-bit (MXFP8)
+packs and `--kv-resident host` run on one card or with `--gpu-mode split` only, and `--kv-resident auto` runs on one card only, not tensor. The shard is 50/50 (an explicit `--gpu-share` is refused):
+each card holds half the attention heads, KV heads and MLP width, and half of every layer's KV cache; the norms and input
+scales are repeated on both cards. The embedding, head, final norm and drafter stay on the main card; the image encoder runs
+there. Decode windows run both cards (the drafter's tree is verified over both halves) and prompt chunks run two at a time
+over the sharded W4A4 projections. Each card writes its partial sums straight into the other card's memory when CUDA peer
+access works both ways, through mapped page-locked memory otherwise; they cross as BF16 (decode windows) or as int8 rows
+with a BF16 scale per 32 values (prompt chunks). Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
+values (`fp16`, `int8`, `fp8` and
+`nvfp4`); the halves' partial sums meet with a different rounding, so it is not bitwise against one card. The sharded
+projections need NVFP4 tile boundaries: the heads, KV heads and MLP width must divide in half, and `n_embd`, the local query
+width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be multiples of 256; other shapes are refused.
+
 ## Chat
 
 The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included, except that
@@ -281,4 +294,4 @@ Prompt read, tok/s (`-p`, one run):
 
 ## Not supported
 
-- `--gpu-mode peer`: a dense model has no experts to lend; it runs split.
+- `--gpu-mode peer`: a dense model has no experts to lend; it runs split or tensor.

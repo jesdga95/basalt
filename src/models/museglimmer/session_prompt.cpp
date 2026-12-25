@@ -34,6 +34,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
+        if ((at + n - 1) % kChunk >= kRows && m_.tensor()) {   // every prompt-path piece from here
+            try {
+                t0 += tensor_read(r, t0);
+            } catch (const std::exception& e) {
+                return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
+            }
+            if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+            head_rows_ = 0;     // no logits for these rows
+            continue;
+        }
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
             const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
@@ -170,7 +180,8 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
         try {
-            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
+            if (m_.tensor()) tensor_prompt(nullptr, rows + (size_t) t0 * E, n, at);
+            else if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};

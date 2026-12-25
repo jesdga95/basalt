@@ -44,7 +44,9 @@ KvType kv_type_of(const std::string& kv) {
 }
 
 // A cell of a window layer (`window`) or a global one under --kv `kv`
-uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
+uint64_t cell_bytes(const Geometry& g, KvType kv, bool window, int n_kv_override = 0) {
+    return (uint64_t) kv_cell_bytes(layer_kv(kv, window), n_kv_override > 0 ? n_kv_override : g.n_kv, g.hd);
+}
 
 // One conversation's device caches and fixed region at `context` positions.
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm = false) {
@@ -73,14 +75,15 @@ bool staging_fits(uint64_t need, uint64_t free_b, const core::KvFloorPlan& plan,
 
 }  // namespace
 
-void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap, int l0, int l1) {
+void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap, int l0, int l1,
+                int n_kv_override) {
     full.clear();
     ring.clear();
     ring_cap = ring_cells(g);
     for (int l = l0; l < (l1 < 0 ? g.n_layers : l1); ++l) {
         std::vector<uint64_t>& to = g.swa[(size_t) l] ? ring : full;
-        to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
-        to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
+        to.push_back(cell_bytes(g, kv, g.swa[(size_t) l], n_kv_override));
+        to.push_back(cell_bytes(g, kv, g.swa[(size_t) l], n_kv_override));
     }
 }
 
@@ -88,6 +91,7 @@ namespace {
 // Why this pack or this start takes no adapter; null: it does.
 const char* no_adapters(const Pack& pack, const model::LoadRequest& req) {
     return pack.mx8 || pack.has_stq ? "--adapter: this pack's 8-bit or STQ projections take no adapter, the NVFP4 pack does"
+           : req.gpus.mode == program::GpuMode::Tensor ? "--adapter: this model's tensor mode takes no adapter"
            : req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1 ? "--adapter: this model's layer split takes no adapter"
                                                                                    : nullptr;
 }
@@ -129,6 +133,20 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
             wg::workspace_need(x, p, t);
             partial = std::max(partial, p);
             tickets = std::max(tickets, t);
+        }
+        if (g.n_head % 2 == 0 && g.n_kv % 2 == 0 && g.n_ff % 2 == 0) {
+            wg::Call tp[4];
+            for (wg::Call& x : tp) x.fmt = wg::Format::Nvfp4;
+            tp[0].K = E, tp[0].m[0].rows = qd + kd;
+            tp[1].K = qd / 2, tp[1].m[0].rows = E;
+            tp[2].K = E, tp[2].m[0].rows = tp[2].m[1].rows = g.n_ff / 2, tp[2].n = 2, tp[2].epi = wg::Epilogue::SwiGLU;
+            tp[3].K = g.n_ff / 2, tp[3].m[0].rows = E;
+            for (const wg::Call& x : tp) {
+                size_t p = 0, t = 0;
+                wg::workspace_need(x, p, t);
+                partial = std::max(partial, p);
+                tickets = std::max(tickets, t);
+            }
         }
     }
     const DraftGeometry& d = g.draft;
@@ -382,65 +400,6 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         embd_pinnable);
 }
 
-bool MuseGlimmerModel::mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
-                                       std::string& err) {
-    namespace nvfp4p = basalt::kernels::nvfp4p;
-    const TensorRef* t = pack_.find(name + ".weight");
-    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
-        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
-        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
-        return false;
-    }
-    void* hp = nullptr;
-    if (cudaHostAlloc(&hp, t->bytes, cudaHostAllocMapped) != cudaSuccess || !hp) {
-        err = "out of pinned host memory loading " + name;
-        return false;
-    }
-    embd_host_ = hp;
-    void* dp = nullptr;
-    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
-        err = "cannot map pinned host memory for " + name;
-        return false;
-    }
-    core::LoadItem it;
-    it.file = file;
-    it.off = t->offset;
-    it.bytes = t->bytes;
-    it.host = static_cast<uint8_t*>(hp);
-    it.dev = nullptr;
-    reads.add(it);
-    m.w = static_cast<const uint8_t*>(dp);
-    m.rows = rows;
-    m.K = K;
-    host_embedding_bytes_ += t->bytes;
-    m.scale = small_f32(name + ".scale", reads, file, err);
-    return m.scale != nullptr;
-}
-
-bool MuseGlimmerModel::mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,
-                                    Mat& m, std::string& err) {
-    namespace nvfp4p = basalt::kernels::nvfp4p;
-    const TensorRef* t = pack_.find(name + ".weight");
-    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
-        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
-        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
-        return false;
-    }
-    core::LoadItem it;
-    it.file = file;
-    it.off = t->offset;
-    it.bytes = t->bytes;
-    it.dev = dev_dst;
-    it.device = load_dev_;
-    reads.add(it);
-    m.w = static_cast<const uint8_t*>(dev_dst);
-    m.rows = rows;
-    m.K = K;
-    weight_bytes_ += t->bytes;
-    m.scale = small_f32(name + ".scale", reads, file, err);
-    return m.scale != nullptr;
-}
-
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
     std::string err;
@@ -466,8 +425,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cut_ = CardCut{};
     cut_.n_layers = g.n_layers;
     cut_.devices = {device_};
+    tensor_ = false;
+    tensor_devs_.clear();
+    tensor_layers_.clear();
     model::GpuCards split_cards = req.gpus;
-    if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
+    if (req.gpus.mode == program::GpuMode::Tensor && req.gpus.cards.size() == kTensorCards) {
+        if (!tensor_open(req.gpus, err)) return {model::Status::Error, err};
+    } else if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
         split_want_ = want;
         split_rows_ = split_verify_rows(pack_, req, want, kv_, split_cards);
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0, kv_host_vmm_ ? want : 0);
@@ -487,7 +451,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 
     // Keep token_embd in mapped pinned host RAM on single-card loads whose weights + workspace + one conversation exceed free VRAM.
     bool map_embd_host = false;
-    if (!cut_.split() && !pack_.mx8) {
+    if (!multi_card() && !pack_.mx8) {
         size_t free_b0 = 0, total_b0 = 0;
         const cudaError_t mem_err = basalt::core::gpu_mem_info(&free_b0, &total_b0);
         if (mem_err != cudaSuccess) {
@@ -512,8 +476,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
         if (!mat("output", Vr, E, reads, file, head_, err)) return fail(err);
     }
-    // [split] the final norm runs in the last layer's ffn_end: on that layer's card
-    load_dev_ = device_of(card_of(g.n_layers - 1));
+    // [split] the final norm runs in the last layer's ffn_end: on that layer's card (on rank 0 in tensor mode)
+    load_dev_ = tensor_ ? device_ : device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
     load_dev_ = device_;
     if (req.draft && g.draft.layers > 0 && !load_drafter(reads, file, err)) return fail(err);
@@ -523,8 +487,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         std::vector<float> lo(rope_lo_floats(g.hd)), hi(rope_hi_floats(g.hd, want));
         rope_tables(g.hd, g.hd / 2, g.rope_base, want, lo.data(), hi.data());
         rope_swa_.clear();
-        for (int c = 0; c < cut_.cards(); ++c) {
+        for (int c = 0; c < cards(); ++c) {
             load_dev_ = device_of(c);
+            const core::OnDevice on(load_dev_);
             float* dl = (float*) device_buf(lo.size() * 4);
             float* dh = (float*) device_buf(hi.size() * 4);
             if (!dl || !dh || core::device_copy(dl, lo.data(), lo.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -593,9 +558,15 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     auto place_layers = [&](core::LoadPlan& layer_reads) -> bool {
         const int layer_file = layer_reads.file_fd(fd_);
         layers_.assign((size_t) g.n_layers, LayerWeights{});
+        if (tensor_) tensor_layers_.assign((size_t) g.n_layers, LayerWeights{});
         layer_bytes_.clear();
         weight_bytes_ = weight_mark;
+        std::vector<uint8_t> tp_host_tmp, tp_host_shard;
         for (int l = 0; l < g.n_layers; ++l) {
+            if (tensor_) {
+                if (!tensor_load_layer(l, layer_reads, layer_file, tp_host_tmp, tp_host_shard, err)) return false;
+                continue;
+            }
             LayerWeights& w = layers_[(size_t) l];
             const std::string b = "blk." + std::to_string(l) + ".";
             w.sh = g.shape(l);
@@ -654,7 +625,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return true;
     };
     pools_.clear();
-    for (int c = 0; c < cut_.cards(); ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
+    for (int c = 0; c < cards(); ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
+    if (tensor_) {
+        core::LoadPlan layer_reads;
+        if (!place_layers(layer_reads)) return fail(err);
+        reads.append(layer_reads);
+        return tensor_fit(want, vision_extra, vision_modules);
+    }
     if (cut_.split()) {
         if (req.kv_host_vmm_auto)
             return fail("--kv-resident auto is not supported with --gpu-mode split; use --kv-resident host");
@@ -760,7 +737,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 }
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
-    const int cards = cut_.cards();
+    const int cards = this->cards();
     clear_streams_.assign((size_t) cards, nullptr);
     for (int c = 0; c < cards; ++c) {
         const core::OnDevice on(device_of(c));
@@ -842,6 +819,12 @@ int MuseGlimmerModel::host_vmm_layers() const {
 uint64_t MuseGlimmerModel::position_bytes(int card) const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
+    if (tensor_) {
+        const int n_kv = card < 0 ? g.n_kv : g.n_kv / 2;
+        for (int l = 0; l < g.n_layers; ++l)
+            if (!g.swa[(size_t) l]) n += 2 * cell_bytes(g, kv_, false, n_kv);
+        return n;
+    }
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l] && !layer_host_vmm(l) && (card < 0 || card_of(l) == card))
             n += 2 * cell_bytes(g, kv_, false);
@@ -849,6 +832,7 @@ uint64_t MuseGlimmerModel::position_bytes(int card) const {
 }
 
 uint64_t MuseGlimmerModel::host_position_bytes(int card) const {
+    if (tensor_) return 0;
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
@@ -884,8 +868,9 @@ uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
     const bool split = req.gpus.mode == program::GpuMode::Split && ask.cards.size() > 1;
-    if (ask.cards.size() != 1 && !split) {
-        p.reason = "museglimmer: the dry run covers one card or a split";
+    const bool tensor = req.gpus.mode == program::GpuMode::Tensor && ask.cards.size() == kTensorCards;
+    if (ask.cards.size() != 1 && !split && !tensor) {
+        p.reason = "museglimmer: the dry run covers one card, a split, or two-card tensor";
         return;
     }
     struct Read {
@@ -915,6 +900,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
+    if (tensor) {
+        plan_tensor_memory(ask, pack, want, kv, p);
+        return;
+    }
     if (split) {
         plan_split_memory(ask, pack, want, kv, p);
         return;
