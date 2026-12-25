@@ -103,17 +103,7 @@ class Plan:
                         ("use_double_wide_mlp", False), ("hidden_activation", "gelu_pytorch_tanh")):
             if tc.get(k, want) != want:
                 raise S.ConvertError(f"config.json: {k} = {tc.get(k)!r}; the engine runs {want!r}")
-        if ("tie_word_embeddings" in tc and "tie_word_embeddings" in ck.config
-                and tc["tie_word_embeddings"] != ck.config["tie_word_embeddings"]):
-            raise S.ConvertError(
-                f"config.json: tie_word_embeddings ({ck.config['tie_word_embeddings']!r}) disagrees with "
-                f"text_config.tie_word_embeddings ({tc['tie_word_embeddings']!r})")
-        tied = tc.get("tie_word_embeddings", ck.config.get("tie_word_embeddings", True))
-        if not isinstance(tied, bool):
-            raise S.ConvertError(f"config.json: tie_word_embeddings = {tied!r}; expected bool")
-        self.tied = tied
-        if tied and "lm_head.weight" in ck.t:
-            raise S.ConvertError("config.json: tie_word_embeddings is True, but the checkpoint has lm_head.weight")
+        self.tied = C.tied_head(ck, tc, default=True)
         self.n_layers = int(tc["num_hidden_layers"])
         self.h = int(tc["hidden_size"])
         self.n_vocab = int(tc["vocab_size"])

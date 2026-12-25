@@ -50,6 +50,23 @@ QWEN2_HF_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}"
 
 
 # ------------------------------------------------------------------ metadata and tokenizer
+def tied_head(ck: Checkpoint, tc: dict, default: bool) -> bool:
+    """Whether the output head is the token embedding: tie_word_embeddings of config.json and of its text config `tc`,
+    `default` when neither has it.  Refuses a config that contradicts itself or the checkpoint's tensors."""
+    if ("tie_word_embeddings" in tc and "tie_word_embeddings" in ck.config
+            and tc["tie_word_embeddings"] != ck.config["tie_word_embeddings"]):
+        raise S.ConvertError(
+            f"config.json: tie_word_embeddings ({ck.config['tie_word_embeddings']!r}) disagrees with "
+            f"text_config.tie_word_embeddings ({tc['tie_word_embeddings']!r})")
+    tied = tc.get("tie_word_embeddings", ck.config.get("tie_word_embeddings", default))
+    if not isinstance(tied, bool):
+        raise S.ConvertError(f"config.json: tie_word_embeddings = {tied!r}; expected bool")
+    head = next((k for k in ("lm_head.weight", "lm_head.weight_packed") if k in ck.t), None)
+    if tied and head:
+        raise S.ConvertError(f"config.json: tie_word_embeddings is True, but the checkpoint has {head}")
+    return tied
+
+
 def front_matter(readme: pathlib.Path) -> dict:
     """The simple `key: value` / `key:\\n- item` YAML block at the top of a model card."""
     out, key = {}, None
