@@ -22,6 +22,12 @@ modified Hy4.1-flash. Longer contexts take GPU memory from the experts. NVFP4 is
 [lower agreement with BF16](../precision/hy41-flash.md#against-the-bf16-reference). The NVFP4 size is its measured 86.4 GiB less
 what the [smaller drafter](#drafting) saves. Decoding speed at long context has not been measured for either pack.
 
+The NVFP4 pack is on [Hugging Face](https://huggingface.co/jesdga/Hy4.1-flash-Basalt). The standard pack is built [from BF16](#convert-from-bf16).
+
+```sh
+hf download jesdga/Hy4.1-flash-Basalt Hy4.1-flash-NVFP4.basalt --local-dir models
+```
+
 ## Convert from BF16
 
 **The default keeps routed experts at Q6_K in layers 17–33 and stores the other 24 expert layers as Q5_K.** On an RTX 5090
