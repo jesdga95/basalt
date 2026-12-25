@@ -302,7 +302,17 @@ private:
     bool quick_ = false;    // lab: LAB_AUTO
     std::vector<std::unique_ptr<Foresee>> see_;   // lab: LAB_FORESEE
     bool see_tried_ = false;
-    std::vector<int32_t> to_invite_;   // lab: LAB_SEE_GUESTS: named experts that RAM holds, for the second card's guest places
+    struct Read {   // lab: a map that reads more than its own rows: what a layer's experts read in the last window, and the mean over the tokens kept so far
+        int layer;
+        float* rows;   ///< page-locked [kMaxT][n_embd]
+        std::vector<float> mean;
+        float half;
+    };
+    std::vector<Read> reads_;
+    int64_t read_pos_ = -1;   ///< the last window's first position, its rows
+    int read_T_ = 0;
+    void tell_maps(int64_t pos);   ///< at a window's start: the last kept token's rows and the means, into the maps' places
+    std::vector<int32_t> to_invite_[2];   // lab: LAB_SEE_GUESTS: named experts that RAM holds, for each card's guest places
     long invited_ = 0;
     long seen_[6] = {};     // windows asked, names, not at hand, reads begun, of them for the first card, answers that came after layer +4
     bool foresee(int il, int T, void* stream);

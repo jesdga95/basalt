@@ -749,7 +749,7 @@ int ExpertTier::lab_guests() {
 }
 
 void ExpertTier::guests_open() {
-    if (std::getenv("LAB_SEE_GUESTS") != nullptr && s_.profile_layer_lo <= 0) return;   // they are the second card's: it is idle while the first one runs
+    if (std::getenv("LAB_SEE_GUESTS") != nullptr && std::getenv("LAB_SEE_GUESTS0") == nullptr && s_.profile_layer_lo <= 0) return;   // they are the second card's: it is idle while the first one runs
     if (lab_guests() == 0 || !guests_.empty() || !lab_ghost() || homes_.main > 0 || !peers_.empty() || any_per_expert()) return;
     for (const ExpertTierSpec::Layer& l : s_.layers) guest_stride_ = std::max<uint64_t>(guest_stride_, (l.blob_bytes + 255) / 256 * 256);
     guests_.resize((size_t) lab_guests());

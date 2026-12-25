@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace basalt::models::deepseek41 {
 
@@ -23,6 +24,15 @@ public:
     ~Foresee();
 
     int layer() const { return k_; }
+    /// What a map may read beside the rows themselves: what layer `layer` read for the last token before this window, or the running mean of its rows before it (half of it forgotten after half() tokens).
+    struct More {
+        int layer;
+        bool mean;
+    };
+    const std::vector<More>& more() const { return more_; }
+    float half() const { return half_; }
+    /// The place for more()[i], n_embd numbers in page-locked memory; to be filled before ask().
+    float* more_at(int i) { return u_ + (size_t) i * n_embd_; }
     /// Starts the map on the rows x [n_tokens][n_embd] (on the card) behind what `stream` holds.
     void ask(const float* x, int n_tokens, void* stream);
     /// The names of the last ask once they have landed, best first: how many, or -1 while they have not; each answer is given once.
@@ -31,7 +41,10 @@ public:
 
 private:
     int k_ = -1, rank_ = 0, n_embd_ = 0, n_ = 0, from_ = 0;   ///< n_: the experts it names, all of the layers from `from_ / n_expert` on
-    uint16_t *a_ = nullptr, *b_ = nullptr;   ///< fp16 [rank][n_embd], [rank][n]
+    std::vector<More> more_;
+    float half_ = 0;
+    float *u_ = nullptr, *ud_ = nullptr;   ///< [more][n_embd], and its copy on the card
+    uint16_t *a_ = nullptr, *b_ = nullptr;   ///< fp16 [rank][(1 + more) * n_embd], [rank][n]
     float *bias_ = nullptr, *shift_ = nullptr, *z_ = nullptr;   ///< [n], [rank] (null: a plain product), [rows][rank]
     int* count_ = nullptr;
     struct Out {

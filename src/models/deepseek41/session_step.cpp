@@ -253,6 +253,28 @@ cudaGraphExec_t& Session::head_graph(int il, bool with_prev_tail, int T) {
     return head_g_[far + lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
 }
 
+// lab: both cards have written the last window's rows by now (its picks were read behind them). A window that did not follow the last one (a new prompt, another chat) leaves no last token; the means go on.
+void Session::tell_maps(int64_t pos) {
+    if (reads_.empty()) return;
+    const size_t n = (size_t) g_.n_embd;
+    const int64_t at = pos - 1 - read_pos_;
+    const int kept = read_T_ > 0 && at >= 0 && at < read_T_ ? (int) at + 1 : 0;
+    for (Read& r : reads_) {
+        const float g = std::exp2(-1.0f / std::max(1.0f, r.half));
+        for (int t = 0; t < kept; ++t)
+            for (size_t i = 0; i < n; ++i) r.mean[i] = g * r.mean[i] + (1 - g) * r.rows[(size_t) t * n + i];
+        for (const auto& see : see_)
+            for (size_t m = 0; m < see->more().size(); ++m) {
+                if (see->more()[m].layer != r.layer) continue;
+                float* const to = see->more_at((int) m);
+                if (see->more()[m].mean) std::copy(r.mean.begin(), r.mean.end(), to);
+                else if (kept > 0) std::copy_n(r.rows + (size_t) (kept - 1) * n, n, to);
+                else std::fill_n(to, n, 0.0f);
+            }
+    }
+    read_T_ = 0;
+}
+
 // lab: LAB_FORESEE: at layer k's experts the learned map is asked for the later layers' heavy ones; when its names are here, those that nobody holds are read, at most LAB_FORESEE_MOST (8) a window,
 // the best scored ones, the nearest layer first. They come behind every read a layer waits for (LabQueueReads::Job::patient).
 bool Session::foresee(int il, int T, void* stream) {
@@ -271,24 +293,36 @@ bool Session::foresee(int il, int T, void* stream) {
             if (!all.back()->open(file, (int) g_.n_embd, g_.n_expert, g_.n_layers, err_)) return false;
         }
         see_ = std::move(all);
+        for (const auto& see : see_)
+            for (const Foresee::More& m : see->more()) {
+                if (std::any_of(reads_.begin(), reads_.end(), [&](const Read& r) { return r.layer == m.layer; })) continue;
+                Read r{m.layer, nullptr, std::vector<float>((size_t) g_.n_embd, 0.0f), see->half()};
+                DS_CUDA(cudaHostAlloc((void**) &r.rows, (size_t) kMaxT * g_.n_embd * sizeof(float), cudaHostAllocDefault));   // (lab: lives as long as the process)
+                reads_.push_back(std::move(r));
+            }
+        read_T_ = 0;
         return true;   // from the next window on
     }
+    for (const Read& r : reads_)
+        if (il == r.layer) DS_CUDA(cudaMemcpyAsync(r.rows, normed_, (size_t) T * g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) stream));
     std::string err;
     core::ExpertTier* tier[2] = {nullptr, nullptr};
     static const int most = [] { const char* v = std::getenv("LAB_FORESEE_MOST"); return v != nullptr ? std::clamp(std::atoi(v), 1, 32) : 8; }();
     // LAB_FORESEE_READ=x: from this score on a name is worth a read (the map names from LAB_FORESEE_FROM on). LAB_SEE_GUESTS=N: up to N a window of the ones that RAM holds for the second card's layers are copied to
-    // its guest places (LAB_GUESTS) while the first card runs, two at a time and none shortly before the window crosses: the rows that cross would stand behind them.
+    // its guest places (LAB_GUESTS), two at a time; while the first card runs none shortly before the window crosses: the rows that cross would stand behind them. LAB_SEE_GUESTS0=N: the same for the first card's own
+    // layers, one at a time, the nearest layer first: a copy takes a quarter of a millisecond there.
     static const float read_from = [] { const char* v = std::getenv("LAB_FORESEE_READ"); return v != nullptr ? (float) std::atof(v) : -100.0f; }();
-    static const int guests = [] { const char* v = std::getenv("LAB_SEE_GUESTS"); return v != nullptr ? std::atoi(v) : 0; }();
-    if (guests > 0 && nc_ > 1 && card_ == 0) {
-        if (il == 0 || il >= xcut_ - 2) to_invite_.clear();
-        if (!to_invite_.empty()) {
+    static const int guests[2] = {[] { const char* v = std::getenv("LAB_SEE_GUESTS0"); return v != nullptr ? std::atoi(v) : 0; }(), [] { const char* v = std::getenv("LAB_SEE_GUESTS"); return v != nullptr ? std::atoi(v) : 0; }()};
+    if (guests[0] + guests[1] > 0 && nc_ > 1) {
+        if (il == 0) to_invite_[0].clear(), to_invite_[1].clear();
+        for (int c = card_; c < 2; ++c) {
+            if (to_invite_[c].empty() || (c != card_ && il >= xcut_ - 2)) continue;
             if (tier[0] == nullptr) tier[0] = op_[0]->expert_tier(err), tier[1] = op_[1]->expert_tier(err);
-            ToCard there(*this, 1);
-            while (!to_invite_.empty() && tier[1]->guests_moving() < 2) {
-                const int l = to_invite_.back() / g_.n_expert - m_.tier_lo(1), e = to_invite_.back() % g_.n_expert;
-                to_invite_.pop_back();
-                if (tier[1]->in_ram_only(l, e)) tier[1]->invite(l, e), ++invited_;
+            ToCard there(*this, c);
+            while (!to_invite_[c].empty() && tier[c]->guests_moving() < (c == 0 ? 1 : 2)) {
+                const int l = to_invite_[c].back() / g_.n_expert, e = to_invite_[c].back() % g_.n_expert;
+                to_invite_[c].pop_back();
+                if ((c != card_ || l > il + 1) && tier[c]->in_ram_only(l - m_.tier_lo(c), e)) tier[c]->invite(l - m_.tier_lo(c), e), ++invited_;
             }
         }
     }
@@ -305,18 +339,23 @@ bool Session::foresee(int il, int T, void* stream) {
         if (tier[0] == nullptr) tier[0] = op_[0]->expert_tier(err), tier[1] = nc_ > 1 ? op_[1]->expert_tier(err) : nullptr;
         int32_t pick[32];
         int k = 0;
-        for (int i = 0; i < n && (k < most || guests > 0); ++i) {
-            if (k >= most && names[i].score >= read_from && to_invite_.size() >= (size_t) guests) break;
+        std::vector<int32_t> ask[2];
+        for (int i = 0; i < n && (k < most || guests[0] + guests[1] > 0); ++i) {
             const int l = names[i].id / g_.n_expert, e = names[i].id % g_.n_expert, c = m_.card_of(l);
             if (l <= il || tier[c] == nullptr) continue;
             if (tier[c]->at_hand_or_coming(l - m_.tier_lo(c), e)) {
                 tier[c]->keep_for_now(l - m_.tier_lo(c), e, c != card_);
-                if (guests > (int) to_invite_.size() && c == 1 && card_ == 0 && tier[c]->in_ram_only(l - m_.tier_lo(c), e)) to_invite_.push_back(names[i].id);
+                if (guests[c] > (int) ask[c].size() && nc_ > 1 && l > il + 1 && tier[c]->in_ram_only(l - m_.tier_lo(c), e)) ask[c].push_back(names[i].id);
                 continue;
             }
             if (l > il + 1 && k < most && names[i].score >= read_from) pick[k++] = names[i].id;
         }
-        std::reverse(to_invite_.begin(), to_invite_.end());   // the best one is taken first (from the end)
+        for (int c = 0; c < 2; ++c) {   // taken from the end: on the card that runs the nearest layer first, for the other one the best score
+            if (ask[c].empty()) continue;
+            if (c == card_) std::sort(ask[c].begin(), ask[c].end(), std::greater<int32_t>());
+            else std::reverse(ask[c].begin(), ask[c].end());
+            to_invite_[c] = std::move(ask[c]);   // (a later map's names replace what is left of the earlier one's)
+        }
         seen_[2] += k;
         std::sort(pick, pick + k);
         for (int i = 0; i < k; ++i) {
@@ -461,6 +500,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
     for (const auto& s : see_) s->forget();
+    tell_maps(pos), read_pos_ = pos, read_T_ = T;   // lab
     if (pos == 0) {
         whole_from_ = 0;
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
