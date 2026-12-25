@@ -3,7 +3,8 @@
 FILE holds the drafter's BF16 tensors (`model.dfly_layers.*`, 87 for DFly2 or 91 for DFly2.1) in the last shard of
 Hy4-flash or Hy4.1-flash, or an extracted side file. It is stored whole; meta.dfly2 records where each tensor
 lies (offsets from the start of the section), the drafter's settings and the shapes the engine checks. With
---hf-dir the matching BF16 shard's config supplies the head settings. The target's meta.hf_config stays intact.
+--hf-dir the matching BF16 shard's config supplies DFly2.1's head settings (DFly2 has none: the pack's own config
+describes it). The target's meta.hf_config stays intact.
 Like --dspark: no other section moves, and --roll-back restores the pack bit for bit.
 """
 from __future__ import annotations
@@ -68,17 +69,26 @@ def wanted(layers: int, logit: bool = False) -> set[str]:
     return names
 
 
+def settings(config: dict) -> dict:
+    """The config's text settings with the dfly_* keys, which the released config.json keeps at its top level."""
+    text = {**config.get("text_config", {}), **config}
+    if text.get("dfly_use_mtp_fuse012") is True:
+        text.setdefault("dfly_mtp_fusion", "fuse012")
+    return text
+
+
+def is_dfly21(text: dict) -> bool:
+    return bool(text.get("dfly_enable_logit_correction") or text.get("dfly_mtp_fusion") == "fuse012")
+
+
 def dfly_record(path: Path, hf_config: dict | None) -> dict:
     """meta.dfly2 for the file: what the engine loads by, from the file's header and the checkpoint's config."""
-    cfg = hf_config or {}
-    text = {**cfg.get("text_config", {}), **cfg}      # the released config.json keeps the dfly_* keys at its top level
+    text = settings(hf_config or {})
     for k in ("dfly_num_hidden_layers", "dfly_mask_token_id", "dfly_target_kv_layers", "dfly_target_index_layer"):
         if text.get(k) is None:
             die(f"the pack's meta.hf_config has no {k}: the pack was made without --hf-dir, or not from Hy4-flash")
     layers = int(text["dfly_num_hidden_layers"])
-    if text.get("dfly_use_mtp_fuse012") is True:
-        text.setdefault("dfly_mtp_fusion", "fuse012")
-    logit = bool(text.get("dfly_enable_logit_correction") or text.get("dfly_mtp_fusion") == "fuse012")
+    logit = is_dfly21(text)
     if logit:
         # As in vLLM, an omitted confidence input flag can be inferred from the
         # projection width. The shape check below requires hidden + rank (3200).
@@ -134,8 +144,9 @@ def dfly_record(path: Path, hf_config: dict | None) -> dict:
     }
 
 
-def shared_head_config(path: Path, target: dict) -> dict:
-    """An INT4 target may describe its own FP8 drafter head. Check the BF16 donor before using its shared head."""
+def shared_head_config(path: Path, target: dict) -> dict | None:
+    """An INT4 target may describe its own FP8 drafter head. Check the BF16 donor before using its shared head.
+    None when donor and target are both the original DFly2, whose settings the target's config holds."""
     try:
         cfg = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
@@ -143,8 +154,9 @@ def shared_head_config(path: Path, target: dict) -> dict:
     for config in (cfg, target):
         if not isinstance(config, dict) or not isinstance(config.get("text_config", {}), dict):
             die("DFly2.1 needs a target and donor config with text settings")
-    donor = {**cfg.get("text_config", {}), **cfg}
-    base = {**target.get("text_config", {}), **target}
+    donor, base = settings(cfg), settings(target)
+    if not is_dfly21(donor) and not is_dfly21(base):
+        return None
     if donor.get("dfly_enable_logit_correction") is not True or donor.get("dfly_has_own_lm_head") is not False:
         die(f"{path}: --dfly --into with --hf-dir needs the shared-head DFly2.1 checkpoint")
     keys = {k for k in donor.keys() | base.keys() if k.startswith("dfly_")}
@@ -173,9 +185,10 @@ def add_dfly(a, source_record=None) -> None:
     config = meta.get("hf_config")
     if getattr(a, "hf_dir", None):
         path = Path(a.hf_dir) / "config.json"
-        config = shared_head_config(path, config)
-        if source_record is not None:
-            meta.setdefault("sources", []).append({**source_record(path), "path": "dfly/config.json"})
+        if donor := shared_head_config(path, config):
+            config = donor
+            if source_record is not None:
+                meta.setdefault("sources", []).append({**source_record(path), "path": "dfly/config.json"})
     meta["dfly2"] = dfly_record(src, config)
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
