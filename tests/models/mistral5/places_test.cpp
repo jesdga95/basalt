@@ -1,5 +1,6 @@
 // tests/models/mistral5/places_test.cpp - the places an adapter may change in a Mistral 5 model: each at the index the engine looks
-// it up by, under the names and layer numbers of the three kinds of file, a GGUF's keys and values in its own order. No device.
+// it up by, under the names and layer numbers of the three kinds of file, a GGUF's keys and values in its own order; and the
+// words that tell its conversations on disk apart. No device.
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/places.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -62,6 +63,12 @@ int main() {
     const uint64_t without = prompt_work_bytes(g, 512, 4096, true);
     g.adapter_rank = 16;
     check(prompt_work_bytes(g, 512, 4096, true) > without, "only an adapter adds to the scratch");
+    // the bytes of a saved conversation are the same in both K/V formats: the words of its file tell them apart
+    Mistral5Model model;
+    std::string words;
+    check(Session(model).disk_identity_extra(words) && words == std::string("kv ") + kv_name(model.kv_fmt()) &&
+              kv_row_bytes(KvFmt::Fp8) == kv_row_bytes(KvFmt::Int8) && std::string(kv_name(KvFmt::Fp8)) != kv_name(KvFmt::Int8),
+          "a conversation on disk names its K/V format");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
