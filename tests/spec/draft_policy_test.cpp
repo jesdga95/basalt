@@ -64,6 +64,16 @@ int run(DraftPolicy& p, float stated, float q, int rounds, double (*c)(int)) {
 int run_draft_policy_test() {
     std::printf("draft_policy_test\n");
     {
+        DraftPolicy wide(32), partial(32), full(32);
+        const double before = wide.cost_ms(32);
+        wide.observe(true, 64, 31, 20, 100.0);
+        partial.observe(true, 32, 30, 20, 1.0);
+        full.observe(true, 32, 31, 20, 1.0);
+        check(wide.cost_ms(32) == before, "wide copy time leaves the ordinary cost unchanged");
+        check(wide.lookup_rate(20) > partial.lookup_rate(20) && wide.lookup_rate(20) < full.lookup_rate(20),
+              "31 of 63 counts as 31 accepts and one rejection");
+    }
+    {
         DraftPolicy p(6);
         for (int i = 0; i < 50; ++i) p.observe(false, 4, 2, 0, cost(4));   // MTP windows of 4: 3 tokens each
         const DraftPolicy::Pick k = p.choose(4, 0, 0);
