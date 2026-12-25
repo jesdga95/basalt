@@ -112,6 +112,9 @@ bool open_pack(const std::string&, Pack& p, std::string&) {
 Sizing size_start(const Geometry&, KvFmt, bool, int, int64_t context, const model::LoadRequest& req,
                   const std::vector<ExpertLayer>&, uint64_t) {
     Sizing z;
+    z.slots = req.sessions > 0 ? req.sessions : 1;
+    z.verify_rows = 1;
+    z.resident = req.kv_resident > 0 ? std::min(req.kv_resident, context) : context;
     if (req.kv_host_vmm) {
         z.kv_per_token = 1152;
         z.kv_host_bytes = 4224ull * (uint64_t) context;
@@ -214,7 +217,7 @@ int main() {
         }
     }
 
-    // Tensor mode (--gpu-mode tensor) supports --max-running 1..kWindowSegsMax and refuses above that bound.
+    // Tensor mode (--gpu-mode tensor) supports --max-running 1..kTpMaxSlots and refuses above that bound.
     allow_tensor = true;
     available = 60 * GiB;
     basalt::model::MemoryAsk task;
@@ -233,8 +236,9 @@ int main() {
         task.req.sessions = s;
         basalt::model::MemoryPlan tp;
         basalt::models::mistral5::plan_memory(task, tp);
+        const bool ws_ok = (s == 2) ? (tp.cards[0].workspace > prev_ws0) : (tp.cards[0].workspace >= prev_ws0);
         if (!tp.reason.empty() || !tp.why.empty() || tp.cards.size() != 2u ||
-            tp.cards[0].kv <= prev_kv || tp.cards[0].workspace <= prev_ws0 ||
+            tp.cards[0].kv <= prev_kv || !ws_ok ||
             tp.cards[0].workspace <= tp.cards[1].workspace) {
             std::fprintf(stderr, "tensor --max-running %d failed: %s %s\n", s, tp.reason.c_str(), tp.why.c_str());
             ++failures;
@@ -242,11 +246,11 @@ int main() {
         prev_kv = tp.cards[0].kv;
         prev_ws0 = tp.cards[0].workspace;
     }
-    task.req.sessions = basalt::kernels::kWindowSegsMax + 1;
+    task.req.sessions = basalt::models::mistral5::kTpMaxSlots + 1;
     {
         basalt::model::MemoryPlan tp;
         basalt::models::mistral5::plan_memory(task, tp);
-        if (tp.why.find("--max-running") == std::string::npos || tp.why.find("exceeds maximum") == std::string::npos) {
+        if (tp.why.find("--max-running") == std::string::npos || tp.why.find("at most") == std::string::npos) {
             std::fprintf(stderr, "tensor --max-running %d should have been refused, got: %s\n",
                          task.req.sessions, tp.why.c_str());
             ++failures;

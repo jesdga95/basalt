@@ -79,13 +79,13 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             std::copy(v.w.positions.begin(), v.w.positions.end(), io + br.w.R);
             cudaMemcpyAsync(br.w.io, io, (size_t) 2 * br.w.R * 4, cudaMemcpyHostToDevice, st);
             const int L = g_.sdsa_layers() + 1;
-            const uint8_t** h = br.row_kv_h + (size_t) slot * L * kBatchCap;
+            KvRows* h = br.row_kv_h + (size_t) slot * L * kBatchCap;
             for (const Seg& sg : segs_)
                 for (int r = sg.row0; r < sg.row0 + sg.rows; ++r)
                     for (int l = 0; l + 1 < L; ++l)
                         h[(size_t) l * kBatchCap + r] =
-                            (rank == 0 ? sg.s->caches_[(size_t) l].kv : sg.s->r1_.caches[(size_t) l].kv);
-            cudaMemcpyAsync(br.row_kv, h, (size_t) (L - 1) * kBatchCap * sizeof(void*), cudaMemcpyHostToDevice, st);
+                            (rank == 0 ? sg.s->caches_[(size_t) l] : sg.s->r1_.caches[(size_t) l]).rows();
+            cudaMemcpyAsync(br.row_kv, h, (size_t) (L - 1) * kBatchCap * sizeof(KvRows), cudaMemcpyHostToDevice, st);
             GdpSeg* gs = br.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
             for (size_t i = 0; i < segs_.size(); ++i) {
                 const Session& t = *segs_[i].s;

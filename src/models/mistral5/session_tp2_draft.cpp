@@ -83,7 +83,7 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         }
         cudaEventRecord(join_ev, side);
 
-        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, 1, pos, keys, w.upd, false, &sync);
+        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, 1, pos, keys, w.upd, false, kMtpState, &sync);
         cudaStreamWaitEvent(st, join_ev, 0);
 
         // Single-CTA fused all-reduce for sdsa.out (3072) and moe_latent (768).
@@ -208,7 +208,7 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     }
     cudaEventRecord(join_ev, side);
     bk::rms_norm_rows(x, mt.attn_norm, rows, E, eps, w.xa, st);
-    sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, keys, w.upd, false, &sync);
+    sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, keys, w.upd, false, kMtpState, &sync);
     cudaStreamWaitEvent(st, join_ev, 0);
     tp_mtp_sdsa_moe_ar(x, w.upd, res, w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), k, E, LT,
                        mt.moe.lat_norm, eps, w.latn, sync, st, rows);
@@ -425,50 +425,6 @@ model::Result Session::set_low_memory_tp2(bool low, int64_t& expert_slots) {
     expert_slots = ex->gpu_slots(-1);
     return {};
 }
-
-void Session::destroy_tp2() {
-    if (stream_) cudaStreamSynchronize(stream_);
-    if (m_.tp_worker().active()) {
-        m_.tp_worker().run([this] {
-            if (r1_.stream) cudaStreamSynchronize(r1_.stream);
-            if (backed_ > 0) r1_.pk.trim(0, m_.kv_pool(1));
-            for (cudaEvent_t& e : r1_.stage_ev)
-                if (e) cudaEventDestroy(e);
-            for (cudaEvent_t& e : mtp_io_ev_[1])
-                if (e) cudaEventDestroy(e);
-            r1_.graphs.clear();
-            r1_.ds.graphs.clear();
-            r1_.settle_graphs.clear();
-            for (void* p : r1_.bufs) cudaFree(p);
-            r1_.bufs.clear();
-        });
-    }
-    if (backed_ > 0) pk_.trim(0, m_.kv_pool(0));
-    for (cudaEvent_t& e : stage_ev_)
-        if (e) cudaEventDestroy(e);
-    for (cudaEvent_t& e : mtp_io_ev_[0])
-        if (e) cudaEventDestroy(e);
-    graphs_.clear();
-    graph_lru_.clear();
-    ds_.graphs.clear();
-    settle_graphs_.clear();
-    for (void* p : bufs_) cudaFree(p);
-    for (void* p : pinned_) cudaFreeHost(p);
-}
-
-// A 2-rank transaction with rollback on refusal/failure so both ranks always back identical positions.
-
-void Session::kv_trim_tp2(int64_t positions) {
-    positions = std::max<int64_t>(positions, 0);
-    if (positions >= backed_) return;
-    m_.tp_worker().run_pair(
-        [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); },
-        [&] { cudaStreamSynchronize(r1_.stream); r1_.pk.trim(positions, m_.kv_pool(1)); });
-    backed_ = positions;
-    div_win_ = div_ready_ = false, mtp_exact_ = -1;
-    if (positions == 0) stale_ = false;
-}
-
 
 bool Session::ensure_full_logits_tp2(std::string& err) {
     if ((head_full_ && head_exact_) || head_rows_ <= 0) return true;
