@@ -122,27 +122,20 @@ bool Session::init_tp2(std::string& err) {
         if (!init_cells_rank(rank, pk, cs, cells, caches, mtp_cache, mtp, bufs, er)) return false;
         uint8_t* fixed = (uint8_t*) pk.add_fixed(fixed_b, er);
         if (!fixed) return false;
-        TpBump b{fixed, 0};
-        TpOwn o;
-        lay_tp_own(o, g_, rec_rows_, b);
+        TpBump b{fixed, 0}; TpOwn o; lay_tp_own(o, g_, rec_rows_, b);
         if (mtp) {
             const Drafts& d = m_.batch(rank).draft;
-            ds.w = d.w, ds.cat = d.cat, ds.x = d.x, ds.res = d.res, ds.logits = d.logits,
-            ds.lp_scr = d.lp_scr, ds.screen = d.screen;
+            ds.w = d.w; ds.cat = d.cat; ds.x = d.x; ds.res = d.res; ds.logits = d.logits; ds.lp_scr = d.lp_scr; ds.screen = d.screen;
             lay_tp_draft_own(ds, g_, b);
         }
-        gs = o.gs, gs_win = o.gs_win, gconv = o.gconv, rec_in = o.rec_in, rec_conv = o.rec_conv, rec_ab = o.rec_ab;
-        tap = o.tap, h_last = o.h_last, pick = o.pick;
+        gs = o.gs; gs_win = o.gs_win; gconv = o.gconv; rec_in = o.rec_in; rec_conv = o.rec_conv; rec_ab = o.rec_ab;
+        tap = o.tap; h_last = o.h_last; pick = o.pick;
         return true;
     };
-
     // Rank 0 shares one cudaMalloc logits buffer (BatchScratch::logits) so Rank 1 P2P writes succeed without per-slot copies.
     if (!init_kv_fixed(0, pk_, cs_, cells_, caches_, mtp_cache_, ds_, gs_, gs_win_, gconv_, rec_in_, rec_conv_, rec_ab_,
-                       tap_, h_last_, pick_, stage_ev_, bufs_, err))
-        return false;
-    bool ok0 = true;
-    logits_ = m_.batch(0).logits;
-    r0_logits_ = m_.batch(0).r0_logits;
+                       tap_, h_last_, pick_, stage_ev_, bufs_, err)) return false;
+    bool ok0 = true; logits_ = m_.batch(0).logits; r0_logits_ = m_.batch(0).r0_logits;
     vhead_scr_[0] = m_.batch(0).tp_vhead_scr;
     keep_d_[0] = (int32_t*) alloc(sizeof(int32_t), ok0);
     div_d_[0] = (int32_t*) alloc(4 * sizeof(int32_t), ok0);
