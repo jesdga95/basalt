@@ -135,7 +135,9 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     const uint64_t solo = (uint64_t) (c.block - 1) * N * 4 + kernels::candidate_path_pair_floats(c.block - 1, c.top_k) * 4;
     const uint64_t att = kernels::gqa_decode_scratch_floats(cap + c.block, (int) rows, c.n_head, c.head_dim) * 4;
     // the head's top-k scratch (rows of an int8 head of these bytes, at most)
-    const uint64_t topk = kernels::head_topk::scratch_bytes((int64_t) (head_bytes / (uint64_t) g.n_embd), (int) rows);
+    const int64_t head_rows = (int64_t) (head_bytes / (uint64_t) g.n_embd);
+    const uint64_t topk = std::max(kernels::head_topk::scratch_bytes(head_rows, (int) rows),
+                                   kernels::head_topk::screen_scratch_bytes(head_rows, (int) rows));
     return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + (64ull << 20);
 }
 

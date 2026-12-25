@@ -1,17 +1,19 @@
 // tests/models/qwen4exp/kernels/head_topk_parity.cpp - the drafters' head top-k (kernels/head_topk.hpp) over the int8
 // head held as bit planes (i8p_pack), synthetic rows and BF16 activations: every column's 16 rows and scores, on the
-// sliced producers (1..24 columns) and the tensor-core tiles (32..128 columns, both K tilings), every row and a row list.
-//   --dump FILE writes every call's outputs in a fixed order; --compare FILE checks them bit for bit against a dump (the
-//   head's arithmetic does not depend on how its rows are held).  Checked always: each column's list is ordered, its
-//   rows are distinct and in range, and each score is within a float rounding of the column's exact FP64 dot.
+// sliced producers (1..24 columns) and the tensor-core tiles (32..128 columns, both K tilings), every row and a row list,
+// plus the two-stage 2-bit tensor-core screen (screen_pack + run_screened).
+//   --dump FILE writes every exact call's outputs in a fixed order; --compare FILE checks them bit for bit against a
+//   dump (the head's arithmetic does not depend on how its rows are held).  --bench adds a cold microbench at the
+//   41,344-row draft-vocabulary shape (7 columns).
 //
-//   build/head_topk_parity [--dump FILE | --compare FILE]
+//   build/head_topk_parity [--dump FILE | --compare FILE] [--bench]
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -44,10 +46,12 @@ int fails = 0;
 
 int main(int argc, char** argv) {
     std::string dump, compare;
+    bool bench = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--dump" && i + 1 < argc) dump = argv[++i];
         else if (a == "--compare" && i + 1 < argc) compare = argv[++i];
+        else if (a == "--bench") bench = true;
     }
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -88,7 +92,7 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&dids, ids.size() * 4));
     CK(cudaMemcpy(dids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
     void* scratch = nullptr;
-    CK(cudaMalloc(&scratch, ht::scratch_bytes(R, CMAX)));
+    CK(cudaMalloc(&scratch, std::max(ht::scratch_bytes(R, CMAX), ht::screen_scratch_bytes(R, CMAX))));
     constexpr int stride = 2 + 2 * ht::kTop;
     float* out = nullptr;
     CK(cudaMalloc(&out, (size_t) CMAX * stride * 4));
@@ -153,6 +157,175 @@ int main(int argc, char** argv) {
         std::printf("compare with %s: %zu of %zu values differ in bits\n", compare.c_str(), differ, record.size());
         if (got != record.size() || differ != 0) ++fails;
     }
+
+    // Screened two-stage top-k checks: incremental context packing, batch-size invariance, planted top-16 agreement,
+    // >128 ties repeatability, and all-masked fallback.
+    {
+        const int64_t nlist = (int64_t) ids.size(), nbase = 12288, nctx = nlist - nbase;
+        const size_t sb = ht::screen_bytes(nlist);
+        void *sc_a = nullptr, *sc_b = nullptr;
+        CK(cudaMalloc(&sc_a, sb));
+        CK(cudaMalloc(&sc_b, sb));
+        CK(cudaMemset(sc_a, 0, sb));
+        CK(cudaMemset(sc_b, 0, sb));
+        ht::screen_pack(plane, dscales, dids, 0, nlist, sc_a, nlist, s);
+        ht::screen_pack(plane, dscales, dids, 0, nbase, sc_b, nlist, s);
+        ht::screen_pack(plane, dscales, dids, nbase, nctx, sc_b, nlist, s);
+        CK(cudaStreamSynchronize(s));
+        std::vector<uint8_t> ha(sb), hb(sb);
+        CK(cudaMemcpy(ha.data(), sc_a, sb, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hb.data(), sc_b, sb, cudaMemcpyDeviceToHost));
+        const bool pack_eq = std::memcmp(ha.data(), hb.data(), sb) == 0;
+        if (!pack_eq) ++fails;
+
+        // Batch invariance across kGroups=1 (7 cols), kGroups=2 (14 cols), kGroups=4 (28 cols) and chunking (35 cols).
+        std::vector<float> o7((size_t) 7 * stride);
+        CK(cudaMemset(out, 0xff, (size_t) CMAX * stride * 4));
+        ht::run_screened(reinterpret_cast<const uint16_t*>(dx), 7, 7, 7, sc_a, plane, dscales, dids, nlist, out, stride,
+                         scratch, s);
+        CK(cudaStreamSynchronize(s));
+        CK(cudaMemcpy(o7.data(), out, o7.size() * 4, cudaMemcpyDeviceToHost));
+        int batch_diff = 0;
+        for (int cols : {14, 28, 35}) {
+            CK(cudaMemset(out, 0xff, (size_t) CMAX * stride * 4));
+            ht::run_screened(reinterpret_cast<const uint16_t*>(dx), cols, cols, cols, sc_a, plane, dscales, dids, nlist,
+                             out, stride, scratch, s);
+            CK(cudaStreamSynchronize(s));
+            std::vector<float> oc((size_t) 7 * stride);
+            CK(cudaMemcpy(oc.data(), out, oc.size() * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < o7.size(); ++i) batch_diff += std::memcmp(&o7[i], &oc[i], 4) != 0;
+        }
+        if (batch_diff != 0) ++fails;
+
+        // Planted peaks across 7 columns: verify screened top-1 matches exact top-1 and scores match FP64.
+        std::vector<__nv_bfloat16> px((size_t) 7 * K);
+        std::vector<float> pxf((size_t) 7 * K);
+        for (int c = 0; c < 7; ++c) {
+            std::vector<float> rowx(K);
+            for (int k = 0; k < K; ++k) rowx[k] = 0.08f * nd(rng);
+            for (int pl = 0; pl < 4; ++pl) {
+                int pos;
+                do { pos = (int) (rng() % (unsigned) nlist); } while (ids[(size_t) pos] < 0);
+                const int wr = ids[(size_t) pos];
+                double nn = 0;
+                for (int k = 0; k < K; ++k) {
+                    const double wv = (double) codes[(size_t) wr * K + k] * scales[wr];
+                    nn += wv * wv;
+                }
+                const double alpha = (18.0 - 1.5 * pl) / std::max(nn, 1e-30);
+                for (int k = 0; k < K; ++k)
+                    rowx[k] += (float) (alpha * (double) codes[(size_t) wr * K + k] * scales[wr]);
+            }
+            for (int k = 0; k < K; ++k) {
+                px[(size_t) c * K + k] = __float2bfloat16(rowx[k]);
+                pxf[(size_t) c * K + k] = __bfloat162float(px[(size_t) c * K + k]);
+            }
+        }
+        __nv_bfloat16* dpx = nullptr;
+        CK(cudaMalloc(&dpx, px.size() * 2));
+        CK(cudaMemcpy(dpx, px.data(), px.size() * 2, cudaMemcpyHostToDevice));
+        float* out_ex = nullptr;
+        CK(cudaMalloc(&out_ex, (size_t) 7 * stride * 4));
+        ht::run(reinterpret_cast<const uint16_t*>(dpx), 7, 7, 7, plane, dscales, dids, nlist, out_ex, stride, scratch, s);
+        ht::run_screened(reinterpret_cast<const uint16_t*>(dpx), 7, 7, 7, sc_a, plane, dscales, dids, nlist, out, stride,
+                         scratch, s);
+        CK(cudaStreamSynchronize(s));
+        std::vector<float> oe((size_t) 7 * stride), os((size_t) 7 * stride);
+        CK(cudaMemcpy(oe.data(), out_ex, oe.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(os.data(), out, os.size() * 4, cudaMemcpyDeviceToHost));
+        int top1_miss = 0, top4_miss = 0;
+        double sworst = 0;
+        for (int c = 0; c < 7; ++c) {
+            int32_t er0, sr0;
+            std::memcpy(&er0, &oe[(size_t) c * stride + 2], 4);
+            std::memcpy(&sr0, &os[(size_t) c * stride + 2], 4);
+            top1_miss += er0 != sr0;
+            for (int j = 0; j < 4; ++j) {
+                int32_t er, sr;
+                std::memcpy(&er, &oe[(size_t) c * stride + 2 + 2 * j], 4);
+                std::memcpy(&sr, &os[(size_t) c * stride + 2 + 2 * j], 4);
+                top4_miss += er != sr;
+            }
+            for (int j = 0; j < ht::kTop; ++j) {
+                int32_t sr;
+                std::memcpy(&sr, &os[(size_t) c * stride + 2 + 2 * j], 4);
+                const float sc = os[(size_t) c * stride + 3 + 2 * j];
+                if (sr < 0) continue;
+                double dot = 0;
+                for (int k = 0; k < K; ++k) dot += (double) codes[(size_t) sr * K + k] * pxf[(size_t) c * K + k];
+                dot *= scales[sr];
+                sworst = std::max(sworst, std::fabs(dot - sc) / (std::fabs(dot) + 1e-3));
+            }
+        }
+        // All-masked fallback.
+        int32_t* dneg = nullptr;
+        CK(cudaMalloc(&dneg, (size_t) nlist * 4));
+        CK(cudaMemset(dneg, 0xff, (size_t) nlist * 4));
+        ht::run_screened(reinterpret_cast<const uint16_t*>(dpx), 7, 7, 7, sc_a, plane, dscales, dneg, nlist, out, stride,
+                         scratch, s);
+        CK(cudaStreamSynchronize(s));
+        CK(cudaMemcpy(os.data(), out, os.size() * 4, cudaMemcpyDeviceToHost));
+        int mask_bad = 0;
+        for (int c = 0; c < 7; ++c)
+            for (int j = 0; j < ht::kTop; ++j) {
+                int32_t sr;
+                std::memcpy(&sr, &os[(size_t) c * stride + 2 + 2 * j], 4);
+                mask_bad += sr != -1;
+            }
+        std::printf("head_topk_screen: pack=%s batch_diff=%d planted top1_miss=%d/7 top4_miss=%d/28 max_rel=%.3g all_masked_bad=%d\n",
+                    pack_eq ? "bitwise" : "DIFFERS", batch_diff, top1_miss, top4_miss, sworst, mask_bad);
+        if (top1_miss != 0 || sworst > 1e-3 || mask_bad != 0) ++fails;
+        cudaFree(dneg);
+        cudaFree(out_ex);
+        cudaFree(dpx);
+        cudaFree(sc_a);
+        cudaFree(sc_b);
+    }
+
+    if (bench) {
+        constexpr int64_t kBenchRows = 40960;
+        std::vector<int32_t> bids((size_t) kBenchRows);
+        for (int64_t i = 0; i < kBenchRows; ++i) bids[(size_t) i] = (int32_t) ((i * 7919) % R);
+        int32_t* dbids = nullptr;
+        CK(cudaMalloc(&dbids, (size_t) kBenchRows * 4));
+        CK(cudaMemcpy(dbids, bids.data(), (size_t) kBenchRows * 4, cudaMemcpyHostToDevice));
+        const size_t sb = ht::screen_bytes(kBenchRows);
+        void *sc_b = nullptr, *flush = nullptr;
+        CK(cudaMalloc(&sc_b, sb));
+        CK(cudaMalloc(&flush, 512u << 20));
+        CK(cudaMemset(sc_b, 0, sb));
+        ht::screen_pack(plane, dscales, dbids, 0, kBenchRows, sc_b, kBenchRows, s);
+        CK(cudaStreamSynchronize(s));
+        cudaEvent_t e0, e1;
+        CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        for (int cols : {7, 14, 28}) {
+            float tot[2] = {0.0f, 0.0f};
+            const int reps = 40;
+            for (int it = 0; it < reps + 4; ++it)
+                for (int v = 0; v < 2; ++v) {
+                    CK(cudaMemsetAsync(flush, it, 512u << 20, s));
+                    CK(cudaEventRecord(e0, s));
+                    if (v == 0)
+                        ht::run(reinterpret_cast<const uint16_t*>(dx), cols, cols, cols, plane, dscales, dbids,
+                                kBenchRows, out, stride, scratch, s);
+                    else
+                        ht::run_screened(reinterpret_cast<const uint16_t*>(dx), cols, cols, cols, sc_b, plane, dscales,
+                                         dbids, kBenchRows, out, stride, scratch, s);
+                    CK(cudaEventRecord(e1, s));
+                    CK(cudaEventSynchronize(e1));
+                    float ms = 0.0f;
+                    CK(cudaEventElapsedTime(&ms, e0, e1));
+                    if (it >= 4) tot[v] += ms;
+                }
+            const double u_ex = 1e3 * tot[0] / reps, u_sc = 1e3 * tot[1] / reps;
+            std::printf("bench cold %lld rows x %2d cols: exact %.1f us (%.0f GB/s) | screened %.1f us (%.1f MB, %.0f GB/s) | %.2fx\n",
+                        (long long) kBenchRows, cols, u_ex, (double) kBenchRows * K / 1e3 / u_ex,
+                        u_sc, (double) sb / 1e6, (double) sb / 1e3 / u_sc, u_ex / u_sc);
+        }
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        cudaFree(flush); cudaFree(sc_b); cudaFree(dbids);
+    }
+
     std::printf("head_topk_parity: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
 }

@@ -119,12 +119,14 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     if (head->i8p() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
         // the int8 rows' 16 best per column, no logits: over the draft vocabulary's rows and the context rows when the pack
         // lists one, else over every row
-        if (!vocab_map_.init(vocab_, n_vocab, c_.top_k, "dflash2", err)) return false;
-        const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab;
-        topk_scr_ = dev(kernels::head_topk::scratch_bytes(scored, rows_max_), ok);
-        if (!ok) { err = "dflash2: out of device memory for the head's top-k scratch"; return false; }
         i8_planes_ = static_cast<const uint8_t*>(head->i8p());
         i8_scales_ = reinterpret_cast<const float*>(i8_planes_ + (((size_t) n_vocab * (size_t) n_embd_ + 15) & ~(size_t) 15));
+        if (!vocab_map_.init(vocab_, n_vocab, c_.top_k, "dflash2", err, i8_planes_, i8_scales_)) return false;
+        const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab;
+        const size_t scr = std::max(kernels::head_topk::scratch_bytes(scored, rows_max_),
+                                    kernels::head_topk::screen_scratch_bytes(scored, rows_max_));
+        topk_scr_ = dev(scr, ok);
+        if (!ok) { err = "dflash2: out of device memory for the head's top-k scratch"; return false; }
         return true;
     }
     if (head->weights() == nullptr) { err = "dflash2: the int8 head's top-k takes a 2048-wide model and top_k 16 or less"; return false; }
@@ -483,8 +485,14 @@ void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* dra
     const int64_t N = n_embd_;
     wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
     if (topk_scr_ != nullptr) {
-        kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_planes_, i8_scales_, vocab_map_.map(),
-                                vocab_map_.on() ? vocab_map_.rows() : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
+        const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab_;
+        if (vocab_map_.screen() != nullptr)
+            kernels::head_topk::run_screened(static_cast<const uint16_t*>(act_), D1, D1, D1, vocab_map_.screen(),
+                                             i8_planes_, i8_scales_, vocab_map_.map(), scored, lp_,
+                                             kernels::kLogprobStride, topk_scr_, s);
+        else
+            kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_planes_, i8_scales_,
+                                    vocab_map_.map(), scored, lp_, kernels::kLogprobStride, topk_scr_, s);
     } else {
         kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
         head_logits(hq_, D1, s);
@@ -763,8 +771,14 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
         gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, s);
     }
     if (topk_scr_ != nullptr) {   // rows 1 .. B - 1 of each block
-        kernels::head_topk::run(static_cast<const uint16_t*>(act_), count * D1, B, D1, i8_planes_, i8_scales_, vocab_map_.map(),
-                                vocab_map_.on() ? vocab_map_.rows() : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
+        const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab_;
+        if (vocab_map_.screen() != nullptr)
+            kernels::head_topk::run_screened(static_cast<const uint16_t*>(act_), count * D1, B, D1, vocab_map_.screen(),
+                                             i8_planes_, i8_scales_, vocab_map_.map(), scored, lp_,
+                                             kernels::kLogprobStride, topk_scr_, s);
+        else
+            kernels::head_topk::run(static_cast<const uint16_t*>(act_), count * D1, B, D1, i8_planes_, i8_scales_,
+                                    vocab_map_.map(), scored, lp_, kernels::kLogprobStride, topk_scr_, s);
     } else {   // the head's logits a block at a time (its rows are one block's)
         for (int i = 0; i < count; ++i) {
             const size_t r1 = (size_t) i * B + 1;
