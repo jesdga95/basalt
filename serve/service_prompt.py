@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from serve.api.grammar import tool_grammar_enabled
 from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import (EFFORT_TIERS, ToolsWithDeferred, effort_kwargs, forced_call, images_of, mark_think_literals, media_of,
                             unmark_think_literals)
@@ -47,9 +48,14 @@ class _DisabledTools:
 class ServicePrompt:
     """Service's prompt work: render and encode a request, place its media, fit it, note it and report progress."""
 
-    def chat_tools(self, choice, tools):
+    def chat_tools(self, choice, tools, raw_tools=None):
         """Resolve tool choice once for prompt rendering, reply parsing and the forced opening."""
-        offered, force = forced_call(choice, tools, self.dialect.forced_opening)
+        def opening(name):
+            if name and not (self.grammar_engine and tool_grammar_enabled(self.grammar, raw_tools)):
+                return self.dialect.unguarded_opening(name, tools)
+            return self.dialect.forced_opening(name)
+
+        offered, force = forced_call(choice, tools, opening)
         prompt_tools = _DisabledTools(tools) if tools and offered is None else tools
         return prompt_tools, offered, force
 
@@ -243,8 +249,6 @@ class ServicePrompt:
         for item in items:
             if item["role"] == "system":
                 _refuse_images("a system prompt cannot hold a video")
-            if item["role"] == "tool":
-                _refuse_images("a tool result cannot hold a video")
             if not item.get("source"):
                 _refuse_images(VIDEO_KIND.usage)
             fps, frames = item.get("fps"), item.get("max_frames")

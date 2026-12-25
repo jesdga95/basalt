@@ -32,7 +32,7 @@
   --err: var(--garnet);
   --ok: var(--olivine);
   --t-vram: #C2CAD0; --t-peer: #9A86E0; --t-bus: #6FA8B8; --t-cpu: #5E6A75;   /* expert tiers */
-  --gut: 40px; --head: 64px; --foot: 36px;
+  --gut: 40px; --head: 64px; --foot: 36px; --bar: 60px;   /* --bar: the top bar, under which the chat starts */
   color-scheme: dark;
 }
 
@@ -55,7 +55,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 * { scrollbar-width: thin; scrollbar-color: var(--raised) transparent; }
 
 /* ---------- the top bar (topbar.js): mark, wordmark, build, Console / Requests n | model and its status, then the icons ---------- */
-.top { flex: none; position: relative; z-index: 20; display: flex; align-items: center; gap: 20px; height: 60px; padding: 0 28px;
+.top { flex: none; position: relative; z-index: 20; display: flex; align-items: center; gap: 20px; height: var(--bar); padding: 0 28px;
   background: rgba(9, 11, 13, .97); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line-soft); }
 .top a { color: inherit; text-decoration: none; }
 .brand { display: flex; align-items: center; gap: 11px; flex: none; }
@@ -143,6 +143,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 /* the model menu: a model a row, the rows divided; the name over its facts (context | cards | size | inputs, divided by
    short rules), then the row's power and sleep icons at the right */
 .pp.mdl { width: 290px; padding: 4px 0; max-height: min(460px, calc(100 * var(--vh) - 90px)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--basalt-700) transparent; }   /* past about 8 models the list scrolls */
+@media (min-width: 761px) { .pp.mdl { width: max-content; min-width: 290px; max-width: 520px; } }
 .pp .mi.md { min-height: 50px; padding-top: 8px; padding-bottom: 8px; align-items: center; gap: 10px; color: var(--fg-2); }
 .pp .mi.md + .mi.md { position: relative; }
 .pp .mi.md + .mi.md::before { content: ""; position: absolute; left: 8px; right: 8px; top: -1px; height: 1px; background: var(--line-soft); }
@@ -151,7 +152,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.md button.tx:focus-visible { outline: none; }
 .pp .mi.md button.tx:focus-visible .nm { color: var(--accent); }
 .pp .mi.md .nm { display: flex; align-items: center; gap: 6px; font-size: var(--fs-body); color: var(--fg); }
-.pp .mi.md .nm > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pp .mi.md .nm > span { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 .pp .mi.md .nm .ci { display: inline-flex; flex: none; opacity: 0; color: var(--fg-3); transition: opacity .12s; }
 .pp .mi.md .nm .ci svg { width: 13px; height: 13px; }
 .pp .mi.md button.tx:hover .nm .ci, .pp .mi.md button.tx:focus-visible .nm .ci { opacity: 1; }
@@ -580,7 +581,7 @@ a.tot { color: inherit; text-decoration: none; }
   .scards.n3, .scards.n4 { grid-template-rows: none; }
 }
 @media (max-width: 760px) {
-  :root { --gut: 16px; --head: 56px; }
+  :root { --gut: 16px; --head: 56px; --bar: 89px; }
   /* two rows: the name, the build and the icons, then the pages and the model */
   .top { flex-wrap: wrap; height: auto; gap: 4px 12px; padding-top: 8px; padding-bottom: 8px; }
   .top::after { content: ""; order: 1; flex: 0 0 100%; }
@@ -816,7 +817,7 @@ a.tot { color: inherit; text-decoration: none; }
 .mon-tb { display: flex; align-items: baseline; gap: 12px; }
 
 /* ---- the chat drawer (chat.js): a right sidebar under the top bar, over the page ---- */
-#chat { position: fixed; z-index: 15; top: 60px; right: 0; bottom: var(--foot); width: 420px; max-width: calc(100 * var(--vw)); display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--line); box-shadow: -18px 0 36px -14px rgba(0, 0, 0, .85); }
+#chat { position: fixed; z-index: 15; top: var(--bar); right: 0; bottom: var(--foot); width: 420px; max-width: calc(100 * var(--vw)); display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--line); box-shadow: -18px 0 36px -14px rgba(0, 0, 0, .85); }
 #chat { transform: translateX(100%); visibility: hidden; transition: transform .2s ease, visibility 0s linear .2s; }
 #chat.open { transform: none; visibility: visible; transition: transform .2s ease; }
 @media (prefers-reduced-motion: reduce) { #chat, #chat.open { transition: none; } }
@@ -855,12 +856,6 @@ a.tot { color: inherit; text-decoration: none; }
 #chat .pk .mi[aria-checked="true"] { color: var(--fg); }
 #chat .pk .mi .ic.zz { color: var(--accent); }
 #chat .clog { flex: 1; min-height: 0; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
-/* Salty the ninja at the drawer's foot, with a speech bubble, in an empty chat; he fades out when the first message goes */
-#chat .buddy { position: absolute; right: 12px; bottom: 74px; z-index: 2; display: flex; align-items: flex-end; gap: 6px; transition: opacity .35s ease, transform .35s ease; }
-#chat .buddy.gone { opacity: 0; transform: translateY(12px); pointer-events: none; visibility: hidden; transition: opacity .35s ease, transform .35s ease, visibility 0s linear .35s; }
-#chat .buddy .nin { flex: none; width: 72px; height: 72px; padding: 0; border: 0; background: none; cursor: pointer; filter: drop-shadow(0 6px 10px rgba(0, 0, 0, .6)); }
-#chat .buddy .nin img { display: block; width: 100%; height: 100%; }
-#chat .buddy .bub { max-width: 230px; margin-bottom: 44px; padding: 10px 12px; background: var(--basalt-800); border: 1px solid var(--line); border-radius: 10px 10px 2px 10px; font: 400 var(--fs-meta)/1.45 var(--font-sans); color: var(--fg-2); box-shadow: 0 10px 24px -10px rgba(0, 0, 0, .8); }
 #chat.buddy-on .nil { display: none; }
 #chat .nil { margin: auto; max-width: 240px; text-align: center; font: 400 13px/1.5 var(--font-sans); color: var(--fg-3); }
 #chat .cm { display: flex; flex-direction: column; max-width: 88%; min-width: 0; }

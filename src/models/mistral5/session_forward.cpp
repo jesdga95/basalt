@@ -273,7 +273,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             // QKV, followed by a whole score panel for retries, then the packed keys and queries.
             const int64_t width = g_.gdp.conv_cols() + g_.gdp.out_cols();
             const int64_t spare = (int64_t) w.R * (width - ld - qd) - 32 * kb;
-            screen = kb == (1 << 20) && prompt_end <= pos_end && prompt_end - nrows >= kb / 2 &&
+            screen = (kb == (1 << 20) || (kb == (1 << 19) && w.pass >= 128)) &&
+                     prompt_end <= pos_end && prompt_end - nrows >= kb / 2 &&
                      nrows >= 2048 && nrows % 32 == 0 && w.pass >= 32 && H == 4 && g_.idx_dim == kIdxDim &&
                      g_.top_k == 2048 && m_.slots() == 1 && !m_.experts()->peer() && spare > 0 &&
                      (size_t) spare * sizeof(float) >= idx_panel_key_bytes((int) prompt_end) + idx_panel_query_bytes(nrows);
@@ -295,13 +296,20 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const int group = use_q8 ? pass : std::max(pass, w.pass / pass * pass);
         for (int g0 = row0; g0 < row0 + nrows; g0 += group) {
             const int gn = std::min(group, row0 + nrows - g0);
-            for (int r0 = g0; r0 < g0 + gn; r0 += pass) {   // the scores' scratch holds a pass
-                const int n = std::min(pass, g0 + gn - r0);
+            for (int r0 = g0, n = 0; r0 < g0 + gn; r0 += n) {
+                n = std::min(pass, g0 + gn - r0);
                 int32_t* selected = w.sel + (size_t) (r0 - g0) * g_.top_k;
-                if (screen && idx_panel_select(q_panels + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H,
-                                               pos + r0, k_panels, (int) (prompt_end - nrows + r0 + n),
-                                               scores, (int) kb, selected, w.top_scr, stream_))
-                    continue;
+                if (screen) {
+                    // Group complete panels inside one attention launch. A declined group
+                    // falls back to one ordinary pass, which always fits the score buffer.
+                    const int take = g0 + gn - r0 >= 128 ? 128 : n;
+                    if (idx_panel_select(q_panels + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H,
+                                         pos + r0, k_panels, take, (int) (prompt_end - nrows + r0 + take),
+                                         scores, (int) kb, selected, w.top_scr, stream_)) {
+                        n = take;
+                        continue;
+                    }
+                }
                 const int lead = (k_panels && q_panels) ? std::min(n, (32 - (r0 & 31)) & 31) : n;
                 const int p_off = r0 + lead;
                 const int n_panel = (k_panels && q_panels && p_off < nr_panel)

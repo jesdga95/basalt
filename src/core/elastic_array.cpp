@@ -246,11 +246,13 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
         extents_.push_back({start + done, chunk, std::move(p), false});
         done += chunk;
     }
-    if (!host_vmm_ && !vmm::set_access(base_ + start, n, false)) {
+    if (bool oom = false; !host_vmm_ && !vmm::set_access(base_ + start, n, false, &oom)) {
         undo();
-        unusable_ = true;
-        release_mappings();
-        err = "the array's new backing access could not be set";
+        // the device lacks the memory: the new pages are gone again, as when `create` says so, and a later grow may fit
+        out_of_memory_ = oom && !unusable_;
+        if (!oom) unusable_ = true;
+        if (unusable_) release_mappings();
+        err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing access could not be set";
         return false;
     }
     bool idle = false;
@@ -511,7 +513,8 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
             return false;
         }
         // Copy the whole granule, including live cells before an unaligned rewind.
-        const bool writable = vmm::set_access(tmp_va, gran_, false);
+        bool oom = false;
+        const bool writable = vmm::set_access(tmp_va, gran_, false, &oom);
         const bool copied = writable && cudaMemcpyAsync(tmp_va, base_ + e.off, (size_t) gran_, cudaMemcpyDeviceToDevice,
                                                         (cudaStream_t) stream) == cudaSuccess;
         if ((writable && cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) || !vmm::unmap_only(tmp_va, gran_)) {
@@ -523,7 +526,8 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
             return false;
         }
         if (!copied) {
-            err = "cannot initialize copy-on-write page";
+            out_of_memory_ = oom;   // the shared page is still mapped: a later try may fit
+            err = oom ? "out of device memory for copy-on-write page" : "cannot initialize copy-on-write page";
             return false;
         }
         if (!vmm::unmap_only(base_ + e.off, gran_)) {

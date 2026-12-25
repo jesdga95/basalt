@@ -303,11 +303,11 @@ void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32
 /// by `live` (which bounds pos[r] + 1). Writes scores [rows][ld] (even ld uses float2 stores; >32 MiB uses st.global.cs).
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
                       const uint32_t* keys, int live, float* scores, int64_t ld, void* stream);
-/// Screen one full 32-row, four-head prompt slice in the 1M bucket. Select 2,048 positions in ascending order.
-/// Positions must be consecutive and end at live - 1.
-/// Uses the ordinary score and selector buffers. False leaves selection to the caller's regular path.
-bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int live,
-                      float* scores, int ld, int32_t* sel, void* scratch, void* stream);
+/// Select 2,048 positions per four-head query in ascending order. The rows are consecutive and end at live - 1.
+/// Screen 128 rows in the 512K and 1M buckets or 32 rows in 1M. Requires 32 * ld score floats, rows * 2048
+/// selected positions and idx_topk_scratch_bytes(32, 2048, ld) bytes of scratch. False requests ordinary selection.
+bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int rows,
+                      int live, float* scores, int ld, int32_t* sel, void* scratch, void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
