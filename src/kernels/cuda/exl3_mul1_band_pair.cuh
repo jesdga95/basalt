@@ -167,14 +167,14 @@ __device__ __forceinline__ void mul1_bands_narrow(
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx(j)];
                     lw.states(w0, st);
                     tile_frag<K2, 0>(st, a);
-                    mma16816(dh0, a, h[i].x, h[i].y);
+                    turing_mma_f16(dh0, a, h[i].x, h[i].y);
                     if constexpr (NBANDS == 2) {
                         const uint32_t* t1 = cur0 + HW + i * W;
 #pragma unroll
                         for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx(j)];
                         lw.states(w0, st);
                         tile_frag<K2, 0>(st, a);
-                        mma16816(dh1, a, h[i].x, h[i].y);
+                        turing_mma_f16(dh1, a, h[i].x, h[i].y);
                     }
                 }
                 if (!reuse_smem) __syncwarp();
@@ -279,16 +279,16 @@ __device__ __forceinline__ void mul1_bands_wide(
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx(j)];
                     lw.states(w0, st);
                     tile_frag<K2, 0>(st, a);
-                    mma16816(dh0, a, hv.x, hv.y);
-                    mma16816(dl0, a, lv.x, lv.y);
+                    turing_mma_f16(dh0, a, hv.x, hv.y);
+                    turing_mma_f16(dl0, a, lv.x, lv.y);
                     if constexpr (NBANDS == 2) {
                         const uint32_t* t1 = cur0 + HW + i * W;
 #pragma unroll
                         for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx(j)];
                         lw.states(w0, st);
                         tile_frag<K2, 0>(st, a);
-                        mma16816(dh1, a, hv.x, hv.y);
-                        mma16816(dl1, a, lv.x, lv.y);
+                        turing_mma_f16(dh1, a, hv.x, hv.y);
+                        turing_mma_f16(dl1, a, lv.x, lv.y);
                     }
                 }
                 if (!reuse_smem) __syncwarp();

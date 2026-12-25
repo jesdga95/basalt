@@ -15,6 +15,7 @@
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "peer_rows_match.hpp"
 
 #include <cuda_runtime.h>
 
@@ -559,6 +560,7 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
     // Second card: PeerExperts with per-expert mixed STQ rates
     basalt::core::PeerExperts peer;
     std::string err;
+    const bool peer_sm75 = peer_is_sm75(1);
     if (!peer.open_plain(1, 1, NB, H, FF, h_rows, err)) {
         std::printf("FAIL: stq open: %s\n", err.c_str());
         ++g_fail;
@@ -600,11 +602,12 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
             return;
         }
         for (int i = 0; i < n; ++i)
-            same = same && !std::memcmp(h_rows + (size_t) (n - 1 - i) * H, main_rows.data() + (size_t) ((i * 3) % NB) * H,
-                                        (size_t) H * sizeof(float));
+            same = same && peer_rows_match(h_rows + (size_t) (n - 1 - i) * H, main_rows.data() + (size_t) ((i * 3) % NB) * H,
+                                           H, peer_sm75);
     }
     check(same, "STQ v8 second card rows differ from main card");
-    std::printf("STQ-v8 /mixed   second card vs main card, shares of 1..6: %s\n", same ? "bitwise same" : "DIFFER");
+    std::printf("STQ-v8 /mixed   second card vs main card, shares of 1..6: %s\n",
+                !same ? "DIFFER" : peer_sm75 ? "same within f16 rounding (sm_75 peer)" : "bitwise same");
 
     // 2. Multi-token window + empty share + resident & fetched + fetched-only
     {
@@ -629,7 +632,7 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
             for (int r = 0; r < kTok * kK; ++r) {
                 const bool act = std::find(rd.active_rows.begin(), rd.active_rows.end(), r) != rd.active_rows.end();
                 if (act)
-                    ok = ok && !std::memcmp(h_rows + (size_t) r * H, main_rows.data() + (size_t) rd.ids[r] * H, (size_t) H * sizeof(float));
+                    ok = ok && peer_rows_match(h_rows + (size_t) r * H, main_rows.data() + (size_t) rd.ids[r] * H, H, peer_sm75);
                 else
                     for (int i = 0; i < H; ++i) ok = ok && h_rows[(size_t) r * H + (size_t) i] == -1.0f;
             }

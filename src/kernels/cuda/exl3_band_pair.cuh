@@ -264,10 +264,10 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_static(
                     uint32_t w0[LW::NW], a[4];
                     lw.load(t0, w0);
                     lw.frag(w0, a);
-                    mma16816(dh0, a, h[i].x, h[i].y);
+                    turing_mma_f16(dh0, a, h[i].x, h[i].y);
                     lw.load(t1, w0);
                     lw.frag(w0, a);
-                    mma16816(dh1, a, h[i].x, h[i].y);
+                    turing_mma_f16(dh1, a, h[i].x, h[i].y);
                 }
                 __syncwarp();
             }
@@ -340,10 +340,10 @@ __device__ __forceinline__ void band_pair_cpasync_narrow(
                     uint32_t w0[LW::NW], a[4];
                     load_pair_words<KIND, W>(lw, t0, w0);
                     pair_frag<KIND, W>(lw, w0, mult, mask0, mask1, a);
-                    mma16816(dh0, a, h[i].x, h[i].y);
+                    turing_mma_f16(dh0, a, h[i].x, h[i].y);
                     load_pair_words<KIND, W>(lw, t1, w0);
                     pair_frag<KIND, W>(lw, w0, mult, mask0, mask1, a);
-                    mma16816(dh1, a, h[i].x, h[i].y);
+                    turing_mma_f16(dh1, a, h[i].x, h[i].y);
                 }
                 __syncwarp();
             };
@@ -475,12 +475,12 @@ __device__ __forceinline__ void band_pair_cpasync_wide_impl(
                         uint32_t w0[WL::NW], a[4];
                         lw.load(t0, w0);
                         lw.frag(w0, mult, mask0, mask1, a);
-                        mma16816(dh0, a, h[i].x, h[i].y);
-                        mma16816(dl0, a, l[i].x, l[i].y);
+                        turing_mma_f16(dh0, a, h[i].x, h[i].y);
+                        turing_mma_f16(dl0, a, l[i].x, l[i].y);
                         lw.load(t1, w0);
                         lw.frag(w0, mult, mask0, mask1, a);
-                        mma16816(dh1, a, h[i].x, h[i].y);
-                        mma16816(dl1, a, l[i].x, l[i].y);
+                        turing_mma_f16(dh1, a, h[i].x, h[i].y);
+                        turing_mma_f16(dl1, a, l[i].x, l[i].y);
                     }
                 } else {
                     if (has_next) cp_async_wait<1>();
@@ -496,12 +496,12 @@ __device__ __forceinline__ void band_pair_cpasync_wide_impl(
                         uint32_t w0[WL::NW], a[4];
                         lw.load(t0, w0);
                         lw.frag(w0, mult, mask0, mask1, a);
-                        mma16816(dh0, a, hv.x, hv.y);
-                        mma16816(dl0, a, lv.x, lv.y);
+                        turing_mma_f16(dh0, a, hv.x, hv.y);
+                        turing_mma_f16(dl0, a, lv.x, lv.y);
                         lw.load(t1, w0);
                         lw.frag(w0, mult, mask0, mask1, a);
-                        mma16816(dh1, a, hv.x, hv.y);
-                        mma16816(dl1, a, lv.x, lv.y);
+                        turing_mma_f16(dh1, a, hv.x, hv.y);
+                        turing_mma_f16(dl1, a, lv.x, lv.y);
                     }
                 }
                 __syncwarp();

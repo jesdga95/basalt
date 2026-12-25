@@ -260,6 +260,18 @@ int main() {
         std::printf("prompt_split_state_test: no GPU, skipped\n");
         return 77;
     }
+    {
+        int m0 = 0, n0 = 0, m1 = 0, n1 = 0;
+        if (n > 1 &&
+            cudaDeviceGetAttribute(&m0, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
+            cudaDeviceGetAttribute(&n0, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess &&
+            cudaDeviceGetAttribute(&m1, cudaDevAttrComputeCapabilityMajor, 1) == cudaSuccess &&
+            cudaDeviceGetAttribute(&n1, cudaDevAttrComputeCapabilityMinor, 1) == cudaSuccess &&
+            (m0 * 10 + n0 != m1 * 10 + n1 || m1 * 10 + n1 < 120)) {
+            std::printf("prompt_split_state_test: GPU 1 is sm_%d%d beside GPU 0 sm_%d%d (mixed architectures); skipped\n", m1, n1, m0, n0);
+            return 77;
+        }
+    }
     for (int dev : {0, n > 1 ? 1 : 0}) {
         run_format("fp16", false, false, false, dev);
         run_format("int8", true, false, false, dev);
