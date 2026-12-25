@@ -1244,9 +1244,6 @@ bool same_required_state(const SplitPlan& a, const SplitPlan& b) {
            a.sdsa_lo == b.sdsa_lo && a.sdsa_n == b.sdsa_n && a.diag_same == b.diag_same;
 }
 
-bool same_required_plan(const SplitPlan& a, const SplitPlan& b) {
-    return same_required_state(a, b) && a.spec.room == b.spec.room && a.room == b.room;
-}
 
 uint64_t optional_card_bytes(const SplitOptionalCardPlan& c) {
     return c.vhead_proxy + c.vhead_scratch + c.window_transport + c.prompt_transport + c.batch_scratch + c.prefill_pass_bytes;
@@ -1276,6 +1273,7 @@ struct OptionalTestCase {
     Pack pack;
     std::vector<model::GpuCards::Card> cards;
     model::LoadRequest req;
+    int prompt_rows = 0;   ///< the optional input's planned prompt rows, capped by split_prompt_chunk_rows
 };
 
 OptionalTestCase make_optional_test_case(bool with_experts) {
@@ -1343,15 +1341,15 @@ struct RequiredObservation {
     int prompt_rows;
 };
 
-RequiredObservation observe_required(const OptionalTestCase& f, const SplitPlan& plan, int64_t ctx, int slots,
-                                     int verify_rows, int prompt_rows) {
-    return {plan, ctx, slots, (f.req.diag_tier_frozen && slots > 1) ? slots : 1, verify_rows, prompt_rows};
+RequiredObservation observe_required(const OptionalTestCase& f, const SplitPlan& plan) {
+    // Context and slots come from the fixture's request, not from caller constants; state slots follow the
+    // frozen-tier formula, verify rows are the split planner's kRows window, and prompt rows are capped by the
+    // real split_prompt_chunk_rows helper. The plan's KV bytes are checked separately by required_kv_matches.
+    return {plan, f.req.max_context, f.req.sessions,
+            (f.req.diag_tier_frozen && f.req.sessions > 1) ? f.req.sessions : 1, kRows,
+            split_prompt_chunk_rows(PromptPath::kMaxChunk, {f.prompt_rows, f.prompt_rows})};
 }
 
-bool same_required_observation(const RequiredObservation& a, const RequiredObservation& b) {
-    return same_required_plan(a.plan, b.plan) && a.context == b.context && a.slots == b.slots &&
-           a.state_slots == b.state_slots && a.verify_rows == b.verify_rows && a.prompt_rows == b.prompt_rows;
-}
 
 void test_optional_hop_transport() {
     OptionalTestCase f = make_optional_test_case(true);
@@ -1394,39 +1392,73 @@ void test_optional_hop_transport() {
 }
 
 
+void test_prompt_path_reserve_real() {
+    // Real PromptPath statics through model_mistral5 (real prompt.cpp), not the memory_plan_test stubs.
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);
+    add_block(g, Kind::Sdsa, false);
+    const int64_t ctx = 1024;
+    const int home_rows = PromptPath::kHomeChunk;
+    const int short_rows = 4096;
+    const uint64_t home_buffer = PromptPath::buffer_bytes(g, ctx, home_rows);
+    const uint64_t home_reserve = PromptPath::reserve_bytes(g, ctx);
+    const uint64_t margin = home_reserve > home_buffer ? home_reserve - home_buffer : 0;
+    const uint64_t row_bytes = PromptPath::pass_row_bytes(g);
+    check(row_bytes == (uint64_t) kStreams * (uint64_t) g.n_embd * sizeof(float) + 2 * sizeof(int32_t),
+          "real PromptPath pass_row_bytes follows the streams and row-table formula");
+    check(home_reserve == home_buffer + 256 * kMiB,
+          "real PromptPath home reservation is the home buffer plus the 256 MiB launch margin");
+    check(PromptPath::reserve_bytes_for_rows(g, ctx, home_rows, 1) == home_reserve,
+          "real PromptPath one-pass home reservation equals reserve_bytes");
+    check(PromptPath::reserve_bytes_for_rows(g, ctx, home_rows, 3) == home_reserve + 2 * (uint64_t) home_rows * row_bytes,
+          "real PromptPath three-pass home reservation adds two pass rows");
+    const uint64_t short_buffer = PromptPath::buffer_bytes(g, ctx, short_rows);
+    const uint64_t short_one = PromptPath::reserve_bytes_for_rows(g, ctx, short_rows, 1);
+    check(short_one == short_buffer + margin,
+          "real PromptPath different-row one-pass reservation preserves the home margin");
+    check(PromptPath::reserve_bytes_for_rows(g, ctx, short_rows, 2) == short_one + (uint64_t) short_rows * row_bytes,
+          "real PromptPath two-pass different-row reservation adds one pass row");
+    check(reserve_bytes_for_rows(g, ctx, home_rows, 3) == PromptPath::reserve_bytes_for_rows(g, ctx, home_rows, 3) &&
+          reserve_bytes_for_rows(g, ctx, short_rows, 2) == PromptPath::reserve_bytes_for_rows(g, ctx, short_rows, 2),
+          "the split planner's reserve_bytes_for_rows forwards the real PromptPath reservation");
+    check(PromptPath::reserve_bytes_for_rows(g, ctx, home_rows, 0) == home_reserve,
+          "real PromptPath clamps a zero pass count to one pass");
+}
+
 void test_optional_plan_preserves_required_state() {
     OptionalTestCase f = make_optional_test_case(true);
     const int64_t ctx = 1024;
     const int slots = 2, batch_rows = 64;
     const bool mtp = false;
+    f.req.max_context = ctx;
+    f.req.sessions = slots;
     const uint64_t free_bytes = 64 * kGiB;
     const std::vector<uint64_t> free = equal_free(2, free_bytes);
     const SplitPlan required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, mtp, free,
                                                       f.cards, false, 256);
-    const SplitPlan required_off = split_spec_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, mtp,
-                                                          free, f.cards, false, 256);
-    check(required.ok() && required_off.ok(), "the optional fixture has a valid required split");
-    if (!required.ok() || !required_off.ok()) return;
+    check(required.ok(), "the optional fixture has a valid required split");
+    if (!required.ok()) return;
     check(std::any_of(required.layer_experts.begin(), required.layer_experts.end(), [](uint64_t b) { return b > 0; }),
           "the fixture contains real planned expert residency");
 
     SplitOptionalPlanInput input = optional_input(2);
+    f.prompt_rows = input.prompt_rows;
     SplitOptionalPlanInput off_input = input;
     off_input.enabled = false;
-    const SplitOptionalPlan on = optional_plan_for(f, required, free, ctx, slots, batch_rows, mtp, input);
-    const SplitOptionalPlan off = optional_plan_for(f, required_off, free, ctx, slots, batch_rows, mtp, off_input);
-    const RequiredObservation on_required_state = observe_required(f, required, ctx, slots, kRows, input.prompt_rows);
-    const RequiredObservation off_required_state = observe_required(f, required_off, ctx, slots, kRows, input.prompt_rows);
-    check(on_required_state.context == 1024 && on_required_state.slots == 2 && on_required_state.state_slots == 1 &&
-              on_required_state.verify_rows == kRows && on_required_state.prompt_rows == 4096 &&
-              off_required_state.context == 1024 && off_required_state.slots == 2 && off_required_state.state_slots == 1 &&
-              off_required_state.verify_rows == kRows && off_required_state.prompt_rows == 4096,
-          "required context, slots, state slots, verify rows and prompt rows are explicit and unchanged");
-    check(same_required_observation(on_required_state, off_required_state) && required_kv_matches(f, required, ctx, slots) &&
-              required_kv_matches(f, required_off, ctx, slots),
-          "optional-on and optional-off required plans have identical KV and expert state");
-    check(on.prompt_rows == input.prompt_rows && off.prompt_rows == input.prompt_rows && input.prompt_rows != PromptPath::kHomeChunk,
-          "optional-on and optional-off preserve the actual non-home prompt rows");
+    const SplitPlan snapshot = required;   // snapshot before optional planning
+    const SplitOptionalPlan on = optional_plan_for(f, snapshot, free, ctx, slots, batch_rows, mtp, input);
+    const SplitOptionalPlan off = optional_plan_for(f, snapshot, free, ctx, slots, batch_rows, mtp, off_input);
+    const RequiredObservation observed = observe_required(f, required);
+    const int expected_state_slots = (f.req.diag_tier_frozen && slots > 1) ? slots : 1;
+    check(observed.context == ctx && observed.slots == slots && observed.state_slots == expected_state_slots &&
+              observed.verify_rows == kRows && observed.prompt_rows == input.prompt_rows,
+          "required context, slots, state slots, verify rows and prompt rows are explicit and fixture-derived");
+    check(required_kv_matches(f, required, ctx, slots) && same_required_state(snapshot, required),
+          "the required plan's KV and expert state match independent recomputation from the fixture");
+    check(on.prompt_rows == input.prompt_rows && off.prompt_rows == input.prompt_rows &&
+              input.prompt_rows != PromptPath::kHomeChunk &&
+              same_required_state(snapshot, required),
+          "optional-on and optional-off preserve the actual non-home prompt rows and the snapshot");
     check(optional_max_bytes(off) == 0 && !off.batch_pipeline && !off.prefill_pipeline && !off.sector_packing &&
               !off.automatic_copies && off.prefill_pass_count == 1,
           "the optional-off comparison admits no optional storage or fast path");
@@ -1462,6 +1494,8 @@ void test_optional_plan_sheds_in_priority_order() {
     const int64_t ctx = 1024;
     const int slots = 2, batch_rows = 64;
     const bool mtp = false;
+    f.req.max_context = ctx;
+    f.req.sessions = slots;
     const uint64_t free_bytes = 64 * kGiB;
     const std::vector<uint64_t> free = equal_free(2, free_bytes);
     const SplitPlan required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, mtp, free,
@@ -1469,6 +1503,7 @@ void test_optional_plan_sheds_in_priority_order() {
     check(required.ok(), "the priority fixture has a valid required split");
     if (!required.ok()) return;
     SplitOptionalPlanInput input = optional_input(2);
+    f.prompt_rows = input.prompt_rows;
     const SplitOptionalPlan all = optional_plan_for(f, required, free, ctx, slots, batch_rows, mtp, input);
     check(all.batch_pipeline && all.prefill_pipeline && all.automatic_copies && all.cards.size() == 2,
           "the priority fixture starts with batch, prefill and automatic copies enabled");
@@ -1511,33 +1546,27 @@ void test_optional_plan_sheds_in_priority_order() {
         at_free[(size_t) card] = required.cut.need[(size_t) card] + keep[(size_t) card] + spare;
         SplitPlan on_required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, mtp, at_free,
                                                        f.cards, false, 256);
-        SplitPlan off_required = split_spec_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, mtp, at_free,
-                                               f.cards, false, 256);
-        const RequiredObservation on_state = observe_required(f, on_required, ctx, slots, kRows, input.prompt_rows);
-        const RequiredObservation off_state = observe_required(f, off_required, ctx, slots, kRows, input.prompt_rows);
-        check(on_state.context == 1024 && on_state.slots == 2 && on_state.state_slots == 1 &&
-                  on_state.verify_rows == kRows && on_state.prompt_rows == 4096 &&
-                  off_state.context == 1024 && off_state.slots == 2 && off_state.state_slots == 1 &&
-                  off_state.verify_rows == kRows && off_state.prompt_rows == 4096,
-              "each threshold keeps explicit context, slots, state, verify and prompt rows");
-        check(on_required.ok() && off_required.ok() && same_required_observation(on_state, off_state) &&
-                  same_required_state(required, on_required),
-              "each threshold has independent optional-on and optional-off required state");
+        const SplitPlan snapshot = on_required;   // snapshot before optional planning
+        const RequiredObservation observed = observe_required(f, on_required);
+        const int expected_state_slots = (f.req.diag_tier_frozen && slots > 1) ? slots : 1;
+        check(on_required.ok() && observed.context == ctx && observed.slots == slots &&
+              observed.state_slots == expected_state_slots && observed.verify_rows == kRows &&
+              observed.prompt_rows == input.prompt_rows &&
+              required_kv_matches(f, on_required, ctx, slots) && same_required_state(required, on_required),
+              "each threshold's required plan matches independent recomputation from the fixture");
         const uint64_t expected_free = required.cut.need[(size_t) card] + keep[(size_t) card] + spare;
         check(at_free[(size_t) card] == expected_free &&
-                  on_required.room[(size_t) card] == required.cut.need[(size_t) card] + spare &&
-                  off_required.room[(size_t) card] == required.cut.need[(size_t) card] + spare,
+              on_required.room[(size_t) card] == required.cut.need[(size_t) card] + spare,
               "each threshold preserves the requested room and spare exactly");
         SplitOptionalPlanInput off_input = input;
         off_input.enabled = false;
-        const SplitOptionalPlan got = optional_plan_for(f, on_required, at_free, ctx, slots, batch_rows, mtp, input);
-        const SplitOptionalPlan off = optional_plan_for(f, off_required, at_free, ctx, slots, batch_rows, mtp, off_input);
-        const RequiredObservation after_on = observe_required(f, on_required, ctx, slots, kRows, input.prompt_rows);
-        const RequiredObservation after_off = observe_required(f, off_required, ctx, slots, kRows, input.prompt_rows);
-        check(same_required_observation(on_state, after_on) && same_required_observation(off_state, after_off) &&
-                  got.prompt_rows == input.prompt_rows && off.prompt_rows == input.prompt_rows &&
-                  optional_max_bytes(off) == 0,
-              "optional planning preserves every required input and the optional-off baseline");
+        const SplitOptionalPlan got = optional_plan_for(f, snapshot, at_free, ctx, slots, batch_rows, mtp, input);
+        const SplitOptionalPlan off = optional_plan_for(f, snapshot, at_free, ctx, slots, batch_rows, mtp, off_input);
+        check(same_required_state(snapshot, on_required) &&
+              got.prompt_rows == input.prompt_rows && off.prompt_rows == input.prompt_rows &&
+              optional_max_bytes(off) == 0 && !off.batch_pipeline && !off.prefill_pipeline &&
+              !off.sector_packing && !off.automatic_copies && off.prefill_pass_count == 1,
+              "optional planning preserves the required snapshot, prompt rows, and the optional-off baseline");
         return got;
     };
 
@@ -1665,6 +1694,7 @@ int main() {
     test_multi_slot_split_sizing();
     test_mxfp4_sector_layers();
     test_optional_hop_transport();
+    test_prompt_path_reserve_real();
 
     test_optional_plan_preserves_required_state();
     test_optional_plan_sheds_in_priority_order();

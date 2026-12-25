@@ -55,12 +55,9 @@ int verify_window_rows(const model::LoadRequest&, int) { std::abort(); }
 uint64_t tp_slot_bytes(const Geometry&, bool, int) { std::abort(); }
 uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool, bool) { std::abort(); }
 
-// Split dry-run cases use these fixed workspace sizes.
-uint64_t PromptPath::reserve_bytes(const Geometry&, int64_t context) {
-    // The reservation test uses a literal 64 MiB home buffer plus the real 256 MiB launch margin.
-    // Other dry-run cases retain the original 64 MiB stub.
-    return context == 0x5eed ? 320 * kMiB : 64 * kMiB;
-}
+// Linker stubs only, so split_plan.cpp links without prompt.cpp; they are not reservation validation.
+// The real PromptPath reservation is tested in mistral5_split_test, which links model_mistral5.
+uint64_t PromptPath::reserve_bytes(const Geometry&, int64_t) { return 64 * kMiB; }
 uint64_t PromptPath::buffer_bytes(const Geometry&, int64_t, int rows) { return (uint64_t) rows * 4096 + 32 * kMiB; }
 uint64_t card_window_bytes(const Geometry&, int, int, int64_t) { return 4 * kMiB; }
 uint64_t batch_card_bytes(const Geometry&, int, int64_t, int) { return 0; }
@@ -95,33 +92,8 @@ std::string read_draft_ids(int, std::vector<int32_t>&, std::string&, std::string
 namespace m5 = basalt::models::mistral5;
 namespace model = basalt::model;
 
-int test_prefill_reserve_matches_existing() {
-    int failures = 0;
-    const auto check = [&](bool ok, const char* what) {
-        if (ok) return;
-        std::fprintf(stderr, "FAIL %s\n", what);
-        ++failures;
-    };
-    m5::Geometry g;
-    g.n_embd = 2048;
-    g.n_used = 2;
-    g.n_expert = 8;
-    g.n_moe = 2;
-    // This context selects the literal reservation fixture above.  The expected values are hand-computed:
-    // buffer_bytes(kHomeChunk) = 64 MiB, reserve_bytes = 320 MiB, and one pass row is 24,584 bytes.
-    const int64_t ctx = 0x5eed;
-    const int rows = m5::PromptPath::kHomeChunk;
-    const int short_rows = 1024;
-    const uint64_t one = m5::PromptPath::reserve_bytes_for_rows(g, ctx, rows, 1);
-    const uint64_t short_one = m5::PromptPath::reserve_bytes_for_rows(g, ctx, short_rows, 1);
-    const uint64_t multi = m5::PromptPath::reserve_bytes_for_rows(g, ctx, rows, 3);
-    const uint64_t short_multi = m5::PromptPath::reserve_bytes_for_rows(g, ctx, short_rows, 2);
-    check(one == 335544320ULL, "the real PromptPath one-chunk home reservation is 320 MiB");
-    check(short_one == 306184192ULL, "the real PromptPath different-row reservation keeps the 256 MiB margin");
-    check(multi == 738328576ULL, "three real PromptPath chunks add two hand-computed pass rows");
-    check(short_multi == 331358208ULL, "two real PromptPath chunks use the actual different-row pass width");
-    return failures;
-}
+// PromptPath reservation is validated against the real prompt.cpp in mistral5_split_test
+// (which links model_mistral5); this target keeps only the linker stubs below.
 
 
 
@@ -134,7 +106,6 @@ int main() {
     ask.context = 32768;
     ask.kv = "fp8";
     int failures = 0;
-    failures += test_prefill_reserve_matches_existing();
     const auto check = [&](uint64_t budget, int ram, int gpu, int cache = 0, int peer = 0) {
         ask.req.resident_budget = budget;
         ask.req.expert_cache = cache;
