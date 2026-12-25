@@ -199,6 +199,11 @@ int main() {
         CHECK(chunk_bytes(l, 16384, 20000) == workspace_bytes(l, 16384));
         CHECK(workspace_bytes(l, 16384) == workspace_bytes(d, 16384) + (uint64_t) kPoolExperts * d.expert_blob_bytes);
         CHECK(workspace_bytes(l, kShortChunk) == workspace_bytes(d, kShortChunk));
+        // and less stays free after them
+        CHECK(long_margin(d) == kMargin && long_margin(l) == kLowRamMargin && kLowRamMargin < kMargin);
+        const uint64_t w8192 = workspace_bytes(l, 8192) + kLowRamMargin;
+        CHECK(plan_chunk(l, w8192, long_margin(l), kLong).chunk == 8192);
+        CHECK(plan_chunk(l, w8192 - 1, long_margin(l), kLong).chunk == 4096);
     }
     // the batched attention is a prompt workspace: it counts in every chunk, so the room a tier leaves beside a short
     // read (the short chunk's workspaces and kShortMargin) holds it, and a chunk is never planned without it

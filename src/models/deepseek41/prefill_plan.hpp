@@ -16,6 +16,7 @@ constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps a
 constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
+constexpr uint64_t kLowRamMargin = 768ull << 20;   // ... with --low-ram: a 16 GB card that also drives the screen still takes 8192-token chunks
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
@@ -23,7 +24,7 @@ constexpr int64_t kStageRows = 16384;              // (token, slot) rows one exp
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
-constexpr int kPoolExperts = 96;                   // --low-ram: card slots a long chunk gets beside its two launches'
+constexpr int kPoolExperts = 32;                   // --low-ram: card slots a long chunk gets beside its two launches'
 constexpr int kLowRamRing = 2;                     // those layers with --low-ram: the RAM tier takes the rest of the ring
 constexpr int kLowRamScratch = 10;                 // experts a fetch bank holds with --low-ram: bus copies and file reads together
 constexpr size_t kFileBatch = 8;                   // active STQ experts per read submission
@@ -178,6 +179,9 @@ inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d
 
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products.
 inline uint64_t ahead_bytes(const Dims& d) { return kAheadSlots * d.expert_blob_bytes * kStageExperts; }
+
+/// What stays free on the device after a long prompt's workspaces.
+inline uint64_t long_margin(const Dims& d) { return d.low_ram ? kLowRamMargin : kMargin; }
 
 struct Fit {
     int chunk = 0;       ///< tokens per chunk; 0 when even the least does not fit
