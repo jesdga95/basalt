@@ -209,6 +209,8 @@ public:
         (void) from;
         (void) to;
     }
+    /// lab: this chat's reply goes on after other chats had the cards (LAB_TURNS): what it needs may have left the memory.
+    virtual void turn_begins() {}
     /// lab: whether prefill_group reads several sessions' prompt parts in one pass. A slot then enters with any length of its text unread, and a round reads what waits together.
     virtual bool prefill_groups() const { return false; }
     /// lab: prefill_chunk for `n` sessions of this model at once, ss[0] being this one: each request's tokens at its own position.

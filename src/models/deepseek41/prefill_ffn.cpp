@@ -11,6 +11,8 @@
 
 namespace basalt::models::deepseek41 {
 
+static double prompt_skip();   // lab: LAB_PROMPT_SKIP
+
 PrefillFfnImpl::~PrefillFfnImpl() {
     core::OnDevice here(device_);
     for (auto& p : stq_peers_)
@@ -131,7 +133,7 @@ bool PrefillFfnImpl::init(std::string& err) {
         ok = ok && cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess &&
              cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
     }
-    ok = ok && pin(h_ids_, E * 4);
+    ok = ok && pin(h_ids_, E * 4) && (prompt_skip() <= 0.0 || pin(h_w_, E * 4));
     for (int i = 0; i < 2; ++i) {
         ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
              cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
@@ -280,7 +282,7 @@ static bool stage_ok(cudaError_t rc, std::string& err) {
     return false;
 }
 
-bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) {
+bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err, const float* w) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
     if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
@@ -289,8 +291,10 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     const size_t bytes = (size_t) T * (size_t) g_.n_used * sizeof(*ids);
     if (!stage_ok(cudaEventRecord(ids_ev_in_, st), err) ||
         !stage_ok(cudaStreamWaitEvent(ids_st_, ids_ev_in_, 0), err) ||
-        !stage_ok(cudaMemcpyAsync(h_ids_, ids, bytes, cudaMemcpyDeviceToHost, ids_st_), err) ||
-        !stage_ok(cudaEventRecord(ids_ev_out_, ids_st_), err)) return false;
+        !stage_ok(cudaMemcpyAsync(h_ids_, ids, bytes, cudaMemcpyDeviceToHost, ids_st_), err)) return false;
+    w_staged_ = w != nullptr && h_w_ != nullptr;
+    if (w_staged_ && !stage_ok(cudaMemcpyAsync(h_w_, w, bytes, cudaMemcpyDeviceToHost, ids_st_), err)) return false;   // (a float each, as wide as an id)
+    if (!stage_ok(cudaEventRecord(ids_ev_out_, ids_st_), err)) return false;
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
     if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
@@ -474,7 +478,9 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
     if (ahead_) return routed_ahead(il, T, x, w, out, st, err, input_ready);
     int32_t* const map_h = h_map_[buf];
-    std::vector<std::vector<int32_t>> by((size_t) g_.n_expert);   // pair = t * K + slot
+    std::vector<std::vector<int32_t>>& by = by_;   // pair = t * K + slot
+    by.resize((size_t) g_.n_expert);
+    for (auto& v : by) v.clear();
     for (int e = 0; e < T * K; ++e) {
         if (h_ids_[e] < 0 || h_ids_[e] >= g_.n_expert) {
             err = "deepseek41: router returned a bad expert id";
@@ -501,10 +507,18 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (prompt_skip() > 0.0 && tier_) {
         std::vector<float>& hw = many_hw_;
         hw.resize((size_t) T * K);
-        if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
-        std::vector<std::pair<double, int>> file;
+        if (staged && w_staged_) std::copy(h_w_, h_w_ + hw.size(), hw.begin());   // (they came with the ids: the card goes on with the shared expert and the votes meanwhile)
+        else if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
+        // LAB_PROMPT_SKIP_RAM=r: experts that RAM holds may go too, judged by their price: one costs the part r of what a read from the drive costs (0.1: 0.25 against 2.5 ms), so it has to be that much lighter. The part P stays the same for both together
+        static const double ram_price = [] { const char* v = std::getenv("LAB_PROMPT_SKIP_RAM"); return v != nullptr ? std::atof(v) : 0.0; }();
+        struct Light {
+            double key, s;
+            int e;
+            bool ram;
+        };
+        std::vector<Light> file;
         double all = 0.0, lost = 0.0, weight = 0.0, weight_lost = 0.0, fourth = 0.0, fourth_lost = 0.0;
-        int left = 0;
+        int left = 0, left_ram = 0, of_file = 0;
         std::vector<double> sum((size_t) T, 0.0), gone((size_t) T, 0.0), one((size_t) g_.n_expert, 0.0), four((size_t) g_.n_expert, 0.0);
         for (int p = 0; p < T * K; ++p) sum[(size_t) (p / K)] += hw[(size_t) p];
         for (int e : used) {
@@ -512,17 +526,20 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             for (int32_t p : by[(size_t) e]) {
                 const double w1 = hw[(size_t) p], part = w1 / (sum[(size_t) (p / K)] + 1e-30);
                 one[(size_t) e] += w1, four[(size_t) e] += part * part * part * part;
-                s += prompt_power() == 1 ? w1 : std::pow(part, prompt_power());
+                double worth = part;
+                for (int i = 1; i < prompt_power(); ++i) worth *= part;
+                s += prompt_power() == 1 ? w1 : worth;
             }
             weight += one[(size_t) e], fourth += four[(size_t) e];
             all += s;
             const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, e);
-            if (!src.dev && !src.pinned && !src.peer && next_piece(il, e) < 0) file.push_back({s, e});
+            if (!src.dev && !src.pinned && !src.peer && next_piece(il, e) < 0) file.push_back({s, s, e, false}), ++of_file;
+            else if (ram_price > 0.0 && !src.dev && src.pinned && crossed(il, e) == nullptr) file.push_back({s / ram_price, s, e, true});   // (one that has crossed already costs nothing more)
         }
-        std::sort(file.begin(), file.end());
+        std::sort(file.begin(), file.end(), [](const Light& a, const Light& b) { return a.key != b.key ? a.key < b.key : a.e < b.e; });
         const size_t shift = lab_mark_.size() > (size_t) T ? lab_mark_.size() - (size_t) T : 0;   // late layers take the chunk's last rows only
         const auto most = [&](int t) { return (size_t) t + shift < lab_mark_.size() && lab_mark_[(size_t) t + shift] ? prompt_mark() : prompt_loss(); };
-        for (const auto& [s, e] : file) {
+        for (const auto& [key, s, e, ram] : file) {
             if (lost + s > prompt_skip() * all) break;
             bool fits = true;
             for (int32_t p : by[(size_t) e]) {
@@ -533,14 +550,14 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             for (int32_t p : by[(size_t) e]) gone[(size_t) (p / K)] += hw[(size_t) p];
             lost += s;
             weight_lost += one[(size_t) e], fourth_lost += four[(size_t) e];
-            ++left;
+            ++(ram ? left_ram : left);
             for (int32_t p : by[(size_t) e]) map_h[(size_t) p] = -1;
             by[(size_t) e].clear();
         }
         used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return by[(size_t) e].empty(); }), used.end());
         if (il % 10 == 0)
-            basalt::log::info("basalt deepseek41", "lab prompt skip: layer %d, %d tokens: %d of %zu experts from the file left out, %.2f%% of the weight, %.2f%% of its fourth powers", il, T,
-                              left, file.size(), 100.0 * weight_lost / weight, 100.0 * fourth_lost / fourth);
+            basalt::log::info("basalt deepseek41", "lab prompt skip: layer %d, %d tokens: %d of %d experts from the file left out, %d of RAM's, %.2f%% of the weight, %.2f%% of its fourth powers", il, T,
+                              left, of_file, left_ram, 100.0 * weight_lost / weight, 100.0 * fourth_lost / fourth);
     }
     Share share;
     if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;

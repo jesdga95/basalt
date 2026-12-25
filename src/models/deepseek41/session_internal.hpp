@@ -243,6 +243,7 @@ public:
     }
     model::Result prefill_group(model::ModelSession* const* ss, const model::PrefillRequest* rq, int n) override;
     void prefill_soon(const int32_t* ids, int64_t from, int64_t to) override;
+    void turn_begins() override { reply_from_ = -1; }   // its first tokens wait for their experts again (LAB_WAIT_START)
     int prompt_fold_window() const override { return prefill_groups() ? max_window() : 1; }
     bool prompt_fold_with_company() const override { return true; }
 

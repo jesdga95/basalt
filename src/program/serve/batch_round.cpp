@@ -423,6 +423,44 @@ bool Runtime::batch_round() {
     // read once. While others write it waits for company, LAB_GROUP_WAIT ms at most: alone it would stand in their way nearly as long as together. The shortest texts go first; a pass
     // takes the rows of a prompt chunk while others write, and a text that is longer goes on after some rounds.
     std::vector<uint8_t> waits(bs.size(), 0);   // no window takes these slots
+    // lab: LAB_TURNS=N: of several chats one at a time reads its text and writes, for N tokens of its reply (half of it while another waits for its first) or until it ends, then the one that has waited longest; all keep their places in the
+    // cards' memory. Where the experts do not fit into memory they follow one chat's subject; four at once pushed each other's out (turbo's text broke, the exact mode crawled at 2 tokens a second each).
+    static const int turns = [] { const char* v = std::getenv("LAB_TURNS"); return v != nullptr ? std::atoi(v) : 0; }();
+    if (turns > 0) {
+        struct Line {
+            Clock::time_point since{}, t0{};   // when it began to wait; its request
+        };
+        static std::vector<Line> line;
+        static int turn = -1;
+        static int64_t turn_from = 0;
+        line.resize(bs.size());
+        const auto runs = [&](int b) { return b >= 0 && b < (int) bs.size() && bs[(size_t) b].active && !bs[(size_t) b].stop; };
+        const Clock::time_point now = Clock::now();
+        for (int b = 0; b < (int) bs.size(); ++b) {
+            if (!runs(b)) line[(size_t) b] = {};
+            else if (line[(size_t) b].t0 != bs[(size_t) b].t0) {   // a new request: it goes to the end of the line
+                line[(size_t) b] = {now, bs[(size_t) b].t0};
+                if (b == turn) turn = -1;
+            }
+        }
+        bool others = false, first = false;   // others wait; one of them for its first token: a turn is half as long then
+        for (int b = 0; b < (int) bs.size(); ++b)
+            if (b != turn && runs(b)) others = true, first = first || bs[(size_t) b].produced == 0;
+        if (!runs(turn) || (others && bs[(size_t) turn].produced - turn_from >= (first ? turns / 2 : turns))) {
+            const int was = turn;
+            int next = -1;
+            for (int b = 0; b < (int) bs.size(); ++b)
+                if (runs(b) && b != was && (next < 0 || line[(size_t) b].since < line[(size_t) next].since)) next = b;
+            if (runs(was)) line[(size_t) was].since = now;
+            turn = next;
+            if (turn >= 0) {
+                turn_from = bs[(size_t) turn].produced;
+                if (turn_from > 0) slot_session(turn).turn_begins();
+            }
+        }
+        for (int b = 0; b < (int) bs.size(); ++b)
+            if (b != turn && runs(b)) waits[(size_t) b] = 1, bs[(size_t) b].gap_armed = false;
+    }
     const auto unread = [](const BSlot& sl) {   // up to its turn checkpoint, else up to its last token
         const int64_t all = (int64_t) sl.pend.size();
         return sl.pend_check > sl.p ? std::min(all, sl.pend_check - sl.p) : all;
@@ -483,7 +521,7 @@ bool Runtime::batch_round() {
         double longest = 0.0, youngest = 1e9;
         for (int b = 0; b < (int) bs.size(); ++b) {
             BSlot& sl = bs[(size_t) b];
-            if (!sl.active) continue;
+            if (!sl.active || waits[(size_t) b]) continue;
             if (sl.stop || !slot_session(b).prefill_groups() || unread(sl) <= slot_session(b).max_window()) {
                 ++writing;
                 continue;
@@ -495,7 +533,7 @@ bool Runtime::batch_round() {
         }
         // chats that start together arrive some milliseconds apart: a pass takes seconds, so it begins only when nobody new has come for LAB_GROUP_GATHER ms
         static const double gather_ms = [] { const char* v = std::getenv("LAB_GROUP_GATHER"); return v != nullptr ? std::atof(v) : 8.0; }();
-        if (!rd.empty() && writing == 0 && rd.size() < bs.size() && youngest < gather_ms && longest < 6 * gather_ms) {
+        if (turns <= 0 && !rd.empty() && writing == 0 && rd.size() < bs.size() && youngest < gather_ms && longest < 6 * gather_ms) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             return true;
         }

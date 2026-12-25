@@ -118,7 +118,7 @@ public:
     bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;
     void lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0, bool more = false) override;
-    bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
+    bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err, const float* w = nullptr) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
@@ -256,6 +256,9 @@ private:
     }
     bool votes_there() const;
     std::vector<float> many_hw_;      // the layer's weights on the host, when the part that leaves out light experts has read them
+    float* h_w_ = nullptr;            // lab: the same as they come with the routing (pinned), so that the host need not wait for what the card computes behind it
+    bool w_staged_ = false;
+    std::vector<std::vector<int32_t>> by_;   // each expert's pairs of the layer; kept from layer to layer for its memory
     cudaStream_t back_ = nullptr;     // lab: LAB_COLDEST: the copies from the card to RAM: the bus carries both directions at once
     cudaEvent_t sum_done_ = nullptr;   // lab: LAB_EARLY_UP: the layer's sum has read the map and the rows
     double link_rate() const;          // bytes a second over the card's bus, asked for once: it opens the driver's library

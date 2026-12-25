@@ -306,6 +306,9 @@ public:
 
     void open_split_shares(int total_tokens, bool allow_skip = true) override {
         if (nc_ < 2 || dev_[0] == dev_[1] || total_tokens < kMinSplitShareTokens) return;
+        // lab: LAB_SHARE=0: the cards do not help each other in a prompt. They did where some 200 MiB happened to be free; the processor's part (LAB_CPU_MANY) does as much for the slow link, and asking the driver for the cards' rates took 25 ms a prompt
+        static const bool lab_off = [] { const char* v = std::getenv("LAB_SHARE"); return v != nullptr && v[0] == '0'; }();
+        if (lab_off) return;
         if (split_share_[0] || split_share_[1] || split_stq_[0] || split_stq_[1]) {
             if (!split_share_skip_ || allow_skip) return;
             close_split_shares();
@@ -987,7 +990,7 @@ private:
                     route_rows(*m_.tensor(il, "ffn_gate_inp.weight"), nx, bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
                 if (cd.ffn) {
-                    if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
+                    if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err, cd.rw)) return fail(err);
                     if (Tf >= 256 && n % 32 == 0 && il + 1 < n_run && m_.card_of(il + 1) == card && !embd) cd.ffn->votes(il + 1, Tf, nx, cd.rlogits, cd.gate32, st);   // lab
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
