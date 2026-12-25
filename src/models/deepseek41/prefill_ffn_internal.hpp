@@ -64,7 +64,8 @@ struct CpuRows {
 
     void add(const Geometry& g, const PromptHost& host, const uint8_t* blob, const std::vector<int32_t>& pairs,
              std::vector<int32_t>& tok_row);
-    void run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt, kernels::cpu::ExpertPool& pool);
+    void run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt, kernels::cpu::ExpertPool& pool,
+             bool parallel_quant = false);
 };
 
 struct alignas(32) StqFusedPlan {
@@ -131,6 +132,7 @@ private:
 
     struct Share {
         CpuRows cpu;
+        bool cpu_err = false;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
@@ -179,6 +181,8 @@ private:
     void prepare_peer(int il);
     int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                    int tokens = 0, bool use_lead = false) const;
+    bool ensure_cpu_rates(int il, prefillp::CpuPrefillRates& out);
+    bool wait_cpu_rows(std::string& err);
     bool plan_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                     std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err,
                     void* input_ready_event = nullptr);
@@ -272,6 +276,8 @@ private:
     float *gu_ = nullptr, *rows_ = nullptr;
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
+    cudaEvent_t cpu_hrows_done_ev_ = nullptr;
+    bool cpu_hrows_pending_ = false;
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
     basalt::prefill::mmq::Context ctx_;
     bool has_stq_ = false, all_stq_ = false;
