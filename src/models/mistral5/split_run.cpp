@@ -780,21 +780,34 @@ bool SplitShared::copy_host_async(SplitHop& hop, float* dst, int dst_dev, const 
                                  std::string& err) {
     AsyncHostBounceObserver& observer = async_host_bounce_observer_for_test();
     observer.slices_run = 0;
+    ++observer.calls;
+    // Every cudaStreamSynchronize in this function goes through this wrapper, so the
+    // observer sees actual sync calls (slice-loop vs drain), as in the transport prototype.
+    const auto observed_sync = [&](cudaStream_t stream, int dev, bool drain) -> cudaError_t {
+        if (dev >= 0) {
+            const core::OnDevice on(dev);
+            observer.record_stream_sync(drain);
+            return cudaStreamSynchronize(stream);
+        }
+        observer.record_stream_sync(drain);
+        return cudaStreamSynchronize(stream);
+    };
     const auto drain = [&]() {
+        // Drain both streams unconditionally, even when err is already set (the normal
+        // state after fail()): a skipped drain would leave enqueued work in flight.
+        // Use the returned cudaError_t, not a later cudaGetLastError(), and preserve
+        // the first error if a drain sync also fails.
+        cudaError_t first = cudaSuccess;
         if (src_stream) {
-            const core::OnDevice on(src_dev);
-            observer.record_stream_sync(true);
-            if (cudaStreamSynchronize(src_stream) != cudaSuccess && err.empty())
-                err = "the split prompt's async host staging drain failed: " +
-                      std::string(cudaGetErrorString(cudaGetLastError()));
+            const cudaError_t e = observed_sync(src_stream, src_dev, true);
+            if (e != cudaSuccess && first == cudaSuccess) first = e;
         }
         if (dst_stream) {
-            const core::OnDevice on(dst_dev);
-            observer.record_stream_sync(true);
-            if (cudaStreamSynchronize(dst_stream) != cudaSuccess && err.empty())
-                err = "the split prompt's async host staging drain failed: " +
-                      std::string(cudaGetErrorString(cudaGetLastError()));
+            const cudaError_t e = observed_sync(dst_stream, dst_dev, true);
+            if (e != cudaSuccess && first == cudaSuccess) first = e;
         }
+        if (first != cudaSuccess && err.empty())
+            err = "the split prompt's async host staging drain failed: " + std::string(cudaGetErrorString(first));
     };
     const auto fail = [&](const std::string& msg) {
         if (err.empty()) err = msg;
@@ -803,20 +816,17 @@ bool SplitShared::copy_host_async(SplitHop& hop, float* dst, int dst_dev, const 
     };
     if (!src || !dst || !src_stream || !dst_stream || src_dev < 0 || dst_dev < 0 || rows <= 0 || slice <= 0 ||
         n_embd_ <= 0 || hop.transport != SplitHopTransport::kAsyncMapped || hop.bytes == 0) {
-        if (err.empty()) err = "the split prompt's async host staging has invalid arguments";
-        return false;
+        return fail("the split prompt's async host staging has invalid arguments");
     }
     for (int i = 0; i < 2; ++i) {
         if (!hop.pinned[i] || !hop.dst_dev[i] || !hop.ready[i] || !hop.consumed[i]) {
-            if (err.empty()) err = "the split prompt's async host staging hop is not allocated";
-            return false;
+            return fail("the split prompt's async host staging hop is not allocated");
         }
     }
     const int64_t per_row = (int64_t) kStreams * (int64_t) n_embd_;
     const int max_take = std::min(slice, rows);
     if ((uint64_t) max_take * (uint64_t) per_row * sizeof(float) > hop.bytes) {
-        if (err.empty()) err = "the split prompt's async host staging slice exceeds the hop allocation";
-        return false;
+        return fail("the split prompt's async host staging slice exceeds the hop allocation");
     }
     const int slices = split_async_slice_count(rows, slice);
     int slot = hop.slot & 1;
@@ -865,6 +875,7 @@ bool SplitShared::copy_host_async(SplitHop& hop, float* dst, int dst_dev, const 
         slot = (slot + 1) & 1;
         hop.slot = slot;
         observer.slices_run = index + 1;
+        ++observer.total_slices;
     }
     return true;
 }

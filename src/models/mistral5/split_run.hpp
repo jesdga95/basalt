@@ -48,13 +48,19 @@ constexpr int kSplitAsyncSliceRows = 16;
 int split_async_slice_count(int rows, int slice);
 /// Rows taken by the slice starting at `offset` (the last slice may be shorter); 0 for invalid inputs.
 int split_async_slice_take(int rows, int offset, int slice);
-/// Test-only observer for SplitShared::copy_host_async: counts only the cudaStreamSynchronize calls
-/// made by that function itself (its drain path on error), never the caller's own drains.
+/// Test-only observer for SplitShared::copy_host_async: every cudaStreamSynchronize the function
+/// makes goes through its observed wrapper, so a direct call added to the slice loop (or anywhere
+/// else in the function) that bypasses the wrapper is the only way to hide a sync; the wrapper
+/// records slice-loop syncs separately from drain syncs. `calls`/`total_slices` accumulate
+/// across calls so a full-model run can prove the function actually ran, not just that it
+/// returned true.
 struct AsyncHostBounceObserver {
     int total_stream_syncs = 0;
     int slice_loop_stream_syncs = 0;
     int drain_stream_syncs = 0;
     int slices_run = 0;
+    int calls = 0;
+    int total_slices = 0;
     void record_stream_sync(bool drain) {
         ++total_stream_syncs;
         if (drain) ++drain_stream_syncs; else ++slice_loop_stream_syncs;
@@ -128,8 +134,10 @@ struct SplitShared {
     /// through hop's two pinned/dst_dev slots: D2H into pinned[slot], ready[slot] on src_stream,
     /// dst_stream waits on ready, H2D into dst_dev[slot] then D2D into dst, consumed[slot] on
     /// dst_stream. Before reusing a slot, src_stream waits on its prior consumed event. No
-    /// cudaStreamSynchronize in the slice loop; on error both streams are drained and the first
-    /// error is preserved. Requires a kAsyncMapped hop allocated for at least one slice.
+    /// cudaStreamSynchronize in the slice loop (all syncs go through the observed wrapper);
+    /// on any error both streams are drained unconditionally, using the returned cudaError_t,
+    /// and the first error is preserved even if a drain sync also fails. Requires a
+    /// kAsyncMapped hop allocated for at least one slice.
     bool copy_host_async(SplitHop& hop, float* dst, int dst_dev, const float* src, int src_dev,
                          cudaStream_t src_stream, int rows, int slice, cudaStream_t dst_stream,
                          std::string& err);

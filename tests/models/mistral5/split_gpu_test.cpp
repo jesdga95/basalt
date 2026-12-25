@@ -1183,7 +1183,8 @@ void check_copy_host_async_case(const std::vector<int>& devs, int rows, int slic
     check(obs.slice_loop_stream_syncs == 0, tag + " makes no cudaStreamSynchronize calls in the slice loop");
     check(expect_ok ? obs.total_stream_syncs == 0 : obs.drain_stream_syncs == 2 && obs.total_stream_syncs == 2,
           tag + (expect_ok ? " makes no host synchronizations on success" : " drains both streams on error"));
-    check(obs.slices_run == (expect_ok ? models::mistral5::split_async_slice_count(rows, slice) : fail_slice),
+    check(obs.slices_run == (expect_ok ? models::mistral5::split_async_slice_count(rows, slice) : fail_slice) &&
+          obs.calls == 1 && obs.total_slices == (expect_ok ? models::mistral5::split_async_slice_count(rows, slice) : fail_slice),
           tag + " reports the slices it completed");
     if (expect_ok) {
         std::vector<float> h_got(total_elems, 0.0f);
@@ -1229,25 +1230,169 @@ void check_copy_host_async_case(const std::vector<int>& devs, int rows, int slic
     }
     (void) cudaGetLastError();
 }
+// Every failing branch of copy_host_async must drain both streams and preserve the
+// first error, even when err was already set before the call.
+void check_copy_host_async_error_drains(const std::vector<int>& devs) {
+    const int src_dev = devs[0], dst_dev = devs[1];
+    constexpr int kEmbd = 5120;
+    constexpr int rows = 32, slice = 16;
+    const int64_t per_row = (int64_t) models::mistral5::kStreams * kEmbd;
+    const size_t total_elems = (size_t) rows * (size_t) per_row;
+    const size_t total_bytes = total_elems * sizeof(float);
+    const uint64_t hop_bytes = models::mistral5::split_handoff_streams_bytes(rows, kEmbd);
+    models::mistral5::SplitShared sp;
+    sp.n_embd_ = kEmbd;
+    models::mistral5::SplitHop hop;
+    hop.transport = models::mistral5::SplitHopTransport::kAsyncMapped;
+    hop.bytes = hop_bytes;
+    hop.slot = 0;
+    cudaStream_t src_stream = nullptr, dst_stream = nullptr;
+    float* d_src = nullptr;
+    float* d_dst = nullptr;
+    bool alloc_ok = true;
+    {
+        const core::OnDevice on(src_dev);
+        alloc_ok = alloc_ok && cudaStreamCreateWithFlags(&src_stream, cudaStreamNonBlocking) == cudaSuccess;
+        alloc_ok = alloc_ok && cudaMalloc(&d_src, total_bytes) == cudaSuccess;
+        for (int i = 0; i < 2 && alloc_ok; ++i) {
+            alloc_ok = alloc_ok && cudaEventCreateWithFlags(&hop.ready[i], cudaEventDisableTiming) == cudaSuccess;
+            alloc_ok = alloc_ok && cudaHostAlloc((void**) &hop.pinned[i], (size_t) hop_bytes,
+                                                cudaHostAllocPortable) == cudaSuccess;
+        }
+    }
+    {
+        const core::OnDevice on(dst_dev);
+        alloc_ok = alloc_ok && cudaStreamCreateWithFlags(&dst_stream, cudaStreamNonBlocking) == cudaSuccess;
+        alloc_ok = alloc_ok && cudaMalloc(&d_dst, total_bytes) == cudaSuccess;
+        for (int i = 0; i < 2 && alloc_ok; ++i) {
+            alloc_ok = alloc_ok && cudaEventCreateWithFlags(&hop.consumed[i], cudaEventDisableTiming) == cudaSuccess;
+            alloc_ok = alloc_ok && cudaMalloc(&hop.dst_dev[i], (size_t) hop_bytes) == cudaSuccess;
+        }
+    }
+    check(alloc_ok && src_stream && dst_stream && d_src && d_dst,
+          "copy_host_async error-drain cases allocate streams, buffers and hop slots");
+    const auto reset_obs = [&]() {
+        models::mistral5::async_host_bounce_observer_for_test() = models::mistral5::AsyncHostBounceObserver{};
+        models::mistral5::async_host_bounce_fail_slice_for_test() = -1;
+    };
+    const auto expect_drain = [&](const std::string& tag, const std::string& err) {
+        const auto obs = models::mistral5::async_host_bounce_observer_for_test();
+        check(obs.calls == 1 && obs.drain_stream_syncs == 2 && obs.total_stream_syncs == 2 &&
+              obs.slice_loop_stream_syncs == 0 && obs.total_slices == 0,
+              tag + " drains both streams on error");
+        (void) err;
+    };
+    if (!alloc_ok || !src_stream || !dst_stream || !d_src || !d_dst) {
+        goto cleanup;
+    }
+    {
+        const core::OnDevice on(src_dev);
+        check(cudaMemsetAsync(d_src, 0x3c, total_bytes, src_stream) == cudaSuccess &&
+              cudaStreamSynchronize(src_stream) == cudaSuccess,
+              "copy_host_async error-drain cases upload their source pattern");
+    }
+    // Unallocated hop: pinned[0] missing.
+    {
+        float* saved = hop.pinned[0];
+        hop.pinned[0] = nullptr;
+        reset_obs();
+        std::string err;
+        const bool ok = sp.copy_host_async(hop, d_dst, dst_dev, d_src, src_dev, src_stream, rows, slice, dst_stream, err);
+        hop.pinned[0] = saved;
+        check(!ok && err.find("not allocated") != std::string::npos,
+              "copy_host_async unallocated hop fails");
+        expect_drain("copy_host_async unallocated hop", err);
+    }
+    // Oversized slice: hop.bytes covers only 8 rows, slice is 16.
+    {
+        const uint64_t saved = hop.bytes;
+        hop.bytes = models::mistral5::split_handoff_streams_bytes(8, kEmbd);
+        reset_obs();
+        std::string err;
+        const bool ok = sp.copy_host_async(hop, d_dst, dst_dev, d_src, src_dev, src_stream, rows, slice, dst_stream, err);
+        hop.bytes = saved;
+        check(!ok && err.find("exceeds") != std::string::npos,
+              "copy_host_async oversized slice fails");
+        expect_drain("copy_host_async oversized slice", err);
+    }
+    // Invalid arguments with err preset: drain still runs, preset error preserved.
+    {
+        reset_obs();
+        std::string err = "preset first error";
+        const bool ok = sp.copy_host_async(hop, nullptr, dst_dev, d_src, src_dev, src_stream, rows, slice, dst_stream, err);
+        check(!ok && err == "preset first error", "copy_host_async invalid arguments preserve a preset error");
+        expect_drain("copy_host_async invalid arguments", err);
+    }
+    // Injected failure with err preset: drain still runs, preset error preserved.
+    {
+        reset_obs();
+        models::mistral5::async_host_bounce_fail_slice_for_test() = 0;
+        std::string err = "preset first error";
+        const bool ok = sp.copy_host_async(hop, d_dst, dst_dev, d_src, src_dev, src_stream, rows, slice, dst_stream, err);
+        models::mistral5::async_host_bounce_fail_slice_for_test() = -1;
+        check(!ok && err == "preset first error", "copy_host_async injected failure preserves a preset error");
+        expect_drain("copy_host_async injected failure with preset error", err);
+    }
+cleanup:
+    {
+        const core::OnDevice on(src_dev);
+        if (src_stream) cudaStreamDestroy(src_stream);
+        if (d_src) cudaFree(d_src);
+        for (int i = 0; i < 2; ++i) {
+            if (hop.ready[i]) cudaEventDestroy(hop.ready[i]);
+            if (hop.pinned[i]) cudaFreeHost(hop.pinned[i]);
+        }
+    }
+    {
+        const core::OnDevice on(dst_dev);
+        if (dst_stream) cudaStreamDestroy(dst_stream);
+        if (d_dst) cudaFree(d_dst);
+        for (int i = 0; i < 2; ++i) {
+            if (hop.consumed[i]) cudaEventDestroy(hop.consumed[i]);
+            if (hop.dst_dev[i]) cudaFree(hop.dst_dev[i]);
+        }
+    }
+    (void) cudaGetLastError();
+}
 
 void test_split_async_host_bounce_events(const model::ModelAdapter& a, const std::string& pack,
                                          const std::vector<int>& devs, const Out& ref) {
     // 352-row prompt through the real split prefill, forced to async hops on both cards:
-    // prefill_step_split now stages each hop with copy_host_async.
+    // prefill_step_split now stages each hop with copy_host_async. Prove the runtime
+    // predicate held and copy_host_async actually ran (not a silent legacy fallback):
+    // run() prefills two sessions, each staging both hops once (351 rows = 22 slices).
     {
         HopOverrideGuard guard({models::mistral5::SplitHopTransport::kAsyncMapped,
                                 models::mistral5::SplitHopTransport::kAsyncMapped});
+        models::mistral5::async_host_bounce_observer_for_test() = models::mistral5::AsyncHostBounceObserver{};
+        models::mistral5::async_host_bounce_fail_slice_for_test() = -1;
         Setup su;
         su.cards = 2;
         su.cut = 2;
         su.mtp = true;
         su.prompt = 352;
-        compare(ref, run(a, pack, su, devs), "async host bounce 352-row prompt, forced async/async");
+        bool inspected = false, uses_async = false;
+        const auto inspect = [&](const models::mistral5::Mistral5Model* mm) {
+            if (!mm || !mm->split_shared()) return;
+            const auto* sp = mm->split_shared();
+            inspected = true;
+            uses_async = sp->prompt_hop_transport(0) == models::mistral5::SplitHopTransport::kAsyncMapped &&
+                         sp->prompt_hop_transport(1) == models::mistral5::SplitHopTransport::kAsyncMapped &&
+                         sp->prompt_hop_uses_async_staging(0, 351) && sp->prompt_hop_uses_async_staging(1, 351);
+        };
+        compare(ref, run(a, pack, su, devs, inspect), "async host bounce 352-row prompt, forced async/async");
+        check(inspected && uses_async,
+              "async host bounce 352-row prompt uses async staging for both prompt hops");
+        const auto obs = models::mistral5::async_host_bounce_observer_for_test();
+        check(obs.calls == 4 && obs.total_slices == 4 * 22 && obs.total_stream_syncs == 0 &&
+              obs.slice_loop_stream_syncs == 0,
+              "async host bounce 352-row prompt actually ran copy_host_async for both hops of both sessions");
     }
     // Raw sliced staging: 352 rows is 22 slices of 16 rows, not 256; 4096 rows is the 256-slice case.
     check_copy_host_async_case(devs, 352, 16, true, -1, "copy_host_async 352 rows, 16-row slices");
     check_copy_host_async_case(devs, 4096, 16, true, -1, "copy_host_async 4096 rows, 16-row slices (256 slices)");
     check_copy_host_async_case(devs, 352, 16, false, 3, "copy_host_async injected failure on slice 3");
+    check_copy_host_async_error_drains(devs);
 }
 }  // namespace
 

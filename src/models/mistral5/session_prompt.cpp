@@ -226,7 +226,9 @@ bool Session::prefill_step_split(const int32_t* tokens, const float* embeds, int
     }
     RestorePrompt restore{prompt_, &m_.prompt(0)};
     const auto fail = [&](const std::string& msg) {
-        err = msg;
+        // Preserve the first error (e.g. from copy_host_async, which already drained
+        // its streams); end_all and the TickDrain destructor then drain the rest.
+        if (err.empty()) err = msg;
         std::string ignored;
         end_all(&ignored);
         return false;
@@ -249,26 +251,29 @@ bool Session::prefill_step_split(const int32_t* tokens, const float* embeds, int
                 };
                 bool ok = true;
                 int prev = 0;
-                const bool had_prev = cudaGetDevice(&prev) == cudaSuccess;
+                const cudaError_t prev_e = cudaGetDevice(&prev);
+                const bool had_prev = prev_e == cudaSuccess;
                 if (!had_prev) {
                     ok = false;
-                    record(cudaGetLastError());
+                    record(prev_e);
                 }
                 for (const Entry& e : streams) {
                     if (!e.stream) continue;
-                    if (cudaSetDevice(e.device) != cudaSuccess) {
+                    if (const cudaError_t set_e = cudaSetDevice(e.device); set_e != cudaSuccess) {
                         ok = false;
-                        record(cudaGetLastError());
+                        record(set_e);
                         continue;
                     }
-                    if (cudaStreamSynchronize(e.stream) != cudaSuccess) {
+                    if (const cudaError_t sync_e = cudaStreamSynchronize(e.stream); sync_e != cudaSuccess) {
                         ok = false;
-                        record(cudaGetLastError());
+                        record(sync_e);
                     }
                 }
-                if (had_prev && cudaSetDevice(prev) != cudaSuccess) {
-                    ok = false;
-                    record(cudaGetLastError());
+                if (had_prev) {
+                    if (const cudaError_t set_e = cudaSetDevice(prev); set_e != cudaSuccess) {
+                        ok = false;
+                        record(set_e);
+                    }
                 }
                 if (ok) done = true;
                 return ok;
