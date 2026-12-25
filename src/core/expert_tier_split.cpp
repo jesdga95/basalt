@@ -269,7 +269,9 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             total_want = demand[c] > UINT64_MAX - total_want ? UINT64_MAX : total_want + demand[c];
         }
         // A resident budget caps the RAM tier, but need not leave enough room for the cache.
-        if (!any_diag_ram && (!any_unified || !ram_given)) {
+        // lab: LAB_LAND: every read of an expert goes around the file cache, so beside a budget nothing is kept for it.
+        const bool uncached = ram_given && std::getenv("LAB_LAND") != nullptr;
+        if (!any_diag_ram && (!any_unified || !ram_given) && !uncached) {
             const uint64_t ram_avail = ram_avail_host(usable);
             const uint64_t keep = core::pinned_cache_keep(
                 core::file_cache_keep(ram_avail, ram_avail_host(usable_phys), plan_extra, true, total_want, cache),
