@@ -66,14 +66,13 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
 // 4 stages, skipping rows_kernel); above that, rows_kernel packs f16 rows first. Discrete GPUs use full-K bulk CTA copies
 // (16 + 16 rows by 8 entries, 1 stage) up to kBulkGateUp pairs, 32 + 32 rows by 16 entries (KS=512, 2 stages, 4 producer
 // warps) up to kMidGateUp pairs, and 64 + 64 rows by 32 entries (2 stages, 4 producer warps) above. Compact integrated
-// GPUs keep the single-producer shapes: full-K bulk copies below kCompactGateUp pairs, 32 + 32 by 16 (KS=512, 2 stages)
-// up to kMidGateUp pairs, and 64 + 64 by 16 (3 stages) above.
+// GPUs keep full-K bulk copies throughout: 16 + 16 rows by 8 entries below kCompactGateUp pairs, and 32 + 32 rows by 32
+// entries with direct activation loads from there.
 using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4, true, 256, 4>;
 using GateUpSmallBulk = xt::TmaCfg<kHidden, 2, 8, 1, false, kHidden, 1>;
 using GateUpMid = xt::TmaCfg<kHidden, 4, 16, 2, false, 512, 4>;
 using GateUp = xt::TmaCfg<kHidden, 8, 32, 2, false, 256, 4>;
-using GateUpMidCompact = xt::TmaCfg<kHidden, 4, 16, 2, false, 512>;
-using GateUpCompact = xt::TmaCfg<kHidden, 8, 16, 3>;
+using GateUpWideCompact = xt::TmaCfg<kHidden, 4, 32, 1, false, kHidden, 1, true>;
 constexpr int kSmallGateUp = 8;
 constexpr int kBulkGateUp = 8;
 constexpr int kCompactGateUp = 256;
@@ -81,19 +80,19 @@ constexpr int kMidGateUp = 1024;
 
 // Down (ff == 512): discrete GPUs stream full-K weight slices via persistent bulk CTA copies with evict-first L2 hint over
 // 2 stages, scaling from 64 rows by 8 entries (up to kSmallDown pairs, keeping wide SM counts filled) to 128 rows by 8
-// entries (up to kMidDown pairs) and 64 rows by 16 entries above. Compact integrated GPUs use 32 rows by 8 entries
-// (full-K bulk) below kCompactDown pairs and 128 rows by 16 entries from there. Tensor-parallel ff == 256 uses Down256
-// below kWideDown pairs and DownWide256 from there.
+// entries (up to kMidDown pairs) and 64 rows by 16 entries above. Compact integrated GPUs keep full-K bulk copies over 2
+// stages throughout: 32 rows by 8 entries below kCompactDown pairs and 64 rows by 16 entries with direct activation loads
+// from there. Tensor-parallel ff == 256 uses Down256 below kWideDown pairs and DownWide256 from there.
 using DownBulk = xt::TmaCfg<kFf, 2, 8, 2, false, kFf, 1>;
 using DownBulk64 = xt::TmaCfg<kFf, 4, 8, 2, false, kFf, 1>;
 using DownBulk128 = xt::TmaCfg<kFf, 8, 8, 2, false, kFf, 1>;
 using DownBulk64T16 = xt::TmaCfg<kFf, 4, 16, 2, false, kFf, 1>;
-using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
+using DownWideCompact = xt::TmaCfg<kFf, 4, 16, 2, false, kFf, 1, true>;
 using Down256 = xt::TmaCfg<256, 4, 8, 2, false, 256, 1>;
 using DownWide256 = xt::TmaCfg<256, 8, 16, 2>;
 constexpr int kSmallDown = 16;
 constexpr int kMidDown = 1024;
-constexpr int kCompactDown = 1024;
+constexpr int kCompactDown = 256;
 constexpr int kWideDown = 1024;
 // Integrated GPUs up to this SM count keep the narrower compact tile schedule.
 constexpr int kCompactSmMax = 64;
@@ -313,8 +312,7 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     if (compact_sm()) {
         launch_rows_f16(x, rows, xh, s);
         if (p.pairs < kCompactGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
-        else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMidCompact>(e, p, xh, h, s);
-        else gate_up_one<GateUpCompact>(e, p, xh, h, s);
+        else gate_up_one<GateUpWideCompact>(e, p, xh, h, s);
     } else if (p.pairs <= kSmallGateUp) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
@@ -350,7 +348,7 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         else down_one<256, DownWide256>(e, p, h, y, s);
     } else if (compact_sm()) {
         if (p.pairs < kCompactDown) down_one<kFf, DownBulk>(e, p, h, y, s);
-        else down_one<kFf, DownWide>(e, p, h, y, s);
+        else down_one<kFf, DownWideCompact>(e, p, h, y, s);
     } else if (p.pairs <= kSmallDown) {
         down_one<kFf, DownBulk64>(e, p, h, y, s);
     } else if (p.pairs <= kMidDown) {
