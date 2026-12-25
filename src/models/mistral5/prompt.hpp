@@ -139,6 +139,22 @@ public:
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
+    void set_kv_pass(int64_t end_pos) {
+        kv_pass_end_ = end_pos;
+        kv_pass_layer_ = -1;
+        kv_pass_staged_ = 0;
+    }
+    void set_kv_chunk(int64_t end_pos) { kv_chunk_end_ = end_pos; }
+    int64_t kv_pass_end() const { return kv_pass_end_; }
+    int64_t kv_chunk_end() const { return kv_chunk_end_; }
+
+    /// Begin staging `[0, chunk_rows)` of a contiguous host-VMM KV layer asynchronously on `kv_copy_` after `st`
+    /// finishes writing new rows; across chunks of one layer's pass, extends `[kv_pass_staged_, chunk_rows)` into a
+    /// `pass_rows`-sized buffer. Returns null if VRAM cannot spare `pass_rows` above `free_floor()`.
+    uint8_t* stage_kv_begin(int layer, const uint8_t* src, int64_t chunk_rows, int64_t pass_rows, size_t row_bytes,
+                            cudaStream_t st);
+    /// Wait on `st` for any copy launched by the matching `stage_kv_begin()` call before reading staged KV.
+    void stage_kv_wait(cudaStream_t st);
 
 private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
@@ -176,6 +192,13 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
+    cudaStream_t kv_copy_ = nullptr;
+    cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
+    uint8_t* kv_stage_ = nullptr;
+    size_t kv_stage_cap_ = 0;
+    int64_t kv_pass_end_ = 0, kv_chunk_end_ = 0, kv_pass_staged_ = 0;
+    int kv_pass_layer_ = -1;
+    bool kv_copy_pending_ = false;
     struct Staged {
         int k;
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
