@@ -420,6 +420,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 
     // Keep token_embd in mapped pinned host RAM on single-card loads whose weights + workspace + one conversation exceed free VRAM.
     bool map_embd_host = false, defer_embd = false;
+    std::optional<uint64_t> host_pinnable;
     if (!cut_.split() && !pack_.mx8) {
         size_t free_b0 = 0, total_b0 = 0;
         const cudaError_t mem_err = basalt::core::gpu_mem_info(&free_b0, &total_b0);
@@ -428,7 +429,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             basalt::log::warn("basalt museglimmer", "could not query free VRAM before placement (%s); keeping token_embd on device",
                               cudaGetErrorString(mem_err));
         }
-        const std::optional<uint64_t> host_pinnable = basalt::platform::known_pinnable_memory();
+        host_pinnable = platform::known_pinnable_memory();
         const SingleCardPlacement pl =
             kv_auto ? plan_auto_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense)
                     : plan_single_card_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense);
@@ -689,8 +690,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (defer_embd) {
         const TensorRef* t = pack_.find("token_embd.weight");
         if (t && embedding_spill_fits(t->bytes, one_conv, free_b)) {
-            const auto pins = platform::known_pinnable_memory();
-            map_embd_host = !pins || *pins >= t->bytes;
+            // A failed refresh cannot lift a known pin limit. If both readings failed, let the driver decide.
+            if (const auto pins = platform::known_pinnable_memory()) host_pinnable = pins;
+            map_embd_host = !host_pinnable || *host_pinnable >= t->bytes;
         }
         if (!load_embd(map_embd_host)) return fail(err);
         if (auto r = measure(); !r.ok()) return r;
