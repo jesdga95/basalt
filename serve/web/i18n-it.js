@@ -177,6 +177,8 @@ window.BASALT_LOCALES.it = {
   "models.kindDense": "Denso",
   "models.kindMoe": "MoE",
   "models.loading": "Caricamento dell'elenco dei modelli",
+  "models.localTitle": "Pacchetti locali",
+  "models.localHint": "Questi pacchetti non sono nell'elenco dei modelli, ma sono stati trovati su questa macchina; si caricano e scaricano con l'alias della configurazione.",
   "models.needKey": "Questo server richiede una chiave",
   "models.noConfig": "Questo server non è stato avviato da un file di configurazione",
   "models.noPack": "Nessun pack qui per ora",

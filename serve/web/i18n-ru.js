@@ -177,6 +177,8 @@ window.BASALT_LOCALES.ru = {
   "models.kindDense": "Плотная",
   "models.kindMoe": "MoE",
   "models.loading": "Загрузка списка моделей",
+  "models.localTitle": "Локальные пакеты",
+  "models.localHint": "Эти пакеты не входят в список моделей, но найдены на этом компьютере; они загружаются и выгружаются по псевдониму из конфигурации.",
   "models.needKey": "Этот сервер требует ключ",
   "models.noConfig": "Этот сервер запущен не из файла конфигурации",
   "models.noPack": "Пака здесь пока нет",

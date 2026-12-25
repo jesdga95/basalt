@@ -177,6 +177,8 @@ window.BASALT_LOCALES.en = {
   "models.kindDense": "Dense",
   "models.kindMoe": "MoE",
   "models.loading": "Loading the model list",
+  "models.localTitle": "Local packs",
+  "models.localHint": "These packs are not in the model list, but were found on this machine; they load and unload by the alias in the config.",
   "models.needKey": "This server asks for a key",
   "models.noConfig": "This server was not started from a config file",
   "models.noPack": "No pack here yet",

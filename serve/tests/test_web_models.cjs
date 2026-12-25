@@ -25,6 +25,7 @@ const EN = {
   "models.dirLabel": "Model folder", "models.dirEdit": "Change", "models.dirSave": "Save",
   "models.dirCancel": "Cancel", "models.dirReset": "Use default", "models.dirSaving": "Saving\u2026",
   "models.dirScanned": "Scanned {n} packs",
+  "models.localTitle": "Local packs", "models.localHint": "These packs are not in the model list, but were found on this machine",
   "ui.loaded": "Loaded", "ui.load": "Load", "ui.loading": "Loading", "ui.failed": "Failed", "ui.checking": "Checking",
   "ui.unload": "Unload", "models.serveFailed": "Could not change the loaded model: {why}",
 };
@@ -49,14 +50,19 @@ function catalog() {
         packs: [{ alias: "Delta-NVFP4", file: "Delta-NVFP4.basalt", size: 4 * 1024 ** 3, registered: true,
                   serve: { loaded: false, loading: false, asleep: false } }] },
     ],
+    local: [
+      { alias: "Swift-Qwen4-35B-A3B-MXFP8", file: "Swift-Qwen4-35B-A3B-MXFP8.basalt", size: 57 * 1024 ** 3, registered: true,
+        serve: { loaded: false, loading: false, asleep: false } },
+      { alias: null, file: "Orphan-Pack.basalt", size: 2 * 1024 ** 3, registered: false, serve: null },
+    ],
   };
 }
 
 function boot() {
-  const els = { grid: mkEl(), sum: mkEl(), foot: mkEl(), btn: mkEl(), dir: mkEl(), input: mkEl() };
+  const els = { grid: mkEl(), sum: mkEl(), foot: mkEl(), btn: mkEl(), dir: mkEl(), input: mkEl(), local: mkEl() };
   const doc = {
     querySelector: s => ({ "#mcat-grid": els.grid, "#mcat-sum": els.sum, "#mcat-foot": els.foot,
-      "#mcat-dir": els.dir })[s] || null,
+      "#mcat-dir": els.dir, "#mcat-local": els.local })[s] || null,
     getElementById: id => id === "mcat-refresh" ? els.btn : id === "mcat-dir-input" ? els.input : null,
   };
   const state = { calls: 0, timer: null, cleared: [], answer: { status: 200, body: catalog() },
@@ -128,6 +134,15 @@ async function main() {
     assert.equal((html.match(/class="mcard-body"/g) || []).length, 4, "the body sits under the header band");
     assert.equal((html.match(/class="mcell"/g) || []).length, 4 * 4 + 2, "each spec field is its own cell");
 
+    // the packs no documented model claims sit under the cards: alias, tag, load button, file and size
+    const local = els.local.innerHTML;
+    assert.ok(local.includes('class="mlocal"') && local.includes("Local packs"), local.slice(0, 300));
+    assert.ok(local.includes('class="mlocal-count">2<'), "the section counts its packs");
+    assert.ok(local.includes("Swift-Qwen4-35B-A3B-MXFP8") && local.includes("Swift-Qwen4-35B-A3B-MXFP8.basalt \u00b7 57.0 GiB"), local);
+    assert.ok(local.includes('data-act="load" data-serve="Swift-Qwen4-35B-A3B-MXFP8"'), "a configured local pack loads from its row");
+    assert.ok(local.includes("Orphan-Pack.basalt") && local.includes(">On disk<"), local);
+    assert.ok(!local.includes('data-serve="Orphan-Pack"'), "an unregistered local pack has no load button");
+
     // an opened card stays open across the redraws the poll makes, and folds again
     const toggle = (els.grid.listeners.toggle || [])[0];
     assert.ok(toggle, "the grid listens for the folds");
@@ -150,6 +165,17 @@ async function main() {
     console.log("models view: cards, packs, tags and the loaded mark pass");
   }
   
+  // no local packs: the section stays empty
+  {
+    const { els, state, view } = boot();
+    const c = catalog(); delete c.local;
+    state.answer = { status: 200, body: c };
+    view.start(); await tick();
+    assert.equal(els.local.innerHTML, "", "no local packs leaves the section empty");
+    view.stop();
+    console.log("models view: no local packs leaves the section empty");
+  }
+
   // Refresh asks again; a failed fetch draws the failure and a 401 says the server wants a key
   {
     const { els, state, view } = boot();

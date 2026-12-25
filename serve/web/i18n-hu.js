@@ -574,6 +574,8 @@ window.BASALT_LOCALES.hu = {
   "models.kindDense": "Dense",
   "models.kindMoe": "MoE",
   "models.loading": "A modelllista betöltése",
+  "models.localTitle": "Helyi csomagok",
+  "models.localHint": "Ezek a csomagok nincsenek a modelllistában, de megtalálhatók ezen a gépen; a konfigurációban lévő álnévvel töltődnek be és ürülnek ki.",
   "models.needKey": "Ez a szerver kulcsot kér",
   "models.noConfig": "Ez a szerver nem konfigurációs fájlból indult",
   "models.noPack": "Még nincs itt csomag",
