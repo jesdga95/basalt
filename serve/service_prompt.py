@@ -1,14 +1,15 @@
 """A request's prompt: rendering, thinking switches, encoding, images and video, fitting, and its progress lines."""
 from __future__ import annotations
 
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from serve.api.grammar import tool_grammar_enabled
 from serve.engine.errors import EngineStarting, ModelBusy
-from serve.frontend import (EFFORT_TIERS, ToolsWithDeferred, effort_kwargs, forced_call, images_of, mark_think_literals, media_of,
-                            unmark_think_literals)
+from serve.frontend import (EFFORT_TIERS, VIDEO_SAMPLING, ToolsWithDeferred, effort_kwargs, forced_call, images_of,
+                            mark_think_literals, media_of, unmark_think_literals)
 from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
 from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
@@ -257,8 +258,7 @@ class ServicePrompt:
         return bool(state) and state.startswith("on")
 
     def _check_videos(self, items) -> None:
-        """Refuse, before anything is read, a request whose videos cannot reach the prompt; the sampling a part asks
-        for must be in range."""
+        """Check video support, sources and per-part options before reading any media."""
         if self.vision is None:
             _refuse_images("this server was started without image input (--vision), so it cannot read videos")
         if not self.dialect.video_pad:
@@ -273,6 +273,10 @@ class ServicePrompt:
                 _refuse_images(f"a video's fps must be a number above 0 and at most 60, not {fps!r}")
             if frames is not None and (isinstance(frames, bool) or not isinstance(frames, int) or not 4 <= frames <= 768):
                 _refuse_images(f"a video's max_frames must be a whole number from 4 to 768, not {frames!r}")
+            offset = item.get("timestamp_offset")
+            if offset is not None and (isinstance(offset, bool) or not isinstance(offset, (int, float))
+                                       or not 0 <= offset <= sys.float_info.max):
+                _refuse_images("a video's timestamp_offset must be a finite nonnegative number of seconds")
 
     def _video_state_check(self) -> None:
         """Refuse the video when the encoder process reads none (no FFmpeg found); the reason is its own."""
@@ -370,7 +374,14 @@ class ServicePrompt:
             print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
                   f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
             # each video's marker becomes its groups' text before the prompt is tokenized
-            spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
+            if videos:
+                spliced = []
+                for item, result in zip(media, results):
+                    if item["type"] == "video":
+                        offset = item.get("timestamp_offset")
+                        # Cached group times stay relative to the clip.
+                        times = [t + offset for t in result.times] if offset else result.times
+                        spliced.append(self.dialect.video_text(times, result.rows))
         ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
         if images:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
@@ -618,7 +629,7 @@ class ServicePrompt:
                     self.embeddings.path, results = self.vision.encode(datas)
                 else:
                     jobs = [(item["type"], data, None if item["type"] == "image" else
-                             {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
+                             {"max_tokens": self.video_max_tokens, **{k: item[k] for k in VIDEO_SAMPLING if k in item}})
                             for item, data in zip(media, datas)]
                     self.embeddings.path, results = self.vision.encode_media(jobs)
                 ms = (time.monotonic() - started) * 1000

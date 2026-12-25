@@ -90,6 +90,8 @@ def _schemas() -> dict:
             "type": {"type": "string"},
             "video_url": {"oneOf": [{"type": "string"},
                                     {"type": "object", "properties": {"url": {"type": "string"}}}]},
+            "timestamp_offset": {"type": "number", "minimum": 0, "default": 0,
+                                 "description": "Seconds added to this video's time labels in the prompt."},
             "file_data": {"type": "string"}, "file_url": {"type": "string"}}}]},
         "ChatContentPart": {"anyOf": [
             {"allOf": [_ref("ContentPart"), without_uuid_images]}, *uuid_images]},
