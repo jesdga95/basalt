@@ -486,6 +486,13 @@ target_link_libraries(decode_only_adapter_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(decode_only_adapter_test)
 basalt_cpu_test(NAME decode_only_adapter_test COMMAND decode_only_adapter_test)
 set_tests_properties(decode_only_adapter_test PROPERTIES TIMEOUT 60)
+# SessionRuntime::spill_to_disk and restart restore across undersized disk queues (CPU only)
+add_executable(session_spill_test tests/program/session_spill_test.cpp)
+target_include_directories(session_spill_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(session_spill_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(session_spill_test)
+basalt_cpu_test(NAME session_spill_test COMMAND session_spill_test)
+set_tests_properties(session_spill_test PROPERTIES TIMEOUT 60)
 # SessionRequest::prepare_image over contiguous image pads and mismatch checks (CPU only)
 add_executable(prepare_image_test tests/program/prepare_image_test.cpp)
 target_include_directories(prepare_image_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
@@ -583,7 +590,7 @@ set_tests_properties(device_memory_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 6
 add_executable(elastic_array_test tests/core/elastic_array_test.cpp)
 target_link_libraries(elastic_array_test PRIVATE core ${_gpu_runtime_target})
 basalt_gpu_test(NAME elastic_array_test COMMAND elastic_array_test)
-set_tests_properties(elastic_array_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+set_tests_properties(elastic_array_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 RUN_SERIAL ON)
 add_executable(kv_pool_test tests/core/kv_pool_test.cpp)
 target_include_directories(kv_pool_test PRIVATE include)
 basalt_cpu_test(NAME kv_pool_test COMMAND kv_pool_test)
@@ -656,7 +663,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
     target_compile_definitions(kv_arena_cow_test PRIVATE BASALT_TEST_VMM_FAULTS=1)
     target_link_options(kv_arena_cow_test PRIVATE
         "-Wl,--wrap=_ZN6basalt4core3vmm8map_onlyEPhmy"
-        "-Wl,--wrap=_ZN6basalt4core3vmm10set_accessEPhmb"
+        "-Wl,--wrap=_ZN6basalt4core3vmm10set_accessEPhmbPb"
         "-Wl,--wrap=_ZN6basalt4core3vmm8map_hostEPhmPb")
 endif()
 basalt_gpu_test(NAME kv_arena_cow_test COMMAND kv_arena_cow_test)

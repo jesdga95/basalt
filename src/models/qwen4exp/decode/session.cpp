@@ -43,6 +43,11 @@ static uint64_t ple_hist_bytes() {
 }
 
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
+    return session_bytes(g, max_cells, k, layer_lo, layer_hi, qsa_kv_elastic() > 0);
+}
+
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
+                       bool elastic_kv) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
@@ -55,7 +60,8 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it.
     if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
+        n += qsa_state_bytes(g, max_cells, true, 0, elastic_kv) +
+             (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false, 0, elastic_kv);
     n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
@@ -226,11 +232,28 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     return used;
 }
 
-void slot_state_remap(SessionState& s) {
-    // the state's ranges were backed again, zeroed (its page tables are the shared identity, outside them)
+bool slot_state_remap(SessionState& s, std::string& err) {
+    // the state's ranges were backed again, zeroed (mode 0 page tables are the shared identity, outside them;
+    // mode 1 resets its residency map so a lazy slot starts empty).
+    bool reset = false;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.kv_mode == 1) {
+            if (!basalt::kernels::kv_stream_reset(st.map, nullptr, &err)) return false;
+            reset = true;
+        }
+    }
+    if (reset) {
+        const cudaError_t ce = cudaDeviceSynchronize();
+        if (ce != cudaSuccess) {
+            err = std::string("slot_state_remap: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
+    return true;
 }
 
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream) {

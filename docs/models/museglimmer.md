@@ -162,8 +162,9 @@ grammars keep the regular window.
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
 second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
-stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
-model keeps free beside its caches, so the tower holds no VRAM between requests. What staging its kernels leaves on the
+stream in two layers at a time. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
+For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
+beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. With
 `--vision-gpu N` (one card, no split) the encoder instead runs on card N: its weights, streams, cuBLAS handle, picture
 region and first MLP's BF16 cache stay resident in that card's VRAM, it checks its own room before opening the region,
@@ -181,6 +182,18 @@ room for at the context and the later cards the rest, so a model that nearly fit
 `--gpu-share` divides by the shares instead. The split's tokens and logits are bitwise those of one card, at every
 `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
 with fp16 cells), or two 16 GB cards for the pack.
+
+For one slot on two cards with NVFP4 weights and device-resident INT8 KV, a long linear verification window can
+split each global layer's attention between both cards. Each card computes one of the two KV groups. The first
+eligible window copies the missing history for the second group. Later windows send only new cells and queries
+and return the attention output. A rewind invalidates the affected part of the copy.
+
+The split keeps its layer placement and the full KV reservation. A second copy of one group costs 288 bytes
+per position per shared layer. Only layers whose copies fit in spare memory use both cards. The rest run on the
+card that owns the layer. This applies from position 65,536 for 5–16 rows and 262,144 for 2–4 rows.
+Copying a full prefix needs at least 512 reply tokens left in the request budget. With half the prefix
+already present, 256 suffice. A current copy or one behind by at most 16 positions stays usable even
+at the end of a reply. Rewinding discards the copy from the first rewritten position onward.
 
 ## Chat
 

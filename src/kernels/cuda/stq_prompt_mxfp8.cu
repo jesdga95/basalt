@@ -1,7 +1,7 @@
-// src/models/museglimmer/kernels/stq_prompt_mxfp8.cu - Blackwell sm_120 MXFP8 (kind::mxf8f6f4.m16n8k32) prompt path
-// for Muse Glimmer's dense STQ-Trellis (PAIR1) projections:
+// src/kernels/cuda/stq_prompt_mxfp8.cu - MXFP8 (kind::mxf8f6f4.m16n8k32) prompt path for the dense STQ-Trellis
+// (PAIR1) projections:
 //   - PAIR1 -> MXFP8 (E4M3 + UE8M0 per 32 K) strip dequantization into existing aliased prompt scratch (0 B extra VRAM)
-//   - Row-invariant 128x128x128 double-buffered cp.async.cg MXFP8 tensor-core GEMM (FP32 accum, full 4x Blackwell rate)
+//   - Row-invariant 128x128x128 double-buffered cp.async.cg MXFP8 tensor-core GEMM (FP32 accum)
 //     with fused output Hadamard-128 * svh epilogue reusing dead K-loop SMEM (zero extra global round-trip)
 //   - Fused FP32 RMS norm + gate/up input Hadamard-128 + MXFP8 quantization (zero [M][E] normed FP32 write/read)
 //   - SwiGLU + fused down input Hadamard-128 + MXFP8 quantization
@@ -23,7 +23,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace basalt::models::museglimmer::stq_detail {
+namespace basalt::kernels::stq_detail {
 namespace {
 
 namespace bk = basalt::kernels;
@@ -41,7 +41,7 @@ static_assert(kMxSmemBytes >= 128 * 128 * 4 + 2 * 128 * 4, "epilogue Hadamard st
 
 void check_cuda_mx(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
@@ -223,6 +223,10 @@ struct DequantArgs {
     uint8_t* w_scales;
     int K, row0, strip_rows, n, n_mat;
     uint32_t mult, mask0, mask1;
+    // Each matrix's codeword mask (0xFFFF for W16, 0x3FFFF for W18): a dual's two matrices may differ in window.
+    uint32_t cw_mask, cw_mask1;
+    int dst_m_off;   // first strip matrix of this launch (0; 1 for the up matrix of a mixed-rate dual)
+    int dst_n_mat;   // matrices sharing the strip's rows and scale planes (a.n_mat; 2 for a mixed-rate dual)
 };
 
 template<int N>
@@ -230,9 +234,9 @@ struct StaticDqPolicy {
     using LW = StaticPairWin<N>;
     static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
     static __device__ __forceinline__ int rate_n(const DequantArgs&) { return N; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const DequantArgs&,
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, af);
+        lw.frag(w, pp.cw_mask, af);
     }
 };
 
@@ -241,9 +245,9 @@ struct DynDqPolicy {
     using LW = DynPairWin<KIND>;
     static __device__ __forceinline__ LW make(int lane, int n) { return LW(lane, n); }
     static __device__ __forceinline__ int rate_n(const DequantArgs& a) { return a.n; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const DequantArgs& a,
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, a.mult, a.mask0, a.mask1, af);
+        lw.frag(w, pp.mult, pp.mask0, pp.mask1, pp.cw_mask, af);
     }
 };
 
@@ -286,8 +290,10 @@ __global__ void __launch_bounds__(128) stq_dequant_pair1_mxfp8_kernel(DequantArg
 
     const int pb_strip = a.strip_rows / 32;
     const int m = (int) blockIdx.x / pb_strip;
+    const PairParams pp{a.mult, a.mask0, a.mask1, (m == 0) ? a.cw_mask : a.cw_mask1};
     const int pb_local = (int) blockIdx.x % pb_strip;
     const int pb_global = (a.row0 >> 5) + pb_local;
+    const int dst_m = a.dst_m_off + m;
     const int kt_n = a.K / 16;
     const int bk = 4 * (int) blockIdx.y + warp;
     const uint32_t* base = (m == 0 ? a.w0 : a.w1) + (size_t) pb_global * (size_t) kt_n * (size_t) n;
@@ -300,24 +306,24 @@ __global__ void __launch_bounds__(128) stq_dequant_pair1_mxfp8_kernel(DequantArg
         uint32_t w0[LW::NW], af0[4], af1[4];
 #pragma unroll
         for (int j = 0; j < LW::NW; ++j) w0[j] = __ldg(p0 + lw.idx[j]);
-        Policy::frag(lw, w0, a, af0);
+        Policy::frag(lw, w0, pp, af0);
 #pragma unroll
         for (int j = 0; j < LW::NW; ++j) w0[j] = __ldg(p1 + lw.idx[j]);
-        Policy::frag(lw, w0, a, af1);
+        Policy::frag(lw, w0, pp, af1);
 
         pack_row_mxfp8(af0[0], af0[2], af1[0], af1[2], smem_w[warp][gid], smem_s[bd * 16 + gid][warp], tig);
         pack_row_mxfp8(af0[1], af0[3], af1[1], af1[3], smem_w[warp][gid + 8], smem_s[bd * 16 + gid + 8][warp], tig);
         __syncwarp();
         const int rl = lane >> 1, half16 = lane & 1;
-        const size_t dst_row = (size_t) m * (size_t) a.strip_rows + (size_t) (32 * pb_local + 16 * bd + rl);
+        const size_t dst_row = (size_t) dst_m * (size_t) a.strip_rows + (size_t) (32 * pb_local + 16 * bd + rl);
         *reinterpret_cast<uint4*>(a.w_codes + dst_row * (size_t) a.K + (size_t) bk * 32 + (size_t) half16 * 16) =
             *reinterpret_cast<const uint4*>(&smem_w[warp][rl][half16 * 16]);
         __syncwarp();
     }
     __syncthreads();
     if (tx < 32) {
-        const size_t dst_row = (size_t) m * (size_t) a.strip_rows + (size_t) (32 * pb_local + tx);
-        reinterpret_cast<uint32_t*>(a.w_scales)[(size_t) blockIdx.y * (size_t) (a.n_mat * a.strip_rows) + dst_row] =
+        const size_t dst_row = (size_t) dst_m * (size_t) a.strip_rows + (size_t) (32 * pb_local + tx);
+        reinterpret_cast<uint32_t*>(a.w_scales)[(size_t) blockIdx.y * (size_t) (a.dst_n_mat * a.strip_rows) + dst_row] =
             *reinterpret_cast<const uint32_t*>(smem_s[tx]);
     }
     bk::pdl_launch_dependents();
@@ -711,16 +717,18 @@ void ensure_mxfp8_smem() {
     if (dev >= 0 && dev < 64 && (g_mxfp8_smem_mask.load(std::memory_order_acquire) & (1ULL << dev))) return;
     const cudaError_t e = cudaFuncSetAttribute(stq_mxfp8_gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmemBytes);
     const cudaError_t e2 = cudaFuncSetAttribute(stq_mxfp8_tma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kTmSmem);
-    if (e2 != cudaSuccess) throw std::runtime_error(std::string("museglimmer stq_mxfp8 tma smem attr: ") + cudaGetErrorString(e2));
-    if (e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer stq_mxfp8 smem attr: ") + cudaGetErrorString(e));
+    if (e2 != cudaSuccess) throw std::runtime_error(std::string("stq_mxfp8 tma smem attr: ") + cudaGetErrorString(e2));
+    if (e != cudaSuccess) throw std::runtime_error(std::string("stq_mxfp8 smem attr: ") + cudaGetErrorString(e));
     if (dev >= 0 && dev < 64) g_mxfp8_smem_mask.fetch_or(1ULL << dev, std::memory_order_release);
 }
 
 size_t align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
 
+// Dequantizes matrix m0 (and m1 when the rates match into one dual launch) into strip rows [dst_m_off, ...):
+// dst_n_mat matrices share the strip's rows and scale planes, so an untied mixed-rate pair dequantizes each
+// matrix into its own half of one n_mat = 2 strip and feeds a single fused GEMM.
 void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_codes, uint8_t* w_scales,
-                    int row0, int strip_rows, cudaStream_t st) {
+                    int row0, int strip_rows, int dst_m_off, int dst_n_mat, cudaStream_t st) {
     const PairRow pr = pair_row(m0.rate_n);
     DequantArgs a{};
     a.w0 = reinterpret_cast<const uint32_t*>(m0.trellis);
@@ -735,12 +743,31 @@ void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_cod
     a.mult = pr.mult;
     a.mask0 = pr.mask0;
     a.mask1 = pair_mask1_rot3(pr);
+    a.cw_mask = pair_cw_mask(m0.window);
+    a.cw_mask1 = pair_cw_mask(m1 ? m1->window : m0.window);
+    a.dst_m_off = dst_m_off;
+    a.dst_n_mat = dst_n_mat;
     const dim3 grd((unsigned) (a.n_mat * (strip_rows / 32)), (unsigned) (a.K / kHad));
     const dim3 blk(128);
     switch (a.n) {
+        case 24: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<24>>, grd, blk, 0, st, a); break;
+        case 26: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<26>>, grd, blk, 0, st, a); break;
+        case 28: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<28>>, grd, blk, 0, st, a); break;
+        case 30: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<30>>, grd, blk, 0, st, a); break;
+        case 32: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<32>>, grd, blk, 0, st, a); break;
+        case 34: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<34>>, grd, blk, 0, st, a); break;
+        case 36: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<36>>, grd, blk, 0, st, a); break;
+        case 38: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<38>>, grd, blk, 0, st, a); break;
         case 40: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<40>>, grd, blk, 0, st, a); break;
+        case 42: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<42>>, grd, blk, 0, st, a); break;
+        case 44: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<44>>, grd, blk, 0, st, a); break;
+        case 46: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<46>>, grd, blk, 0, st, a); break;
         case 48: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<48>>, grd, blk, 0, st, a); break;
+        case 50: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<50>>, grd, blk, 0, st, a); break;
+        case 52: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<52>>, grd, blk, 0, st, a); break;
+        case 54: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<54>>, grd, blk, 0, st, a); break;
         case 56: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<56>>, grd, blk, 0, st, a); break;
+        case 60: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<60>>, grd, blk, 0, st, a); break;
         case 64: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<64>>, grd, blk, 0, st, a); break;
         default:
             if (a.n <= 42) bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<DynDqPolicy<1>>, grd, blk, 0, st, a);
@@ -769,7 +796,7 @@ void code_map(TmaDesc* out, const uint8_t* base, int64_t rows, int64_t K, int bo
     if (!encode || encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(base), dim, stride, box, es,
                           CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-        throw std::runtime_error("museglimmer stq_mxfp8: cannot encode a tensor map");
+        throw std::runtime_error("stq_mxfp8: cannot encode a tensor map");
     std::memcpy(out, &map, sizeof map);
 }
 
@@ -824,11 +851,14 @@ void run_single_mxfp8_strips(const StqDenseMat& m, const uint8_t* a_codes, const
     const int strip_max = pick_strip_rows(w_pool_bytes, (int) m.K, (int) m.rows, M);
     if (strip_max < 128) throw std::runtime_error("stq_prompt_mxfp8: weight strip pool too small");
     const int total = (int) m.rows;
+    // One strip's exact bytes: its codes, then its per-32-K scales, each region 256-byte aligned.
+    // Reusing one slot keeps the dequantized MXFP8 strip L2-resident across rounds on the single stream.
+    const size_t codes_max = align256((size_t) strip_max * (size_t) m.K);
+    uint8_t* w_codes = w_pool;
+    uint8_t* w_scales = w_pool + codes_max;
     for (int r0 = 0; r0 < total; r0 += strip_max) {
         const int strip = std::min(strip_max, total - r0);
-        uint8_t* w_codes = w_pool;
-        uint8_t* w_scales = w_pool + align256((size_t) strip * (size_t) m.K);
-        launch_dequant(m, nullptr, w_codes, w_scales, r0, strip, st);
+        launch_dequant(m, nullptr, w_codes, w_scales, r0, strip, 0, 1, st);
         launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, m.svh, nullptr, y + r0, ld_y, (int) m.K, M, r0, strip, 1, 0, M, st);
     }
 }
@@ -848,25 +878,39 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
                        x, x_bf16, gate.suh, up.suh, a_codes, a_scales, K, M, 2);
         check_cuda_mx("stq_prompt_mxfp8_in_gu");
     }
-    const int n_mat = (gate.rate_n == up.rate_n) ? 2 : 1;
-    const int strip_max = max_strip_rows_for(w_pool_bytes, K, n_mat, StqPromptScratch::kStripRows);
+    // Strips hold both matrices whenever the pool fits 128 rows of two, so an untied mixed-rate pack
+    // dequantizes gate and up into the two halves of one strip and runs a single fused n_mat = 2 GEMM.
+    // Only a pool that cannot fit a 128-row strip of two matrices falls back to one matrix per strip.
+    int n_mat = 2;
+    int strip_max = max_strip_rows_for(w_pool_bytes, K, 2, StqPromptScratch::kStripRows);
+    if (strip_max < 128) {
+        n_mat = 1;
+        strip_max = max_strip_rows_for(w_pool_bytes, K, 1, StqPromptScratch::kStripRows);
+    }
     if (strip_max < 128) throw std::runtime_error("stq_prompt_mxfp8: gate/up weight strip pool too small");
+    const bool fused = gate.rate_n == up.rate_n;
     const int F = (int) gate.rows;
+    const size_t codes_max = align256((size_t) n_mat * (size_t) strip_max * (size_t) K);
+    uint8_t* w_codes = w_pool;
+    uint8_t* w_scales = w_pool + codes_max;
     for (int f0 = 0; f0 < F; f0 += strip_max) {
         const int strip = std::min(strip_max, F - f0);
         float* g_out = sc.u_gu;
         float* u_out = sc.u_gu + (size_t) M * (size_t) strip;
         if (n_mat == 2) {
-            uint8_t* w_codes = w_pool;
-            uint8_t* w_scales = w_pool + align256(2u * (size_t) strip * (size_t) K);
-            launch_dequant(gate, &up, w_codes, w_scales, f0, strip, st);
+            if (fused) {
+                launch_dequant(gate, &up, w_codes, w_scales, f0, strip, 0, 2, st);
+            } else {
+                // Untied rates: two dequantizations into disjoint strip halves, then one fused GEMM. The two
+                // kernels write disjoint rows and run in stream order; the GEMM waits for the second.
+                launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, 0, 2, st);
+                launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, 1, 2, st);
+            }
             launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, up.svh, sc.u_gu, strip, K, M, f0, strip, 2, 0, 2 * M, st);
         } else {
-            uint8_t* w_codes = w_pool;
-            uint8_t* w_scales = w_pool + align256((size_t) strip * (size_t) K);
-            launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, st);
+            launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, 0, 1, st);
             launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, nullptr, g_out, strip, K, M, f0, strip, 1, 0, 2 * M, st);
-            launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, st);
+            launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, 0, 1, st);
             launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, up.svh, nullptr, u_out, strip, K, M, f0, strip, 1, M, 2 * M, st);
         }
         bk::launch_pdl(stq_prompt_mxfp8_swiglu_strip_kernel, dim3((unsigned) (strip / kHad), (unsigned) M), dim3(kHad),
@@ -936,4 +980,4 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
     run_single_mxfp8_strips(down, a_dn_codes, a_dn_scales, a_in_codes, w_pool_bytes + a_in_c + a_in_s, y, ld_y, M, st);
 }
 
-}  // namespace basalt::models::museglimmer::stq_detail
+}  // namespace basalt::kernels::stq_detail
