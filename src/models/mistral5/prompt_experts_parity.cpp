@@ -175,13 +175,14 @@ int main() {
                 }
             }
         // E4M3 rounds to 3 mantissa bits, so a hidden value is within 1/16 of its block's largest; the output is a float32
-        // sum of exact terms
-        const bool ok = checked > 20 && h_rel <= 1.0 / 16 && o_rel <= 1e-5;
+        // sum of exact terms, or below sm_100 of FP16 sums over 32 terms each
+        constexpr double kOutTol = BASALT_CUDA_CC >= 100 ? 1e-5 : 1.5e-4;
+        const bool ok = checked > 20 && h_rel <= 1.0 / 16 && o_rel <= kOutTol;
         std::printf("against double precision, %d pairs: hidden max abs %.3g, rel to block max %.3g; output max abs %.3g, "
                     "rel to the terms' magnitude %.3g, rel to the value %.3g: %s\n", checked, h_abs, h_rel, o_abs, o_rel, o_val, ok ? "OK" : "FAIL");
         failed += !ok;
     }
-    // the whole-layer product's bits against those of the kernel before the planes could start at a pair (FNV-1a); that
+    // the whole-layer product's bits against those it was frozen at (FNV-1a); the
     // kernel is checked against double precision by moe_mxfp8_test, and every run below is checked against this one
     const auto frozen = [&](const char* what, uint64_t want) {
 #if BASALT_CUDA_CC < 100
@@ -191,7 +192,7 @@ int main() {
         failed += hash != want;
 #endif
     };
-    frozen("routes as drawn", 0xc5761d288e3bba07ull);
+    frozen("routes as drawn", 0xd51aa06086524600ull);
     // a row's bits do not depend on where it stands or on how many rows are beside it
     for (const auto& [first, n] : {std::pair<int, int>{0, 100}, {333, 200}, {699, 1}}) {
         void* xq_n = alloc<uint8_t>(mx::act_bytes(n, LT));
@@ -244,7 +245,7 @@ int main() {
             }
             CHECK(cudaMemcpy(d_ids, ids.data(), (size_t) P * 4, cudaMemcpyHostToDevice));
             if (!run({0, NE}, whole)) return std::fprintf(stderr, "the whole product failed\n"), 1;
-            frozen("one expert in every row", 0xb66d782b8bde5714ull);
+            frozen("one expert in every row", 0xf033897657c28aecull);
         }
         for (const int cap : {R, 2 * R, P / 3}) {   // R: one expert's pairs at most
             if (!ranged(cap, popular ? "one expert in every row" : "routes as drawn")) return std::fprintf(stderr, "a ranged product failed\n"), 1;

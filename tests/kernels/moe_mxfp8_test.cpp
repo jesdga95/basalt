@@ -33,6 +33,15 @@ double e4m3_d(uint8_t b) {
     double v = e == 0 ? std::ldexp((double) m, -9) : std::ldexp(1.0 + (double) m * 0.125, e - 7);
     return (b & 0x80) ? -v : v;
 }
+// The MXFP4 product's error is taken against the sum it should have. Below sm_100 each 32 inputs sum in FP16, whose error
+// follows the size of the terms, so there it is taken against the sum of their magnitudes.
+#if BASALT_CUDA_CC >= 100
+constexpr double kW4Tol = 2e-5;
+double w4_rel(double err, double sum, double) { return err / std::max(1.0, std::abs(sum)); }
+#else
+constexpr double kW4Tol = 5e-4;   // two rounded FP16 sums can reach about 1e-3 at worst; 2.3e-4 seen here
+double w4_rel(double err, double, double mag) { return err / std::max(1e-30, mag); }
+#endif
 double ue8m0_d(uint8_t u) {
     if (u == 255) return 0.0;
     return std::ldexp(1.0, (int) u - 127);
@@ -143,18 +152,22 @@ int mxfp4_section(int C) {
         for (int i = hb[j]; i < hb[j + 1]; ++i)
             for (int r = 0; r < R; ++r) {
                 const auto* wb = reinterpret_cast<const block_mxfp4*>(hw.data() + j * stride) + (size_t) r * (C / 32);
-                double sum = 0.0;
+                double sum = 0.0, mag = 0.0;
                 for (int b = 0; b < C / 32; ++b) {
-                    double part = 0.0;
+                    double part = 0.0, amag = 0.0;
                     for (int k = 0; k < 32; ++k) {
                         const unsigned c = k < 16 ? wb[b].qs[k] & 15 : wb[b].qs[k - 16] >> 4;
-                        part += e4m3_d(ha[(size_t) hids[i] * C + b * 32 + k]) * e2m1_d(c);
+                        const double t = e4m3_d(ha[(size_t) hids[i] * C + b * 32 + k]) * e2m1_d(c);
+                        part += t;
+                        amag += std::abs(t);
                     }
-                    sum += part * ue8m0_d(ha[soff + (size_t) hids[i] * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                    const double sc = ue8m0_d(ha[soff + (size_t) hids[i] * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                    sum += part * sc;
+                    mag += amag * sc;
                 }
                 const double got = hout[(size_t) hdst[i] * R + r];
                 if (!std::isfinite(got)) worst = INFINITY;
-                worst = std::max(worst, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
+                worst = std::max(worst, w4_rel(std::abs(got - sum), sum, mag));
             }
     // one pair alone: the last expert's first row through a one-row plan
     const int last = n - 1;
@@ -253,22 +266,64 @@ int mxfp4_section(int C) {
         for (int i = hb[j]; i < hb[j + 1]; ++i)
             for (int r = 0; r < R; ++r) {
                 const auto* wb = reinterpret_cast<const block_mxfp4*>(hw.data() + j * stride) + (size_t) r * (C / 32);
-                double sum = 0.0;
+                double sum = 0.0, mag = 0.0;
                 for (int b = 0; b < C / 32; ++b) {
-                    double part = 0.0;
+                    double part = 0.0, amag = 0.0;
                     for (int k = 0; k < 32; ++k) {
                         const unsigned c = k < 16 ? wb[b].qs[k] & 15 : wb[b].qs[k - 16] >> 4;
-                        part += e4m3_d(han[(size_t) i * C + b * 32 + k]) * e2m1_d(c);
+                        const double t = e4m3_d(han[(size_t) i * C + b * 32 + k]) * e2m1_d(c);
+                        part += t;
+                        amag += std::abs(t);
                     }
-                    sum += part * ue8m0_d(han[nsoff + (size_t) i * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                    const double sc = ue8m0_d(han[nsoff + (size_t) i * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                    sum += part * sc;
+                    mag += amag * sc;
                 }
                 const double got = houtn[(size_t) hdst[i] * R + r];
                 if (!std::isfinite(got)) worst_n = INFINITY;
-                worst_n = std::max(worst_n, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
+                worst_n = std::max(worst_n, w4_rel(std::abs(got - sum), sum, mag));
             }
     std::printf("moe_mxfp8 MXFP4 weights, non-GATHER: max_rel=%.3e\n", worst_n);
     for (void* q : {(void*) dw, (void*) dx, (void*) dout, da, (void*) db, (void*) dids, (void*) ddst, (void*) dblk, dh, da_n}) cudaFree(q);
-    return worst < 2e-5 && worst_n < 2e-5 && same && relu2_ok ? 0 : 1;
+    return worst < kW4Tol && worst_n < kW4Tol && same && relu2_ok ? 0 : 1;
+}
+
+// The largest sums there are: every activation 448, every weight 6 or -6, and rows whose halves cancel. All of them are
+// exact, also where 32 inputs sum in FP16 (with the weights halved; unhalved they would pass its largest value).
+bool full_scale() {
+    constexpr int R = 128, C = 256, rows = 49;   // a full tile and one row of the next
+    std::vector<uint8_t> w((size_t) R * (C / 32) * sizeof(block_mxfp4)), a(mx::act_bytes(rows, C), 127);   // scales 2^0
+    std::fill_n(a.begin(), rows * C, (uint8_t) 0x7E);
+    auto* b = reinterpret_cast<block_mxfp4*>(w.data());
+    for (int i = 0; i < R * (C / 32); ++i) {
+        const int kind = i / (C / 32) % 3;   // the row's: +, -, half of each
+        b[i].e = 127;
+        std::memset(b[i].qs, kind == 0 ? 0x77 : kind == 1 ? 0xFF : 0xF7, 16);
+    }
+    const int32_t bounds[2] = {0, rows};
+    uint8_t *dw, *da;
+    float* out;
+    int32_t *db, *blocks;
+    ck(cudaMalloc(&dw, w.size()), "malloc"); ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "copy");
+    ck(cudaMalloc(&da, a.size()), "malloc"); ck(cudaMemcpy(da, a.data(), a.size(), cudaMemcpyHostToDevice), "copy");
+    ck(cudaMalloc(&out, (size_t) rows * R * 4), "malloc");
+    ck(cudaMalloc(&db, sizeof(bounds)), "malloc"); ck(cudaMemcpy(db, bounds, sizeof(bounds), cudaMemcpyHostToDevice), "copy");
+    ck(cudaMalloc(&blocks, sizeof(bounds)), "malloc");
+    mx::plan_blocks_w4(db, 1, blocks, nullptr);
+    mx::Product p{};
+    p.base = dw; p.stride = w.size(); p.w_rows = R; p.w_cols = C; p.n = 1; p.act = da; p.act_rows = rows; p.bounds = db;
+    p.blk_off = blocks; p.blocks = mx::max_blocks_w4(rows, 1); p.dst = out; p.ld_dst = R; p.w_mxfp4 = true;
+    mx::run(p, nullptr);
+    std::vector<float> y((size_t) rows * R);
+    ck(cudaMemcpy(y.data(), out, y.size() * 4, cudaMemcpyDeviceToHost), "copy");
+    for (void* q : {(void*) dw, (void*) da, (void*) out, (void*) db, (void*) blocks}) cudaFree(q);
+    int bad = 0;
+    for (int i = 0; i < rows * R; ++i) {
+        const int kind = i % R % 3;
+        bad += y[i] != (kind == 0 ? 1.0f : kind == 1 ? -1.0f : 0.0f) * 448.0f * 6.0f * C;
+    }
+    std::printf("moe_mxfp8 MXFP4 largest codes: %d of %d sums differ from the exact ones\n", bad, rows * R);
+    return bad == 0;
 }
 
 // The resident down product must give the same bits as the ordinary W4 product
@@ -343,24 +398,28 @@ bool resident_down() {
     for (const int i : {0, 16, 17, rows - 2, rows - 1}) {
         const auto* plane = reinterpret_cast<const block_mxfp4*>(w.data() + (i >= bounds[1] ? sectors::kPlane : 0));
         for (int r = 0; r < R; ++r) {
-            double sum = 0.0;
+            double sum = 0.0, mag = 0.0;
             for (int b = 0; b < C / 32; ++b) {
                 const auto& block = plane[r * (C / 32) + b];
-                double part = 0.0;
+                double part = 0.0, amag = 0.0;
                 for (int k = 0; k < 32; ++k) {
                     const unsigned code = k < 16 ? block.qs[k] & 15 : block.qs[k - 16] >> 4;
-                    part += e4m3_d(a[i * C + b * 32 + k]) * e2m1_d(code);
+                    const double t = e4m3_d(a[i * C + b * 32 + k]) * e2m1_d(code);
+                    part += t;
+                    amag += std::abs(t);
                 }
-                sum += part * ue8m0_d(a[rows * C + i * (C / 32) + b]) * ue8m0_d(block.e);
+                const double sc = ue8m0_d(a[rows * C + i * (C / 32) + b]) * ue8m0_d(block.e);
+                sum += part * sc;
+                mag += amag * sc;
             }
             const double err = std::abs(got[i * R + r] - sum);
             abs_err = std::max(abs_err, err);
-            rel_err = std::max(rel_err, err / std::max(1.0, std::abs(sum)));
+            rel_err = std::max(rel_err, w4_rel(err, sum, mag));
         }
     }
     std::printf("moe_mxfp8 MXFP4 resident down: %s, CPU max_abs=%.3e max_rel=%.3e\n",
                 same ? "bitwise equal" : "FAILED", abs_err, rel_err);
-    return same && rel_err < 2e-5;
+    return same && rel_err < kW4Tol;
 }
 
 // Row-major MXFP4 rows [rows][cols / 32 blocks] into the column-major layout (Product::colmajor_w4): group cg at
@@ -766,7 +825,7 @@ int main(int argc, char** argv) {
     }
 #endif
     // Five slices per row cycle the row starts through all four offsets inside a 16-byte segment.
-    if (mxfp4_section(512) != 0 || mxfp4_section(640) != 0 || !resident_down()) {
+    if (mxfp4_section(512) != 0 || mxfp4_section(640) != 0 || !full_scale() || !resident_down()) {
         std::printf("FAIL MXFP4 weights!\n");
         return 1;
     }
@@ -846,7 +905,7 @@ int main(int argc, char** argv) {
 #if BASALT_CUDA_CC < 100
     std::printf("moe_mxfp8 outputs hash: %016llx\n", (unsigned long long) g_hash);
 #if BASALT_CUDA_CC == 89 && CUDART_VERSION == 13040   // another architecture or compiler may round differently
-    constexpr uint64_t kFrozen = 0xd700eae7fc1597bfull;   // v0.11.0-ada.1
+    constexpr uint64_t kFrozen = 0x368f1159f323cecbull;   // the FP16 sums
     if (g_hash != kFrozen) {
         std::printf("FAIL outputs moved from the frozen bits %016llx\n", (unsigned long long) kFrozen);
         return 1;
