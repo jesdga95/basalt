@@ -39,7 +39,7 @@ public:
     int64_t copy_hits() const;
     void new_request();
 
-    /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
+    /// The current tables have at least one expert off the main card.
     bool off_card() const;
     /// Every expert of every layer in the current tables resides on the main card.
     bool all_on_card() const;

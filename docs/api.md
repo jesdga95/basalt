@@ -24,6 +24,9 @@ check that both pages still render.
   `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can
   include the matching schemas. Expanded references together may take up to 64 MiB per request.
   The grammar and reply parser use the full tool list.
+- A [video part](running.md#video) can set `timestamp_offset` to the clip's start time in seconds (finite,
+  nonnegative, default 0). With `"timestamp_offset": 450`, a group at 3 seconds is labelled 453 seconds in the
+  prompt. Sampling and cached video embeddings are unchanged.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
@@ -63,6 +66,16 @@ check that both pages still render.
   ```
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
+- On `/v1/chat/completions` and `/v1/messages`, an image content part may name a `uuid`. Send its data or URL on
+  the first request; later requests may send `{"type":"image_url","image_url":null,"uuid":"frame-1"}`.
+  This also works for an image in a tool result's content.
+  With an API key the references belong to that key. Without a key, save the response's
+  `X-Basalt-Image-Session` header and send it on later requests. Knowing an image UUID alone grants no access.
+  The server retains up to 64 images and 64 MiB per loaded service in an LRU. A retained UUID always names its
+  original pixels, including when a client resends different data; give a changed frame a new UUID.
+  One request may resolve at most 64 MiB of UUID image bytes, counting each repeated reference.
+  Eviction or a server restart makes a reference return HTTP 400 with `Cache miss for image at index N but data
+  is not provided.` Resend the image data in that case. Image file and URL access checks apply on upload.
 - Basalt's fields beyond OpenAI's (the reasoning effort tiers, `thinking`, `repetition_penalty`,
   `penalty_last_n`, `session_id`) are named in each request's schema and kept where the model takes them.
 - The three routes answer on both listeners of `--web-port`, as `/health` does: the API's documentation belongs

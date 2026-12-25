@@ -15,7 +15,9 @@ from pathlib import Path
 
 from serve.engine import lifeline, vision_debug as debug
 from serve.engine.image_source import VIDEO, ImageSources, load_image
-from serve.engine.media_file import Media, MediaFile, MediaManifest, ReadMedia, VideoRows, _unlink_quietly, trim_raw_keys, video_rows
+from serve.engine.media_file import (DataUriHashCache, Media, MediaFile, MediaManifest, ReadMedia, VideoRows,
+                                     _unlink_quietly, evict_media, note_rkey, read_cached_raw, rkey_of, trim_raw_keys,
+                                     trim_verified_blobs, video_rows)
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -198,6 +200,8 @@ class Vision:
         self.pinned: dict[str, int] = {}                # image -> requests using it
         self.videos: dict[str, VideoRows] = {}          # a cached video's groups, beside its cache entry
         self.raw_keys: dict[str, str] = {}              # raw image sha256 -> normalized cache key
+        self._hash_local = threading.local()
+        self._uri_cache = DataUriHashCache()
         self.seen = ReadMedia()
         if start:
             try:
@@ -328,29 +332,27 @@ class Vision:
         turn, so a slow source holds up only its own request."""
         seen: dict[str, bytes] = {}
         out, total = [], 0
-        lock = getattr(self, "lock", None)
-        raw_keys = getattr(self, "raw_keys", None)
-        cache = getattr(self, "cache", None)
+        lock, raw_keys, cache = getattr(self, "lock", None), getattr(self, "raw_keys", None), getattr(self, "cache", None)
         report = debug.current.get()
         for source in sources:
             if not isinstance(source, str) or source not in seen:
-                raw = load_image(source, allowed)
+                raw, rkey = read_cached_raw(self, source, allowed, load_image)
                 hit = False
-                rkey = None
                 if lock is not None and raw_keys is not None and cache is not None:
-                    rkey = hashlib.sha256(raw).hexdigest()[:32]
                     with lock:
                         nkey = raw_keys.get(rkey)
+                        if nkey is not None:
+                            raw_keys[rkey] = raw_keys.pop(rkey)
                         hit = nkey is not None and (nkey in cache or self._named(nkey) is not None)
-                if hit:
-                    data = raw
-                else:
-                    data = self.normalize(raw)
-                    if data is not raw and rkey is not None and lock is not None and raw_keys is not None:
-                        nkey = hashlib.sha256(data).hexdigest()[:32]
-                        with lock:
-                            raw_keys[rkey] = nkey
-                            trim_raw_keys(raw_keys)
+                data = raw if hit else self.normalize(raw)
+                if not hit and data is not raw and rkey is not None and lock is not None and raw_keys is not None:
+                    nkey = hashlib.sha256(data).hexdigest()[:32]
+                    with lock:
+                        raw_keys[rkey] = nkey
+                        raw_keys[rkey] = raw_keys.pop(rkey)
+                        trim_raw_keys(raw_keys)
+                if data is raw and rkey is not None:
+                    note_rkey(self, data, rkey)
                 total += len(data)
                 if total > IMAGE_REQUEST_BYTES:
                     raise ValueError(f"the request's images are larger than {IMAGE_REQUEST_BYTES >> 20} MiB")
@@ -563,10 +565,12 @@ class Vision:
             raise
 
     def _encode_one(self, data: bytes, pins: list[str], needed: bool = False) -> Media:
-        rkey = hashlib.sha256(data).hexdigest()[:32]
+        rkey = rkey_of(self, data)
         raw_keys = getattr(self, "raw_keys", {})
         with self.lock:
             nkey = raw_keys.get(rkey)
+            if nkey is not None:
+                raw_keys[rkey] = raw_keys.pop(rkey)
             if (named := self._named(nkey or rkey, needed)) is not None:
                 return debug.hit(named)
             if nkey is not None:
@@ -682,22 +686,10 @@ class Vision:
             self.videos.pop(key, None)
 
     def _evict(self) -> None:
-        video_budget = getattr(self, "video_cache_bytes", 0)
-        video_size = sum(self.cache[key][2] for key in self.videos) if video_budget else 0
-        sizes = [self.cache_bytes - video_size, video_size]
         limit = getattr(self, "cache_limit", VISION_CACHE_BYTES)
-        limits = (limit, video_budget)
-        for key, entry in list(self.cache.items()):
-            tier = int(bool(video_budget) and key in self.videos)
-            if key not in self.pinned and sizes[tier] > limits[tier]:
-                sizes[tier] -= entry[2]
-                self._forget(key)
-        blobs = getattr(self, "_verified_blobs", {})
-        resident = sum(map(len, blobs.values()))
-        for key in list(blobs):
-            if resident <= limit:
-                break
-            resident -= len(blobs.pop(key))
+        evict_media(self.cache, self.pinned, getattr(self, "videos", {}),
+                    (limit, getattr(self, "video_cache_bytes", 0)), self._forget)
+        trim_verified_blobs(getattr(self, "_verified_blobs", {}), limit)
 
     def _quit(self):
         with self.lock:                                   # the encodes write under it: QUIT must not split one
@@ -747,6 +739,8 @@ class EngineVision(Vision):
         self.pinned: dict[str, int] = {}
         self.videos: dict[str, VideoRows] = {}
         self.raw_keys: dict[str, str] = {}
+        self._hash_local = threading.local()
+        self._uri_cache = DataUriHashCache()
         self.seen = ReadMedia()
 
     def attach(self, engine) -> None:
@@ -784,11 +778,13 @@ class EngineVision(Vision):
         named = {}                                        # index -> an image sent by its name
         results = {}                                      # key -> an image with the verified bytes the model gets
         raw_keys = getattr(self, "raw_keys", {})
-        rkeys = [hashlib.sha256(data).hexdigest()[:32] for data in images]
+        rkeys = [rkey_of(self, data) for data in images]
         need_norm = []
         with self.lock:
             for i, (data, rkey) in enumerate(zip(images, rkeys)):
                 nkey = raw_keys.get(rkey)
+                if nkey is not None:
+                    raw_keys[rkey] = raw_keys.pop(rkey)
                 if (known := self._named(nkey or rkey, i in need)) is not None:
                     keys.append(known.key)
                     named[i] = known
@@ -815,6 +811,8 @@ class EngineVision(Vision):
             for i, rkey, data in normalized:
                 key = hashlib.sha256(data).hexdigest()[:32]
                 raw_keys[rkey] = key
+                raw_keys[rkey] = raw_keys.pop(rkey)
+                trim_raw_keys(raw_keys)
                 keys[i] = key
                 datas[key] = data
                 self._pin(key, pins)

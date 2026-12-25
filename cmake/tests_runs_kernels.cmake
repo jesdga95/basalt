@@ -107,6 +107,14 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(conversation_restore_test PROPERTIES TIMEOUT 600)
 endif()
 
+# disk-spill restart across undersized write queues against the ample-queue restore control
+if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME disk_spill_restore_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/disk_spill_restore_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} -- ${BASALT_BATCH_IDENTITY_ARGS})
+  set_tests_properties(disk_spill_restore_test PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+endif()
+
 # images on a layer split: the in-engine encoder lends the main card's expert-cache slots and gives them back, and the
 # picture's rows go through the split prompt path (two cards; a pack with --vision dynamic, e.g. Qwen4-35B-A3B)
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
@@ -177,9 +185,14 @@ add_executable(gdn_seg_split_parity tests/kernels/gdn_seg_split_parity.cpp)
 target_link_libraries(gdn_seg_split_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gdn_seg_split_parity COMMAND gdn_seg_split_parity)
 set_tests_properties(gdn_seg_split_parity PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(gdn_rec_window_parity tests/kernels/gdn_rec_window_parity.cpp)
+target_link_libraries(gdn_rec_window_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_rec_window_parity COMMAND gdn_rec_window_parity)
+set_tests_properties(gdn_rec_window_parity PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(moe_ffn_parity tests/kernels/moe_ffn_parity.cpp)
 target_link_libraries(moe_ffn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_ffn_parity COMMAND moe_ffn_parity)
+basalt_gpu_test(NAME moe_ffn_parity_3072 COMMAND moe_ffn_parity 3072 1024)
 add_executable(moe_mxfp8_tile_parity tests/kernels/moe_mxfp8_tile_parity.cpp)
 target_link_libraries(moe_mxfp8_tile_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_mxfp8_tile_parity COMMAND moe_mxfp8_tile_parity)
@@ -261,11 +274,15 @@ if(Python3_Interpreter_FOUND)
   endif()
   if(BASALT_MODEL_HY4FLASH)
   # a long prompt's last-row logits in one chunk and in chunks of one attention step each
-  basalt_gpu_test(NAME hy4flash_prompt_steps_test
-                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/hy4flash/prompt_steps_test.py
-                          --engine $<TARGET_FILE:basalt>
-                          --model ${CMAKE_CURRENT_SOURCE_DIR}/models/Hy4-flash-NVFP4.basalt)
-  set_tests_properties(hy4flash_prompt_steps_test PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
+  function(hy4_prompt_steps name pack)
+    basalt_gpu_test(NAME ${name}
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/hy4flash/prompt_steps_test.py
+                            --engine $<TARGET_FILE:basalt>
+                            --model ${CMAKE_CURRENT_SOURCE_DIR}/models/${pack}.basalt)
+    set_tests_properties(${name} PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
+  endfunction()
+  hy4_prompt_steps(hy4flash_prompt_steps_test Hy4-flash-NVFP4)
+  hy4_prompt_steps(hy41flash_prompt_steps_test Hy4.1-flash-Q6_K-Q5_K)
   endif()
   basalt_cpu_test(NAME community_row_fix_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/community_row_fix_test.py
@@ -805,6 +822,13 @@ target_include_directories(kv_stream_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_stream_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_stream_parity COMMAND kv_stream_parity)
 
+# Elastic idx_pooled/RoPE and lazy batch slots under --kv-resident (GPU, synthetic, no model).
+add_executable(elastic_kv_resident_test tests/models/qwen4exp/elastic_kv_resident_test.cpp)
+target_include_directories(elastic_kv_resident_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+target_link_libraries(elastic_kv_resident_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
+basalt_gpu_test(NAME elastic_kv_resident_test COMMAND elastic_kv_resident_test)
+set_tests_properties(elastic_kv_resident_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # Disk-backed INT8 KV streaming vs resident attention, full verify window and error abort (GPU, synthetic, no model).
 add_executable(kv_stream_disk_parity tests/models/qwen4exp/kernels/kv_stream_disk_parity.cpp)
 target_include_directories(kv_stream_disk_parity PRIVATE ${_gpu_include_directories})
@@ -869,3 +893,17 @@ target_link_libraries(m5_expert_bench PRIVATE kernels ${_gpu_runtime_target})
 add_executable(m5_mx_bench tests/kernels/m5_mx_bench.cu)
 target_include_directories(m5_mx_bench PRIVATE ${_gpu_include_directories})
 target_link_libraries(m5_mx_bench PRIVATE kernels ${_gpu_runtime_target})
+
+# The prompt path's GDN and gating projection at 64 value heads (the Ornith-1.5-122B's GDN): the gating
+# projection on BF16 rows against a double reference of its definition, and the chunked recurrence (FP32 and
+# BF16 activations) against the gated delta rule in its recurrent form in double precision.
+add_executable(gdn_gating_proj_parity tests/kernels/gdn_gating_proj_parity.cpp)
+target_link_libraries(gdn_gating_proj_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_gating_proj_parity COMMAND gdn_gating_proj_parity 64 3072)
+basalt_gpu_test(NAME gdn_gating_proj_parity_32 COMMAND gdn_gating_proj_parity 32 2048)
+set_tests_properties(gdn_gating_proj_parity gdn_gating_proj_parity_32 PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(gdn_prompt_ref_parity tests/kernels/gdn_prompt_ref_parity.cpp)
+target_link_libraries(gdn_prompt_ref_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_prompt_ref_parity COMMAND gdn_prompt_ref_parity 64)
+basalt_gpu_test(NAME gdn_prompt_ref_parity_32 COMMAND gdn_prompt_ref_parity 32)
+set_tests_properties(gdn_prompt_ref_parity gdn_prompt_ref_parity_32 PROPERTIES SKIP_RETURN_CODE 77)

@@ -32,11 +32,13 @@ class EngineSlots:
             raise EngineError(f"slot {slot} cancelled without BSTOP after {received} tokens")
 
     def _release_slot_when_done(self, slot: int, prompt_size: int | None = None, wait_s: float = 0.0, cancel=None,
-                                born: int | None = None, received: int | None = None):
+                                born: int | None = None, received: int | None = None, owner=None):
         """BSTOP a slot whose consumer left and free it at BDONE. Waits up to `wait_s` (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
         background). When supplied, received includes the entire BT window where the consumer stopped."""
         with self.slot_cv:
+            if owner is not None and self._run is not owner:
+                return None
             if getattr(self, "starting", False) or (born is not None and self.gen != born) or slot >= len(self.slot_q):
                 return None
             slots = self.slot_q
@@ -175,8 +177,14 @@ class EngineSlots:
         """Keep the reused-prefix count of the request's first engine run: later runs of the same request (solo, then
         a slot; a read that gave way) find its own prompt and tokens in the slot, which is not an earlier cache."""
         last = self.last
-        if not first and isinstance(last, dict) and last is not last0 and last.get("reused") is not None:
-            first.append(last["reused"])
+        if not isinstance(last, dict) or last is last0 or last.get("reused") is None:
+            return
+        if not first:
+            first.extend((last["reused"], last["reused"]))
+        # A resumed read can start at an earlier checkpoint. Count each prompt position once for cancellation,
+        # while net_read still counts every token processed for the read rate.
+        if last.get("prompt_read") is not None:
+            first[1] = max(first[1], last["reused"] + last["prompt_read"])
 
     def _carry_run(self, carry: list[int], first: list, last0, final: bool):
         """After an engine run: carry the draft counts and, at the request's last run, report the first run's reuse
@@ -185,7 +193,10 @@ class EngineSlots:
         last = self.last
         if final and isinstance(last, dict) and last is not last0:
             if first:
-                last["reused"] = first[0]
+                cached, reached = first
+                last["reused"] = cached
+                if last.get("finish") == "cancel" and last.get("prompt_read") is not None:
+                    last["prompt_read"] = reached - cached
             if self.read_ms > 0:
                 # the read count of the whole request belongs beside the read time of all its runs, else a later run
                 # that re-reads almost nothing reports a stamp-sized prompt_ms for the whole prompt
@@ -197,20 +208,56 @@ class EngineSlots:
 
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
-    YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
+    PASS_MIN = 2048   # a prompt read may give way until the reads that passed it, each at least this long, add up to its own
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
-        """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
-        way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
-        entry = [plen, int(after_epoch is not None)]
+    def _ask_left(self, held: dict, size: int) -> None:
+        """Ask the engine what it holds of a prompt (LEFT). It answers between two chunks of a read; until then the prompt
+        counts in full. Nothing waits for the answer (_note_left)."""
+        if self.batch < 2 or size < self.PASS_MIN or (self.info or {}).get("left") != 1:
+            return
+        with self.slot_cv:
+            self.__dict__.setdefault("held_tokens", {})[(held["gen"], held["handle"])] = None
+        self._send(f"LEFT {held['handle']}")
+
+    def _held_of(self, held: dict) -> int:
+        with self.slot_cv:
+            return getattr(self, "held_tokens", {}).get((held["gen"], held["handle"])) or 0
+
+    def _note_left(self, born: int, line: str) -> None:
+        """`LEFT <handle> <tokens held>`, on the engine's reader thread: the prompt's place in the line, and what it need not
+        wait for another prompt to read."""
+        try:
+            handle, count = (int(v) for v in line.split()[1:3])
+        except ValueError:
+            return
+        with self.slot_cv:
+            known = getattr(self, "held_tokens", {})
+            if (born, handle) not in known:                 # its request is over
+                return
+            known[(born, handle)] = count
+            for e in self.wait_lens:
+                if e[2] == (born, handle):
+                    e[0] = max(1, e[3] - count)
+            for f in getattr(self, "prefix_flights", ()):
+                if (f.born, f.handle) == (born, handle):
+                    f.available = max(f.available, count)
+            self.slot_cv.notify_all()
+
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, asked=None):
+        """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens left to read, the
+        whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
+        Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
+        entry = [plen, int(after_epoch is not None), asked, plen]
 
         def shorter() -> bool:      # a much shorter request waits (slot_cv held)
-            return any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+            return any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
 
         def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
-            return not entry[1] and any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
+            return not entry[1] and any(e[1] and e[0] < entry[0] * 2 for e in self.wait_lens)
         with self.slot_cv:
             self.waiting += 1
+            if asked is not None:
+                entry[0] = max(1, plen - (getattr(self, "held_tokens", {}).get(asked) or 0))
             self.wait_lens.append(entry)
         beat = time.monotonic()
         acquired = False
@@ -272,12 +319,28 @@ class EngineSlots:
                     and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
                     and not getattr(self.admission, "room", None))
 
-    def _shorter_waiting(self, plen: int, free: int = 1) -> bool:
-        """A waiting prompt under half this length is worth giving way to, when `free` slots are free (the one it
-        will run in, and the one the read waits in if it holds none yet)."""
+    def _unread(self, plen: int) -> int:
+        """What the read of `plen` tokens under way still has to go, by its last progress line (a resumed one's own, not the
+        furthest its client saw): a waiting prompt is weighed against that, not against what is already read."""
+        at = self.progress
+        return max(1, min(plen, at[1] - at[0])) if at else plen
+
+    def _ends_soon(self, plen: int) -> bool:
+        """Whether the read of `plen` tokens under way is past its half with at most two PASS_MIN to go: it gives way a
+        chunk after it is asked, and would then wait with next to nothing left."""
+        at = self.progress
+        return at is not None and 0 <= at[1] - at[0] <= min(2 * self.PASS_MIN, plen // 2)
+
+    def _shorter_waiting(self, plen: int, room: int | None = None, free: int = 1) -> int:
+        """The shortest waiting read when it is worth giving way to, else 0: under half this length, `free` slots free (the
+        one it will run in, and the one the read waits in if it holds none yet), and, once others have passed this read,
+        within the `room` left (PASS_MIN)."""
         with self.slot_cv:
-            return (sum(1 for b in self.slot_busy if not b) >= free and
-                    any(e[0] * 2 <= plen for e in self.wait_lens))
+            least = min((e[0] for e in self.wait_lens), default=0)
+            if (0 < least * 2 <= plen and sum(1 for b in self.slot_busy if not b) >= free and
+                    (room is None or max(least, self.PASS_MIN) <= room)):
+                return least
+            return 0
 
     def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
@@ -304,7 +367,9 @@ class EngineSlots:
             body = ids.text
             payload = f"PROMPT {len(body.encode('utf-8'))}{ids.header_words()}\n{body}"
         else:
-            payload = "PROMPTI" + (" img" if embeddings else "") + " " + ",".join(str(int(t)) for t in ids) + "\n"
+            cached = getattr(ids, "geni_str", None)
+            id_text = cached if isinstance(cached, str) else ",".join(str(int(t)) for t in ids)
+            payload = "PROMPTI" + (" img" if embeddings else "") + " " + id_text + "\n"
         line, born = self._prompt_exchange(payload, expected_gen=expected_gen)
         f = line.split()
         if f[1:2] == ["ERR"]:
