@@ -231,6 +231,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     head_rows_ = 0;
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, "mistral5: the prompt failed at the final sync: " + core::cuda_error_text(e)};
+    if (m_.experts()->failed(err)) return {model::Status::Error, err};
     if (done == r.n_tokens) {
         stale_ = false;
         cells_valid_ = r.pos + done;
@@ -395,6 +396,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     }
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
+    if (m_.experts()->failed(err)) return {model::Status::Error, err};
     stale_ = false;
     cells_valid_ = pos + n_rows;
     return {};

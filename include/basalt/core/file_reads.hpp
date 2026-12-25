@@ -1,6 +1,6 @@
 // include/basalt/core/file_reads.hpp - expert blobs read from the pack into RAM places, off the caller's thread.
 //
-// A lookup that routes to experts only the file holds reads each one whole into a place of the RAM tier. The reads go
+// A lookup or visit to experts only the file holds reads each one whole into a place of the RAM tier. The reads go
 // through platform::DirectFile: an aligned piece lands straight in its slot, a misaligned one through a staging buffer,
 // so the CPU never faults the file in a page at a time. Read around the OS file cache, the cache does not compete with
 // the RAM tier for memory; on Windows, where the pack is also mapped, that is the tier's choice (see open). A file
