@@ -132,21 +132,128 @@ bool report(const char* what, bool same) {
     std::printf("%s: %s\n", what, same ? "bitwise" : "DIFFER");
     return same;
 }
+// One GDN chunk (or, with `first` > 0, two consecutive ones) of 16 key heads and the first `hv` of 32 value heads.
+struct GdnChunk {
+    static constexpr int64_t S = 128, HV = 32, C = 2 * 16 * S + HV * S, VD = HV * S;
+    int64_t T;
+    std::vector<uint16_t> qkv, z;
+    std::vector<float> qkv_f, z_f, conv, hist, state, gate, beta, gamma;
+    struct Out {
+        std::vector<uint8_t> state, hist, rows;
+        bool operator==(const Out&) const = default;
+    };
+
+    explicit GdnChunk(int64_t tokens) : T(tokens), conv((size_t) C * 4), hist((size_t) C * 3), state((size_t) S * VD), gate((size_t) T * HV),
+                                        beta((size_t) T * HV), gamma((size_t) S) {
+        pair((size_t) T * C, 0.5f, qkv, qkv_f);
+        pair((size_t) T * VD, 1.0f, z, z_f);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::uniform_real_distribution<float> u(0.0f, 1.0f);
+        for (auto& v : conv) v = 0.3f * nd(rng);
+        for (auto& v : hist) v = 0.3f * nd(rng);
+        for (auto& v : state) v = 0.05f * nd(rng);
+        for (auto& v : gamma) v = 1.0f + 0.1f * nd(rng);
+        for (size_t i = 0; i < gate.size(); ++i) { gate[i] = -0.5f * u(rng); beta[i] = u(rng); }
+    }
+    /// The first `keep` of every `wide` elements.
+    template <class V> static std::vector<V> cut(const std::vector<V>& v, int64_t wide, int64_t keep) {
+        std::vector<V> r;
+        for (size_t i = 0; i < v.size(); i += (size_t) wide) r.insert(r.end(), v.begin() + (ptrdiff_t) i, v.begin() + (ptrdiff_t) i + keep);
+        return r;
+    }
+    Out run(int hv, bool bf16, int64_t first = 0) const {
+        const int64_t c = 2 * 16 * S + hv * S, vd = hv * S;
+        std::vector<void*> held;
+        auto up = [&](const auto& v) { auto* d = dev(v); held.push_back(d); return d; };
+        auto* st = up(cut(state, VD, vd));
+        auto* hi = up(cut(hist, C * 3, c * 3));
+        auto* cw = up(cut(conv, C * 4, c * 4));
+        auto *ga = up(cut(gate, HV, hv)), *be = up(cut(beta, HV, hv)), *gm = up(gamma);
+        auto *q = up(cut(qkv, C, c)), *zb = up(cut(z, VD, vd));
+        auto *qf = up(cut(qkv_f, C, c)), *zf = up(cut(z_f, VD, vd));
+        auto* y = up(std::vector<float>((size_t) (T * vd)));
+        auto* rows_f = up(std::vector<float>((size_t) (T * vd)));
+        auto* rows_b = up(std::vector<uint16_t>((size_t) (T * vd)));
+        auto* work = up(std::vector<uint8_t>(k::gdn_work_bytes(T, hv, 16)));
+        for (int64_t t = 0, n = first > 0 ? first : T; t < T; t += n, n = T - t) {
+            if (bf16)
+                k::gdn_recurrence_bf16(st, hi, q + t * c, cw, ga + t * hv, be + t * hv, zb + t * vd, gm, 1e-6f, work, y, n, nullptr,
+                                       k::GdnGate::Silu, nullptr, nullptr, rows_b + t * vd, nullptr, hv, 16);
+            else
+                k::gdn_recurrence(st, hi, qf + t * c, cw, ga + t * hv, be + t * hv, zf + t * vd, gm, 1e-6f, work, y, nullptr, n, nullptr,
+                                  k::GdnGate::Silu, rows_f + t * vd, nullptr, nullptr, hv, 16);
+        }
+        Out o{host(st, (size_t) (S * vd) * 4), host(hi, (size_t) c * 12),
+              bf16 ? host(rows_b, (size_t) (T * vd) * 2) : host(rows_f, (size_t) (T * vd) * 4)};
+        for (void* p : held) cudaFree(p);
+        return o;
+    }
+};
+// 16 value heads on 16 key heads: each value head runs alone, so the chunk is the first half of the 32-head one's
+bool gdn_16_value_heads() {
+    constexpr int64_t S = GdnChunk::S, VD = GdnChunk::VD;
+    bool ok = true;
+    for (const int64_t T : {1, 15, 16, 17, 33, 300, 4096}) {
+        const GdnChunk g(T);
+        for (const bool bf16 : {false, true}) {
+            const GdnChunk::Out wide = g.run(32, bf16), narrow = g.run(16, bf16);
+            const int64_t elem = bf16 ? 2 : 4;
+            const bool finite = all_finite_f32(narrow.state) && (bf16 ? all_finite_bf16(narrow.rows) : all_finite_f32(narrow.rows));
+            char name[96];
+            std::snprintf(name, sizeof name, "GDN of 16 value heads, %s, T=%lld: the first half of 32", bf16 ? "BF16" : "FP32", (long long) T);
+            ok &= report(name, finite && narrow.state == GdnChunk::cut(wide.state, VD * 4, 16 * S * 4) &&
+                                   narrow.hist == GdnChunk::cut(wide.hist, (int64_t) wide.hist.size(), (int64_t) narrow.hist.size()) &&
+                                   narrow.rows == GdnChunk::cut(wide.rows, VD * elem, 16 * S * elem));
+            if (T == 300) ok &= report("GDN of 16 value heads: 160 + 140 tokens as one chunk", g.run(16, bf16, 160) == narrow);
+        }
+    }
+    return ok;
+}
+void bench_gdn() {
+    const int64_t S = GdnChunk::S, T = 4096;
+    for (const int hv : {16, 32}) {
+        const int64_t c = 2 * 16 * S + hv * S, vd = hv * S;
+        auto *q = dev_n<uint16_t>((size_t) (T * c)), *z = dev_n<uint16_t>((size_t) (T * vd)), *rows = dev_n<uint16_t>((size_t) (T * vd));
+        auto *st = dev_n<float>((size_t) (S * vd)), *hi = dev_n<float>((size_t) c * 3), *cw = dev_n<float>((size_t) c * 4);
+        auto *ga = dev_n<float>((size_t) (T * hv)), *be = dev_n<float>((size_t) (T * hv)), *gm = dev_n<float>((size_t) S);
+        auto* y = dev_n<float>((size_t) (T * vd));
+        auto* work = dev_n<uint8_t>(k::gdn_work_bytes(T, hv, 16));
+        cudaEvent_t e0, e1;
+        ck(cudaEventCreate(&e0), "event");
+        ck(cudaEventCreate(&e1), "event");
+        std::vector<float> ms;
+        for (int i = 0; i < 60; ++i) {
+            ck(cudaEventRecord(e0), "event");
+            k::gdn_recurrence_bf16(st, hi, q, cw, ga, be, z, gm, 1e-6f, work, y, T, nullptr, k::GdnGate::Silu, nullptr, nullptr, rows, nullptr, hv, 16);
+            ck(cudaEventRecord(e1), "event");
+            ck(cudaEventSynchronize(e1), "event");
+            float t = 0.0f;
+            ck(cudaEventElapsedTime(&t, e0, e1), "event");
+            if (i >= 10) ms.push_back(t);
+        }
+        std::sort(ms.begin(), ms.end());
+        const double us = 1e3 * ms[ms.size() / 2], bytes = (double) T * (2 * c + 2 * vd + 2 * vd) + 2.0 * S * vd * 4;
+        std::printf("gdn_recurrence_bf16 HV=%d T=%lld: %.1f us, %.1f effective GB/s\n", hv, (long long) T, us, bytes / us * 1e-3);
+        for (void* p : std::initializer_list<void*>{q, z, rows, st, hi, cw, ga, be, gm, y, work}) cudaFree(p);
+    }
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     bool ok = true;
     // the head counts with kernels; any other pair is refused, never run as another geometry
-    const struct { int k_heads, v_heads; bool supported; } pairs[] = {{16, 48, true}, {16, 32, true}, {8, 16, true},
-                                                                      {8, 32, false}, {8, 48, false}, {16, 24, false}};
+    const struct { int k_heads, v_heads; bool supported; } pairs[] = {{16, 48, true}, {16, 32, true}, {16, 16, true},
+                                                                      {8, 16, true}, {8, 32, false}, {8, 48, false}, {16, 24, false}};
     for (const auto& c : pairs) {
-        char name[64];
-        std::snprintf(name, sizeof name, "gdn_prompt_supported of %d key and %d value heads", c.k_heads, c.v_heads);
-        ok &= report(name, k::gdn_prompt_supported(128, c.k_heads, c.v_heads, 4) == c.supported);
+        const bool right = k::gdn_prompt_supported(128, c.k_heads, c.v_heads, 4) == c.supported;
+        std::printf("gdn_prompt_supported of %d key and %d value heads: %s\n", c.k_heads, c.v_heads, right ? "ok" : "WRONG");
+        ok &= right;
     }
-    ok &= report("gdn_work_bytes grows with the key heads", k::gdn_work_bytes(300, 16, 16) > k::gdn_work_bytes(300, 16, 8));
+    const bool grows = k::gdn_work_bytes(300, 16, 16) > k::gdn_work_bytes(300, 16, 8);
+    std::printf("gdn_work_bytes with twice the key heads: %s\n", grows ? "larger" : "WRONG");
+    ok &= grows;
     const int64_t T = 300, H = 5120;
     std::vector<uint16_t> xb;
     std::vector<float> xf;
@@ -227,9 +334,10 @@ int main() {
         ok &= report("fp4 product_bf16", all_finite_f32(y1h) && all_finite_bf16(y2h) && round_rows(y1h) == y2h);
     }
     // GDN: the gating projection, the conv and the recurrence on BF16 rows
-    for (const int HV : {48, 32}) {
+    ok &= gdn_16_value_heads();
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) bench_gdn();
+    for (const int HV : {48, 32, 16}) {
         const int64_t S = 128, C = 2 * 16 * S + HV * S, VD = HV * S;
-        if (!k::gdn_prompt_supported((int) S, 16, (int) HV, 4)) return 77;
         std::vector<uint16_t> wab;
         std::vector<float> wabf;
         pair((size_t) 2 * HV * H, 0.02f, wab, wabf);
