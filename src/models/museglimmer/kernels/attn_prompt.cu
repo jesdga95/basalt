@@ -771,12 +771,13 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     if (p.kv_type == KvType::F16) {
         if (!try_launch_staged<F16, 48, 3>(p, a, rows, G, st)) launch<F16, 48, 3>(a, rows, G, st);
     } else if (p.kv_type == KvType::I8) {
-        // Two positions per block and two KV heads fit one wave. Only a complete prefetched cache has this layout.
-        constexpr int sms = 170;
+        // A pair of positions needs one block per KV head, even for a final unpaired position.
+        // The pipeline fits in a single wave only when both heads fit for every pair.
         const int64_t cell = kv_cell_bytes(KvType::I8, p.sh.n_kv, HD);
-        const bool short_read = p.prefetched && !p.host_vmm && !p.sh.window && p.sh.n_kv == 2 && G == 16 && rows <= sms &&
+        const bool short_read = p.prefetched && !p.host_vmm && !p.sh.window && p.sh.n_kv == 2 && G == 16 &&
                                 p.pos0 + rows >= 4096 && p.kv.cap == p.pos0 + rows && p.kv.cs == cell && p.kv.vcs == cell &&
-                                p.stage_bytes / (2 * HD * sizeof(__half)) >= (size_t) p.kv.cap && device_sms() == sms;
+                                p.stage_bytes / (2 * HD * sizeof(__half)) >= (size_t) p.kv.cap &&
+                                rows <= 2 * (device_sms() / p.sh.n_kv);
         if (short_read) {
             if (!try_launch_staged<I8, 32, 4, true>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
         } else if (expand_fp16) {

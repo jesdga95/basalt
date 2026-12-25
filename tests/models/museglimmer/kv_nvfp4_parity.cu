@@ -301,7 +301,38 @@ void prompt(int64_t pos0, int rows) {
 
 
 // ---- prompt attention matches inline conversion bit for bit, including short prompts and strided caches
-enum class Stage { Expanded, Inline, HostRaw, HostStrided, DevicePacked };
+enum class Stage { Expanded, Pipelined, Inline, HostRaw, HostStrided, DevicePacked };
+
+// Both staged paths write the same planes. Inspect the actual launch to distinguish them.
+void check_prefetch_wave(const mg::AttnPrompt& a, int rows, bool pipeline) {
+    cudaStream_t st;
+    cudaGraph_t graph;
+    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    mg::attn_prompt(a, rows, st);
+    ck(cudaStreamEndCapture(st, &graph));
+    size_t count = 0;
+    ck(cudaGraphGetNodes(graph, nullptr, &count));
+    std::vector<cudaGraphNode_t> nodes(count);
+    ck(cudaGraphGetNodes(graph, nodes.data(), &count));
+    int dev = 0, sms = 0, pipes = 0;
+    ck(cudaGetDevice(&dev));
+    ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    for (auto node : nodes) {
+        cudaGraphNodeType type;
+        ck(cudaGraphNodeGetType(node, &type));
+        if (type != cudaGraphNodeTypeKernel) continue;
+        cudaKernelNodeParams params{};
+        ck(cudaGraphKernelNodeGetParams(node, &params));
+        if (params.blockDim.x != (1 + 2 * 3) * 32) continue;  // producer and two three-warp groups
+        ++pipes;
+        check(params.gridDim.x <= (unsigned) sms, "prefetched pipeline fits one wave");
+    }
+    ck(cudaGraphDestroy(graph));
+    ck(cudaStreamDestroy(st));
+    check(count > 0 && pipes == (pipeline ? 1 : 0), "prefetched prompt selects the expected launch");
+}
+
 void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t cap, int64_t pos0, int64_t rows,
                            const char* kind, Stage stage, int64_t stage_cells = 0, bool prefetched = false) {
     const int64_t cb = mg::kv_cell_bytes(kt, KV, HD);
@@ -404,6 +435,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     std::snprintf(what, sizeof what, "prompt bits, staging and fallback (%s, %s)", label, kind);
     const bool finite = std::all_of(os.begin(), os.end(), [](float x) { return std::isfinite(x); });
     check(eq && fallback_ok && state_fallback_ok && planes_ok && finite, what);
+    if (prefetched) check_prefetch_wave(a, (int) rows, stage == Stage::Pipelined);
     if ((stage_cells || prefetched) && cells <= 4096) {
         const auto decoded = [&](const std::vector<uint8_t>& cache) {
             std::vector<float> values((size_t) cells * KV * HD);
@@ -548,13 +580,21 @@ int main(int argc, char** argv) {
     int dev = 0, sms = 0;
     ck(cudaGetDevice(&dev));
     ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    const auto short_stage = sms == 170 ? Stage::Expanded : Stage::Inline;
+    const auto short_stage = [sms](int rows) {
+        if (KV * ((rows + 1) / 2) <= sms) return Stage::Pipelined;
+        return rows >= 128 ? Stage::Expanded : Stage::Inline;
+    };
     const auto i8 = mg::KvType::I8;
     prompt_staged_bitwise(i8, "int8", 0, 4095, 4036, 59, "prefetched, below threshold", Stage::Inline, 0, true);
-    prompt_staged_bitwise(i8, "int8", 0, 4096, 4037, 59, "prefetched, exact threshold", short_stage, 0, true);
-    for (int rows : {1, 47, 65, 85, 86, 127, 128, 129, 169, 170, 171})
-        prompt_staged_bitwise(i8, "int8", 0, 8193 + rows, 8193, rows, "prefetched, partial tile",
-                               rows >= 128 ? Stage::Expanded : short_stage, 0, true);
+    prompt_staged_bitwise(i8, "int8", 0, 4096, 4037, 59, "prefetched, exact threshold", short_stage(59), 0, true);
+    const int wave = 2 * (sms / KV);
+    std::vector<int> widths{1, 47, 65, 127, 128, 129, wave / 2, wave / 2 + 1, wave - 1, wave, wave + 1};
+    std::sort(widths.begin(), widths.end());
+    widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
+    for (int rows : widths)
+        if (rows > 0)
+            prompt_staged_bitwise(i8, "int8", 0, 8193 + rows, 8193, rows, "prefetched, partial tile",
+                                   short_stage(rows), 0, true);
     prompt_staged_bitwise(i8, "int8", 0, 8192, 4096, 65, "partial cache", Stage::Inline, 0, true);
     prompt_staged_bitwise(i8, "int8", 2048, 4128, 4063, 65, "ring", Stage::Inline, 0, true);
     prompt_staged_bitwise(i8, "int8", 0, 4155, 4096, 59, "packed device cache", Stage::DevicePacked);
