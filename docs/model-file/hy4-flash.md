@@ -2,7 +2,7 @@
 
 ## Hy4.1-flash Q6_K pack
 
-[Convert from Tencent BF16](../models/hy4-flash.md#hy41-flash-from-bf16) to build
+[Convert from Tencent BF16](../models/hy41-flash.md#convert-from-bf16) to build
 `Hy4.1-flash-Q6_K.basalt`. The standard uses Q6_K for all 512 routed experts in each of layers 1–41.
 Each expert contains gate, up and down matrices in that order. Each row holds whole 256-value
 blocks of 210 bytes. There is no per-expert scale tail. The three 1,536 × 1,536 matrices take

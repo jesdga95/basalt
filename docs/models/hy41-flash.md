@@ -1,8 +1,108 @@
 # Hy4.1-flash
 
-[Convert Tencent's BF16 weights](hy4-flash.md#hy41-flash-from-bf16) to
-`Hy4.1-flash-Q6_K.basalt`. The pack includes the DFly2.1 drafter. See the
-[precision comparison](../precision/hy4-flash.md#hy41-flash) for the KV cache choices.
+Tencent's Hy4.1-flash (`tencent/Hy4.1-flash`) runs on the `hy4flash` architecture. Its architecture, memory, cards, slots
+and tools work as on [Hy4-flash](hy4-flash.md). This page covers what differs: the pack, the DFly2.1 drafter and the thinking levels.
+
+- [Precision](../precision/hy41-flash.md): quality against BF16, KV cache formats and long-context checks.
+- [Benchmarks and checks](hy41-flash-benchmarks.md): the standard benchmark, tuning runs and port checks.
+
+## Convert from BF16
+
+**Q6_K is the default for all 41 routed expert layers.** Dense projections stay Q8_0,
+Engram tables use E4M3 and DFly2.1 uses its BF16 projections. The standard pack takes about 183.5 GiB
+on disk and loaded 122.1 GiB of weights in the [WikiText-2 comparison](../precision/hy41-flash.md#against-the-bf16-reference).
+Allow additional room for the context and working buffers. The KV cache defaults to FP16.
+For a smaller sparse cache, experimental `--kv int8` kept 89.06% top-1 agreement on the short WikiText-2 check.
+`--kv fp8` and `--kv nvfp4` save more memory with [larger losses in agreement](../precision/hy41-flash.md#cache-precision).
+Image preprocessing and the encoder run, but the projector output has not been compared with BF16
+([check](hy41-flash-benchmarks.md#long-prompts-and-images)).
+
+From the Basalt checkout, set `LLAMA` to a llama.cpp checkout with Hy4.1 support (tested with
+`3a4d30417`). Install the Python dependencies for both converters. Start with
+[Tencent's BF16 tensors](https://huggingface.co/tencent/Hy4.1-flash/tree/e08355106a4203e212bc512c809912a28d2509ff).
+The full BF16 GGUF takes another 409 GiB. Skip the download or GGUF export if you have those inputs.
+
+```sh
+HF="$PWD/Hy4.1-flash"
+hf download tencent/Hy4.1-flash --revision e08355106a4203e212bc512c809912a28d2509ff --local-dir "$HF"
+python3 "$LLAMA/convert_hf_to_gguf.py" "$HF" --outtype bf16 --outfile Hy4.1-flash-BF16.gguf
+python3 "$LLAMA/convert_hf_to_gguf.py" "$HF" --outtype bf16 --mmproj --outfile mmproj-Hy4.1-flash.gguf
+python3 tools/convert/convert.py --gguf Hy4.1-flash-BF16.gguf --hf-dir "$HF" \
+    --mmproj mmproj-Hy4.1-flash.gguf --dfly "$HF/model-00132-of-00132.safetensors" \
+    --workers 16 --out Hy4.1-flash-Q6_K.basalt
+python3 tools/convert/convert.py --verify Hy4.1-flash-Q6_K.basalt --gguf Hy4.1-flash-BF16.gguf \
+    --hf-dir "$HF" --workers 16
+```
+
+The converter recognizes a `Hy4.1-flash` prefix in the BF16 GGUF name or filename. For generic filenames
+pass `--name "Hy4.1-flash Q6_K"`. Omit `--dfly` for a target-only pack. For text only, skip the projector
+export and replace `--mmproj mmproj-Hy4.1-flash.gguf` with `--no-vision`. For the smaller NVFP4 variant,
+add `--nvfp4` and change both output and verification filenames. The separate `--dense-q6k` option
+changes dense projections on the NVFP4 path. Rebuild from BF16 to change expert precision.
+
+## Attaching DFly2.1 to an existing INT4 pack
+
+For a target-only Hy4.1 INT4 pack whose config describes a separate FP8 drafter head, use the BF16
+checkpoint's shared-head drafter instead. Set `HF` to the BF16 checkpoint directory. This changes the
+pack in place, so use a working copy. Keep the undo directory for rollback.
+
+```sh
+python3 tools/convert/convert.py --into Hy4.1-INT4-copy.basalt --undo-dir undo-dfly21 \
+  --dfly "$HF/model-00132-of-00132.safetensors" --hf-dir "$HF"
+```
+
+The converter compares the target and donor drafter settings, allowing the head and its provenance
+to differ. It preserves the original target config. The standalone FP8 drafter head remains unsupported.
+
+## Smaller intermediate GGUF
+
+To save intermediate disk space during Q6_K or NVFP4 conversion, the BF16 GGUF can omit **all** routed expert
+matrices. Keep the routers and shared experts. Pass the original BF16 checkpoint as `--hf-dir` for both
+conversion and `--verify`. Basalt reads each expert's gate and up halves from the fused `gate_up_proj` and
+the matching `down_proj` from the checkpoint, then applies the same rounding as for a complete GGUF.
+The source files must come from the same checkpoint revision. A partially populated expert set fails conversion.
+
+For the pinned Hy4.1 checkpoint, the 82 routed expert tensors each occupy their own shard. To prepare a smaller
+GGUF, create a separate directory with links to the tokenizer, configuration files and all shards except those
+holding `model.layers.*.mlp.experts.*` or `model.dfly_layers.*`. Give that directory a copy of the safetensors
+index listing only the linked shards. Keep the original checkpoint intact. Run llama.cpp's
+`convert_hf_to_gguf.py` on the separate directory with `--outtype bf16 --no-ple`. This leaves the Engram
+metadata in the GGUF. Basalt reads the four BF16 tables from the original checkpoint in layer order.
+
+## Building the BF16 reference
+
+For a [WikiText KLD reference](../precision/quality.md), use the **full** GGUF from the first example.
+The smaller GGUF above needs Basalt's checkpoint reader and cannot run by itself in llama.cpp. With
+llama.cpp `3a4d30417`, check the dry run for 1,380 tensors (about 438.8 GB), including 41 sets of
+gate, up and down expert weights and the combined Engram table. Use a separate output from Hy4-flash.
+Keep automatic BOS insertion off so each chunk uses the same first token that Basalt reads from the base.
+
+```sh
+llama-perplexity -m Hy4.1-flash-BF16.gguf -f wikitext-2-raw/wiki.test.raw --no-escape \
+    --kl-divergence-base hy41flash-bf16-base.kld -c 512 -b 2048 -ub 2048 --chunks 100 \
+    --override-kv tokenizer.ggml.add_bos_token=bool:false --cpu-moe -ot per_layer_token_embd=CPU \
+    --load-mode mmap --no-repack
+```
+
+## Drafting
+
+Hy4.1-flash uses DFly2.1. It drafts up to seven tokens starting at the anchor, with an eight-token verification
+window. With `--suffix-draft 0`, the default window is still eight rows for DFly2.1 and six for DFly2.
+Use `--spec 6` to cap DFly2.1 at five drafts plus the anchor.
+
+The draft policy estimates the cost of a verification window from the fraction of routed
+experts outside GPU memory. It counts expert slots across both cards in peer or split mode
+and excludes the dense layer. This gives wider windows a higher starting cost when experts
+spill to RAM. Measured window times refine the estimate unless `--reproducible` is set.
+
+Three gates mix the same projection into the first three rows. At each step a rank-128 correction,
+scaled for that slot, changes the vocabulary scores before greedy selection. Confidence uses both the hidden
+row and the scaled correction. Once the first slot passes the confidence check, DFly2.1 scores the full
+vocabulary for all requested rows together. It applies corrections in order because each one uses the
+previous token. A later early stop skips the remaining corrections. DFly2.1 keeps its own matrices in
+BF16 with FP32 activations. The shared target head stays Q8_0. This costs about 729 MiB more GPU memory
+than rounding the drafter projections to Q8_0 while keeping the KV expansion in BF16. The on-disk pack
+is unchanged.
 
 ## Chat
 
@@ -10,112 +110,3 @@ The released Hy4.1 template supports `high` (the default) and `none`. Requests f
 `low` and `medium` render as `high`. The template rejects `max`, including the
 `xhigh` alias. Read the supported tiers from `/v1/models` when switching between
 Hy4 releases. The original Hy4-flash template also supports `max`.
-
-## Standard benchmark
-
-Run the [community preset](../community.md) on two cards with the larger card first.
-Replace `NAME` with your submitter name.
-
-```sh
-bin/basalt-bench --community --submitter NAME --model models/Hy4.1-flash-Q6_K.basalt \
-    --gpu 0,1 --gpu-mode peer
-```
-
-The registry identifies Hy4.1-flash from the logit correction rank of 128 in the embedded
-Hugging Face configuration. The pack filename does not select the model. Hy4-flash and
-Hy4.1-flash share the `hy4flash` fixtures. Their community rows use separate directories.
-
-The preset selects INT8 KV and leaves DFly2.1 on. For a separate comparison with the
-default FP16 cache, run all three decode fixtures together in their standard order.
-Draft state carries over between requests. The [two-fixture tuning runs](hy4-flash.md#dfly21-verification-time)
-omit structured output, so their prose scores can differ.
-
-```sh
-bin/basalt-bench --model models/Hy4.1-flash-Q6_K.basalt --gpu 0,1 --gpu-mode peer \
-    -t conv,struct,prose -p 16k,64k --spec 8 --seed 1 --logs hy41-fp16 -o json -- \
-    --suffix-draft 0 --pool-workers 15 --peer-reserve-mib 768 --vram-reserve-mib 768 --kv fp16
-```
-
-## Port checks
-
-The [community run](../community/runs/hy4.1-flash/241fa01bc866.json) used build
-`86b32e230f`, an RTX 5090 at 475 W and an RTX 5060 Ti at 180 W. The checks below used
-that engine with FP16 KV, 15 CPU workers, 3,444 primary expert copies and promotions
-disabled. The GPU checks use the same Hy4.1 Q6_K pack on both sides.
-
-```bash
-pack=models/Hy4.1-flash-Q6_K.basalt
-placement=(--kv fp16 --pool-workers 15 --expert-cache 3444 --diag-tier-frozen)
-bin/basalt --model "$pack" --gpu 0 --max-running 4 --tokens-file data/bench/hy4flash/conv.ids \
-    --max-new 64 --diag-batch-check "${placement[@]}"
-python3 tools/batch_identity.py bin/basalt --model "$pack" --fixtures data/bench/hy4flash \
-    --tokens 64 --slots 2,4 -- --gpu 0 "${placement[@]}"
-python3 tools/gpu_identity.py bin/basalt --model "$pack" --fixtures data/bench/hy4flash \
-    --tokens 64 --mode-flags "--gpu 0,1 --gpu-mode peer" -- "${placement[@]}"
-```
-
-All 896 windows in the four-slot batch check matched. The six session copies matched
-on all 384 rows for greedy picks, logits and native logprobs. The two-slot and
-four-slot serving runs reproduced all 128 and 256 tokens respectively.
-
-**Changing card count can change greedy output.** The serving comparison matched on
-conversation, structured output and long prefill. Prose first differed at step 48.
-To separate that difference from run-to-run variation, record and replay the same
-picks with the [GPU conformance check](../architecture/multi-gpu.md).
-
-```bash
-check=(--model "$pack" "${placement[@]}" --tokens-file data/bench/hy4flash/prose.ids --max-new 64 --diag-gpu-check)
-bin/basalt "${check[@]}" --gpu 0,1 --gpu-mode peer --diag-gpu-trace prose.bin
-bin/basalt "${check[@]}" --gpu 0,1 --gpu-mode peer --diag-gpu-ref prose.bin
-bin/basalt "${check[@]}" --gpu 0 --diag-gpu-ref prose.bin
-```
-
-The frozen peer replay matched all 64 steps bit for bit. One card matched 63 greedy
-picks, with mean KLD 0.00379 against the peer trace and maximum step KLD 0.0476.
-The last command reports a difference and exits with status 1. The peer handled 6.8%
-of expert lookups in this trace. Removing it raised the CPU share from 51.7% to 58.4%.
-These trace comparisons measure agreement between placements, separate from
-[quality against BF16](../precision/hy4-flash.md#hy41-flash).
-
-### Long prompts and images
-
-With the pack under `models/Hy4.1-flash-Q6_K.basalt`, run
-`ctest --test-dir build -R '^hy41flash_prompt_steps_test$' -V`. The test reads
-4,500 tokens as one chunk and again in chunks of 1,024. Both picked token 220
-on the last row. KL divergence from the smaller chunks to one chunk was
-0.005040, below the test limit of 0.01. This checks prompt chunking only.
-It does not establish exact logprob agreement during long speculative decoding.
-
-The CPU image test compares the full normalized RGB patch stream of the repository
-logo with Transformers 5.27.1 `HYV4VLImageProcessorPil` and the checkpoint's processor
-configuration. Use Pillow 12.3.0 to reproduce its bicubic resize. Pillow 13.0.0 gave
-different pixels. The 16 × 58 patch grid is reordered into 2 × 2 groups for the encoder.
-The test checks each value within 1e-7 of its normalized byte and hashes all 712,704 bytes.
-
-With the Q6_K pack loaded on the main GPU, the engine's `ENC` request for
-`assets/basalt-lockup-light.png` reported a 928 × 256 canvas. The output held
-240 finite, nonempty rows of width 3,072, including one newline per group of
-29 merged patches. This checks the encoder path and shape. It does not compare
-the real projector's output against a BF16 reference.
-
-### Draft cache gather
-
-Run `ctest --test-dir build -R '^hy4flash_dfly_parity$' -V` for the row checks and
-timings. The test repeats a permutation of 8,192 rows 100 times on a warm cache.
-Each row contributes its source stride, a four-byte cell index and 1,152 bytes of
-FP16 output. These logical rates can exceed the card's physical memory bandwidth
-because the same buffers stay hot. The timings below used an RTX 5090 at 475 W
-with the test from `49959fc1a`.
-
-| Source | µs per call | Logical GB/s |
-| --- | ---: | ---: |
-| FP16 | 10.33 | 1,830.9 |
-| FP32 | 10.51 | 2,696.9 |
-| FP8 | 10.58 | 1,403.1 |
-| INT8 | 10.80 | 1,410.9 |
-| NVFP4 | 11.28 | 1,141.5 |
-
-Compiling the changed CUDA files individually in Release mode with CUDA 13.4
-gave these sums of `nvcc --time` phases on a Core Ultra 9 285K. The drafter
-(`dfly_kernels.cu`, SM 120) took 1.98 s, the indexer (`indexer.cu`, SM 120a)
-1.30 s and attention (`mla.cu`, SM 120a) 7.60 s.
