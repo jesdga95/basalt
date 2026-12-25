@@ -209,7 +209,7 @@ public:
     // windows captured per card when SplitShared::prototype_mode() is on. Shipped paths are
     // unchanged while it is off.
     bool split_forward_prototype(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds,
-                                 std::string& err);
+                                std::string& err, int vhead = 0);
     bool batch_forward_prototype(const model::BatchView& v, std::string& err);
     const std::vector<std::unique_ptr<SplitGraphCache>>& split_decode_graph_caches() const {
         return split_decode_graphs_;
@@ -386,13 +386,20 @@ private:
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0);
     /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
     bool ensure_exact_logits(std::string& err);
-    bool split_forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
+    /// The split exact-logit fallback: the whole head over `head_rows` rows of `hn` (rows of
+    /// `hn` in total) with `w`'s q8_1 scratch on `stream` (card 0's Work and stream), into
+    /// `logits_`. Callers pass card 0's actual Work: SplitShared's card-0 Work with `tap_` for
+    /// decode, the active stage's BatchCard::w with its `w.hn` for batch.
+    bool ensure_exact_logits_split(Work& w, const float* hn, int rows, int head_rows, cudaStream_t stream,
+                                  std::string& err);
+    bool split_forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err,
+                       int vhead = 0);
     /// Shared split decode window: `captured` runs each card's embed + block range through
     /// capture_or_get_prototype_graph (per-card graphs, hops outside capture); direct runs
     /// the same setup, staging, card loops and teardown with plain launches. --diag-gpu-same
     /// and embeds != nullptr always run direct, as the prototype guard requires.
     bool split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds,
-                            std::string& err, bool captured);
+                           std::string& err, bool captured, int vhead = 0);
     /// Shared per-card prototype capture: replay a cached body/finish_head, run `run_body`
     /// direct when the key is marked nocapture (or a finish_head has no cached body),
     /// otherwise capture it on `st` under the capture observer, evicting stale buckets

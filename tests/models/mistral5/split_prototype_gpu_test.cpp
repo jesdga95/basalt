@@ -9,6 +9,7 @@
 #include "models/mistral5/session_internal.hpp"
 #include "models/mistral5/split_prototype.hpp"
 #include "models/mistral5/split_run.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 
 #include <cuda_runtime.h>
 
@@ -572,7 +573,60 @@ void check_graph_caches(const std::vector<int>& devs, const std::string& pack) {
     }
 }
 
+void test_graph_prototype_vhead_finish_head(const std::vector<int>& devs, const std::string& pack) {
+    using namespace basalt::models::mistral5;
+    // Regression for the split decode graph key: with vhead != 0, card 0's body
+    // and finish_head must share one SplitGraphSet key. The pre-fix
+    // `finish_head ? vhead : 0` keyed the body with vhead 0 and the finish_head
+    // with vhead 1, so the finish_head lookup missed and ran direct every time.
+    basalt::model::Started started = start_proto_model(pack, devs, true);
+    const std::vector<int32_t> prompt = make_prompt(32);
+    const int64_t pos0 = (int64_t) prompt.size() - 1;
+    for (auto& s : started.sessions) {
+        basalt::model::PrefillRequest p;
+        p.tokens = prompt.data();
+        p.n_tokens = (int) prompt.size() - 1;
+        p.total_tokens = p.n_tokens;
+        if (const basalt::model::Result e = s->prefill_chunk(p); !e.ok()) die("prefill", e.message);
+    }
+    Session* leader = dynamic_cast<Session*>(started.sessions[0].get());
+    const auto* mm = dynamic_cast<const Mistral5Model*>(started.model.get());
+    if (!leader || !mm || !mm->split_shared()) { check(false, "vhead finish_head check needs a split Session"); return; }
+    SplitShared* sp = mm->split_shared();
+    check(mm->vproxy() != nullptr && mm->vhead_scratch() != nullptr &&
+              basalt::kernels::mx_vhead_supported((int) mm->geo().n_embd, (int) mm->geo().n_vocab, 1),
+          "vhead finish_head fixture admits the card-0 vhead proxy and scratch");
+    if (!mm->vproxy() || !mm->vhead_scratch()) return;
+    cudaSetDevice(devs[0]);
+    const int32_t tok = prompt.back();
+    split_prototype::graph_capture_observer_for_test() = split_prototype::GraphCaptureObserver{};
+    std::string err;
+    const bool ok1 = leader->split_forward_prototype(&tok, 1, pos0, 1, nullptr, err, 1);
+    check(ok1, "vhead=1 prototype decode window runs" + (err.empty() ? "" : " (" + err + ")"));
+    const auto& obs1 = split_prototype::graph_capture_observer_for_test();
+    check(obs1.captures_started == 3 && obs1.captures_completed == 3,
+          "first vhead=1 decode window captured 2 bodies plus the card-0 finish_head");
+    const bool ok2 = leader->split_forward_prototype(&tok, 1, pos0 + 1, 1, nullptr, err, 1);
+    check(ok2, "second vhead=1 prototype decode window runs" + (err.empty() ? "" : " (" + err + ")"));
+    const auto& obs2 = split_prototype::graph_capture_observer_for_test();
+    check(obs2.captures_started == 3 && obs2.captures_completed == 3,
+          "second vhead=1 decode window replayed body and finish_head with no new capture");
+    bool all_on_card = true, off_card = false;
+    for (int c = 0; c < 2; ++c)
+        if (TierExperts* ex = mm->experts(c)) {
+            all_on_card = all_on_card && ex->all_on_card();
+            off_card = off_card || ex->off_card();
+        }
+    const SplitGraphKey key = split_decode_graph_key(0, 1024, all_on_card, off_card, 1, 1, 1, false,
+                                                     sp->window_hop_transport(0));
+    const auto& caches = leader->split_decode_graph_caches();
+    const SplitGraphSet* set = caches.size() == 2 && caches[0] ? caches[0]->find(key) : nullptr;
+    check(set && set->body.valid() && set->finish_head && set->finish_head->valid(),
+          "card-0 vhead=1 key holds body and finish_head in one SplitGraphSet");
+    check(leader->batch_captured() == false, "vhead finish_head check keeps Session::batch_captured() == false");
+}
 void test_graph_prototype_embeds_bypass(const std::vector<int>& devs, const std::string& pack) {
+
     using namespace basalt::models::mistral5;
     basalt::model::Started started = start_proto_model(pack, devs, true);
     const std::vector<int32_t> prompt = make_prompt(32);
@@ -635,6 +689,7 @@ int main(int argc, char** argv) {
     test_transport_ring_probe(devs);
     if (!pack.empty()) test_graph_prototype_per_card_capture(devs, pack);
     if (!pack.empty()) test_graph_prototype_embeds_bypass(devs, pack);
+    if (!pack.empty()) test_graph_prototype_vhead_finish_head(devs, pack);
     else std::printf("skip test_graph_prototype_per_card_capture: no Mistral 5 tiny pack\n");
     std::printf("\nmistral5_split_prototype_gpu_test: %d failures\n", failures);
     return failures == 0 ? 0 : 1;

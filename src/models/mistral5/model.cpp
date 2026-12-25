@@ -1030,6 +1030,37 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     return {};
 }
 
+bool Mistral5Model::init_split_vhead(std::string& err) {
+    if (!split() || tp2_ || !split_optional_ready_ || split_optional_.cards.empty()) return true;
+    const SplitOptionalCardPlan& plan = split_optional_.cards[0];
+    if (plan.vhead_proxy == 0 || plan.vhead_scratch == 0) return true;
+    const int E = (int) pack_.geo.n_embd;
+    const int64_t V = pack_.geo.n_vocab;
+    if (!basalt::kernels::mx_vhead_supported(E, (int) V, kRows)) return true;
+    const core::OnDevice on(card_device(0));
+    if (vproxy_.empty()) vproxy_.assign(1, nullptr);
+    if (vproxy_[0] != nullptr || vhead_scr_ != nullptr) return true;   // already packed
+    vproxy_[0] = static_cast<uint8_t*>(device_buf(basalt::kernels::mx_vproxy_bytes(E, V)));
+    vhead_scr_ = vproxy_[0] ? device_buf(plan.vhead_scratch) : nullptr;
+    if (!vproxy_[0] || !vhead_scr_) {
+        basalt::log::warn("basalt mistral5", "split verify head skipped (insufficient VRAM)");
+        vproxy_[0] = nullptr;
+        vhead_scr_ = nullptr;
+        return true;   // degrade: every window runs the exact head
+    }
+    const bool zeroed = cudaMemset(vhead_scr_, 0, plan.vhead_scratch) == cudaSuccess;
+    basalt::kernels::mx_vproxy_pack(head_.w, E, head_.rows, vproxy_[0], nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess || !zeroed) {
+        err = "the split verify head's copy failed";
+        vproxy_[0] = nullptr;
+        vhead_scr_ = nullptr;
+        return false;
+    }
+    basalt::log::info("basalt mistral5", "split verify head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) V,
+                      (double) plan.vhead_proxy / (double) kMiB);
+    return true;
+}
+
 uint64_t Mistral5Model::prompt_room() const { return tp2_ ? 0 : prompt_room(0); }
 
 uint64_t Mistral5Model::prompt_room(int card) const {

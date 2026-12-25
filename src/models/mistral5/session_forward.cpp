@@ -55,8 +55,9 @@ bool Session::check(std::string& err) {
 // A split window: each card's blocks on that card's stream and state, the residual streams handed on through mapped
 // pinned memory between adjacent cards and back to card 0, which runs the final norm, tap and head. With --diag-gpu-same
 // every range runs in turn on card 0's stream and Work without the flags. Direct launches only: no graph capture.
-bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
-    return split_forward_impl(tokens, rows, pos0, head, embeds, err, false);
+bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err,
+                            int vhead) {
+    return split_forward_impl(tokens, rows, pos0, head, embeds, err, false, vhead);
 }
 
 // Shared split decode window: one setup, staging, card-window loop and teardown for both
@@ -69,7 +70,7 @@ bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int h
 // turn on card 0) and embeds != nullptr keep the serial path: a captured graph would bake
 // the embeds device pointer, which the key does not cover.
 bool Session::split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds,
-                                 std::string& err, bool captured) {
+                                 std::string& err, bool captured, int vhead) {
     SplitShared* sp = m_.split_shared();
     adapted_ = adapter_ >= 0;   // the rows staged below carry this session's adapter index
     if (!sp) {
@@ -81,6 +82,7 @@ bool Session::split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, 
     const int E = g_.n_embd;
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
+    if (!m_.vproxy() || !m_.vhead_scratch() || !bk::mx_vhead_supported(E, (int) g_.n_vocab, head)) vhead = 0;   // no proxy on card 0: the exact head
     const bool same = m_.split_same();
     bool all_on_card = true, off_card = false;
     if (captured)
@@ -129,14 +131,14 @@ bool Session::split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, 
             else embed_streams(m_.embedding(), w.io, rows, E, w.streams, st);
         }
         body_range(w, rows, head_arg, keys, true, finish_head ? m_.block_end(0) : m_.block_begin(c),
-                   finish_head ? m_.block_end(0) : m_.block_end(c), c, finish_head);
+                   finish_head ? m_.block_end(0) : m_.block_end(c), c, finish_head, finish_head ? vhead : 0);
     };
     const auto run_card = [&](int c, Work& w, const cudaStream_t st, bool finish_head, int head_arg) -> bool {
         if (!captured) {
             run_body(c, w, st, finish_head, head_arg);
             return true;
         }
-        const SplitGraphKey key = split_decode_graph_key(c, keys, all_on_card, off_card, head, rows, 0,
+        const SplitGraphKey key = split_decode_graph_key(c, keys, all_on_card, off_card, head, rows, c == 0 ? vhead : 0,
                                                          adapted_, sp->window_hop_transport(c));
         return capture_or_get_prototype_graph(*split_decode_graphs_[(size_t) c], key, st,
                                              [&] { run_body(c, w, st, finish_head, head_arg); }, finish_head, c,
@@ -192,7 +194,7 @@ bool Session::split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, 
     win_pos_ = pos0;
     win_rows_ = rows;
     win_inplace_ = rows == 1;
-    head_exact_ = true;
+    head_exact_ = head == 0 || !vhead;
     win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
@@ -285,8 +287,8 @@ bool Session::capture_or_get_prototype_graph(SplitGraphCache& cache, const Split
 // Delegates to split_forward_impl(captured=true); --diag-gpu-same and embeds != nullptr
 // fall back to the serial path inside the shared implementation.
 bool Session::split_forward_prototype(const int32_t* tokens, int rows, int64_t pos0, int head,
-                                      const float* embeds, std::string& err) {
-    return split_forward_impl(tokens, rows, pos0, head, embeds, err, true);
+                                      const float* embeds, std::string& err, int vhead) {
+    return split_forward_impl(tokens, rows, pos0, head, embeds, err, true, vhead);
 }
 
 // A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
@@ -296,8 +298,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         return forward_tp2(tokens, rows, pos0, head, head > 0 ? 1 : 0, err, false, false);
     if (m_.split()) {
         if (SplitShared* sp = m_.split_shared(); sp && sp->prototype_mode() && !m_.split_same())
-            return split_forward_prototype(tokens, rows, pos0, head, embeds, err);
-        return split_forward(tokens, rows, pos0, head, embeds, err);
+            return split_forward_prototype(tokens, rows, pos0, head, embeds, err, vhead);
+        return split_forward(tokens, rows, pos0, head, embeds, err, vhead);
     }
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err)) return false;
@@ -931,8 +933,48 @@ void Session::body_range(Work& w, int rows, int head, int64_t keys, bool window,
     restore();
 }
 
+bool Session::ensure_exact_logits_split(Work& w, const float* hn, int rows, int head_rows, cudaStream_t stream,
+                                        std::string& err) {
+    if (head_rows <= 0) return true;
+    if (rows < head_rows) {
+        err = "the window's states are gone";
+        return false;
+    }
+    const core::OnDevice on(m_.card_device(0));   // card 0's device for the whole recompute
+    const cudaStream_t saved = stream_;
+    stream_ = stream;   // mx8 launches on the session's stream member: point it at card 0's stream for the scope
+    bool ok = false;
+    try {
+        mx8(w, m_.head(), hn + (size_t) (rows - head_rows) * g_.n_embd, head_rows, logits_);
+        ok = check(err);
+    } catch (const std::exception& e) {
+        err = e.what();
+    }
+    stream_ = saved;
+    if (ok) ok = cudaStreamSynchronize(stream) == cudaSuccess;   // the same stream mx8 ran on
+    if (!ok && err.empty()) err = "the head failed";
+    return ok;
+}
+
 bool Session::ensure_exact_logits(std::string& err) {
     if (m_.tp2()) return ensure_full_logits_tp2(err);
+    if (head_exact_ || head_rows_ <= 0) return true;
+    if (m_.split()) {
+        SplitShared* sp = m_.split_shared();
+        if (!sp || sp->cards.empty()) {
+            err = "mistral5: the split's shared state is missing";
+            return false;
+        }
+        if (win_rows_ < head_rows_) {
+            err = "the window's states are gone";
+            return false;
+        }
+        // Card 0's actual Work (its xq scratch) and tap_: the hidden states the finish-head
+        // normed, on card 0's stream -- not the session's single-card Work/stream.
+        const bool ok = ensure_exact_logits_split(sp->card(0).work, tap_, win_rows_, head_rows_, sp->card(0).stream, err);
+        head_exact_ = ok;
+        return ok;
+    }
     if (head_exact_ || head_rows_ <= 0) return true;
     if (win_rows_ < head_rows_) {
         err = "the window's states are gone";

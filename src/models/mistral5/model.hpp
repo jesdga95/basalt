@@ -238,6 +238,10 @@ public:
     SplitShared* split_shared() const { return split_shared_.get(); }
     const SplitOptionalPlan& split_optional_plan() const { return split_optional_; }
     bool shared_init(std::string& err);
+    /// Allocate and pack card 0's mx_vhead proxy/scratch when the split optional plan admitted
+    /// them (shared_init, after the plan is computed); no-op otherwise. Failure degrades to no
+    /// vhead, leaving the exact head path intact.
+    bool init_split_vhead(std::string& err);
     /// Card `card`'s KV pool: one conversation of its cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool(0); }
     core::SharedKvPool& kv_pool(int card) const { return *kv_pools_[(size_t) card]; }

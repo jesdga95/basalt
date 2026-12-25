@@ -591,6 +591,7 @@ bool Mistral5Model::shared_init(std::string& err) {
         split_shared_.reset();
         return false;
     }
+    if (split() && !init_split_vhead(err)) return false;   // card 0's mx_vhead, only when the optional plan admitted it
     return true;
 }
 

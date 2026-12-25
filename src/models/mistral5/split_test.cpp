@@ -1661,6 +1661,66 @@ void test_optional_plan_sheds_in_priority_order() {
           "the final fast paths are shed after every byte-carrying group");
 }
 
+void test_split_vhead_budget_and_exact_logits() {
+    // Eligible single-slot planning: the vhead proxy once on card 0 and one scratch, card 1 none.
+    OptionalTestCase f = make_optional_test_case(true);
+    f.pack.experts[0].blob_bytes = 4096;
+    const int64_t ctx = 1024;
+    const uint64_t free_bytes = 64 * kGiB;
+    const std::vector<uint64_t> free = equal_free(2, free_bytes);
+    const SplitPlan required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, 1, 0, false, free, f.cards, false, 256);
+    check(required.ok(), "the vhead budget fixture has a valid required split");
+    if (!required.ok()) return;
+    const SplitPlan snapshot = required;
+    const SplitOptionalPlanInput input = optional_input(2);
+    const SplitOptionalPlan single = optional_plan_for(f, required, free, ctx, 1, 0, false, input);
+    const uint64_t proxy = basalt::kernels::mx_vproxy_bytes((int) f.g.n_embd, f.g.n_vocab);
+    const uint64_t scratch = basalt::kernels::mx_vhead_scratch_bytes();
+    check(basalt::kernels::mx_vhead_supported((int) f.g.n_embd, (int) f.g.n_vocab, kRows) &&
+              !basalt::kernels::mx_vhead_supported((int) f.g.n_embd, (int) f.g.n_vocab, basalt::kernels::kMxVheadMaxCols + 1) &&
+              single.cards.size() == 2 && single.cards[0].vhead_proxy == proxy &&
+              single.cards[0].vhead_scratch == scratch && single.cards[1].vhead_proxy == 0 &&
+              single.cards[1].vhead_scratch == 0 && same_required_plan(snapshot, required),
+          "eligible split planning charges the vhead proxy and one scratch once on card 0, required state unchanged");
+    // Batch planning adds exactly the stage-1 vhead scratch (Task 17's second stage context).
+    const SplitPlan batch_required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, 2, 64, false, free, f.cards, false, 256);
+    check(batch_required.ok(), "the batch vhead budget fixture has a valid required split");
+    if (!batch_required.ok()) return;
+    const SplitOptionalPlan batched = optional_plan_for(f, batch_required, free, ctx, 2, 64, false, input);
+    check(batched.batch_pipeline && batched.cards.size() == 2 && batched.cards[0].vhead_proxy == proxy &&
+              batched.cards[0].vhead_scratch == 2 * scratch,
+          "batch planning charges the stage-1 vhead scratch in addition to the single-slot charge");
+    // Unsupported width: zero vhead charge and the required state exactly as computed for that geometry.
+    OptionalTestCase bad = f;
+    bad.g.n_embd = 1024;
+    bad.pack.geo = bad.g;
+    check(!basalt::kernels::mx_vhead_supported((int) bad.g.n_embd, (int) bad.g.n_vocab, kRows),
+          "the unsupported-width fixture is outside mx_vhead's supported widths");
+    const SplitPlan bad_required = split_spec_required_of(bad.pack, bad.g, bad.req, KvFmt::Fp8, ctx, 1, 0, false, free, bad.cards, false, 256);
+    check(bad_required.ok(), "the unsupported-width fixture still has a valid required split");
+    if (!bad_required.ok()) return;
+    const SplitPlan bad_snapshot = bad_required;
+    const SplitOptionalPlan bad_plan = optional_plan_for(bad, bad_required, free, ctx, 1, 0, false, input);
+    check(bad_plan.cards.size() == 2 && bad_plan.cards[0].vhead_proxy == 0 && bad_plan.cards[0].vhead_scratch == 0 &&
+              bad_plan.cards[1].vhead_proxy == 0 && bad_plan.cards[1].vhead_scratch == 0 &&
+              same_required_plan(bad_snapshot, bad_required),
+          "unsupported geometry charges no vhead storage and leaves the required state unchanged");
+    // One byte short of the full optional bundle on card 0: shedding reaches vhead, required state unchanged.
+    const uint64_t keep = free_bytes - batch_required.room[0];
+    std::vector<uint64_t> at_free = free;
+    at_free[0] = batch_required.cut.need[0] + keep + proxy + scratch - 1;
+    const SplitPlan tight_required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, 2, 64, false, at_free, f.cards, false, 256);
+    check(tight_required.ok() && same_required_state(batch_required, tight_required),
+          "the one-byte-short threshold preserves the required state");
+    if (!tight_required.ok()) return;
+    const SplitPlan tight_snapshot = tight_required;
+    const SplitOptionalPlan tight = optional_plan_for(f, tight_required, at_free, ctx, 2, 64, false, input);
+    check(same_required_plan(tight_snapshot, tight_required) && !tight.batch_pipeline &&
+              tight.cards.size() == 2 && tight.cards[0].vhead_proxy == 0 && tight.cards[0].vhead_scratch == 0,
+          "one byte short of the full bundle sheds vhead with the required state unchanged");
+}
+
+
 void test_split_hop_policy_partial_mesh() {
     // Three-card partial P2P mesh: 0->1 and 1->0 verified, 1->2 not verified, 2->1 verified,
     // return 2->0 not verified (0->2 verified). Forward hops and return hops[cards-1] must be
@@ -1945,6 +2005,32 @@ void test_split_graph_keys_and_eviction() {
     check(cache.size() == 0 && !cache.direct(base) && !cache.nocapture(base), "SplitGraphCache::clear drops sets and marks");
 }
 
+void test_split_decode_graph_key_card0_vhead() {
+    // Regression for the split decode graph key: card 0's body and finish_head live in
+    // one SplitGraphSet, so both calls must key with the same vhead. The production
+    // run_card lambda keys with `c == 0 ? vhead : 0` (head is already passed
+    // identically for both card-0 calls); the pre-fix `finish_head ? vhead : 0`
+    // keyed the body with vhead 0 and the finish_head with vhead 1/2, so the
+    // finish_head lookup missed and was never captured or replayed.
+    const auto key_for = [](int c, int vhead) {
+        return split_decode_graph_key(c, 1024, true, false, 1, 1, c == 0 ? vhead : 0, false,
+                                     SplitHopTransport::kAsyncMapped);
+    };
+    const SplitGraphKey body1 = key_for(0, 1);
+    const SplitGraphKey finish1 = key_for(0, 1);  // finish_head call: same card, same head, same vhead
+    check(body1 == finish1 && body1.fields == std::vector<uint64_t>{0, 1, 0, 1, 1, 1, 0, 1} &&
+              body1.bucket == std::vector<int64_t>{1024},
+          "card-0 body and finish_head share one graph key when vhead == 1");
+    const SplitGraphKey body2 = key_for(0, 2);
+    const SplitGraphKey finish2 = key_for(0, 2);
+    check(body2 == finish2 && body2.fields[5] == 2,
+          "card-0 body and finish_head share one graph key when vhead == 2");
+    check(key_for(0, 1) != key_for(0, 0) && key_for(0, 2) != key_for(0, 0),
+          "card-0 vhead still discriminates the shared key from vhead == 0");
+    check(key_for(1, 1) == key_for(1, 2) && key_for(1, 1).fields[5] == 0 && key_for(1, 1) != key_for(0, 1),
+          "non-card-0 keys ignore vhead and stay distinct from card 0");
+}
+
 }  // namespace
 
 int main() {
@@ -1975,5 +2061,7 @@ int main() {
     test_split_hop_policy_partial_mesh();
     test_split_prompt_hop_budget_cap();
     test_split_graph_keys_and_eviction();
+    test_split_decode_graph_key_card0_vhead();
+    test_split_vhead_budget_and_exact_logits();
     return fail ? 1 : 0;
 }

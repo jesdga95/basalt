@@ -16,6 +16,7 @@
 #include "models/mistral5/split_run.hpp"
 #include "models/mistral5/prompt.hpp"
 
+#include "basalt/kernels/logprobs.hpp"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -596,6 +597,75 @@ void write_baseline_dump(const std::string& path, const std::vector<BaselineOut>
     }
     if (std::fclose(f) != 0) die("greedy-dump", "cannot close " + path);
     if (!file_nonempty(path)) die("greedy-dump", "empty dump");
+}
+
+// One greedy 4-row window after a 32-token prompt, then the exact-logit fallback: copy_logits for every head row
+// and row_logprobs over all of them. A greedy window with no r.logits request takes the mx_vhead path (vhead_safe),
+// so the fallback is what makes the returned logits exact.
+struct VheadOut {
+    std::vector<int32_t> picks;
+    std::vector<uint64_t> logits;
+    std::vector<uint64_t> logprobs;
+    bool vproxy = false;
+    bool planned = false;
+};
+
+VheadOut vhead_window_run(const model::ModelAdapter& a, const std::string& pack, const Setup& su,
+                          const std::vector<int>& devs) {
+    model::Started started = start_model(a, pack, su, devs, false);
+    model::ModelSession& s = *started.sessions.front();
+    if (const model::Result e = s.prepare(); !e.ok()) die("vhead prepare", e.message);
+    const int V = (int) started.model->desc().n_vocab;
+    const std::vector<int32_t> prompt = make_prompt(32);
+    model::PrefillRequest p;
+    p.tokens = prompt.data();
+    p.n_tokens = (int) prompt.size() - 1;
+    p.total_tokens = p.n_tokens;
+    if (const model::Result e = s.prefill_chunk(p); !e.ok()) die("vhead prefill", e.message);
+    VheadOut out;
+    if (const auto* mm = dynamic_cast<const models::mistral5::Mistral5Model*>(started.model.get())) {
+        out.vproxy = mm->vproxy() != nullptr;
+        out.planned = !mm->split_optional_plan().cards.empty() && mm->split_optional_plan().cards[0].vhead_proxy > 0;
+    }
+    const std::vector<int32_t> tokens = make_prompt(4, 4242);
+    std::vector<int32_t> rows(4, -1);
+    model::DecodeRequest r;
+    r.tokens = tokens.data();
+    r.n_tokens = (int) tokens.size();
+    r.pos = (int64_t) prompt.size() - 1;
+    r.row_tokens = rows.data();
+    if (const model::Result e = s.decode_window(r); !e.ok()) die("vhead decode", e.message);
+    out.picks = rows;
+    for (int row = 0; row < 4; ++row) {
+        std::vector<float> lg((size_t) V, 0.f);
+        if (const model::Result e = s.copy_logits(row, lg.data()); !e.ok()) die("vhead copy_logits", e.message);
+        out.logits.push_back(fnv(lg.data(), (size_t) V * sizeof(float)));
+    }
+    std::vector<float> lp((size_t) 4 * basalt::kernels::kLogprobStride, 0.f);
+    if (const model::Result e = s.row_logprobs(0, 4, rows.data(), 4, lp.data()); !e.ok())
+        die("vhead row_logprobs", e.message);
+    out.logprobs.push_back(fnv(lp.data(), lp.size() * sizeof(float)));
+    return out;
+}
+
+void test_split_vhead_gpu_exact_logits(const model::ModelAdapter& a, const std::string& pack,
+                                       const std::vector<int>& devs) {
+    Setup ref_su;
+    ref_su.mtp = false;
+    ref_su.slots = 1;
+    ref_su.prompt = 32;
+    const VheadOut ref = vhead_window_run(a, pack, ref_su, devs);
+    Setup su = ref_su;
+    su.cards = 2;
+    su.cut = 2;
+    const VheadOut got = vhead_window_run(a, pack, su, devs);
+    check(got.vproxy && got.planned,
+          "split admits and allocates the vhead proxy on card 0 (planned and packed)");
+    check(got.picks == ref.picks, "split vhead window picks match the one-card reference");
+    check(got.logits == ref.logits,
+          "split exact-logit fallback (copy_logits) is bitwise the mx8 reference for every head row");
+    check(got.logprobs == ref.logprobs,
+          "split exact-logit fallback (row_logprobs) is bitwise the one-card reference");
 }
 
 void test_split_baseline_matrix(const model::ModelAdapter& a, const std::string& pack,
@@ -1408,6 +1478,7 @@ int main(int argc, char** argv) {
     const std::unique_ptr<model::ModelAdapter> a = models::mistral5::make_adapter();
     test_split_baseline_matrix(*a, pack, devs, greedy_dump);
 
+    test_split_vhead_gpu_exact_logits(*a, pack, devs);
 
     Setup ref_su;
     ref_su.mtp = true;
