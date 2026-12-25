@@ -179,6 +179,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
+            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }
