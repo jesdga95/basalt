@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine.errors import EngineDied, EngineError
-from serve.engine.process import WakeEvent
+from serve.engine.process import ProcessEngine, WakeEvent
 from serve.engine.process_prefix import PrefixFlight, prefix_key
 from serve.prompt import PromptText
 from serve.tests import test_parallel
@@ -567,6 +567,24 @@ class PrefixKeys(unittest.TestCase):
             self.assertFalse(e._prefix_blocked(third))
             e.gen = 2
             self.assertFalse(e._prefix_blocked(second))
+
+    def test_a_shared_start_is_ready_once_the_read_has_passed_it(self):
+        """Three agents with one system prompt: the first is long, the others need only the start they share with it."""
+        e = ProcessEngine.__new__(ProcessEngine)
+        e.gen, e.info, e.slot_cv = 1, {"prefix_min": 2048}, threading.Condition()
+        lead = PrefixFlight(1, 1, 121550, ("k",))
+        second = PrefixFlight(2, 1, 75455, ("k",), {1: 4772})
+        third = PrefixFlight(3, 1, 49408, ("k",), {1: 4772, 2: 4772})
+        twin = PrefixFlight(4, 1, 121600, ("k",), {1: 121000, 2: 4772, 3: 4772})
+        e.prefix_flights = [lead, second, third, twin]
+        self.assertEqual([e._prefix_blocked(f) for f in e.prefix_flights], [False, True, True, True])
+        e._prefix_read({"flight": lead}, 4096)
+        self.assertEqual([e._prefix_blocked(f) for f in e.prefix_flights], [False, True, True, True])
+        e._prefix_read({"flight": lead}, 6144)
+        self.assertEqual([e._prefix_blocked(f) for f in e.prefix_flights], [False, False, False, True],
+                         "the twin still waits for the rest they share")
+        e._prefix_read({"flight": lead}, 121100)
+        self.assertFalse(e._prefix_blocked(twin))
 
     def test_ready_watermark_survives_the_leader_leaving(self):
         from serve.engine.process import ProcessEngine
