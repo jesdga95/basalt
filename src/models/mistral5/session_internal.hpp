@@ -377,6 +377,18 @@ private:
     /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
     bool ensure_exact_logits(std::string& err);
     bool split_forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
+    /// Shared per-card prototype capture: replay a cached body/finish_head, run `run_body`
+    /// direct when the key is marked nocapture (or a finish_head has no cached body),
+    /// otherwise capture it on `st` under the capture observer, evicting stale buckets
+    /// first. On cudaErrorMemoryAllocation it evicts this cache, marks the key
+    /// nocapture and runs direct, as the single-card path does; other capture
+    /// failures preserve the CUDA error text in `err`. Exceptions from `run_body`
+    /// propagate after abandoning any open capture.
+    bool capture_or_get_prototype_graph(SplitGraphCache& cache, const SplitGraphKey& key, cudaStream_t st,
+                                        const std::function<void()>& run_body, bool finish_head,
+                                        const std::vector<int64_t>& keep_bucket, std::string& err);
+    /// Ensure `caches` holds one SplitGraphCache per card.
+    static void ensure_prototype_caches(std::vector<std::unique_ptr<SplitGraphCache>>& caches, int n);
     bool check(std::string& err);
     /// An adapter of these rows changes `at` in the layer the body is in.
     bool touched(const Work& w, At at) const;

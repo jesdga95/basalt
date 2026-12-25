@@ -195,11 +195,7 @@ bool Session::batch_forward_prototype(const model::BatchView& v, std::string& er
         input.positions.push_back(segs_[i].pos);
         input.keys.push_back(segs_[i].keys);
     }
-    if ((int) split_serial_batch_graphs_.size() != n) {
-        split_serial_batch_graphs_.resize((size_t) n);
-        for (int c = 0; c < n; ++c)
-            if (!split_serial_batch_graphs_[(size_t) c]) split_serial_batch_graphs_[(size_t) c] = std::make_unique<SplitGraphCache>();
-    }
+    ensure_prototype_caches(split_serial_batch_graphs_, n);
     const auto run_body = [&](int c, Work& w, const cudaStream_t st, bool finish_head) {
         const bk::PdlScope pdl(true, true);
         if (c == 0 && !finish_head) embed_streams(m_.embedding(), w.io, rows, E, w.streams, st);
@@ -218,57 +214,9 @@ bool Session::batch_forward_prototype(const model::BatchView& v, std::string& er
             input.card = c;
             input.copy_out = sp->window_hop_transport(c);
             const SplitGraphKey key = split_batch_graph_key(input);
-            SplitGraphCache& cache = *split_serial_batch_graphs_[(size_t) c];
-            if (SplitGraphSet* found = cache.find(key)) {
-                if (!found->body.launch(st, err)) throw std::runtime_error(err);
-            } else if (cache.nocapture(key)) {
-                run_body(c, w, st, false);
-            } else {
-                if (cache.size() > 0) {
-                    (void) cudaStreamSynchronize(st);
-                    cache.evict_bucket(input.keys);
-                }
-                core::CapturedGraph gr;
-                split_prototype::graph_capture_observe_begin();
-                bool cap_ok = gr.begin(st, err);
-                if (cap_ok) {
-                    try {
-                        run_body(c, w, st, false);
-                    } catch (...) {
-                        cudaGraph_t junk = nullptr;
-                        (void) cudaStreamEndCapture(st, &junk);
-                        if (junk) (void) cudaGraphDestroy(junk);
-                        (void) cudaGetLastError();
-                        split_prototype::graph_capture_observe_end();
-                        throw;
-                    }
-                    cap_ok = cudaGetLastError() == cudaSuccess;
-                    if (cap_ok) cap_ok = gr.end(st, err, core::CapturedGraph::Priority::Captured);
-                    else {
-                        cudaGraph_t junk = nullptr;
-                        (void) cudaStreamEndCapture(st, &junk);
-                        if (junk) (void) cudaGraphDestroy(junk);
-                        (void) cudaGetLastError();
-                        err.clear();
-                    }
-                }
-                split_prototype::graph_capture_observe_end();
-                if (cap_ok && gr.launch(st, err)) {
-                    SplitGraphSet set;
-                    set.body = std::move(gr);
-                    cache.insert(key, std::move(set));
-                } else if (gr.status() == cudaErrorMemoryAllocation) {
-                    (void) cudaGetLastError();
-                    err.clear();
-                    cache.mark_nocapture(key);
-                    (void) cudaStreamSynchronize(st);
-                    run_body(c, w, st, false);
-                } else if (!cap_ok) {
-                    throw std::runtime_error(err.empty() ? "mistral5: split batch graph capture failed" : err);
-                } else {
-                    throw std::runtime_error(err);
-                }
-            }
+            if (!capture_or_get_prototype_graph(*split_serial_batch_graphs_[(size_t) c], key, st,
+                                                [&] { run_body(c, w, st, false); }, false, input.keys, err))
+                throw std::runtime_error(err);
             if (!sp->send_window_hop(c, w.streams, rows, st, err))
                 throw std::runtime_error(err);
         }
@@ -281,52 +229,9 @@ bool Session::batch_forward_prototype(const model::BatchView& v, std::string& er
             input.card = 0;
             input.copy_out = sp->window_hop_transport(0);
             const SplitGraphKey key = split_batch_graph_key(input);
-            SplitGraphCache& cache = *split_serial_batch_graphs_[0];
-            SplitGraphSet* found = cache.find(key);
-            if (found && found->finish_head && found->finish_head->valid()) {
-                if (!found->finish_head->launch(st, err)) throw std::runtime_error(err);
-            } else if (!found || cache.nocapture(key)) {
-                run_body(0, w, st, true);
-            } else {
-                core::CapturedGraph gr;
-                split_prototype::graph_capture_observe_begin();
-                bool cap_ok = gr.begin(st, err);
-                if (cap_ok) {
-                    try {
-                        run_body(0, w, st, true);
-                    } catch (...) {
-                        cudaGraph_t junk = nullptr;
-                        (void) cudaStreamEndCapture(st, &junk);
-                        if (junk) (void) cudaGraphDestroy(junk);
-                        (void) cudaGetLastError();
-                        split_prototype::graph_capture_observe_end();
-                        throw;
-                    }
-                    cap_ok = cudaGetLastError() == cudaSuccess;
-                    if (cap_ok) cap_ok = gr.end(st, err, core::CapturedGraph::Priority::Captured);
-                    else {
-                        cudaGraph_t junk = nullptr;
-                        (void) cudaStreamEndCapture(st, &junk);
-                        if (junk) (void) cudaGraphDestroy(junk);
-                        (void) cudaGetLastError();
-                        err.clear();
-                    }
-                }
-                split_prototype::graph_capture_observe_end();
-                if (cap_ok && gr.launch(st, err)) {
-                    found->finish_head = std::move(gr);
-                } else if (gr.status() == cudaErrorMemoryAllocation) {
-                    (void) cudaGetLastError();
-                    err.clear();
-                    cache.mark_nocapture(key);
-                    (void) cudaStreamSynchronize(st);
-                    run_body(0, w, st, true);
-                } else if (!cap_ok) {
-                    throw std::runtime_error(err.empty() ? "mistral5: split batch finish-head graph capture failed" : err);
-                } else {
-                    throw std::runtime_error(err);
-                }
-            }
+            if (!capture_or_get_prototype_graph(*split_serial_batch_graphs_[0], key, st,
+                                                [&] { run_body(0, w, st, true); }, true, input.keys, err))
+                throw std::runtime_error(err);
         }
     } catch (const std::exception& e) {
         err = e.what();

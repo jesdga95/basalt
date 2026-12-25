@@ -27,7 +27,6 @@ struct SplitHop {
 SplitHopTransport split_hop_transport(int src_dev, int dst_dev, bool same,
                                       bool src_peer, bool dst_peer);
 uint64_t split_hop_bytes(int rows, int n_embd, SplitHopTransport transport);
-uint64_t split_hop_bytes(int rows, int n_embd, SplitHopTransport transport);
 
 /// A per-card graph key: every scalar the captured launches depend on, in `fields`, plus the
 /// eviction bucket in `bucket` (decode: `{keys}`; batch: the ordered segment-key list).
