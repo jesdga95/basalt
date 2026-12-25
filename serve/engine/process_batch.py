@@ -156,7 +156,8 @@ class EngineBatch:
         place = self.admission.arrive()   # this request's place in the line for KV room
         yields, solo_again = 0, 0
         carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
-        first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
+        first = []                     # [initial cached prefix, furthest prompt position] across this request's runs
+        last0 = self.last              # `last` before this request's first DONE
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
         self.net_read = None           # ... and the time and tokens of the runs that report a net read
         try:
@@ -267,6 +268,7 @@ class EngineBatch:
                         self._carry_run(carry, first, last0, False)
                         extra = list(out)                   # continues in a batch slot
                 ticket = None
+                yielded_read = None
                 try:
                     while True:
                         if slot is None:
@@ -342,6 +344,12 @@ class EngineBatch:
                                 self._yielded = None
                                 continue
                         if self._yielded is not None:           # gave way: waiting requests go first
+                            # The next RESUME includes tokens this request already read before giving way.
+                            pp = self.prompt_progress()
+                            reached = max(self._yielded[1], pp.get("read", 0))
+                            # PP/PL and DONE prompt_ms share a clock, rounded to different precisions.
+                            elapsed = max(self.read_ms, pp.get("ms", 0))
+                            yielded_read = (first[0] if first else pp.get("cache", 0), reached, elapsed)
                             self._hold(slot, self._yielded[1])
                             note(slot)
                             self._yielded = None
@@ -378,7 +386,7 @@ class EngineBatch:
                             more = " more=1" if self.waiting or incoming else ""
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
-                        self._start_read()
+                        self._start_read(yielded_read if not out else None)
                         resume_synced = False
                         admit0 = len(out)
                         self._send(f"{head} {ref()}")
@@ -561,6 +569,9 @@ class EngineBatch:
                             break
                         return
         finally:
+            if phase == "none" and yields and first and not out:
+                # A client can leave between reads, including while waiting for KV room. No further DONE follows.
+                self._carry_run(carry, first, last0, True)
             # A closed stream can leave _control suspended. Clear before giving up control,
             # never from a decoding slot while another request could be reading.
             if phase in ("solo", "admit"):

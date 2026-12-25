@@ -315,6 +315,36 @@ class EngineLines(unittest.TestCase):
                 self.assertEqual((eng.progress, eng.prefill_tok_s_mean), (None, None))
                 self.assertEqual(eng.prompt_progress()["read"], 40)
 
+    def test_a_read_that_gave_way_keeps_its_original_cache_and_elapsed_time(self):
+        from serve.api.openai import openai_chunks
+
+        eng = _bare_process_engine(batch=2)
+        eng.info["continuous"] = True
+        eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, len(ids), eng.gen)
+        eng._meet = lambda handle, born: ([0, 0], set())
+        svc = Service(eng, ByteTokenizer(), ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        # Twice a shorter prompt gets to go first. The second resume reads from an earlier checkpoint.
+        for line in (
+            "RESUME 100 800 4", "PP 500 800 100 4000", "YIELDED 0 500",
+            "DONE 0 800 120 0 cancel 0 0 100 0 0 0 0 0 400 0 0 100", "BADM 0 0",
+            "RESUME 500 800 4", "PL 650 800 35 4300", "YIELDED 0 650",
+            "DONE 0 800 50 0 cancel 0 0 500 0 0 0 0 0 150 0 0 35", "BADM 0 0",
+            "RESUME 550 800 4", "PP 600 800 15 3300", "PP 800 800 70 3500", "T 65",
+            "DONE 1 800 90 1 stop 0 0 550 0 0 0 0 0 250 0 0 70", "BADM 0 0",
+        ):
+            eng.lines.put(line)
+        eng._shorter_waiting = lambda *args: True
+        req = {"stream": True, "return_progress": True}
+        chunks = list(openai_chunks(svc, req, [84] * 800, False, [], 4, threading.Event(), include_usage=True))
+        progress = [c["prompt_progress"] for c in chunks if c and "prompt_progress" in c]
+        self.assertEqual([(p["cache"], p["processed"], p["time_ms"]) for p in progress],
+                         [(100, 500, 100), (100, 650, 155), (100, 650, 185), (100, 800, 240)])
+        self.assertEqual(chunks[-1]["usage"]["prompt_tokens_details"]["cached_tokens"], 100)
+        self.assertEqual(eng.net_read, (205, 800))  # the 100 re-read tokens still count towards throughput
+        eng._start_read()                           # a new request on the same thread starts from scratch
+        eng._note_resume("RESUME 20")
+        self.assertEqual(eng.prompt_progress(), {"cache": 20})
+
     def test_another_thread_does_not_see_it(self):
         eng = self.engine(["PP 40 100 12 50.0", "DONE 0"])
         for _ in eng._control(threading.Event(), lambda t: None):
