@@ -608,6 +608,7 @@ uint64_t PromptPath::held_bytes() const {
 }
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary) {
+    if (!m_.experts()->release_copies(st, err)) return false;
     core::ExpertTier* tier = m_.tier();
     if (boundary >= 0) {
         if (!tier->reclaim_to(boundary, err)) return false;
