@@ -196,6 +196,8 @@ public:
     bool reclaim_idle_kv(Session* except, uint64_t need_pool, uint64_t need_vram, uint64_t keep_free,
                          bool count_reservoir = false);
     uint64_t idle_kept_bytes(const Session* except = nullptr, const Session* except2 = nullptr) const;
+    /// Physical KV bytes attributable to `target` after deduplicating COW-shared granules already counted on earlier slots.
+    uint64_t session_unique_kv_bytes(const Session* target) const;
 
     // --gpu-mode tensor: the pair's link, the second card's thread, the launch gate and the exchanges' sync pairs (decode
     // window, the routed latent beside it, the drafter, the prompt).

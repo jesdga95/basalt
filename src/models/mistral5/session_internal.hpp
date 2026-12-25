@@ -243,6 +243,7 @@ public:
     bool idle_kept() const { return idle_kept_; }
     void clear_idle_kept() { idle_kept_ = false; }
     uint64_t idle_kept_pool_bytes() const { return idle_kept_ ? pk_.pool_held() : 0; }
+    uint64_t unique_kv_backing(std::unordered_set<unsigned long long>& seen) const { return pk_.unique_backing(seen); }
     uint64_t release_idle_kv_locked();
     void kv_room_take() override;
     std::string kv_pool_line() const override;
@@ -335,6 +336,13 @@ private:
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);
     model::Result ensured(int64_t positions);
+    /// Ensures every cell granule written by an operation at `pos` is privately writable (copy-on-write), optionally
+    /// trimming stale read-only granules strictly past `pos` first. O(1) no-op when `pos` lies past read-only pages.
+    bool privatize(int64_t pos, bool& refused, std::string& err, bool trim_tail = true);
+    model::Result privatized(int64_t pos, bool trim_tail = true);
+    bool run_kv_vram(const std::function<uint64_t()>& need_fn,
+                     const std::function<bool(uint64_t, bool&, std::string&)>& op, const std::string& label,
+                     bool& refused, std::string& err);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);

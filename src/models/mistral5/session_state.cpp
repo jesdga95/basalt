@@ -27,34 +27,27 @@ namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
 }
 
-bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
-    if (m_.tp2()) return ensure_tp2(positions, refused, err);
+bool Session::run_kv_vram(const std::function<uint64_t()>& need_fn,
+                          const std::function<bool(uint64_t, bool&, std::string&)>& op, const std::string& label,
+                          bool& refused, std::string& err) {
     refused = false;
-    if (positions <= backed_) return true;
-    if (positions > m_.context()) {
-        err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
-        return false;
-    }
-    struct IdleGuard {
-        Session& s;
-        bool armed = false;
-        ~IdleGuard() {
-            if (armed && s.backed_ == 0 && s.pk_.backed() > 0) s.pk_.trim(0, s.m_.kv_pool());
-        }
-    } idle_guard{*this, m_.claim_idle_kv(this)};
     core::SharedKvPool& pool = m_.kv_pool();
+    const auto locked_need = [&] {
+        const std::lock_guard<std::mutex> lk(pool.mu);
+        return need_fn();
+    };
     const auto pool_short_for = [&] {
         const std::lock_guard<std::mutex> lk(pool.mu);
-        return pk_.growth(positions) > pool.pool.free();
+        return need_fn() > pool.pool.free();
     };
     if (pool_short_for()) {
-        m_.reclaim_idle_kv(this, pk_.growth(positions), 0, 0, false);
+        m_.reclaim_idle_kv(this, locked_need(), 0, 0, false);
         const std::lock_guard<std::mutex> lk(pool.mu);
-        const uint64_t need = pk_.growth(positions);
+        const uint64_t need = need_fn();
         if (need > pool.pool.free()) {
             refused = true;
-            err = "the KV pool has no room for " + std::to_string(positions) + " positions in this slot (" +
-                  std::to_string(pool.pool.free() >> 20) + " MiB free, " + std::to_string(need >> 20) + " MiB needed)";
+            err = "the KV pool has no room for " + label + " (" + std::to_string(pool.pool.free() >> 20) +
+                  " MiB free, " + std::to_string(need >> 20) + " MiB needed)";
             return false;
         }
     }
@@ -69,16 +62,12 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         std::string e;
         const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
         const uint64_t keep_free = kv_ensure_keep_free(tier->free_floor(), prompt_room, st, m_.experts()->copy_bytes());
-        if (pk_.back(positions, pool, stream_, short_pool, e, keep_free)) break;
-        bool pool_short = false;
-        {
-            const std::lock_guard<std::mutex> lk(pool.mu);
-            pool_short = pk_.growth(positions) > pool.pool.free();
-        }
+        if (op(keep_free, short_pool, e)) break;
+        const bool pool_short = pool_short_for();
         if (pool_short || !pk_.usable()) {   // the pool is short (refused), or a map failed for another reason than room
             if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
             refused = pool_short;
-            err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
+            err = "the caches cannot " + label + ": " + e;
             return false;
         }
         // Return the optional decode allocation before disturbing the tier or the prompt reserve.
@@ -86,7 +75,8 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
             continue;
         }
-        if (m_.reclaim_idle_kv(this, 0, pk_.growth(positions), keep_free, true)) continue;
+        const uint64_t need = locked_need();
+        if (m_.reclaim_idle_kv(this, 0, need, keep_free, true)) continue;
         const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
         if (step == KvEnsureStep::DropPromptRoom) {
             st.keep_prompt = false;
@@ -97,9 +87,8 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             refused = true;
             size_t fr = 0, tot = 0;
             if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
-            err = "the caches cannot grow to " + std::to_string(positions) + " positions (" + std::to_string(pk_.growth(positions) >> 20) +
-                  " MiB, " + std::to_string(fr >> 20) + " MiB free): " + e +
-                  "; a smaller --max-context leaves more for the expert tier";
+            err = "the caches cannot " + label + " (" + std::to_string(need >> 20) + " MiB, " + std::to_string(fr >> 20) +
+                  " MiB free): " + e + "; a smaller --max-context leaves more for the expert tier";
             return false;
         }
         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
@@ -107,7 +96,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             tier->shrink();
             st.shrunk = true;
             st.attempt = 1;
-        } else if (step == KvEnsureStep::PartialLend && tier->lend(pk_.growth(positions) + (st.keep_prompt ? prompt_room : 0))) {
+        } else if (step == KvEnsureStep::PartialLend && tier->lend(need + (st.keep_prompt ? prompt_room : 0))) {
             st.lent = true;
             st.attempt = 2;
         } else {
@@ -120,9 +109,90 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         tier->settle();   // the slots given up are unmapped once their experts' copies landed
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
+    return !st.needs_restore() || prompt_->restore_tier(stream_, err);
+}
+
+bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
+    if (m_.tp2()) return ensure_tp2(positions, refused, err);
+    refused = false;
+    if (positions <= backed_) return true;
+    if (positions > m_.context()) {
+        err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
+        return false;
+    }
+    struct IdleGuard {
+        Session& s;
+        bool armed = false;
+        ~IdleGuard() {
+            if (armed && s.backed_ == 0 && (s.pk_.backed() > 0 || s.pk_.backing() > 0)) s.pk_.trim(0, s.m_.kv_pool());
+        }
+    } idle_guard{*this, m_.claim_idle_kv(this)};
+    core::SharedKvPool& pool = m_.kv_pool();
+    if (!run_kv_vram(
+            [&] { return pk_.growth(positions); },
+            [&](uint64_t keep_free, bool& short_pool, std::string& e) {
+                return pk_.back(positions, pool, stream_, short_pool, e, keep_free);
+            },
+            "grow to " + std::to_string(positions) + " positions in this slot", refused, err))
+        return false;
     backed_ = positions;
     idle_guard.armed = false;
-    return !st.needs_restore() || prompt_->restore_tier(stream_, err);
+    return true;
+}
+
+bool Session::privatize(int64_t pos, bool& refused, std::string& err, bool trim_tail) {
+    refused = false;
+    if (m_.tp2() || !pk_.has_read_only()) return true;
+    const int64_t keep_pos = std::max<int64_t>(pos, 0);
+    const int64_t write_pos = core::pooled_kv_write_pos(keep_pos, m_.mtp() != nullptr, win_pos_, win_rows_, mtp_next_);
+    if (!pk_.needs_privatize(write_pos)) return true;
+    if (trim_tail && keep_pos == 0) {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            err = "the session stream failed before dropping shared KV prefix";
+            return false;
+        }
+        {
+            const std::lock_guard<std::mutex> lk(m_.sessions_mu());
+            idle_kept_ = false;
+        }
+        pk_.trim(0, m_.kv_pool());
+        backed_ = 0;
+        cells_valid_ = 0;
+        if (!pk_.usable()) {
+            err = "dropping shared KV prefix left the cache backing uncertain";
+            return false;
+        }
+        return true;
+    }
+    if (trim_tail && keep_pos > 0) {
+        const bool ok = pk_.trim_read_only(keep_pos, m_.kv_pool());
+        backed_ = std::min(backed_, pk_.backed());
+        cells_valid_ = std::min(cells_valid_, backed_);
+        if (!ok) {
+            err = "trimming stale read-only KV tail failed";
+            return false;
+        }
+        if (!pk_.needs_privatize(write_pos)) return true;
+    }
+    core::SharedKvPool& pool = m_.kv_pool();
+    const bool ok = run_kv_vram(
+        [&] { return pk_.privatize_bytes(write_pos); },
+        [&](uint64_t keep_free, bool& short_pool, std::string& e) {
+            return pk_.privatize_from(write_pos, pool, stream_, short_pool, e, keep_free);
+        },
+        "privatize shared prefix at position " + std::to_string(write_pos), refused, err);
+    if (!pk_.usable()) {
+        backed_ = std::min(backed_, pk_.backed());
+        cells_valid_ = std::min(cells_valid_, backed_);
+    }
+    return ok;
+}
+
+model::Result Session::privatized(int64_t pos, bool trim_tail) {
+    bool refused = false;
+    std::string err;
+    if (privatize(pos, refused, err, trim_tail)) return {};
+    return {refused ? model::Status::Refused : model::Status::Error, "mistral5: " + err};
 }
 
 model::Result Session::ensured(int64_t positions) {
@@ -204,9 +274,9 @@ void Session::kv_trim(int64_t positions) {
         if (positions == 0) stale_ = false;
         return;   // keep the backing promised to this slot for the duration of the loan
     }
-    if (positions >= backed_) return;
+    if (positions >= backed_ && !(positions == 0 && pk_.has_read_only())) return;
     cudaStreamSynchronize(stream_);
-    if (idle_kv_keep_on_trim(positions, m_.slots(), pk_.usable(), m_.vram_loan())) {
+    if (!pk_.has_read_only() && idle_kv_keep_on_trim(positions, m_.slots(), pk_.usable(), m_.vram_loan())) {
         const std::lock_guard<std::mutex> lk(m_.sessions_mu());
         // Keep fixed state and the first cell granule mapped for immediate slot reuse;
         // excess cell granules return now, and reclaim_idle_kv() releases the rest on pressure.
@@ -344,7 +414,7 @@ int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
 // cached conversation too, which basalt_kv_cache_used_tokens leaves out.
 std::vector<Session::CardKv> Session::kv_by_card() const {
     if (m_.tp2()) return {{m_.device(0), pk_.backing()}, {m_.device(1), r1_.pk.backing()}};
-    return {{m_.device(), pk_.backing()}};
+    return {{m_.device(), m_.session_unique_kv_bytes(this)}};
 }
 
 std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
@@ -373,6 +443,9 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     std::string err;
     if (save) {
         if (stale_ || backed_ == 0) return {model::Status::Error, "mistral5: the conversation has no state to save"};
+        if (win_rows_ > 0 && m_.mtp()) {
+            if (model::Result p = privatized(pos, false); !p.ok()) return p;
+        }
         if (!prompt_end(err) || !settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
@@ -486,6 +559,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     } else if (!check_one(0, cs_)) {
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     }
+    if (model::Result p = privatized(0); !p.ok()) return p;
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     if (m_.tp2()) {
@@ -532,7 +606,7 @@ bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t posit
 model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
     if (!can_copy_cells_from(from, positions))
         return {model::Status::NotImplemented, "mistral5: incompatible positional caches"};
-    const auto& src = static_cast<const Session&>(from);
+    auto& src = static_cast<Session&>(from);
     const core::OnDevice on(m_.device());
     std::string err;
     core::CellCopyPlan plan;
@@ -540,17 +614,49 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
     plan.add_stream(m_.device(), side_);
     plan.add_stream(m_.device(), src.stream_);
     plan.add_stream(m_.device(), src.side_);
-    if (positions > 0)
-        plan.contiguous(cells_, src.cells_, (size_t) positions * (size_t) cs_, m_.device(), stream_, src.stream_);
+    const size_t total_bytes = (size_t) positions * (size_t) cs_;
+    if (positions > 0) plan.contiguous(cells_, src.cells_, total_bytes, m_.device(), stream_, src.stream_);
     if (!plan.valid(err) || !plan.drain(err)) {
         cells_valid_ = 0;
         return {model::Status::Error, "mistral5: " + err};
     }
-    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
+    struct CleanupGuard {
+        Session& s;
+        bool armed = true;
+        ~CleanupGuard() {
+            if (armed && s.backed_ == 0 && (s.pk_.backed() > 0 || s.pk_.backing() > 0))
+                s.pk_.trim(0, s.m_.kv_pool());
+        }
+    } cleanup{*this};
+    (void) m_.claim_idle_kv(this);
     cells_valid_ = 0;
-    if (!plan.copy(err)) {
+    const int64_t share_pos = core::pooled_kv_share_positions(
+        positions, m_.mtp() != nullptr, src.win_pos_, src.win_rows_, src.mtp_next_);
+    (void) pk_.share_prefix_from(src.pk_, share_pos, m_.kv_pool(), err);
+    backed_ = std::min(backed_, pk_.backed());
+    if (!err.empty()) {
+        if (!src.pk_.usable()) {
+            src.backed_ = std::min(src.backed_, src.pk_.backed());
+            src.cells_valid_ = std::min(src.cells_valid_, src.backed_);
+            src.stale_ = true;
+        }
         stale_ = true;
         return {model::Status::Error, "mistral5: " + err};
+    }
+    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
+    cleanup.armed = false;
+    uint64_t ptr_off = 0;
+    const uint64_t shared = pk_.shared_prefix_for_ptr(src.pk_, cells_, src.cells_, ptr_off);
+    const size_t skip = (size_t) std::min<uint64_t>(shared > ptr_off ? shared - ptr_off : 0, total_bytes);
+    if (skip < total_bytes) {
+        core::CellCopyPlan tail_plan;
+        tail_plan.add_stream(m_.device(), stream_);
+        tail_plan.add_stream(m_.device(), src.stream_);
+        tail_plan.contiguous(cells_ + skip, src.cells_ + skip, total_bytes - skip, m_.device(), stream_, src.stream_);
+        if (!tail_plan.copy(err)) {
+            stale_ = true;
+            return {model::Status::Error, "mistral5: " + err};
+        }
     }
     cells_valid_ = positions;
     ds_.pending = 0;

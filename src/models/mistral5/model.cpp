@@ -817,6 +817,17 @@ uint64_t Mistral5Model::idle_kept_bytes(const Session* except, const Session* ex
     return total;
 }
 
+uint64_t Mistral5Model::session_unique_kv_bytes(const Session* target) const {
+    const std::lock_guard<std::mutex> lk(sessions_mu_);
+    const std::lock_guard<std::mutex> plk(kv_pool_[0].mu);
+    std::unordered_set<unsigned long long> seen;
+    for (const Session* s : sessions_) {
+        if (s == target) return s->unique_kv_backing(seen);
+        (void) s->unique_kv_backing(seen);
+    }
+    return target ? target->unique_kv_backing(seen) : 0;
+}
+
 bool Mistral5Model::reclaim_idle_kv(Session* except, uint64_t need_pool, uint64_t need_vram, uint64_t keep_free,
                                     bool count_reservoir) {
     const std::lock_guard<std::mutex> lk(sessions_mu_);

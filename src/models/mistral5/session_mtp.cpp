@@ -304,7 +304,15 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
     ds_.pending = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     n = std::min({n, m_.drafts(), kMaxDrafts});
-    if (n < 1 || pos < 1 || pos + n > m_.context() || !ensured(pos + n).ok()) {   // unbacked: no drafts
+    if (n < 1 || pos < 1 || pos + n > m_.context()) {
+        n = 0;
+        return {};
+    }
+    if (model::Result p = privatized(pos); !p.ok()) {
+        n = 0;
+        return p.status == model::Status::Refused ? model::Result{} : p;
+    }
+    if (!ensured(pos + n).ok()) {   // unbacked: no drafts
         n = 0;
         return {};
     }
