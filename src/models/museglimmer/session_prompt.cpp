@@ -16,8 +16,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
     if (stale_ && r.pos > 0) return stale();
+    keep_before(r.pos);
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    mirrored_ = std::min<int64_t>(mirrored_, r.pos);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     std::string err;
@@ -37,7 +39,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_);
                 staged = next > 0;
                 if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
             } catch (const std::exception& e) {
@@ -154,10 +156,12 @@ void Session::images_done() { m_.encoder().release(); }
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
     if (stale_ && pos > 0) return stale();
+    keep_before(pos);
     if (n_rows < 1) return {model::Status::Error, "museglimmer: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
     m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
+    mirrored_ = std::min<int64_t>(mirrored_, pos);
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in
     std::string err;
@@ -167,7 +171,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
-            else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
+            else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }

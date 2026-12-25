@@ -72,6 +72,15 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
     return true;
 }
 
+void over_white(Image& img, const std::vector<uint8_t>& alpha) {
+    for (size_t i = 0; i < alpha.size(); ++i)
+        for (int c = 0; c < 3; ++c) {
+            const int a = alpha[i], s = img.rgb[i * 3 + c];
+            const int t = 255 * (255 - a) + s * a + 128;
+            img.rgb[i * 3 + c] = (uint8_t) (((t >> 8) + t) >> 8);
+        }
+}
+
 Size fit_size(int w, int h, const Geometry& g) {
     if (w <= 0 || h <= 0 || g.patch <= 0 || g.merge <= 0 || g.max_tokens <= 0) return {0, 0};
     const int64_t f = (int64_t) g.patch * g.merge;

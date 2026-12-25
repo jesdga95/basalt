@@ -1,5 +1,6 @@
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/protocol.hpp"
 #include "state.hpp"
 #include "basalt_git.h"
@@ -166,7 +167,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFl
             // spilling keeps an evicted park in RAM until the disk tier takes it, and only the RAM guard drains that
             // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
             for (auto& sc : conversations->take_spilled())
-                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
                     disk.put(std::move(sc), disk_queue_cap()))
                     ++handed;
         });
@@ -469,6 +470,14 @@ int Runtime::init_protocol() {
                 take_prompt_ids(l);
                 continue;
             }
+            if (l.rfind("PHEAD ", 0) == 0) {
+                prompt_heads(l);
+                continue;
+            }
+            if (l.rfind("PFREE ", 0) == 0) {
+                prompt_free_input(l);
+                continue;
+            }
             if (l.rfind("GENT ", 0) == 0 || l.rfind("SGENT ", 0) == 0 || l.rfind("BGENT ", 0) == 0 ||
                 l.rfind("PROMPT ", 0) == 0) {
                 const bool prompt = l.rfind("PROMPT ", 0) == 0;
@@ -526,8 +535,8 @@ void Runtime::note_free_vram() {
     if (free_mib >= floor) {
         basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
     } else {
-        basalt::log::warn("basalt", "requests may stall with %lld MiB of VRAM free after loading (below the %d MiB floor). "
-                                    "With --expert-cache auto, try raising --vram-reserve-mib", (long long) free_mib, floor);
+        basalt::log::warn("basalt", "requests may stall with %lld MiB of VRAM free after loading (below the %d MiB floor). %s",
+                          (long long) free_mib, floor, low_vram_advice(o.batch).c_str());
     }
 }
 

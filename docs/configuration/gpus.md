@@ -94,7 +94,12 @@ The dry run covers:
 - Qwen4 and Flash-Next (`qwen4exp`): one card; peer with any number of peers, the experts the main card's cache leaves out and copies
   of its coldest dealt over the peers by their free memory, as the start deals them; split over any number of cards, at the cut the
   start picks, each card's layers, weights, KV and expert cache of its own layers. On one card or in peer mode, the plan
-  sizes the main card's automatic expert cache in profile order, using each expert's padded size from `experts.layout`.
+  sizes the main card's expert cache in profile order, using each expert's padded size from `experts.layout`.
+  With `--expert-cache N`, the plan stops at N or the end of the ranking, whichever comes first. If those
+  experts exceed the estimated room, the verdict is `no`. The plan sizes peer slots in the order the peers load them,
+  starting with the ranked experts left off the main card, then any copies from its coldest slots.
+  The full-context check counts the packed experts that fit beside the KV cache, even when fewer
+  slots of the largest size would fit.
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
 - Gemma 4: one card.
@@ -148,7 +153,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a share of every layer each; an sm_86 peer with `-DPEER_AMPERE=ON` | refused | 2 cards |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
 
-A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
+A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: GLM-5.3-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
 
 ## Request pooling
@@ -227,7 +232,6 @@ main card that holds every expert a peer holds copies only.
     chunk short enough to be read routed-only on a slower peer, and a prompt that arrives while other slots decode stay on the main
     card.
   - A peer's weights, prompt state and buffers go into its tier's last slots for the read, so outside a prompt decode does not change.
-  - A loaded control vector is copied to every stage card.
 - **Per-operation splits (Flash-Next).** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
   head ([the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)). The head share prices its two crossings
   at the peer card measured host link rate and the solo window width, so a peer on a narrow link takes no head share.
