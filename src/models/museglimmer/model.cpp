@@ -60,11 +60,12 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 namespace {
 // Why this pack or this start takes no adapter; null: it does.
 const char* no_adapters(const Pack& pack, const model::LoadRequest& req) {
-    return pack.mx8 || pack.has_stq ? "--adapter: this pack's 8-bit or STQ projections take no adapter, the NVFP4 pack does"
-           : req.gpus.cards.size() < 2 ? nullptr
-           : req.gpus.mode == program::GpuMode::Split ? "--adapter: this model's layer split takes no adapter"
-           : req.gpus.mode == program::GpuMode::Tensor ? "--adapter: this model's --gpu-mode tensor takes no adapter"
-                                                       : nullptr;
+    if (pack.mx8) return "--adapter: this pack's 8-bit projections take no adapter, the NVFP4 or STQ pack does";
+    if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) return "--adapter: this model's layer split takes no adapter";
+    if (req.gpus.mode == program::GpuMode::Tensor && req.gpus.cards.size() > 1) return "--adapter: this model's --gpu-mode tensor takes no adapter";
+    if (mlp_formats_mixed(pack))
+        return "--adapter: this pack mixes STQ and NVFP4 within one layer's MLP (ffn_gate, ffn_up, ffn_down), which takes no adapter";
+    return nullptr;
 }
 uint64_t logits_bytes(const Geometry& g, int rows) { return (uint64_t) rows * g.n_vocab * 4 + 1024; }
 uint64_t ring_stride(const DraftGeometry& d) { return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~(uint64_t) 255; }
