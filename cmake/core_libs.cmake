@@ -135,6 +135,8 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
+                        src/kernels/cuda/tp_rows.cu
+                        src/kernels/cuda/tp_packed.cu
                         src/kernels/cuda/tp_head.cu
                         src/kernels/cuda/adapter.cu
                         src/kernels/cuda/adapter_experts.cu
