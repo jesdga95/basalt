@@ -4,11 +4,15 @@
 #include "models/museglimmer/drafter.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/models/vram_reserve.hpp"
+#include "basalt/program/flag_rules.hpp"
 
 namespace basalt::models::museglimmer {
 namespace {
 
+constexpr uint64_t kMiB = 1ull << 20;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
 
@@ -29,6 +33,13 @@ bool is_layer_nvfp4_proj_weight(const std::string& name) {
     return name.ends_with(".attn_qgkv.weight") || name.ends_with(".attn_output.weight") ||
            name.ends_with(".ffn_gate.weight") || name.ends_with(".ffn_up.weight") ||
            name.ends_with(".ffn_down.weight");
+}
+
+uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv) {
+    uint64_t n = 0;
+    for (int l = 0; l < g.n_layers; ++l)
+        if (!g.swa[(size_t) l]) n += 2 * cell_bytes(g, kv, false) * (uint64_t) context;
+    return n;
 }
 
 }  // namespace
@@ -123,6 +134,94 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
         }
     }
     return out;
+}
+
+uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm) {
+    uint64_t n = pool_fixed_bytes(g, drafter, rows);
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (kv_host_vmm && !g.swa[(size_t) l]) continue;
+        n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
+    }
+    return n;
+}
+
+bool staging_fits(uint64_t need, uint64_t free_b, const core::KvFloorPlan& plan, int64_t floor) {
+    if (need > free_b) return false;
+    if (floor == 0) return true;
+    const uint64_t bytes = plan.bytes(floor), held = plan.conv(plan.context);
+    return bytes <= held || bytes - held <= free_b - need;
+}
+
+int global_layers(const Geometry& g) {
+    int n = 0;
+    for (int l = 0; l < g.n_layers; ++l) n += g.swa[(size_t) l] ? 0 : 1;
+    return n;
+}
+
+bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
+    const size_t kd = (size_t) g.n_kv * g.hd;
+    const size_t min_b = host_vmm_alias_bytes(g, context, kv);
+    const size_t min_floats = (min_b + sizeof(float) - 1) / sizeof(float);
+    const size_t stage_bytes =
+        std::max({(size_t) kChunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
+    const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
+    const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
+    return stride + (size_t) context * cell_b <= stage_bytes;
+}
+
+SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
+                                               uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
+                                               uint64_t adapter_bytes) {
+    const Geometry& g = pack.geo;
+    const bool drafter = req.draft && g.draft.layers > 0;
+    const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    const program::VramReserve reserve =
+        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
+    const int64_t stage_cells = kv_host_vmm ? want : 0;
+    const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
+    const int rows = verify_rows(pack, req, false);
+    const uint64_t packed_w = packed_card_weight_bytes(pack, req, want) + adapter_bytes;
+    const uint64_t res_b = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, stage_cells);
+    const uint64_t conv_b = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, kv_host_vmm);
+    int alloc_slots = 0;
+    if (kv_host_vmm) {
+        if (n_sess == 1 && prompt_aliases_two(g, want, kv)) {
+            alloc_slots = 0;
+        } else {
+            const uint64_t free_b0 = vram_known && free_vram > packed_w ? free_vram - packed_w : 0;
+            const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows,
+                                                            core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, kv_host_vmm);
+            const uint64_t need2 = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, 2) + res_b + conv_b;
+            alloc_slots = staging_fits(need2, free_b0, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1);
+        }
+    }
+    std::optional<uint64_t> embd_pinnable = host_pinnable;
+    if (kv_host_vmm && embd_pinnable.has_value()) {
+        const uint64_t kv_host_b = n_sess * conv_host_bytes(g, want, kv);
+        *embd_pinnable = *embd_pinnable > kv_host_b ? *embd_pinnable - kv_host_b : 0;
+    }
+    return decide_single_card_placement(
+        pack,
+        packed_w,
+        shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots),
+        res_b,
+        conv_b,
+        free_vram,
+        vram_known,
+        embd_pinnable);
+}
+
+// `--kv-resident auto` on one card is placed as `--kv-resident 0` is, every cell in VRAM: token_embd leaves the card before
+// any global layer does. What the check after it counts past that placement (the window graphs, the pool's page rounding,
+// kAutoUncounted, an image encoder's modules past their estimate) comes off the free bytes, or a card short of it alone
+// would keep the embedding and spill layers.
+SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
+                                        bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes) {
+    constexpr uint64_t kPast = kSessionGraphs + kAutoUncounted + 80 * kMiB;
+    model::LoadRequest device = req;
+    device.kv_host_vmm = device.kv_host_vmm_auto = false;
+    return plan_single_card_placement(pack, device, want, kv, free_vram > kPast ? free_vram - kPast : 0, vram_known, host_pinnable,
+                                      adapter_bytes);
 }
 
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows,
