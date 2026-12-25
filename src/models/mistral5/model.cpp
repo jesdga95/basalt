@@ -260,9 +260,11 @@ model::SplitSpec Mistral5Model::split_spec(const model::GpuCards& c) const {
     }
     const SplitPlan plan = split_spec_required_of(pack_, g, *req_, kv_, want, slots_, batch_rows_, with_mtp, free_per_card, c.cards,
                                                 c.diag_same, reserve_mib_, adapter_dense_bytes_);
-    split_optional_ = split_optional_plan_of(plan, pack_, g, *req_, kv_, want, slots_, batch_rows_, with_mtp, free_per_card,
-                                             c.cards, c.diag_same, reserve_mib_, adapter_dense_bytes_);
+    split_required_free_ = free_per_card;
+    split_cards_ = c.cards;
+    split_optional_ready_ = false;
     split_spec_ = plan.spec;
+    split_optional_ = SplitOptionalPlan{};
     split_room_ = plan.room;
     return plan.spec;
 }

@@ -80,6 +80,21 @@ public:
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
     static uint64_t reserve_bytes(const Geometry& g, int64_t context);
 
+    /// Bytes of one additional chunk's streams and row tables in a pass.
+    static uint64_t pass_row_bytes(const Geometry& g) {
+        return (uint64_t) kStreams * (uint64_t) g.n_embd * sizeof(float) + 2 * sizeof(int32_t);
+    }
+    /// The real prompt reservation for actual rows and pass count, preserving the existing home-chunk margin.
+    static uint64_t reserve_bytes_for_rows(const Geometry& g, int64_t context, int rows, int pass_count) {
+        if (rows <= 0) return 0;
+        const int passes = std::max(1, pass_count);
+        const uint64_t existing = reserve_bytes(g, context);
+        const uint64_t home_buffer = buffer_bytes(g, context, kHomeChunk);
+        const uint64_t margin = existing > home_buffer ? existing - home_buffer : 0;
+        const uint64_t one = rows == kHomeChunk ? existing : buffer_bytes(g, context, rows) + margin;
+        return one + (uint64_t) (passes - 1) * (uint64_t) rows * pass_row_bytes(g);
+    }
+
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.

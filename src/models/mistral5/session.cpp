@@ -2,6 +2,8 @@
 // session_bytes.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/card_link.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/on_device.hpp"
@@ -519,6 +521,49 @@ bool Mistral5Model::shared_init(std::string& err) {
         const core::OnDevice on(card_device(c));
         prompts_[(size_t) c] = std::make_unique<PromptPath>(*this, c);
         if (!prompts_[(size_t) c]->init(err)) return false;
+        if (!prompts_[(size_t) c]->init(err)) return false;
+    }
+    if (split() && !split_optional_ready_ && !split_required_free_.empty() && !split_cards_.empty()) {
+        // Required-then-optional: recompute the required plan from the placement-time free bytes, then
+        // sample the free VRAM left after attachment and add the required need back, so the optional
+        // budget is measured against the spare room rather than counting required state twice.
+        const Geometry& g = geo();
+        const SplitPlan required = split_spec_required_of(pack_, g, flags(), kv_, ctx_, slots_, batch_rows_, mtp_, split_required_free_, split_cards_, split_same(), reserve_mib_, adapter_dense_bytes_);
+        std::vector<uint64_t> budget;
+        budget.reserve((size_t) cards());
+        for (int c = 0; c < cards(); ++c) {
+            const core::OnDevice on(card_device(c));
+            size_t free_b = 0, total_b = 0;
+            const uint64_t now = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+            budget.push_back(c < (int) required.cut.need.size() ? now + required.cut.need[(size_t) c] : now);
+        }
+        SplitOptionalPlanInput in;
+        in.enabled = true;
+        in.window_rows = window_rows();
+        in.prompt_rows = PromptPath::kMaxChunk;   // the widest chunk a prompt may take; runtime caps it per read
+        in.p2p = !split_same();
+        for (int a = 0; a < cards() && in.p2p; ++a)
+            for (int b = 0; b < cards(); ++b)
+                if (a != b && !core::can_access_peer(card_device(a), card_device(b))) in.p2p = false;
+        in.vram_resident.assign((size_t) cards(), false);
+        in.sector_resident.assign((size_t) cards(), false);
+        in.fixed_tier = flags().diag_tier_frozen;
+        in.sector_capable = g.n_embd == 768 && g.n_ff_exp == 4096 && g.n_moe == 28 && g.n_expert == 512 && g.n_used == 10;
+        for (int c = 0; c < cards(); ++c) {
+            core::ExpertTier* t = tier(c);
+            if (!t) continue;
+            in.vram_resident[(size_t) c] = t->all_on_main();
+            in.shared_pool = in.shared_pool || t->pool_shared() != nullptr;
+            bool sector = true;
+            for (int l = 0; l < tier_layers(c) && sector; ++l)
+                for (int e = 0; e < g.n_expert; ++e) {
+                    const core::ExpertTier::Source s = t->locate(l, e);
+                    if (s.peer != nullptr || (s.dev != nullptr) == (s.pinned != nullptr)) sector = false;
+                }
+            in.sector_resident[(size_t) c] = sector;
+        }
+        split_optional_ = split_optional_plan_of(required, pack_, g, flags(), kv_, ctx_, slots_, batch_rows_, mtp_, budget, split_cards_, split_same(), reserve_mib_, adapter_dense_bytes_, &in);
+        split_optional_ready_ = true;
     }
     {
         const core::OnDevice on(card_device(0));

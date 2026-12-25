@@ -105,23 +105,23 @@ int test_prefill_reserve_matches_existing() {
     g.n_moe = 2;
     const int64_t ctx = 4096;
     const int rows = m5::PromptPath::kHomeChunk;
-    const uint64_t one = m5::reserve_bytes_for_rows(g, ctx, rows, 1);
+    const uint64_t one = m5::PromptPath::reserve_bytes_for_rows(g, ctx, rows, 1);
     const uint64_t existing = m5::PromptPath::reserve_bytes(g, ctx);
-    check(one == existing, "pass_count=1 must equal the existing one-chunk reservation");
+    check(one == existing, "pass_count=1 must equal the real one-chunk reservation");
     const uint64_t margin = existing - m5::PromptPath::buffer_bytes(g, ctx, rows);
     const int short_rows = 1024;
-    const uint64_t short_one = m5::reserve_bytes_for_rows(g, ctx, short_rows, 1);
+    const uint64_t short_one = m5::PromptPath::reserve_bytes_for_rows(g, ctx, short_rows, 1);
     check(short_one == m5::PromptPath::buffer_bytes(g, ctx, short_rows) + margin,
-          "a different row count must use that count's existing reservation");
-    const auto pass_bytes = [&](int n) {
-        return (uint64_t) n * ((uint64_t) m5::kStreams * (uint64_t) g.n_embd * sizeof(float) + 2 * sizeof(int32_t));
-    };
-    check(m5::reserve_bytes_for_rows(g, ctx, rows, 3) == one + 2 * pass_bytes(rows),
-          "three passes must equal the existing single-card multi-chunk reservation");
-    check(m5::reserve_bytes_for_rows(g, ctx, short_rows, 2) == short_one + pass_bytes(short_rows),
+          "a different row count must preserve the real reservation margin");
+    check(m5::PromptPath::reserve_bytes_for_rows(g, ctx, rows, 3) ==
+              existing + 2 * (uint64_t) rows * m5::PromptPath::pass_row_bytes(g),
+          "three passes must equal the real single-card multi-chunk allocation path");
+    check(m5::PromptPath::reserve_bytes_for_rows(g, ctx, short_rows, 2) ==
+              short_one + (uint64_t) short_rows * m5::PromptPath::pass_row_bytes(g),
           "multi-pass storage must use the actual planned rows");
     return failures;
 }
+
 
 
 int main() {

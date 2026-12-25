@@ -371,7 +371,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // and pay for the whole prompt from the remaining copies, counting only segments closed for this prompt.
     boundary_ = m_.vram_loan(card_) ? tier->mapped_base() : -1;
     banks_ = boundary_ >= 0 ? 1 : 2;
-    uint64_t own = work_bytes(rows_) + kMargin;
+    uint64_t own = PromptPath::reserve_bytes_for_rows(g, m_.context(), rows_, 1);
     const auto savings = [&] {
         const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false);
         const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true) + input_bytes(g, rows_, true);
@@ -393,7 +393,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     };
     const int chunks = shared ? std::min(pass_limit(), (rows + rows_ - 1) / rows_) : 1;
     const uint64_t extra_per_row = (chunks - 1) * pass_row_bytes(g);
-    uint64_t extra = shared ? ((uint64_t) (std::min(pass_limit(), whole()) - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g) : 0;
+    const uint64_t multi = shared ? PromptPath::reserve_bytes_for_rows(g, m_.context(), rows_, std::min(pass_limit(), whole())) : own;
+    uint64_t extra = shared ? (multi > own ? multi - own : 0) + (uint64_t) tail_rows * PromptPath::pass_row_bytes(g) : 0;
     for (int round = 0;; ++round) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
@@ -441,8 +442,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
-            own = work_bytes(rows_) + kMargin;
             // Retry the shared expert pass at the new width. Its extra streams shrank too.
+            own = PromptPath::reserve_bytes_for_rows(g, m_.context(), rows_, 1);
             extra = rows_ * extra_per_row;
             round = -1;
             continue;

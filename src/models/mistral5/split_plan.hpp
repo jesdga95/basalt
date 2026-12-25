@@ -180,6 +180,21 @@ struct SplitOptionalPlan {
     bool automatic_copies = false;
 };
 
+/// Actual runtime inputs for optional split planning. Empty residency vectors mean that no fast path is eligible;
+/// the compatibility entry point without this object uses the home-chunk and conservative serial defaults.
+struct SplitOptionalPlanInput {
+    bool enabled = true;
+    bool p2p = false;
+    int window_rows = 0;   ///< actual window_rows(); 0 selects the legacy batch/kRows default
+    int prompt_rows = 0;   ///< actual split prompt chunk rows; 0 selects kHomeChunk
+    std::vector<bool> vram_resident;    ///< per card: every expert is VRAM-resident
+    std::vector<bool> sector_resident;  ///< per card: exactly one private VRAM or pinned-RAM home per expert
+    bool shared_pool = true;
+    bool shared_cluster = true;
+    bool fixed_tier = false;
+    bool sector_capable = false;
+};
+
 /// The required model state, before any optional split storage is admitted.
 SplitPlan split_spec_required_of(const Pack& pack, const Geometry& g, const model::LoadRequest& flags, KvFmt kv, int64_t ctx,
                                  int slots, int batch_rows, bool mtp, const std::vector<uint64_t>& free_per_card,
@@ -191,7 +206,7 @@ SplitOptionalPlan split_optional_plan_of(const SplitPlan& required, const Pack& 
                                          const model::LoadRequest& flags, KvFmt kv, int64_t ctx, int slots, int batch_rows,
                                          bool mtp, const std::vector<uint64_t>& free_per_card,
                                          const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib,
-                                         uint64_t adapter_dense = 0);
+                                         uint64_t adapter_dense = 0, const SplitOptionalPlanInput* input = nullptr);
 
 /// Pure form of the prompt path's reservation for actual rows and pass count, used by the split planner.
 uint64_t reserve_bytes_for_rows(const Geometry& g, int64_t context, int rows, int pass_count);

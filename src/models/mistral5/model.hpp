@@ -425,6 +425,9 @@ private:
     mutable std::vector<uint64_t> split_room_;
     mutable model::SplitSpec split_spec_;
     mutable SplitOptionalPlan split_optional_;
+    mutable std::vector<uint64_t> split_required_free_;
+    mutable std::vector<model::GpuCards::Card> split_cards_;
+    mutable bool split_optional_ready_ = false;
     const model::LoadRequest* req_ = nullptr;
     bool split_same_ = false, split_mode_ = false;
 };
