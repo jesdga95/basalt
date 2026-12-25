@@ -77,7 +77,8 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
             at += r.bytes;
         }
     }
-    if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
+    if (queued)
+        if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
     return true;
 }
 
@@ -97,7 +98,8 @@ bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_
         }
     }
     // the host bytes are free to move once the last copy has left them
-    if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
+    if (queued)
+        if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
     return true;
 }
 
@@ -287,7 +289,8 @@ bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cu
         at += n;
     }
     // the host bytes are free to move once the copy has left them
-    if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
+    if (queued)
+        if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
     return true;
 }
 
