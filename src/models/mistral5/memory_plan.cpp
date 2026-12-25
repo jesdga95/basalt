@@ -130,8 +130,6 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.why = "mistral5: --vision: the pack has no image encoder";
     } else if (req.kv_resident < 0) {
         p.why = "mistral5: --kv-resident must be >= 0";
-    } else if (req.kv_floor != 0) {
-        p.why = "mistral5: --kv-pool N|full is not supported with mistral5";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if ((g.gdp.heads % 2) != 0 || (g.n_head % 2) != 0 || (g.n_ff % 256) != 0 || (V % 256) != 0 ||
@@ -216,7 +214,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
                            (uint64_t) slots * (8ull << 20);
     const uint64_t tail_cache = sz.resident < want ? kv_tail_cache_bytes(g.sdsa_layers(), kv, mtp) : 0;
     const int rec_rows = slots > 1 ? kRows : vr;
-    const uint64_t slots_fixed = (uint64_t) slots * (tp_slot_bytes(lg, mtp, rec_rows) + (4ull << 20));
+    const uint64_t slot_fixed = tp_slot_bytes(lg, mtp, rec_rows);
+    const uint64_t slots_fixed = (uint64_t) slots * (slot_fixed + (4ull << 20));
     const uint64_t logits[2] = {(uint64_t) vr * (uint64_t) V * 4 +
                                     (V % 256 ? 0ull : (uint64_t) vr * (uint64_t) (V / 2) * 4),
                                 (uint64_t) vr * (uint64_t) (V / 2) * 4};
@@ -229,6 +228,28 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def_reserve, 0);
     const uint64_t floor = (uint64_t) reserve.mib << 20;
 
+    const uint64_t ws[2] = {logits[0] + scratch[0] + vhead_scr + tail_cache,
+                            logits[1] + scratch[1] + vhead_scr + tail_cache};
+    const uint64_t base_kv = cells + slots_fixed;
+    uint64_t kv_floor_b = 0, pool_budget = base_kv;
+    if (req.kv_floor != 0 && p.why.empty()) {
+        std::vector<model::KvFloorAt> at_cards;
+        for (int r = 0; r < 2; ++r) {
+            const uint64_t free_r = ask.cards[(size_t) r].free;
+            const uint64_t at_open = free_r > d.bytes[r] + kContextBytes + kTensorLinkBytes
+                                         ? free_r - d.bytes[r] - kContextBytes - kTensorLinkBytes
+                                         : 0;
+            const core::KvFloorShape sh =
+                kv_floor_shape("CUDA" + std::to_string(ask.cards[(size_t) r].device), lg, kv, mtp, slots, want,
+                               sz.resident, slot_fixed, floor + ws[r], 2ull << 20);
+            if (r == 0) pool_budget = std::max(base_kv, sh.plan.bytes(req.kv_floor));
+            at_cards.push_back({sh, at_open, pool_budget, 0, 0});
+        }
+        std::vector<model::KvFloorLaid> laid;
+        p.why = model::plan_kv_floor(req.kv_floor, at_cards, laid);
+        if (p.why.empty()) kv_floor_b = laid[0].bytes;
+    }
+
     // the expert store (TpExpertStore::open): every expert in RAM, each card's slots in what its sums leave
     uint64_t ram_total = 0, slot = 0;
     for (const ExpertLayer& e : experts) {
@@ -236,7 +257,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
     }
     const uint64_t lendable =
-        (sz.resident == want && want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
+        (req.kv_floor == 0 && sz.resident == want && want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
          !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
             ? cell_bytes(lg, kv, mtp) * (uint64_t) (want - kDefaultContext)
             : 0;
@@ -250,10 +271,10 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.total = ask.cards[(size_t) r].total;
         c.reserve = floor;
         c.weights = d.bytes[r];
-        c.kv = cells - lendable + slots_fixed;
-        c.kv_full = cells + slots_fixed;
+        c.kv = std::max(cells - lendable + slots_fixed, kv_floor_b);
+        c.kv_full = pool_budget;
         c.kv_per_token = sz.kv_per_token;
-        c.workspace = logits[r] + scratch[r] + vhead_scr + tail_cache;
+        c.workspace = ws[r];
         c.runtime = kContextBytes + kTensorLinkBytes + (side - floor);
         const uint64_t at_open = c.free > c.weights + kContextBytes + kTensorLinkBytes ? c.free - c.weights - kContextBytes - kTensorLinkBytes : 0;
         const uint64_t need_full = c.kv_full + c.workspace;
@@ -440,14 +461,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (!p.why.empty()) {
     } else if (req.kv_resident < 0) {
         p.why = "mistral5: --kv-resident must be >= 0";
-    } else if (req.kv_floor != 0) {
-        p.why = "mistral5: --kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {
         p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
-    } else if (sz.need + c.reserve > available) {
+    } else if (req.kv_floor == 0 && sz.need + c.reserve > available) {
         p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(available >> 20) +
                 " MiB available; lower --max-context or use --kv int8";
     }
@@ -459,6 +478,22 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const core::ExpertTier::Reserve r = tier_reserve(sz);
 
     model::TierAsk t;
+    if (p.why.empty() && req.kv_floor != 0) {
+        const uint64_t slot_fixed = slot_bytes(g, mtp, sz.verify_rows) > (64ull << 20)
+                                        ? slot_bytes(g, mtp, sz.verify_rows) - (64ull << 20)
+                                        : 0;
+        const uint64_t after = c.reserve + (sz.need > sz.cells ? sz.need - sz.cells : 0);
+        const core::KvFloorShape shape =
+            kv_floor_shape("", g, kv, mtp, sz.slots, want, sz.resident, slot_fixed, after, 2ull << 20);
+        const uint64_t budget = std::max(sz.pool, shape.plan.bytes(req.kv_floor));
+        c.kv_full = budget;
+        std::vector<model::KvFloorLaid> laid;
+        p.why = model::plan_kv_floor(req.kv_floor, {{shape, available, budget, 0, 0}}, laid);
+        if (p.why.empty()) {
+            model::lay_kv_floor(c, laid[0], &t);
+            t.caches = sz.cells;
+        }
+    }
     for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);
     t.n_expert = g.n_expert;
     t.top_k = g.n_used;
@@ -467,7 +502,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.per_off = r.per_off;
     t.beside_homes = r.beside_homes;
     t.modules = r.modules;
-    t.caches = r.caches;
+    if (t.caches == 0) t.caches = r.caches;
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
     t.resident_budget = req.resident_budget;

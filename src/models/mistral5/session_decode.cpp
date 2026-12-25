@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -221,11 +222,18 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 }
 
 std::string Session::info_words() const {
+    auto add_floors = [&](std::string s) {
+        const int cards = m_.tp2() ? 2 : 1;
+        for (int r = 0; r < cards; ++r)
+            if (const uint64_t held = m_.kv_pool(r).reservoir.floor_bytes(); held > 0)
+                s += " " + core::kv_floor_word("cuda" + std::to_string(m_.device(r)), held);
+        return s;
+    };
     const std::string kv = std::string("kv=") + kv_name(m_.kv_fmt());
-    if (m_.tp2()) return m_.tp_experts()->info_words(kv.c_str());
+    if (m_.tp2()) return add_floors(m_.tp_experts()->info_words(kv.c_str()));
     core::ExpertTier* t = m_.tier();
-    return core::tier_info_words({&t, 1}, kv) +
-           (can_resize() ? " vram_elastic=1" : "");
+    return add_floors(core::tier_info_words({&t, 1}, kv) +
+                      (can_resize() ? " vram_elastic=1" : ""));
 }
 
 Session::ExpertCounts Session::expert_counts() const {

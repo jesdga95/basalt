@@ -518,7 +518,6 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
-    if (req.kv_floor != 0) return fail("--kv-pool N|full is not supported with mistral5");
     if ((g.gdp.heads % 2) != 0 || (g.n_head % 2) != 0 || (g.n_ff % 256) != 0 || (g.n_vocab % 256) != 0 ||
         (g.gdp.out_cols() % 256) != 0 || ((g.n_head * g.head_dim) % 256) != 0 || (g.n_latent % 4) != 0)
         return fail("pack geometry is not divisible for gpu-mode tensor");
@@ -758,8 +757,6 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const int rec_rows = slots_ > 1 ? kRows : verify_rows_;
     const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, rec_rows);
     const uint64_t slots_fixed = (uint64_t) slots_ * (slot_fixed + (4ull << 20));
-    kv_pool_[0].pool.set_budget(cells + slots_fixed);
-    kv_pool_[1].pool.set_budget(cells + slots_fixed);
     const uint64_t logits_r0 = (uint64_t) verify_rows_ * (uint64_t) V * 4 +
                                (V % 256 ? 0ull : (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4);
     const uint64_t logits_r1 = (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
@@ -768,10 +765,13 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, true, solo_dscreen, false, true) + aux_b;
     const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, false, solo_dscreen, false, true) + aux_b;
     const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
-    const uint64_t need0 = cells + slots_fixed + tail_cache + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
-    const uint64_t need1 = cells + slots_fixed + tail_cache + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
-
-    if (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1) {
+    const uint64_t non_kv0 = tail_cache + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
+    const uint64_t non_kv1 = tail_cache + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
+    uint64_t need0 = 0, need1 = 0;
+    if (!init_kv_pool_tp2(req.kv_floor, want, cells + slots_fixed, slot_fixed, non_kv0, non_kv1,
+                          (uint64_t) reserve.mib * kMiB, need0, need1, err))
+        return {model::Status::Error, err};
+    if (req.kv_floor == 0 && (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1)) {
         return {model::Status::Error,
                 core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need0 >> 20) +
                                       "/" + std::to_string(need1 >> 20) + " MiB on GPU " + std::to_string(device_) + "/" +
@@ -806,7 +806,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     ecfg.diag_tier_frozen = req.diag_tier_frozen;
     // Automatic copies use the unbacked KV tail when fully resident; Session::ensure_tp2 lends it back.
     uint64_t lendable = 0;
-    if (resident_ == want && want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
+    if (req.kv_floor == 0 && resident_ == want && want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
         !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
         lendable = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) (want - kDefaultContext);
     ecfg.need_r0 = need0 - lendable;

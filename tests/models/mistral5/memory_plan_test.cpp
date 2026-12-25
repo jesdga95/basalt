@@ -130,7 +130,14 @@ core::ExpertTier::Reserve tier_reserve(const Sizing&) {
     r.homes = r.beside_homes = 6 * GiB;   // no extra slots past the homes
     return r;
 }
-uint64_t cell_bytes(const Geometry&, KvFmt, bool) { return 0; }
+uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
+    if (g.sdsa_layers() == 0) return 0;
+    const uint64_t idx = (uint64_t) (g.sdsa_layers() + (mtp ? 1 : 0)) * basalt::models::mistral5::kIdxRowBytes;
+    const uint64_t kvr = (uint64_t) g.sdsa_layers() * basalt::models::mistral5::kv_row_bytes(kv) +
+                         (mtp ? basalt::models::mistral5::kv_row_bytes(basalt::models::mistral5::KvFmt::Bf16) : 0);
+    return idx + kvr;
+}
+uint64_t slot_bytes(const Geometry&, bool, int) { return 0; }
 uint64_t scratch_bytes(const Geometry&, int, int, int64_t, bool) { return 0; }
 uint64_t ImageEncoder::staged_bytes(const Geometry&) { return 0; }
 uint64_t draft_head_bytes(const Geometry&, size_t) { return 0; }
@@ -253,6 +260,51 @@ int main() {
         if (tp.why.find("--max-running") == std::string::npos || tp.why.find("at most") == std::string::npos) {
             std::fprintf(stderr, "tensor --max-running %d should have been refused, got: %s\n",
                          task.req.sessions, tp.why.c_str());
+            ++failures;
+        }
+    }
+
+    // --kv-pool N|full shape & host tail sizing (split --kv-resident vs fully resident).
+    {
+        using namespace basalt::models::mistral5;
+        Geometry g;
+        g.n_moe = 28;
+        for (int i = 0; i < 7; ++i) g.blocks.push_back(Block{i, i, Kind::Sdsa, -1});
+        const uint64_t kv_b = (uint64_t) g.sdsa_layers() * kv_row_bytes(KvFmt::Fp8) + kv_row_bytes(KvFmt::Bf16);
+        const uint64_t gran = 2ull << 20;
+        const uint64_t slot_fixed = 50ull << 20;
+        const int64_t ctx = 1048576, res = 20480;
+        // Split shape: 3x1M floor scales both index and resident prefixes + slot fixed per conversation.
+        const auto sh = kv_floor_shape("CUDA0", g, KvFmt::Fp8, true, 3, ctx, res, slot_fixed, 1ull << 30, gran);
+        const uint64_t one = sh.plan.conv(ctx);
+        const uint64_t three = sh.plan.bytes(basalt::core::kKvFloorFull);
+        const uint64_t two_half = sh.plan.bytes(2 * ctx + ctx / 2);
+        const uint64_t expected_one = basalt::core::kv_pages(slot_fixed, gran) +
+                                      basalt::core::kv_pages((uint64_t) ctx * 8 * kIdxRowBytes, gran) +
+                                      basalt::core::kv_pages((uint64_t) res * kv_b, gran);
+        if (one != expected_one || three != 3 * one || two_half != 2 * one + sh.plan.conv(ctx / 2)) {
+            std::fprintf(stderr, "kv_floor_shape split mismatch: one=%llu expected=%llu three=%llu\n",
+                         (unsigned long long) one, (unsigned long long) expected_one, (unsigned long long) three);
+            ++failures;
+        }
+        // Fully resident shape uses one combined cell slab + fixed slab per conversation.
+        const auto sh_full = kv_floor_shape("CUDA0", g, KvFmt::Fp8, true, 2, 65536, 65536, slot_fixed, 1ull << 30, gran);
+        const uint64_t expected_full = basalt::core::kv_pages(slot_fixed, gran) +
+                                       basalt::core::kv_pages(65536ull * cell_bytes(g, KvFmt::Fp8, true), gran);
+        if (sh_full.plan.bytes(basalt::core::kKvFloorFull) != 2 * expected_full) {
+            std::fprintf(stderr, "kv_floor_shape resident mismatch\n");
+            ++failures;
+        }
+        // host_tail_bytes: elastic preserves default; full scales across all slots; partial N clamps to [ctx, slots*ctx].
+        const uint64_t def_tail = 123456;
+        const uint64_t pages_1m = (uint64_t) ((ctx - res + kKvPage - 1) / kKvPage);
+        const uint64_t tail_1m = pages_1m * kKvPage * kv_b;
+        if (host_tail_bytes(0, 3, ctx, res, kv_b, def_tail) != def_tail ||
+            host_tail_bytes(basalt::core::kKvFloorFull, 3, ctx, res, kv_b, def_tail) != 3 * tail_1m ||
+            host_tail_bytes(2 * ctx, 3, ctx, res, kv_b, def_tail) != 2 * tail_1m ||
+            host_tail_bytes(512, 3, ctx, res, kv_b, def_tail) != tail_1m ||
+            host_tail_bytes(basalt::core::kKvFloorFull, 3, ctx, ctx, kv_b, def_tail) != def_tail) {
+            std::fprintf(stderr, "host_tail_bytes mismatch\n");
             ++failures;
         }
     }

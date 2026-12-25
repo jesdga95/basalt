@@ -268,6 +268,8 @@ private:
                  std::string& err);
     bool draft_vocab_tp2(std::string& err);
     bool upload_ksplit_tp2(std::string& err);
+    bool init_kv_pool_tp2(int64_t kv_floor, int64_t want, uint64_t base_kv, uint64_t slot_fixed, uint64_t non_kv0,
+                          uint64_t non_kv1, uint64_t reserve_b, uint64_t& need0, uint64_t& need1, std::string& err);
 
     Pack pack_;
     adapter::Bank bank_;
@@ -345,6 +347,47 @@ std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::str
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
+
+/// One card's KV floor shape (--kv-pool full|N; core/kv_floor.hpp) for Mistral 5 (single-card or one rank of TP=2):
+/// each conversation maps its index/KV cells (split when `resident < context`) plus its fixed slot state, rounded up
+/// to VMM allocation granules `gran`.
+inline core::KvFloorShape kv_floor_shape(const std::string& label, const Geometry& g, KvFmt kv, bool mtp, int slots,
+                                         int64_t context, int64_t resident, uint64_t slot_fixed, uint64_t after,
+                                         uint64_t gran) {
+    const uint64_t cell = cell_bytes(g, kv, mtp);
+    const uint64_t kv_b = g.sdsa_layers() * kv_row_bytes(kv) + (mtp ? kv_row_bytes(KvFmt::Bf16) : 0);
+    const uint64_t idx_b = cell > kv_b ? cell - kv_b : 0;
+    const bool split = resident < context;
+    core::KvFloorShape s;
+    s.label = label;
+    s.after = after;
+    s.plan.slots = std::max(1, slots);
+    s.plan.context = context;
+    s.plan.conv = [=](int64_t p) -> uint64_t {
+        if (p <= 0) return 0;
+        const uint64_t q = (uint64_t) std::min(p, context);
+        uint64_t n = core::kv_pages(slot_fixed, gran);
+        if (!split) return n + core::kv_pages(q * cell, gran);
+        n += core::kv_pages(q * idx_b, gran);
+        if (resident > 0) n += core::kv_pages((uint64_t) std::min(p, resident) * kv_b, gran);
+        return n;
+    };
+    return s;
+}
+
+/// Host mapped KV tail bytes (--kv-resident < context) scaled for `--kv-pool N|full` (default_tail when elastic).
+inline uint64_t host_tail_bytes(int64_t kv_floor, int slots, int64_t context, int64_t resident, uint64_t kv_bytes,
+                                uint64_t default_tail) {
+    if (kv_floor == 0 || resident >= context || slots < 1 || context < 1) return default_tail;
+    const int64_t cap = (int64_t) slots * context;
+    const int64_t tot = kv_floor == core::kKvFloorFull ? cap : std::max(context, std::min(kv_floor, cap));
+    const auto pages_of = [&](int64_t p) -> int64_t {
+        const int64_t tail = p - resident;
+        return tail > 0 ? (tail + kKvPage - 1) / kKvPage : 0;
+    };
+    const int64_t pages = (tot / context) * pages_of(context) + pages_of(tot % context);
+    return (uint64_t) pages * kKvPage * kv_bytes;
+}
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 /// Without `need_lp` no row_logprobs scratch, without `need_draft_screen` / `need_draft_logits` no drafter head screen or
 /// logits (a tensor-mode card that never reads them).

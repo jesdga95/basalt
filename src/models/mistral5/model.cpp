@@ -85,7 +85,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
         z.kv_per_token = vram_row;
         z.kv_host_bytes = full_row > idx_row ? (full_row - idx_row) * (uint64_t) context : 0;
         z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
-        if (context > kDefaultContext && z.slots == 1 && automatic_copies(req))
+        if (req.kv_floor == 0 && context > kDefaultContext && z.slots == 1 && automatic_copies(req))
             z.lendable = vram_row * (uint64_t) (context - kDefaultContext);
     } else {
         // The card budgets a prefix per slot, up to one shared context. Index keys stay on the card.
@@ -97,11 +97,12 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
             const int64_t first = z.resident + 1;
             const int64_t tails = first < kKvPage ? std::min<int64_t>(z.slots, context / first) : 1;
             const int64_t pages = tails + (context - tails * first) / kKvPage;
-            z.host_tail = (uint64_t) pages * kKvPage * kv_bytes;
+            z.host_tail = host_tail_bytes(req.kv_floor, z.slots, context, z.resident, kv_bytes,
+                                          (uint64_t) pages * kKvPage * kv_bytes);
             z.stage = (uint64_t) (context - z.resident) * kv_row_bytes(kv);
         }
         // Only a fully resident single-card cache can lend the unbacked tail beyond the default context.
-        if (z.resident == context && context > kDefaultContext && z.slots == 1 && automatic_copies(req))
+        if (req.kv_floor == 0 && z.resident == context && context > kDefaultContext && z.slots == 1 && automatic_copies(req))
             z.lendable = full_row * (uint64_t) (context - kDefaultContext);
     }
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
@@ -572,11 +573,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
-    if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
     // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
-    // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
-    // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
-    // then every slot's state is left free at the start.
+    // each beside), or expanded and held from start when --kv-pool N|full is requested.
     const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b);
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
@@ -588,19 +586,28 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "KV streaming: first %lld positions on card, %.2f MiB per mapped page",
                           (long long) resident_, (double) (kv_bytes * kKvPage) / 1048576.0);
     }
-    kv_pool_[0].pool.set_budget(sz.pool);
+    uint64_t pool_budget = sz.pool;
+    const uint64_t slot_fixed = slot_bytes(g, mtp_, verify_rows_) > (64ull << 20)
+                                    ? slot_bytes(g, mtp_, verify_rows_) - (64ull << 20)
+                                    : 0;
+    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : (2ull << 20);
+    const core::KvFloorShape floor_shape =
+        kv_floor_shape("", g, kv_, mtp_, slots_, want, resident_, slot_fixed,
+                       (uint64_t) reserve.mib * kMiB + (sz.need > sz.cells ? sz.need - sz.cells : 0), gran);
+    if (req.kv_floor != 0) pool_budget = std::max(pool_budget, floor_shape.plan.bytes(req.kv_floor));
+    kv_pool_[0].pool.set_budget(pool_budget);
     const uint64_t need = sz.need, cells = sz.cells;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f%s, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
                       kv_host_vmm_ ? " host-VMM" : "", (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0,
                       (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
-    if (need + (uint64_t) reserve.mib * kMiB > free_b)
+    if (req.kv_floor == 0 && need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or set --kv-resident")};
     ctx_ = want;
-    // the verify head's 2-bit copy (mx_vhead), before the tier takes the card
+    // the verify head's 2-bit copy (mx_vhead), before the KV floor and tier take the card
     if (vhead_bytes(g, pack_.experts, sz, req.expert_cache, free_b, (uint64_t) reserve.mib * kMiB) > 0) {
         const size_t pb = basalt::kernels::mx_vproxy_bytes((int) E, V);
         vproxy_[0] = static_cast<uint8_t*>(device_buf(pb));
@@ -608,6 +615,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (!vhead_scr_) return fail("the verify head's 2-bit copy: " + std::to_string(pb >> 20) + " MiB");
         basalt::log::info("basalt mistral5", "verify head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) V, (double) pb / (double) kMiB);
     }
+    if (req.kv_floor != 0 && !core::hold_kv_floor(kv_pool_[0], req.kv_floor, floor_shape, pool_budget, err))
+        return {model::Status::Error, err};
     if (!open_tier(req, sz, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
@@ -707,14 +716,53 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         err = "cannot pin the experts' host rows";
         return false;
     }
+    s.kv_floor_bytes = kv_pool_[0].reservoir.owned_bytes();
+    s.kv_floor_one_conv = kv_pool_[0].floor_one_conv;
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     prompt_reserve_bytes_ = sizing.prompt_room + sizing.stage;
-    const core::ExpertTier::Reserve res = tier_reserve(sizing);
+    core::ExpertTier::Reserve res = tier_reserve(sizing);
+    if (kv_pool_[0].reservoir.owned_bytes() > 0) res.caches = sizing.cells;
     // Tail pages grow after load. Leave their RAM free when placing experts.
     reads.planned_ram_bytes += sizing.host_tail;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
+    return true;
+}
+
+bool Mistral5Model::init_kv_pool_tp2(int64_t kv_floor, int64_t want, uint64_t base_kv, uint64_t slot_fixed,
+                                     uint64_t non_kv0, uint64_t non_kv1, uint64_t reserve_b, uint64_t& need0,
+                                     uint64_t& need1, std::string& err) {
+    if (kv_floor == 0) {
+        kv_pool_[0].pool.set_budget(base_kv);
+        kv_pool_[1].pool.set_budget(base_kv);
+        need0 = base_kv + non_kv0;
+        need1 = base_kv + non_kv1;
+        return true;
+    }
+    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : (2ull << 20);
+    const core::KvFloorShape s0 =
+        kv_floor_shape("CUDA" + std::to_string(device_), local_geo_, kv_, mtp_, slots_, want, resident_, slot_fixed,
+                       non_kv0 + reserve_b, gran);
+    const core::KvFloorShape s1 =
+        kv_floor_shape("CUDA" + std::to_string(dev1_), local_geo_, kv_, mtp_, slots_, want, resident_, slot_fixed,
+                       non_kv1 + reserve_b, gran);
+    const uint64_t budget = std::max(base_kv, s0.plan.bytes(kv_floor));
+    kv_pool_[0].pool.set_budget(budget);
+    kv_pool_[1].pool.set_budget(budget);
+    bool ok0 = false, ok1 = false;
+    std::string e0, e1;
+    tp_worker_->run_pair(
+        [&] { ok0 = core::hold_kv_floor(kv_pool_[0], kv_floor, s0, budget, e0, /*defer=*/true); },
+        [&] { ok1 = core::hold_kv_floor(kv_pool_[1], kv_floor, s1, budget, e1, /*defer=*/true); });
+    if (!ok0 || !ok1) {
+        err = !ok0 ? e0 : e1;
+        return false;
+    }
+    if (!core::check_kv_floors({{&kv_pool_[0], 0}, {&kv_pool_[1], 0}}, err)) return false;
+    const uint64_t h0 = kv_pool_[0].reservoir.owned_bytes(), h1 = kv_pool_[1].reservoir.owned_bytes();
+    need0 = (budget > h0 ? budget - h0 : 0) + non_kv0;
+    need1 = (budget > h1 ? budget - h1 : 0) + non_kv1;
     return true;
 }
 
