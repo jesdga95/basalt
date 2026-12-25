@@ -135,12 +135,12 @@ bool Session::init_tp2(std::string& err) {
         return true;
     };
 
-    // Rank 0 logits_ via cudaMalloc (not VMM PooledKv) so Rank 1 P2P writes into logits_ + r0 succeed.
+    // Rank 0 shares one cudaMalloc logits buffer (BatchScratch::logits) so Rank 1 P2P writes succeed without per-slot copies.
     if (!init_kv_fixed(0, pk_, cs_, cells_, caches_, mtp_cache_, ds_, gs_, gs_win_, gconv_, rec_in_, rec_conv_, rec_ab_,
                        tap_, h_last_, pick_, stage_ev_, bufs_, err))
         return false;
     bool ok0 = true;
-    logits_ = (float*) alloc((size_t) R * (size_t) g_.n_vocab * sizeof(float), ok0);
+    logits_ = m_.batch(0).logits;
     r0_logits_ = m_.batch(0).r0_logits;
     vhead_scr_[0] = m_.batch(0).tp_vhead_scr;
     keep_d_[0] = (int32_t*) alloc(sizeof(int32_t), ok0);
@@ -820,6 +820,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
 bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
                           int vhead_mode, bool div, const float* embeds) {
     TpExpertStore* ex = m_.tp_experts();
+    logits_ = m_.batch(0).logits;
     div_win_ = div_ready_ = false;
     div = div && head == rows && div_fits(rows);
     if (!ex->begin_window(stream_, r1_.stream, m_.tp_worker(), err)) return false;

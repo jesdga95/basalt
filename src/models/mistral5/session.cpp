@@ -408,7 +408,6 @@ bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_
     b.tp_keep_d = (int32_t*) a(sizeof(int32_t));
     b.picks = (int32_t*) a((size_t) verify_rows * sizeof(int32_t));
     b.tp_div_d = (int32_t*) a((size_t) 3 * kTpMaxSlots * sizeof(int32_t));
-    if (rank == 0) b.logits = (float*) a((size_t) verify_rows * (size_t) g.n_vocab * sizeof(float));
     if (mtp) {
         const int64_t E = g.n_embd, rows = kTpMaxSlots;
         auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };

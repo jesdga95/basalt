@@ -216,7 +216,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
                            (uint64_t) slots * (8ull << 20);
     const uint64_t tail_cache = sz.resident < want ? kv_tail_cache_bytes(g.sdsa_layers(), kv, mtp) : 0;
     const uint64_t slots_fixed = (uint64_t) slots * (tp_slot_bytes(lg, mtp, vr) + (4ull << 20));
-    const uint64_t logits[2] = {((uint64_t) slots + (slots > 1 ? 1ull : 0ull)) * (uint64_t) vr * (uint64_t) V * 4 +
+    const uint64_t logits[2] = {(uint64_t) vr * (uint64_t) V * 4 +
                                     (V % 256 ? 0ull : (uint64_t) vr * (uint64_t) (V / 2) * 4),
                                 (uint64_t) vr * (uint64_t) (V / 2) * 4};
     const uint64_t aux_b = slots > 1 ? tp_batch_aux_bytes(lg, mtp) : 0;

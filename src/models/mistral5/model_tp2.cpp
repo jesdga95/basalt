@@ -759,7 +759,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const uint64_t slots_fixed = (uint64_t) slots_ * (slot_fixed + (4ull << 20));
     kv_pool_[0].pool.set_budget(cells + slots_fixed);
     kv_pool_[1].pool.set_budget(cells + slots_fixed);
-    const uint64_t logits_r0 = ((uint64_t) slots_ + (batch_rows_ > 0 ? 1ull : 0ull)) * (uint64_t) verify_rows_ * (uint64_t) V * 4 +
+    const uint64_t logits_r0 = (uint64_t) verify_rows_ * (uint64_t) V * 4 +
                                (V % 256 ? 0ull : (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4);
     const uint64_t logits_r1 = (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
     const uint64_t aux_b = batch_rows_ > 0 ? tp_batch_aux_bytes(local_geo_, mtp_) : 0;
@@ -853,6 +853,9 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
                         /*need_draft_screen=*/true, /*need_draft_logits=*/false))
             return false;
         bool mem_ok = true;
+        if (r == 0)
+            batch_[0]->logits =
+                (float*) core::device_take(batch_[0]->bufs, (size_t) verify_rows_ * (size_t) pack_.geo.n_vocab * sizeof(float), mem_ok);
         if (r == 1 || bk::tp_head_striped(pack_.geo.n_vocab))
             batch_[r]->r0_logits =
                 (float*) core::device_take(batch_[r]->bufs, (size_t) verify_rows_ * (size_t) head_[r].rows * sizeof(float), mem_ok);

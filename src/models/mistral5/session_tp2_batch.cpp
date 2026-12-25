@@ -96,7 +96,7 @@ void Session::head_batch_tp2(int rank, Work& w, int rows, int vhead_mode) {
 void Session::scatter_batch_tp2(int rank, const Work& w, int vhead_mode) {
     (void) vhead_mode;
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-    const int E = g_.n_embd, V = g_.n_vocab;
+    const int E = g_.n_embd;
     BatchScratch& b0 = m_.batch(0);
     BatchScratch& br = m_.batch(rank);
     int at = 0;
@@ -109,12 +109,8 @@ void Session::scatter_batch_tp2(int rank, const Work& w, int vhead_mode) {
             cudaMemcpyAsync(rank == 0 ? t.ds_.hin : t.r1_.ds.hin, br.dr.hin + (size_t) i * E, (size_t) E * 4,
                             cudaMemcpyDeviceToDevice, st);
         if (sg.head == 0) continue;
-        if (rank == 0) {
+        if (rank == 0)
             cudaMemcpyAsync(t.pick_, b0.picks + at, (size_t) sg.head * 4, cudaMemcpyDeviceToDevice, st);
-            if (sg.keep != 1)
-                cudaMemcpyAsync(t.logits_, b0.logits + (size_t) at * V, (size_t) sg.head * V * 4,
-                                cudaMemcpyDeviceToDevice, st);
-        }
         at += sg.head;
     }
     if (batch_div_ && rank == 0)
@@ -662,12 +658,17 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
     TpExpertStore* ex = m_.tp_experts();
     ex->issue_copies(m_.tp_worker());
     const uint64_t log = ex->end_window_r0(rows, stream_);
+    int head_at = 0;
     for (const Seg& sg : segs_) {
         Session& t = *sg.s;
         t.div_win_ = t.div_ready_ = false;
         t.head_full_ = sg.head == 0 || sg.keep == 0;
         t.head_exact_ = sg.head == 0 || (batch_vhead_mode_ == 0 && sg.keep == 0);
         t.last_tp_greedy_ = sg.head > 0 && sg.keep == 1;
+        if (sg.head > 0) {
+            t.logits_ = b0.logits + (size_t) head_at * g_.n_vocab;
+            head_at += sg.head;
+        }
         t.win_pos_ = sg.pos, t.win_rows_ = sg.rows, t.win_row0_ = sg.row0, t.win_log_ = log;
     }
     return !ex->failed(err);
