@@ -982,6 +982,7 @@ int run_grammar_schema_test() {
     test_boolean_schemas();
     test_schema_regressions();
     test_unordered_nested_objects();
+    test_required_key_order();
     test_mixed_union_and_param_close_exclusion();
     test_strict_keeps_required_enum();
     test_required_text_or_object();

@@ -72,6 +72,18 @@ bool layer_nvfp4_packable(const Pack& pack, int l) {
     return true;
 }
 
+bool mlp_formats_mixed(const Pack& pack) {
+    for (int l = 0; l < pack.geo.n_layers; ++l) {
+        int stq = 0, rate_n = 0;
+        for (const char* s : {".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"}) {
+            const TensorRef* t = pack.find("blk." + std::to_string(l) + s);
+            if (t && stq_pair_type(t->type, rate_n)) ++stq;
+        }
+        if (stq != 0 && stq != 3) return true;
+    }
+    return false;
+}
+
 std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack) {
     const Geometry& g = pack.geo;
     const LayerSlab slab = make_layer_slab(g);
