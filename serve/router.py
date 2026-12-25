@@ -722,9 +722,7 @@ class Router(RouterStatus):
                 # Rotate a local sequence so unseen sessions alternate across equal replicas.
                 cursor = self.pool_session_cursors[turn.svc] % len(pool)
                 replicas = pool[cursor:] + pool[:cursor]
-            # Least loaded: free slot, then not reading, then fullness (over slots, or pool weight when set).
-            any_free = any(self.in_flight[x] < self._replica_slots(x) for x in replicas)
-            denom = lambda r: (lambda w: w if isinstance(w, int) and w > 0 else self._replica_slots(r))(getattr(r, "pool_weight", None) if any_free else None)
+            denom = lambda r: (lambda w: w if isinstance(w, int) and w > 0 else self._replica_slots(r))(getattr(r, "pool_weight", None) if any(self.in_flight[x] < self._replica_slots(x) for x in replicas) else None)
             reading = {r: self._reading(r) for r in replicas}
             least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
                                                  self.in_flight[r] / denom(r), -denom(r)))
@@ -741,8 +739,7 @@ class Router(RouterStatus):
 
                 best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
                 if self.pool_spread and any(isinstance(getattr(r, "pool_weight", None), int) and r.pool_weight > 0 for r in replicas):
-                    least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
-                                                         self.in_flight[r] / denom(r), -max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[r]), default=0), -denom(r)))
+                    least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0, self.in_flight[r] / denom(r), -max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[r]), default=0), -denom(r)))
                 elif self.pool_spread:
                     least = candidate
                 elif best[0] and not (reading[candidate] and not reading[least]):
