@@ -36,7 +36,7 @@ All Q6_K kept 3,608 GPU copies on the 5090 and 697 experts on the peer, compared
 and 1,107 for NVFP4. The conversion changed only routed expert precision.
 
 The standard stayed within noise of all Q6_K (`--experts-q5k none`) on top-1 but not on mean KLD. Its
-[speed](../models/hy41-flash-benchmarks.md#q5_k-experts) lies between all Q6_K and all Q5_K. Each line subtracts the
+speed lies between all Q6_K and all Q5_K. Each line subtracts the
 second pack, with one paired standard error from 2,000 bootstrap samples of whole chunks (seed 0). The Q6_K scores come
 from the older engine in the table.
 
@@ -71,7 +71,7 @@ and 511); that figure does not rank packs by output.
 
 ## Placement check
 
-This is a shorter WikiText-2 check of [one card versus peer mode](../models/hy41-flash-benchmarks.md#port-checks)
+This is a shorter WikiText-2 check of one card versus peer mode
 on `86b32e230f`. Both runs scored the same 5,100 predictions in the first 20 chunks
 against the Hy4.1 BF16 reference above. FP16 KV, 15 workers and 3,444 main expert copies
 were fixed. Peer mode added 861 copies on the RTX 5060 Ti. Power limits were 475 W
