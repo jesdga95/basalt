@@ -13,7 +13,7 @@ struct TpSlotSplit {
 };
 
 // Free VRAM staging slots reserved at the head of cache[r] per card for deferred-publication async promotions.
-constexpr int kAsyncStageSlots = 8;
+constexpr int kAsyncStageSlots = 16;
 
 inline int64_t tp_async_stage_slots(int64_t avail, int n_moe, int n_expert, bool mtp, int rank, bool dynamic) {
     if (!dynamic || n_moe <= 0) return 0;
