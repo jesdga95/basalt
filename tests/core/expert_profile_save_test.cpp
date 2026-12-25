@@ -196,6 +196,34 @@ int main() {
               "in-flight xq hot expert ranks ahead of colder resident experts");
     }
 
+    // Multi-layer restart round-trip (29 layers x 8 experts, matching Mistral 5 trunk + MTP tail slice semantics).
+    {
+        const int64_t ML = 29, ME = 8;
+        std::vector<Pair> m_pairs;
+        for (int l = 0; l < ML; ++l) {
+            std::vector<int32_t> ord = {0, 1, 2, 3, 4, 5, 6, 7};
+            uint64_t cnt[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            if (l == 28) std::memset(cnt, 0, sizeof(cnt));   // untouched tail drafter layer keeps startup order
+            basalt::core::rank_by_lookups(ord, cnt, [](int) { return 64ull; });
+            for (int32_t e : ord) m_pairs.emplace_back(l, e);
+        }
+        const std::string mpath = (dir / "m5_learned.prof").string();
+        std::string merr;
+        check(basalt::core::write_expert_profile(mpath, model, ML, ME, m_pairs, merr), "29-layer learned profile written");
+        std::vector<Pair> m_back;
+        int64_t m_slots = 0;
+        check(basalt::core::read_expert_profile(basalt::core::FileRange(mpath), ML, ME, m_back, m_slots, merr) &&
+                  m_back == m_pairs,
+              "29-layer learned profile reloads identically on restart");
+        std::vector<int32_t> rank_full, rank_trunk;
+        check(basalt::core::build_expert_rank(m_back, ML, 0, ML, ME, rank_full, merr) &&
+                  rank_full[0] == 7 && rank_full[28 * ME + 0] == 0,
+              "full-model reload puts hottest trunk expert first and preserves untouched tail layer");
+        check(basalt::core::build_expert_rank(m_back, ML, 0, 28, ME, rank_trunk, merr) &&
+                  rank_trunk[0] == 7 && rank_trunk[27 * ME + 0] == 7,
+              "trunk-only slice (--spec 0) reloads learned trunk order from 29-layer saved file");
+    }
+
     std::filesystem::remove_all(dir);
     if (fails == 0) std::puts("expert_profile_save_test: OK");
     return fails == 0 ? 0 : 1;

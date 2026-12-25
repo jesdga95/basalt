@@ -651,20 +651,30 @@ void ExpertTier::append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs)
     }
 }
 
+void ExpertTier::append_profile_tail(std::vector<std::pair<int32_t, int32_t>>& pairs) const {
+    const int total_layers = s_.profile_layers > 0 ? s_.profile_layers : n_layers_;
+    const int tail_lo = s_.profile_layer_lo + n_layers_;
+    const int tail_n = total_layers - tail_lo;
+    if (tail_n <= 0) return;
+    for (int l = 0; l < tail_n; ++l)
+        for (int r = 0; r < n_expert_; ++r)
+            pairs.emplace_back(tail_lo + l, tail_rank_.empty() ? r : tail_rank_[(size_t) l * n_expert_ + r]);
+}
+
 // Read the full profile, keeping experts in file order within each layer owned by this tier.
 bool ExpertTier::load_rank(std::string& err) {
     const std::string& path = s_.expert_profile;
     if (path.empty()) return true;
     const int total_layers = s_.profile_layers > 0 ? s_.profile_layers : n_layers_;
     uint64_t bytes = 0;
-    if (!platform::file_size(path, bytes)) {
-        err = "cannot read the expert profile " + path;
-        return false;
-    }
+    if (!platform::file_size(path, bytes)) { err = "cannot read the expert profile " + path; return false; }
     std::vector<std::pair<int32_t, int32_t>> pairs;
     int64_t slots = 0;
     if (!core::read_expert_profile(core::FileRange{path, 0, bytes}, total_layers, n_expert_, pairs, slots, err)) return false;
-    return core::build_expert_rank(pairs, total_layers, s_.profile_layer_lo, n_layers_, n_expert_, rank_, err);
+    if (!core::build_expert_rank(pairs, total_layers, s_.profile_layer_lo, n_layers_, n_expert_, rank_, err)) return false;
+    const int tail_lo = s_.profile_layer_lo + n_layers_;
+    return !s_.learn_profile || total_layers <= tail_lo ||
+           core::build_expert_rank(pairs, total_layers, tail_lo, total_layers - tail_lo, n_expert_, tail_rank_, err);
 }
 
 uint64_t ExpertTier::slot_cap(int layer, int32_t slot) const {
