@@ -50,30 +50,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 
 ## Tensor mode
 
-`--gpu-mode tensor` ([GPUs](../configuration/gpus.md#tensor-mode)) splits each product between two cards and sums the halves:
-
-- **Where the sums round:** each card's half of a product stays FP32; the two are added card 0's first and rounded to BF16
-  once, where one card rounds the whole product once. A prompt half layer's sum is split by columns: each card sums its
-  half of every row and sends the other the BF16 result, so both cards hold the same bits.
-- **Activation scales:** a product whose input rows are split between the cards (GDN's output norm, the QSA o-projection,
-  the shared expert's down product, the routed experts' down input) takes each row's int8 or FP4 scale from the whole
-  row's amax, exchanged between the cards, so its codes are one card's codes.
-- **What differs:** the halves split each product's dot products in another order than one card's kernels, so a few
-  elements of the first sum land one BF16 ulp apart, and later layers carry that difference as any reordering would.
-  Every replicated step is bitwise the same on both cards.
-
-Forced KL over the decode fixtures and the 3,800-token prompt fixture `k38`, against an RTX 5090 alone (every expert in
-VRAM), `--kv int8`, RTX 5090 + RTX 5060 Ti over host memory, each card listed first in turn:
-
-| Fixture | Tensor, 5090 first | Tensor, 5060 Ti first | 5060 Ti alone | 5090, one BF16 ulp nudged in layer 0 |
-| --- | ---: | ---: | ---: | ---: |
-| `k38` (prompt path) | 0.026 | 0.023 | 0.041 | 0.233 |
-| `conv` (decode) | 0.030 | 0.024 | 0.044 | |
-| `prose` (decode) | 0.017 | 0.018 | 0.026 | |
-| `struct` (decode) | 0.031 | 0.028 | 0.027 | |
-
-The 5060 Ti alone holds about two thirds of the experts; its decode computes the rest on the CPU with 8-bit activations,
-so a 16 GB card alone is a reference on another path than tensor mode's, which holds every expert on the GPUs.
+How `--gpu-mode tensor` rounds the sums of the two cards, and what it costs: [tensor mode](qwen4-35b-a3b-tensor.md).
 
 ## Quality against BF16
 
