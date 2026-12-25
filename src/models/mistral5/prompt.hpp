@@ -19,6 +19,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "basalt/kernels/cpu/pool.hpp"
@@ -285,8 +286,11 @@ private:
     bool ping_direct_peers(std::string& err);
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
     // ---- a routed read (routed_pays())
-    bool routed_fits() const;
+    /// Why no read of this start can be a routed one; null when one can.
+    const char* routed_unfit() const;
+    bool routed_fits() const { return routed_unfit() == nullptr; }
     void routed_measure();
+    double held_copy_ms() const;
     bool routed_open();
     void routed_close();
     void routed_end();
@@ -302,12 +306,12 @@ private:
     void pool_pair(const PoolPair& p);
     std::vector<PoolPair> late_;                    // pairs past kRoutedPoolRows: cpu_merge() runs them in turns
     const basalt::kernels::cpu::NativeFmt* late_f_ = nullptr;
+    std::vector<std::pair<uint8_t*, const uint8_t*>> held_;   // a layer's copies from memory that is not page-locked
     bool routed_ = false;
     int cpu_n_ = 0;                                 // pairs the pool computes for the layer in hand
     bool cpu_pending_ = false;
     std::future<double> cpu_fut_;                   // the pool's milliseconds
     std::vector<const uint8_t*> off_host_;          // [n_moe * n_expert] RAM copy of an expert off the card, else null
-    std::vector<uint8_t> off_pin_;                  // [n_moe * n_expert] page-locked
     std::vector<const void*> up_h_, dn_h_;          // the tables as begin() wrote them
     int32_t* ids_h_ = nullptr;                      // pinned [rows * n_used] the choices, then the card's share of them
     int32_t* dst_h_ = nullptr;                      // pinned [rows * n_used] the pair of each of the pool's rows
@@ -320,9 +324,11 @@ private:
     std::vector<int32_t> cnt_, chosen_, job_of_, order_;
     std::vector<char> quant_;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_;
-    double copy_ms_ = 0;                            // measured: the link's time an expert (-1: the probe failed), at the start and by each routed layer,
+    LinkTimes copy_ms_;                             // measured: the link's time an expert (-1: the probe failed), at the start and by each routed layer,
     cudaEvent_t link_ev_[2] = {nullptr, nullptr};   // around that layer's copies,
     int link_timed_ = 0;                            // so many of them,
+    bool link_locked_ = true;                       // from page-locked memory or not,
+    bool all_locked_ = true;                        // the driver page-locked every layer that has an expert off the card,
     double job_ms_ = 0, units_ = 0;                 // the pool's a full job (0 before its first batch; units_: those of its turn),
     double card_ms_ = 0, card_rows_ = 0;            // and the card's a layer until its choices are back, over as many rows
     double pass_ms_ = 0;                            // the least a row and layer took in a pass: the card's part is not longer

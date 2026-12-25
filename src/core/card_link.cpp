@@ -358,7 +358,7 @@ void reject_peer_pair_for_test(int a, int b) {
 // best moves by more than a tenth either way (rising: still stepping up; falling: a disturbed copy). A plateau counts
 // only after a second of rounds: a link resting at its low speed looks flat for the first rounds, and 16 rounds cap the cost.
 double probe_h2d_gbps(std::string* samples, const std::function<void()>& quiet) {
-    constexpr size_t kBytes = 256ull << 20;
+    constexpr size_t kBytes = kLinkProbeBytes;
     constexpr int kBursts = 4;
     constexpr int kMaxRounds = 16;
     void* h = nullptr;

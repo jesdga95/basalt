@@ -45,6 +45,16 @@ inline bool routed_room_opens(uint64_t ram, uint64_t taken, const RoutedRoom& r)
     return ram >= taken && ram - taken >= r.pinned() + r.pageable;
 }
 
+/// What must be left to page-lock before the start: the room, and where the driver refused a layer also what the link's probe takes
+/// for a moment.
+inline uint64_t routed_pin_need(bool all_locked, const RoutedRoom& r, uint64_t probe) {
+    return all_locked ? r.pinned() : std::max<uint64_t>(r.pinned(), probe);
+}
+
+/// Whether the start may page-lock `need` bytes more. `told`: it is known what the driver still backs, `left`. Where it is not, only if
+/// every layer was page-locked: past what a driver backs, a card can stop answering for good.
+inline bool routed_room_backed(bool all_locked, bool told, uint64_t left, uint64_t need) { return told ? left >= need : all_locked; }
+
 struct RoutedSplit {
     int copies = 0;          ///< the first experts of the order are copied in
     int pool_rows = 0;       ///< the rows of the others, the CPU pool's
@@ -82,6 +92,14 @@ inline double routed_retimed(double now, double ms, double n) {
     if (n < 32 && !(each < 0.5 * now)) return now;
     return 0.75 * now + 0.25 * std::min(each, 2 * now);
 }
+
+/// The link's time an expert, one for page-locked memory and one for a layer the driver did not page-lock: such a copy goes through the
+/// driver's own buffer. One that was not timed at the start (0) counts as twice as long.
+struct LinkTimes {
+    double locked = 0, held = 0;
+    void probed(double ms, double held_ms) { locked = ms, held = ms > 0 && held_ms > 0 ? std::max(ms, held_ms) : 2 * ms; }
+    double& of(bool layer_locked) { return layer_locked ? locked : held; }
+};
 
 /// What a layer of a routed read is expected to need of the link and the pool, from the choices of the reads before: the rows
 /// that chose each expert, older reads at half the weight of the next. Before a layer's first read all experts are as likely.

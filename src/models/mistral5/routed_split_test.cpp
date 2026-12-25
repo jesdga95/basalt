@@ -124,6 +124,27 @@ int main() {
     check(routed_room_opens(tier + need, tier, room) && !routed_room_opens(tier + need - 1, tier, room), "a byte short: no room");
     check(!routed_room_opens(tier - 1, tier, room) && !routed_room_opens(0, 0, room), "a tier past its room, no reading of the RAM: no room");
 
+    // a driver that refused a layer gets no more to page-lock on its silence, only on its word
+    check(routed_room_backed(true, false, 0, 100) && !routed_room_backed(false, false, 0, 100), "nothing told: only after no refusal");
+    for (const bool all : {false, true})
+        check(routed_room_backed(all, true, 100, 100) && !routed_room_backed(all, true, 99, 100), "what is told decides");
+    const uint64_t pins = room.pinned();
+    check(routed_pin_need(true, room, 2 * pins) == pins, "every layer page-locked: the room alone, whatever the probe takes");
+    check(routed_pin_need(false, room, 2 * pins) == 2 * pins && routed_pin_need(false, room, 1) == pins, "a layer refused: the probe's bytes too");
+
+    // the two kinds of memory keep their own time
+    LinkTimes link;
+    link.probed(0.07, 0);
+    check(near(link.of(true), 0.07) && near(link.of(false), 0.14), "not page-locked and not timed: twice as long");
+    link.probed(0.07, 0.5);
+    check(near(link.of(true), 0.07) && near(link.of(false), 0.5), "not page-locked: its own time from the start");
+    link.probed(0.07, 0.01);
+    check(near(link.of(false), 0.07), "never quicker than page-locked memory");
+    for (int layer = 0; layer < 400; ++layer) link.of(false) = routed_retimed(link.of(false), 100 * 0.35, 100);
+    check(std::fabs(link.of(false) / 0.35 - 1) < 0.01 && near(link.of(true), 0.07), "its layers move its time and leave the other");
+    link.probed(-1, 0.5);
+    check(link.of(true) < 0 && link.of(false) < 0, "a failed probe is one for both");
+
     // rows past the room wait for the card: below it a layer takes the longer of both sides, above it the pool's rest on top
     RoutedSplit s;
     s.copies = 100, s.pool_units = 1000, s.pool_rows = kRoutedPoolRows;

@@ -376,7 +376,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     int most = most_off();
     off_host_.assign((size_t) NL * NE, nullptr);
-    off_pin_.assign((size_t) NL * NE, 0);
     routed_ = most > 0 && rows <= rows_ && routed_pays(rows);
     bool shrunk = false;
     // the full-width chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them) and the
@@ -562,7 +561,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             }
             if (!dev) {
                 off_host_[(size_t) l * NE + e] = tier->host_blob(l, e);
-                off_pin_[(size_t) l * NE + e] = tier->pinned_blob(l, e) != nullptr;
                 // no pair reads a routed read's entry before the layer that stages it writes it
                 if (routed_ && off_host_[(size_t) l * NE + e]) dev = staging_;
             }

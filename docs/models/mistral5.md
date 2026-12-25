@@ -83,6 +83,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   RAM, which the start takes once from what the experts leave above the reserve, and `--gpu-plan` counts there. No expert gives up
   its place for it: with less left the log says so and every read copies the off-card experts in. So does every read of a start
   that held all experts on the card, also when the KV later takes some of their places, and of a card that shares the host's memory.
+  A layer the driver did not page-lock is routed too, its copies timed by themselves. What the driver still backs is asked first: where
+  that is less than the routed reads page-lock at the start, or a driver that refused a layer does not tell, the reads stay passes. The
+  log gives the reason whenever they do.
   With more than one slot the chunks end at multiples of 16,384 positions wherever the read starts. While no slot decodes, the server
   hands the read over a pass at a time rather than a chunk at a time, so its chunks share passes as with one slot.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the

@@ -114,6 +114,13 @@ const uint8_t* held_ram_device(const void* base);
 
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
+/// The least that budget and the limits the RAM tier's host VMM keeps to (the cards' free memory sets one) still leave; none once the
+/// driver refused it an allocation. False when neither is known.
+bool host_pin_left(uint64_t& left);
+/// What a limit of `limit` bytes with `pinned` of them taken leaves of `budget`.
+inline uint64_t pin_left(uint64_t budget, uint64_t limit, uint64_t pinned) {
+    return std::min(budget, limit > pinned ? limit - pinned : 0);
+}
 /// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), after the mapping reserve.
 /// `all_devices` queries the shared multi-adapter allowance.
 /// `devices`, when given, are the cards the mapping reaches (the model's cards), not every visible one.

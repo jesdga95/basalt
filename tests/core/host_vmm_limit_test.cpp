@@ -58,6 +58,11 @@ int run_host_vmm_limit_test() {
         check(limit({{0, gib(0.25), false, 0}, second}, s) == 0, "a card at CUDA's headroom maps none");
     }
 
+    // what the limits together leave: the least of them, none past one
+    check(basalt::core::pin_left(gib(20), gib(36), gib(35)) == gib(1), "the tier's limit is nearer than the driver's budget");
+    check(basalt::core::pin_left(gib(1), gib(36), gib(20)) == gib(1), "the driver's budget is nearer");
+    check(basalt::core::pin_left(gib(20), gib(36), gib(36)) == 0 && basalt::core::pin_left(gib(20), gib(30), gib(36)) == 0, "a limit that is reached");
+
     std::printf("host_vmm_limit_test: ok (%d checks)\n", checks);
     return 0;
 }
