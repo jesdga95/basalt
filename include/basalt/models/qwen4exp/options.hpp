@@ -42,6 +42,7 @@ struct Options : CommonOptions {
     /// stage events include every gap where the GPU waited for the host.
     bool graph_only = false;
     bool gpu_only_full = false;   ///< pre + post + head, the true per-token GPU floor
+    bool mmap_experts = false;    ///< opt OUT of the resident arena, back to a file mapping
     std::string shared_expert_arena; ///< optional file backing for the resident arena shared by processes
     bool resident_cpu_experts = false; ///< mmap-backed static-cache misses copied into ordinary RAM
     /// `--resident-experts` (the low-RAM resident mode): `--resident-cpu-experts` with the copy
@@ -136,6 +137,21 @@ struct Options : CommonOptions {
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
     int64_t short_read = model::flag_default::short_read;
+    /// A control vector on the residual stream (basalt/kernels/cvec.hpp), with llama.cpp's flags: the
+    /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
+    /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
+    std::vector<std::pair<std::string, float>> cvec_files;
+    int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
+    int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
+    int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// A recurrent-depth loop adapter (basalt/models/qwen4exp/kernels/loop_adapter.hpp): Looped Qwen3.8-Flash-Next's
+    /// `ckpt_final.safetensors` (its `.json` beside it).  None by default.
+    std::string loop_adapter;
+    int loop_passes = 0;          ///< --loop-passes: T, 1..the checkpoint's max_passes; 0 = the checkpoint's (2)
+    float loop_cd_omega = -1.0f;  ///< --loop-cd-omega: LoopCD-Hidden weight; < 0 = the checkpoint's (0, off)
+    int loop_cd_ref = -1;         ///< --loop-cd-ref prev|first; -1 = the checkpoint's (prev)
+    /// --serve: also checkpoint a long prompt part at multiples of N tokens, its deepest ones (0 = turn boundaries only)
+    int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
     /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).
     std::string kv_disk;
 };
