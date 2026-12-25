@@ -13,6 +13,7 @@
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
+#include "basalt/kernels/cpu/kq_avx512.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
@@ -47,13 +48,13 @@ struct Op {
     size_t stride;       // distance between experts in memory
 };
 
-// Random weight bytes; the scale field at the start of each block is a small valid half (or NVFP4 exponent).
+// Random weight bytes; the scale field of each block is a small valid half (or NVFP4 exponent).
 void fill(std::vector<uint8_t>& v, int type, size_t blk, uint64_t seed) {
     std::mt19937_64 rng(seed);
     for (size_t i = 0; i + 8 <= v.size(); i += 8) { uint64_t r = rng(); std::memcpy(v.data() + i, &r, 8); }
     for (size_t b = 0; b + blk <= v.size(); b += blk) {
         if (type == 40) { for (int k = 0; k < 4; ++k) v[b + k] = 0x30 + (v[b + k] & 7); }
-        else { const uint16_t d = 0x2800 + (v[b] & 0xff); std::memcpy(&v[b], &d, 2); if (type == 12) { const uint16_t dm = 0x2400 + (v[b + 3] & 0xff); std::memcpy(&v[b + 2], &dm, 2); } }
+        else { const uint16_t d = 0x2800 + (v[b] & 0xff); std::memcpy(&v[type == 14 ? b + blk - 2 : b], &d, 2); if (type == 12) { const uint16_t dm = 0x2400 + (v[b + 3] & 0xff); std::memcpy(&v[b + 2], &dm, 2); } }
     }
 }
 
@@ -143,14 +144,19 @@ int main(int argc, char** argv) {
         ops.push_back({g.name, "avx512", bytes, NFF, [=](const uint8_t* b, int r0, int r1, int) { cpu::iq512_gu_rows(type, b, row, up, NH, pk, NT, ff, r0, r1); }, bytes});
         ops.push_back({g.name, "avx2", bytes, NFF, [=](const uint8_t* b, int r0, int r1, int) { cpu::iq256_gu_rows(type, b, row, up, NH, pk, NT, ff, r0, r1); }, bytes});
     }
-    {   // Q4_K gate/up: AVX-512 CPUs run ggml's dot per token; AVX2 CPUs the multi-token kernel
-        const size_t row = gu_row(12), up = row * NFF, bytes = 2 * up;
-        auto tr = [&](const ggml_type_traits_cpu* t) {
-            return [=](const uint8_t* b, int r0, int r1, int) {
-                for (int r = r0; r < r1; ++r) for (int k = 0; k < NT; ++k) { float g, u; t->vec_dot(NH, &g, 0, b + r * row, 0, pk[k], 0, 1); t->vec_dot(NH, &u, 0, b + up + r * row, 0, pk[k], 0, 1); ff[k][r] = g * u; } };
-        };
-        ops.push_back({"Q4_K gate/up", "avx512", bytes, NFF, tr(ggml_get_type_traits_cpu_avx512(GGML_TYPE_Q4_K)), bytes});
-        ops.push_back({"Q4_K gate/up", "avx2", bytes, NFF, [=](const uint8_t* b, int r0, int r1, int) { cpu::kq256_gu_rows(12, b, row, up, NH, pk, NT, ff, r0, r1); }, bytes});
+    // gate/up: K-quants and IQ4_XS, the multi-token rows of both sets
+    for (Gu g : {Gu{12, "Q4_K gate/up"}, Gu{14, "Q6_K gate/up"}, Gu{23, "IQ4_XS gate/up"}}) {
+        const size_t row = gu_row(g.type), up = row * NFF, bytes = 2 * up;
+        const int type = g.type;
+        ops.push_back({g.name, "avx512", bytes, NFF, [=](const uint8_t* b, int r0, int r1, int) {
+            thread_local float ub[8][NFF];
+            float* u[8];
+            for (int k = 0; k < NT; ++k) u[k] = ub[k];
+            cpu::kq512_rows(type, b, row, NH, pk, NT, ff, r0, r1);
+            cpu::kq512_rows(type, b + up, row, NH, pk, NT, u, r0, r1);
+            for (int k = 0; k < NT; ++k) for (int r = r0; r < r1; ++r) ff[k][r] *= u[k][r]; }, bytes});
+        ops.push_back({g.name, "avx2", bytes, NFF, [=](const uint8_t* b, int r0, int r1, int) {
+            (type == 23 ? cpu::iq256_gu_rows : cpu::kq256_gu_rows)(type, b, row, up, NH, pk, NT, ff, r0, r1); }, bytes});
     }
     {   // NVFP4 gate/up and down
         const size_t row = gu_row(40), up = row * NFF, bytes = 2 * up, drow = d_row(40), dbytes = drow * NH;
@@ -229,6 +235,7 @@ int main(int argc, char** argv) {
         size_t blk = 0;
         if (n.rfind("IQ3_XXS", 0) == 0) type = 18; else if (n.rfind("IQ3_S", 0) == 0) type = 21; else if (n.rfind("IQ2_XXS", 0) == 0) type = 16;
         else if (n.rfind("IQ2_XS", 0) == 0) type = 17; else if (n.rfind("IQ2_S", 0) == 0) type = 22; else if (n.rfind("Q4_K", 0) == 0) type = 12;
+        else if (n.rfind("Q6_K", 0) == 0) type = 14; else if (n.rfind("IQ4_XS", 0) == 0) type = 23;
         else if (n.rfind("NVFP4", 0) == 0) type = 40; else if (n.rfind("IQ4_NL", 0) == 0) type = 20; else if (n.rfind("Q2_0", 0) == 0) type = 42;
         blk = ggml_type_size((ggml_type) type);
         const size_t stride = (op.bytes + 63) & ~size_t(63);
