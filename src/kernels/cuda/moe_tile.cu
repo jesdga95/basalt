@@ -75,7 +75,7 @@ using GateUp = xt::TmaCfg<kHidden, 8, 32, 2, false, 256, 4>;
 using GateUpMidCompact = xt::TmaCfg<kHidden, 4, 16, 2, false, 512>;
 using GateUpCompact = xt::TmaCfg<kHidden, 8, 16, 3>;
 constexpr int kSmallGateUp = 8;
-constexpr int kBulkGateUp = 192;
+constexpr int kBulkGateUp = 8;
 constexpr int kCompactGateUp = 256;
 constexpr int kMidGateUp = 1024;
 
@@ -92,7 +92,7 @@ using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
 using Down256 = xt::TmaCfg<256, 4, 8, 2, false, 256, 1>;
 using DownWide256 = xt::TmaCfg<256, 8, 16, 2>;
 constexpr int kSmallDown = 16;
-constexpr int kMidDown = 128;
+constexpr int kMidDown = 1024;
 constexpr int kCompactDown = 1024;
 constexpr int kWideDown = 1024;
 // Integrated GPUs up to this SM count keep the narrower compact tile schedule.

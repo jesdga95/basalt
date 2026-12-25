@@ -88,7 +88,8 @@ wrong one.
 
 - **Adapters are chosen at the start.** To add or change one, restart the server.
 - **They take VRAM for as long as the server runs:** from about 1 MB for a small one to several hundred MB for a high rank over every
-  layer. The expert cache gets that much less, and the first requests with an adapter take a little more of it. On a card that does not
+  layer. Single-step BF16 and F16 LoRA factors stay 16-bit in VRAM (widened as kernels read them), while FP32 files, Q8_0 files,
+  mixed-type pairs and steps summed at the same projection stay FP32. The expert cache gets that much less, and the first requests with an adapter take a little more of it. On a card that does not
   hold every expert, that can change a word of the plain model's answers too, as any other cache size does. With `gpu-mode` `split`, each
   card holds a copy, except that the factors for routed experts are only on the card that has their layers.
 - **A request with an adapter is slower than one without.** The adapter adds work to each layer it changes, more with a higher rank. A
