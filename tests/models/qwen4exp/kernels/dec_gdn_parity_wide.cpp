@@ -1,5 +1,7 @@
 #include "dec_gdn_parity.hpp"
 
+#include "basalt/kernels/gdn_prompt.hpp"
+
 namespace dec_gdn_parity_test {
 
 // ---- windows past Flash-Next's (up to kDecMaxT rows: a dense decode window): every row bitwise the same at any width (the
@@ -365,13 +367,15 @@ bool parity_wide(cudaStream_t s, bool timing) {
     return ok;
 }
 
-// ---- width 4096 with 32 value heads (Qwen3.5-9B): every row bitwise the same at any window length, one cluster per head
-// (across the 16/17 row boundary) and split; the gates, the rows and a tree's branches against the CPU
-bool parity_width_4096(cudaStream_t s, bool timing) {
-    constexpr int E = 4096, V = 32, VD = V * S, CC = 2 * HK * S + VD, W = kDecMaxT;
+// ---- the dense Qwen3.5 widths (9B: 4096 with 32 value heads, 2B: 2048 with 16, 0.8B: 1024 with 16): every row bitwise
+// the same at any window length, one cluster per head (across the 16/17 row boundary) and split; the gates, the rows, a
+// tree's branches and the prompt path's recurrence of the same rows against the CPU
+bool parity_width(cudaStream_t s, int E, int V, bool timing) {
+    constexpr int W = kDecMaxT;
+    const int VD = V * S, CC = 2 * HK * S + VD;
     const size_t SF = (size_t) S * VD + (size_t) CC * 3;
-    if (!dec_gdn_rec_supported(E) || dec_gdn_rec_supported(1024)) {
-        std::printf("dec_gdn_rec_supported: 4096 %d (want 1), 1024 %d (want 0)\n", dec_gdn_rec_supported(E), dec_gdn_rec_supported(1024));
+    if (!dec_gdn_rec_supported(E) || dec_gdn_rec_supported(1280)) {
+        std::printf("dec_gdn_rec_supported: %d %d (want 1), 1280 %d (want 0)\n", E, dec_gdn_rec_supported(E), dec_gdn_rec_supported(1280));
         return false;
     }
     std::mt19937 rng(47);
@@ -414,9 +418,9 @@ bool parity_width_4096(cudaStream_t s, bool timing) {
             clear_rows(part, T);
             rec(part, T, split);
             CK(cudaStreamSynchronize(s));
-            d += cmp_f("4096 h", full.h, part.h, (size_t) T * CC, ma) + cmp_f("4096 gate", full.gate, part.gate, (size_t) T * V, ma) +
-                 cmp_f("4096 beta", full.beta, part.beta, (size_t) T * V, ma) + cmp_f("4096 y", full.y, part.y, (size_t) T * VD, ma) +
-                 cmp_b("4096 yq", full.yq, part.yq, T * yq_row);
+            d += cmp_f("width h", full.h, part.h, (size_t) T * CC, ma) + cmp_f("width gate", full.gate, part.gate, (size_t) T * V, ma) +
+                 cmp_f("width beta", full.beta, part.beta, (size_t) T * V, ma) + cmp_f("width y", full.y, part.y, (size_t) T * VD, ma) +
+                 cmp_b("width yq", full.yq, part.yq, T * yq_row);
         }
     // the gates in double: cpu_seg takes them from the card, and they alone read all n_embd columns
     const std::vector<float> g = down(full.gate, (size_t) W * V), b = down(full.beta, (size_t) W * V);
@@ -434,6 +438,22 @@ bool parity_width_4096(cudaStream_t s, bool timing) {
         }
     const CpuSeg c = cpu_seg(st0, qkv, z, cw, gam, g, b, W, HK, V);
     const double eh = max_err(down(full.h, c.h.size()).data(), c.h.data(), c.h.size()), ey = max_err(down(full.y, c.y.size()).data(), c.y.data(), c.y.size());
+    // the prompt path rounds q, k and the state update to BF16: its bars are gdn_chunk_parity's
+    float *pst = upload(st0), *pyn = upload(std::vector<float>((size_t) W * VD));
+    void *work = nullptr, *py = nullptr;
+    CK(cudaMalloc(&work, gdn_work_bytes(W, V, HK))); CK(cudaMalloc(&py, (size_t) W * VD * 4));
+    gdn_recurrence(pst, pst + (size_t) S * VD, a.qkv, a.conv_w, full.gate, full.beta, a.z, a.gamma, EPS, work, py, nullptr, W, s,
+                   GdnGate::Sigmoid, pyn, nullptr, nullptr, V, HK);
+    CK(cudaStreamSynchronize(s));
+    const std::vector<float> yp = down(pyn, (size_t) W * VD);
+    double d2 = 0, r2 = 0, dm = 0, rm = 0;
+    for (size_t i = 0; i < yp.size(); ++i) {
+        const double e = std::isfinite(yp[i]) ? (double) yp[i] - c.y[i] : INFINITY;
+        d2 += e * e; r2 += (double) c.y[i] * c.y[i];
+        dm = std::max(dm, std::fabs(e)); rm = std::max(rm, std::fabs((double) c.y[i]));
+    }
+    const double prms = std::sqrt(d2 / r2), pworst = dm / rm;
+    for (void* p : {(void*) pst, (void*) pyn, work, py}) CK(cudaFree(p));
     // a binary tree: each node against the CPU over its root path
     double et = 0;
     std::vector<int32_t> parents(W);
@@ -459,9 +479,10 @@ bool parity_width_4096(cudaStream_t s, bool timing) {
         }
     }
     part.tree_parent = nullptr;
-    const bool ok = d == 0 && eg < 1e-4 && eh < 1e-4 && ey < 1e-3 && et < 1e-3;
-    std::printf("width 4096, 32 value heads: rows across window lengths %s; CPU max rel err gates %.2g conv %.2g recurrence %.2g tree %.2g: %s\n",
-                d == 0 ? "bitwise" : "DIFF", eg, eh, ey, et, ok ? "ok" : "FAIL");
+    const bool ok = d == 0 && eg < 1e-4 && eh < 1e-4 && ey < 1e-3 && et < 1e-3 && prms < 1e-2 && pworst < 1.5e-2;
+    std::printf("width %d, %d value heads: rows across window lengths %s; CPU max rel err gates %.2g conv %.2g recurrence %.2g tree %.2g; "
+                "prompt path rel RMS %.2g, max abs %.2g (%.2g of the largest): %s\n",
+                E, V, d == 0 ? "bitwise" : "DIFF", eg, eh, ey, et, prms, dm, pworst, ok ? "ok" : "FAIL");
     if (timing) {
         cudaEvent_t begin, end;
         CK(cudaEventCreate(&begin)); CK(cudaEventCreate(&end));

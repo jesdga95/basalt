@@ -205,15 +205,15 @@ int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S0);
-    const Geo big{5120, 16, 48}, med{4096, 16, 32}, small{2560, 16, 32};
+    const Geo big{5120, 16, 48}, med{4096, 16, 32}, small{2560, 16, 32}, narrow{2048, 16, 16}, tiny{1024, 16, 16};
     const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};
-    for (const Geo& g : {big, med, small, Geo{2048, 16, 32}}) check_added(g.n_embd, g.h_v);
-    for (const Geo& g : {big, med, small})
+    for (const Geo& g : {big, med, small, Geo{2048, 16, 32}, narrow, tiny}) check_added(g.n_embd, g.h_v);
+    for (const Geo& g : {big, med, small, narrow, tiny})
         for (const auto& m : mixes) run(g, m, false, GdnGate::Sigmoid, false);
-    for (const Geo& g : {big, med})
+    for (const Geo& g : {big, med, narrow, tiny})
         for (const auto& m : mixes) run(g, m, true, GdnGate::Silu, true);
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
-    for (const Geo& g : {big, med})
+    for (const Geo& g : {big, med, narrow, tiny})
         for (const auto& m : mixes) run(g, m, true, GdnGate::Silu, true, true);
     run(small, {8, 5, 3}, false, GdnGate::Sigmoid, false, true);
     std::printf("%s\n", fails ? "FAIL" : "PASS");

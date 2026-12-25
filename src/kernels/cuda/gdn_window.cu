@@ -1,5 +1,6 @@
 // src/kernels/cuda/gdn_window.cu - the launches of the recurrence stage (gdn_window.cuh), and its split form's norm kernel.
 #include "gdn_window.cuh"
+#include "gdn_window_1024.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -33,7 +34,7 @@ static int mapped_heads(const DecRecArgs& a) {
     return a.nk * (a.h_v / a.h_k);
 }
 
-bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 4096 || n_embd == 5120; }
+bool dec_gdn_rec_supported(int n_embd) { return n_embd == 1024 || n_embd == 2048 || n_embd == 2560 || n_embd == 4096 || n_embd == 5120; }
 
 // the kernel for a block width: NJ = n_embd / 256
 template<template<int, int> class K, int NJ, class L>
@@ -46,6 +47,7 @@ static void by_width(int n_embd, int max_t, L launch) {
     if (n_embd == 5120) by_rows<K, 20>(max_t, launch);
     else if (n_embd == 4096) by_rows<K, 16>(max_t, launch);
     else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
+    else if (n_embd == 1024) by_rows<K, 4>(max_t, launch);
     else by_rows<K, 10>(max_t, launch);
 }
 static void check_gdn(cudaError_t status, const char* op) {
@@ -56,6 +58,12 @@ template<int MAXT, int NJ> struct PairK { static constexpr auto f = rec_pair_ker
 template<int MAXT, int NJ> struct PairTreeK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, true>; };
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
+template<int NJ> struct Tree32K { static constexpr auto f = rec_tree32_kernel<NJ>; };
+// width 1024: the addresses from its own .cu
+template<int MAXT> struct RecK<MAXT, 4> { static inline const auto f = gdn1024::rec(MAXT); };
+template<int MAXT> struct SplitK<MAXT, 4> { static inline const auto f = gdn1024::rec_split(MAXT); };
+template<int MAXT> struct SegK<MAXT, 4> { static inline const auto f = gdn1024::rec_seg(MAXT); };
+template<> struct Tree32K<4> { static inline const auto f = gdn1024::rec_tree32(); };
 
 // Pair 48 heads into one wave on 48..95 SMs, except when collecting per-block timestamps.
 static bool pair_heads() {
@@ -76,10 +84,10 @@ static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block,
     int dev;
     check_gdn(cudaGetDevice(&dev), "dec_gdn_rec");
     if (dev != previous) {
-        check_gdn(cudaFuncSetAttribute(rec_tree32_kernel<NJ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem), "dec_gdn_rec");
+        check_gdn(cudaFuncSetAttribute(Tree32K<NJ>::f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem), "dec_gdn_rec");
         previous = dev;
     }
-    launch_pdl(rec_tree32_kernel<NJ>, grid, block, smem, s, a, n_tok);
+    launch_pdl(Tree32K<NJ>::f, grid, block, smem, s, a, n_tok);
 }
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
@@ -90,7 +98,8 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     if (n_tok > kSegMaxT) {
-        if (a.n_embd == 2048) launch_tree32<8>(a, n_tok, grid, block, s);
+        if (a.n_embd == 1024) launch_tree32<4>(a, n_tok, grid, block, s);
+        else if (a.n_embd == 2048) launch_tree32<8>(a, n_tok, grid, block, s);
         else if (a.n_embd == 2560) launch_tree32<10>(a, n_tok, grid, block, s);
         else if (a.n_embd == 4096) launch_tree32<16>(a, n_tok, grid, block, s);
         else launch_tree32<20>(a, n_tok, grid, block, s);
@@ -130,6 +139,7 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     if (a.n_embd == 5120) launch(gates_kernel<20, false>, gates_kernel<20, true>);
     else if (a.n_embd == 4096) launch(gates_kernel<16, false>, gates_kernel<16, true>);
     else if (a.n_embd == 2048) launch(gates_kernel<8, false>, gates_kernel<8, true>);
+    else if (a.n_embd == 1024) launch(gdn1024::gates(false), gdn1024::gates(true));
     else launch(gates_kernel<10, false>, gates_kernel<10, true>);
     check_gdn(cudaGetLastError(), "dec_gdn_gates");
 }

@@ -347,7 +347,7 @@ inline double max_err(const float* a, const float* b, size_t n) {
 }
 
 bool parity_wide(cudaStream_t s, bool timing);
-bool parity_width_4096(cudaStream_t s, bool timing);
+bool parity_width(cudaStream_t s, int E, int V, bool timing);
 void bench(cudaStream_t s);
 void bench_seg(cudaStream_t s);
 
