@@ -494,7 +494,7 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(
         cache.kv = rc->kv;
         if constexpr (Split) {
             cache.pages = rc->pages;
-            tail = {rc->tail_data, rc->tail_tags};
+            tail.slot = rc->tail_slot;
         }
     }
     attend_tiles_stage<F, false, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, chunks, parts, outs,
@@ -634,14 +634,14 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
                                            (((size_t) slice * chunks * kSdsaMaxHeads * sizeof(Part) + 255) & ~(size_t) 255));
     const cudaStream_t st = (cudaStream_t) stream;
     const bool has_tail = c.pages && c.tail_data && c.tail_tags;
-    const KvTail tail = (!row_kv && has_tail) ? KvTail{c.tail_data, c.tail_tags} : KvTail{};
+    const KvTail tail = has_tail ? KvTail{c.tail_data, c.tail_tags, c.tail_slot} : KvTail{};
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
         if (has_tail && max_keys > c.resident) {
             const unsigned fgrid = (unsigned) ((n * top_k + 7) / 8);
             bk::launch_pdl(kv_tail_fill_kernel, dim3(fgrid), dim3(256), 0, st, pos + r0, sel + (size_t) r0 * top_k,
                            n, top_k, c.resident, c.pages, c.tail_data, c.tail_tags, kv_row_bytes(c.fmt),
-                           row_kv ? row_kv + r0 : nullptr);
+                           c.tail_slot, row_kv ? row_kv + r0 : nullptr);
         }
         const dim3 agrid((unsigned) chunks, (unsigned) n);
         const auto launch = [&]<KvFmt F, int H, bool Split>() {
@@ -658,12 +658,19 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
 
 }  // namespace
 
+void kv_tail_clear_slot(int32_t* tail_tags, int32_t tail_slot, void* stream) {
+    if (!tail_tags) return;
+    kv_tail_clear_slot_kernel<<<(unsigned) ((kKvTailSlots + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        tail_tags, tail_slot);
+    check("kv_tail_clear_slot");
+}
+
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
               const KvRows* row_kv) {
     if (rows <= 0) return;
     const auto launch = [&]<bool Split>() {
         bk::launch_pdl(kv_store_kernel<Split>, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos,
-                       view<Split>(c), row_kv, c.fmt, c.write_tail, c.tail_tags);
+                       view<Split>(c), row_kv, c.fmt, c.write_tail, c.tail_tags, c.tail_slot);
     };
     if (c.pages) launch.template operator()<true>();
     else launch.template operator()<false>();

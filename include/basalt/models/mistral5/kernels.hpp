@@ -270,6 +270,8 @@ inline constexpr int kKvTailSets = 4096;                         // 4-way set-as
 inline constexpr int kKvTailWays = 4;                            // ways per set (one 128-bit int4 tag load)
 inline constexpr int kKvTailSlots = kKvTailSets * kKvTailWays;   // 16,384 slots per streamed layer
 inline constexpr int kKvTailTagInts = kKvTailSlots + kKvTailSets; // tags [kKvTailSlots] + per-set lock/RR state [kKvTailSets]
+inline constexpr int kKvTailKeyBits = 22;                        // up to 4,194,304 positions per slot in shared tags
+inline constexpr int kKvTailKeyMask = (1 << kKvTailKeyBits) - 1;
 inline constexpr uint64_t kv_tail_cache_bytes(int sdsa_layers, KvFmt kv, bool mtp) {
     const auto align256 = [](uint64_t b) { return (b + 255u) & ~uint64_t(255u); };
     const uint64_t tags = align256((uint64_t) kKvTailTagInts * sizeof(int32_t));
@@ -280,8 +282,7 @@ struct KvRows {
     uint8_t* kv = nullptr;
     uint8_t* const* pages = nullptr;   // device table of mapped pages, null for a fully resident cache
     uint8_t* idx = nullptr;
-    uint8_t* tail_data = nullptr;
-    int32_t* tail_tags = nullptr;
+    int32_t tail_slot = 0;             // session slot id for shared per-GPU tail cache tags (0..511)
 };
 /// One segment (<= 4 contiguous rows sharing an indexer cache) for fused multi-slot idx_scores_segs.
 struct SdsaSeg {
@@ -305,10 +306,14 @@ struct SdsaCache {
     uint8_t* tail_data = nullptr; ///< optional 4-way set-associative VRAM cache for streamed decode tail rows
     int32_t* tail_tags = nullptr; ///< [kKvTailSlots] tags (-1 empty, -2 filling) + [kKvTailSets] lock/RR state
     bool write_tail = true;      ///< false on a tensor pair's rank 1 (rank 0 writes the shared mapped tail)
-    KvRows rows() const { return {kv, pages, idx, tail_data, tail_tags}; }
+    int32_t tail_slot = 0;       ///< session slot id for shared per-GPU tail cache tags
+    KvRows rows() const { return {kv, pages, idx, tail_slot}; }
 };
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (c.cs ? c.cs : (int64_t) kIdxRowBytes); }
+
+/// Invalidates only `tail_slot`'s entries in a shared per-GPU tail cache, leaving other slots warm.
+void kv_tail_clear_slot(int32_t* tail_tags, int32_t tail_slot, void* stream);
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
 /// With `row_kv` (device [rows]), each row stores into its own cache and invalidates its own tail cache.

@@ -164,6 +164,8 @@ struct BatchScratch {
     std::set<uint64_t> tp_batch_nocapture;
     std::map<uint64_t, core::CapturedGraph> tp_draft_graphs;   // TP=2 batched drafter graphs (rank-owned)
     std::set<uint64_t> tp_draft_nocapture;
+    std::vector<uint8_t*> tail_data;    // shared per-rank streamed KV tail cache [sdsa_layers + mtp]
+    std::vector<int32_t*> tail_tags;
     std::vector<void*> bufs;
     model::BatchShared shared;
     ~BatchScratch();
@@ -175,6 +177,8 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
 /// --gpu-mode tensor: initialize fused batch auxiliary tables (gseg, row_kv, shared head outputs, and multi-slot draft rows).
 bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_rows, int64_t draft_rows, bool mtp,
                        std::string& err);
+/// Allocate the shared per-rank 4-way streamed KV tail cache (tagged by slot id) once per card.
+bool tail_cache_init(BatchScratch& b, const Geometry& g, KvFmt kv, bool mtp, std::string& err);
 /// --gpu-mode tensor: run an MXFP8 projection (paired or full32 when eligible).
 void mx8_tp2(const Mx8& m, const Work& w, const void* xq, int rows, float* y, cudaStream_t st);
 
@@ -214,7 +218,7 @@ private:
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(Mistral5Model& m) : m_(m), g_(m.local_geo()) {}
+    explicit Session(Mistral5Model& m) : m_(m), g_(m.local_geo()), tail_slot_(m.take_slot_id()) {}
     ~Session() override;
     bool init(std::string& err);
 
@@ -428,7 +432,9 @@ private:
         cudaStream_t stream = nullptr, side = nullptr;
         cudaEvent_t fork_ev = nullptr, join_ev = nullptr;
         cudaEvent_t stage_ev[kStage] = {};
-        std::vector<void*> bufs;
+        std::vector<uint8_t*> tail_data;    // shared per-rank streamed KV tail cache [sdsa_layers + mtp]
+    std::vector<int32_t*> tail_tags;
+    std::vector<void*> bufs;
         Work w;
         core::PooledKv pk;
         uint8_t* cells = nullptr;
@@ -548,6 +554,7 @@ private:
     // Index rows always stay on the card. Mapped pages hold the layers' packed K/V rows side by side (--kv-resident N).
     std::vector<uint8_t*> mapped_, mapped_dev_;
     size_t page_bytes_ = 0;
+    int32_t tail_slot_ = 0;
     bool init_cells(bool mtp, std::string& err);
     bool init_cells_rank(int rank, core::PooledKv& pk, int64_t& cs, uint8_t*& cells, std::vector<SdsaCache>& caches,
                          SdsaCache& mtp_cache, bool mtp, std::vector<void*>& bufs, std::string& err);

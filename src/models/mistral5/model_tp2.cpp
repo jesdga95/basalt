@@ -754,7 +754,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const int64_t offload = std::max<int64_t>(0, want - (int64_t) slots_ * resident_);
     const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want - kv_bytes * (uint64_t) offload +
                            (uint64_t) slots_ * (8ull << 20);
-    const uint64_t tail_cache = resident_ < want ? (uint64_t) slots_ * kv_tail_cache_bytes(g.sdsa_layers(), kv_, mtp_) : 0;
+    const uint64_t tail_cache = resident_ < want ? kv_tail_cache_bytes(g.sdsa_layers(), kv_, mtp_) : 0;
     const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
     const uint64_t slots_fixed = (uint64_t) slots_ * (slot_fixed + (4ull << 20));
     kv_pool_[0].pool.set_budget(cells + slots_fixed);
@@ -866,6 +866,7 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
             er = "out of VRAM for shared tensor-mode head buffers on GPU " + std::to_string(device(r));
             return false;
         }
+        if (resident_ < ctx_ && !tail_cache_init(*batch_[r], local_geo_, kv_, mtp_, er)) return false;
         if (batch_rows_ > 0 && !tp_batch_aux_init(*batch_[r], local_geo_, r, verify_rows_, mtp_ ? draft_head(r).rows : 0, mtp_, er))
             return false;
         return true;

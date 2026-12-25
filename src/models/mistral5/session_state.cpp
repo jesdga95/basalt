@@ -89,13 +89,16 @@ void Session::trim_tail(int64_t positions) {
 void Session::clear_tail_tags(int rank, cudaStream_t st, bool async) {
     const auto& cs = rank == 0 ? caches_ : r1_.caches;
     const auto& mc = rank == 0 ? mtp_cache_ : r1_.mtp_cache;
-    const auto clr = [&](int32_t* tags) {
-        if (!tags) return;
-        if (async) cudaMemsetAsync(tags, 0xff, (size_t) kKvTailTagInts * sizeof(int32_t), st);
-        else cudaMemset(tags, 0xff, (size_t) kKvTailTagInts * sizeof(int32_t));
+    const bool shared = m_.slots() > 1;
+    const auto clr = [&](const SdsaCache& c) {
+        if (!c.tail_tags) return;
+        if (shared) kv_tail_clear_slot(c.tail_tags, c.tail_slot, st);
+        else if (async) cudaMemsetAsync(c.tail_tags, 0xff, (size_t) kKvTailTagInts * sizeof(int32_t), st);
+        else cudaMemset(c.tail_tags, 0xff, (size_t) kKvTailTagInts * sizeof(int32_t));
     };
-    for (const auto& c : cs) clr(c.tail_tags);
-    clr(mc.tail_tags);
+    for (const auto& c : cs) clr(c);
+    clr(mc);
+    if (shared && !async) cudaStreamSynchronize(st);
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {

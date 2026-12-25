@@ -67,11 +67,12 @@ __device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
 template <bool Split>
 __device__ void kv_store_stage(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
                                const int32_t* __restrict__ pos, KvView<Split> cache, KvFmt f, bool write_tail,
-                               int32_t* __restrict__ tail_tags) {
+                               int32_t* __restrict__ tail_tags, int32_t tail_slot) {
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int32_t p = pos[r];
     if constexpr (Split) {
-        if (p >= cache.resident && tail_tags && g == 0 && lane == 0) kv_tail_invalidate(tail_tags, p);
+        if (p >= cache.resident && tail_tags && g == 0 && lane == 0)
+            kv_tail_invalidate(tail_tags, kv_tail_tag(tail_slot, p));
         if (!write_tail && p >= cache.resident) return;
     }
     const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
@@ -95,17 +96,17 @@ __device__ void kv_store_stage(const float* __restrict__ k, const float* __restr
 template <bool Split>
 __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
                                 const int32_t* __restrict__ pos, KvView<Split> cache, const KvRows* __restrict__ row_cache,
-                                KvFmt f, bool write_tail, int32_t* __restrict__ tail_tags) {
+                                KvFmt f, bool write_tail, int32_t* __restrict__ tail_tags, int32_t tail_slot) {
     bk::pdl_wait();
     if (row_cache) {
         const KvRows* rc = row_cache + blockIdx.x;
         cache.kv = rc->kv;
         if constexpr (Split) {
             cache.pages = rc->pages;
-            tail_tags = rc->tail_tags;
+            tail_slot = rc->tail_slot;
         }
     }
-    kv_store_stage(k, v, ld, pos, cache, f, write_tail, tail_tags);
+    kv_store_stage(k, v, ld, pos, cache, f, write_tail, tail_tags, tail_slot);
 }
 
 // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.

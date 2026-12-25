@@ -105,7 +105,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
             z.lendable = full_row * (uint64_t) (context - kDefaultContext);
     }
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
-    const uint64_t tail_cache = z.resident < context ? (uint64_t) z.slots * kv_tail_cache_bytes(g.sdsa_layers(), kv, mtp) : 0;
+    const uint64_t tail_cache = z.resident < context ? kv_tail_cache_bytes(g.sdsa_layers(), kv, mtp) : 0;
     const uint64_t state_slack = kv_host_vmm ? (uint64_t) z.slots * (4ull << 20) : 0;
     const uint64_t all_states = (uint64_t) z.slots * state + state_slack;
     z.pool = z.cells + all_states;

@@ -478,7 +478,26 @@ bool Mistral5Model::shared_init(std::string& err) {
     prompt_ = std::make_unique<PromptPath>(*this);
     if (!prompt_->init(err)) return false;
     batch_[0] = std::make_unique<BatchScratch>();
-    return batch_init(*batch_[0], geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err);
+    if (!batch_init(*batch_[0], geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err)) return false;
+    return resident_ >= ctx_ || tail_cache_init(*batch_[0], geo(), kv_, mtp_, err);
+}
+
+bool tail_cache_init(BatchScratch& b, const Geometry& g, KvFmt kv, bool mtp, std::string& err) {
+    const size_t layers = (size_t) g.sdsa_layers() + (mtp ? 1 : 0);
+    b.tail_data.assign(layers, nullptr);
+    b.tail_tags.assign(layers, nullptr);
+    bool ok = true;
+    for (size_t i = 0; i < layers; ++i) {
+        const KvFmt fmt = i == (size_t) g.sdsa_layers() ? KvFmt::Bf16 : kv;
+        b.tail_data[i] = (uint8_t*) core::device_take(b.bufs, (size_t) kKvTailSlots * kv_row_bytes(fmt), ok);
+        b.tail_tags[i] = (int32_t*) core::device_take(b.bufs, (size_t) kKvTailTagInts * sizeof(int32_t), ok);
+        if (!ok || cudaMemset(b.tail_tags[i], 0xff, (size_t) kKvTailTagInts * sizeof(int32_t)) != cudaSuccess) {
+            cudaGetLastError();
+            err = "cannot allocate the streamed KV tail cache";
+            return false;
+        }
+    }
+    return true;
 }
 
 Session::~Session() {
@@ -535,18 +554,17 @@ bool Session::init_cells_rank(int rank, core::PooledKv& pk, int64_t& cs, uint8_t
         return false;
     }
     const bool write_tail = (rank == 0);
+    const BatchScratch& shared = m_.batch(rank);
+    if (shared.tail_data.size() < layers || shared.tail_tags.size() < layers) {
+        err = "shared streamed KV tail cache was not initialized";
+        return false;
+    }
     for (size_t i = 0; i < layers; ++i) {
         const bool draft = i == caches.size();
         auto& c = draft ? mtp_cache : caches[i];
         const KvFmt fmt = draft ? KvFmt::Bf16 : m_.kv_fmt();
-        auto* tail_data = (uint8_t*) core::device_take(bufs, (size_t) kKvTailSlots * kv_row_bytes(fmt), ok);
-        auto* tail_tags = (int32_t*) core::device_take(bufs, (size_t) kKvTailTagInts * sizeof(int32_t), ok);
-        if (!ok || cudaMemset(tail_tags, 0xff, (size_t) kKvTailTagInts * sizeof(int32_t)) != cudaSuccess) {
-            err = "cannot allocate the streamed KV tail cache";
-            return false;
-        }
         c = SdsaCache{(uint8_t*) at[i], (uint8_t*) idx[i], fmt, kv_cs, index_cs, (int) m_.resident(),
-                      table + i * pages, nullptr, tail_data, tail_tags, write_tail};
+                      table + i * pages, nullptr, shared.tail_data[i], shared.tail_tags[i], write_tail, tail_slot_};
     }
     return true;
 }

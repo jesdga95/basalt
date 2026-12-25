@@ -698,13 +698,13 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             std::snprintf(rmsg, sizeof(rmsg), "sdsa_attend_q8_1 row_kv multi-cache strided bit-exact (fmt=%d)", (int) fmt);
             expect(b_tab == b_ref, rmsg);
 
+            // Two sessions sharing one per-GPU slot-tagged tail cache: zero cross-slot aliasing, and slot-scoped clear.
             SplitCache a(fmt, 128, n_keys), b(fmt, 128, n_keys);
-            a.c.tail_data = zeros<uint8_t>((size_t) kKvTailSlots * kv_row_bytes(fmt));
-            b.c.tail_data = zeros<uint8_t>((size_t) kKvTailSlots * kv_row_bytes(fmt));
-            a.c.tail_tags = zeros<int32_t>((size_t) kKvTailTagInts);
-            b.c.tail_tags = zeros<int32_t>((size_t) kKvTailTagInts);
-            ck(cudaMemsetAsync(a.c.tail_tags, 0xff, (size_t) kKvTailTagInts * 4, st), "init a tags");
-            ck(cudaMemsetAsync(b.c.tail_tags, 0xff, (size_t) kKvTailTagInts * 4, st), "init b tags");
+            uint8_t* shared_td = zeros<uint8_t>((size_t) kKvTailSlots * kv_row_bytes(fmt));
+            int32_t* shared_tt = zeros<int32_t>((size_t) kKvTailTagInts);
+            a.c.tail_data = b.c.tail_data = shared_td; a.c.tail_tags = b.c.tail_tags = shared_tt;
+            a.c.tail_slot = 0; b.c.tail_slot = 1;
+            ck(cudaMemsetAsync(shared_tt, 0xff, (size_t) kKvTailTagInts * 4, st), "init shared tags");
             kv_store(d_k, d_v, kSdsaHeadDim, d_all_pos, (int) n_keys, a.c, st);
             kv_store(d_k2, d_v2, kSdsaHeadDim, d_all_pos, (int) n_keys, b.c, st);
             const KvRows split_tab[] = {a.c.rows(), b.c.rows(), a.c.rows(), b.c.rows()};
@@ -714,11 +714,15 @@ void test_attend_and_q8_parity(cudaStream_t st) {
                 sdsa_attend_q8_1(d_q, ld_q, d_qpos, d_sel, 4, kHeads, kTop, scale, a.c, n_keys, d_scr, d_q8_fused, st, d_tab);
                 ck(cudaStreamSynchronize(st), "split table");
                 expect(host(static_cast<const uint8_t*>(d_q8_fused), nb4) == b_ref,
-                       pass == 0 ? "mapped multi-slot q8 + tail fill bits" : "mapped multi-slot q8 + tail hit bits");
+                       pass == 0 ? "shared slot-tagged tail fill bits" : "shared slot-tagged tail hit bits");
             }
+            kv_tail_clear_slot(shared_tt, 0, st); ck(cudaStreamSynchronize(st), "clear slot 0 tags");
+            const auto stags = host(shared_tt, (size_t) kKvTailSlots);
+            expect(std::none_of(stags.begin(), stags.end(), [](int32_t t) { return t >= 0 && (t >> kKvTailKeyBits) == 0; }) &&
+                   std::any_of(stags.begin(), stags.end(), [](int32_t t) { return t >= 0 && (t >> kKvTailKeyBits) == 1; }),
+                   "kv_tail_clear_slot clears slot 0 only");
             kv_store(d_k, d_v, kSdsaHeadDim, d_qpos, 2, a.c, st, d_tab);
-            cudaFree(a.c.tail_data); cudaFree(b.c.tail_data); cudaFree(a.c.tail_tags); cudaFree(b.c.tail_tags);
-            a.c.tail_data = b.c.tail_data = nullptr; a.c.tail_tags = b.c.tail_tags = nullptr;
+            cudaFree(shared_td); cudaFree(shared_tt); a.c.tail_data = b.c.tail_data = nullptr; a.c.tail_tags = b.c.tail_tags = nullptr;
 
             const size_t bytes = kv_row_bytes(fmt);
             const auto packed = host(cache.kv, (size_t) n_keys * bytes);

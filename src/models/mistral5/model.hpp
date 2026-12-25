@@ -164,6 +164,8 @@ public:
     ImageEncoder& encoder() const { return vis_; }
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.
     int slots() const { return slots_; }
+    /// Monotonic slot id (0..slots-1) for tagging shared per-GPU tail cache entries.
+    int take_slot_id() { return next_slot_++; }
     /// The rows of a batch window (every running slot's draft window side by side, at least a session window's kRows, at
     /// most kBatchCap); 0 with one slot. The experts' hand-off (TierExperts) and the peer's take this many rows.
     int batch_rows() const { return batch_rows_; }
@@ -321,7 +323,7 @@ private:
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
     mutable ImageEncoder vis_;
-    int slots_ = 1, batch_rows_ = 0, verify_rows_ = kRows;
+    int slots_ = 1, batch_rows_ = 0, verify_rows_ = kRows, next_slot_ = 0;
     cudaStream_t stream_[2] = {}, side_[2] = {};
     cudaEvent_t fork_ev_[2] = {}, join_ev_[2] = {};
     std::unique_ptr<PromptPath> prompt_;
