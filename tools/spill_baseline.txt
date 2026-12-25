@@ -214,6 +214,8 @@
 16	void basalt::kernels::(anonymous namespace)::dm_vram_tma_kernel<42, 6>(basalt::kernels::DmPlan const*, block_q8_1 const*, basalt::kernels::NativeExpertLayout, float*, float*, float*, unsigned int*)
 16	void basalt::kernels::(anonymous namespace)::dm_vram_tma_kernel<46, 46>(basalt::kernels::DmPlan const*, block_q8_1 const*, basalt::kernels::NativeExpertLayout, float*, float*, float*, unsigned int*)
 16	void basalt::kernels::(anonymous namespace)::dm_vram_tma_kernel<8, 8>(basalt::kernels::DmPlan const*, block_q8_1 const*, basalt::kernels::NativeExpertLayout, float*, float*, float*, unsigned int*)
+8	void basalt::kernels::(anonymous namespace)::exl3_mul1_bands_kernel<6, 5, 2>(basalt::kernels::(anonymous namespace)::RowsArgs)
+8	void basalt::kernels::(anonymous namespace)::exl3_mul1_bands_kernel<7, 5, 2>(basalt::kernels::(anonymous namespace)::RowsArgs)
 8	void basalt::kernels::(anonymous namespace)::exl3_pair_bands_v8_kernel<4, false, 0>(basalt::kernels::(anonymous namespace)::PairV8Args)
 8	void basalt::kernels::(anonymous namespace)::exl3_pair_bands_v8_kernel<4, false>(basalt::kernels::(anonymous namespace)::PairV8Args)
 8	void basalt::kernels::(anonymous namespace)::exl3_pair_rows_v8_dev_kernel<4>(basalt::kernels::(anonymous namespace)::PairV8DevArgs)
