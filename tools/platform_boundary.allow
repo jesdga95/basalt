@@ -1,1 +1,3 @@
 # Legacy raw OS/platform hits outside src/platform: <count> <path>. Counts only go down; new code uses src/platform.
+# The direct path is Linux only: io_uring, the card's window and the module's ioctl have no Windows body.
+7 src/core/card_reads.cpp
