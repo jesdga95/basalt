@@ -74,12 +74,13 @@ inline RoutedSplit routed_split(const std::vector<int>& order, const std::vector
     return s;
 }
 
-/// The time of a copy, or of a full job, after a layer in which `n` of them took `ms`. Fewer than 32 carry what a batch costs by itself, so they
-/// only count when they were quicker than thought: a time that a hold-up made far too long leaves that side few, and they bring it back. One
-/// layer raises it by a quarter at most.
+/// The time of a copy, or of a full job, after a layer in which `n` of them took `ms`. Fewer than 32 scatter and carry what a batch costs by
+/// itself, so they only count when they took less than half as long as thought: a time that a hold-up made far too long leaves that side few,
+/// and they bring it back. One layer raises it by a quarter at most.
 inline double routed_retimed(double now, double ms, double n) {
     const double each = ms / n;
-    return n < 32 && each >= now ? now : 0.75 * now + 0.25 * std::min(each, 2 * now);
+    if (n < 32 && !(each < 0.5 * now)) return now;
+    return 0.75 * now + 0.25 * std::min(each, 2 * now);
 }
 
 /// What a layer of a routed read is expected to need of the link and the pool, from the choices of the reads before: the rows

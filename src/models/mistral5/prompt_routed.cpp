@@ -62,6 +62,7 @@ bool PromptPath::start_routed(std::string& err) {
         cudaGetLastError();
         routed_close();
         basalt::log::warn("basalt mistral5", "prompt path: no page-locked room for routed reads, every read copies all off-card experts in");
+        if (!backed) return true;   // nothing was pinned for it
     }
     // as after the tier's pins: past what the driver backs the card stops answering for good, so the start ends here, not a request
     std::string dead;

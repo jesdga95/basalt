@@ -109,7 +109,10 @@ int main() {
     check(settles(0.02, 1) && settles(1, 0.02), "or either of them timed too fast");
     check(near(routed_retimed(1, 48, 32), 1.125) && near(routed_retimed(1, 160, 320), 0.875), "from 32 on a layer counts a quarter");
     check(near(routed_retimed(1, 1e6, 100), 1.25), "a layer held up for long raises it by no more");
-    check(near(routed_retimed(1, 200, 2), 1) && near(routed_retimed(1, 1, 2), 0.875), "a few copies count when they were quicker, not when slower");
+    check(near(routed_retimed(1, 200, 2), 1) && near(routed_retimed(1, 0.5, 2), 0.8125), "a few copies count when they were far quicker, not when slower");
+    double few = 1;
+    for (int layer = 0; layer < 400; ++layer) few = routed_retimed(few, layer % 2 ? 9.6 : 6.4, 8);
+    check(near(few, 1) && near(routed_retimed(1, 0, 0), 1), "a few that scatter do not pull it down, none change nothing");
 
     // the host room: the same for every read, and only from what the experts leave
     const RoutedRoom room = routed_room(NE, K, 768);
