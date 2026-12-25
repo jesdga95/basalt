@@ -43,6 +43,12 @@ inline bool pass_serves(int rows, int chunk, int held, int asked, int ride, bool
     return held < asked || (rows + chunk - 1) / chunk - (rides ? 1 : 0) <= asked;
 }
 
+/// The rows a read still brings in chunks with `done` of its `in_chunks` rows behind it, at most `most` (what a pass can take). The last rows
+/// of a call are judged by their own number, not by the call's: a short rest may go a way of its own.
+inline int rows_to_come(int64_t in_chunks, int64_t done, int most) {
+    return (int) std::min<int64_t>(std::max<int64_t>(in_chunks - done, 0), most);
+}
+
 /// Whether open buffers take the rows that come one chunk at a time, so that each chunk may go a way of its own (a routed read): one chunk is
 /// all that comes, or the buffers serve the read (`serves`, as pass_serves() has it) with room for one chunk only. Buffers that were opened for
 /// one chunk are opened anew for a longer read: a pass shares one sweep of the staging among its chunks.

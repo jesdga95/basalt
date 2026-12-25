@@ -15,6 +15,7 @@ using basalt::models::mistral5::prompt_need;
 using basalt::models::mistral5::protect_loan;
 using basalt::models::mistral5::room_after;
 using basalt::models::mistral5::room_chunks;
+using basalt::models::mistral5::rows_to_come;
 using basalt::models::mistral5::staging_need;
 using basalt::models::mistral5::whole_rest;
 
@@ -139,6 +140,13 @@ int main() {
                     ++failures;
                 }
             }
+    // the rest of a call is judged by its own rows
+    expect(rows_to_come(2 * R + 5000, 0, 3 * R), 2 * R + 5000, "a call's first pass: all it brings");
+    expect(rows_to_come(2 * R + 5000, 2 * R, 3 * R), 5000, "after two chunks: the 5,000 rows left");
+    expect(rows_to_come(7 * (int64_t) R, 0, 3 * R), 3 * R, "more than a pass takes: a pass");
+    expect(rows_to_come(7 * (int64_t) R, 6 * R, 3 * R), R, "the last chunk of seven");
+    expect(rows_to_come(2 * R, 2 * R + 200, 3 * R), 0, "the window tail brings no chunk");
+    expect(chunk_by_chunk(rows_to_come(2 * R + 5000, 2 * R, 3 * R), R, 2, true), 1, "that rest may be a routed read in buffers for two chunks");
     // every pass takes at least one chunk
     for (int rows = 1; rows <= 5 * R + 5000; rows += 997)
         for (int cap = 1; cap <= 3; ++cap)
