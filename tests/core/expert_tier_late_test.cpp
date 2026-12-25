@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <system_error>
 #include <fstream>
 #include <random>
 #include <string>
@@ -194,7 +195,12 @@ void failure(const Pack& pack, float* rows) {
     int cold = kExperts - 1;
     while (cold >= 0 && (tier.locate(1, cold).dev || tier.locate(1, cold).pinned)) --cold;
     CHECK(cold >= 0);
-    std::filesystem::resize_file(pack.path, 4096);
+    std::error_code held;
+    std::filesystem::resize_file(pack.path, 4096, held);
+    if (held) {   // Windows does not cut a file that is open
+        std::printf("expert_tier_late_test: a file that ends early: skipped (%s)\n", held.message().c_str());
+        return;
+    }
     std::string err;
     for (int round = 0; round < 2; ++round) {
         core::ExpertTier::LateRead x{cold, nullptr, nullptr};
@@ -222,7 +228,8 @@ int main() {
         windows(pack, /*homes=*/true, rows);
         windows(pack, /*homes=*/false, rows);
         failure(pack, rows);
-        std::filesystem::remove(pack.path);
+        std::error_code held;
+        std::filesystem::remove(pack.path, held);
     }
     cudaFreeHost(rows);
     if (g_fail == 0) std::printf("expert_tier_late_test: ok\n");

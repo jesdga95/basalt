@@ -46,7 +46,7 @@ endif()
 
 # the platform seams below the engine: thread placement and topology, the compiler helpers, large host regions, the
 # piped child, the system questions, the dynamic loader and the file writes and directory calls (CPU only, both platforms).
-foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test direct_file_rw_test)
+foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test direct_file_rw_test around_cache_test)
   add_executable(platform_${_t} tests/platform/${_t}.cpp)
   target_link_libraries(platform_${_t} PRIVATE platform Threads::Threads)
   target_include_directories(platform_${_t} PRIVATE include)
@@ -218,6 +218,13 @@ target_link_libraries(expert_tier_late_test PRIVATE expert_tier ${_gpu_runtime_t
 basalt_embed_manifest(expert_tier_late_test)
 basalt_gpu_test(NAME expert_tier_late_test COMMAND expert_tier_late_test)
 set_tests_properties(expert_tier_late_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+# the drives' reads into the card's memory, from a file (needs a GPU; Windows)
+add_executable(card_reads_test tests/core/card_reads_test.cpp)
+target_include_directories(card_reads_test PRIVATE include src ${_gpu_include_directories})
+target_link_libraries(card_reads_test PRIVATE expert_tier platform ${_gpu_runtime_target})
+basalt_embed_manifest(card_reads_test)
+basalt_gpu_test(NAME card_reads_test COMMAND card_reads_test)
+set_tests_properties(card_reads_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 if(BASALT_MODEL_DEEPSEEK41)
   add_executable(prompt_reads_test tests/core/prompt_reads_test.cpp src/core/prompt_reads.cpp)
   target_include_directories(prompt_reads_test PRIVATE include src ${_gpu_include_directories})
