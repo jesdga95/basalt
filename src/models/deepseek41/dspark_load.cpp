@@ -64,7 +64,7 @@ void DsparkDrafter::Impl::save_order() {
         in_kept += " " + std::to_string(100 * kept / std::max(sum, 1ull)) + "% (" + std::to_string(100 * best / std::max(sum, 1ull)) + "%)";
     }
     std::string err;
-    if (!core::write_expert_profile(path, kStages, kExperts, order, err)) basalt::log::warn("basalt deepseek41", "lab: the drafter's order was not saved: %s", err.c_str());
+    if (!core::write_expert_profile(path, main.tiers().paths.front(), kStages, kExperts, order, err)) basalt::log::warn("basalt deepseek41", "lab: the drafter's order was not saved: %s", err.c_str());
     basalt::log::info("basalt deepseek41", "lab: the drafter's experts at hand were%s of its routers' choices, stage by stage (in brackets: as many experts chosen for this run)", in_kept.c_str());
 }
 

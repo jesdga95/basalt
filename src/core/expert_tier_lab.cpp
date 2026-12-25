@@ -857,7 +857,7 @@ void ExpertTier::save_order() const {
     }
     if (all.size() < (size_t) total * n_expert_) return;
     std::string err;
-    if (all.size() > (size_t) total * n_expert_ || !core::write_expert_profile(path, total, n_expert_, all, err))
+    if (all.size() > (size_t) total * n_expert_ || !core::write_expert_profile(path, s_.path, total, n_expert_, all, err))
         basalt::log::warn(s_.area.c_str(), "lab: the order of the experts was not saved: %s", err.empty() ? "layers came twice" : err.c_str());
     else basalt::log::info(s_.area.c_str(), "lab: the order of the experts is saved to %s", path.c_str());
     all.clear();

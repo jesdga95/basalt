@@ -207,6 +207,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         stamp_[idx] = now;
         if (!hot_.empty()) warm(idx, 1.0f);
         map_.note(layer, e);
+        if (!profile_looks_.empty()) ++profile_looks_[idx];
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
         const int32_t s = !published_ ? res_[idx] : held_pub_[idx] == 0 ? slot_pub_[idx] : -1;   // lab: what the card goes by; an expert that landed since then is the processor's once more
         lk.peer[i] = nullptr;
