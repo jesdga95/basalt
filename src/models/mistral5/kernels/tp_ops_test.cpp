@@ -765,6 +765,44 @@ void test_draft_screen(Ranks& rk, const Draft& d) {
     load(0);
     Graphs gr(rk, op(true));
     for (size_t c : {0u, 1u, 2u, 4u, 5u, 0u}) load(c), gr.replay(), check(c, "graph replay");   // the mapped cases, past the ring's wrap
+
+    // Batched weight-stationary draft screen + 1-epoch multi-col reduce across 4 columns (bit-exact vs single-col).
+    const size_t b_cases[4] = {0u, 2u, 5u, 0u};
+    constexpr int kBCols = 4, kPStride = 4;
+    const size_t xq_b = d.xq[0].size();
+    const size_t bscb = bk::mx_screen_scratch_bytes_batch(kDHalf, kBCols);
+    DBuf<uint8_t> bxq[2] = {{0, kBCols * xq_b}, {1, kBCols * xq_b}}, bscr[2] = {{0, bscb}, {1, bscb}};
+    DBuf<bk::MxScreenPartial> bpt[2] = {{0, kBCols}, {1, kBCols}};
+    DBuf<int32_t> bid[2] = {{0, kBCols}, {1, kBCols}};
+    DBuf<float> bpr[2] = {{0, kBCols * kPStride}, {1, kBCols * kPStride}};
+    std::vector<uint8_t> cat_xq(kBCols * xq_b);
+    for (int col = 0; col < kBCols; ++col)
+        std::memcpy(cat_xq.data() + (size_t) col * xq_b, d.xq[b_cases[col]].data(), xq_b);
+    for (int r = 0; r < 2; ++r) {
+        bxq[r].up(cat_xq);
+        map[r].up(std::vector<int32_t>(d.maps[0].begin() + r * kDHalf, d.maps[0].begin() + (r + 1) * kDHalf));
+    }
+    auto bop = [&](int r, cudaStream_t st) {
+        bk::mx_screen_top1_partial_batch(sc[r].p, hd[r].p, bxq[r].p, kDK, kDHalf, kBCols, map[r].p, bscr[r].p, bpt[r].p, st);
+        m5::tp_draft_screen_reduce(bpt[r].p, bid[r].p, bpr[r].p, rk.sync[r], st, kBCols, kPStride);
+    };
+    auto bcheck = [&](const char* mode) {
+        const auto i0 = bid[0].down(), i1 = bid[1].down();
+        const auto p0 = bpr[0].down(), p1 = bpr[1].down();
+        for (int col = 0; col < kBCols; ++col) {
+            const size_t c = b_cases[col];
+            const float pr0 = p0[(size_t) col * kPStride], pr1 = p1[(size_t) col * kPStride];
+            expect(i0[col] == d.ref_id[c] && i1[col] == i0[col] && same_bits({pr0}, {pr1}) &&
+                       std::fabs(pr0 - d.ref_prob[c]) < 1e-5f && rk.healthy(),
+                   "draft screen batch %s col %d (case %zu) %s: id %d/%d (want %d), prob %.6f/%.6f (want %.6f)",
+                   rk.name(), col, c, mode, i0[col], i1[col], d.ref_id[c], pr0, pr1, d.ref_prob[c]);
+        }
+    };
+    rk.run(bop);
+    bcheck("direct");
+    Graphs bgr(rk, bop);
+    bgr.replay();
+    bcheck("graph replay");
 }
 
 // ---- 8. relu2_q8_1 without y, stream_step's BF16 reads, router_bf16 at 3072 x 512 --------------------------------------

@@ -122,6 +122,7 @@ struct BatchScratch {
     struct {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
+        void* screen = nullptr;   // TP=2 batched mx_screen scratch + kTpMaxSlots MxScreenPartials
     } dr;
     /// The MTP caches' rows of the slots a draft_batch settles, gathered into one call: each slot's rows (their states
     /// copied into dr.cat in order, their tokens and positions here) wait for history_flush.
@@ -170,7 +171,8 @@ struct BatchScratch {
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
                 bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true);
 /// --gpu-mode tensor: initialize fused batch auxiliary tables (gseg, row_kv, shared head outputs, and multi-slot draft rows).
-bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_rows, bool mtp, std::string& err);
+bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_rows, int64_t draft_rows, bool mtp,
+                       std::string& err);
 /// --gpu-mode tensor: run an MXFP8 projection (paired or full32 when eligible).
 void mx8_tp2(const Mx8& m, const Work& w, const void* xq, int rows, float* y, cudaStream_t st);
 

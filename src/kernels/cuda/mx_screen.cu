@@ -48,6 +48,17 @@ __global__ void __launch_bounds__(128) mx_screen_score_kernel(const uint4* __res
     px::score_tile<N_IN, MAPPED>(sh, (int) blockIdx.x, wq, sc, x, n_rows, map, cand, part);
 }
 
+template <int N_IN, bool MAPPED>
+__global__ void __launch_bounds__(128) mx_screen_score_batch_kernel(const uint4* __restrict__ wq,
+                                                                    const uint32_t* __restrict__ sc,
+                                                                    const px::X81* __restrict__ x, int ncols, int n_rows,
+                                                                    int n_tiles, const int32_t* __restrict__ map,
+                                                                    float2* __restrict__ cand,
+                                                                    float2* __restrict__ part) {
+    __shared__ px::ScoreShared<N_IN> sh;
+    px::score_tile_batch<N_IN, MAPPED>(sh, (int) blockIdx.x, n_tiles, wq, sc, x, ncols, n_rows, map, cand, part);
+}
+
 constexpr int kCap = px::kMaxCand;   // 64: a multiple of 16
 
 struct Picked {   // the scratch past the tiles': the listed rows, their approximate and exact scores, their count
@@ -118,6 +129,51 @@ __global__ void __launch_bounds__(32) mx_screen_pick_partial_kernel(int n_tiles,
     else if (lane == 0) *o = make_int4(0, (int) 0xff800000, (int) 0xff800000, 0);
 }
 
+template <bool MAPPED>
+__global__ void __launch_bounds__(512) mx_screen_collect_batch_kernel(int n_tiles, const float2* __restrict__ cand,
+                                                                      const int32_t* __restrict__ map,
+                                                                      int* __restrict__ list, float* __restrict__ lp,
+                                                                      int* __restrict__ count, float* __restrict__ prob,
+                                                                      MxScreenPartial* __restrict__ out_partials) {
+    __shared__ px::Final f;
+    pdl_launch_dependents();
+    pdl_wait();
+    const int c = (int) blockIdx.x;
+    if (threadIdx.x == 0) f.cnt = 0;
+    const int n = px::collect<MAPPED, true>(f, n_tiles, map, cand + (size_t) c * n_tiles * px::kPer, &out_partials[c].id,
+                                            &prob[c]);
+    const int tid = threadIdx.x;
+    if (tid < kCap) {
+        list[(size_t) c * kCap + tid] = n == 0 ? 0 : f.list[tid < n ? tid : 0];
+        lp[(size_t) c * kCap + tid] = tid < n ? f.lp[tid] : 0.0f;
+    }
+    if (tid == 0) count[c] = n;
+}
+
+template <bool MAPPED>
+__global__ void __launch_bounds__(32) mx_screen_pick_partial_batch_kernel(int n_tiles, const float2* __restrict__ part,
+                                                                          const int32_t* __restrict__ map,
+                                                                          const int* __restrict__ list,
+                                                                          const float* __restrict__ lp,
+                                                                          const float* __restrict__ ex,
+                                                                          const int* __restrict__ count,
+                                                                          MxScreenPartial* __restrict__ out_partials) {
+    __shared__ px::Final f;
+    pdl_launch_dependents();
+    pdl_wait();
+    const int c = (int) blockIdx.x, n = count[c], lane = threadIdx.x;
+    const size_t base = (size_t) c * kCap;
+    for (int i = lane; i < n; i += 32) {
+        f.list[i] = list[base + i];
+        f.lp[i] = lp[base + i];
+        f.ex[i] = ex[base + i];
+    }
+    __syncwarp();
+    int4* o = reinterpret_cast<int4*>(out_partials + c);
+    if (n > 0) px::pick_partial<MAPPED>(f, n, n_tiles, map, part + (size_t) c * n_tiles, o);
+    else if (lane == 0) *o = make_int4(0, (int) 0xff800000, (int) 0xff800000, 0);
+}
+
 void check_width(int n_in, const char* what) {
     if (!mx_screen_supported(n_in)) {
         basalt::log::error("basalt", "%s: no screen for rows of %d values", what, n_in);
@@ -134,6 +190,7 @@ void check(const char* what) {
 }
 
 size_t picked_at(int64_t n_rows) { return (px::scratch_bytes(n_rows) + 255) / 256 * 256; }
+size_t picked_batch_at(int64_t n_rows, int ncols) { return ((size_t) ncols * px::scratch_bytes(n_rows) + 255) / 256 * 256; }
 
 }  // namespace
 
@@ -142,6 +199,11 @@ bool mx_screen_supported(int n_in) noexcept { return n_in == 3072 || n_in == 204
 size_t mx_screen_bytes(int n_in, int64_t n_rows) { return px::bytes(n_rows, n_in); }
 
 size_t mx_screen_scratch_bytes(int64_t n_rows) { return picked_at(n_rows) + sizeof(Picked); }
+
+size_t mx_screen_scratch_bytes_batch(int64_t n_rows, int ncols) {
+    if (ncols <= 1) return mx_screen_scratch_bytes(n_rows);
+    return picked_batch_at(n_rows, ncols) + (size_t) ncols * (size_t) (3 * kCap + 2) * sizeof(float) + 256;
+}
 
 namespace {
 void pack(const void* head_mxfp8, int n_in, int64_t n_rows, int64_t row0, int64_t n, void* screen, cudaStream_t s) {
@@ -195,6 +257,19 @@ void launch_partial(const uint4* wq, const uint32_t* sc, const void* head, const
     launch_pdl(mx_screen_pick_partial_kernel<MAPPED>, dim3(1), dim3(32), 0, s, tiles, (const float2*) part, map,
                (const Picked*) pk, out);
 }
+template <int N_IN, bool MAPPED>
+void launch_partial_batch(const uint4* wq, const uint32_t* sc, const void* head, const void* x_q8_1, int n_in,
+                          int64_t n_rows, int ncols, const int32_t* map, float2* cand, float2* part, int* list,
+                          float* lp, float* ex, int* count, float* prob, MxScreenPartial* out, cudaStream_t s) {
+    const int tiles = (int) px::tiles(n_rows);
+    launch_pdl(mx_screen_score_batch_kernel<N_IN, MAPPED>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc,
+               (const px::X81*) x_q8_1, ncols, (int) n_rows, tiles, map, cand, part);
+    launch_pdl(mx_screen_collect_batch_kernel<MAPPED>, dim3((unsigned) ncols), dim3(512), 0, s, tiles,
+               (const float2*) cand, map, list, lp, count, prob, out);
+    native_mxfp8_mmvq_rows(head, x_q8_1, n_in, list, count, kCap, ncols, ex, s);
+    launch_pdl(mx_screen_pick_partial_batch_kernel<MAPPED>, dim3((unsigned) ncols), dim3(32), 0, s, tiles,
+               (const float2*) part, map, (const int*) list, (const float*) lp, (const float*) ex, (const int*) count, out);
+}
 
 }  // namespace
 
@@ -242,6 +317,42 @@ void mx_screen_top1_partial(const void* screen, const void* head_mxfp8, const vo
     }
 #undef MX_PART
     check("mx_screen_top1_partial");
+}
+
+void mx_screen_top1_partial_batch(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in,
+                                  int64_t n_rows, int ncols, const int32_t* map, void* scratch,
+                                  MxScreenPartial* out_partials, void* stream) {
+    if (ncols <= 0) return;
+    if (ncols == 1) {
+        mx_screen_top1_partial(screen, head_mxfp8, x_q8_1, n_in, n_rows, map, scratch, out_partials, stream);
+        return;
+    }
+    check_width(n_in, "mx_screen_top1_partial_batch");
+    const cudaStream_t s = (cudaStream_t) stream;
+    const size_t tiles = (size_t) px::tiles(n_rows);
+    float2* cand = (float2*) scratch;
+    float2* part = cand + (size_t) ncols * tiles * px::kPer;
+    char* pbase = (char*) scratch + picked_batch_at(n_rows, ncols);
+    int* list = (int*) pbase;
+    float* lp = (float*) (list + (size_t) ncols * kCap);
+    float* ex = lp + (size_t) ncols * kCap;
+    int* count = (int*) (ex + (size_t) ncols * kCap);
+    float* prob = (float*) (count + (size_t) ncols);
+    const uint4* wq = (const uint4*) screen;
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
+#define MX_PART_B(N, M) launch_partial_batch<N, M>(wq, sc, head_mxfp8, x_q8_1, n_in, n_rows, ncols, map, cand, part, \
+                                                   list, lp, ex, count, prob, out_partials, s)
+    if (map) {
+        if (n_in == 2048) MX_PART_B(2048, true);
+        else if (n_in == 3072) MX_PART_B(3072, true);
+        else MX_PART_B(4096, true);
+    } else {
+        if (n_in == 2048) MX_PART_B(2048, false);
+        else if (n_in == 3072) MX_PART_B(3072, false);
+        else MX_PART_B(4096, false);
+    }
+#undef MX_PART_B
+    check("mx_screen_top1_partial_batch");
 }
 
 }  // namespace basalt::kernels

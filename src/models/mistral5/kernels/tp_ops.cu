@@ -1,14 +1,7 @@
-// src/models/mistral5/kernels/tp_ops.cu - Mistral 5 TP=2 CUDA kernels (basalt/models/mistral5/kernels.hpp, the "2-GPU
-// tensor parallelism" section): the vocab-sharded head's row gather, the masked MoE latent partial, and the fused
-// exchange kernels that fold a partial into the pair's deterministic FP32 all-reduce (the decode stream step may send
-// its partial as BF16 or MXFP8, tp_ar_wire.cuh: both ranks still sum the same decoded values, rank 0's first).
-//
-// The fused kernels follow src/kernels/cuda/tp_allreduce.cu's protocol exactly: posted PUSH writes into the peer's
-// 4-slot ring at `slot = ep & 3`, a system-scope release of the epoch into the peer's signal, an acquire spin on our
-// own, then `rank 0 + rank 1` in that order on both ranks (IEEE addition commutes, so both ranks hold the same bits).
-// Every kernel launched through launch_pdl calls pdl_wait() before its first global load (tools/check_pdl_order.py).
+// src/models/mistral5/kernels/tp_ops.cu - Mistral 5 TP=2 CUDA kernels (basalt/models/mistral5/kernels.hpp): vocab-sharded
+// head gather, masked MoE latent partial, fused deterministic FP32 all-reduces (or BF16/MXFP8 wire on decode stream
+// step), following tp_allreduce.cu's 4-slot posted-PUSH protocol. Every launch_pdl kernel calls pdl_wait() first.
 #include "basalt/models/mistral5/kernels.hpp"
-
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -17,10 +10,8 @@
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/tp_sync.cuh"
 #include "q8_1_put.cuh"
-
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -396,34 +387,43 @@ __global__ void __launch_bounds__(256) tp_accept_row_kernel(const int32_t* pick,
     for (int v = threadIdx.x; v < (width >> 2); v += blockDim.x) reinterpret_cast<float4*>(out)[v] = src[v];
 }
 
-// The draft pick of a vocab-sharded head from both ranks' 16-byte MxScreenPartial {id, best_ex, lse_m, lse_sum}, rank 0's
-// first on both ranks: the higher exact score (rank 0's on a tie: its rows come first, and mx_screen_top1 takes the lowest
-// row), the probability over both shards' log-sum-exp.  Both ranks write the same bits.
+// Draft picks of `ncols` (1..32) columns from both ranks' MxScreenPartial {id, best_ex, lse_m, lse_sum} in one epoch.
 __global__ void __launch_bounds__(32)
-tp_draft_screen_reduce_kernel(const float4* local, int32_t* out_id, float* out_prob, SyncArgs sa) {
+tp_draft_screen_reduce_kernel(const float4* local, int ncols, int32_t* out_id, float* out_prob, int prob_stride,
+                              SyncArgs sa) {
     bk::pdl_wait();
-    if (threadIdx.x != 0) return;
-    const float4 mine = ld_cg_v4_f32(local);
-    const uint64_t ep = next_epoch<false>(sa.my_epoch);
+    const int lane = threadIdx.x;
+    __shared__ uint64_t s_ep;
+    if (lane == 0) s_ep = next_epoch<false>(sa.my_epoch);
+    __syncwarp();
+    const uint64_t ep = s_ep;
     const int slot = (int) (ep & (TpSync::kSlots - 1));
-    st_wt_v4_f32(reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride), mine);
-    __threadfence_system();
-    st_release_sys_u64(sa.peer_sig, ep);
-    if (!spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag)) return;
-    const float4 peer = ld_cg_v4_f32(reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride));
+    float4 mine{};
+    if (lane < ncols) {
+        mine = ld_cg_v4_f32(local + lane);
+        st_wt_v4_f32(reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride) + lane, mine);
+    }
+    __syncwarp();
+    bool ok = true;
+    if (lane == 0) {
+        __threadfence_system();
+        st_release_sys_u64(sa.peer_sig, ep);
+        ok = spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag);
+    }
+    if (!__all_sync(0xffffffffu, ok) || lane >= ncols) return;
+    const float4 peer = ld_cg_v4_f32(reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride) + lane);
     const float4 p0 = sa.rank == 0 ? mine : peer, p1 = sa.rank == 0 ? peer : mine;
     const bool take1 = p1.y > p0.y;
-    const int32_t id = __float_as_int(take1 ? p1.x : p0.x);
     const float best = take1 ? p1.y : p0.y;
-    if (!isfinite(best)) {   // both shards empty
-        *out_id = 0;
-        if (out_prob) *out_prob = 1.0f;
+    if (!isfinite(best)) {
+        out_id[lane] = 0;
+        if (out_prob) out_prob[(size_t) lane * prob_stride] = 1.0f;
         return;
     }
     const float m = fmaxf(p0.z, p1.z);
     const float s = (p0.w > 0.f ? p0.w * expf(p0.z - m) : 0.f) + (p1.w > 0.f ? p1.w * expf(p1.z - m) : 0.f);
-    *out_id = id;
-    if (out_prob) *out_prob = s > 0.f ? expf(best - m) / s : 1.0f;
+    out_id[lane] = __float_as_int(take1 ? p1.x : p0.x);
+    if (out_prob) out_prob[(size_t) lane * prob_stride] = s > 0.f ? expf(best - m) / s : 1.0f;
 }
 
 // ---- tp_add_allreduce_f32 -------------------------------------------------------------------------------------------
@@ -780,11 +780,12 @@ void tp_accept_row(const int32_t* pick, const int32_t* tok, int rows, const floa
 }
 
 void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* out_prob,
-                            const basalt::kernels::TpSync& sync, void* stream) {
+                            const basalt::kernels::TpSync& sync, void* stream, int ncols, int prob_stride) {
     need_sync(sync, "tp_draft_screen_reduce");
-    if (!aligned16(local_partial)) throw std::runtime_error("mistral5 tp_draft_screen_reduce: 16-byte partial required");
+    if (!aligned16(local_partial) || ncols < 1 || ncols > 32 || 4 * ncols > sync.max_f32_elems)
+        throw std::runtime_error("mistral5 tp_draft_screen_reduce: 1..32 16-byte partials required");
     bk::launch_pdl(tp_draft_screen_reduce_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream,
-                   (const float4*) local_partial, out_id, out_prob, sync_args(sync));
+                   (const float4*) local_partial, ncols, out_id, out_prob, prob_stride, sync_args(sync));
     check("tp_draft_screen_reduce");
 }
 

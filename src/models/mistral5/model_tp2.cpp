@@ -866,7 +866,8 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
             er = "out of VRAM for shared tensor-mode head buffers on GPU " + std::to_string(device(r));
             return false;
         }
-        if (batch_rows_ > 0 && !tp_batch_aux_init(*batch_[r], local_geo_, r, verify_rows_, mtp_, er)) return false;
+        if (batch_rows_ > 0 && !tp_batch_aux_init(*batch_[r], local_geo_, r, verify_rows_, mtp_ ? draft_head(r).rows : 0, mtp_, er))
+            return false;
         return true;
     };
     tp_worker_->run_pair([&] { ok0 = init_rank(0, e0); }, [&] { ok1 = init_rank(1, e1); });

@@ -391,11 +391,14 @@ uint64_t tp_batch_aux_bytes(const Geometry& g, bool mtp) {
         b.dr.x = (float*) count((size_t) rows * E * 4);
         b.dr.res = (float*) count((size_t) rows * E * 4);
         b.dr.lp = (float*) count((size_t) kMaxDrafts * rows * bk::kLogprobStride * 4);
+        b.dr.screen = count(bk::mx_screen_scratch_bytes_batch(g.n_vocab / 2, kTpMaxSlots) + 256 +
+                            (size_t) kTpMaxSlots * sizeof(bk::MxScreenPartial));
     }
     return sum;
 }
 
-bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_rows, bool mtp, std::string& err) {
+bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_rows, int64_t draft_rows, bool mtp,
+                       std::string& err) {
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
     b.row_kv = (KvRows*) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
@@ -412,6 +415,8 @@ bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_
         b.dr.io = (int32_t*) a((size_t) (2 * kMaxDrafts + 1) * rows * 4);
         b.dr.hin = f(rows * E), b.dr.cat = f(rows * 2 * E), b.dr.x = f(rows * E), b.dr.res = f(rows * E);
         b.dr.lp = f((int64_t) kMaxDrafts * rows * bk::kLogprobStride);
+        b.dr.screen = a(bk::mx_screen_scratch_bytes_batch(draft_rows, kTpMaxSlots) + 256 +
+                        (size_t) kTpMaxSlots * sizeof(bk::MxScreenPartial));
     }
     if (!ok) {
         cudaGetLastError();

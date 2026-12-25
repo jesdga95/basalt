@@ -124,10 +124,9 @@ void Session::draft_rows_tp2(int rank, int rows, int n, int64_t keys) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     const float eps = g_.rms_eps;
     const Mx8& head = m_.draft_head(rank);
-    const size_t partial_off = (bk::mx_screen_scratch_bytes(head.rows) + 255) & ~(size_t) 255;
-    void* screen_scr = b.draft.screen;
+    const size_t partial_off = (bk::mx_screen_scratch_bytes_batch(head.rows, rows) + 255) & ~(size_t) 255;
+    void* screen_scr = b.dr.screen;
     auto* partial = reinterpret_cast<bk::MxScreenPartial*>(static_cast<uint8_t*>(screen_scr) + partial_off);
-    const size_t q8_row_bytes = (size_t) (E / 32) * 36;
 
     for (int j = 0; j < n; ++j) {
         const int32_t* pos = b.dr.io + (size_t) j * S;
@@ -167,13 +166,9 @@ void Session::draft_rows_tp2(int rank, int rows, int n, int64_t keys) {
 
         int32_t* out_ids = b.dr.io + (size_t) (kMaxDrafts + 1 + j) * S;
         float* out_lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;
-        for (int r = 0; r < rows; ++r) {
-            bk::mx_screen_top1_partial(m_.head_screen(rank), head.w,
-                                       static_cast<const uint8_t*>(w.xq) + (size_t) r * q8_row_bytes, E, head.rows,
-                                       m_.draft_map(rank), screen_scr, partial, st);
-            tp_draft_screen_reduce(partial, out_ids + r, rank == 0 ? out_lp + (size_t) r * bk::kLogprobStride : nullptr,
-                                   sync, st);
-        }
+        bk::mx_screen_top1_partial_batch(m_.head_screen(rank), head.w, w.xq, E, head.rows, rows, m_.draft_map(rank),
+                                         screen_scr, partial, st);
+        tp_draft_screen_reduce(partial, out_ids, rank == 0 ? out_lp : nullptr, sync, st, rows, bk::kLogprobStride);
     }
 }
 

@@ -477,10 +477,10 @@ void bf16_to_f32_bulk(const uint16_t* x, float* y, int64_t n, void* stream);
 void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const float* norm, int rows, int width,
                                  int rank, float eps, uint16_t* out_bf16, void* stream);
 
-/// 2-GPU P2P reduction of sharded draft-head `MxScreenPartial` (16 bytes per rank) into identical `(out_id, out_prob)`
-/// on both ranks over `sync`'s 4-slot ring. Graph-capture & PDL safe.
+/// 2-GPU P2P reduction of `ncols` (1..32) sharded draft-head `MxScreenPartial` entries (16 bytes each per rank) into
+/// identical `(out_id[c], out_prob[c * prob_stride])` on both ranks in one epoch. Graph-capture & PDL safe.
 void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* out_prob,
-                            const basalt::kernels::TpSync& sync, void* stream);
+                            const basalt::kernels::TpSync& sync, void* stream, int ncols = 1, int prob_stride = 1);
 
 /// SM-balanced TP=2 DeltaProduct prompt recurrence (bit-identical to `gdp_scan_prompt`, finer value-row blocking for
 /// sharded head counts).
