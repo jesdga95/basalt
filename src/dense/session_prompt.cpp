@@ -68,8 +68,10 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
 Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     if (!m_.encoder) return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
     vision::Image img;
+    std::vector<uint8_t> alpha;
     std::string err;
-    if (!vision::decode_image(data, bytes, img, err)) return fail(err);
+    if (!vision::decode_image(data, bytes, img, err, vision::kMaxImagePixels, &alpha)) return fail(err);
+    vision::over_white(img, alpha);
     const vision::Geometry geo;
     const vision::Size sz = vision::fit_size(img.w, img.h, geo);
     std::vector<float> planar, patches;

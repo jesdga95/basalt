@@ -143,6 +143,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 /* the model menu: a model a row, the rows divided; the name over its facts (context | cards | size | inputs, divided by
    short rules), then the row's power and sleep icons at the right */
 .pp.mdl { width: 290px; padding: 4px 0; max-height: min(460px, calc(100 * var(--vh) - 90px)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--basalt-700) transparent; }   /* past about 8 models the list scrolls */
+@media (min-width: 761px) { .pp.mdl { width: max-content; min-width: 290px; max-width: 520px; } }
 .pp .mi.md { min-height: 50px; padding-top: 8px; padding-bottom: 8px; align-items: center; gap: 10px; color: var(--fg-2); }
 .pp .mi.md + .mi.md { position: relative; }
 .pp .mi.md + .mi.md::before { content: ""; position: absolute; left: 8px; right: 8px; top: -1px; height: 1px; background: var(--line-soft); }
@@ -151,7 +152,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.md button.tx:focus-visible { outline: none; }
 .pp .mi.md button.tx:focus-visible .nm { color: var(--accent); }
 .pp .mi.md .nm { display: flex; align-items: center; gap: 6px; font-size: var(--fs-body); color: var(--fg); }
-.pp .mi.md .nm > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pp .mi.md .nm > span { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 .pp .mi.md .nm .ci { display: inline-flex; flex: none; opacity: 0; color: var(--fg-3); transition: opacity .12s; }
 .pp .mi.md .nm .ci svg { width: 13px; height: 13px; }
 .pp .mi.md button.tx:hover .nm .ci, .pp .mi.md button.tx:focus-visible .nm .ci { opacity: 1; }

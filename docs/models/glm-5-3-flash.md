@@ -22,8 +22,8 @@ routed experts IQ2_XXS over IQ3_XXS down:
 python3 tools/convert/glm5next_tiny_pack.py
 ```
 
-A pack keeps the source GGUF's `general.architecture`, `glm5-next`, and that is the name `basalt-bench` looks a
-model's own fixtures up by: they live in `data/bench/glm5-next`, not under the build id.
+A pack keeps the source GGUF's `general.architecture`, `glm5-next`, in its `gguf_kv`. `basalt-bench` looks a model's
+own fixtures up by the engine's name, so they live in `data/bench/glm5next`.
 
 Geometry: hidden 4,096; vocab 154,880; 288 experts a layer, 8 routed plus one shared 2,048 wide; indexer 32
 cells of 128 over pools of 4, top-2,048; mHC 4 streams, 20 Sinkhorn steps; SwiGLU clamp 10; the first three
@@ -311,6 +311,6 @@ blocks.
 
 ## Not measured
 
-`gpu-mode split`; idle sleep and wake; `--kv` alternatives; pictures; prompt skip. `--logprobs` with
+The model has no `gpu-mode split`, idle sleep, `--kv`, pictures or prompt skip. `--logprobs` with
 `K` is refused: the session reads a window's rows for the perplexity gate (`copy_logits`) but does not
 implement `row_logprobs`, so a request asking for `K` gets "this model keeps no logits".
