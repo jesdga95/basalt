@@ -13,7 +13,6 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
-#include "basalt/platform/shared_memory.hpp"
 #include "../kernels/cpu/sectors/async.hpp"
 
 #include <algorithm>
@@ -366,7 +365,6 @@ bool ExpertTier::attach(std::string& err) {
 
 // Permute every RAM and main-card VRAM home expert's MXFP4 down matrix column-major once before seeding card copies
 // so CPU, GPU decode, GPU ext promotions, and prompt staging share one layout with no per-transfer unpermute.
-// With permute=false (shared-region attacher) only sparse_down metadata is adopted: the owner's transform is in the region.
 bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     namespace kc = kernels::cpu;
     if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return true;
@@ -444,16 +442,15 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     }
     sparse_down_ = true;
     for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
-    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!permute)
         basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts already permuted in the shared region",
                           n_layers_, n_expert_);
     else if (homes_.main > 0)
         basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
-                          n_layers_, homes_.main, cover_, dt);
+                          n_layers_, homes_.main, cover_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     else
         basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s",
-                          n_layers_, n_expert_, dt);
+                          n_layers_, n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return true;
 }
 
