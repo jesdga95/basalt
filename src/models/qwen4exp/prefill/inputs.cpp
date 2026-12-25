@@ -116,7 +116,8 @@ bool Prefill::Run::Chunk::inputs() {
     // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
     // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
     // layer 1 on, and gathering them here first would leave the GPU idle for the whole read
-    if (ple_on && !ple_next.valid())
+    // Landing the last chunk early also consumes the future. Its rows are already here, and a peer has no next gather.
+    if (ple_pending && !ple_next.valid())
         ple_next = std::async(std::launch::async, [&run = run, c0 = c0, b = ple_buf] {
             return run.ple_gather(c0, b, run.ple_next_err);
         });
