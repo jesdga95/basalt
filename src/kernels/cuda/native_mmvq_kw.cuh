@@ -245,7 +245,7 @@ inline void load_all() {
     cudaGetDevice(&dev);
     if (loaded[dev & 15]) return;
     loaded[dev & 15] = true;
-    each_shape([]<typename F, int NB, int NW, int D>(int) {
+    each_shape([&]<typename F, int NB, int NW, int D>(int) {   // (&: without a capture nvcc warns about its way to a plain function)
         (void) prepare<F, NB, NW, 1, D>();
         (void) prepare<F, NB, NW, 2, D>();
         return false;
