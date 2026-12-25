@@ -8,11 +8,13 @@ and tools work as on [Hy4-flash](hy4-flash.md). This page covers what differs: t
 
 ## Convert from BF16
 
-**Q6_K is the default for all 41 routed expert layers.** Dense projections stay Q8_0,
-Engram tables use E4M3 and DFly2.1 uses its BF16 projections. The standard pack takes about 183.5 GiB
-on disk and loaded 122.1 GiB of weights in the [WikiText-2 comparison](../precision/hy41-flash.md#against-the-bf16-reference).
+**The default keeps routed experts at Q6_K in layers 17–33 and stores the other 24 expert layers as Q5_K.** On an RTX 5090
+with an 8 GB RTX 5060 Ti it decoded [about 13 to 17% faster](hy41-flash-benchmarks.md#q5_k-experts) than all Q6_K, with
+[top-1 agreement within noise](../precision/hy41-flash.md#against-the-bf16-reference) and slightly higher KLD. Dense projections stay Q8_0,
+Engram tables use E4M3 and DFly2.1 uses its BF16 projections. The standard pack takes about 172.8 GiB
+on disk and loaded 111.3 GiB of weights in the [WikiText-2 comparison](../precision/hy41-flash.md#against-the-bf16-reference).
 Allow additional room for the context and working buffers. The KV cache defaults to FP16.
-For a smaller sparse cache, experimental `--kv int8` kept 89.06% top-1 agreement on the short WikiText-2 check.
+For a smaller sparse cache, experimental `--kv int8` kept 88.79% top-1 agreement on the short WikiText-2 check.
 `--kv fp8` and `--kv nvfp4` save more memory with [larger losses in agreement](../precision/hy41-flash.md#cache-precision).
 Image preprocessing and the encoder run, but the projector output has not been compared with BF16
 ([check](hy41-flash-benchmarks.md#long-prompts-and-images)).
@@ -29,19 +31,17 @@ python3 "$LLAMA/convert_hf_to_gguf.py" "$HF" --outtype bf16 --outfile Hy4.1-flas
 python3 "$LLAMA/convert_hf_to_gguf.py" "$HF" --outtype bf16 --mmproj --outfile mmproj-Hy4.1-flash.gguf
 python3 tools/convert/convert.py --gguf Hy4.1-flash-BF16.gguf --hf-dir "$HF" \
     --mmproj mmproj-Hy4.1-flash.gguf --dfly "$HF/model-00132-of-00132.safetensors" \
-    --workers 16 --out Hy4.1-flash-Q6_K.basalt
-python3 tools/convert/convert.py --verify Hy4.1-flash-Q6_K.basalt --gguf Hy4.1-flash-BF16.gguf \
+    --workers 16 --out Hy4.1-flash-Q6_K-Q5_K.basalt
+python3 tools/convert/convert.py --verify Hy4.1-flash-Q6_K-Q5_K.basalt --gguf Hy4.1-flash-BF16.gguf \
     --hf-dir "$HF" --workers 16
 ```
 
 The converter recognizes a `Hy4.1-flash` prefix in the BF16 GGUF name or filename. For generic filenames
-pass `--name "Hy4.1-flash Q6_K"`. Omit `--dfly` for a target-only pack. For text only, skip the projector
+pass `--name "Hy4.1-flash Q6_K-Q5_K"`. Omit `--dfly` for a target-only pack. For text only, skip the projector
 export and replace `--mmproj mmproj-Hy4.1-flash.gguf` with `--no-vision`. For the smaller NVFP4 variant,
 add `--nvfp4` and change both output and verification filenames. The separate `--dense-q6k` option
-changes dense projections on the NVFP4 path. To store some or all layers' experts as Q5_K, add
-`--experts-q5k LAYERS` (`1-41` for all) and change the output filename. `1-16,34-41` keeps Q6_K on layers 17–33: on an
-RTX 5090 with an 8 GB RTX 5060 Ti it decoded [about 13 to 17% faster](hy41-flash-benchmarks.md#q5_k-experts) than Q6_K
-with [top-1 agreement within noise](../precision/hy41-flash.md#against-the-bf16-reference) and slightly higher KLD. Rebuild from BF16 to change expert precision.
+changes dense projections on the NVFP4 path. For all Q6_K, add `--experts-q5k none`.
+`--experts-q5k LAYERS` names other Q5_K layers (`1-41` for all). Change the output filename with either. Rebuild from BF16 to change expert precision.
 
 ## Attaching DFly2.1 to an existing INT4 pack
 
@@ -59,7 +59,7 @@ to differ. It preserves the original target config. The standalone FP8 drafter h
 
 ## Smaller intermediate GGUF
 
-To save intermediate disk space during Q6_K or NVFP4 conversion, the BF16 GGUF can omit **all** routed expert
+To save intermediate disk space during either conversion, the BF16 GGUF can omit **all** routed expert
 matrices. Keep the routers and shared experts. Pass the original BF16 checkpoint as `--hf-dir` for both
 conversion and `--verify`. Basalt reads each expert's gate and up halves from the fused `gate_up_proj` and
 the matching `down_proj` from the checkpoint, then applies the same rounding as for a complete GGUF.

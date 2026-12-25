@@ -8,7 +8,7 @@ Run the [community preset](../community.md) on two cards with the larger card fi
 Replace `NAME` with your submitter name.
 
 ```sh
-bin/basalt-bench --community --submitter NAME --model models/Hy4.1-flash-Q6_K.basalt \
+bin/basalt-bench --community --submitter NAME --model models/Hy4.1-flash-Q6_K-Q5_K.basalt \
     --gpu 0,1 --gpu-mode peer
 ```
 
@@ -22,7 +22,7 @@ Draft state carries over between requests. The [two-fixture tuning runs](#dfly21
 omit structured output, so their prose scores can differ.
 
 ```sh
-bin/basalt-bench --model models/Hy4.1-flash-Q6_K.basalt --gpu 0,1 --gpu-mode peer \
+bin/basalt-bench --model models/Hy4.1-flash-Q6_K-Q5_K.basalt --gpu 0,1 --gpu-mode peer \
     -t conv,struct,prose -p 16k,64k --spec 8 --seed 1 --logs hy41-fp16 -o json -- \
     --suffix-draft 0 --pool-workers 15 --peer-reserve-mib 768 --vram-reserve-mib 768 --kv fp16
 ```
@@ -69,6 +69,7 @@ of work. Each routed expert has three 1,536 × 1,536 matrices.
 | --- | ---: | ---: |
 | Hy4.1-flash Q6_K | 5,806,080 | 113.5 GiB |
 | Hy4.1-flash Q5_K (`--experts-q5k 1-41`) | 4,866,048 | 95.1 GiB |
+| Hy4.1-flash standard (17 layers Q6_K, 24 Q5_K) | both | 102.8 GiB |
 | Hy4-flash NVFP4 | 3,981,328 | 77.8 GiB |
 
 Q6_K uses 210 bytes per 256 weights. NVFP4 uses 36 per 64 plus 16 bytes of scales per expert.
@@ -91,8 +92,8 @@ and promotions enabled. Window time covers both fixtures.
 
 | Routed experts | Expert slots | Conversation tok/s (runs 1, 2) | Prose tok/s (runs 1, 2) | ms/window |
 | --- | ---: | ---: | ---: | ---: |
-| 41 Q6_K | 4,592 | 48.7, 50.2 | 56.3, 56.7 | 31.9, 31.6 |
-| 17 Q6_K (17–33), 24 Q5_K | 5,084 | 58.5, 57.1 | 63.7, 63.7 | 27.8, 27.1 |
+| 41 Q6_K (`--experts-q5k none`) | 4,592 | 48.7, 50.2 | 56.3, 56.7 | 31.9, 31.6 |
+| 17 Q6_K (17–33), 24 Q5_K (standard) | 5,084 | 58.5, 57.1 | 63.7, 63.7 | 27.8, 27.1 |
 | 41 Q5_K | 5,494 | 62.8, 63.8 | 70.0, 71.2 | 25.0, 25.0 |
 
 Q6_K and Q5_K ran as Q6_K, Q5_K, Q5_K, Q6_K. The mix ran later between two Q5_K runs. The first of those began as the

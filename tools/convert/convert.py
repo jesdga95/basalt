@@ -30,8 +30,8 @@ Inputs
                      tensor. An MTP layer whose hyper-connection matrices only BASE's hc_fp8 holds is left out
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
   --hf-dir DIR       Hy4 checkpoint for metadata and any omitted BF16 expert and Engram tensors. Hy4.1-flash defaults
-                     to Q6_K routed experts, Q8_0 projections and E4M3 Engram tables. --dfly FILE adds the drafter.
-  --nvfp4            use NVFP4 experts for Hy4.1 or the original Hy4-flash BF16 conversion (--experts-q5k LAYERS: Q5_K, Hy4.1)
+                     to Q6_K and Q5_K routed experts, Q8_0 projections and E4M3 Engram tables. --dfly FILE adds the drafter.
+  --nvfp4            use NVFP4 experts for Hy4.1 or the original Hy4-flash BF16 conversion (--experts-q5k LAYERS|none: Hy4.1's Q5_K layers)
   --verify PACK      read PACK back against its source --gguf (a mistral5 or museglimmer pack: its release, --checkpoint DIR): every section's SHA-256, and every source tensor's
                      bytes (type, shape and SHA-256) at the place the pack's index and layout name; writes nothing.
                      A Hy4 BF16 conversion is checked by repeating its roundings
@@ -603,8 +603,8 @@ def main():
                     help="the layers (e.g. 0,5,10-12) whose routed experts are MXFP8, rounded once from BF16: with a gemma4 "
                          "--checkpoint (the others NVFP4), or with --splice PACK, a qwen4exp BF16 --checkpoint DIR and --out "
                          "(the others keep PACK's experts)")
-    ap.add_argument("--nvfp4", action="store_true", help="Hy4 BF16 GGUF: use NVFP4 routed experts (Hy4.1 defaults to Q6_K, needs --hf-dir)")
-    ap.add_argument("--experts-q5k", metavar="LAYERS", help="Hy4.1 BF16 GGUF: Q5_K, not Q6_K, routed experts in these layers (1-41: all)")
+    ap.add_argument("--nvfp4", action="store_true", help="Hy4 BF16 GGUF: use NVFP4 routed experts (Hy4.1 defaults to Q6_K and Q5_K, needs --hf-dir)")
+    ap.add_argument("--experts-q5k", metavar="LAYERS", help="Hy4.1 BF16 GGUF: Q5_K, not Q6_K, routed experts in these layers (default 1-16,34-41; none: all Q6_K)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
     ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly, --drafter or --dmtp: add it to this pack, whose other sections stay as they are")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")

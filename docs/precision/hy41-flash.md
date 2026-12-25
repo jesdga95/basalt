@@ -6,13 +6,13 @@ cache row layouts are shared with [Hy4-flash](hy4-flash.md). The figures use [wi
 ## Against the BF16 reference
 
 Use the [Hy4.1 BF16 reference](https://huggingface.co/datasets/jabbatheduck/basalt-kld/tree/a9683535040db0329dc217f9b307b1bec4125136)
-with the [standard Q6_K pack](../models/hy41-flash.md#convert-from-bf16). The [Hy4-flash results](hy4-flash.md#against-the-bf16-reference) use a different one.
+with the [standard pack](../models/hy41-flash.md#convert-from-bf16). The [Hy4-flash results](hy4-flash.md#against-the-bf16-reference) use a different one.
 
 ```sh
 hf download jabbatheduck/basalt-kld hy41flash-bf16-base.kld hy41flash-bf16-base.kld.sha256 \
     --type dataset --revision a9683535040db0329dc217f9b307b1bec4125136 --local-dir .
 sha256sum -c hy41flash-bf16-base.kld.sha256
-bin/basalt-bench --model Hy4.1-flash-Q6_K.basalt --gpu 0,1 --gpu-mode peer \
+bin/basalt-bench --model Hy4.1-flash-Q6_K-Q5_K.basalt --gpu 0,1 --gpu-mode peer \
     --kld 100 --kld-t 1 --kld-base hy41flash-bf16-base.kld --logs hy41-kld \
     -- --pool-workers 20 --peer-reserve-mib 1536
 ```
@@ -23,20 +23,20 @@ drafter was loaded. Scoring used one teacher-forced token per step across 100 ch
 
 | Routed experts | Engine | Loaded weights | Top-1 | Mean KLD | Median | p99 | PPL |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **41 Q6_K** | `f1b3a4c4e` | 122.1 GiB | **89.39%** | **0.14432** | 0.01294 | 2.7655 | 32.4719 |
-| 17 Q6_K (17–33), 24 Q5_K | `b39626760` | 111.3 GiB | 89.32% | 0.15431 | 0.01399 | 2.9473 | 32.4142 |
+| 41 Q6_K | `f1b3a4c4e` | 122.1 GiB | 89.39% | 0.14432 | 0.01294 | 2.7655 | 32.4719 |
+| **17 Q6_K (17–33), 24 Q5_K (standard)** | `b39626760` | 111.3 GiB | **89.32%** | **0.15431** | 0.01399 | 2.9473 | 32.4142 |
 | 41 Q5_K | `b39626760` | 103.7 GiB | 88.55% | 0.16255 | 0.01567 | 2.9064 | 32.3068 |
 | 33 Q6_K, 8 NVFP4 | `f1b3a4c4e` | 115.1 GiB | 88.86% | 0.17103 | 0.01499 | 3.3309 | 32.4654 |
 | 25 Q6_K, 16 NVFP4 | `f1b3a4c4e` | 108.2 GiB | 88.17% | 0.17364 | 0.01766 | 3.2073 | 32.4336 |
 | 41 NVFP4 | `3f3ba3da0` | 86.4 GiB | 85.97% | 0.22734 | 0.02861 | 3.8803 | 32.6976 |
 
-The standard matched 22,795 BF16 picks. Using NVFP4 on layers 9–16 saved 7 GiB but lost 136 matches.
+The standard matched 22,776 BF16 picks and all Q6_K 22,795. Against all Q6_K, using NVFP4 on layers 9–16 saved 7 GiB but lost 136 matches.
 The 25-layer experiment used Q6_K on layers 1–8 and 17–33.
-The standard kept 3,608 GPU copies on the 5090 and 697 experts on the peer, compared with 5,289
+All Q6_K kept 3,608 GPU copies on the 5090 and 697 experts on the peer, compared with 5,289
 and 1,107 for NVFP4. The conversion changed only routed expert precision.
 
-Q6_K on layers 17–33 with Q5_K elsewhere (`--experts-q5k 1-16,34-41`) stayed within noise of the standard on top-1 but
-not on mean KLD. Its [speed](../models/hy41-flash-benchmarks.md#q5_k-experts) lies between the two. Each line subtracts the
+The standard stayed within noise of all Q6_K (`--experts-q5k none`) on top-1 but not on mean KLD. Its
+[speed](../models/hy41-flash-benchmarks.md#q5_k-experts) lies between all Q6_K and all Q5_K. Each line subtracts the
 second pack, with one paired standard error from 2,000 bootstrap samples of whole chunks (seed 0). The Q6_K scores come
 from the older engine in the table.
 

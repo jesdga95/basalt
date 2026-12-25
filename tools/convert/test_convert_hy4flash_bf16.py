@@ -209,7 +209,8 @@ class Hy4FlashBf16Test(unittest.TestCase):
         for section in ("experts", "experts.layout", "dense", "gguf", "engram"):
             self.assertEqual(pack.read(section), reference.read(section), section)
         self.assertTrue(verify_pack.verify(str(out), str(backbone), 2, hf_dir=self.hf))
-        # Hy4.1 chooses Q6_K without a quantization flag, for both checkpoint and full GGUF inputs.
+        # Hy4.1 chooses K-quant experts without a quantization flag, for both checkpoint and full GGUF inputs. The Q5_K
+        # layers default only for the real layer set, so this two-layer model stays Q6_K.
         for src in (backbone, full):
             dest = self.t / (src.stem + ".basalt")
             argv = ["convert.py", "--gguf", str(src), "--hf-dir", str(self.hf), "--mmproj", str(self.mmproj),
@@ -230,6 +231,10 @@ class Hy4FlashBf16Test(unittest.TestCase):
                              [f"1 14 14 0 {blob}", f"2 14 14 {N_EXPERT * blob} {blob}"])
             self.assertEqual(result.read("experts"), expected_q6)
             self.assertTrue(verify_pack.verify(str(dest), str(src), 2, hf_dir=self.hf))
+        real = range(1, 42)
+        self.assertEqual([l for l in real if l not in H.q5k_layers(None, real)], list(range(17, 34)))
+        self.assertEqual(list(H.q5k_layers("none", real)), [])
+        self.assertEqual(list(H.q5k_layers("2,5-6", real)), [2, 5, 6])
         # --experts-q5k: one layer, then all of them.
         q6, q5 = 3 * 512 * 210, 3 * 512 * 176
         for layers, name, want in (("2", "Q6_K-Q5_K", [(1, 14, 0, q6), (2, 13, N_EXPERT * q6, q5)]),

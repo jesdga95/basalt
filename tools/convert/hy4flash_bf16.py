@@ -1,7 +1,7 @@
 """Hy4.1-flash and Hy4-flash packs from BF16 for tools/convert/convert.py.
 
 experts / experts.layout  Hy4.1 uses Q6_K (type 14) for gate, up and down, or Q5_K (type 13) in the layers
-                            --experts-q5k names. Optional NVFP4 (type 40) uses
+                            --experts-q5k names (default HY41_Q5K_LAYERS). Optional NVFP4 (type 40) uses
                             the tensor scale amax / (6 x 448), per 16 values the UE4M3 scale of least squared error
                             near amax / 6; blobs [gate | up | down] plus the FP32 tail {s_gate, s_up, s_down, 0}
   gguf / dense / dense.index  every other tensor: BF16 projections as Q8_0 (Q6_K with --dense-q6k where rows are whole
@@ -40,6 +40,8 @@ from gguf_reader import TensorInfo  # noqa: E402
 TYPE_ID = {"F32": 0, "Q8_0": 8, "Q5_K": 13, "Q6_K": 14, "BF16": 30, "NVFP4": 40}
 ROLES = ("gate", "up", "down")
 KQUANTS = {"Q5_K": (S.q5_k, S.Q5K_BYTES), "Q6_K": (S.q6_k, S.Q6K_BYTES)}   # the experts' 256-value-block formats
+HY41_LAYERS = range(1, 42)
+HY41_Q5K_LAYERS = (*range(1, 17), *range(34, 42))   # Hy4.1-flash's default: Q6_K stays on 17-33 (docs/precision/hy41-flash.md)
 ENGRAM_VALUES_PER_JOB = 1 << 22
 ROWS_VALUES_PER_JOB = 1 << 22
 NVFP4_EXPERTS_PER_JOB = 4
@@ -221,6 +223,14 @@ def engram_error(hist: np.ndarray) -> dict:
 
 
 # ------------------------------------------------------------------ the plan
+def q5k_layers(option, layers):
+    """--experts-q5k: the layers it names, none of them for "none"; not given, the default for a model with Hy4.1-flash's layers."""
+    if option is None:
+        return HY41_Q5K_LAYERS if list(layers) == list(HY41_LAYERS) else ()
+    from checkpoint_gemma4 import parse_layers
+    return () if option == "none" else parse_layers(option)
+
+
 def die_on(x):
     if isinstance(x, str):
         raise S.ConvertError(x)
@@ -230,7 +240,7 @@ def die_on(x):
 class Plan:
     """What the pack holds, from the BF16 GGUF's tensor table alone."""
 
-    def __init__(self, model: S.SourceModel, q6k: bool, hf_dir=None, expert_variant="NVFP4", q5k_layers=()):
+    def __init__(self, model: S.SourceModel, q6k: bool, hf_dir=None, expert_variant="NVFP4", q5k=()):
         self.model, self.q6k = model, q6k
         T = {n: w[1] for n, w in model.where.items()}
         exps = sorted(int(m.group(1)) for n in T if (m := re.fullmatch(r"blk\.(\d+)\.ffn_gate_inp\.weight", n)))
@@ -280,7 +290,7 @@ class Plan:
             if self.dims not in (None, dims):
                 raise S.ConvertError(f"layer {l}: the expert matrices differ in shape from layer {exps[0]}'s")
             self.dims = dims
-        q5k = set(q5k_layers)
+        q5k = set(q5k(exps) if callable(q5k) else q5k)
         if q5k - set(exps):
             raise S.ConvertError(f"--experts-q5k: layers {sorted(q5k - set(exps))} have no routed experts "
                                  f"(the model's are {exps[0]}-{exps[-1]})")
@@ -442,8 +452,8 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
         if kv.get("general.architecture") != ARCH.gguf_architecture:
             raise S.ConvertError(f"{paths[0].name} is architecture {kv.get('general.architecture')!r}, not {ARCH.gguf_architecture}")
         family = ARCH.family_name(paths[0], kv)
-        from checkpoint_gemma4 import parse_layers
-        plan = Plan(model, q6k, hf_dir, "NVFP4" if a.nvfp4 else "Q6_K", parse_layers(getattr(a, "experts_q5k", None)))
+        plan = Plan(model, q6k, hf_dir, "NVFP4" if a.nvfp4 else "Q6_K",
+                    () if a.nvfp4 else lambda layers: q5k_layers(getattr(a, "experts_q5k", None), layers))
         variant = plan.expert_variant + ("-Q5_K" if plan.q5k_layers else "")
         own = {ENGRAM_TENSOR: plan.engram}
         ARCH.check(kv, own)
