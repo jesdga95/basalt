@@ -4,7 +4,7 @@ Tencent's Hy4.1-flash (`tencent/Hy4.1-flash`) runs on the `hy4flash` architectur
 and tools work as on [Hy4-flash](hy4-flash.md). This page covers what differs: the pack, the DFly2.1 drafter and the thinking levels.
 
 - [Precision](../precision/hy41-flash.md): quality against BF16, KV cache formats and long-context checks.
-- [Benchmarks and checks](hy41-flash-benchmarks.md): the standard benchmark, tuning runs and port checks.
+- [Speed](#speed): decode and prompt read on one and two cards.
 
 ## Choosing a pack
 
@@ -25,7 +25,7 @@ what the [smaller drafter](#drafting) saves. Decoding speed at long context has 
 ## Convert from BF16
 
 **The default keeps routed experts at Q6_K in layers 17–33 and stores the other 24 expert layers as Q5_K.** On an RTX 5090
-with an 8 GB RTX 5060 Ti it decoded [about 13 to 17% faster](hy41-flash-benchmarks.md#q5_k-experts) than all Q6_K. The two ran in
+with an 8 GB RTX 5060 Ti it decoded about 13 to 17% faster than all Q6_K. The two ran in
 different sessions, and one pack's speed moved by up to 15% within the later one. Top-1 agreement stayed
 [within noise](../precision/hy41-flash.md#against-the-bf16-reference), with slightly higher KLD. Dense projections stay Q8_0,
 Engram tables use E4M3 and the DFly2.1 drafter stays BF16 in the file. The engine rounds it to
@@ -34,8 +34,7 @@ on disk and loads 110.3 GiB of weights. It loaded 111.3 GiB, with a BF16 drafter
 Allow additional room for the context and working buffers. The KV cache defaults to FP16.
 For a smaller sparse cache, experimental `--kv int8` kept 88.79% top-1 agreement on the short WikiText-2 check.
 `--kv fp8` and `--kv nvfp4` save more memory with [larger losses in agreement](../precision/hy41-flash.md#cache-precision).
-Image preprocessing and the encoder run, but the projector output has not been compared with BF16
-([check](hy41-flash-benchmarks.md#long-prompts-and-images)).
+Image preprocessing and the encoder run, but the projector output has not been compared with BF16.
 
 From the Basalt checkout, set `LLAMA` to a llama.cpp checkout with Hy4.1 support (tested with
 `3a4d30417`). Install the Python dependencies for both converters. Start with
@@ -124,8 +123,23 @@ previous token. A later early stop skips the remaining corrections. The shared t
 
 As with DFly2, the attention's gate and output and the MLP matrices are rounded to Q4_0 on load and the other projections
 to Q8_0. The KV expansion stays BF16. The drafter then takes 0.56 GiB of GPU memory instead of 1.59 GiB in BF16, which
-made decoding [about 7% faster](hy41-flash-benchmarks.md#drafter-precision) with no measurable loss in acceptance.
+made decoding about 7% faster with no measurable loss in acceptance.
 The target checks every draft, so the drafter's rounding affects speed only. Packs converted earlier need no rebuild.
+
+## Speed
+
+`basalt-bench -t conv,struct,prose --seed 1` with FP16 KV, DFly2.1 on and `--suffix-draft 0`, on an RTX 5090 alone or with an
+RTX 5060 Ti at 180 W as `--gpu-mode peer`. Tokens/s; a range is the lowest and highest of two runs:
+
+| Pack | Cards | Conversation | Structured | Prose | Prompt read, 16K |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Q6_K and Q5_K (standard) | RTX 5090 + RTX 5060 Ti 8 GB | 60.8 | 96.7 | 67.5 | not measured |
+| NVFP4 | RTX 5090 | 51 to 58 | 95 | 62 to 64 | 3,679 |
+| NVFP4 | RTX 5090 + RTX 5060 Ti 16 GB | 87 to 89 | 169 | 87 to 88 | 3,903 |
+
+The standard row is the mean of four runs with the RTX 5090 at 475 W. The NVFP4 rows come from another machine, with the
+RTX 5090 at 400 W and 121 GiB of RAM, on engine `c7d05afe2`, so the packs do not compare exactly. Every expert was in RAM or on a card
+in the NVFP4 runs. At 120K, NVFP4 read 4,691 tokens/s on one card and 4,199 with the peer.
 
 ## Chat
 
