@@ -93,6 +93,17 @@ uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reser
     return reserve.copies + vram_floor + (uint64_t) std::max(spec.top_k, 1) * one_each;
 }
 
+int64_t ExpertTier::fit_ext_slots(int64_t cap) const {
+    uint64_t free_b = 0, total_b = 0;
+    std::string why;
+    if (!core::device_memory(-1, free_b, total_b, why)) return cap;
+    const uint64_t open = ext_per_layer_ > 0 ? (uint64_t) ext_.mapped_bytes() : 0;
+    const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+    return std::min(cap, any_per_expert()
+        ? fit_tiered_ext_slots(free_b + open, room, free_floor_, cap)
+        : core::policy::grow_slots(free_b + open, room, free_floor_, one_each_, per_layer_, n_expert_, per_layer_ + cap));
+}
+
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = s_.gpus.cards.empty() ? 0 : s_.gpus.cards[0].device;
