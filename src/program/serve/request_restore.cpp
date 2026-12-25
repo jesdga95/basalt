@@ -24,7 +24,7 @@ HeldMeet Request::meets(std::span<const int32_t> held, const std::vector<ImgKey>
     if (!leads_pictures(held_imgs, imgs)) return {};
     if (held_imgs.size() < imgs.size() && m.resume > imgs[held_imgs.size()].start) return {};
     if ((geni || !imgs.empty()) && !respell_keeps_pads(ids32.data(), held.data(), m, !held_imgs.empty(),
-                                                       runtime_.o.image_pad_id, runtime_.o.video_pad_id))
+                                                       runtime_.o.image_pad_id, runtime_.o.video_pad_id, runtime_.o.audio_pad_id))
         return {};
     // A continuation must keep the reply tokens already drawn, even when the prompt changes length.
     if (m.respelled() && req_reply > 0 && req_reply <= n && m.resume > req_reply) return {};
@@ -51,7 +51,7 @@ void Request::respell_prompt() {
         }
     }
     if (geni && first_media_pad(ids32.data(), first_image >= 0 ? first_image : n,
-                                runtime_.o.image_pad_id, runtime_.o.video_pad_id) >= 0)
+                                runtime_.o.image_pad_id, runtime_.o.video_pad_id, runtime_.o.audio_pad_id) >= 0)
         return;
     std::span<const int32_t> best;
     const std::vector<ImgKey>* best_imgs = nullptr;

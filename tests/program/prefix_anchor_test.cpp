@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+using basalt::program::serve::first_media_pad;
 using basalt::program::serve::HeldMeet;
 using basalt::program::serve::leads_pictures;
 using basalt::program::serve::meet_held;
@@ -73,11 +74,14 @@ int run_prefix_anchor_test() {
         const HeldMeet m = meet(prompt, held);
         check(m.held == 5 && m.resume == 4 && m.respelled(), "a reply behind a picture meets the prompt");
         const auto keeps = [&](const Ids& p, const Ids& h, bool pictures) {
-            return respell_keeps_pads(p.data(), h.data(), meet(p, h), pictures, 12, -1);
+            return respell_keeps_pads(p.data(), h.data(), meet(p, h), pictures, 12, -1, -1);
         };
         const Ids moved = {10, 1, 2, 12, 12, 11}, after = {10, 3, 12, 12, 11, 6};
         check(meet(after, moved).held == 6 && keeps(after, moved, true), "a picture behind the reply keeps its pads");
         check(!keeps(after, moved, false), "pads of a conversation that read no picture are not the prompt's");
+        const HeldMeet am = meet(after, moved);   // the same pads as an audio clip's
+        check(respell_keeps_pads(after.data(), moved.data(), am, true, -1, -1, 12), "an audio clip behind the reply keeps its pads");
+        check(!respell_keeps_pads(after.data(), moved.data(), am, false, -1, -1, 12), "audio pads of a conversation that read no clip are not the prompt's");
         using Image = basalt::core::ConversationImageKey;
         const std::vector<Image> one = {{1, 7}}, other = {{1, 8}}, two = {{3, 7}, {9, 8}};
         check(leads_pictures<Image>({}, one) && leads_pictures(one, two), "a held conversation's pictures lead the prompt's, wherever they start");
@@ -231,6 +235,12 @@ int run_prefix_anchor_test() {
         size_t pictures = 0;
         cache.each_live(0, [&](const std::vector<int32_t>&, const auto& imgs) { pictures += imgs.size(); });
         check(pictures == 1, "a parked conversation is offered with its pictures");
+    }
+    {   // an image, a video and an audio pad are all media
+        const Ids ids{1, 20, 21, 22};
+        check(first_media_pad(ids.data(), 4, -1, -1, 22) == 3, "audio alone is found");
+        check(first_media_pad(ids.data(), 4, 22, 21, 20) == 1, "the first of the three kinds is found");
+        check(first_media_pad(ids.data(), 4, -1, -1, -1) == -1, "no pad configured");
     }
     constexpr int64_t ctx = 8 + 6 + 16;
     check(respell_cap(7, 6, 16, ctx + 1, false) == 16, "a longer prompt that leaves max_new room is taken");

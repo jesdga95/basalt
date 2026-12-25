@@ -22,17 +22,17 @@ struct HeldMeet {
     bool respelled() const { return held > 0 && !exact; }
 };
 
-/// Whether `id` is a configured image or video pad token (`< 0` disables that pad).
-inline bool is_media_pad(int64_t id, int64_t image_pad, int64_t video_pad) {
-    return (image_pad >= 0 && id == image_pad) || (video_pad >= 0 && id == video_pad);
+/// Whether `id` is a configured image, video or audio pad token (`< 0` disables that pad).
+inline bool is_media_pad(int64_t id, int64_t image_pad, int64_t video_pad, int64_t audio_pad) {
+    return (image_pad >= 0 && id == image_pad) || (video_pad >= 0 && id == video_pad) || (audio_pad >= 0 && id == audio_pad);
 }
 
-/// Position of the first configured image or video pad token in `ids[0..n)`, or `-1` when none is found.
+/// Position of the first configured image, video or audio pad token in `ids[0..n)`, or `-1` when none is found.
 template <class Token>
-inline int64_t first_media_pad(const Token* ids, int64_t n, int64_t image_pad, int64_t video_pad) {
-    if (image_pad < 0 && video_pad < 0) return -1;
+inline int64_t first_media_pad(const Token* ids, int64_t n, int64_t image_pad, int64_t video_pad, int64_t audio_pad) {
+    if (image_pad < 0 && video_pad < 0 && audio_pad < 0) return -1;
     for (int64_t i = 0; i < n; ++i)
-        if (is_media_pad((int64_t) ids[i], image_pad, video_pad)) return i;
+        if (is_media_pad((int64_t) ids[i], image_pad, video_pad, audio_pad)) return i;
     return -1;
 }
 
@@ -136,9 +136,9 @@ bool leads_pictures(const std::vector<Image>& held, const std::vector<Image>& pr
 /// Whether the media pad tokens of a respelled held prefix are pictures of both: as many as in the prompt's tokens it
 /// stands for, and none when the held conversation read no picture (`pictures`).
 inline bool respell_keeps_pads(const int32_t* prompt, const int32_t* held, const HeldMeet& meet, bool pictures,
-                               int64_t image_pad, int64_t video_pad) {
-    if (!meet.respelled() || (image_pad < 0 && video_pad < 0)) return true;
-    const auto pad = [&](int32_t id) { return is_media_pad(id, image_pad, video_pad); };
+                               int64_t image_pad, int64_t video_pad, int64_t audio_pad) {
+    if (!meet.respelled() || (image_pad < 0 && video_pad < 0 && audio_pad < 0)) return true;
+    const auto pad = [&](int32_t id) { return is_media_pad(id, image_pad, video_pad, audio_pad); };
     const auto of_held = std::count_if(held, held + meet.held, pad);
     return (pictures || of_held == 0) && of_held == std::count_if(prompt, prompt + meet.resume, pad);
 }
