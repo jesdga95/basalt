@@ -657,9 +657,8 @@ const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) 
 }
 
 bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers) {
-    if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
+    if (tier_failed_ || (!scratch && lent_bytes_) || (!partial_lend() && !(homes_.main > 0 && ext_per_layer_ > 0)) || lent_per_layer_ > 0 || !cache_.valid()) return false;
+    uint64_t free_b = 0, total_b = 0; std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
     free_b += lent_bytes_;
     if (free_b >= bytes + free_floor_) return true;
@@ -667,17 +666,18 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
 }
 
 bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int staged_layers) {
-    if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid() || miss > INT64_MAX)
-        return false;
+    if (tier_failed_ || (!scratch && lent_bytes_) || (!partial_lend() && !(homes_.main > 0 && ext_per_layer_ > 0)) || lent_per_layer_ > 0 || !cache_.valid() || miss > INT64_MAX) return false;
     if (!miss) return true;
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
     const int64_t mapped = cache_.mapped_bytes() - (int64_t) lent_bytes_;
     int64_t keep_b = mapped;
     if (miss > beside) {   // whole segments of the arena's tail
+        if (homes_.main > 0) return false;   // permanent homes have no RAM backing: reject before shrinking
         const int64_t more = (int64_t) (miss - beside), seg = cache_.segment_bytes();
         if (more >= mapped || seg <= 0) return false;
         keep_b = (mapped - more) / seg * seg;
     }
+    if (homes_.main > 0) return lend_ext_only(beside);
     std::vector<int64_t> keep((size_t) n_layers_);
     const int64_t kept_slots = cache_.slots_within(keep_b);
     for (int l = 0; l < n_layers_; ++l) {
@@ -870,13 +870,12 @@ bool ExpertTier::plan_ext(std::string& err) {
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
         ext_n_ = 0;
     } else {
-        const int64_t uniform_ext = core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+        const uint64_t r = (homes_.main > 0 ? ext_reserve_ : reserve_) + modules_;
+        const int64_t uniform_ext = core::policy::grow_slots(free_b, r, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
-        ext_n_ = any_per_expert()
-            ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, reserve_ + modules_, free_floor_, max_ext))
-            : uniform_ext;
-        if (!rebalance_weighted_base(free_b, reserve_ + modules_, err)) return false;
+        ext_n_ = any_per_expert() ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, r, free_floor_, max_ext)) : uniform_ext;
+        if (!rebalance_weighted_base(free_b, r, err)) return false;
     }
     if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_n_)) {
         err = core::exact_slots_refusal(s_.expert_cache, per_layer_ + ext_n_, " per layer", free_b,
@@ -885,6 +884,7 @@ bool ExpertTier::plan_ext(std::string& err) {
     }
     grow_start();
     if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
+    if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_per_layer_)) { err = core::exact_slots_refusal(s_.expert_cache, per_layer_ + ext_per_layer_, " per layer", free_b, s_.vram_reserve_mib); return false; }
     return true;
 }
 
@@ -916,7 +916,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
         ext_n_ = 0;
     } else {
-        const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+        const uint64_t room = (homes_.main > 0 ? ext_reserve_ : reserve_) + (token_ > 0 ? 0 : modules_);
         const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
