@@ -155,6 +155,14 @@ void guard_keys_cases(std::string& err) {
             R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)"
             R"("properties":{"city":{"type":"string"},"meta":{"type":"object"}},)"
             R"("required":["city"],"additionalProperties":true}}}],"tool_choice":"auto"})";
+        // A long additional key stays valid, and a second copy is rejected only when it closes.
+        {
+            Guard g(pv);
+            CHECK(g.begin(open_req, nullptr, 0, err));
+            const std::string key(64, 'a');
+            CHECK(scan_call(g, R"([TOOL_CALLS]f[ARGS]{"city":"a",")" + key + R"(":1,")" + key) == -1);
+            CHECK(scan_call(g, "\"") == 0);
+        }
         // Unicode-escaped duplicate of required key ("city" vs "\u0063ity")
         {
             Guard g(pv);
@@ -206,13 +214,14 @@ void guard_keys_cases(std::string& err) {
             CHECK(g1.begin(R"({"kind":"json_object"})", nullptr, 0, err));
             const int32_t open_emoji[] = {cid('{'), cid('"'), 99, cid('"'), cid(':'), cid('1'), cid(',')};
             CHECK(g1.scan(open_emoji, 7, 0) == -1);
-            CHECK(scan_call(g1, R"("\uD83D\uDE00)") == -1);
+            const std::string escaped = "\"\\uD83D\\uDE00";
+            CHECK(scan_call(g1, escaped) == -1);
             const int32_t q[] = {cid('"')};
             CHECK(g1.scan(q, 1, 0) == 0);
 
             Guard g2(epv);
             CHECK(g2.begin(R"({"kind":"json_object"})", nullptr, 0, err));
-            CHECK(scan_call(g2, R"({"\uD83D\uDE00":1,")") == -1);
+            CHECK(scan_call(g2, "{" + escaped + "\":1,\"") == -1);
             const int32_t lit_dup[] = {99, cid('"')};
             CHECK(g2.scan(lit_dup, 2, 0) == 1);   // 99 allowed (could extend), closing quote refused
         }
@@ -333,7 +342,8 @@ void guard_keys_cases(std::string& err) {
         // Top-level JSON string containing duplicate-key JSON text must pass cleanly.
         Guard gs(pv);
         CHECK(gs.begin(R"({"kind":"json_schema","schema":{"type":"string"}})", nullptr, 0, err));
-        CHECK(scan_call(gs, R"("{\"a\":1,\"a\":2}")") == -1);
+        const std::string quoted = R"("{\"a\":1,\"a\":2}")";
+        CHECK(scan_call(gs, quoted) == -1);
         CHECK(gs.scan(end_tok, 1, 0) == -1);
 
         // Top-level JSON array of objects: duplicate inside one item blocked, reuse across sibling items allowed.
