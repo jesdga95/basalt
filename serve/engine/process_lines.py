@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import threading
 import time
+from contextlib import contextmanager
 
 from serve.engine.console import LINES as CONSOLE_LINES
 from serve.engine.errors import EngineError, KvRoomRefused, split_err
@@ -12,6 +13,39 @@ from serve.prompt import ContextOverflow, kv_room_error
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT
 from serve.engine.progress import server_line
+
+
+@contextmanager
+def request_lines(local: threading.local, enabled: bool):
+    """Group the engine passes of one service request, including a thinking-budget continuation."""
+    if not enabled:
+        yield
+        return
+    prev = getattr(local, "request_passes", None)
+    local.request_passes = []
+    try:
+        yield
+    finally:
+        passes = local.request_passes     # None if a background slot drain took over
+        local.request_passes = prev
+        if passes:
+            print_request(passes)
+
+
+def print_request(passes: list) -> None:
+    d = passes[0]                            # later prompts include earlier generated tokens
+    read = sum(p.get("prompt_read", 0) for p in passes)
+    gen = sum(p["generated"] for p in passes)
+    prompt_ms = sum(p["prompt_ms"] for p in passes)
+    decode_ms = sum(p["decode_ms"] for p in passes)
+    try:
+        print("[server] request prompt %d cached %d output %d prompt_read %.0f ms total %.0f ms prefill %.1f tok/s "
+              "decode %.1f tok/s" % (d["prompt_tokens"], d.get("reused", 0), gen, prompt_ms,
+                                     prompt_ms + decode_ms,
+                                     1000.0 * read / prompt_ms if prompt_ms > 0 else 0.0,
+                                     1000.0 * gen / decode_ms if decode_ms > 0 else 0.0), flush=True)
+    except OSError:
+        pass
 
 
 def conversation_facts(line: str) -> dict:

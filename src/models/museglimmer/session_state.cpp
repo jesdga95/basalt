@@ -78,7 +78,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     const bool was_stale = stale_;
     stale_ = false;
     if (was_stale) draft_reset(pos);
-    else draft_rewind(pos);   // keep the live ring span that has not wrapped past `pos` (parked/swapped restore_cells already reset)
+    else if (ds_) note_rewind(*ds_, pos);   // restore_cells already reset a parked or swapped slot
     return {};
 }
 
@@ -246,6 +246,8 @@ void Session::kv_trim(int64_t positions) {
         split_sync();
         clear_graphs();
         draft_reset(0);   // the drafter's rings go with the fixed region
+    } else if (ds_ && positions < ds_->end) {
+        ds_->rewind(positions);
     }
     for (int c = 0; c < m_.cut().cards(); ++c) {
         const core::OnDevice on(m_.device_of(c));

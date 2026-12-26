@@ -76,7 +76,11 @@ int main() {
         Ring r(kCells);
         for (int64_t p = 0; p < 3 * kCells; p += 64) r.commit(p, 64);
         const int64_t end = r.ds.end;
+        r.ds.pending = 2;
+        r.ds.tree_ready = true;
+        r.ds.tree_offered = 2;
         r.rewind(end - 100);
+        check(!r.ds.pending && !r.ds.tree_ready && !r.ds.tree_offered, "a rewind drops the offer even when it keeps context");
         check(r.sound() && r.ds.from == end - kCells && r.ds.end == end - 100, "a rewind on a wrapped ring keeps what no later row wrote over");
         r.rewind(end - 700);
         check(r.sound() && r.ds.from == end - kCells, "a second rewind is bounded by the farthest row, not by the first rewind");

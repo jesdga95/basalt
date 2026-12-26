@@ -122,17 +122,23 @@ class ImageContract(unittest.TestCase):
             self.assertIs(header["required"], False)
             self.assertEqual(header["schema"], parameter["schema"])
 
-    def test_responses_and_token_counts_do_not_advertise_uuid_references(self):
-        added = {"ChatContentPart", "ImageUploadPart", "ImageReferencePart", "MessagesInputBlock",
-                 "MessagesImageUploadPart", "MessagesImageReferencePart"}
-        for root in ("ResponsesRequest", "CountTokensRequest"):
-            self.assertFalse(reachable(self.spec, root) & added)
-        self.assertNotIn("uuid", self.spec["components"]["schemas"]["ImagePart"]["properties"])
-        for path in ("/v1/responses", "/v1/messages/count_tokens"):
+    def test_responses_and_token_counts_share_the_image_contract(self):
+        for path, root in (("/v1/responses", "ResponsesRequest"),
+                           ("/v1/messages/count_tokens", "CountTokensRequest")):
+            self.assertTrue({"ImageUploadPart", "ImageReferencePart"} <= reachable(self.spec, root))
             operation = self.spec["paths"][path]["post"]
-            self.assertFalse(any(p["name"].lower() == HEADER.lower() for p in operation.get("parameters", [])))
-            for response in operation["responses"].values():
-                self.assertNotIn(HEADER, response.get("headers", {}))
+            self.assertIn(HEADER, operation["responses"]["200"]["headers"])
+            self.assertIn(HEADER, [p["name"] for p in operation["parameters"]])
+            for part in (UPLOAD, REFERENCE, {**REFERENCE, "uuid": ""}):
+                body = {"model": "mock", "messages": [{"role": "user", "content": [part]}]}
+                if root == "ResponsesRequest":
+                    body["input"] = [{"type": "message", **body.pop("messages")[0]}]
+                self.assertEqual(validator(self.spec, root).is_valid(body), bool(part["uuid"]))
+        for item in ({"role": "user", "content": [REFERENCE]},
+                     {"type": "function_call_output", "call_id": "a", "output": ["read", REFERENCE]},
+                     {"type": "custom_tool_call_output", "call_id": "b", "output": REFERENCE}):
+            validator(self.spec, "ResponsesRequest").validate({"model": "mock", "input": [item]})
+        self.assertNotIn("uuid", self.spec["components"]["schemas"]["ImagePart"]["properties"])
 
 
 class ImageContractOverHttp(unittest.TestCase):
@@ -183,3 +189,53 @@ class ImageContractOverHttp(unittest.TestCase):
                         self.assertEqual(self.seen[-1], initial)
                     else:
                         initial = self.seen[-1]
+
+    def _post(self, path, body, session=None):
+        headers = {"Content-Type": "application/json"}
+        if session:
+            headers[HEADER] = session
+        call = urllib.request.Request(self.base + path, json.dumps(body).encode(), headers)
+        with urllib.request.urlopen(call, timeout=10) as response:
+            return response.headers.get(HEADER), response.read()
+
+    def test_responses_replay_tool_screenshots_and_count_in_the_same_session(self):
+        part = {**UPLOAD, "type": "input_image"}
+        body = {"model": "mock", "input": [{"role": "user", "content": [part]}], "max_output_tokens": 16}
+        session, _ = self._post("/v1/responses", body)
+        self.assertTrue(session)
+        first = self.seen[-1][-1]["content"]
+        ref = {**REFERENCE, "type": "input_image"}
+        body["input"][0]["content"] = [ref]
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self._post("/v1/responses", body)
+        self.assertEqual(error.exception.code, 400)
+        self.assertIn(b"Cache miss", error.exception.read())
+        body["stream"] = True
+        echoed, data = self._post("/v1/responses", body, session)
+        self.assertEqual(echoed, session)
+        self.assertIn(b"response.completed", data)
+        self.assertEqual(self.seen[-1][-1]["content"], first)
+        for kind in ("function_call", "custom_tool_call"):
+            for output in (ref, [ref]):
+                body["input"] = [{"role": "user", "content": "read"},
+                                 {"type": kind, "name": "screen", "call_id": "c", "arguments": "{}", "input": ""},
+                                 {"type": kind + "_output", "call_id": "c", "output": output}]
+                self._post("/v1/responses", body, session)
+                self.assertEqual(self.seen[-1][-1]["content"], first)
+        counted = []
+        self.service.count_media_tokens = lambda *args: counted.append(args[0]) or 37
+        echoed, data = self._post("/v1/messages/count_tokens", request(ref), session)
+        self.assertEqual(echoed, session)
+        self.assertEqual(json.loads(data), {"input_tokens": 37})
+        self.assertEqual(counted[0][-1]["content"], first)
+        self.assertEqual(len(self.service.vision.calls), 1)
+
+    def test_responses_does_not_resolve_arbitrary_tool_json(self):
+        body = {"model": "mock", "input": [
+            {"role": "user", "content": "read"},
+            {"type": "function_call", "name": "screen", "call_id": "c", "arguments": json.dumps(UPLOAD)},
+            {"type": "function_call_output", "call_id": "c", "output": {"nested": UPLOAD}}],
+            "messages": request(UPLOAD)["messages"], "max_output_tokens": 16}
+        session, _ = self._post("/v1/responses", body)
+        self.assertIsNone(session)
+        self.assertEqual(self.service.vision.calls, [])
