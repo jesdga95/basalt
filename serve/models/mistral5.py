@@ -121,6 +121,8 @@ class Mistral5Template:
         while i < len(messages):
             m = messages[i]
             role = m.get("role")
+            if role == "system" and i and messages[i - 1].get("role") == "tool":
+                role = "user"       # the instruct tokenizer refuses one here, and the reply often loses its control tokens
             end = i + 1
             while role in ("user", "assistant") and end < len(messages) and messages[end].get("role") == role:
                 end += 1
