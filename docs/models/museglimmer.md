@@ -111,6 +111,18 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 quantized) and a tree window's kept path. A conversation on disk belongs to the cut that saved it: under another one its rings would lie
 in another order, so it is not used there and the prompt is read again.
 
+For late corrections to a long tool result, `--late-edit-checkpoint` (off by default) saves the last complete
+2,048-token chunk boundary before the turn when it is still in the sliding rings. The boundary must cover at least
+8,192 new tokens and lie at most 2,048 tokens behind the completed read. The extra save copies the window state
+and prefix IDs using spare checkpoint capacity. It adds no prompt stop. An edit can reuse it only when the
+whole saved prefix matches. The ordinary turn and root checkpoints have priority.
+
+This applies to single-slot text on one card with `--kv-resident host`, prompt caching enabled and no RAM or
+disk conversation tier. Automatic KV placement keeps the normal checkpoint schedule.
+A nonzero `--prompt-cache-every` takes precedence. At 2,048 that interval can stop the
+read up to four times and covers earlier edits, but skips boundaries within 1,024 tokens of the turn.
+For example, with a turn at position 66,558, the single late save can keep 65,536 and the interval ends at 63,488.
+
 ## Slots
 
 One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A
@@ -118,6 +130,12 @@ slot's caches, its logits and the drafter's rings come from the KV pool ([contin
 while it holds a conversation, beside one conversation of the whole `--max-context`, so an idle slot costs only a few
 small buffers; the batch windows' scratch is sized for N slots' rows. `--kv-pool N` and `--kv-pool full` hold a floor as
 for every pooled model, and a start whose `--max-context` or floor does not fit is refused with the numbers.
+
+With one slot, one card, `--kv-resident host --kv int8` and a RAM conversation cache, a restored conversation
+can keep its original global keys and values in the cache budget. On the next switch only new or rewritten
+positions need copying. The sliding-window state is still saved in full. If the retained buffers no longer
+fit, the server can drop them and save the full conversation as usual. `--kv-resident auto` always saves
+the full global KV, even when all global layers end up in host memory.
 
 The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
 log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
@@ -144,8 +162,9 @@ grammars keep the regular window.
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
 second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
-stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
-model keeps free beside its caches, so the tower holds no VRAM between requests. What staging its kernels leaves on the
+stream in two layers at a time. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
+For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
+beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
 are sized and cut as Meta's processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
@@ -159,6 +178,18 @@ room for at the context and the later cards the rest, so a model that nearly fit
 `--gpu-share` divides by the shares instead. The split's tokens and logits are bitwise those of one card, at every
 `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
 with fp16 cells), or two 16 GB cards for the pack.
+
+For one slot on two cards with NVFP4 weights and device-resident INT8 KV, a long linear verification window can
+split each global layer's attention between both cards. Each card computes one of the two KV groups. The first
+eligible window copies the missing history for the second group. Later windows send only new cells and queries
+and return the attention output. A rewind invalidates the affected part of the copy.
+
+The split keeps its layer placement and the full KV reservation. A second copy of one group costs 288 bytes
+per position per shared layer. Only layers whose copies fit in spare memory use both cards. The rest run on the
+card that owns the layer. This applies from position 65,536 for 5–16 rows and 262,144 for 2–4 rows.
+Copying a full prefix needs at least 512 reply tokens left in the request budget. With half the prefix
+already present, 256 suffice. A current copy or one behind by at most 16 positions stays usable even
+at the end of a reply. Rewinding discards the copy from the first rewritten position onward.
 
 ## Chat
 

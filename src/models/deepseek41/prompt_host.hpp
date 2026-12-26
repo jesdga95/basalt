@@ -40,9 +40,24 @@ public:
     uint8_t* ring = nullptr;            ///< [ring_pieces][slot], pinned
     int ring_pieces = 0;
     uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
-    int share_rows = 0;                 ///< capacity of the CPU expert buffers
+    int share_rows = 0;                 ///< capacity in distinct inputs and in output pairs
     float* hrows = nullptr;             ///< [share_rows][n_embd] distinct inputs, then CPU outputs, pinned and mapped
     uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized inputs
+    struct GpuDeviceRates {
+        int device = -1;
+        double link0 = 0.0;
+        double rows0 = 0.0;
+    };
+    struct CpuFormatRates {
+        uint32_t fmt_key = 0;           ///< ((uint32_t) gu_type << 16) | ((uint32_t) d_type & 0xffffu)
+        int active_workers = 0;         ///< ExpertPool::active_workers() when calibrated
+        bool valid = false;
+        double batch_base_s = 0.0;      ///< calibrated fixed seconds per ExpertJobMulti batch (<= MAXT)
+        double batch_row_s = 0.0;       ///< calibrated incremental seconds per row within a batch
+        double quant_tok_s = 0.0;       ///< calibrated parallel activation quantize seconds per token
+    };
+    std::vector<GpuDeviceRates> gpu_rates;  ///< per-device link/SM rates cached once per model instance
+    std::vector<CpuFormatRates> cpu_rates;  ///< CPU prefill rates cached once per model instance (format + workers)
     std::vector<float> embed;           ///< [kEmbedRows][n_embd]
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
     std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][kMaxChunk * n_cols][row_bytes]

@@ -1,5 +1,6 @@
 """--dfly --into: a synthetic safetensors drafter joins a synthetic hy4flash pack; the record, the offsets, roll-back."""
 import json
+import math
 import random
 import struct
 import sys
@@ -75,6 +76,93 @@ class DflyAttachTest(unittest.TestCase):
         write_safetensors(self.st, self.names)
         rec = dfly_attach.dfly_record(self.st, {"text_config": {}, **CONFIG["text_config"]})
         self.assertEqual((rec["layers"], rec["mask_token_id"], rec["target_index_layers"]), (2, 7, [3, 5]))
+
+    def test_hf_dir_leaves_the_original_dfly2_to_the_packs_own_config(self):
+        write_safetensors(self.st, self.names)
+        args = self.args(hf_dir=str(self.t))
+        for fields in ({"dfly_mtp_fusion": "fuse012"}, {"dfly_enable_logit_correction": True, "dfly_has_own_lm_head": False}):
+            (self.t / "config.json").write_text(json.dumps({**CONFIG["text_config"], **fields}))
+            with self.subTest(fields=fields), self.assertRaisesRegex(SystemExit, "shared-head|disagree"):
+                dfly_attach.add_dfly(args)
+        self.assertFalse((self.t / "undo").exists())
+        (self.t / "config.json").write_text(json.dumps(CONFIG))
+        dfly_attach.add_dfly(args, convert.source_record)
+        meta = json.loads(ModelFile(str(self.pack)).read("meta"))
+        self.assertEqual(meta["dfly2"], dfly_attach.dfly_record(self.st, CONFIG))
+        self.assertEqual([s["path"] for s in meta["sources"]], [self.st.name])
+
+    def test_incomplete_dfly21_is_refused_before_reading_the_shard(self):
+        for fields in ({"dfly_mtp_fusion": "fuse012"}, {"dfly_enable_logit_correction": True}):
+            with self.subTest(fields=fields), self.assertRaisesRegex(SystemExit, "DFly2.1.*without --dfly"):
+                dfly_attach.dfly_record(self.st, {**CONFIG["text_config"], **fields})
+
+    def test_dfly21_record(self):
+        layers = [25, 29, 33, 37, 41]
+        cfg = dict(text_config={"hidden_size": 3072, "vocab_size": 120832}, dfly_num_hidden_layers=5,
+                   dfly_target_index_layer=layers, dfly_target_kv_layers=layers, dfly_mask_token_id=120009,
+                   dfly_mtp_fusion="fuse012", dfly_enable_hidden_correction=False, dfly_enable_logit_correction=True,
+                   dfly_sample_from_anchor=True, dfly_confidence_head_with_lc=True, dfly_has_own_lm_head=False,
+                   dfly_block_size=8, dfly_logit_correction_num_slots=7, dfly_logit_correction_rank=128,
+                   dfly_logit_correction_intermediate_size=3072, dfly_attn_causal=True, dfly_enable_ihc=False)
+        shapes = {"mtp_fusion.gate1": [3072], "mtp_fusion.gate2": [3072], "logit_correction.slot_scale": [7],
+                  "logit_correction.down_proj.weight": [128, 3072], "logit_correction.out_proj.weight": [120832, 128],
+                  "confidence_head.proj.weight": [1, 3200]}
+        # Only the header is read. Leave the projection data sparse.
+        def write():
+            header = {}
+            offset = 0
+            for key in sorted(dfly_attach.wanted(5, logit=True)):
+                shape = shapes.get(key, [1])
+                end = offset + math.prod(shape) * 2
+                header[dfly_attach.PREFIX + key] = dict(dtype="BF16", shape=shape, data_offsets=[offset, end])
+                offset = end
+            data = json.dumps(header).encode()
+            with self.st.open("wb") as f:
+                f.write(struct.pack("<Q", len(data)) + data)
+                f.truncate(f.tell() + offset)
+
+        write()
+        rec = dfly_attach.dfly_record(self.st, cfg)
+        self.assertEqual((rec["logit_correction_rank"], rec["vocab_size"], len(rec["tensors"])), (128, 120832, 91))
+        # The INT4 target's original drafter has a separate head. An explicit matching
+        # BF16 config lets the replacement use the target head without rewriting hf_config.
+        target = dict(cfg, dfly_has_own_lm_head=True, dfly_lm_head_provenance={"mode": "fp8"})
+        self.pack = self.t / "int4.basalt"
+        writer = ModelWriter(str(self.pack))
+        writer.add_bytes("meta", json.dumps({"arch": "hy4flash", "hf_config": target}).encode())
+        writer.close()
+        with self.assertRaisesRegex(SystemExit, "dfly_has_own_lm_head"):
+            dfly_attach.add_dfly(self.args())
+        path = self.t / "config.json"
+        args = self.args(hf_dir=str(self.t))
+        for key, value in (("dfly_target_kv_layers", [1, 2, 3, 4, 5]), ("dfly_mask_token_id", 0),
+                           ("vocab_size", 42), ("dfly_has_own_lm_head", True)):
+            path.write_text(json.dumps({**cfg, key: value}))
+            with self.assertRaisesRegex(SystemExit, "disagree|shared-head"):
+                dfly_attach.add_dfly(args)
+        self.assertFalse((self.t / "undo").exists())
+        path.write_text(json.dumps(cfg))
+        dfly_attach.add_dfly(args, convert.source_record)
+        meta = json.loads(ModelFile(str(self.pack)).read("meta"))
+        self.assertEqual(meta["hf_config"], target)
+        self.assertEqual(meta["dfly2"], rec)
+        self.assertEqual([s["path"] for s in meta["sources"]], ["dfly/config.json", self.st.name])
+        fallback = dict(cfg, dfly_use_mtp_fuse012=True)
+        for key in ("dfly_mtp_fusion", "dfly_enable_hidden_correction", "dfly_confidence_head_with_lc"):
+            del fallback[key]
+        self.assertEqual(dfly_attach.dfly_record(self.st, fallback), rec)
+        self.assertNotIn("dfly_mtp_fusion", fallback)
+        for key, value in (("dfly_sample_from_anchor", False), ("dfly_logit_correction_num_slots", 6),
+                           ("dfly_confidence_head_with_lc", False), ("dfly_enable_hidden_correction", True),
+                           ("dfly_enable_logit_correction", 1), ("dfly_logit_correction_rank", 128.0)):
+            with self.assertRaisesRegex(SystemExit, key):
+                dfly_attach.dfly_record(self.st, {**cfg, key: value})
+        shapes["confidence_head.proj.weight"] = [1, 3072]
+        write()
+        with self.assertRaisesRegex(SystemExit, "confidence_head"):
+            dfly_attach.dfly_record(self.st, cfg)
+        with self.assertRaisesRegex(SystemExit, "confidence_head"):
+            dfly_attach.dfly_record(self.st, fallback)
 
     def test_a_missing_tensor_a_wrong_dtype_and_a_second_drafter_are_refused(self):
         write_safetensors(self.st, self.names[:-1])

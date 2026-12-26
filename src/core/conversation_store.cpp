@@ -53,9 +53,13 @@ ConversationStore::~ConversationStore() {
 bool ConversationStore::another_writes_locked() {
     if (writer_lock_.handle != -1) return false;
     basalt::platform::FileLock probe;
-    if (!basalt::platform::try_lock_file(dir_ + "/" + kWriterName, probe)) return true;
-    basalt::platform::unlock_file(probe);
-    return false;
+    if (basalt::platform::try_lock_file(dir_ + "/" + kWriterName, probe)) {
+        basalt::platform::unlock_file(probe);
+        return false;
+    }
+    // Only contention says another process writes: a lock file that cannot be opened (a missing .shared, a
+    // directory in its place) is a permanent failure, not a writer - gc proceeds instead of skipping forever.
+    return basalt::platform::lock_failed_on_contention();
 }
 
 bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error) {
@@ -67,12 +71,27 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
     dir_ = dir;
     identity_ = identity;
     budget_ = budget;
-    basalt::platform::make_dirs(dir_ + "/" + kShared);
+    if (!basalt::platform::make_dirs(dir_ + "/" + kShared)) {
+        error = "conversation store: cannot create " + dir_ + "/" + kShared;
+        return false;
+    }
+    DirLock dl(*this);   // before mu_: no conversation is placed while the directory is listed
+    if (!dl.held()) {    // another process owns the directory: a failed open deletes and indexes nothing
+        error = "conversation store: cannot lock " + dir_ + "/" + kLockName;
+        return false;
+    }
+    auto reset_index = [&] {   // a failed open leaves no partial index: a retry on this object starts clean
+        entries_.clear();
+        parts_.clear();
+        queue_.clear();
+        queue_bytes_ = 0;
+        writing_bytes_ = 0;
+    };
     std::lock_guard<std::mutex> lk(mu_);
-    DirLock dl(*this);   // no conversation is placed while the directory is listed: each one listed has its files listed
     std::vector<basalt::platform::DirFile> files;
     if (!basalt::platform::list_files(dir_, files)) {
         error = "conversation store: cannot list " + dir;
+        reset_index();
         return false;
     }
     std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.mtime < b.mtime; });
@@ -98,6 +117,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
         auto e = index_file(f, why, stopped);
         if (stopped) {   // no read buffer: the files stay, for an open that has one
             error = "conversation store: cannot index " + dir + " (" + why + ")";
+            reset_index();
             return false;
         }
         if (!e) {   // fail closed: a file of this identity that does not check out is removed
@@ -183,7 +203,9 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
                             return true; }};
             uint64_t read = 0;
             size_t bad = 0;
-            const Read end = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, read_bufs_);
+            // not read_bufs_: a load on another thread may be using them
+            std::vector<std::unique_ptr<ConversationStoreBuffer>> bufs;
+            const Read end = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, bufs);
             if (end == Read::kStopped) {
                 stopped = true;
                 return nullptr;
@@ -450,6 +472,7 @@ void ConversationStore::gc_locked(int64_t min_age) {
     // the references are every process's: what the directory holds is indexed first, under the lock that keeps
     // another process from placing or removing files meanwhile
     DirLock dl(*this);
+    if (!dl.held()) return;   // unguarded removal is worse than a skipped pass
     refresh_locked();
     if (another_writes_locked()) return;   // the files it takes up again are not told apart: that process's next pass
     const int64_t now = basalt::platform::file_time_now();
@@ -469,6 +492,7 @@ void ConversationStore::evict_locked(uint64_t need) {
     if (need > budget_) return;
     if (counted_bytes_locked() <= budget_ - need) return;
     DirLock dl(*this);
+    if (!dl.held()) return;
     unlink_unread_locked();   // what nobody uses goes first
     gc_locked(0);
     // what of it has to wait for another process's write is not for an eviction to make up
@@ -497,8 +521,9 @@ void ConversationStore::evict_locked(uint64_t need) {
 ConversationStore::Cleared ConversationStore::clear() {
     Cleared out;
     if (!open_) return out;
-    std::lock_guard<std::mutex> lk(mu_);
     DirLock dl(*this);
+    if (!dl.held()) return out;   // nothing is dropped without the directory's lock
+    std::lock_guard<std::mutex> lk(mu_);
     const uint64_t before = counted_bytes_locked();
     for (size_t i = entries_.size(); i-- > 0;) {
         if (!entries_[i]->mine) continue;

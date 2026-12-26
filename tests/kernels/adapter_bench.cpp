@@ -87,7 +87,7 @@ int main() {
     for (int r : rows) std::printf("   %8d rows", r);
     std::printf("\n");
     for (const Shape& sh : shapes)
-        for (int rank : {1, 2, 8, 16, 64, 128}) {
+        for (int rank : {1, 2, 8, 16, 17, 64, 96, 128}) {
             if (sh.residual != (rank == 1)) continue;
             std::vector<ka::Factors> t(kSets * ka::kMaxDests);
             size_t at = 0;

@@ -28,6 +28,14 @@ inline bool lag_turn_checkpoint(int64_t to, int64_t turn, int64_t last, int64_t 
     return to == turn && turn > 0 && turn < last && last - turn <= lag;
 }
 
+/// Save behind a completed read only while the model still holds that state. Staying on the
+/// absolute chunk grid lets a shortened edit use the same prompt arithmetic as a fresh read.
+inline int64_t late_edit_boundary(int64_t from, int64_t at, int64_t turn, int64_t chunk, int64_t lag) {
+    if (chunk <= 0 || lag <= 0 || from < 0 || turn <= from || at < turn) return -1;
+    const int64_t pos = (turn - 1) / chunk * chunk;
+    return pos - from >= 8192 && at - pos <= lag ? pos : -1;
+}
+
 /// Forced rows stop exactly at the turn checkpoint, then go on up to the last prompt token.
 inline int folded_prompt_rows(int64_t pos, int64_t pending, int64_t checkpoint, int width) {
     if (checkpoint > pos) pending = std::min(pending, checkpoint - pos);
@@ -348,7 +356,8 @@ void mark_turn_anchor(std::vector<Checkpoint>& checks, int64_t to) {
 /// admission waits for its copy.
 template <class Checkpoint, class IdsEqual>
 void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live, IdsEqual ids_equal,
-                             std::vector<Checkpoint>& out, int64_t media_a = -1, int64_t media_b = -1) {
+                             std::vector<Checkpoint>& out, int64_t media_a = -1, int64_t media_b = -1,
+                             size_t slot_limit = basalt::program::conv_cache::kSlotCheckpoints) {
     std::vector<size_t> on, strides;   // the checkpoints on live's path, the strides apart
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
@@ -361,7 +370,7 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
     std::stable_sort(strides.begin(), strides.end(), shorter);
     // the root and the longest ones; with an anchor past the root, one more
     const bool anchored = !on.empty() && std::any_of(on.begin() + 1, on.end(), [&](size_t i) { return checks[i].anchor; });
-    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (anchored ? 1 : 0);
+    const size_t most = std::max<size_t>(slot_limit, 1) + (anchored ? 1 : 0);
     std::vector<size_t> keep;
     if (!on.empty()) {
         keep.push_back(on.front());

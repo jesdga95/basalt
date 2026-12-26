@@ -275,7 +275,7 @@ queue and in free RAM above the guard. The writer releases that RAM after the wr
 Qwen4-35B-A3B tokens with int8 KV take about 12 GiB. A queue of 16384 MiB can hold one such snapshot if enough
 RAM and disk space are available. The limit reserves no memory.
 
-Zero disables queueing. A supported session can still write directly under memory pressure as described below.
+Zero disables queueing; a supported session still writes directly over the queue cap unless `image` mode is forced ([configuration](configuration/index.md#conversation-cache)).
 To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
 Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit, or whose image is more than the RAM tier's whole
@@ -327,7 +327,8 @@ With several configured models the hold covers the router, and wake returns to t
 ### One model: `POST /sleep` and `POST /wake` with `{"model": NAME}`
 
 Naming a model sleeps or wakes that model alone, as `--idle-sleep` does it: its VRAM is freed, its process, RAM and
-conversations stay, and its next request wakes it. There is no hold: the other models keep serving, and inference,
+conversations stay, and its next request wakes it. An adapter entry shares its base model's engine: sleeping either sleeps
+both. There is no hold: the other models keep serving, and inference,
 swaps and `/load` go on as usual. Every replica of a pooled model sleeps or wakes. The router runs it between that
 model's requests, never during a swap, an unload, a load or another sleep. The answers are those above: `200` with
 `asleep` or `awake`, `409 busy` while the model has a request running or queued (or another model is swapping or
@@ -435,6 +436,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
 identical embeddings. All of them read the projector in place from the model file's `vision/mmproj` section. The text can still
 differ between modes: the sidecar's VRAM cost shrinks the expert cache, and which experts run on the GPU or the CPU shifts the
 last bits of the logits, so a greedy answer can fork after some tokens (`dynamic` does the same with a different cache size).
+The Qwen models read a picture's transparent pixels over white.
 
 | Mode | Encoder runs | VRAM cost | Fresh-image latency |
 | --- | --- | --- | --- |
@@ -457,8 +459,8 @@ images a request may name: [image sources](configuration/image-sources.md). An i
 
 ## Video
 
-With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 30B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and Mistral 5 Nano do not). A user message names a video as it names an image, from
-the same [sources](configuration/image-sources.md):
+With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 30B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and Mistral 5 Nano do not). A user message or a tool result names a video as it names an
+image, from the same [sources](configuration/image-sources.md):
 
 | API | Part |
 | --- | --- |

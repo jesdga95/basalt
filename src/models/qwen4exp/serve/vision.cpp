@@ -467,8 +467,10 @@ bool Session::reads_patches() const { return e_.o.vision_in_engine; }
 Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
     if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     basalt::vision::Image img;
+    std::vector<uint8_t> alpha;
     std::string err;
-    if (!basalt::vision::decode_image(data, bytes, img, err)) return {Status::Error, err};
+    if (!basalt::vision::decode_image(data, bytes, img, err, basalt::vision::kMaxImagePixels, &alpha)) return {Status::Error, err};
+    basalt::vision::over_white(img, alpha);
     const basalt::vision::Geometry geo = image_geometry(vision_geometry(), e_.vis_max_tokens);
     const basalt::vision::Size sz = basalt::vision::fit_size(img.w, img.h, geo);
     std::vector<float> planar, patches;

@@ -11,8 +11,8 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
-#include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
@@ -60,6 +60,16 @@ int lookup_limit(const Pools& pools, int64_t pos) {
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
+// Copying a full prefix does not pay for a short reply. Scale the minimum reply budget
+// by the fraction still missing. A warm mirror can catch up a narrow window even at the tail.
+inline bool share_head_window(int rows, int64_t pos, int64_t mirrored, int64_t remaining) {
+    if (rows < 2 || rows > kRows || pos < (rows <= 4 ? 262144 : 65536)) return false;
+    const int64_t missing = pos - mirrored;   // mirrored was clipped to the first write
+    constexpr int64_t cold = 512;
+    if (missing <= kRows || remaining >= cold) return true;
+    return remaining > 0 && missing * cold <= pos * remaining;
+}
+
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
 // the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
@@ -92,7 +102,27 @@ struct LayerWeights {
     const float *in_gate_up = nullptr, *in_down = nullptr;
 };
 
-inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
+// The dense STQ-Trellis kernels are a shared library (basalt::kernels); these declarations keep the model's
+// call sites unqualified.
+using basalt::kernels::StqDenseMat;
+using basalt::kernels::StqDecodeScratch;
+using basalt::kernels::StqPromptScratch;
+using basalt::kernels::stq_decode_scratch_bytes;
+using basalt::kernels::stq_decode_scratch_init;
+using basalt::kernels::stq_dense_gemm;
+using basalt::kernels::stq_dense_gemm_prepped;
+using basalt::kernels::stq_dense_mlp;
+using basalt::kernels::stq_dense_prepare_device;
+using basalt::kernels::stq_dense_swiglu;
+using basalt::kernels::stq_prompt_gemm;
+using basalt::kernels::stq_prompt_norm_mlp;
+using basalt::kernels::stq_prompt_scratch_bytes;
+using basalt::kernels::stq_prompt_scratch_init;
+using basalt::kernels::stq_rms_norm_f32;
+
+inline StqDenseMat dense_of(const StqMat& m) {
+    return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n, m.window};
+}
 
 /// One device slab holds a layer's five NVFP4 projection matrices at 4 KiB offsets, avoiding per-matrix 2 MiB rounding.
 struct LayerSlab {
@@ -101,6 +131,8 @@ struct LayerSlab {
 
 LayerSlab make_layer_slab(const Geometry& g);
 bool layer_nvfp4_packable(const Pack& pack, int l);
+/// Whether a layer's gate, up and down are not all STQ or all NVFP4: an adapted MLP runs them as one format's products.
+bool mlp_formats_mixed(const Pack& pack);
 /// Each layer's device weight bytes after slab packing, shared by single-card planning and split accounting.
 std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack);
 /// Total device weight bytes for a single-card load before any host embedding mapping.
@@ -122,17 +154,45 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
                                                  bool vram_known, std::optional<uint64_t> host_pinnable);
 
+/// The other weights are in place. Would moving just token_embd to host recover a conversation that no longer fits?
+bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram);
+
 SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
                                                uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
                                                uint64_t adapter_bytes = 0);
 
+/// plan_single_card_placement for `--kv-resident auto`: every cell in VRAM, less what the check after it counts past that.
+SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
+                                        bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes);
+/// One conversation's device caches and fixed region at `context` positions.
+uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm = false);
+/// Whether an optional second staging buffer (counted in `need`) leaves room for the rest of the requested KV pool.
+bool staging_fits(uint64_t need, uint64_t free_b, const core::KvFloorPlan& plan, int64_t floor);
+int global_layers(const Geometry& g);
+/// Whether the prompt path's staging planes hold two decode staging slots at `context` positions.
+bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv);
+
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
-/// Selects how many global layers stay in VRAM under `--kv-resident auto` using the exact `kv_floor_shape` helper,
-/// then recomputes `floor_shape`/`floor_shapes`/`floor_extra` for the chosen mixed layout.
+/// What a start allocates after `--kv-resident auto` has measured the free memory and decided, and no plan counts: the
+/// prompt path's cuBLAS handle, kernel modules, stream resources (about 120 MiB seen). attach() cannot spill any more, so
+/// auto leaves this free.
+inline constexpr uint64_t kAutoUncounted = 192ull << 20;
+
+/// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
+/// `free_b`, the card's free bytes beside its weights (no CUDA calls; CPU-testable). As there, several slots share the
+/// pool: one conversation of the whole context must fit (its window graphs counted), and the KV floor asked for.
+/// `dev`: the floor shape with every cell in VRAM; `workspace`, `reserve`, `conv`: SingleCardPlacement's for that layout.
+bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t workspace, uint64_t reserve, uint64_t conv,
+                    uint64_t free_b);
+
+/// Holds the KV floor (--kv-pool) beside one conversation of `one_conv` bytes, then selects how many global layers stay in
+/// VRAM once `--kv-resident auto` spills (device_kv_fits is false), with the exact `kv_floor_shape` helper, and recomputes
+/// `floor_shape`/`floor_shapes`/`floor_extra` for the chosen mixed layout. `err`: why the start refuses, for plan() and for
+/// --gpu-plan alike; empty: it does not. `spare`: least_spare, part of `one_conv`.
 int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_drafter, int verify_rows,
-                           uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, int64_t kv_floor,
+                           uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, uint64_t spare, int64_t kv_floor,
                            bool kv_host_vmm, bool kv_host_vmm_auto, std::vector<uint8_t>& host_vmm_layer,
                            core::KvFloorShape& floor_shape, std::vector<core::KvFloorShape>& floor_shapes,
                            uint64_t& floor_extra, std::string& err);
@@ -299,6 +359,21 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+/// A cell of a window layer (`window`) or a global one under --kv `kv`.
+inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
+/// The prompt path's two prefetch planes (prompt.cpp's kv_k_ and kv_v_): the keys and the values of one spilled global layer
+/// over `cells` positions. It makes them only while they leave kPrefetchKeep (or the card's spare, if larger) free, and
+/// otherwise reads the host cells directly, which is slower.
+inline constexpr uint64_t kPrefetchKeep = 256ull << 20;
+inline uint64_t prefetch_bytes(const Geometry& g, KvType kv, int64_t cells) { return 2 * cell_bytes(g, kv, false) * (uint64_t) cells; }
+/// What that takes free beside the card's spare: the planes, and as much of kPrefetchKeep as `spare` does not already hold.
+inline uint64_t prefetch_room(const Geometry& g, KvType kv, int64_t cells, uint64_t spare) {
+    return prefetch_bytes(g, kv, cells) + (spare < kPrefetchKeep ? kPrefetchKeep - spare : 0);
+}
+/// The least the card's spare is once `asked` bytes are to stay free, known before an image encoder is staged: its kernels take
+/// at most half of them (plan() holds them to it), and `room` (vision_room) comes on top. plan() and --gpu-plan size the
+/// layers they keep with it, so that both keep the same ones.
+inline uint64_t least_spare(uint64_t asked, bool vision, uint64_t room) { return asked - (vision ? asked / 2 : 0) + room; }
 /// Minimum per-plane PromptPath staging bytes to alias 2-slot host-VMM ping-pong (bumps `int8` from 512 to 544 B/token).
 inline size_t host_vmm_alias_bytes(const Geometry& g, int64_t context, KvType kv) {
     if (kv != KvType::I8 || context <= 0) return 0;

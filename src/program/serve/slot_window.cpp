@@ -23,6 +23,27 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
+    if (sl.gate) {   // a quality gate's forced rows: the gate's tokens at the slot's position, scored as they are fed
+        const int64_t remaining = sl.gate->end() - sl.p;
+        w.reading = true;
+        w.from_sfx = false;
+        w.from_grammar = false;
+        w.n_neural = 0;
+        w.match = 0;
+        w.T = (int) std::min<int64_t>({(int64_t) sl.gate_t, remaining, (int64_t) s.max_window(),
+                                       (int64_t) (slot_context(b) - sl.p)});
+        if (w.T < 1) w.T = 1;
+        w.win.assign((size_t) w.T, 0);
+        w.out.assign((size_t) w.T, -1);
+        for (int i = 0; i < w.T; ++i) w.win[(size_t) i] = sl.gate->token(sl.p + i);
+        w.history.clear();
+        w.d = {};
+        w.d.tokens = w.win.data();
+        w.d.n_tokens = w.T;
+        w.d.pos = sl.p;
+        w.d.next_token = &w.out[(size_t) w.T - 1];
+        return;
+    }
     w.headless = w.reading && s.prompt_fold_headless();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
         const int fold_rows = s.prompt_fold_rows() > 0 ? s.prompt_fold_rows() : s.max_window();
@@ -54,19 +75,29 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
+    const bool sampled = sampled_copies(b);
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         const bool constrained = sl.guard && sl.guard->on();
-        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(), available, greedy, constrained);
+        const int widest = s.max_lookup_window();
+        // sampled or constrained: as wide as this request's own copies have earned, as in the solo loop
+        int copy_cap = 0, series_cap = 0;
+        if ((!greedy || constrained) && widest > most && available > most) {
+            int32_t next = 0;
+            if (sl.sfx->propose(1, &next) > 0) copy_cap = sl.wide_copy.cap(s.max_window(), widest, sl.sfx->last_match());
+            series_cap = sl.wide_copy.series_cap(s.max_window(), widest);
+        }
+        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, greedy, constrained, copy_cap);
+        const int series_rows = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, greedy, constrained, series_cap);
         const int extra = lone_round && greedy && !constrained
             ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
-        const int rows = extra > lookup && extra <= available ? extra : lookup;
-        if ((size_t) rows > sl.sbuf.size()) sl.sbuf.resize((size_t) rows);
+        const int rows = extra > series_rows && extra <= available ? extra : series_rows;
+        if ((size_t) std::max(rows, lookup) > sl.sbuf.size()) sl.sbuf.resize((size_t) std::max(rows, lookup));
         const bool fields = lone_round && !w.confident && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty();
         int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr, fields) : 0;
         // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
-        if (rows > lookup && series + 1 != rows) series = 0;
+        if (rows > series_rows && series + 1 != rows) series = 0;
         if (series > 0) {
             w.T = series + 1;
             w.from_sfx = true;
@@ -75,8 +106,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             w.match = sl.sfx->last_match();
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
             if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-                const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
-                                                               : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
+                const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree
+                    ? bpolicy->choose(w.T, k, w.match, sampled)
+                    : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match, sampled);
                 if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
                     w.T = std::min(pk.t, lookup);
                     w.from_sfx = true;
@@ -93,13 +125,15 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
         const int n_in = T - 1;
-        const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
+        // a copy wider than the drafter's window keeps its own rows: every token the grammar takes stays in it
+        const int width = w.from_sfx && T > s.max_window() ? std::min(T, s.max_lookup_window()) : most;
+        const int cap = (int) std::min<int64_t>((int64_t) (width - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
         const bool allow_extend = w.from_sfx || sp.greedy || sp.temperature <= 0.0f;
         int max_extend_kept = 0;
         if (allow_extend) {
             double joint = 1.0;
             for (; max_extend_kept < n_in; ++max_extend_kept) {
-                joint *= w.from_sfx ? bpolicy->lookup_rate(w.match) : bpolicy->chance_rate(w.chance[max_extend_kept]);
+                joint *= w.from_sfx ? bpolicy->lookup_rate(w.match, sampled) : bpolicy->chance_rate(w.chance[max_extend_kept]);
                 if (joint < 0.60) break;
             }
         }
@@ -118,6 +152,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.d.tokens = w.win.data();
     w.d.n_tokens = T;
     w.d.pos = sl.p;
+    w.d.output_remaining = sl.max_new - sl.produced;
     (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
     w.tree_acc = -1;
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
@@ -158,6 +193,38 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
 
 // The window's accepted drafts, grammar, logprobs and tokens; the rows it keeps (w.kept); whether drafts follow (w.want).
 bool Runtime::slot_window_accept(int b, SlotWin& w) {
+    {
+        BSlot& sl = bs[(size_t) b];
+        if (sl.gate) {   // every fed row stays; scored rows go to the gate before the position moves
+            basalt::model::ModelSession& s = slot_session(b);
+            const int T = w.T;
+            if (sl.gate_score) {
+                std::vector<float> lg((size_t) n_vocab);
+                for (int t = 0; t < T; ++t) {
+                    if (const basalt::model::Result r = s.copy_logits(t, lg.data()); !r.ok()) {
+                        std::printf("ERR %s\n", r.message.c_str());
+                        return false;
+                    }
+                    std::string gerr;
+                    if (!sl.gate->score(sl.p + t, std::vector<float>(lg), gerr)) {
+                        std::printf("ERR %s\n", gerr.c_str());
+                        return false;
+                    }
+                }
+            }
+            sl.ids.insert(sl.ids.end(), w.win.begin(), w.win.end());
+            sl.p += T;
+            sl.produced += T;
+            sl.x = sl.p < sl.gate->end() ? sl.gate->token(sl.p) : w.win.back();
+            w.kept = T;
+            w.a = 0;
+            w.line.clear();
+            w.fin = nullptr;
+            w.want = 0;
+            w.drafting = false;
+            return true;
+        }
+    }
     if (w.reading) {   // every row stays; the slot's next token is the prompt's next one
         BSlot& sl = bs[(size_t) b];
         const int T = w.T;
@@ -328,7 +395,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         // a request whose grammar is on never skips: refine_drafts may prune every lookup proposal, and the launch is
         // what leaves the neural drafts behind them
         const bool grammar_window = sl.guard != nullptr && sl.guard->on();
-        if (sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window)) {
+        if (sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m, sampled_copies(b)) >= 0.90, grammar_window)) {
             w.want = 0;
             w.sfx_skip = m;
             w.sfx_skip_k = k;
@@ -367,6 +434,18 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     const int T = w.T, a = w.a;
     const char* fin = w.fin;
     if (w.reading) {   // the prompt read: its turn checkpoint, as the solo request takes it
+        if (sl.gate && (sl.p >= sl.gate->end() || sl.p >= slot_context(b))) {   // the gate's stream is fed whole, or the slot's context ends it as a solo gate's does: flush its rows and end the slot
+            std::string gerr;
+            const bool ok = sl.gate->finish(gerr);
+            sl.gate.reset();
+            if (!ok) {
+                std::printf("ERR %s\n", gerr.c_str());
+                return false;
+            }
+            sl.gap_armed = false;
+            end_slot(b, "length");
+            return true;
+        }
         auto& first = sl.first_token_timing;
         if (first && !first->emitted) {
             if (w.round0 >= first->last) first->mark(FirstTokenTiming::Other, w.round0);
@@ -442,7 +521,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                 int tail_match = 0;
                 const int ext = sl.sfx->propose_after(sl.dr, (size_t) sl.n_dr, max_n - sl.n_dr, sl.dr + sl.n_dr, &tail_match);
                 if (ext > 0 && tail_match >= 6) {
-                    const float q = (float) bpolicy->lookup_rate(tail_match);
+                    const float q = (float) bpolicy->lookup_rate(tail_match, sampled_copies(b));
                     for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = q;
                     sl.n_dr += ext;
                 }
@@ -455,13 +534,16 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
     if (fin == nullptr) {
+        if (const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+            !(sp.greedy || sp.temperature <= 0.0f) || (sl.guard && sl.guard->on()))
+            sl.wide_copy.observe(s.max_window(), s.max_lookup_window(), w.from_sfx, w.match, T, a);
         if (w.solo || !w.drafting) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
-                if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
+                if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms, sampled_copies(b));
                 else bpolicy->observe_window(w.chance, T, a, ms);
             } else {
-                bpolicy->observe_cost(T, ms);
+                if (T <= basalt::spec::DraftPolicy::kMaxT) bpolicy->observe_cost(T, ms);   // a longer series says nothing about its cost
                 if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
             }
         } else if (!w.from_sfx) {
@@ -494,6 +576,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
 
 void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
+    if (sl.gate) sl.gate.reset();   // a gate stream that did not finish whole (cancelled): its scored rows are already written
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
     // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
@@ -517,6 +600,9 @@ void Runtime::end_slot(int b, const char* fin) {
                           (double) (adapt.in_bytes - timing.adapt0.in_bytes) / 1048576.0,
                           (double) (adapt.out_bytes - timing.adapt0.out_bytes) / 1048576.0);
     }
+    if (sl.decode_timing && sl.decode_timing->kv_parks)
+        basalt::log::info("basalt decode timing", "slot %d: KV pool parks %d, %.1f ms of %.1f ms elapsed",
+                          b, sl.decode_timing->kv_parks, sl.decode_timing->kv_park_ms, ms);
     if (!sl.sum_prompt.empty()) {   // the request's summary, as a solo request prints it
         if (sl.first_token_timing && sl.first_token_timing->emitted)
             basalt::log::info("basalt serve", "%s", sl.first_token_timing->line().c_str());
