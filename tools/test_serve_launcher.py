@@ -30,12 +30,16 @@ class ServeLauncher(unittest.TestCase):
         self.tmp.cleanup()
 
     def served(self, *args: str) -> list[str]:
-        r = subprocess.run([str(ENGINE), "serve", *args, "--python", str(self.stub)], capture_output=True, text=True, cwd=self.dir)
+        # --mock-engine: the checks `basalt serve` runs first then leave out the GPU, the driver and cuBLAS, which
+        # this test does not need, so it runs on any machine; the server gets it last, after the arguments under test
+        r = subprocess.run([str(ENGINE), "serve", *args, "--mock-engine", "--python", str(self.stub)],
+                           capture_output=True, text=True, cwd=self.dir)
         self.assertEqual(r.returncode, 0, r.stderr)
         argv = self.out.read_text().splitlines()
         self.assertEqual(argv[:2], ["-m", "serve.server"])
         self.assertEqual(argv[2], "--engine-bin")
-        return argv[4:]
+        self.assertEqual(argv[-1], "--mock-engine")
+        return argv[4:-1]
 
     def test_option_values_pass_through(self):
         self.assertEqual(self.served("--config", "c.json", "--parallel", "4"), ["--config", str(self.dir / "c.json"), "--parallel", "4"])

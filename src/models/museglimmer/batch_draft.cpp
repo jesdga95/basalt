@@ -40,11 +40,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     };
     std::vector<Block> act;
     int total = 0;
+    for (int i = 0; i < count; ++i) ss[i]->ds_->clear_offer();
     for (int i = 0; i < count; ++i) {
         Session& x = *ss[i];
         DraftState& ds = *x.ds_;
-        ds.pending = 0;
-        ds.tree_ready = false;
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
         if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {
             if (b.status == model::Status::Refused) continue;
@@ -54,6 +53,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         int drafts = (int) std::min<int64_t>({B - 1, x.max_window() - 1, m_.context() - pos[i] - 1});
         if (count > 1) drafts = std::min(drafts, n[i]);
         act.push_back({i, drafts, total});
+        note_written(ds, pos[i] + B);   // the block's own keys go into the ring
         total += tree ? B - 1 : drafts;
     }
     if (act.empty()) return {};
@@ -141,8 +141,6 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
                 cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
             }
-            ds.pending = b.drafts;
-            ds.tree_ready = tree;
         }
     }
     cudaEventRecord(sh.draft_done, s);
@@ -150,6 +148,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (size_t a = 1; a < act.size(); ++a) cudaStreamWaitEvent(ss[act[a].slot]->stream_, sh.draft_done, 0);
     std::string err;
     if (!check(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
+    for (const Block& b : act) {
+        DraftState& ds = *ss[b.slot]->ds_;
+        ds.pending = b.drafts;
+        ds.tree_ready = tree;
+    }
     return {};
 }
 

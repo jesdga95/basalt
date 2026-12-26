@@ -44,9 +44,13 @@ check that both pages still render.
   object, and every line after is one input chunk (`{"prompt": text}` or `{"prompt_tokens": [ids]}`, optionally
   with `"sampling"` overrides or a `"max_tokens"` cap). The body is read as it arrives - chunked or by
   `Content-Length` - and each chunk continues the session's context while the session generates; the body's
-  end ends the input. Each chunk inherits the request's token cap unless it sets its own. With no cap,
-  or with `max_tokens` set to 0 or -1, the reply can use the space left after all inputs so far and the
-  previous replies. The answer streams as SSE (`{"chunk": i, "text": ...}` per piece, `{"chunk": i, "done": ...}`
+  end ends the input. A chunk's sampling overrides apply to that chunk alone. The same sampler limits
+  and `--more-samplers` setting as on `/v1/completions` apply. A bad override ends the session before
+  that chunk generates, with HTTP 400 before the answer starts or an error event after it starts.
+  Each chunk uses the first non-null cap in this order: the chunk's `max_tokens`,
+  its `sampling.max_new`, then the request's cap. The cap must be an integer of at least -1. With no
+  cap, or with a cap of 0 or -1, the reply can use the space left after all inputs and previous replies.
+  The answer streams as SSE (`{"chunk": i, "text": ...}` per piece, `{"chunk": i, "done": ...}`
   at each chunk's end, `{"done": ...}` for the session); `"stream": false` answers the whole session as one
   JSON object. A session runs raw, as `/v1/completions` does: no chat template, no tool parsing. A token-id
   session (`prompt_tokens`) takes no string `stop`: a stop can cut a token, and the session continues with
@@ -64,6 +68,10 @@ check that both pages still render.
   # the chunks continue the session either way. A client that streams the body (chunked) instead
   # feeds the session while it runs - the route reads both encodings alike.
   ```
+- When `max_tokens` cuts off a tool call, the server leaves partial streamed arguments open. Check the finish reason
+  before running a tool. The arguments may already be valid JSON when the stream ends before the call's closing marker.
+  A truncated reply ends with `length` (`max_tokens` on `/v1/messages`, `incomplete` on `/v1/responses`).
+  A non-streaming reply omits the unfinished call.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
 - On `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/messages/count_tokens`, an image part may

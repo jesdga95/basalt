@@ -120,6 +120,11 @@ class InputStream:
 
     # the consumer side
 
+    def failed_with(self, exc: BaseException) -> bool:
+        """Whether exc is the error handed off by the producer."""
+        with self._cv:
+            return self._error is exc
+
     def get(self, timeout: float | None = None):
         """The next chunk, or None once the stream is closed and drained. StreamTimeout when `timeout`
         passes with nothing arriving; StreamCancelled when the stream was cancelled; a pump's own
