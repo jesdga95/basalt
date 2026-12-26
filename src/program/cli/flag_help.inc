@@ -2,7 +2,7 @@
 "  --model FILE         the .basalt model file (required): the dense weights, experts, source tensors\n"
 "                       (embedding, PLE table, native projections, head), draft layer and 8-bit\n"
 "                       hyper-connection copies all come from it; the expert profile from\n"
-"                       --expert-profile, else data/profiles (Mistral 5: only from the flag)\n"
+"                       --expert-profile, else, for most models, data/profiles\n"
 "  --expert-profile P   the expert profile to place at start (the format of data/profiles)\n"
 "                       instead of the engine's own for the model\n"
 "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"

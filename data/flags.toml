@@ -42,7 +42,7 @@
 [engine]
 help.flag = {short = "-h"}
 model.flag = {value = "FILE", type = "string", by_hand = false}
-model.help = "the .basalt model file (required): the dense weights, experts, source tensors\n(embedding, PLE table, native projections, head), draft layer and 8-bit\nhyper-connection copies all come from it; the expert profile from\n--expert-profile, else data/profiles (Mistral 5: only from the flag)"
+model.help = "the .basalt model file (required): the dense weights, experts, source tensors\n(embedding, PLE table, native projections, head), draft layer and 8-bit\nhyper-connection copies all come from it; the expert profile from\n--expert-profile, else, for most models, data/profiles"
 expert-profile.flag = {value = "P", type = "string", by_hand = false}
 expert-profile.help = "the expert profile to place at start (the format of data/profiles)\ninstead of the engine's own for the model"
 expert-profile.doc = {type = "file", default = "`data/profiles/<arch>-<layers>x<experts>.prof`; Mistral 5 Nano: none", text = "Which experts start in VRAM."}
