@@ -32,6 +32,8 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     bool refused = false;
     if (!ensure(r.pos + r.n_tokens, refused, err)) return false;   // a refusal leaves the state as it was
     if (!prompt_end(err)) return false;
+    window_cold_ = false;
+    capture_ms_ = 0.0;
     stale_ = true;   // until the window is in (batch_end)
     cells_valid_ = std::min(cells_valid_, r.pos);
     if (!settle(r.pos, err)) return false;
