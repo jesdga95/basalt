@@ -11,8 +11,6 @@ namespace {
 using core::Json;
 using namespace basalt::model::pack_json;
 
-constexpr int kTypeMxfp4 = 39;
-
 }  // namespace
 
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
