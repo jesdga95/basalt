@@ -1,7 +1,7 @@
 // tests/program/slot_meets_test.cpp - Runtime::slot_meets and SlotMeet::turn (CPU only):
 // a text prompt that keeps the latest kTurnEnd checkpoint below what a slot holds marks :turn;
 // media prompts, full matches, root-only matches and checkpoints past the match do not.  A stride counts only
-// where no other slot can take it.
+// where no other slot can take it, and a slot of another adapter covers nothing.
 #include "prompt_parts.hpp"
 #include "state.hpp"
 
@@ -48,6 +48,12 @@ struct TestRuntime final : Runtime {
     bool park_idle_engine(std::string&) override { return false; }
     int64_t disk_min_tokens() const override { return 0; }
     basalt::model::ModelSession& slot_session(int) override { return sess; }
+    uint64_t adapter_id(const std::string& name, bool& known) override {
+        known = name.empty() || name == "full" || name == "deconly";
+        return !known ? 0 : name == "full" ? 101 : name == "deconly" ? 202 : unnamed;
+    }
+    bool adapter_decode_only(uint64_t id) const override { return id == 202; }
+    uint64_t unnamed = 0;   ///< the adapter a request without a name runs on
 };
 
 ConvCheckpoint make_cp(ConvCheckpoint::Source src, std::vector<int32_t> ids) {
@@ -91,22 +97,22 @@ void test_slot_meets_turn() {
     };
 
     // 1. Text prompt continuing from turn checkpoint (4 < 6): only slot 0 gets turn=true
-    auto m = rt.slot_meets({1, 2, 3, 4, 9}, /*media=*/false);
+    auto m = rt.slot_meets({1, 2, 3, 4, 9}, /*media=*/false, 0);
     CHECK(m.size() == 3);
     CHECK(m[0].match == 4 && m[0].held == 6 && m[0].turn);
     CHECK(m[1].match == 4 && m[1].held == 6 && !m[1].turn);
     CHECK(m[2].match == 2 && m[2].held == 6 && !m[2].turn);
 
     // 2. Media prompt with the same prefix: turn must stay false
-    auto mm = rt.slot_meets({1, 2, 3, 4, 9}, /*media=*/true);
+    auto mm = rt.slot_meets({1, 2, 3, 4, 9}, /*media=*/true, 0);
     CHECK(mm[0].match == 4 && mm[0].held == 6 && !mm[0].turn);
 
     // 3. Root-only match (2 < 4): turn must stay false
-    auto mr = rt.slot_meets({1, 2, 9}, /*media=*/false);
+    auto mr = rt.slot_meets({1, 2, 9}, /*media=*/false, 0);
     CHECK(mr[0].match == 2 && mr[0].held == 6 && !mr[0].turn);
 
     // 4. Full match (match == held == 6): turn is false (already a full cover)
-    auto mf = rt.slot_meets({1, 2, 3, 4, 5, 6, 9}, /*media=*/false);
+    auto mf = rt.slot_meets({1, 2, 3, 4, 5, 6, 9}, /*media=*/false, 0);
     CHECK(mf[0].match == 6 && mf[0].held == 6 && !mf[0].turn);
 }
 
@@ -128,16 +134,16 @@ void test_slot_meets_stride() {
     const std::vector<int32_t> other{1, 2, 3, 4, 8, 9}, first{1, 2, 3, 4, 5, 6, 7, 8};
     rt.bs.resize(2);
     hold(rt.bs[0]);
-    auto m = rt.slot_meets(other, /*media=*/false);
+    auto m = rt.slot_meets(other, /*media=*/false, 0);
     CHECK(m[0].match == 2 && m[0].held == 7 && !m[0].turn);   // the shared system prompt only
     CHECK(m[1].match == 0 && m[1].held == 0);
-    m = rt.slot_meets(first, /*media=*/false);
+    m = rt.slot_meets(first, /*media=*/false, 0);
     CHECK(m[0].match == 7);   // back to the first version: its own slot, whole
 
     TestRuntime one(opts, model_file, err_s, nv, pv);
     one.bs.resize(1);
     hold(one.bs[0]);
-    m = one.slot_meets(other, /*media=*/false);
+    m = one.slot_meets(other, /*media=*/false, 0);
     CHECK(m[0].match == 4 && !m[0].turn);
 }
 
@@ -219,6 +225,42 @@ void test_trim_waits_for_read() {
     CHECK(rt.checks.size() == 2);
 }
 
+// A reply sent back in other tokens, then a later one cut short: the slot still meets the prompt at its turn checkpoint,
+// where the restore respells it.  A conversation that only shares the start does not.
+void test_slot_meets_respelled_checkpoint() {
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    std::string err;
+    CHECK(rt.text_tokenizer.load("{\"a\":1,\"b\":2,\"ab\":3,\"\\n\":5,\"c\":6,\"d\":7,\"sys\":10,\"hi\":11}", "",
+                                 "[1,1,1,1,1,1,1,1,1,1,1,1]", err));
+    rt.bs.resize(2);
+    rt.bs[0].cached = true;
+    rt.bs[0].ids = {10, 11, 1, 2, 5, 11, 6, 6};
+    rt.bs[0].checks = {make_cp(ConvCheckpoint::kRoot, {10}), make_cp(ConvCheckpoint::kTurnEnd, {10, 11, 1, 2, 5, 11})};
+    rt.bs[1].cached = true;
+    rt.bs[1].ids = {10, 11, 7, 5, 11, 6};
+    rt.bs[1].checks = {make_cp(ConvCheckpoint::kRoot, {10}), make_cp(ConvCheckpoint::kTurnEnd, {10, 11, 7, 5, 11})};
+
+    const std::vector<int32_t> prompt{10, 11, 3, 5, 11, 6, 7, 5, 11};   // "ab" in one token, the last reply shorter
+    auto m = rt.slot_meets(prompt, /*media=*/false, 0);
+    CHECK(m[0].match == 6 && m[0].held == 8 && m[0].turn);
+    CHECK(m[1].match == 1 && m[1].held == 6 && !m[1].turn);
+
+    // the checkpoint spells the prompt in as many tokens as it has: its last token is still read
+    m = rt.slot_meets({10, 11, 3, 5, 11, 7}, /*media=*/false, 0);
+    CHECK(m[0].match == 5 && m[0].turn);
+
+    m = rt.slot_meets(prompt, /*media=*/true, 0);
+    CHECK(m[0].match == 1 && !m[0].turn);
+    rt.bs[0].checks[1].imgs = {{2, 77}};
+    m = rt.slot_meets(prompt, /*media=*/false, 0);
+    CHECK(m[0].match == 1 && !m[0].turn);
+}
+
 void test_slot_meets_media_prefix() {
     basalt::program::CommonOptions opts{};
     basalt::core::ModelFile model_file{};
@@ -243,14 +285,14 @@ void test_slot_meets_media_prefix() {
     // Slot 1: held text prefix (shrink: "ab" vs canonical "a","b")
     rt.bs[1].cached = true;
     rt.bs[1].ids = {10, 11, 3};
-    // Slot 2: holds images (not a text prefix)
+    // Slot 2: holds a picture, then text in other pieces ("a","b" vs canonical "ab")
     rt.bs[2].cached = true;
-    rt.bs[2].ids = {10, 11, 1, 2};
-    rt.bs[2].imgs = {{2, 77}};
+    rt.bs[2].ids = {10, 12, 1, 2};
+    rt.bs[2].imgs = {{1, 77}};
 
     // 1. No recognizable pad configured: stay conservative.
     {
-        auto m = rt.slot_meets({10, 11, 3, 12, 5, 6}, /*media=*/true);
+        auto m = rt.slot_meets({10, 11, 3, 12, 5, 6}, /*media=*/true, 0);
         CHECK(m[0].match == 2 && m[0].held == 4 && !m[0].turn);
         CHECK(m[2].match == 0 && m[2].held == 4 && !m[2].turn);
     }
@@ -258,9 +300,9 @@ void test_slot_meets_media_prefix() {
     opts.image_pad_id = 12;
     opts.video_pad_id = 13;
 
-    // 2. Growth before image pad: text slot matches with no turn flag; image-holding slot stays conservative.
+    // 2. Growth before image pad: text slot matches with no turn flag; the slot with a picture holds another conversation.
     {
-        auto m = rt.slot_meets({10, 11, 3, 12, 5, 6}, /*media=*/true);
+        auto m = rt.slot_meets({10, 11, 3, 12, 5, 6}, /*media=*/true, 0);
         CHECK(m[0].match == 4 && m[0].held == 4 && !m[0].turn);
         CHECK(m[1].match == 3 && m[1].held == 3 && !m[1].turn);
         CHECK(m[2].match == 0 && m[2].held == 4 && !m[2].turn);
@@ -268,45 +310,92 @@ void test_slot_meets_media_prefix() {
 
     // 3. Shrink before video pad: slot 1 matches with no turn flag.
     {
-        auto m = rt.slot_meets({10, 11, 1, 2, 13, 5, 6}, /*media=*/true);
+        auto m = rt.slot_meets({10, 11, 1, 2, 13, 5, 6}, /*media=*/true, 0);
         CHECK(m[1].match == 3 && m[1].held == 3 && !m[1].turn);
     }
 
     // 4. Media pad present earlier than meet.resume: rejected.
     {
-        auto m = rt.slot_meets({10, 11, 12, 4, 5, 6}, /*media=*/true);
+        auto m = rt.slot_meets({10, 11, 12, 4, 5, 6}, /*media=*/true, 0);
         CHECK(m[0].match == 2 && m[0].held == 4 && !m[0].turn);
     }
 
     // 5. Media flag set, but prompt contains no recognizable pad token: stay conservative.
     {
-        auto m = rt.slot_meets({10, 11, 3, 4, 5, 6}, /*media=*/true);
+        auto m = rt.slot_meets({10, 11, 3, 4, 5, 6}, /*media=*/true, 0);
         CHECK(m[0].match == 2 && m[0].held == 4 && !m[0].turn);
     }
 
     // 6. Exact prefix on a media prompt stays unchanged.
     {
-        auto m = rt.slot_meets({10, 11, 3, 12, 5, 6}, /*media=*/true);
+        auto m = rt.slot_meets({10, 11, 3, 12, 5, 6}, /*media=*/true, 0);
         CHECK(m[1].match == 3);
-        auto me = rt.slot_meets({10, 11, 1, 2, 12, 5, 6}, /*media=*/true);
+        auto me = rt.slot_meets({10, 11, 1, 2, 12, 5, 6}, /*media=*/true, 0);
         CHECK(me[0].match == 4 && me[0].held == 4 && !me[0].turn);
     }
 
-    // 7. Held text introducing a configured pad token is rejected.
+    // 7. The picture the slot holds, then its reply in the tokenizer's pieces and another picture: the slot's conversation.
+    {
+        auto m = rt.slot_meets({10, 12, 3, 12, 5, 6}, /*media=*/true, 0);
+        CHECK(m[2].match == 4 && m[2].held == 4 && !m[2].turn);
+        CHECK(m[0].match == 1 && m[1].match == 0);
+        rt.bs[2].imgs.clear();   // a pad the model wrote itself is no picture
+        m = rt.slot_meets({10, 12, 3, 12, 5, 6}, /*media=*/true, 0);
+        CHECK(m[2].match == 0);
+    }
+
+    // 8. Held text introducing a configured pad token is rejected.
     {
         opts.image_pad_id = 1;   // ordinary token "a" in slot 0's held={10, 11, 1, 2}
         opts.video_pad_id = 13;
-        auto m = rt.slot_meets({10, 11, 3, 13, 5, 6}, /*media=*/true);
+        auto m = rt.slot_meets({10, 11, 3, 13, 5, 6}, /*media=*/true, 0);
         CHECK(m[0].match == 2 && m[0].held == 4 && !m[0].turn);
     }
+}
+
+// PMATCH's optional adapter: its slots are the ones the request's GEN could go on in.
+void test_slot_meets_adapter() {
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    rt.bs.resize(3);
+    for (auto& sl : rt.bs) {
+        sl.cached = true;
+        sl.ids = {1, 2, 3, 4};
+    }
+    rt.bs[1].adapter = 101;
+    rt.bs[2].adapter = 77;
+    const auto matches = [&](const char* words) {
+        std::vector<int64_t> out;
+        for (const auto& m : rt.slot_meets({1, 2, 3, 4, 9}, /*media=*/false, rt.match_adapter(words))) {
+            CHECK(m.held == 4);   // told for every slot, so that the pick spares another adapter's
+            out.push_back(m.match);
+        }
+        return out;
+    };
+    using M = std::vector<int64_t>;
+    CHECK(matches("") == M({4, 0, 0}));
+    CHECK(matches(" adapter=") == M({4, 0, 0}));
+    CHECK(matches(" adapter=full") == M({0, 4, 0}));
+    CHECK(matches(" adapter=full\r") == M({0, 4, 0}));
+    CHECK(matches(" adapter=deconly") == M({4, 0, 0}));   // its prompts are the base model's
+    CHECK(matches(" adapter=gone") == M({0, 0, 0}));      // its GEN is refused
+    rt.unnamed = 77;   // an engine started with one --adapter: a request that names none runs on it
+    CHECK(matches("") == M({0, 0, 4}));
+    CHECK(matches(" adapter=full") == M({0, 4, 0}));
 }
 
 int main() {
     test_slot_meets_turn();
     test_slot_meets_stride();
+    test_slot_meets_respelled_checkpoint();
     test_stride_room();
     test_trim_waits_for_read();
     test_slot_meets_media_prefix();
+    test_slot_meets_adapter();
     if (g_fail) return 1;
     std::printf("slot_meets_test: ok\n");
     return 0;

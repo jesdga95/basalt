@@ -223,6 +223,7 @@ struct AttnPrompt {
     void* stage_state = nullptr;        ///< global KV across stages, four (max, sum) float pairs per row and head
     size_t stage_state_bytes = 0;
     bool host_vmm = false;              ///< global KV backed in host NUMA VMM (gates raw staging)
+    bool prefetched = false;            ///< the host prefix and tail are together in a packed device cache
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 

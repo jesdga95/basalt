@@ -7,6 +7,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -35,7 +36,7 @@ constexpr uint64_t kPeerMainLess = 27ull << 20, kPeerCardBytes = 99ull << 20;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
-// The device bytes of plan()'s tensors, in plan()'s order: each one allocation. `missing` names the first tensor the pack lacks.
+// The 256-byte-aligned pieces of plan()'s single dense weight arena. `missing` names the first tensor the pack lacks.
 struct Dense {
     const Pack& pk;
     uint64_t bytes = 0;
@@ -46,7 +47,7 @@ struct Dense {
             if (missing.empty()) missing = name;
             return;
         }
-        bytes += core::cuda_malloc_bytes(t->bytes);
+        bytes += (t->bytes + 255) & ~uint64_t(255);
     }
     void ports(const std::string& b, const char* port) {
         for (const char* k : {"_read", "_write", "_retain"}) add(b + port + k);
@@ -283,6 +284,44 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
 
 }  // namespace
 
+uint64_t dense_weight_bytes(const Pack& pack, bool mtp, std::string& missing) {
+    const Geometry& g = pack.geo;
+    Dense d{pack, 0, {}};
+    d.add("output");
+    d.add("output_norm");
+    d.add("readout");
+    for (const Block& b : g.blocks) {
+        const std::string n = "blk." + std::to_string(b.layer) + ".";
+        if (b.kind == Kind::Mlp) {
+            d.add(n + "ffn_norm");
+            d.ports(n, "ffn");
+            d.add(n + "ffn_up");
+            d.add(n + "ffn_down");
+            continue;
+        }
+        d.add(n + "attn_norm");
+        d.ports(n, "attn");
+        if (b.kind == Kind::Gdp) {
+            for (const char* k : {"gdp_in", "gdp_out", "gdp_ab", "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"}) d.add(n + k);
+        } else {
+            d.sdsa(n);
+        }
+        if (b.moe >= 0) {
+            d.add(n + "ffn_norm");
+            d.ports(n, "ffn");
+            d.add(n + "moe_read");
+            d.moe(n);
+        }
+    }
+    if (mtp) {
+        for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"}) d.add(std::string("mtp.") + k);
+        d.sdsa("mtp.");
+        d.moe("mtp.");
+    }
+    missing = d.missing;
+    return d.bytes;
+}
+
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
     const bool tensor = req.gpus.mode == program::GpuMode::Tensor;
@@ -352,51 +391,24 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     c.reserve = (uint64_t) reserve.mib << 20;
 
-    // plan(): the dense tensors to the card, one allocation each; the token embedding in mapped host memory
-    Dense d{read.pack, 0, {}};
-    d.add("output");
-    d.add("output_norm");
-    d.add("readout");
-    for (const Block& b : g.blocks) {
-        const std::string n = "blk." + std::to_string(b.layer) + ".";
-        if (b.kind == Kind::Mlp) {
-            d.add(n + "ffn_norm");
-            d.ports(n, "ffn");
-            d.add(n + "ffn_up");
-            d.add(n + "ffn_down");
-            continue;
-        }
-        d.add(n + "attn_norm");
-        d.ports(n, "attn");
-        if (b.kind == Kind::Gdp) {
-            for (const char* k : {"gdp_in", "gdp_out", "gdp_ab", "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"}) d.add(n + k);
-        } else {
-            d.sdsa(n);
-        }
-        if (b.moe >= 0) {
-            d.add(n + "ffn_norm");
-            d.ports(n, "ffn");
-            d.add(n + "moe_read");
-            d.moe(n);
-        }
+    // plan(): the dense tensors packed into one 256-byte-aligned arena; the token embedding in mapped host memory
+    std::string missing;
+    const uint64_t dense_b = dense_weight_bytes(read.pack, mtp, missing);
+    if (!missing.empty()) {
+        p.reason = "mistral5: " + missing + " is missing";
+        return;
     }
+    uint64_t w_bytes = core::cuda_malloc_bytes(dense_b);
     if (mtp) {
-        for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"}) d.add(std::string("mtp.") + k);
-        d.sdsa("mtp.");
-        d.moe("mtp.");
         std::vector<int32_t> ids;
         std::string path, note;
         if (const std::string e = read_draft_ids(g.n_vocab, ids, path, note); !e.empty()) {
             p.why = "mistral5: " + e;
         } else {
-            d.bytes += draft_head_bytes(g, ids.size());
+            w_bytes += draft_head_bytes(g, ids.size());
         }
     }
     if (const TensorRef* t = read.pack.find("token_embd")) p.host.pinned += t->bytes;
-    if (!d.missing.empty()) {
-        p.reason = "mistral5: " + d.missing + " is missing";
-        return;
-    }
     if (req.vision) {
         if (!g.vision) {
             p.why = "mistral5: --vision: the pack has no image encoder";
@@ -407,7 +419,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                      : ImageEncoder::staged_bytes_ring(g);
         }
     }
-    c.weights = d.bytes + adapters.dense;
+    c.weights = w_bytes + adapters.dense;
 
     const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
@@ -428,7 +440,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.pool;
-    c.kv_per_token = cell_bytes(g, kv, mtp);
+    c.kv_per_token = sz.kv_per_token;
+    p.host.pinned += sz.kv_host_bytes;
     const core::ExpertTier::Reserve r = tier_reserve(sz);
 
     model::TierAsk t;

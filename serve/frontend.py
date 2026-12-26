@@ -110,7 +110,8 @@ def _text_of(content) -> str:
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
 VIDEO_PARTS = ("video_url", "input_video", "video")
-VIDEO_OPTIONS = ("fps", "max_frames")         # a video part's own sampling, as vLLM takes them
+VIDEO_SAMPLING = ("fps", "max_frames")
+VIDEO_OPTIONS = (*VIDEO_SAMPLING, "timestamp_offset")
 
 # client spellings of a thinking level -> minimal, low, medium, high, max or none; a dialect says what its template takes
 # for each (minimal is thinking off for a template with no such level: Service.thinking_kwargs)
@@ -211,7 +212,7 @@ def _video_source(part: dict) -> str:
 
 
 def _video_item(part: dict) -> dict:
-    """The template's video item: its source and the sampling the part asks for (on the part or in video_url)."""
+    """The template's video item: its source, sampling and time offset (on the part or in the URL object)."""
     item = {"type": "video", "source": _video_source(part)}
     holders = [part] + [part[k] for k in ("video_url", "input_video") if isinstance(part.get(k), dict)]
     for key in VIDEO_OPTIONS:

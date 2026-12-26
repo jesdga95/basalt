@@ -3,6 +3,7 @@
 //
 // The product is a TMA-fed, warp-specialized GEMM tile of 128 weight rows x 256 tokens x K 128: one producer warpgroup
 // issues the tensor loads into a three-stage mbarrier pipeline, eight consumer warps run the block-scaled MMA.
+// On sm_121, chunks of at most 128 tokens use a 128-token block with the same packed scale layout.
 // Adapted from Infernix's nvfp4_a4_tma_kernel (see src/prefill/fp4_dense.cu).
 //
 // Activations: the codes [tokens][K / 2] (byte b of a row holds value 2b in its low nibble and 2b + 1 in its high one,

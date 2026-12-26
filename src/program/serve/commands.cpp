@@ -335,6 +335,10 @@ Flow Runtime::dispatch() {
         if (!batch_on()) stats_peer_slots();
         return Flow::next;
     }
+    if (line.rfind("LEFT ", 0) == 0) {
+        left_command(line);
+        return Flow::next;
+    }
     if (line.rfind("PMATCH ", 0) == 0) {   // match a held prompt against slots between requests and windows
         prompt_command(line);
         return Flow::next;

@@ -17,8 +17,14 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
+void Session::between_requests() {
+    if (!m_.tp2() && m_.experts()) m_.experts()->new_request();
+}
+
 void Session::end_prompt() {
-    if (!m_.tp2() && m_.slots() == 1) m_.experts()->new_request();
+    if (m_.tp2() || !m_.experts()) return;
+    if (m_.slots() == 1) m_.experts()->new_request();
+    else m_.experts()->rearm_copies();
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
@@ -218,9 +224,10 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 }
 
 std::string Session::info_words() const {
-    if (m_.tp2()) return m_.tp_experts()->info_words(m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
+    const std::string kv = std::string("kv=") + kv_name(m_.kv_fmt());
+    if (m_.tp2()) return m_.tp_experts()->info_words(kv.c_str());
     core::ExpertTier* t = m_.tier();
-    return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8") +
+    return core::tier_info_words({&t, 1}, kv) +
            (can_resize() ? " vram_elastic=1" : "");
 }
 
@@ -230,9 +237,8 @@ Session::ExpertCounts Session::expert_counts() const {
         return {t->hits(), t->lookups(), t->offloaded(), 0};
     }
     const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card())
-        return {t->hits() + m_.experts()->copy_hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
-    return {lookups_, lookups_, 0, 0};
+    if (!t) return {};
+    return {t->hits() + m_.experts()->copy_hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {

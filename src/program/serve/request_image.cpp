@@ -6,15 +6,27 @@ namespace basalt::program::serve {
 
 Flow Request::begin_quality_gate(const std::string& base, const std::string& out, int most_rows) {
     ppl = nullptr;
+    ppl_own.reset();
     if (req_ppl < 0 && req_score < 0) return Flow::proceed;
+    // Neither stream format identifies the request. Reject it before score=N can replace slot zero's one-token handoff.
+    if (req_score >= 0 && runtime_.admit_slot >= 0) {
+        std::printf("ERR score: score=N needs a solo request\n");
+        return Flow::next;
+    }
+    if (req_ppl_force != 0 && runtime_.admit_slot >= 0) {   // a slot's windows are forced, never drafted-and-judged
+        std::printf("ERR ppl: ppl_force=1 needs a solo request, not a batch slot\n");
+        return Flow::next;
+    }
     std::string pe2;
     PplGate::configure(base, out);
-    ppl = &PplGate::get();
+    ppl_own = std::make_unique<PplGate::Session>(PplGate::get());
+    ppl = ppl_own.get();
     const bool begun = req_score >= 0 ? ppl->begin_stream(ids.data(), n, req_score, req_score_top, runtime_.n_vocab, pe2)
                                       : ppl->begin(req_ppl, ids.data(), n, runtime_.n_vocab, pe2);
     if (geni || !begun) {
         std::printf("ERR %s\n", geni ? "ppl: text only" : pe2.c_str());
         ppl = nullptr;
+        ppl_own.reset();
         return Flow::next;
     }
     if (req_score >= 0) {   // the prompt is the stream up to the first scored row; the rest is forced
