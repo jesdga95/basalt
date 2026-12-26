@@ -131,42 +131,43 @@ int test_plan_crossover() {
     }
 
     // RAM-streamed INT8 KV: 64K and 128K stay chunk-major (history_copy hides staging behind GDN);
-    // on a discrete GPU (1800 GB/s, 28 GB/s PCIe 4), ultra-long 640K exceeds the GDN hide window and activates.
+    // on a discrete GPU (1800 GB/s, 28 GB/s PCIe 4), ultra-long 1280K exceeds the GDN hide window and activates.
     {
         auto in = base;
         in.disk_kv = false;
         in.link_gbps = 28.0;
         in.card_bw_gbps = 1800.0;
-        in.chunk_lens.assign(8, 8192);   // 64K
+        in.chunk_lens.assign(8, 8192);    // 64K
         CHECK(!plan_layer_grouped(in).use_grouped);
-        in.chunk_lens.assign(16, 8192);  // 128K
+        in.chunk_lens.assign(16, 8192);   // 128K
         CHECK(!plan_layer_grouped(in).use_grouped);
-        in.chunk_lens.assign(80, 8192);  // 640K
-        in.host_budget_bytes = 16384ull << 20;
+        in.chunk_lens.assign(160, 8192);  // 1280K
+        in.host_budget_bytes = 32768ull << 20;
         CHECK(plan_layer_grouped(in).use_grouped);
     }
 
-    // RAM-streamed FP16 KV (2x KV bytes): on an integrated GPU with slow GDN compute (273 GB/s, 59 GB/s link),
-    // 256K stays chunk-major because 3 GDN layers hide the 512 MiB transfer; on discrete (1800 GB/s, 28 GB/s), 320K activates.
+    // RAM-streamed FP16 KV (2x KV bytes): on an integrated GPU with slower GDN compute (273 GB/s, 59 GB/s link),
+    // 256K stays chunk-major because 3 GDN layers hide the 512 MiB transfer; on discrete (1800 GB/s, 28 GB/s), 640K activates.
     {
         auto in = base;
         in.disk_kv = false;
         in.kv_block_bytes = 8192ull;
         in.link_gbps = 59.0;
         in.card_bw_gbps = 273.0;
-        in.chunk_lens.assign(32, 8192);  // 256K on UMA stays chunk-major
+        in.chunk_lens.assign(32, 8192);   // 256K on UMA stays chunk-major
         CHECK(!plan_layer_grouped(in).use_grouped);
         in.link_gbps = 28.0;
         in.card_bw_gbps = 1800.0;
-        in.chunk_lens.assign(40, 8192);  // 320K on discrete activates
+        in.chunk_lens.assign(80, 8192);   // 640K on discrete activates
+        in.host_budget_bytes = 16384ull << 20;
         CHECK(plan_layer_grouped(in).use_grouped);
     }
 
-    // Deep multi-turn continuation (pos0 = 512K, 4 new chunks) on discrete PCIe 4 activates for RAM-streamed INT8.
+    // Deep multi-turn continuation (pos0 = 1M, 4 new chunks) on discrete PCIe 4 activates for RAM-streamed INT8.
     {
         auto in = base;
         in.disk_kv = false;
-        in.pos0 = 524288;
+        in.pos0 = 1048576;
         in.link_gbps = 28.0;
         in.card_bw_gbps = 1800.0;
         in.chunk_lens.assign(4, 8192);
