@@ -16,12 +16,13 @@ void launched(const char* what) {
 
 namespace {
 
-constexpr int kTile = 1024;         // output columns to a single-launch or wide-output block
-constexpr int kDecodeTile = 32;     // output columns to a one-warp narrow decode y_kernel block
-constexpr int kChunkRows = 16, kChunkTile = 2048;   // a prompt chunk's: rows sharing factors, and output columns to a block
-constexpr int kWide = 32768;        // outputs from which a wide block tile is used
-constexpr int kOneLaunch = 8;       // ranks up to which a window's step is one launch, whose blocks each make the z they need
-constexpr int kSlab = 4096;         // prompt rows whose z the scratch holds
+constexpr int kTile = 1024;          // output columns to a vectorized 256-thread block
+constexpr int kDecodeTile = 32;      // output columns to a one-warp narrow decode y_kernel block
+constexpr int kWideRow32Tile = 256;  // output columns to a 32-row single-pass wide-head block
+constexpr int kChunkRows = 16;       // rows sharing factors in a high-rank prompt chunk y tile
+constexpr int kWide = 32768;         // outputs from which wide-output tiling is used
+constexpr int kOneLaunch = 8;        // ranks up to which a decode window stays one launch
+constexpr int kSlab = 4096;          // prompt rows whose z the scratch holds
 
 struct Args {
     const void* x;
@@ -43,7 +44,7 @@ __device__ __forceinline__ void by_adapter(const Args& p, const Dest& d, int row
         const Factors f = d.slots[(int64_t) ad * p.map.stride];
         if (f.rank != 0 || f.bias != nullptr) run(f, 1u);
     } else {
-        for (unsigned left = (1u << n) - 1u; left != 0;) {
+        for (unsigned left = ~0u >> (32 - n); left != 0;) {
             int ad = 0;
             unsigned mask = left;
             if (!p.chunk) {
@@ -65,115 +66,252 @@ __device__ __forceinline__ int dest_of(const Args& p, int column) {
     return m;
 }
 
-/// The whole step of one row in one launch: a block makes z for itself, so none waits for another.
 template <class X, class Y>
-__global__ void step_kernel(const __grid_constant__ Args p) {
-    pdl_wait();
-    const int row = (int) blockIdx.y, m = dest_of(p, (int) blockIdx.x);
+__device__ __forceinline__ void step_stage(const Args& p, int bx, int row, int tid) {
+    const int m = dest_of(p, bx);
     const Dest& d = p.d[m];
     const int tile = p.x == d.y ? d.out : kTile;   // on its own input a block reads all of x before it writes any y
-    const int lo = ((int) blockIdx.x - p.first[m]) * tile, hi = d.out - lo < tile ? d.out : lo + tile;
-    __shared__ float z[1][kMaxRank];
-    __shared__ float part[kWarps][1][kRanks];
-    by_adapter<1>(p, d, row, 1, [&](const Factors& f, unsigned mask) {
-        with_type(f, [&](const auto* a, const auto* b) {
+    const int lo = (bx - p.first[m]) * tile, hi = d.out - lo < tile ? d.out : lo + tile;
+    __shared__ float z[kMaxRank];
+    __shared__ float part[4][2 * 4];
+    by_adapter<1>(p, d, row, 1, [&](const Factors& f, unsigned) {
+        if (f.rank > 0) {
             if constexpr (std::is_same_v<X, int32_t>) {   // a one-hot x: A's column at the row's token
-                for (int r = threadIdx.x; r < f.rank; r += kThreads)
-                    z[0][r] = rd(a[(int64_t) r * p.in + ((const int32_t*) p.x)[row]]);
+                with_type(f, [&](const auto* a, const auto*) {
+                    for (int r = tid; r < f.rank; r += kThreads)
+                        z[r] = rd(a[(int64_t) r * p.in + ((const int32_t*) p.x)[row]]);
+                });
                 __syncthreads();
             } else {
-                shrink<1, SamePos>(a, f.rank, p.in, (const X*) p.x + row * p.x_ld, 0, mask, z, part);
-                __syncthreads();
+                shrink_row_4pair<SamePos>(tid >> 5, tid & 31, f, p.in, (const X*) p.x + row * p.x_ld, z, part);
             }
-            expand<1>(b, f.bias, f.scale, f.rank, d.out, lo, hi, (Y*) d.y + row * d.ld, 0, mask, z[0], 0);
-        });
+        }
+        expand_vec4_direct<1, true, kThreads>(tid, f, d.out, lo, hi, (Y*) d.y + row * d.ld, 0, 1u, z, 0);
     });
 }
 
-/// z alone, G ranks to a block.
 template <int R, int G, class X>
-__global__ void z_kernel(const __grid_constant__ Args p) {
-    pdl_wait();
-    const int row = (int) blockIdx.y * R, n = p.rows - row < R ? p.rows - row : R;
-    const int groups = p.z_ld / G, m = (int) blockIdx.x / groups, r0 = (int) blockIdx.x % groups * G;
+__device__ __forceinline__ void z_pair_stage(const Args& p, int bx, int by, int tid) {
+    const int row = by * R, n = p.rows - row < R ? p.rows - row : R;
+    const int groups = (p.z_ld + G - 1) / G, m = bx / groups, r0 = bx % groups * G;
     float* z = p.z + ((int64_t) m * p.rows + row) * p.z_ld;
-    __shared__ float part[kWarps][R][G];
+    const int kw = tid >> 5, lane = tid & 31;
+    __shared__ float part[R * G * 4];
     by_adapter<R>(p, p.d[m], row, n, [&](const Factors& f, unsigned mask) {
         if (r0 >= f.rank) return;
-        with_type(f, [&](const auto* a, const auto*) {
-            shrink_pass<R, SamePos, G>(a, r0, f.rank, p.in, (const X*) p.x + row * p.x_ld, p.x_ld, mask, part,
-                                       [&](int t, int r, float v) { if (mask >> t & 1) z[(int64_t) t * p.z_ld + r] = v; });
-        });
+        float wval[G][R];
+        shrink_pair_work<R, G, SamePos>(true, f, r0, p.in, (const X*) p.x + row * p.x_ld, p.x_ld, mask, kw, lane, part, wval);
+        __syncthreads();
+        shrink_pair_finish<R, G>(true, r0, f.rank, kw, lane, part, wval,
+                                 [&](int t, int r, float v) { if (mask >> t & 1) z[(int64_t) t * p.z_ld + r] = v; });
         __syncthreads();
     });
 }
 
-/// The outputs, from z (sequential rank order r = 0 .. rank - 1).
-template <int R, int Tile, int Threads, class Y>
-__global__ void y_kernel(const __grid_constant__ Args p) {
-    pdl_wait();
-    const int row = (int) blockIdx.y * R, n = p.rows - row < R ? p.rows - row : R, m = dest_of(p, (int) blockIdx.x);
+template <int R, int G, class X>
+__device__ __forceinline__ void z_256_stage(const Args& p, int bx, int by, int tid) {
+    const int row = by * R, n = p.rows - row < R ? p.rows - row : R;
+    const int groups = (p.z_ld + G - 1) / G, m = bx / groups, r0 = bx % groups * G;
+    float* z = p.z + ((int64_t) m * p.rows + row) * p.z_ld;
+    __shared__ float part[kWarps * R * G];
+    by_adapter<R>(p, p.d[m], row, n, [&](const Factors& f, unsigned mask) {
+        if (r0 >= f.rank) return;
+        auto put = [&](int t, int r, float v) { if (mask >> t & 1) z[(int64_t) t * p.z_ld + r] = v; };
+        if (R == 1 || mask == kFullMask<R>)
+            shrink_256<R, G, true>(tid, f, r0, p.in, (const X*) p.x + row * p.x_ld, p.x_ld, mask, part, put);
+        else
+            shrink_256<R, G, false>(tid, f, r0, p.in, (const X*) p.x + row * p.x_ld, p.x_ld, mask, part, put);
+        __syncthreads();
+    });
+}
+
+template <class X>
+__device__ __forceinline__ void z_chunk_smem_stage(const Args& p, int bx, int by, int tid) {
+    constexpr int R = 8, G = 8;
+    const int row = by * R, n = p.rows - row < R ? p.rows - row : R;
+    const int groups = (p.z_ld + G - 1) / G, m = bx / groups, r0 = bx % groups * G;
+    const Factors f = p.d[m].slots[0];
+    if (f.rank == 0 || r0 >= f.rank) return;
+    float* z = p.z + ((int64_t) m * p.rows + row) * p.z_ld;
+    __shared__ __align__(16) float sX[R * kPairK];
+    __shared__ __align__(16) float sA[G * kPairK];
+    shrink_chunk_pair_8x8(tid, f, r0, p.in, (const X*) p.x + row * p.x_ld, p.x_ld, n, sX, sA,
+                          [&](int t, int r, float v) { z[(int64_t) t * p.z_ld + r] = v; });
+}
+
+template <int R, int Tile, class Y>
+__device__ __forceinline__ void y_vec4_stage(const Args& p, int bx, int by, int tid) {
+    const int row = by * R, n = p.rows - row < R ? p.rows - row : R, m = dest_of(p, bx);
     const Dest& d = p.d[m];
-    const int lo = ((int) blockIdx.x - p.first[m]) * Tile, hi = d.out - lo < Tile ? d.out : lo + Tile;
+    const int lo = (bx - p.first[m]) * Tile, hi = d.out - lo < Tile ? d.out : lo + Tile;
     const float* z = p.z + ((int64_t) m * p.rows + row) * p.z_ld;
     by_adapter<R>(p, d, row, n, [&](const Factors& f, unsigned mask) {
-        with_type(f, [&](const auto*, const auto* b) {
-            expand<R, Tile / Threads, Threads>(b, f.bias, f.scale, f.rank, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld,
-                                               mask, z, p.z_ld);
-        });
+        if (R == 1 || mask == kFullMask<R>)
+            expand_vec4_direct<R, true, kThreads>(tid, f, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld);
+        else
+            expand_vec4_direct<R, false, kThreads>(tid, f, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld);
     });
+}
+
+template <int R, class Y>
+__device__ __forceinline__ void y_decode_stage(const Args& p, int bx, int by, int tid) {
+    const int row = by * R, n = p.rows - row < R ? p.rows - row : R, m = dest_of(p, bx);
+    const Dest& d = p.d[m];
+    const int lo = (bx - p.first[m]) * kDecodeTile, hi = d.out - lo < kDecodeTile ? d.out : lo + kDecodeTile;
+    const float* z = p.z + ((int64_t) m * p.rows + row) * p.z_ld;
+    by_adapter<R>(p, d, row, n, [&](const Factors& f, unsigned mask) {
+        if (R == 1 || mask == kFullMask<R>)
+            expand_col1_direct<R, true, kDecodeTile>(tid, f, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld);
+        else
+            expand_col1_direct<R, false, kDecodeTile>(tid, f, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld);
+    });
+}
+
+template <class Y>
+__device__ __forceinline__ void y_head32_stage(const Args& p, int bx, int by, int tid) {
+    constexpr int R = 32;
+    const int row = by * R, n = p.rows - row < R ? p.rows - row : R, m = dest_of(p, bx);
+    const Dest& d = p.d[m];
+    const int lo = (bx - p.first[m]) * kWideRow32Tile, hi = d.out - lo < kWideRow32Tile ? d.out : lo + kWideRow32Tile;
+    const float* z = p.z + ((int64_t) m * p.rows + row) * p.z_ld;
+    __shared__ __align__(16) float sz[kZTile][R];
+    by_adapter<R>(p, d, row, n, [&](const Factors& f, unsigned mask) {
+        if (mask == kFullMask<R>)
+            expand_head_smem_col1<R, true, kWideRow32Tile>(tid, f, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld, sz);
+        else
+            expand_head_smem_col1<R, false, kWideRow32Tile>(tid, f, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld, sz);
+    });
+}
+
+/// The whole step of one row in one launch: 4 warp-pairs compute ranks in parallel, then vectorized expand writes y.
+template <class X, class Y>
+__global__ void step_kernel(const __grid_constant__ Args p) {
+    pdl_wait();
+    step_stage<X, Y>(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
+}
+
+/// Two-warp (64-thread) single-row decode z kernel using exact 256-lane reduction order.
+template <int R, int G, class X>
+__global__ void __launch_bounds__(64, 6) z_pair_kernel(const __grid_constant__ Args p) {
+    pdl_wait();
+    z_pair_stage<R, G, X>(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
+}
+
+/// 256-thread multi-row shrink kernel using exact 256-lane reduction order.
+template <int R, int G, class X>
+__global__ void __launch_bounds__(kThreads, (R * G >= 64) ? 1 : 2) z_256_kernel(const __grid_constant__ Args p) {
+    pdl_wait();
+    z_256_stage<R, G, X>(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
+}
+
+/// Shared-memory tiled 8x8 prompt-chunk z kernel (4 warp-pairs = 256 threads, exact 256-lane reduction order).
+template <class X>
+__global__ void __launch_bounds__(kThreads, 2) z_chunk_smem_kernel(const __grid_constant__ Args p) {
+    pdl_wait();
+    z_chunk_smem_stage<X>(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
+}
+
+/// Vectorized 4-col/thread y_kernel using direct uniform z reads.
+template <int R, int Tile, class Y>
+__global__ void __launch_bounds__(kThreads, 2) y_vec4_kernel(const __grid_constant__ Args p) {
+    pdl_wait();
+    y_vec4_stage<R, Tile, Y>(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
+}
+
+/// One-warp direct-z C == 1 y_kernel for narrow decode.
+template <int R, class Y>
+__global__ void __launch_bounds__(kDecodeTile, 16) y_decode_kernel(const __grid_constant__ Args p) {
+    pdl_wait();
+    y_decode_stage<R, Y>(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
+}
+
+/// Single-pass 32-row wide-head y_kernel staging z in shared memory.
+template <class Y>
+__global__ void __launch_bounds__(kWideRow32Tile, 2) y_head32_kernel(const __grid_constant__ Args p) {
+    pdl_wait();
+    y_head32_stage<Y>(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
 }
 
 int padded(int rank) { return (rank + kRanks - 1) / kRanks * kRanks; }
 
-int row_tile(const Args& p, bool wide, int max_rank, int total_out) {
-    if (p.chunk) return kChunkRows;
-    if (p.rows == 1) return 1;
-    if (wide) return p.rows <= 4 ? 4 : (p.rows <= 12 || max_rank <= 64 ? 8 : kChunkRows);
-    if (p.rows <= 8 || total_out <= 2048) return 4;
-    return 8;
-}
-
 template <class X>
-void z_launch(const Args& p, int R, cudaStream_t s) {
-    const int rb = (p.rows + R - 1) / R;
-    const auto go = [&](auto r_tag, auto g_tag) {
+void z_launch(const Args& p, int max_rank, cudaStream_t s) {
+    const auto go256 = [&](auto r_tag, auto g_tag) {
         constexpr int RR = decltype(r_tag)::value, GG = decltype(g_tag)::value;
-        const dim3 grid((unsigned) (p.n * (p.z_ld / GG)), (unsigned) rb);
-        launch_pdl(z_kernel<RR, GG, X>, grid, kThreads, 0, s, p);
+        const int groups = (p.z_ld + GG - 1) / GG;
+        const dim3 grid((unsigned) (p.n * groups), (unsigned) ((p.rows + RR - 1) / RR));
+        launch_pdl(z_256_kernel<RR, GG, X>, grid, kThreads, 0, s, p);
     };
-    const int work = p.n * p.z_ld * rb;
-    if (R == 1) {
-        if (work >= 384) go(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
-        else go(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
-    } else if (R == 4) {
-        if (work >= 512) go(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
-        else if (work >= 192) go(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
-        else go(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
-    } else if (R == 8) {
-        if (work >= 768) go(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{});
-        else if (work >= 384) go(std::integral_constant<int, 8>{}, std::integral_constant<int, 4>{});
-        else go(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{});
+    if (p.chunk) {
+        if (max_rank >= 8 && p.in >= kPairK && (!std::is_same_v<X, float> || p.in < 4096)) {
+            constexpr int R = 8, G = 8;
+            const int groups = (p.z_ld + G - 1) / G;
+            const dim3 grid((unsigned) (p.n * groups), (unsigned) ((p.rows + R - 1) / R));
+            launch_pdl(z_chunk_smem_kernel<X>, grid, kThreads, 0, s, p);
+        } else if (max_rank >= 16 && std::is_same_v<X, float>) {
+            go256(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{});
+        } else if (max_rank >= 8) {
+            go256(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{});
+        } else {
+            go256(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
+        }
+        return;
+    }
+    if (p.rows == 1) {
+        const dim3 grid((unsigned) (p.n * p.z_ld), 1u);
+        launch_pdl(z_pair_kernel<1, 1, X>, grid, 64, 0, s, p);
+        return;
+    }
+    const int nr = p.n * p.z_ld;
+    if (p.rows <= 8) {
+        if (nr >= 192) go256(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
+        else if (nr >= 64) go256(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+        else go256(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
     } else {
-        if (p.chunk || work >= 384) go(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{});
-        else go(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
+        const int work8 = nr * ((p.rows + 7) / 8);
+        if (work8 >= 768) go256(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{});
+        else if (nr >= 48) go256(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
+        else if (nr >= 16) go256(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+        else go256(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
     }
 }
 
 template <class Y>
-void y_launch(const Args& p, int R, int tile, cudaStream_t s) {
-    const dim3 grid((unsigned) p.first[p.n], (unsigned) ((p.rows + R - 1) / R));
-    if (p.chunk) {
-        launch_pdl(y_kernel<kChunkRows, kChunkTile, kThreads, Y>, grid, kThreads, 0, s, p);
-    } else if (tile == kTile) {
-        if (R == 1) launch_pdl(y_kernel<1, kTile, kThreads, Y>, grid, kThreads, 0, s, p);
-        else if (R == 4) launch_pdl(y_kernel<4, kTile, kThreads, Y>, grid, kThreads, 0, s, p);
-        else if (R == 8) launch_pdl(y_kernel<8, kTile, kThreads, Y>, grid, kThreads, 0, s, p);
-        else launch_pdl(y_kernel<kChunkRows, kTile, kThreads, Y>, grid, kThreads, 0, s, p);
+void y_launch(const Args& p, bool wide, int max_rank, int total_out, cudaStream_t s) {
+    Args q = p;
+    auto set_first = [&](int tile) {
+        for (int i = 0; i < q.n; ++i) q.first[i + 1] = q.first[i] + (q.d[i].out + tile - 1) / tile;
+    };
+    if (q.chunk) {
+        set_first(kTile);
+        if (max_rank <= 8) {
+            const dim3 grid((unsigned) q.first[q.n], (unsigned) ((q.rows + 7) / 8));
+            launch_pdl(y_vec4_kernel<8, kTile, Y>, grid, kThreads, 0, s, q);
+        } else {
+            const dim3 grid((unsigned) q.first[q.n], (unsigned) ((q.rows + kChunkRows - 1) / kChunkRows));
+            launch_pdl(y_vec4_kernel<kChunkRows, kTile, Y>, grid, kThreads, 0, s, q);
+        }
+    } else if (wide) {
+        if (q.rows > 16 && max_rank >= 32) {
+            set_first(kWideRow32Tile);
+            const dim3 grid((unsigned) q.first[q.n], (unsigned) ((q.rows + 31) / 32));
+            launch_pdl(y_head32_kernel<Y>, grid, kWideRow32Tile, 0, s, q);
+        } else {
+            set_first(kTile);
+            const int R = q.rows == 1 ? 1 : (q.rows <= 4 ? 4 : (q.rows <= 12 || max_rank <= 64 ? 8 : kChunkRows));
+            const dim3 grid((unsigned) q.first[q.n], (unsigned) ((q.rows + R - 1) / R));
+            if (R == 1) launch_pdl(y_vec4_kernel<1, kTile, Y>, grid, kThreads, 0, s, q);
+            else if (R == 4) launch_pdl(y_vec4_kernel<4, kTile, Y>, grid, kThreads, 0, s, q);
+            else if (R == 8) launch_pdl(y_vec4_kernel<8, kTile, Y>, grid, kThreads, 0, s, q);
+            else launch_pdl(y_vec4_kernel<kChunkRows, kTile, Y>, grid, kThreads, 0, s, q);
+        }
     } else {
-        if (R == 1) launch_pdl(y_kernel<1, kDecodeTile, 32, Y>, grid, 32, 0, s, p);
-        else if (R == 4) launch_pdl(y_kernel<4, kDecodeTile, 32, Y>, grid, 32, 0, s, p);
-        else launch_pdl(y_kernel<8, kDecodeTile, 32, Y>, grid, 32, 0, s, p);
+        set_first(kDecodeTile);
+        const int R = q.rows == 1 ? 1 : (q.rows <= 8 || total_out <= 2048 ? 4 : 8);
+        const dim3 grid((unsigned) q.first[q.n], (unsigned) ((q.rows + R - 1) / R));
+        if (R == 1) launch_pdl(y_decode_kernel<1, Y>, grid, kDecodeTile, 0, s, q);
+        else if (R == 4) launch_pdl(y_decode_kernel<4, Y>, grid, kDecodeTile, 0, s, q);
+        else launch_pdl(y_decode_kernel<8, Y>, grid, kDecodeTile, 0, s, q);
     }
 }
 
@@ -213,14 +351,11 @@ void step(Args& p, Num x_num, Num y_num, const Scratch& scratch, void* stream) {
         lay(in_place ? p.d[0].out : kTile);
         typed(x_num, [&](auto x) { step_launch<decltype(x)>(p, y_num, s); });
     } else {
-        const int R = row_tile(p, wide, scratch.max_rank, total_out);
-        const int tile = p.chunk ? kChunkTile : wide ? kTile : kDecodeTile;
-        lay(tile);
         p.z = scratch.z;
         p.z_ld = padded(scratch.max_rank);
-        if (p.z_ld > 0) typed(x_num, [&](auto x) { z_launch<decltype(x)>(p, R, s); });
-        if (y_num == Num::F32) y_launch<float>(p, R, tile, s);
-        else y_launch<__nv_bfloat16>(p, R, tile, s);
+        if (p.z_ld > 0) typed(x_num, [&](auto x) { z_launch<decltype(x)>(p, scratch.max_rank, s); });
+        if (y_num == Num::F32) y_launch<float>(p, wide, scratch.max_rank, total_out, s);
+        else y_launch<__nv_bfloat16>(p, wide, scratch.max_rank, total_out, s);
     }
     launched("adapter step");
 }

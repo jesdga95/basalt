@@ -249,10 +249,10 @@ void test_slot_meets_media_prefix() {
     // Slot 1: held text prefix (shrink: "ab" vs canonical "a","b")
     rt.bs[1].cached = true;
     rt.bs[1].ids = {10, 11, 3};
-    // Slot 2: holds images (not a text prefix)
+    // Slot 2: holds a picture, then text in other pieces ("a","b" vs canonical "ab")
     rt.bs[2].cached = true;
-    rt.bs[2].ids = {10, 11, 1, 2};
-    rt.bs[2].imgs = {{2, 77}};
+    rt.bs[2].ids = {10, 12, 1, 2};
+    rt.bs[2].imgs = {{1, 77}};
 
     // 1. No recognizable pad configured: stay conservative.
     {
@@ -264,7 +264,7 @@ void test_slot_meets_media_prefix() {
     opts.image_pad_id = 12;
     opts.video_pad_id = 13;
 
-    // 2. Growth before image pad: text slot matches with no turn flag; image-holding slot stays conservative.
+    // 2. Growth before image pad: text slot matches with no turn flag; the slot with a picture holds another conversation.
     {
         auto m = rt.slot_meets({10, 11, 3, 12, 5, 6}, /*media=*/true, 0);
         CHECK(m[0].match == 4 && m[0].held == 4 && !m[0].turn);
@@ -298,7 +298,17 @@ void test_slot_meets_media_prefix() {
         CHECK(me[0].match == 4 && me[0].held == 4 && !me[0].turn);
     }
 
-    // 7. Held text introducing a configured pad token is rejected.
+    // 7. The picture the slot holds, then its reply in the tokenizer's pieces and another picture: the slot's conversation.
+    {
+        auto m = rt.slot_meets({10, 12, 3, 12, 5, 6}, /*media=*/true, 0);
+        CHECK(m[2].match == 4 && m[2].held == 4 && !m[2].turn);
+        CHECK(m[0].match == 1 && m[1].match == 0);
+        rt.bs[2].imgs.clear();   // a pad the model wrote itself is no picture
+        m = rt.slot_meets({10, 12, 3, 12, 5, 6}, /*media=*/true, 0);
+        CHECK(m[2].match == 0);
+    }
+
+    // 8. Held text introducing a configured pad token is rejected.
     {
         opts.image_pad_id = 1;   // ordinary token "a" in slot 0's held={10, 11, 1, 2}
         opts.video_pad_id = 13;
