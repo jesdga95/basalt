@@ -232,6 +232,80 @@ double calibrate_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff) {
 }
 
 
+// Decode-shape counterpart of calibrate_rows_per_sec: same kernel, M=16
+// (one warp tile), timed on weight bytes read. At decode row counts the
+// product is memory-bound, so GB/s of streamed weights is the rate that
+// decides main-vs-peer homes; the prefill bench above saturates tensor
+// cores instead and would price a slow-streaming card as fast.
+double calibrate_decode_expert_rate(int ordinal, int64_t n_embd, int64_t n_ff) {
+    if (n_embd <= 0 || n_ff <= 0 || n_embd % 16 || n_ff % 16) return 0.0;
+    struct Key { int ordinal; int64_t n_embd, n_ff; bool operator<(Key const& o) const {
+        return std::tie(ordinal, n_embd, n_ff) < std::tie(o.ordinal, o.n_embd, o.n_ff); } };
+    static std::mutex cache_mu;
+    static std::map<Key, double> cache;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        auto it = cache.find({ordinal, n_embd, n_ff});
+        if (it != cache.end()) return it->second;
+    }
+    double result = 0.0;
+    int prev_dev = 0;
+    if (cudaGetDevice(&prev_dev) != cudaSuccess || cudaSetDevice(ordinal) != cudaSuccess) {
+        cudaSetDevice(prev_dev);
+        return 0.0;
+    }
+    constexpr int M = 16;
+    const int K1 = (int)n_embd, N1 = (int)(2 * n_ff), K2 = (int)n_ff, N2 = (int)n_embd;
+    __half *A1 = nullptr, *W1 = nullptr, *A2 = nullptr, *W2 = nullptr;
+    float *C1 = nullptr, *C2 = nullptr;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    auto alloc = [&](void** p, size_t bytes) {
+        return *p == nullptr && cudaMalloc(p, bytes) == cudaSuccess;
+    };
+    const bool ok = alloc((void**)&A1, (size_t)M * K1 * 2) && alloc((void**)&W1, (size_t)K1 * N1 * 2) &&
+                    alloc((void**)&A2, (size_t)M * K2 * 2) && alloc((void**)&W2, (size_t)K2 * N2 * 2) &&
+                    alloc((void**)&C1, (size_t)M * N1 * 4) && alloc((void**)&C2, (size_t)M * N2 * 4) &&
+                    cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess;
+    if (ok) {
+        auto run_pair = [&]() {
+            dim3 g1((unsigned)((N1 + 15) / 16), (unsigned)((M + 31) / 32));
+            dim3 g2((unsigned)((N2 + 15) / 16), (unsigned)((M + 31) / 32));
+            calib_gemm_kernel<<<g1, 128>>>(A1, W1, C1, M, N1, K1);
+            calib_gemm_kernel<<<g2, 128>>>(A2, W2, C2, M, N2, K2);
+        };
+        run_pair(); run_pair();
+        cudaDeviceSynchronize();
+        double times[5];
+        bool good = true;
+        for (int rep = 0; rep < 5 && good; ++rep) {
+            cudaEventRecord(ev0);
+            run_pair();
+            cudaEventRecord(ev1);
+            float ms = 0.f;
+            if (cudaEventSynchronize(ev1) != cudaSuccess ||
+                cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) good = false;
+            else times[rep] = (double)ms;
+        }
+        if (good && cudaGetLastError() == cudaSuccess) {
+            std::sort(times, times + 5);
+            const double med_s = times[2] / 1000.0;
+            const double weight_bytes = (double)K1 * (double)N1 * 2.0 + (double)K2 * (double)N2 * 2.0;
+            if (med_s > 0.0) result = weight_bytes / med_s;
+        }
+    }
+    if (ev0) cudaEventDestroy(ev0);
+    if (ev1) cudaEventDestroy(ev1);
+    void* bufs[] = {(void*)A1, (void*)W1, (void*)A2, (void*)W2, (void*)C1, (void*)C2};
+    for (void* p : bufs) if (p) cudaFree(p);
+    cudaSetDevice(prev_dev);
+    {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        cache[{ordinal, n_embd, n_ff}] = result;
+    }
+    return result;
+}
+
+
 double calibrate_link_bytes(int ordinal) {
     static std::mutex cache_mu;
     static std::map<int, double> cache;

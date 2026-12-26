@@ -65,6 +65,14 @@ DeviceRates device_rates(int ordinal);
 // bench fails, in which case callers keep the SM x clock model pricing.
 double calibrate_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff);
 
+// Measured decode-shape expert service rate of `ordinal` in weight bytes
+// per second: one gate/up + down expert product at M=16 rows (a decode
+// window of <=4 rows padded to one warp tile), median of 5. Decode reads
+// each expert's weights once, so this streaming rate -- not the M=2048
+// prefill rows/s above -- prices how many experts a card should hold.
+// 0 on failure; cached per (device, geometry).
+double calibrate_decode_expert_rate(int ordinal, int64_t n_embd, int64_t n_ff);
+
 // Measured one-direction host<->device copy rate of `ordinal` in bytes per
 // second (pinned 64 MiB buffer, median of 5). Used when the driver reports
 // no PCIe link for the card (integrated GPUs), where device_rates() leaves
