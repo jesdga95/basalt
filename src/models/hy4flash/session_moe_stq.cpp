@@ -117,7 +117,9 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             std::vector<ActiveExp> ram_elig;
             ram_elig.reserve(ram_list.size());
             for (const ActiveExp& ae : ram_list) {
-                if (peer_f16_ok && ae.ne <= kStqFusedRows) {
+                // Never stage tiny fused RAM experts (<= kStqFusedRows) to the peer: transferring a full ~3.6 MB blob
+                // for a few rows plus serialized single-expert fused launch and return copy is slower than running on main.
+                if (ae.ne <= kStqFusedRows) {
                     main_bytes += (double) ae.ebytes;
                     other.push_back(ae);
                 } else {
@@ -141,7 +143,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             for (const ActiveExp& ae : ram_elig) r_items.push_back({ae.ne, ae.ebytes});
             const StqPeerSplit split = plan_stq_peer_split(rates->link0, rates->link1, rates->rows0, rates->rows1, R,
                                                            L, kStqFusedRows, peer_f16_ok, main_work, main_bytes,
-                                                           p_items, r_items);
+                                                           p_items, r_items, sp->has_p2p(),
+                                                           sp->peer_scale());
             if (split.pull_from_peer > 0) {
                 other.insert(other.end(), peer_list.begin(),
                              peer_list.begin() + (std::ptrdiff_t) split.pull_from_peer);
