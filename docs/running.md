@@ -83,10 +83,10 @@ the K/V already there. A text turn that omits the previous reply's thinking stil
 keeps the latest turn checkpoint. Sharing only the system prompt does not suffice.
 The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
 `x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`. A request with none picks a
-slot by the longest shared prefix, then the least recently used; an empty slot can take precedence over a short shared prefix. A session may hold several slots: a client may send one session id for a
+slot by the longest shared prefix, then the least recently used; a conversation more than twice as long as that prefix keeps its slot while another one the request may take, the session's own included, is empty, or holds next to nothing beyond the prefix and taking it costs far less. A session may hold several slots: a client may send one session id for a
 session and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id` and `x-session-affinity`, which
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
-takes an unowned one first; with every slot owned, the session's own least recently used one comes before another session's.
+takes an unowned one first (but see the rule for a much longer conversation above); with every slot owned, the session's own least recently used one comes before another session's.
 
 ### Prompts beside decoding slots
 
