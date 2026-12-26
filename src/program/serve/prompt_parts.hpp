@@ -42,6 +42,14 @@ inline int folded_prompt_rows(int64_t pos, int64_t pending, int64_t checkpoint, 
     return (int) std::min<int64_t>(width, pending);
 }
 
+/// Reserve the rows the slot will actually feed. A forced read can be wider than the decode window.
+template <class Slot, class Session>
+int slot_window_reserve_rows(const Slot& sl, const Session& s) {
+    if (sl.pend.empty()) return s.max_window();
+    const int width = s.prompt_fold_rows();
+    return folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, width > 0 ? width : s.max_window());
+}
+
 /// Keep folded prompt-reading slots on the model's single-window plan. Split only groups that include
 /// a slot flagged by `limited(i)`, in their original order, without shortening any slot's forced window.
 template <class Limited>
@@ -137,17 +145,17 @@ inline bool document_pass(int64_t pos, int64_t end) {
 /// A short question or labeled request on the last line of a long first user turn. Only suggest where to save fresh state.
 /// Restore still compares every token of the prefix, including the token that ends the preceding line.
 template <class Bytes>
-int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t marker, Bytes bytes, int64_t from = 0) {
+int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t marker, Bytes bytes, int64_t from = 0, bool creating = true) {
     constexpr int64_t prefix = 384, shortest = 4, longest = 64;
-    if (marker < 0 || turn < prefix + shortest || turn != (int64_t) ids.size() - 1) return -1;
+    if (marker < 0 || from < 0 || (!creating && turn > 8192) || turn < prefix + shortest || turn != (int64_t) ids.size() - 1) return -1;
     bool question = false;
-    for (int64_t i = turn - 1; i >= turn - longest - 1; --i) {
+    for (int64_t i = turn - 1; i >= turn - longest - 1 && i >= prefix - 1; --i) {
         const std::string_view text = bytes(ids[(size_t) i]);
         if (text.empty()) return -1;
         if (text.find('\n') != std::string_view::npos) {
             const int64_t split = i + 1;
             if (split <= from || text.back() != '\n' || turn - split < shortest) return -1;
-            if (!question) {
+            if (!question && creating) {
                 // A label can span tokens. Include the first byte after its space.
                 constexpr size_t limit = 10;  // "Request: " plus one
                 std::string lead;
@@ -156,11 +164,11 @@ int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t
                 for (std::string_view label : {"Task: ", "Query: ", "Request: "})
                     if (lead.starts_with(label) && lead.find_first_not_of(" \t\r", label.size()) == label.size())
                         question = true;
-                if (!question) return -1;
             }
+            if (!question) return -1;
             const auto end = ids.begin() + turn;
             const auto user = std::find(ids.begin(), end, marker);
-            if (user == end || split - (user - ids.begin()) < prefix) return -1;
+            if (user == end || (!creating && from && user - ids.begin() != from) || split - (user - ids.begin()) < prefix) return -1;
             if (std::find(user + 1, end, marker) != end) return -1;
             return split;
         }
@@ -169,15 +177,275 @@ int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t
     return -1;
 }
 
-/// After restoring the system root, look for a repeated document followed by a different short question.
-/// The previous tokens only locate a cut. The checkpoint comes from reading the current prompt.
-inline int64_t repeated_document_boundary(const std::vector<int32_t>& previous, const std::vector<int32_t>& prompt,
-                                          int64_t root, int64_t turn) {
-    if (root < 256 || turn <= root || turn > (int64_t) prompt.size()) return -1;
+// A long single user message may end in a new multi-line request on each read.
+// A label only proposes where to save newly computed state. It never permits a hit.
+inline bool packet_label(std::string_view text) {
+    // A delimited request after a long document can use the same checkpoint
+    // as a heading. Only propose a split. Restore still compares the tokens.
+    if (text.starts_with("<")) {
+        for (std::string_view tag : {"<question>", "<query>", "<task>", "<request>", "<instructions>"})
+            if (text.starts_with(tag)) return true;
+        return false;
+    }
+    for (std::string_view h : {"### ", "## ", "# "})
+        if (text.starts_with(h)) { text.remove_prefix(h.size()); break; }
+    for (std::string_view word : {"Task", "Question", "Request", "Query", "Instructions"}) {
+        if (!text.starts_with(word)) continue;
+        const auto rest = text.substr(word.size());
+        return rest.starts_with(": ") || rest.starts_with(":\n") || rest.starts_with("\n") ||
+               rest.starts_with("\r\n") || rest.starts_with(":\r\n");
+    }
+    return false;
+}
+
+inline bool packet_size(int64_t prefix, int64_t tail) {
+    return prefix >= 8192 && tail >= 4 && tail <= (prefix >= 32768 ? 2048 : 320);
+}
+
+/// A prior turn only locates the split. The checkpoint comes from reading the current prompt.
+inline int64_t shared_document_root(const std::vector<int32_t>& previous, const std::vector<int32_t>& prompt,
+                                    int64_t turn, int64_t minimum, int64_t origin, bool packets) {
+    if (minimum <= 0 || turn <= minimum || turn > (int64_t) prompt.size()) return -1;
     const int64_t limit = std::min<int64_t>(turn, previous.size());
-    if (limit - root <= 256) return -1;
+    if (limit <= minimum) return -1;
     const int64_t same = std::mismatch(previous.begin(), previous.begin() + limit, prompt.begin()).first - previous.begin();
-    return same >= root + 256 && same < limit && turn - same <= 128 ? same : -1;
+    if (same < minimum || same == limit) return -1;
+    if (turn - same > 128 && !(packets && packet_size(same - origin, turn - same))) return -1;
+    return same;
+}
+
+/// Keep the restored system root pinned and save the repeated document in an ordinary slot.
+inline int64_t repeated_document_boundary(const std::vector<int32_t>& previous, const std::vector<int32_t>& prompt,
+                                          int64_t root, int64_t turn, bool packets = false) {
+    if (root < 256 || turn <= root || turn - root <= 256) return -1;
+    return shared_document_root(previous, prompt, turn, root + 256, root, packets);
+}
+
+// Also recognize a closed data section with an unlabeled instruction.
+// Match a complete line across token boundaries, without a prompt-sized
+// string. Only the checkpoint position is a hint, never the cache key.
+template<class Bytes>
+bool closed_section(const std::vector<int32_t>& ids, int64_t start, int64_t end, Bytes bytes) {
+    char tail[24];
+    size_t off = sizeof tail;
+    for (int64_t j = end; j >= start && off; --j) {
+        const std::string_view t = bytes(ids[(size_t) j]);
+        if (t.empty()) return false;
+        const size_t count = std::min(off, t.size());
+        off -= count;
+        t.copy(tail + off, count, t.size() - count);
+        if (j == end && t.find_last_not_of("\r\n") == std::string_view::npos && t.size() > 4) return false;
+    }
+    std::string_view text(tail + off, sizeof tail - off);
+    for (int line = 0; line < 2 && text.ends_with('\n'); ++line) {
+        text.remove_suffix(1);
+        if (text.ends_with('\r')) text.remove_suffix(1);
+    }
+    for (std::string_view mark : {"\n</document>", "\n</context>", "\n</source>", "\n</reference>", "\n</data>", "\n```"})
+        if (text.ends_with(mark)) return true;
+    return false;
+}
+
+// A short question and its answer instructions can occupy different lines.
+// Only suggest a save point after a blank line, never a cache hit.
+template<class Bytes>
+bool paragraph_request(const std::vector<int32_t>& ids, int64_t end, int64_t turn, Bytes bytes) {
+    if (turn - end - 1 > 96 || end < 3) return false;
+    char prefix[4];
+    size_t offset = sizeof prefix;
+    for (int64_t i = end; i >= end - 3 && offset; --i) {
+        const std::string_view piece = bytes(ids[(size_t) i]);
+        if (piece.empty()) return false;
+        const size_t len = std::min(offset, piece.size());
+        offset -= len;
+        piece.copy(prefix + offset, len, piece.size() - len);
+    }
+    const std::string_view before(prefix + offset, sizeof prefix - offset);
+    if (!before.ends_with("\n\n") && !before.ends_with("\r\n\r\n")) return false;
+    char body[512];
+    size_t used = 0;
+    for (int64_t i = end + 1; i < turn; ++i) {
+        const std::string_view piece = bytes(ids[(size_t) i]);
+        if (piece.empty() || piece.size() > sizeof body - used) return false;
+        used += piece.copy(body + used, piece.size());
+    }
+    const std::string_view text(body, used);
+    const auto line = text.find('\n');
+    if (line == text.npos || line < 8 || line + 8 >= text.size() || text.find('\n', line + 1) != text.npos) return false;
+    const auto last = text.substr(line + 1);
+    return text.substr(0, line).find('?') != text.npos || last.starts_with("Return ") ||
+           last.starts_with("Respond ") || last.starts_with("Answer ") || last.starts_with("Output ");
+}
+
+template<class Bytes>
+int64_t document_packet(const std::vector<int32_t>& ids, int64_t turn, int64_t start, int64_t marker, Bytes bytes) {
+    if (start < 0 || marker < 0 || turn <= start || turn - start < 2052 || turn >= (int64_t) ids.size()) return -1;
+    for (int64_t i = turn - 1; i >= start + 2047 && i >= turn - 2049; --i) {
+        const std::string_view piece = bytes(ids[(size_t) i]);
+        if (piece.empty()) return -1;
+        if (piece.back() != '\n' || !packet_size(i + 1 - start, turn - i - 1)) continue;
+        std::string_view next = bytes(ids[(size_t) i + 1]);
+        if (next.empty()) continue;
+        bool labeled = false;
+        if (std::string_view("#TQRI<").find(next.front()) != std::string_view::npos) {
+            char buffer[20];
+            size_t n = 0;
+            for (int64_t j = i + 1; j < turn && n < sizeof buffer; ++j)
+                n += std::string_view(bytes(ids[(size_t) j])).copy(buffer + n, sizeof buffer - n);
+            labeled = packet_label({buffer, n});
+        }
+        if (!labeled && (next.front() < 'A' || next.front() > 'Z' ||
+                         (!closed_section(ids, start, i, bytes) && !paragraph_request(ids, i, turn, bytes)))) continue;
+        const auto first = std::find(ids.begin(), ids.begin() + turn, marker);
+        if (first > ids.begin() + i - 2047 || (start && first != ids.begin() + start)) return -1;
+        if (!packet_size(i + 1 - (first - ids.begin()), turn - i - 1)) return -1;
+        if (std::find(first + 1, ids.begin() + turn, marker) != ids.begin() + turn) return -1;
+        return i + 1;
+    }
+    return -1;
+}
+
+// A long new user message may end with a different request in any language.
+// This position is only a proposal for the new read. Restore still compares
+// every token, including the part of the last line within the prefix.
+inline int64_t unsplit_prefix(const std::vector<int32_t>& ids, int64_t turn, int64_t marker,
+                              bool extended = false, int64_t limit = 262144) {
+    if (turn < 4096 || turn > (extended ? limit : 49152) || turn >= (int64_t) ids.size() || marker < 0) return -1;
+    const auto first = std::find(ids.begin(), ids.begin() + 256, marker);
+    if (first == ids.begin() + 256 || std::find(first + 1, ids.begin() + turn, marker) != ids.begin() + turn)
+        return -1;
+    return (turn - 128) / 16 * 16;
+}
+
+// Place a fallback inside the same final pass for edits to the last few lines.
+// Allow a longer re-read when there is more to salvage. Leave room for the
+// question within an 832-token restored read. Restore checks the entire prefix.
+constexpr int64_t prior_document_point(int64_t pos, int64_t end, int64_t limit = 262144) {
+    if (end < 4096 || end > limit || pos >= end || pos < end - 160) return -1;
+    const int64_t tail = std::clamp<int64_t>(end / 48, 192, 704);
+    return std::min(end - tail, pos - 96) / 32 * 32;
+}
+
+// Save a closer point for the last few lines without displacing the
+// existing fallback. It leaves at least two full windows on either side.
+constexpr int64_t near_document_point(int64_t earlier, int64_t line, int64_t limit = 262144) {
+    if (earlier < 1024 || line <= earlier || line > limit) return -1;
+    const int64_t point = (line - 64) / 32 * 32;
+    return point - earlier >= 64 ? point : -1;
+}
+
+// Use a whole number of 32-row windows before the new root. This keeps
+// a late edit from adding an extra window to the suffix that will be read.
+constexpr int64_t renewed_document_point(int64_t from, int64_t end, int64_t hint) {
+    if (end < 4096 || end > 262144 || from < 1024 || from >= end || end - from > 832 ||
+        hint >= end || hint < from + (end - from <= 256 ? 64 : 96)) return -1;
+    return from + (hint - from) / 32 * 32;
+}
+
+// A recent complete line can avoid replaying most of the tail. Keep a few
+// tokens of context when the last line is just a short formatting hint.
+template <class Bytes>
+int64_t document_prefix(const std::vector<int32_t>& ids, int64_t turn, int64_t marker, const Bytes& bytes,
+                        bool extended = false, int64_t limit = 262144) {
+    const int64_t fallback = unsplit_prefix(ids, turn, marker, extended, limit);
+    if (fallback < 0) return -1;
+    // After a long document retain a final instruction as short as four
+    // tokens. Even an imprecise hint must pass a full token comparison.
+    for (int64_t i = turn - (extended ? 5 : 13); i >= turn - 129; --i) {
+        const std::string_view word = bytes(ids[(size_t) i]);
+        if (!word.empty() && word.back() == '\n') {
+            const int64_t pos = i + 1;
+            // Stay clear of a boundary with too few rows for convolution.
+            return pos % 16 < 8 ? pos / 16 * 16 : pos;
+        }
+    }
+    return fallback;
+}
+
+// Cover edits inside a single staged text read. A midpoint maximizes
+// expected saved rows under a uniform edit position. Round down so that a
+// prefix remains eligible even when an edit touches a nearby chunk boundary.
+constexpr int64_t interior_document_point(int64_t end, int64_t prior, size_t held, int capacity) {
+    if (end < 8192 || end > 49152 || capacity < 6 || held > (size_t) capacity - 5 ||
+        prior <= 0 || prior >= end) return -1;
+    const int64_t mid = end / 2048 * 1024;
+    return mid + 1024 <= prior ? mid : -1;
+}
+
+// A long document may already have a separate aligned beginning. Put
+// the middle of its remaining gap on a chunk boundary. Leave room for
+// two later captures, the document end and the end of this turn.
+constexpr int64_t final_document_point(int64_t from, int64_t end, int64_t prior, size_t held, int capacity) {
+    if (from < 32768 || from % 16384 || end <= from || end > 262144 || end - from > 49152 ||
+        prior >= end || prior < from + 16384 || capacity < 6 || held > (size_t) capacity - 5) return -1;
+    const int64_t point = from + (prior - from + 8192) / 16384 * 8192;
+    return point + 8192 <= prior ? point : -1;
+}
+
+// An unsplit first message can also save the last complete line on a
+// smaller staged read. Require a real line ending, a substantial prefix
+// and a single turn. The next request still compares every token.
+template<class Bytes>
+int64_t short_document_point(const std::vector<int32_t>& ids, int64_t turn, int64_t marker, const Bytes& bytes,
+                             size_t held, int capacity) {
+    if (turn < 644 || turn >= 4096 || turn >= (int64_t) ids.size() || marker < 0 ||
+        capacity < 6 || held > (size_t) capacity - 2) return -1;
+    const auto first = std::find(ids.begin(), ids.begin() + 256, marker);
+    if (first == ids.begin() + 256 || std::find(first + 1, ids.begin() + turn, marker) != ids.begin() + turn)
+        return -1;
+    for (int64_t i = turn - 5; i >= 639 && i >= turn - 129; --i) {
+        const std::string_view word = bytes(ids[(size_t) i]);
+        if (!word.empty() && word.back() == '\n') {
+            const int64_t pos = i + 1;
+            return pos % 16 < 8 ? pos / 16 * 16 : pos;
+        }
+    }
+    return -1;
+}
+
+// A deep first user message keeps its original pass boundaries. Capture only
+// within the final staged pass, ahead of the ordinary root if the read splits.
+// A repeated branch must still match all tokens through the selected position.
+constexpr int64_t kDeepDocumentLimit = 1 << 20;
+template <class Bytes>
+int64_t deep_document_point(const std::vector<int32_t>& ids, int64_t turn, int64_t marker,
+                            int64_t split, const Bytes& bytes) {
+    if (turn <= 262144 || turn > kDeepDocumentLimit) return -1;
+    if (split > 0) {
+        if (unsplit_prefix(ids, turn, marker, true, kDeepDocumentLimit) < 0) return -1;
+        return prior_document_point(split, turn, kDeepDocumentLimit);
+    }
+    return document_prefix(ids, turn, marker, bytes, true, kDeepDocumentLimit);
+}
+
+// Only the final staged pass can save a prefix. Its normal running-state
+// check rejects an intermediate pass or a final tail read as windows.
+// For a long extension let the usual cache eviction policy rotate an
+// older leaf. Retain the spare slots rule on short reads.
+constexpr bool append_checkpoint(int64_t from, int64_t turn, size_t held, int capacity) {
+    if (from < 1024 || turn > kDeepDocumentLimit || turn <= from || turn - from <= 832 ||
+        capacity < 6 || held > (size_t) capacity) return false;
+    return turn - from > 4096 || held + 2 <= (size_t) capacity;
+}
+
+// With a spare slot retain part of the new section in case it gets
+// edited. A point before the final pass is automatically ignored.
+constexpr int64_t append_fallback(int64_t from, int64_t point) {
+    if (point <= from || from < 1024 || point > kDeepDocumentLimit) return -1;
+    const int64_t back = std::min<int64_t>((point - from) / 64, 256) * 32;
+    return back >= 64 ? point - back : -1;
+}
+
+// A document hint never grants permission to reuse a prefix on its own.
+template<class Bytes>
+int64_t appended_document_point(const std::vector<int32_t>& ids, int64_t from, int64_t turn, int64_t marker,
+                                const Bytes& bytes, size_t held, int capacity) {
+    if (!append_checkpoint(from, turn, held, capacity)) return -1;
+    const int64_t at = document_prefix(ids, turn, marker, bytes, true, kDeepDocumentLimit);
+    if (at < from + 3 || at >= turn) return -1;
+    // Full prompt chunks start at multiples of 16 relative to the
+    // restored state. Leave a complete convolution history at the cut.
+    return turn - from <= 4096 ? at : from + (at - from) / 16 * 16;
 }
 
 /// The exact edge of the final projected media block, using the same pad run as prefill.
@@ -215,7 +483,19 @@ inline std::vector<int64_t> stride_stops(int64_t at, int64_t end, int64_t root, 
     return out;
 }
 
-/// A checkpoint inside a long prompt part (stride_stops), beside the root and the turn ends.
+/// A long system prompt may have aligned edit points before its root. Keep these with the optional
+/// strides so that the first ordinary checkpoint, pinned during turn rotation, is the whole system.
+/// An edit point in the user's document has no turn marker at its synthetic root.
+inline core::ConversationCheckpoint::Source part_checkpoint_source(const std::vector<int64_t>& ids, int64_t to,
+                                                                  int64_t root, int64_t turn_token, bool stride, bool edit) {
+    using Ck = core::ConversationCheckpoint;
+    if (to == root) return Ck::kRoot;
+    const bool system_edit = edit && turn_token >= 0 && to >= 0 && to < root && root < (int64_t) ids.size() &&
+                             ids[(size_t) root] == turn_token;
+    return stride || system_edit ? Ck::kPeriodic : Ck::kTurnEnd;
+}
+
+/// A checkpoint inside a long prompt part, beside the root and the turn ends.
 template <class Checkpoint>
 bool is_stride(const Checkpoint& c) {
     if constexpr (requires { c.source; Checkpoint::kPeriodic; }) return c.source == Checkpoint::kPeriodic;

@@ -201,7 +201,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const uint64_t cells = cell_bytes(lg, kv, mtp) * (uint64_t) want + (4ull << 20);
     const uint64_t slot_fixed = tp_slot_bytes(lg, mtp, vr);
     const uint64_t logits[2] = {(uint64_t) vr * (uint64_t) (V + V / 2) * 4, (uint64_t) vr * (uint64_t) (V / 2) * 4};
-    const uint64_t scratch[2] = {batch_bytes(lg, 0, vr, want, true, true, false), batch_bytes(lg, 0, vr, want, false, true, false)};
+    const uint64_t scratch[2] = {batch_bytes(lg, 0, vr, want, true, true), batch_bytes(lg, 0, vr, want, false, true)};
     const uint64_t vhead_scr = vhead ? (uint64_t) basalt::kernels::mx_vhead_scratch_bytes() : 0;
     const int def_reserve = models::default_vram_reserve_mib(models::kMistral5Reserve, 2);
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def_reserve, 0);

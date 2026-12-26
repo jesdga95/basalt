@@ -23,6 +23,8 @@ int g_fail = 0;
 
 struct FakeSession final : basalt::model::ModelSession {
     int trim_zero_calls = 0;
+    mutable int document_checks = 0;
+    bool document_checkpoints() const override { ++document_checks; return true; }
     void kv_trim(int64_t pos) override { if (pos == 0) ++trim_zero_calls; }
     basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
@@ -41,7 +43,10 @@ struct TestRuntime final : Runtime {
     bool vram_command(const std::string&, std::string&, bool, std::string*) override { return false; }
     void sleep_command(bool, std::string&, std::string&) override {}
     Flow run_request() override { return Flow::quit; }
-    bool park_current(size_t, int64_t) override { return true; }
+    // Count parking decisions independently of the runtime's memory accounting.
+    template<class Held> static Held held_type(bool (Runtime::*)(Held, int64_t));
+    int park_calls = 0;
+    bool park_current(decltype(held_type(&Runtime::park_current)), int64_t) override { ++park_calls; return true; }
     int64_t slot_ctx = 4096;
     std::function<bool(int, const ConvCheckpoint*, std::string&)> on_copy;
     bool copy_from_slot(int s, const ConvCheckpoint* ck, std::string& e) override { return on_copy ? on_copy(s, ck, e) : false; }
@@ -68,6 +73,7 @@ struct TestRequest final : Request {
     using Request::ids32;
     using Request::n;
     using Request::req_reply;
+    using Request::req_score;
     using Request::reply_drawn;
     using Request::max_new;
     using Request::resume;
@@ -347,6 +353,35 @@ int main() {
         s.checkpoints = {root};
         return s;
     };
+    // A 54-token question must be allowed to replace the long document when switching to an unrelated turn.
+    // Exercise the short path and a request long enough to look for a document split.
+    for (int length : {4, 512}) {
+        std::vector<int32_t> turn{10, 4, 2};
+        turn.resize(length, 5);
+        Harness h(turn, length + 4);
+        h.opts.max_context = 131072;
+        h.opts.batch = 1;
+        h.opts.prompt_cache = 6;
+        h.opts.prompt_cache_root = 256;
+        h.opts.turn_token = 4;
+        h.rt.check_pool = 4;
+        h.rt.bs.resize(1);
+        h.rt.live = {10, 4, 1};
+        h.rt.live.resize(54, 5);
+        h.rt.conversations.emplace(0, 1);
+        auto doc = make_parked({10, 4});
+        doc.live.ids.resize(65536, 6);
+        doc.checkpoints.front().source = ConvCheckpoint::kTurnEnd;
+        doc.checkpoints.front().ids = doc.live.ids;
+        doc.live.ids.push_back(5);
+        h.rt.conversations->put_slot(std::move(doc), 1);
+        h.req.req_score = -1;
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.resume == 0);
+        CHECK(h.rt.park_calls == 1);
+        CHECK(h.rt.conversations->slot_size() == 1 && h.rt.conversations->take(0).park_deferrals == 0);
+        CHECK(h.rt.sess.document_checks == (length > 256 ? 1 : 0));
+    }
     {   // Deferred admit_room() parks a third conversation and evicts the initially selected RAM entry:
         // restore() must reselect after admission instead of taking the wrong shifted index.
         Harness h({1, 2, 3, 4}, 0, 1000);

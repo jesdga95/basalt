@@ -778,10 +778,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     kv_pool_[1].pool.set_budget(cells + slot_fixed + (4ull << 20));
     const uint64_t logits_r0 = (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;   // striped: + r0_logits_
     const uint64_t logits_r1 = (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
-    const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false);
-    const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false);
+    const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/true, /*tensor=*/true);
+    const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*tensor=*/true);
     const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
     const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
     const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
@@ -871,7 +869,7 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
         batch_[r] = std::make_unique<BatchScratch>();
         bk::moe_plan_warm(pack_.geo.n_expert);
         return batch_init(*batch_[r], local_geo_, 0, verify_rows_, ctx_, 1, mtp_, er, /*need_lp=*/r == 0,
-                          /*need_draft_screen=*/true, /*need_draft_logits=*/false);
+                          /*tensor=*/true);
     };
     tp_worker_->run_pair([&] { ok0 = init_rank(0, e0); }, [&] { ok1 = init_rank(1, e1); });
     if (!ok0 || !ok1) {

@@ -2,6 +2,7 @@
 // full -> partial lend -> incremental swaps -> full refill transitions, failed refreshes, and boundary cases.
 #include "models/mistral5/residency.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -9,10 +10,10 @@ namespace {
 using basalt::models::mistral5::DecodePlan;
 using basalt::models::mistral5::ResidencyState;
 using basalt::models::mistral5::append_batch_graph_key;
-using basalt::models::mistral5::single_window_graph_key;
-using basalt::models::mistral5::single_window_graph_keys;
 using basalt::models::mistral5::draft_graph_key;
 using basalt::models::mistral5::draft_graph_keys;
+using basalt::models::mistral5::single_window_graph_key;
+using basalt::models::mistral5::single_window_graph_keys;
 
 int g_fail = 0;
 
@@ -109,20 +110,50 @@ void test_decode_plan() {
 }  // namespace
 
 int main() {
+    std::vector<uint64_t> seen;
     test_decode_plan();
     for (int64_t bucket : {1024, 2048, 8192, 16384, 262144}) {
         for (int steps = 1; steps <= 3; ++steps) {
-            const auto gpu = draft_graph_key(bucket, steps, false, false);
-            const auto ram = draft_graph_key(bucket, steps, true, true);
-            const auto off = draft_graph_key(bucket, steps, false, true);
-            check(off != gpu && off != ram && draft_graph_keys(off) == bucket, "doorbell and RAM policies distinguish drafts");
-            check(gpu != ram, "different RAM policies need different graphs");
-            check(draft_graph_keys(gpu) == bucket, "retain current GPU draft bucket");
-            check(draft_graph_keys(ram) == bucket, "retain current RAM draft bucket");
-            check(draft_graph_keys(ram) != 2 * bucket, "evict old bucket when context doubles");
+            for (int first = 0; first < steps; ++first) {
+                for (bool collect : {false, true}) {
+                    for (bool ram : {false, true}) {
+                        for (bool off : {false, true}) {
+                            const auto key = draft_graph_key(bucket, collect, first, steps, ram, off);
+                            check(std::find(seen.begin(), seen.end(), key) == seen.end(),
+                                  "draft graphs distinguish step bounds, collection, RAM policy and host hand-off");
+                            check(draft_graph_keys(key) == bucket, "draft eviction recovers the original bucket");
+                            seen.push_back(key);
+                        }
+                    }
+                }
+            }
         }
     }
     constexpr size_t kTotal = 8;
+
+    // An unpublished bank still consumes memory. A returned bank has a stale table but no allocation.
+    {
+        using basalt::models::mistral5::copy_bank_bytes;
+        constexpr uint64_t stride = 256, pad = 16;
+        const uint8_t data[2] = {};
+        const std::vector<const uint8_t*> bank{data, nullptr, data + 1};
+        const uint64_t held = copy_bank_bytes(data, bank, stride, pad);
+        check(held == 2 * stride + pad && !copy_bank_bytes(nullptr, bank, stride, pad),
+              "each live bank charges its occupied entries and one pad");
+        ResidencyState active;
+        active.reset(4);
+        run_full(active, {1, 1, 1, 0});
+        const auto report = [&](uint64_t charge, bool visible, int64_t expected) {
+            int64_t slots = 2;
+            uint64_t bytes = 2 * stride;
+            active.report_copies(slots, bytes, charge, visible);
+            return slots == expected && bytes == 2 * stride + charge;
+        };
+        check(report(held, false, 2), "saved copies add bytes without publishing slots");
+        check(report(held, true, 3), "partial transfer adds only the published slot");
+        run_incremental(active, {1, 1, 1, 0}, {1, 1, 1, 1});
+        check(report(held, true, 4) && report(0, true, 2), "release removes copies before a table refresh");
+    }
 
     // Empty table: never reports all_on_card.
     {

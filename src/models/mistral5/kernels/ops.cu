@@ -559,14 +559,10 @@ __global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__
     }
 }
 
-// gdp_scan_kernel's recurrence for a prompt slice: a row's dots of the state with k_0..k_{n-1} and q are taken together
-// before the row's steps (the state before the steps, decayed after the sum), the steps' coupling is the inner products
-// of gdp_gram: step j sees k_j . s + sum_{i<j} d_i (k_i . k_j), and the output is q . s + sum_j d_j (k_j . q).
-// A state row (kGdpK values) is spread over 8 lanes, 16 values each (4 float4 chunks, chunk c of lane p at c * 8 + p), a warp
-// holds 4 value rows, a block 16 or 32 value rows of one head. A producer warp feeds them: separate lanes copy each row's q, k's,
-// record and the block's v values to a ring of kScanStages rows in shared memory with bulk copies and an mbarrier a row, the
-// consumers' arrivals on a second one freeing the slot; the consumers' per-row reads are shared-memory ones and their 8
-// lanes' dots are summed in 3 shuffle steps.
+// Compute all key and query dots against the initial state, then apply decay. With gdp_gram's inner products,
+// step j sees k_j . s + sum_{i<j} d_i (k_i . k_j) and the output is q . s + sum_j d_j (k_j . q).
+// One producer warp stages the inputs in a shared ring for 16 or 32 value rows of a head. Each consumer warp
+// handles four rows, eight lanes per dot. Two barriers per slot signal when inputs are ready and when the slot is free.
 constexpr int kScanStages = 8;
 constexpr int kScanRec = 16;    // a row's decay, betas and inner products
 constexpr int kScanRowsWarp = 4;
@@ -827,7 +823,8 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
     if (rows <= 0) return;
     if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_prep: 2 to 9 taps");
     const int cols = s.conv_cols();
-    bk::launch_pdl(gdp_conv_prep_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
+    if (!ab && rows > kSoloRows) throw std::runtime_error("mistral5 gdp_conv_prep: decay buffer required");
+    bk::launch_pdl(gdp_conv_prep_kernel, dim3((unsigned) (cols / kGdpK + (ab != nullptr)), (unsigned) rows), dim3(kGdpK), 0,
                    (cudaStream_t) stream, proj, ld, w, state, cols, s.conv, out, in_copy, ab, ld_ab, a_log, dt_bias,
                    s.heads, s.n);
     check("gdp_conv_prep");
@@ -930,6 +927,7 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
 
 void gdp_commit(const float* conv, const float* ab, float* state, int layers, int kept, const GdpShape& s, void* stream) {
     if (layers <= 0 || kept <= 0) return;
+    if (kept > (layers == 1 ? kSoloRows : kRows)) throw std::runtime_error("mistral5 gdp_commit: rows");
     const dim3 grid((unsigned) ((s.heads * kGdpV + kScanWarps - 1) / kScanWarps), (unsigned) layers);
     const auto launch = [&](auto kernel) {
         bk::launch_pdl(kernel, grid, dim3(kScanWarps * 32), 0, (cudaStream_t) stream, conv, ab, state, kept, s.heads);
@@ -996,3 +994,5 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
 }
 
 }  // namespace basalt::models::mistral5
+
+#include "gdp_prompt.cuh"

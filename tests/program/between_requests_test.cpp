@@ -45,7 +45,7 @@ struct TestRuntime final : Runtime {
         if (activate_on_request && !bs.empty()) bs[0].active = true;
         return Flow::next;
     }
-    bool park_current(size_t, int64_t) override { return false; }
+    bool park_current(basalt::core::ConversationCharge, int64_t) override { return false; }
     bool copy_from_slot(int, const ConvCheckpoint*, std::string&) override { return false; }
     int64_t slot_context(int) const override { return 4096; }
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }

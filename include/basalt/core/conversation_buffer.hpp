@@ -264,6 +264,12 @@ public:
         std::vector<ConversationBuffer::Segment>().swap(free_);
         if (freed && reclaim_heap) basalt::platform::release_free_heap();
     }
+    // A branch reserve lends whole segments. A smaller ready tail cannot fund one.
+    void discard_tails() {
+        free_.erase(std::remove_if(free_.begin(), free_.end(), [](const auto& s) {
+            return s.capacity() != ConversationBuffer::segment_bytes;
+        }), free_.end());
+    }
     void trim(size_t segments, bool reclaim_heap = true) {
         if (segments == 0) clear(reclaim_heap);
         else if (free_.size() > segments) {

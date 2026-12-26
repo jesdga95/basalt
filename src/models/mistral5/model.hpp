@@ -26,11 +26,8 @@
 
 namespace basalt::models::mistral5 {
 
-// A single session can use a wider verification window. Batch windows keep the per-slot record stride.
-constexpr int kSoloRows = 2 * kRows;
 // The logits below a row's best that mx_vhead scores exactly for a min_p list without a top_k: min_p down to exp(-7), 0.0009.
 constexpr float kVheadDepth = 7.0f;
-static_assert(kSoloRows <= 32);
 
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
@@ -140,7 +137,8 @@ public:
     /// (`pick`, -1 none) noted, the tokens the subset lacks given spare rows (their head rows, their 2-bit copy and their
     /// map entries rewritten on `stream`). Rows only ever hold a token's own row, so a slot's draft read alongside picks
     /// from rows that are some token's.
-    void draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream);
+    /// A single-slot screened head masks unused rows. Its batched picker requires ordinary IDs.
+    bool draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream);
     const float* readout(int rank = 0) const { return readout_[rank]; }
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
     KvFmt kv_fmt() const { return kv_; }
@@ -185,7 +183,7 @@ public:
     int reserve_mib() const { return reserve_mib_; }
     // Unified memory can raise the initial floor above the configured VRAM reserve without a loan.
     bool vram_loan() const { return tier_->above_start_floor(); }
-    /// Soft device-byte reserve KV growth tries to leave free for a prompt chunk: a full-width chunk's buffers and the
+    /// Soft device-byte reserve KV growth tries to leave free for a prompt chunk: its buffers and the
     /// staging of the experts off the card, less what the open prompt path already holds; 0 when the card holds only
     /// copies, which a prompt borrows instead. KV growth drops this down to free_floor() before refusing a conversation.
     uint64_t prompt_room() const;
@@ -230,6 +228,7 @@ private:
     void* device_buf(uint64_t bytes, int rank = 0);
     bool pack_paired_downs(int rank, std::string& err);
     bool draft_vocab(std::string& err);
+    bool resident_sectors(const model::LoadRequest& req) const;
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
     // model_tp2.cpp: --gpu-mode tensor
@@ -339,10 +338,8 @@ std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::str
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
-/// Without `need_lp` no row_logprobs scratch, without `need_draft_screen` / `need_draft_logits` no drafter head screen or
-/// logits (a tensor-mode card that never reads them).
-uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool need_lp = true,
-                     bool need_draft_screen = true, bool need_draft_logits = true);
+/// The second tensor rank needs draft state but no row_logprobs scratch.
+uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool need_lp = true, bool tensor = false);
 
 /// --gpu-mode tensor: a card's bytes of a session's fixed region (its DeltaProduct states and records, its window's final
 /// states and picks, its drafter's own rows) for windows of `rows` rows.

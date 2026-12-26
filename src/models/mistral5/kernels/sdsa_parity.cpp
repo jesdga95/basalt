@@ -1,6 +1,4 @@
-// src/models/mistral5/kernels/sdsa_parity.cpp - full-envelope parity and batched microbenches for Mistral 5 sparse MQA
-// attention (chunked decode, whole-row prompt, fused Q8_1 merge, row_kv tables), decode indexer scores, and 3-pass
-// radix top-k.
+// Mistral 5 sparse MQA, decode indexer and top-k parity tests and microbenchmarks.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
@@ -64,9 +62,7 @@ std::vector<int32_t> cpu_topk_ref(const float* scores, int64_t n, int top_k) {
 }
 
 void test_idx_scores_parity(cudaStream_t st) {
-    constexpr int kH = 4, kTop = 2048;
-    const int64_t n_keys = 4096;
-    const int n_wide = 32;
+    constexpr int kH = 4, kTop = 2048, n_keys = 4096, n_wide = 32;
     auto q_raw = rnd((size_t) n_wide * kH * kIdxDim, -2.f, 2.f, 101);
     auto kw_raw = rnd((size_t) n_keys * (kIdxDim + kH), -2.f, 2.f, 102);
     auto kn = rnd(kIdxDim, 0.5f, 1.5f, 103);
@@ -74,26 +70,19 @@ void test_idx_scores_parity(cudaStream_t st) {
     std::vector<int32_t> kpos((size_t) n_keys);
     std::iota(kpos.begin(), kpos.end(), 0);
 
-    SdsaCache cache{};
-    cache.fmt = KvFmt::Fp8;
+    SdsaCache cache{}, strided{};
+    cache.fmt = strided.fmt = KvFmt::Fp8;
     cache.idx = zeros<uint8_t>((size_t) n_keys * kIdxRowBytes);
-    const int64_t strided_cs = 720;
-    SdsaCache strided{};
-    strided.fmt = KvFmt::Fp8;
-    strided.cs = strided_cs;
-    strided.idx = zeros<uint8_t>((size_t) n_keys * strided_cs);
+    strided.cs = 720;
+    strided.idx = zeros<uint8_t>((size_t) n_keys * strided.cs);
 
-    float* d_kw = dev(kw_raw);
-    float* d_kn = dev(kn);
-    float* d_kb = dev(kb);
+    float *d_kw = dev(kw_raw), *d_kn = dev(kn), *d_kb = dev(kb);
     int32_t* d_kpos = dev(kpos);
     float* d_q = dev(q_raw);
     float* d_qf = zeros<float>((size_t) n_wide * kH * kIdxDim);
     float* d_qw = zeros<float>((size_t) n_wide * kH);
-    idx_prepare(nullptr, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kpos, (int) n_keys, 0, 0.04419417f, cache, nullptr,
-                nullptr, st);
-    idx_prepare(nullptr, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kpos, (int) n_keys, 0, 0.04419417f, strided, nullptr,
-                nullptr, st);
+    for (const auto& c : {cache, strided})
+        idx_prepare(nullptr, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kpos, n_keys, 0, 0.04419417f, c, nullptr, nullptr, st);
 
     std::vector<int32_t> qpos((size_t) n_wide);
     for (int r = 0; r < n_wide; ++r) qpos[(size_t) r] = r == 0 ? 3500 : (r == 2 ? 1500 : 2100 + r * 60);
@@ -107,6 +96,11 @@ void test_idx_scores_parity(cudaStream_t st) {
     ck(cudaStreamSynchronize(st), "idx_scores wide");
     const auto h_wide = host(d_sc_wide, (size_t) n_wide * n_keys);
 
+    float* packed = zeros<float>((size_t) n_wide * kH * kIdxDim / 4);
+    idx_scores_packed(d_qf, d_qw, d_qpos, kTop, cache, n_keys, d_sc_dec, packed, st);
+    ck(cudaStreamSynchronize(st), "idx_scores packed");
+    expect(host(d_sc_dec, h_wide.size()) == h_wide, "packed queries match wide scores");
+    cudaFree(packed);
     // Check decode rows = 1, 4, 5, 8, 16 on both packed and strided caches are bit-exact against wide.
     for (int sc_mode = 0; sc_mode < 2; ++sc_mode) {
         const SdsaCache& c_use = sc_mode == 0 ? cache : strided;
@@ -115,19 +109,25 @@ void test_idx_scores_parity(cudaStream_t st) {
             idx_scores(d_qf, d_qw, d_qpos, nr, kH, kTop, c_use, n_keys, d_sc_dec, n_keys, st);
             ck(cudaStreamSynchronize(st), "idx_scores dec");
             const auto h_dec = host(d_sc_dec, (size_t) nr * n_keys);
-            bool bit_eq = true;
-            for (int r = 0; r < nr; ++r) {
-                if (qpos[(size_t) r] + 1 <= kTop) continue;
-                for (int64_t k = 0; k <= qpos[(size_t) r]; ++k) {
-                    if (h_dec[(size_t) r * n_keys + k] != h_wide[(size_t) r * n_keys + k]) bit_eq = false;
-                }
-            }
+            const bool bit_eq = !std::memcmp(h_dec.data(), h_wide.data(), h_dec.size() * sizeof(float));
             char msg[128];
             std::snprintf(msg, sizeof(msg), "idx_scores decode (rows=%d, strided=%d) bit-exact vs wide", nr, sc_mode);
             expect(bit_eq, msg);
         }
     }
 
+    // One FP32 query row holds up to four E4M3 fragments. Include an unscored row and odd key counts.
+    float* fragments = zeros<float>(kH * kIdxDim);
+    for (int nr = 1; nr <= 4; ++nr) {
+        ck(cudaMemsetAsync(d_sc_dec, 0, (size_t) nr * n_keys * sizeof(float), st), "clear fragment scores");
+        idx_prepare(d_q, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_qpos, nr, kH, 0.04419417f, strided, fragments, d_qw,
+                    st, true);
+        idx_scores(fragments, d_qw, d_qpos, nr, kH, kTop, strided, n_keys, d_sc_dec, n_keys, st, true);
+        ck(cudaStreamSynchronize(st), "idx_scores fragments");
+        const auto got = host(d_sc_dec, (size_t) nr * n_keys);
+        expect(!std::memcmp(got.data(), h_wide.data(), got.size() * sizeof(float)), "index fragments match wide scores");
+    }
+    cudaFree(fragments);
     // Verify row 0 against FP64 CPU reference.
     const auto h_idx = host(cache.idx, (size_t) n_keys * kIdxRowBytes);
     const auto h_qf = host(d_qf, (size_t) kH * kIdxDim);
@@ -385,10 +385,8 @@ void test_idx_scores_wide(cudaStream_t st, bool bench) {
 void test_idx_topk_parity(cudaStream_t st) {
     struct Case {
         const char* label;
-        int rows;
-        int top_k;
-        int64_t max_keys;
-        int64_t n_keys;
+        int rows, top_k;
+        int64_t max_keys, n_keys;
         int mode;   // 0=random, 1=all_zeros, 2=huge_boundary_tie, 3=neg_and_signed_zero, 10=exactly top_k keys above zeros, 12=all within 1%
         int align_off;
         bool null_scratch;
@@ -403,6 +401,7 @@ void test_idx_topk_parity(cudaStream_t st) {
         {"huge_boundary_tie_2stage", 1, 2048, 65536, 65536, 2, 0, false}, {"neg_and_signed_zero", 2, 2048, 8192, 6000, 3, 0, false},
         {"random_150000_r1", 1, 2048, 150000, 150000, 0, 0, false}, {"random_300000_r4", 4, 2048, 300000, 300000, 0, 0, false},
         {"random_500000_r1", 1, 2048, 500000, 500000, 0, 0, false}, {"random_500000_r4", 4, 2048, 500000, 500000, 0, 0, false},
+        {"random_524289_r1", 1, 2048, 524289, 524289, 0, 0, false}, {"boundary_tie_524289_r4", 4, 2048, 524289, 524289, 2, 0, false},
         {"boundary_tie_500000_r1", 1, 2048, 500000, 500000, 2, 0, false}, {"boundary_tie_300000_r4", 4, 2048, 300000, 300000, 2, 0, false},
         {"all_zeros_500000_r1", 1, 2048, 500000, 500000, 1, 0, false}, {"signed_zero_500000_r1", 1, 2048, 500000, 499001, 3, 0, false},
         {"tail_one_key_65537_r1", 1, 2048, 65537, 65537, 0, 0, false}, {"tail_one_key_ties_65537_r1", 1, 2048, 65537, 65537, 2, 0, false},

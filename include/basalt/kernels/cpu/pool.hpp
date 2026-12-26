@@ -151,6 +151,8 @@ public:
     /// nothing changed, unless 2..kMaxGroups groups and at least as many workers (and on Windows).
     bool split_by_groups(const std::vector<std::vector<int>>& groups);
     static constexpr int kMaxGroups = 4;
+    /// Reserve the host core for the thread serving the doorbell and split workers by their L3 caches.
+    bool split_for_driver(std::thread& driver);
     int groups() const { return n_groups_; }
     /// The group of the processor the calling thread runs on (0 without split_by_groups).
     int group_here() const;

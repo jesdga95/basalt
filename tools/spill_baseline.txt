@@ -47,6 +47,7 @@
 48	basalt::models::inkling2::(anonymous namespace)::mix_batch_kernel(float const*, long, basalt::models::inkling2::DsMixArgs, float*, long, int const*, basalt::models::inkling2::DsCommitSegs, int)
 48	basalt::models::inkling2::(anonymous namespace)::mix_kernel(float const*, long, basalt::models::inkling2::DsMixArgs, float*, long, int const*, float*, int, int*)
 8	basalt::models::inkling2::(anonymous namespace)::prepare_kernel(basalt::models::inkling2::AttnPrep)
+8	basalt::models::mistral5::(anonymous namespace)::four_tap::gdp_edges_kernel(float const*, float const*, float const*, float*, float*, int)
 32	basalt::models::mistral5::(anonymous namespace)::gdp_conv_commit_kernel(float const*, long, long, float*, long, int, int, int)
 40	basalt::models::mistral5::(anonymous namespace)::gdp_conv_prep_segs_kernel(float const*, long, float const*, int, int, float const*, long, float const*, float const*, int, int, basalt::models::mistral5::GdpSeg const*, int, basalt::models::mistral5::GdpOff)
 64	basalt::models::mistral5::(anonymous namespace)::gdp_scan_tc_stage_a_kernel(float const*, float const*, long, int, int, int, basalt::models::mistral5::(anonymous namespace)::PackedPre*)

@@ -642,7 +642,8 @@ void bf16_gemv_fp32_mmvf_multi_rb(const float* x, int64_t ldx, const uint16_t* w
         return;
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
     if (n_tok < 1 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
-        w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+        w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
+        (reinterpret_cast<uintptr_t>(w) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
     // a window wider than one tile: tiles of 8 tokens side by side, two or four weight rows a block (each activation

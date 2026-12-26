@@ -48,6 +48,8 @@ struct SplitPipeJob {
 
 void rebind_win_ptrs(SlotWin& w) {
     w.d.tokens = w.win.data();
+    if (w.d.tree_accepted) w.d.tree_accepted = &w.tree_acc;
+    if (w.d.proposal_rows) w.d.proposal_rows = &w.T;
     if (w.reading) {
         w.d.row_tokens = nullptr;
         w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];
@@ -544,6 +546,8 @@ bool Runtime::batch_round() {
             SlotWin w;   // each slot's own record: a window's marks (its emit, its reading) are not the next slot's
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
+            if (const auto r = back_window(slot_session(b), w, [&](int limit) { slot_window_begin(b, w, limit); }); !r.ok())
+                return failed(r.message);
             stats_lookups_begin();
             basalt::core::WindowParts wp0{}, wp1{};
             w.have_parts = slot_session(b).window_parts(wp0);

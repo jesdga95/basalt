@@ -72,6 +72,90 @@ void host_ranges(const TestFile& f, int threads) {
     }
 }
 
+// Interleaved host groups, a converted range split over several tasks, and a
+// second-round copy. No worker examines another group's in-progress bytes.
+void grouped_reads(const TestFile& f) {
+    constexpr size_t size = (5ull << 20) + 16;
+    for (int threads : {1, 8}) {
+        LoadPlan bundle;
+        const int file = bundle.file(f.path);
+        std::vector<uint8_t> raw(2 * size), halves(size / 2), copy(2 * size, 0xbb);
+        std::atomic<int> a{0}, b{0}, copied{0};
+        const auto raw_ready = std::make_shared<std::function<void()>>([&] {
+            if (std::memcmp(raw.data(), f.bytes.data() + 11, size) == 0 &&
+                std::memcmp(raw.data() + size, f.bytes.data() + 3 * size, size) == 0)
+                ++a;
+        });
+        const auto half_ready = std::make_shared<std::function<void()>>([&] {
+            for (size_t i = 0; i < size / 4; ++i)
+                if (std::memcmp(halves.data() + i * 2, f.bytes.data() + size + 4 * i + 2, 2) != 0)
+                    return;
+            ++b;
+        });
+        LoadItem read;
+        read.file = file;
+        read.off = 11;
+        read.host = raw.data();
+        read.bytes = size;
+        read.ready = raw_ready;
+        bundle.add(read);
+        LoadItem half;
+        half.file = file;
+        half.off = size;
+        half.host = halves.data();
+        half.bytes = size;
+        half.conv = Conv::Bf16High;
+        half.ready = half_ready;
+        bundle.add(half);
+        read.off = 3 * size;
+        read.host = raw.data() + size;
+        bundle.add(read);
+        bool after = false;
+        bundle.after_reads([&](std::string&) {
+            after = a == 1 && b == 1 && copied == 0 && copy.front() == 0xbb && copy.back() == 0xbb;
+            return after;
+        });
+        LoadPlan plan;
+        plan.append(bundle);
+        LoadItem mirror;
+        mirror.host = copy.data();
+        mirror.from = raw.data();
+        mirror.bytes = raw.size();
+        mirror.ready = std::make_shared<std::function<void()>>([&] { ++copied; });
+        plan.add(mirror);
+        Loader loader(threads);
+        std::string err;
+        check(loader.run(plan, err) && after && copy == raw && copied == 0,
+              "distinct completions see all converted and raw pieces before steps and memory copies");
+    }
+    for (bool throwing : {false, true}) {
+        Loader loader(4);
+        LoadPlan plan;
+        std::vector<uint8_t> tmp(8192), out(8192, 0xee);
+        std::atomic<int> called{0};
+        bool step = false;
+        LoadItem read;
+        read.file = plan.file(f.path);
+        read.bytes = 4096;
+        read.host = tmp.data();
+        read.ready = std::make_shared<std::function<void()>>([&] { ++called; if (throwing) throw 1; });
+        plan.add(read);
+        read.off = throwing ? 8192 : f.bytes.size() - 4095;
+        read.host += 4096;
+        plan.add(read);
+        plan.after_reads([&](std::string&) { step = true; return true; });
+        LoadItem mirror;
+        mirror.host = out.data();
+        mirror.from = tmp.data();
+        mirror.bytes = tmp.size();
+        plan.add(mirror);
+        std::string err;
+        check(!loader.run(plan, err) && !err.empty() && !step && called == int(throwing) &&
+              std::all_of(out.begin(), out.end(), [](uint8_t v) { return v == 0xee; }),
+              "a short grouped read or thrown completion suppresses steps and all copies");
+    }
+}
+
 // adjacent items in the file and the destination become one; the count follows
 void coalescing(const TestFile& f) {
     LoadPlan plan;
@@ -519,6 +603,19 @@ void adjacent_device_allocations() {
               t[1].from_device == 0 && t[1].bytes == 2048 && t[1].conv == Conv::Copy && t[1].host == img,
           "a range read for a device becomes a copy of it");
     check(twice.counted() == before + 2048, "a copy counts nothing, a read its bytes");
+    LoadPlan grouped;
+    h.file = grouped.file("unused");
+    h.ready = std::make_shared<std::function<void()>>([] {});
+    h.off = e.off;   // matches the device read
+    h.host = img + 4096;
+    grouped.add(h);
+    h.off = 2 << 20;
+    h.host = img + 6144;
+    grouped.add(h);
+    twice.append_reusing(grouped);
+    check(t.size() == 5 && !t[3].from && !t[4].from && t[3].ready == h.ready && t[4].ready == h.ready &&
+              t[3].conv == Conv::Bf16High && t[3].bytes == 4096 && twice.counted() == before + 3 * 2048,
+          "a matching device range cannot move any part of a host completion group to the copy round");
     LoadPlan region;   // a device region's items to a host image of it
     uint8_t mirror[8192];
     LoadItem r = a;
@@ -720,6 +817,7 @@ int main() {
     host_ranges(f, 1);
     host_ranges(f, 8);
     coalescing(f);
+    grouped_reads(f);
     shares_by_target();
     ram_table(f);
     ram_table_shared(f);

@@ -836,7 +836,7 @@ void ext_parity_cases() {
         check(basalt::kernels::native_mxfp8_pairs(dw_p, K, scr, scr_b, packed) && packed,
               "native_mxfp8_pairs [3072 x K]: pack");
         bool pair_ok = true;
-        for (int nc : {1, 4, 8, 16, 32}) {
+        for (int nc : {1, 2, 3, 4, 8, 16, 32}) {
             basalt::kernels::native_mxfp8_mmvq(dw, dq, dy0, K, M, nc, s);
             basalt::kernels::native_mxfp8_paired_mmvq(dw_p, dq, dy1, K, nc, s);
             ck(cudaStreamSynchronize(s), "pair sync");
@@ -884,8 +884,8 @@ void ext_parity_cases() {
         ck(cudaFree(scr), "f"); ck(cudaFree(dq), "f"); ck(cudaFree(dx), "f"); ck(cudaFree(dw_p), "f");
         ck(cudaFree(dw), "f");
     }
-    // 2. fused relu2_q8_1 bitwise identical to native_mxfp8_mmvq + device relu2_q8_1 across [2048/4096/6144 x 3072].
-    for (int M : {2048, 4096, 6144}) {
+    // 2. fused relu2_q8_1 bitwise identical to native_mxfp8_mmvq + device relu2_q8_1 across the up widths.
+    for (int M : {2048, 4096, 6144, 12288}) {
         const int K = 3072;
         const size_t qrow = (size_t) (K / 32) * 36, orow = (size_t) (M / 32) * 36;
         auto m = make_matrix(46, M, K, 43 + M / 1024);
@@ -898,7 +898,7 @@ void ext_parity_cases() {
         ck(cudaMalloc(&qo1, orow * 16), "r qo1");
         native_quantize_q8_1(dx, dq, K, 16, s);
         bool ok = true;
-        for (int nc : {1, 4, 8, 9, 16}) {
+        for (int nc : {1, 2, 3, 4, 8, 9, 16}) {
             const int64_t n = (int64_t) M * nc;
             basalt::kernels::native_mxfp8_mmvq(dw, dq, dy, K, M, nc, s);
             ref_relu2_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(dy, qo0, n, 30.f);

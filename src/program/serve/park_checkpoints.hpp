@@ -45,7 +45,7 @@ inline void handoff_checkpoints(std::vector<core::ConversationCheckpoint>& from,
 }
 
 // ConversationCache::put consumes its image only on success.
-inline bool put_ram_image(core::ConversationCache& cache, core::SavedConversation&& image, size_t held,
+inline bool put_ram_image(core::ConversationCache& cache, core::SavedConversation&& image, core::ConversationCharge held,
                           std::vector<core::ConversationCheckpoint>* give, size_t& bytes) {
     if (give) handoff_checkpoints(*give, image.checkpoints);
     bytes = image.bytes();

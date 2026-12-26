@@ -46,6 +46,53 @@ int run_prompt_parts_test() {
               "no grid, no retained window or an incomplete read means no extra checkpoint");
     }
     {
+        using basalt::program::serve::document_prefix;
+        std::vector<int32_t> ids(50000, kText);
+        const auto bytes = [](int32_t t) -> std::string_view { return t == 28 ? "data\n" : t == 27 ? "\nabc" : "x"; };
+        const auto find = [&](int64_t n) { return document_prefix(ids, n, kTurn, bytes); };
+        check(find(4100) < 0, "no user turn");
+        ids[255] = kTurn;
+        check(find(4095) < 0 && find(49153) < 0, "only inside the document length bounds");
+        check(find(4096) == 3968 && find(49152) == 49024, "joined line fallback");
+        ids[4079] = 28;
+        check(find(4096) == 4080, "whole line at token boundary");
+        ids[4079] = 27;
+        check(find(4096) == 3968, "a token spanning the line stays intact");
+        using basalt::program::serve::append_checkpoint;
+        using basalt::program::serve::append_fallback;
+        using basalt::program::serve::appended_document_point;
+        check(!append_checkpoint(1024, 1856, 0, 6) && append_checkpoint(1024, 1857, 4, 6) &&
+              !append_checkpoint(1024, 1857, 5, 6), "short append needs two spare slots and a fresh staged pass");
+        check(append_checkpoint(1024, 8192, 6, 6) && !append_checkpoint(1024, 8192, 6, 5),
+              "long append may replace an older leaf");
+        check(appended_document_point(ids, 1027, 8192, kTurn, bytes, 6, 6) == 8051,
+              "long append aligns relative to the restored cut");
+        check(append_fallback(1024, 9216) == 5120 && append_fallback(1024, 33792) == 25600 &&
+              append_fallback(1024, 1151) < 0, "append fallback stays near the final pass");
+        using basalt::program::serve::short_document_point;
+        using basalt::program::serve::interior_document_point;
+        ids[639] = 28;
+        check(short_document_point(ids, 644, kTurn, bytes, 0, 6) == 640, "short note with a separate instruction");
+        check(short_document_point(ids, 643, kTurn, bytes, 0, 6) < 0 &&
+              short_document_point(ids, 644, kTurn, bytes, 5, 6) < 0, "short note needs both a tail and a cache slot");
+        check(interior_document_point(8192, 7168, 1, 6) == 4096 && interior_document_point(42732, 42000, 0, 6) == 20480,
+              "use a rounded midpoint for one staged read");
+        check(interior_document_point(8191, 7168, 0, 6) < 0 && interior_document_point(49153, 48000, 0, 6) < 0 &&
+              interior_document_point(8192, 5119, 0, 6) < 0 && interior_document_point(8192, 7168, 2, 6) < 0,
+              "midpoint needs room before the late checkpoint and in the cache");
+        using basalt::program::serve::final_document_point;
+        check(final_document_point(32768, 66438, 65728, 1, 6) == 49152,
+              "align the midpoint after a separate document beginning");
+        check(final_document_point(32769, 66438, 65728, 1, 6) < 0 &&
+              final_document_point(32768, 66438, 49151, 1, 6) < 0 &&
+              final_document_point(32768, 66438, 65728, 2, 6) < 0 &&
+              final_document_point(32768, 66438, 65728, 0, 5) < 0,
+              "the last pass needs an aligned start, a full gap and spare cache slots");
+        ids[4079] = 28;
+        ids[500] = kTurn;
+        check(find(4096) < 0, "keep multi-turn conversations out");
+    }
+    {
         using basalt::program::serve::fold_turn_prefix;
         using basalt::program::serve::folded_prompt_rows;
         std::vector<int64_t> ids;
@@ -246,6 +293,13 @@ int run_prompt_parts_test() {
               "a longer suffix, a shorter document or a short root leaves the read intact");
         previous.resize(512);
         check(cut(256, 640) == -1, "a previous prompt ending at the match supplies no changed token");
+        previous.assign(8600, 5);
+        prompt = previous;
+        prompt[8448] = 6;
+        check(cut(256, 8600) == -1 && repeated_document_boundary(previous, prompt, 256, 8600, true) == 8448,
+              "a longer question qualifies only after a full packet");
+        check(repeated_document_boundary(previous, prompt, 257, 8600, true) == -1,
+              "the system root does not count toward the packet length");
     }
     // Qwen: the turn token opens every turn, the reply's too
     std::vector<int64_t> chat;
@@ -840,6 +894,27 @@ int run_prompt_parts_test() {
         using L = std::vector<size_t>;
         const auto same = [](const int32_t* a, size_t n_ids, const int32_t* b) { return std::equal(a, a + n_ids, b); };
         const auto P = Ck::kPeriodic, T = Ck::kTurnEnd, R = Ck::kRoot;
+        std::vector<int64_t> ids(65540, kText);
+        ids[65536] = kTurn;
+        const auto source_at = [&](int n) {
+            return part_checkpoint_source(ids, n, 65536, kTurn, false, n == 32768 || n == 49152);
+        };
+        std::vector<Ck> sys;
+        for (int n : {32768, 49152, 65536, 65539}) sys.push_back(ck(n, source_at(n), sys.size() + 1));
+        check(sys[0].source == P && sys[1].source == P && sys[2].source == R && sys[3].source == T,
+              "aligned cuts inside a long system leave the full system as the first ordinary checkpoint");
+        check(slot_checkpoint_victim(sys) == 3 && pool_stride_victim(std::vector<std::vector<Ck>*>{&sys}) == std::pair<size_t, size_t>{0, 0},
+              "turn rotation and pool pressure both preserve the full system root");
+        ids[65536] = kText;
+        ids[13] = kTurn;
+        check(source_at(32768) == T && source_at(49152) == T,
+              "a user document keeps its original early edit checkpoints");
+        ids.resize(32769);
+        ids[13] = kText;
+        check(root_boundary(ids, 32769, kTurn, -1, 256) < 0, "a shortened system alone cannot promote an edit cut");
+        ids[32768] = kTurn;
+        check(root_boundary(ids, 32769, kTurn, -1, 256) == 32768, "a real turn at the edit cut can promote it");
+
         std::vector<Ck> chain{ck(10, R), ck(20, T), ck(30, T), ck(40, P), ck(50, P), ck(60, P), ck(70, P), ck(80, P), ck(90, T)}, kept;
         check(chain_stride_victim(chain) == 3, "a chain past its strides drops the shallowest");
         select_slot_checkpoints(chain, std::vector<int32_t>(95, 1), same, kept);

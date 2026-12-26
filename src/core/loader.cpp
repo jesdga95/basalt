@@ -206,7 +206,9 @@ void LoadPlan::append_reusing(const LoadPlan& other) {
     for (const LoadItem& it : items_)
         if (it.from == nullptr && it.dev != nullptr) on_device.emplace(key(files_[(size_t) it.file], it), std::make_pair(it.dev, it.device));
     for (LoadItem it : other.items_) {
-        const auto found = it.from == nullptr ? on_device.find(key(other.files_[(size_t) it.file], it)) : on_device.end();
+        // Completion groups must finish before the second round copies from devices.
+        const bool reuse = it.from == nullptr && !(it.host && it.ready);
+        const auto found = reuse ? on_device.find(key(other.files_[(size_t) it.file], it)) : on_device.end();
         if (found == on_device.end()) {
             if (it.from == nullptr) {
                 const File& f = other.files_[(size_t) it.file];
@@ -310,7 +312,8 @@ std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
             gpu.emplace(std::make_pair(it.file, it.off), i);
             continue;
         }
-        if (it.count != it.bytes) continue;
+        // Only host read tasks count down the group's completion.
+        if (it.ready || it.count != it.bytes) continue;
         run.clear();
         uint64_t offset = 0;
         while (offset < it.bytes) {
@@ -655,7 +658,10 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
         const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
         const bool from_file = items[i].from == nullptr;
-        auto* pending = items[i].ready && from_file && items[i].host ? &remaining[items[i].ready.get()] : nullptr;
+        // Construct an explicit zero even on standard libraries predating C++20.
+        std::atomic<size_t>* pending = nullptr;
+        if (items[i].ready && from_file && items[i].host)
+            pending = &remaining.try_emplace(items[i].ready.get(), 0).first->second;
         if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;
         std::vector<Task>& tasks = !from_file ? rounds[1] : items[i].dev != nullptr ? rounds[0] : host_reads;
         for (uint64_t off = 0; off < items[i].bytes; off += step) {
@@ -846,7 +852,15 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
                     convert(it.conv, src, t.len, dst);
                 }
-                if (t.remaining && t.remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) (*it.ready)();
+                // Each piece publishes its stores. Only the last worker observes the completed group.
+                if (t.remaining && t.remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    try {
+                        (*it.ready)();
+                    } catch (...) {
+                        fail("host read completion failed");
+                        break;
+                    }
+                }
             } else {
                 DevState* ds = dev_state(it.device);
                 if (ds == nullptr) break;

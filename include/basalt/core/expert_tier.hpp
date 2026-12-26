@@ -364,6 +364,10 @@ public:
     /// a model whose windows read the places from tables of their own, which keep the experts where they were until
     /// the copies land, issues them behind the layer's experts in the next window and lands them (settle) after it.
     void issue_after(int layer, cudaEvent_t ev);
+    /// Read immutable homes into their reserved RAM slots while the current window only reads them.
+    /// Return the first layer of a whole-layer suffix of at most tail writes. All device writes
+    /// still require issue_after with the layer's own or a later completion event.
+    bool stage_evictions(size_t tail, int& first, std::string& err);
     static constexpr int kAllPieces = 1 << 20;
     /// Starts the bus copy of the pinned misses of `lk` beyond the CPU's half (core::policy::bus_count) into the VRAM tier; those
     /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a
@@ -487,6 +491,8 @@ public:
     int64_t hits() const { return hits_; }
     int64_t lookups() const { return hits_ + cpu_; }
     int64_t offloaded() const { return fetched_ + peer_hits_; }
+    /// Count of accepted promotions, including those queued but not yet landed.
+    int64_t promotions() const { return promoted_; }
     /// Of `offloaded`, the lookups whose expert a second card held; the rest are bus copies.
     int64_t peer_lookups() const { return peer_hits_; }
     /// Of the CPU's, those read from the file.
@@ -540,6 +546,9 @@ private:
     /// A layer split's stage: each stage opens a tier of its own on the card that runs its layers.
     bool split_stage() const { return s_.profile_layers > 0 && peers_.empty(); }
     bool load_ram(core::LoadPlan& reads, std::string& err);
+    bool plan_mxfp4(int target_layers, std::string& err, core::LoadPlan* reads,
+                    std::function<void(int)>& on_layer);
+    bool read_layout_settled_ = false;
     bool land_ram(std::string& err);
     bool open_share(size_t card, std::string& err);
     void tune_share(size_t card);

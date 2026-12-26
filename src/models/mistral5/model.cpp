@@ -100,7 +100,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     // One text session budgets the full KV beside homes. The image encoder can borrow copies, never fixed homes.
     if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
         core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
-        z.prompt_room = PromptPath::reserve_bytes(g, context);
+        z.prompt_room = PromptPath::reserve_bytes(g, context, z.slots == 1 && req.gpus.cards.size() <= 1);
     return z;
 }
 
@@ -238,8 +238,8 @@ bool Mistral5Model::draft_vocab(std::string& err) {
                           note.empty() ? "" : (note + ")").c_str());
         return true;
     }
-    // spare rows after the list's: a request's tokens the list lacks (draft_ctx). Until given a token they repeat the
-    // list's last row and token, which ties lose to the row itself.
+    // The initial gather requires valid indices. The solo screen masks the spare rows after that gather:
+    // a repeated token loses an argmax tie but still contributes to the softmax and the shortlist.
     dbase_ = (int64_t) ids.size();
     dctx_.init(V, ids.data(), dbase_, kDraftCtxRows, kDraftCtxPromptRows);
     ids.resize((size_t) (dbase_ + kDraftCtxRows), ids.back());
@@ -262,27 +262,36 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     return true;
 }
 
-void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream) {
+bool Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream) {
     if (tp2_) {
         draft_ctx_tp2(prompt, n, pick);
-        return;
+        return true;
     }
-    if (!dctx_.on() || !head_screen_[0]) return;
+    if (!dctx_.on() || !head_screen_[0]) return true;
     const std::lock_guard<std::mutex> lock(dctx_mu_);
-    if (prompt) dctx_.prompt(prompt, n);
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (prompt) {
+        const int64_t prior = dctx_.rows();
+        dctx_.prompt(prompt, n);
+        // prompt() may release every occupied row, including when it queues nothing new.
+        // Invalidate those IDs before publishing the replacement rows on this same stream.
+        if (prior && !dctx_.rows() && slots_ == 1 && !batch_rows_ &&
+            cudaMemsetAsync(dmap_[0] + dbase_, 0xff, (size_t) prior * sizeof(*dmap_[0]), s) != cudaSuccess)
+            return false;
+    }
     if (pick >= 0) dctx_.note(pick);
     const int64_t at = dbase_ + dctx_.rows();
     const std::vector<int32_t> ids = dctx_.take(prompt ? 1 : kDraftCtxMin, 1);
-    if (ids.empty()) return;
+    if (ids.empty()) return true;
     const int64_t k = (int64_t) ids.size(), rb = (int64_t) mx8_bytes(1, head_[0].K);
-    const cudaStream_t s = (cudaStream_t) stream;
     // the rows first, then the map: a draft read in between scores a token's row as its old token, some token's own row
     // staged in page-locked memory at the rows' own offset, so the copy never holds the host back
     std::copy(ids.begin(), ids.end(), dctx_host_ + (at - dbase_));
-    cudaMemcpyAsync(dctx_ids_[0] + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s);
+    if (cudaMemcpyAsync(dctx_ids_[0] + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s) != cudaSuccess)
+        return false;
     kernels::gather_rows(head_[0].w, rb, dctx_ids_[0] + (at - dbase_), k, const_cast<uint8_t*>(dhead_[0].w) + at * rb, s);
     basalt::kernels::mx_screen_pack_rows(dhead_[0].w, (int) head_[0].K, dhead_[0].rows, at, k, head_screen_[0], s);
-    cudaMemcpyAsync(dmap_[0] + at, dctx_ids_[0] + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
+    return cudaMemcpyAsync(dmap_[0] + at, dctx_ids_[0] + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s) == cudaSuccess;
 }
 
 void* Mistral5Model::device_buf(uint64_t bytes, int rank) {
@@ -594,6 +603,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     return {};
 }
 
+bool Mistral5Model::resident_sectors(const model::LoadRequest& req) const {
+    const auto& geo = pack_.geo;
+    return slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && geo.n_moe == 28 &&
+           pack_.experts.size() == 29 && geo.n_expert == 512 && geo.n_used == 10 &&
+           (req.expert_cache <= 0 || req.diag_tier_frozen);
+}
+
 // The tier: copies of the experts on the card beside what the context needs (every expert in RAM where it holds them),
 // which a long prompt and SLEEP give back.
 bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err) {
@@ -670,9 +686,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     }
     s.sparse_down = true;
     // The final layer is the drafter. Its weights keep the pack layout.
-    if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
-        g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
-        s.mxfp4_sector_layers = g.n_moe;
+    if (resident_sectors(req)) s.mxfp4_sector_layers = g.n_moe;
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -762,6 +776,9 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         kernels::gather_rows(head_[0].w, (int64_t) mx8_bytes(1, head_[0].K), dmap_[0], dhead_[0].rows,
                              const_cast<uint8_t*>(dhead_[0].w), nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
+        if (head_screen_[0] && slots_ == 1 && !batch_rows_ &&
+            cudaMemset(dmap_[0] + dbase_, 0xff, (size_t) dctx_.cap() * sizeof(*dmap_[0])) != cudaSuccess)
+            return {model::Status::Error, "mistral5: the spare draft rows could not be masked"};
     }
     if (head_screen_[0]) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_[0], nullptr);
@@ -780,6 +797,8 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     }
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
+    if (decode_copies && resident_sectors(req) && !experts_->prepare_copies(stream_[0], err))
+        return {model::Status::Error, "mistral5: " + err};
     return {};
 }
 

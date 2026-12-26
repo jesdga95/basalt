@@ -139,8 +139,7 @@ bool Session::init_tp2(std::string& err) {
         lay_tp_own(o, g_, R, b);
         if (mtp) {
             const Drafts& d = m_.batch(rank).draft;
-            ds.w = d.w, ds.hin = d.hin, ds.cat = d.cat, ds.x = d.x, ds.res = d.res, ds.logits = d.logits,
-            ds.lp_scr = d.lp_scr, ds.screen = d.screen;
+            ds.w = d.w, ds.hin = d.hin, ds.cat = d.cat, ds.x = d.x, ds.res = d.res, ds.screen = d.screen;
             lay_tp_draft_own(ds, b);
         }
         gs = o.gs, gs_win = o.gs_win, gconv = o.gconv, rec_in = o.rec_in, rec_conv = o.rec_conv, rec_ab = o.rec_ab;

@@ -17,6 +17,7 @@
 #include "latent_parity.hpp"
 #include "residual_parity.hpp"
 #include "scan_parity.hpp"
+#include "moe_plan_parity.hpp"
 #include "moe_ring_parity.hpp"
 #include "prompt_prefill_bench.hpp"
 
@@ -167,6 +168,30 @@ void test_gdp() {
         gdp_prep(p_conv, p_ab, ABW, d_al, d_dt, R, s, nullptr);
         expect(host(f_conv, (size_t) R * C) == host(p_conv, (size_t) R * C), "gdp_conv_prep: conv and norms are bitwise");
         expect(host(f_ab, ab.size()) == host(p_ab, ab.size()), "gdp_conv_prep: decays and betas are bitwise");
+        // A wide window saves raw projections and prepared decays. Replay
+        // only the accepted prefix, including either side of the short stride.
+        cudaMemcpy(f_ab, d_ab, (size_t) kSoloRows * ABW * sizeof(float), cudaMemcpyDeviceToDevice);
+        gdp_conv_prep(d_proj, ld, d_w, d_st0, kSoloRows, s, f_conv, f_in, f_ab, ABW, d_al, d_dt, nullptr);
+        float* ref = zeros<float>(S0.size());
+        float* replay = zeros<float>(S0.size());
+        float* history = zeros<float>(st0.size());
+        for (int kept : {1, kRows - 1, kRows, kRows + 1, kSoloRows - 1}) {
+            gdp_scan(p_conv, p_ab, ABW, d_S, ref, kept, s, nullptr, nullptr);
+            cudaMemcpy(replay, d_S, S0.size() * sizeof(float), cudaMemcpyDeviceToDevice);
+            cudaMemcpy(history, d_st0, st0.size() * sizeof(float), cudaMemcpyDeviceToDevice);
+            cudaMemset(f_conv, 0, (size_t) kSoloRows * C * sizeof(float));
+            gdp_conv_prep(f_in, C, d_w, history, kept, s, f_conv, nullptr, nullptr, 0, nullptr, nullptr, nullptr);
+            gdp_commit(f_conv, f_ab, replay, 1, kept, s, nullptr);
+            gdp_conv_commit(f_in, C, (int64_t) kSoloRows * C, history, 1, kept, s, nullptr);
+            expect(host(replay, S0.size()) == host(ref, S0.size()), "wide gdp_commit: state matches prefix scan");
+            const auto got = host(history, st0.size());
+            for (int i = 0; i < s.conv - 1; ++i) {
+                const int r = kept - (s.conv - 1) + i;
+                const float* src = r < 0 ? st0.data() + (size_t) (kept + i) * C : proj.data() + (size_t) r * ld;
+                expect(std::equal(src, src + C, got.data() + (size_t) i * C), "wide gdp_conv_commit: retained history");
+            }
+        }
+        cudaFree(ref), cudaFree(replay), cudaFree(history);
         for (void* p : {(void*) f_conv, (void*) f_ab, (void*) f_in, (void*) p_conv, (void*) p_ab}) cudaFree(p);
     }
     expect(test_conv_prompt(), "prompt convolution, gate, history and strided scan");
@@ -748,6 +773,11 @@ void test_head_screen() {
     int* d_list = zeros<int>(64);
     int* d_cnt = zeros<int>(1);
     float* d_ex = zeros<float>(64);
+    using basalt::kernels::MxScreenRows;
+    auto* d_rows = zeros<MxScreenRows>(1);
+    std::vector<int32_t> map(N);
+    for (int i = 0; i < N; ++i) map[i] = i % 3 ? N + i : -1;
+    auto* d_map = dev(map);
     int found = 0, trials = 0, rows_same = 1;
     double worst_lp = 0;
     for (int t = 0; t < 24; ++t) {
@@ -781,6 +811,18 @@ void test_head_screen() {
         found += id == best;
         if (id == best) worst_lp = std::max(worst_lp, std::fabs(lp - (-std::log(sum))));
         if (t % 4) expect(id == best, "mx_screen_top1: a confident pick is the head's argmax");
+        // A mapped proposal may expose only unmasked tokens, with the full projection's logits.
+        basalt::kernels::mx_screen_top1(d_screen, d_head, d_xq, K, N, d_map, d_scr, d_id, nullptr, nullptr, st, d_rows);
+        cudaStreamSynchronize(st);
+        const auto rows = host(d_rows, 1)[0];
+        const int pick = host(d_id, 1)[0];
+        bool ok = rows.n > 0 && rows.n <= rows.capacity, contains = false;
+        for (int j = 0; ok && j < rows.n; ++j) {
+            const int i = rows.id[j] - N;
+            ok = i >= 0 && i < N && map[i] == rows.id[j] && !std::memcmp(&rows.logit[j], &y[i], sizeof(float));
+            contains |= rows.id[j] == pick;
+        }
+        expect(ok && contains, "mx_screen_top1: exact mapped candidates and pick");
         cudaFree(d_x);
     }
     std::printf("head screen: %d/%d picks the full head's, log prob within %.2e; listed rows %s\n", found, trials, worst_lp,
@@ -804,7 +846,7 @@ void test_head_screen() {
         for (void* p : {(void*) d_h2, (void*) d_s2, (void*) d_s3}) cudaFree(p);
     }
     for (void* p : {(void*) d_head, (void*) d_screen, (void*) d_scr, (void*) d_y, (void*) d_xq, (void*) d_id, (void*) d_lp,
-                    (void*) d_list, (void*) d_cnt, (void*) d_ex})
+                    (void*) d_list, (void*) d_cnt, (void*) d_ex, (void*) d_map, (void*) d_rows})
         cudaFree(p);
     cudaStreamDestroy(st);
 }
@@ -824,6 +866,7 @@ int main(int argc, char** argv) {
     try {
         test_residual(expect);
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
+        expect(test_moe_plan_q8(), "moe_plan_q8 stable groups, destinations and latent codes");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();
         expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");

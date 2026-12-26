@@ -4,6 +4,37 @@
 
 namespace basalt::program::serve {
 
+// Split at the latest complete pass leaving at least half a pass.
+// The 41K..48K range stays joined. At longer lengths we can also
+// cover an earlier edit without splitting a joined tail.
+static constexpr int64_t edit_boundary(int64_t body) {
+    constexpr int64_t pass = 32768;
+    if (body <= pass + pass / 2 || body > 8 * pass) return -1;
+    return (body - pass / 2 - 1) / pass * pass;
+}
+
+static constexpr int64_t earlier_boundary(int64_t last) {
+    return last >= 65536 ? last / 65536 * 32768 : -1;
+}
+
+// One further boundary before a late edit. A tail of 40K or more
+// crosses a whole 32K pass even at four buffers. Shorter tails need at
+// least 12K after a 16K split to amortize staging. Keep deeper reads on
+// their original grouping as the KV growth can leave only three buffers.
+static constexpr int64_t late_boundary(int64_t body, int64_t before) {
+    if (before < 0 || body > 131072) return -1;
+    const int64_t tail = body - before;
+    if (tail >= 40960) return before + 32768;
+    if (tail >= 28672 && tail <= 32768) return before + 16384;
+    return -1;
+}
+
+static inline bool edit_first_user(const std::vector<int32_t>& ids, int64_t turn, int64_t marker) {
+    if (marker < 0 || turn <= 49152 || turn > 262144 || turn >= (int64_t) ids.size()) return false;
+    const auto first = std::find(ids.begin(), ids.begin() + 256, marker);
+    return first != ids.begin() + 256 && std::find(first + 1, ids.begin() + turn, marker) == ids.begin() + turn;
+}
+
 Flow Request::read_prompt() {
     yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
     yielded_slot = -1;
@@ -69,12 +100,134 @@ Flow Request::read_prompt() {
                              runtime_.o.system_role_token);
     };
     root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0) ? system_root(turn_at) : -1;
-    // Resumed at a stride, the chain may lack the boundaries from there on: a system prompt that changed inside is still to
-    // end, and a stride where a boundary lies now stands for it.
     const auto& held = runtime_.checks;
     const bool resumed_stride = resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) {
         return is_stride(c) && (int64_t) c.ids.size() == resume;
     });
+    const bool documents = document_cache_enabled() && !resumed_partial && !resumed_from0;
+    const bool standard = documents && runtime_.o.prompt_cache_root <= 256 && runtime_.o.prompt_cache >= 4 &&
+                          runtime_.check_pool >= 4;
+    const bool packets = standard && runtime_.o.reply_role_token < 0;
+    const bool parked_split = parked_document >= 256 && parked_document < turn_at && turn_at - parked_document <= 128;
+    if (documents && root_at < 0 && read_from == 0) {
+        root_at = shared_document_root(runtime_.live, ids32, turn_at, runtime_.o.prompt_cache_root, 0, packets);
+        if (root_at < 0 && parked_split) root_at = parked_document;
+    }
+    prefix_at = -1;
+    renew_root = false;
+    edit_at = pre_root_at = -1;
+    document_at = -1;
+    if (standard && root_at < 0 && read_from >= 256 && !from_live && read_from == system_root(turn_at)) {
+        document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at, packets);
+        if (document_at < 0 && parked_split && parked_document >= read_from + 256) document_at = parked_document;
+    }
+    // Save one split on the first read of a document with a distinct final question.
+    if (packets && document_at < 0 && !from_live) {
+        const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
+        const bool edit = runtime_.o.prompt_cache >= 6 &&
+                          edit_first_user(ids32, turn_at, runtime_.o.turn_token);
+        // After a late edit, retain the ordinary document hint on the new text.
+        // All checkpoint restores still match the exact prefix in Request::restore.
+        const bool mid = edit && read_from >= 32768 && read_from % 16384 == 0 && turn_at - read_from > 256;
+        const int64_t start = mid ? 0 : std::max(read_from, root_at);
+        const bool edited = runtime_.o.late_edit_checkpoint && resumed_stride && read_from == resume;
+        const bool first = !start || (start < turn_at && ids32[(size_t) start] == runtime_.o.turn_token);
+        int64_t split = first || edited ? document_question(ids32, turn_at, runtime_.o.turn_token, bytes, start) : -1;
+        if (split < 0) split = document_packet(ids32, turn_at, start, runtime_.o.turn_token, bytes);
+        if (split < 0 && mid) split = shared_document_root(runtime_.live, ids32, turn_at, 256, 0, packets);
+        if (!read_from && root_at < 0 && split < 0 && turn_at == n - 1 && turn_at < 4096) {
+            prefix_at = short_document_point(ids32, turn_at, runtime_.o.turn_token, bytes,
+                                             runtime_.checks.size(), runtime_.o.prompt_cache);
+        }
+        if (!read_from && root_at < 0 && !edit && runtime_.o.prompt_cache >= 6 &&
+            turn_at >= 4096 && turn_at <= 49152) {
+            prefix_at = split > 0 ? split : document_prefix(ids32, turn_at, runtime_.o.turn_token, bytes);
+        }
+        if (!read_from && root_at < 0 && !edit && turn_at > 262144 && runtime_.o.prompt_cache >= 6 &&
+            runtime_.checks.size() + 4 <= (size_t) runtime_.o.prompt_cache) {
+            prefix_at = deep_document_point(ids32, turn_at, runtime_.o.turn_token, split, bytes);
+        }
+        // Only a verified match to the earlier document checkpoint opts
+        // into a new root here. Share the read with the ordinary turn end.
+        if (split < 0 && read_from >= 1024 && turn_at > read_from && turn_at - read_from <= 832 &&
+            root_at < 0 && runtime_.o.prompt_cache >= 6 &&
+            std::any_of(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) {
+                return c.source == ConvCheckpoint::kDocument && (int64_t) c.ids.size() == read_from;
+            })) {
+            const int64_t hint = document_prefix(ids32, turn_at, runtime_.o.turn_token, bytes, edit);
+            root_at = renewed_document_point(read_from, turn_at, hint);
+            renew_root = root_at > read_from;
+        }
+        if (split > read_from) {
+            // An optional whole-pass capture needs the document end to stay a separate stop.
+            const bool pass = runtime_.o.late_edit_checkpoint && split >= 32768 + 8192 &&
+                              document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
+                                                 runtime_.conversations->enabled(), runtime_.disk.enabled());
+            if (!read_from && root_at < 0 && !pass && runtime_.o.prompt_cache >= 6) root_at = split;
+            else document_at = split;
+        }
+        if (edit && !read_from && document_at < 0) {
+            const int64_t before = edit_boundary(root_at > 0 ? root_at : turn_at);
+            if (before > 0) {
+                document_at = root_at;  // preserve the complete document before reading its question
+                root_at = before;
+                edit_at = earlier_boundary(before);
+                const int64_t late = late_boundary(document_at, before);
+                if (late > before) {
+                    pre_root_at = before;
+                    root_at = late;
+                }
+            }
+        } else if (!edit && runtime_.o.prompt_cache >= 6 && turn_at > 49152 && turn_at <= 262144 &&
+                   (read_from == 0 || (read_from >= 32768 && read_from % 16384 == 0))) {
+            // A large system document followed by a short question saves its complete
+            // system root. After an edit, refresh that root before reading the question.
+            const int64_t system = root_boundary(ids, turn_at, runtime_.o.turn_token, -1, 256,
+                                                  runtime_.o.system_role_token);
+            const int64_t saved = edit_boundary(system);
+            if (saved > 0 && turn_at - system <= 256 && document_at < 0) {
+                const int64_t late = late_boundary(system, saved);
+                if (!read_from && root_at == system) {
+                    edit_at = saved;
+                    pre_root_at = late;
+                } else if ((read_from == saved || read_from == late) && root_at < 0) {
+                    if (read_from < late) pre_root_at = late;
+                    root_at = system;
+                }
+            }
+        }
+        // A restored midpoint skips the first half of this user message.
+        // Retain the replacement document too, even when the staged suffix
+        // ends in a short window that cannot supply an in-flight snapshot.
+        if (read_from >= 4096 && read_from <= 24576 && read_from % 1024 == 0 &&
+            turn_at <= 49152 && turn_at - read_from >= 4096 && turn_at == n - 1 &&
+            root_at < 0 && document_at < 0 && prefix_at < 0 && runtime_.o.prompt_cache >= 6 &&
+            std::any_of(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) {
+                return c.source == ConvCheckpoint::kDocument && (int64_t) c.ids.size() == read_from;
+            })) {
+            const int64_t hint = document_prefix(ids32, turn_at, runtime_.o.turn_token, bytes, true);
+            if (hint > read_from) document_at = read_from + (hint - read_from) / 32 * 32;
+        }
+        // Keep the existing long-read boundaries. The last staged part can
+        // capture its own final document line and a nearby edit point, just
+        // as in a shorter read. An explicit split already saves the line.
+        if (edit && (!read_from || mid)) {
+            const int64_t begin = std::max(read_from, root_at);
+            const int64_t end = document_at > 0 ? document_at : turn_at;
+            if (begin >= 32768 && begin % 16384 == 0 && end - begin >= 4096) {
+                prefix_at = document_at > 0 ? prior_document_point(document_at, turn_at)
+                                            : document_prefix(ids32, turn_at, runtime_.o.turn_token, bytes, true);
+            }
+        }
+        // When a new document section extends a previously saved prefix,
+        // reuse the staged pass without splitting the read or moving a root.
+        if (read_from > 0 && turn_at == n - 1 && root_at < 0 && document_at < 0 &&
+            prefix_at < 0 && split < 0 && !mid)
+            prefix_at = appended_document_point(ids32, read_from, turn_at, runtime_.o.turn_token, bytes,
+                                                runtime_.checks.size(), runtime_.o.prompt_cache);
+    }
+    // Resumed at a stride, the chain may lack the boundaries from there on: a system prompt that changed inside is still to
+    // end, and a stride where a boundary lies now stands for it.
     if (resumed_stride) {
         const int64_t root = system_root(turn_at > 0 ? turn_at : resume + 1);
         if (root > resume) root_at = root;
@@ -82,21 +235,6 @@ Flow Request::read_prompt() {
         else if (turn_boundary(ids, turn_end, resume - 1, runtime_.o.turn_token, runtime_.o.reply_role_token,
                                turn_checkpoint_at_last_token()) == resume)
             runtime_.touch_check(resume, ConvCheckpoint::kTurnEnd);
-    }
-    // Keep the pinned root and the normal turn checkpoint. The extra stop uses an ordinary slot.
-    document_at = -1;
-    if (!from_live && !resumed_partial && !resumed_from0 && runtime_.o.batch == 1 &&
-        runtime_.o.prompt_cache >= 4 && runtime_.check_pool >= 4 &&
-        runtime_.o.prompt_cache_root > 0 && runtime_.o.prompt_cache_root <= 256 &&
-        !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() && !req_bias_present &&
-        runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints()) {
-        // Recompute the end of an edited document so a later question can reuse the revised text.
-        const bool edited = runtime_.o.late_edit_checkpoint && resumed_stride && read_from == resume;
-        if ((read_from == 0 || edited) && runtime_.o.reply_role_token < 0)
-            document_at = document_question(ids32, turn_at, runtime_.o.turn_token,
-                                            [this](int32_t id) { return runtime_.token_bytes(id); }, read_from);
-        else if (read_from >= 256 && read_from == system_root(turn_at))
-            document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
     }
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
@@ -139,7 +277,7 @@ Flow Request::read_prompt() {
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
-    std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
+    std::vector<int64_t> stops{edit_at, pre_root_at, root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());
     std::sort(stops.begin(), stops.end());

@@ -10,6 +10,13 @@
 
 namespace basalt::models::mistral5 {
 
+// A saved bank retains its allocation even while its expert pointers are unpublished.
+template<class Table>
+uint64_t copy_bank_bytes(const uint8_t* data, const Table& table, uint64_t stride, uint64_t pad) {
+    if (!data) return 0;
+    return pad + stride * std::count_if(table.begin(), table.end(), [](const auto* p) { return p != nullptr; });
+}
+
 // Single-slot Nano. Finish the drafter first, then the early layers most often
 // waiting for the CPU. A layer must fit in full, including its read-ahead pad.
 struct DecodePlan {
@@ -116,9 +123,11 @@ inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head
 
 inline int64_t single_window_graph_keys(uint64_t key) { return (int64_t) (key >> 18); }
 
-constexpr int kDraftGraphSuffixBits = 10;   // eight bits for step count, RAM policy and doorbell use
-inline uint64_t draft_graph_key(int64_t keys, int steps, bool ram, bool off_card) {
-    return ((uint64_t) keys << kDraftGraphSuffixBits) | ((uint64_t) steps << 2) | ((uint64_t) off_card << 1) | (uint64_t) ram;
+// Two four-bit step bounds plus collection, step-zero RAM and host hand-off bits.
+constexpr int kDraftGraphSuffixBits = 11;
+inline uint64_t draft_graph_key(int64_t keys, bool collect, int first, int n, bool ram, bool off_card) {
+    return ((uint64_t) keys << kDraftGraphSuffixBits) | ((uint64_t) off_card << 10) | ((uint64_t) ram << 9) |
+           ((uint64_t) collect << 8) | ((uint64_t) first << 4) | (uint64_t) n;
 }
 
 inline int64_t draft_graph_keys(uint64_t key) { return (int64_t) (key >> kDraftGraphSuffixBits); }

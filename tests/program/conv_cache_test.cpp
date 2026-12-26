@@ -118,6 +118,56 @@ int run_conv_cache_test() {
         check(!can_handoff_checkpoints(chain, 0), "a buffer with spare capacity stays on the copy path");
     }
     {
+        using namespace basalt::core;
+        static int locks = 0, unlocks = 0;
+        const HostRangeLock hook{
+            [](const void*, size_t n) { ++locks; return n / 2; },
+            [](const void*, size_t n) { if (n == 32) ++unlocks; }
+        };
+        ConversationCache cache(1 << 20, 2);
+        cache.set_lock(&hook, 1024);
+        auto prefix = std::make_shared<ConversationPrefix>();
+        prefix->storage.resize(64);
+        size_t cost = 0;
+        for (int id : {1, 2}) {
+            SavedConversation image;
+            image.live.ids = {42, id};
+            image.kv.resize(1);
+            image.kv[0].prefix = prefix;
+            cost += image.bytes();
+            check(cache.put(std::move(image)), "shared prefix park admitted");
+        }
+        check(cache.bytes() == cost && cache.locked_bytes() == 32 && cache.lock_skipped_bytes() == 32 && locks == 1,
+              "shared storage counts in both images but is locked only once");
+        (void) cache.take(0);
+        check(cache.locked_bytes() == 32 && !unlocks, "first image leaves the shared lock intact");
+        cache.clear();
+        check(cache.locked_bytes() == 0 && unlocks == 1, "last image releases the actual partial lock");
+    }
+    {
+        using namespace basalt::core;
+        auto prefix = std::make_shared<ConversationPrefix>();
+        prefix->storage.resize(64);
+        prefix->host_copy = true;
+        const auto branch = [&](int id) {
+            SavedConversation image;
+            image.live.ids = {42, id};
+            image.kv.resize(1);
+            image.kv[0].prefix = prefix;
+            return image;
+        };
+        const size_t one = branch(1).bytes(), budget = 2 * one - prefix->storage.size();
+        ConversationCache cache(budget, 2);
+        check(cache.put(branch(1)) && cache.put(branch(2)) && cache.size() == 2 && cache.bytes() == budget,
+              "only the immutable host payload is shared in the budget");
+        const auto held = cache.take(0);
+        check(cache.bytes() == one && !cache.make_room(one, held.charge()),
+              "taking one owner leaves the prefix charged, unrelated data still needs room");
+        check(cache.put(branch(3), held.charge()) && cache.size() == 1 && cache.bytes() == one,
+              "exchange evicts the old branch and accounts for the held prefix once");
+        check(cache.clear() == one && cache.bytes() == 0, "the last cached owner releases its whole charge");
+    }
+    {
         const std::vector<uint64_t> stamps = {1, 2, 3, 4, 5, 6, 7};   // chat A: root + six turns, one over
         check(eviction_victim(stamps.data(), stamps.size(), 6) == 1,
               "over budget with fresh stamps: the oldest leaf leaves (the FIFO it was)");

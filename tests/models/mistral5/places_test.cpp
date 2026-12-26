@@ -60,9 +60,11 @@ int main() {
     // head 5's second step: block 5 * 3 + 1 here, 24 + 5 there
     check(k.source(16 * kGdpK + 7) == 29 * kGdpK + 7 && at(4, At::V).gguf[0].out.source(16 * kGdpV) == 29 * kGdpV && at(4, At::K).peft[0].out.from.empty(),
           "in the order of steps");
-    const uint64_t without = prompt_work_bytes(g, 512, 4096, true);
+    Work w;
+    uint64_t without = 0, with = 0;
+    check(work_layout(w, g, 512, 4096, nullptr, &without, true), "count the prompt scratch");
     g.adapter_rank = 16;
-    check(prompt_work_bytes(g, 512, 4096, true) > without, "only an adapter adds to the scratch");
+    check(work_layout(w, g, 512, 4096, nullptr, &with, true) && with > without, "only an adapter adds to the scratch");
     // the bytes of a saved conversation are the same in both K/V formats: the words of its file tell them apart
     Mistral5Model model;
     std::string words;

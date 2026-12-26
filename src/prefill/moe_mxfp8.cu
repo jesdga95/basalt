@@ -307,7 +307,8 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     constexpr int BStage = W4 ? kB4Stage : kBStage;
     uint8_t* as = smem + stage * AStage;
     uint8_t* bs = smem + NS * AStage + stage * BStage;
-    const int n_rows = ntiles * Tile;
+    // The final live W4 group pads to 16 rows for the MMA. Skip all later groups.
+    const int n_rows = W4 ? min(ntiles * Tile, ((cnt - first + 15) / 16) * 16) : ntiles * Tile;
     static_assert((W4 ? kBT4 : kBT) * 8 % kThreads == 0);
 #pragma unroll
     for (int j = 0; j < (W4 ? kBT4 : kBT) * 8 / kThreads; ++j) {

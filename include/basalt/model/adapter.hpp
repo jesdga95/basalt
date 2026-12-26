@@ -37,6 +37,7 @@ class GgufFile;
 }
 namespace basalt::core {
 struct ConversationKv;
+struct ConversationPrefix;
 struct ConversationKvReuse;
 class ConversationSegmentPool;
 struct ConversationKvSource;
@@ -160,6 +161,10 @@ struct DecodeRequest {
     int* tree_accepted = nullptr;
     /// Upper bound on reply tokens left including this window, or zero if unknown. A scheduling hint only.
     int64_t output_remaining = 0;
+    bool probe_first_draft = false;   ///< allow a sampled solo chain to stop after a weak first pick
+    /// Unconstrained solo requests only. With tree_accepted, allow the session to sample a prefix of its own
+    /// proposals. On success return the actual number of rows checked including the anchor, between 2 and n_tokens.
+    int* proposal_rows = nullptr;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
@@ -184,11 +189,23 @@ struct PrefillCallbacks {
     std::function<bool()> stop;          ///< true ends the read at a chunk's end
 };
 
+/// An intermediate state on a solo text read. Positions are exclusive.
+/// Three optional preceding states can be captured in order in the same read.
+/// The model may leave the view empty. A complete view is valid only after the
+/// full request succeeds and until the next operation on this session.
+struct PrefillCheckpoint {
+    int64_t pos;
+    core::RunningState& view;
+    PrefillCheckpoint* earlier = nullptr;   ///< optional preceding point, one level only
+    PrefillCheckpoint* nearby = nullptr;    ///< optional point strictly between earlier and pos
+    PrefillCheckpoint* interior = nullptr;  ///< optional position strictly before earlier
+};
+
 struct PrefillRequest : PrefillCallbacks {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
     int64_t pos = 0;
-    /// Positions between these tokens and the read's stop, -1 unknown. State is saved or resumed only at that stop: a model
+    /// Positions between these tokens and the read's stop, -1 unknown. Outside an explicit complete view, state is saved only there: a model
     /// may leave rows further back short of its last layers.
     int64_t rows_after = -1;
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
@@ -203,6 +220,9 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
+    PrefillCheckpoint* captures = nullptr;
+    bool adaptive_copies = false;        ///< a solo text prompt may continue pending decode transfers
+    bool resumed_text = false;           ///< a plain solo suffix of a complete cached text prefix
     /// Optional, at a settled interior pass boundary. The absolute position and running state are valid for this
     /// call only. A model may skip it and must keep its normal partition of the read.
     std::function<bool(int64_t, const core::RunningState&, std::string&)> checkpoint;
@@ -214,6 +234,8 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// Can this solo text read offer a checkpoint inside the staged pass?
+    virtual bool prefill_checkpoint(int64_t, int64_t) const { return false; }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
@@ -265,6 +287,8 @@ public:
     /// False: the draft policies price a window's rows by a fixed model, not by the wall-clock time rounds took, so the window
     /// widths a request runs (and with them everything counted in windows) do not vary with timing. True: measured.
     virtual bool timed_windows() const { return true; }
+    /// How many proposals to request after a verified window in solo timed decoding.
+    virtual int next_drafts(int fallback, int /*rows*/, int /*accepted*/) const { return fallback; }
     /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp). When routed_experts() is
     /// non-zero, DraftCost prices each draft row against a fitted single-window cost model (superseding group splitting and
     /// whole-round draft switching); otherwise GroupPolicy cuts rounds into groups and SpecPolicy toggles drafts per round.
@@ -487,6 +511,22 @@ public:
     virtual Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool*) {
         return save_cells(kv, positions);
     }
+    /// For a single session with no disk spill. A funded segment pool
+    /// permits lending resident bytes until the first overwrite. A new
+    /// prefix made without a pool must own all its bytes on the host.
+    virtual Result save_branch_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                     core::ConversationSegmentPool* pool, int64_t, bool) {
+        return save_park_cells(kv, positions, pool);
+    }
+    /// Keep a materialized RAM prefix alive from admission through a branch capture.
+    /// Charge any unused tail as well. It remains allocated with the owner.
+    virtual std::shared_ptr<core::ConversationPrefix> park_prefix(int64_t, int64_t, size_t& unused) const {
+        unused = 0;
+        return {};
+    }
+    /// Already accounted full segments that can pass directly between
+    /// two consecutive images, over and above the optional warm reserve.
+    virtual size_t replaceable_segments(int64_t) const { return 0; }
     virtual bool reuses_restored_cells() const { return false; }
     /// Reuse only buffers physically restored into this session, bounded by the first subsequent rewrite.
     virtual Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,

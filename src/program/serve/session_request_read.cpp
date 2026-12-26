@@ -417,6 +417,16 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.rows_after = to - end;
             pr.more = end < n - 1;
             if (next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part
+            const bool last_part = at == read_from && end == n - 1;
+            const bool renewing = renew_root && n - 1 - read_from <= 832 &&
+                                  ((at == read_from && end == root_at) || (at == root_at && end == n - 1));
+            const bool resumed_tail = (last_part || renewing) && at >= 1024 &&
+                                      n <= 262145 && end - at <= 832 && !resumed_partial;
+            const bool solo_text = runtime_.o.batch == 1 && !runtime_.o.reproducible && !geni && !ppl &&
+                                   req_score < 0 && runtime_.req_imgs.empty();
+            pr.adaptive_copies = solo_text && (n <= 1025 || resumed_tail);
+            pr.resumed_text = solo_text && !resumed_partial && at == read_from &&
+                              runtime_.live_imgs.empty() && (last_part || renewing);
             if (gs.next_n > 0) {
                 pr.next_tokens = ids32.data() + end;
                 pr.next_n = gs.next_n;
@@ -436,6 +446,46 @@ Flow SessionRequest::read_to(int64_t to) {
             const bool beside = gs.beside;
             pr.between = gs.between;
             pr.others = rt_.batch_running();
+            basalt::core::RunningState prefix, earlier, nearby;
+            // A final part after a long, aligned checkpoint uses absolute
+            // positions throughout. Never snapshot an intermediate subread.
+            const bool final_part = at >= 32768 && at % 16384 == 0 && at == std::max(read_from, root_at) &&
+                                    turn_at > 49152 && turn_at <= 262144 && end - at >= 4096;
+            const bool separate = (end == root_at || (final_part && end == document_at)) &&
+                                  prefix_at > at && prefix_at < end;
+            // Leave space for the current turn. An explicit split captures
+            // the document end later and needs just two intermediate views.
+            const int64_t limit = !at && turn_at > 262144 && prefix_at > 0 ? kDeepDocumentLimit : 262144;
+            const bool appended = pr.resumed_text && !final_part && !separate && end == turn_at &&
+                                  at == read_from && prefix_at > at &&
+                                  append_checkpoint(at, end, runtime_.checks.size(), runtime_.o.prompt_cache);
+            const int64_t distant = appended ? -1 : separate ? prefix_at : prior_document_point(prefix_at, end, limit);
+            const bool room = runtime_.o.prompt_cache >= 6 &&
+                              runtime_.checks.size() + 4 <= (size_t) runtime_.o.prompt_cache;
+            const int64_t near = room && distant > at
+                ? near_document_point(distant, separate ? end : prefix_at, limit) : -1;
+            const int64_t last = separate && near > at ? near : prefix_at;
+            // A second spare slot can cover an edit to the last few lines.
+            const bool small = !at && !separate && end == turn_at && end < 4096 && prefix_at >= 1024;
+            int64_t prior = separate && near <= at ? -1 : distant;
+            if ((appended || small) && runtime_.checks.size() + 3 <= (size_t) runtime_.o.prompt_cache) {
+                prior = appended && end - at > 4096 ? append_fallback(at, prefix_at)
+                                                    : near_document_point(small ? 1024 : at, prefix_at, kDeepDocumentLimit);
+            }
+            int64_t mid = -1;
+            if (near > prior && prior > at) {
+                if (!at && !separate && end == turn_at)
+                    mid = interior_document_point(end, prior, runtime_.checks.size(), runtime_.o.prompt_cache);
+                else if (final_part && (end == turn_at || (separate && end == document_at)))
+                    mid = final_document_point(at, end, prior, runtime_.checks.size(), runtime_.o.prompt_cache);
+            }
+            basalt::core::RunningState interior;
+            basalt::model::PrefillCheckpoint extra{prior, earlier}, close{near, nearby}, halfway{mid, interior};
+            basalt::model::PrefillCheckpoint capture{last, prefix, prior > at ? &extra : nullptr,
+                                                     !separate && near > at ? &close : nullptr, mid > at ? &halfway : nullptr};
+            if (prefix_at > at && prefix_at < end && (at == 0 || final_part || appended) && (end == turn_at || separate) &&
+                !beside && !batch_running && !gridded && !pr.yield)
+                pr.captures = &capture;
             // No extra stop or KV copy. Hold the running state locally until the read succeeds.
             std::optional<ConvCheckpoint> pass;
             if (runtime_.o.late_edit_checkpoint && at == 0 && end == document_at && end >= 32768 + 8192 &&
@@ -468,6 +518,33 @@ Flow SessionRequest::read_to(int64_t to) {
             }
             if (failed) return Flow::error;
             if (pass && r.ok() && !runtime_.halted()) runtime_.keep_check(std::move(*pass));
+            if (r.ok() && pr.captures && !prefix.regions.empty() && !runtime_.halted()) {
+                // Keep the chain ordered. All snapshots borrow window scratch and
+                // must be copied before any following window can use it.
+                if (mid > at && !interior.regions.empty() &&
+                    (interior.bytes() != rt_.session().running_bytes() ||
+                     !rt_.checkpoint_at(mid, ConvCheckpoint::kDocument, ids, &interior))) {
+                    std::printf("ERR saving a document midpoint failed: %s\n", runtime_.err.c_str());
+                    return Flow::error;
+                }
+                if (prior > at && !earlier.regions.empty() &&
+                    (earlier.bytes() != rt_.session().running_bytes() ||
+                     !rt_.checkpoint_at(prior, ConvCheckpoint::kDocument, ids, &earlier))) {
+                    std::printf("ERR saving an earlier document checkpoint failed: %s\n", runtime_.err.c_str());
+                    return Flow::error;
+                }
+                if (capture.nearby && !nearby.regions.empty() &&
+                    (nearby.bytes() != rt_.session().running_bytes() ||
+                     !rt_.checkpoint_at(near, ConvCheckpoint::kDocument, ids, &nearby))) {
+                    std::printf("ERR saving a nearby document checkpoint failed: %s\n", runtime_.err.c_str());
+                    return Flow::error;
+                }
+                if (prefix.bytes() != rt_.session().running_bytes() ||
+                    !rt_.checkpoint_at(last, separate || appended ? ConvCheckpoint::kDocument : ConvCheckpoint::kRoot, ids, &prefix)) {
+                    std::printf("ERR saving a document checkpoint failed: %s\n", runtime_.err.c_str());
+                    return Flow::error;
+                }
+            }
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);
@@ -546,9 +623,8 @@ Flow SessionRequest::read_to(int64_t to) {
         }
     }
     if (ck_to >= 0 &&
-        !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot
-                                  : (ck_to == turn_at || ck_to == document_at || ck_to == media_at || ck_to == media_prefix_at)
-                                        ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic, ids)) {
+        !rt_.checkpoint_at(ck_to, part_checkpoint_source(ids, ck_to, root_at, runtime_.o.turn_token,
+                                                         stride_checkpoint(ck_to), ck_to == edit_at || ck_to == pre_root_at), ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }

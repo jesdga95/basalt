@@ -38,7 +38,7 @@ struct TestRuntime final : Runtime {
     bool vram_command(const std::string&, std::string&, bool, std::string*) override { return false; }
     void sleep_command(bool, std::string&, std::string&) override {}
     Flow run_request() override { return Flow::quit; }
-    bool park_current(size_t, int64_t) override { return false; }
+    bool park_current(basalt::core::ConversationCharge, int64_t) override { return false; }
     bool copy_from_slot(int, const ConvCheckpoint*, std::string&) override { return false; }
     int64_t slot_context(int) const override { return 4096; }
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }
@@ -193,6 +193,14 @@ void test_stride_room() {
     std::vector<ConvCheckpoint> slot = share_chain(chain);
     CHECK(lens(slot) == L({1, 2, 3, 4}) && lens(chain) == L({1, 4}));
     CHECK(slot[1].state_a.data() == stride);   // moved: a read that gives way holds no stride twice
+
+    // A document snapshot shares the ordinary budget and stays in the chain when the strides leave.
+    slot[1].source = ConvCheckpoint::kDocument;
+    rt.checks = std::move(slot);
+    rt.trim_check_pool(/*strides_only=*/true);
+    CHECK(lens(rt.checks) == L({1, 2, 4}) && rt.checks[1].source == ConvCheckpoint::kDocument);
+    StridesAside<ConvCheckpoint> aside(rt.checks);
+    CHECK(aside.bytes() == 0 && lens(rt.checks) == L({1, 2, 4}));
 }
 
 }  // namespace
