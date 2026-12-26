@@ -239,7 +239,7 @@ uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
 model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
     const int64_t want = req_->max_context > 0 ? req_->max_context : kDefaultContext;
-    const int srow = fp8_ ? ctxp::kFp8RowBytes : ctxp::kRowWidth * (f32_ ? 4 : 2);   // a sparse layer's latent row
+    const int srow = kv_row_bytes(kv_row_);   // a sparse layer's latent row
     const uint64_t pools = (uint64_t) want / ctxp::kPoolSize + 1;
     model::SplitSpec s;
     for (int l = 0; l < g.n_layers; ++l) {
@@ -247,7 +247,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
         for (const auto& [name, t] : pack_.tensors)
             if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
         if (g.swa[(size_t) l])
-            bytes += (uint64_t) (g.window + kSplitSwaStep) * ctxp::kRowWidth * (f32_ ? 4 : 2);   // the window layer's ring
+            bytes += (uint64_t) (g.window + kSplitSwaStep) * ctxp::kRowWidth * (cache_f32() ? 4 : 2);   // the window layer's ring
         else
             bytes += (uint64_t) want * srow + pools * ctxp::kPoolRowBytes + 2ull * kSplitRawRing * g.idx_dim * 4;   // caches, pool, raw rings
         s.layer.push_back(bytes);
@@ -321,7 +321,7 @@ bool Hy4Model::split_place(const model::SplitCut& cut, const std::vector<int>& d
         for (int l : ix) lo = std::min(lo, l);
         if (lo < cut_l) {
             err = "gpu-mode split: the drafter reads target layer " + std::to_string(lo) + ", which its card does not run; "
-                  "give the second part a --diag-gpu-cut past layer " + std::to_string(lo) + " (or --spec 0)";
+                  "cut the model at layer " + std::to_string(lo) + " or before, with --diag-gpu-cut (or use --spec 0)";
             return false;
         }
     }
@@ -402,8 +402,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return {model::Status::Error, "hy4flash: cannot open " + path};
     const int file = reads.file_fd(fd_);
-    fp8_ = req.kv == "fp8";
-    f32_ = req.kv == "f32";
+    kv_row_ = kv_row_format(req.kv);
     diag_rows_ = req.diag_rows;
     // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
     req_ = &req;
@@ -523,7 +522,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                 OnDevice here(card_device(c));
                 size_t free_b = 0, total_b = 0;
                 basalt::core::gpu_mem_info(&free_b, &total_b);
-                const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, fp8_);
+                const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_);
                 if (!p.error.empty())
                     return {model::Status::Error, "hy4flash: card " + std::to_string(c) + ": " + p.error};
                 least = least == 0 ? p.context : std::min(least, p.context);
@@ -534,7 +533,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             basalt::core::gpu_mem_info(&free_b, &total_b);
             int sparse = 0;
             for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
-            const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, fp8_);
+            const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_);
             if (!p.error.empty()) return {model::Status::Error, "hy4flash: " + p.error};
             ctx_ = p.context;
         }

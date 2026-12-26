@@ -23,6 +23,7 @@
 #include "basalt/kernels/router.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "router_warp_sum.cuh"
 #include "sm_count_cache.hpp"
 
 #include <cuda_runtime.h>
@@ -43,12 +44,6 @@ constexpr int kWideTok = 32;        // tokens from which a 2304-wide launch take
 constexpr int kXregWindowTok = 17;  // tokens from which a BF16 gate's batch window takes the register-cached path
 constexpr int kBatchRows = 128;     // the rows of the widest batch window
 
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
-    return v;
-}
-
 __device__ __forceinline__ float4 load_w4(const float* __restrict__ p, int i) {
     return reinterpret_cast<const float4*>(p)[i];
 }
@@ -56,6 +51,69 @@ __device__ __forceinline__ float4 load_w4(const uint16_t* __restrict__ p, int i)
     const uint2 u = reinterpret_cast<const uint2*>(p)[i];
     return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
                        __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+}
+
+__device__ __forceinline__ float4 ld_cs_f4(const void* p) {
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+}
+
+// G gate rows per block for 5120-wide FP32 rows (5 float4s per thread), c-outer streaming over gate with cache-streaming
+// loads so each activation float4 is read once for G rows and each weight float4 once for NT tokens. Stages the first
+// column group of immutable gate weights ahead of pdl_wait() so weight fetches overlap the producer's tail. Preserves
+// router_logits_row's exact per-thread/warp summation order bit-for-bit.
+template <int G, int NT>
+__global__ void __launch_bounds__(kLogitThreads)
+router_logits_5120_kernel(const float* x, const float* __restrict__ gate, int n_expert, float* __restrict__ logits) {
+    constexpr int n_embd = 5120;
+    constexpr int kWarps = kLogitThreads / 32;
+    __shared__ float red[G][NT][kWarps];
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int r0 = (int) blockIdx.x * G;
+    float4 w0[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g)
+        w0[g] = ld_cs_f4(reinterpret_cast<const float4*>(gate + (size_t) (r0 + g) * n_embd) + tid);
+    pdl_wait();
+    pdl_launch_dependents();
+    float acc[G][NT] = {};
+#pragma unroll
+    for (int c = 0; c < 5; ++c) {
+        const int i = tid + c * kLogitThreads;
+        float4 vx[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) vx[t] = reinterpret_cast<const float4*>(x + (size_t) t * n_embd)[i];
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float4 wg =
+                (c == 0) ? w0[g] : ld_cs_f4(reinterpret_cast<const float4*>(gate + (size_t) (r0 + g) * n_embd) + i);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                acc[g][t] = fmaf(wg.x, vx[t].x, acc[g][t]);
+                acc[g][t] = fmaf(wg.y, vx[t].y, acc[g][t]);
+                acc[g][t] = fmaf(wg.z, vx[t].z, acc[g][t]);
+                acc[g][t] = fmaf(wg.w, vx[t].w, acc[g][t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float sum = warp_sum(acc[g][t]);
+            if (lane == 0) red[g][t][warp] = sum;
+        }
+    }
+    __syncthreads();
+    if (tid < G * NT) {
+        const int g = tid / NT, t = tid % NT;
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < kWarps; ++i) s += red[g][t][i];
+        logits[(size_t) t * n_expert + r0 + g] = s;
+    }
 }
 
 // Stage: one gate row against up to kMaxTok token vectors. The row is loaded once into registers, each thread owns
@@ -172,28 +230,6 @@ router_logits_3072_kernel(const float* __restrict__ x, const uint16_t* __restric
     __shared__ float red[NT * (kLogitThreads / 32)];
     const int row = blockIdx.x;
     router_logits_row<uint16_t, 3>(gate + (size_t) row * 3072, x, 3072, NT, logits, 512, row, red);
-}
-
-// The sums of 32 values across a warp's lanes, one value left a lane: lane l ends with the sum over the lanes of a[l].
-// Each stage pairs the lanes xor 16, 8, 4, 2, 1 like warp_sum does and adds the same two numbers, so the bits are warp_sum's,
-// but a lane trades half of its values for the partner's other half instead of shuffling all of them: 31 shuffles for the 32
-// values where warp_sum takes 160.
-__device__ __forceinline__ void warp_sums32(float (&a)[32], int lane) {
-#define BASALT_SUMS_STAGE(N, MASK)                                        \
-    {                                                                      \
-        const bool hi = (lane & (MASK)) != 0;                              \
-        _Pragma("unroll") for (int i = 0; i < (N); ++i) {                  \
-            const float send = hi ? a[i] : a[i + (N)];                     \
-            const float keep = hi ? a[i + (N)] : a[i];                     \
-            a[i] = keep + __shfl_xor_sync(0xffffffffu, send, (MASK));      \
-        }                                                                  \
-    }
-    BASALT_SUMS_STAGE(16, 16)
-    BASALT_SUMS_STAGE(8, 8)
-    BASALT_SUMS_STAGE(4, 4)
-    BASALT_SUMS_STAGE(2, 2)
-    BASALT_SUMS_STAGE(1, 1)
-#undef BASALT_SUMS_STAGE
 }
 
 // The same logits, MT token vectors held in registers per thread while sweeping e_per_block gate rows from L2:
@@ -796,6 +832,29 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
             }
         }
         if constexpr (std::is_same_v<W, float>) {
+            if (a.n_embd == 5120 && nt >= 2 && nt <= 6 && a.n_expert % 3 == 0) {
+                const auto go = [&]<int NT>() {
+                    launch_pdl(router_logits_5120_kernel<3, NT>, dim3(a.n_expert / 3), dim3(kLogitThreads), 0, st,
+                               x + (size_t) t0 * a.n_embd, gate, a.n_expert, logits + (size_t) t0 * a.n_expert);
+                };
+                switch (nt) {
+                    case 2: go.template operator()<2>(); break;
+                    case 3: go.template operator()<3>(); break;
+                    case 4: go.template operator()<4>(); break;
+                    case 5: go.template operator()<5>(); break;
+                    default: go.template operator()<6>(); break;
+                }
+                continue;
+            }
+            if (a.n_embd == 5120 && nt >= 7 && nt <= 8 && a.n_expert >= 64 && a.n_expert % 4 == 0) {
+                if (nt == 7)
+                    launch_pdl(router_logits_5120_kernel<4, 7>, dim3(a.n_expert / 4), dim3(kLogitThreads), 0, st,
+                               x + (size_t) t0 * a.n_embd, gate, a.n_expert, logits + (size_t) t0 * a.n_expert);
+                else
+                    launch_pdl(router_logits_5120_kernel<4, 8>, dim3(a.n_expert / 4), dim3(kLogitThreads), 0, st,
+                               x + (size_t) t0 * a.n_embd, gate, a.n_expert, logits + (size_t) t0 * a.n_expert);
+                continue;
+            }
             if (rows2_2304 && nt >= kWideTok && a.n_expert % 8 == 0) {
                 launch_pdl(router_logits_2304_kernel<8>, dim3(a.n_expert / 8, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
                            x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
@@ -810,6 +869,8 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
         auto kernel = router_logits_kernel<W>;
         if constexpr (std::is_same_v<W, uint16_t>) {
             if (xreg3) kernel = router_logits_kernel<W, 3>;
+        } else if constexpr (std::is_same_v<W, float>) {
+            if (xreg5) kernel = router_logits_kernel<W, 5>;
         }
         launch_pdl(kernel, dim3(a.n_expert, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
                    x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
@@ -824,6 +885,13 @@ void router_logits(const float* x, const float* gate, int n_tokens, const Router
 
 void router(const float* x, const float* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
             int32_t* ids, float* weights, void* stream) {
+    // Overlap the small per-token selection grid with router_logits' tail when no outer PdlScope is active.
+    if (!pdl_state().on && n_tokens < kRowsMinTok) {
+        const PdlScope pdl(true, true);
+        router_logits(x, gate, n_tokens, a, logits, stream);
+        router_select(logits, bias, n_tokens, a, ids, weights, stream);
+        return;
+    }
     router_logits(x, gate, n_tokens, a, logits, stream);
     router_select(logits, bias, n_tokens, a, ids, weights, stream);
 }

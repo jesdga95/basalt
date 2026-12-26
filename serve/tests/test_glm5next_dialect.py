@@ -330,6 +330,12 @@ class Template(unittest.TestCase):
     def test_the_generation_prompt_opens_the_think_block_the_server_closes(self):
         self.assertTrue(render(MESSAGES, add_generation_prompt=True).endswith(THINK))
 
+    def test_thinking_off_closes_the_block_the_generation_prompt_opens(self):
+        self.assertTrue(render(MESSAGES, enable_thinking=False).endswith(THINK + THINK_END))
+        self.assertTrue(render(MESSAGES, enable_thinking=True).endswith(THINK))
+        self.assertEqual(render(MESSAGES, add_generation_prompt=False, enable_thinking=False),
+                         render(MESSAGES, add_generation_prompt=False))
+
     def test_a_turn_is_its_role_token_and_text(self):
         prompt = render([{"role": "system", "content": "Be brief."},
                          {"role": "user", "content": "hi"},

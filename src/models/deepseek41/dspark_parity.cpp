@@ -4,6 +4,7 @@
 #include "dspark_parity_util.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -253,6 +254,36 @@ int main() {
 
         std::printf("%-22s %s\n", "moe grouped cpasync", gok ? "bitwise" : "FAIL");
         if (!gok) ++failures;
+
+        // PDL-chained grouped cp.async (exercises k_down_cpasync<72, true> weight preloading): full and live=2
+        bool pok = true;
+        {
+            check(cudaMemset(gout.p, 0x55, gout.n * sizeof(float)), "gout poison pdl");
+            {
+                const basalt::kernels::PdlScope pdl(true, true);
+                dspark_moe_group(did.p, kT, kK, nullptr, 0, dgws.p, qs);
+                dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws.p, kT * kK, 10.f, ghq.p, qs);
+                dspark_moe_down_grouped(dd.p, kFF, kOut, ghq.p, dgws.p, kT * kK, false, gout.p, qs);
+            }
+            check(cudaStreamSynchronize(qs), "grouped moe pdl");
+            pok = pok && ghq.down() == hq_got && gout.down() == o_got;
+
+            check(cudaMemset(gout.p, 0x55, gout.n * sizeof(float)), "gout poison pdl live=2");
+            {
+                const basalt::kernels::PdlScope pdl(true, true);
+                dspark_moe_group(did.p, kT, kK, dlive2.p, 0, dgws.p, qs);
+                dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws.p, kT * kK, 10.f, ghq.p, qs);
+                dspark_moe_down_grouped(dd.p, kFF, kOut, ghq.p, dgws.p, kT * kK, true, gout.p, qs);
+            }
+            check(cudaStreamSynchronize(qs), "grouped moe pdl live=2");
+            const auto gp2 = gout.down();
+            const auto ghp2 = ghq.down();
+            pok = pok && std::memcmp(o_got.data(), gp2.data(), live_o * 4) == 0 &&
+                  std::memcmp(hq_got.data(), ghp2.data(), live_hq) == 0;
+            for (size_t i = live_o; i < gp2.size(); ++i) pok = pok && gp2[i] == 0.f;
+        }
+        std::printf("%-22s %s\n", "moe grouped pdl", pok ? "bitwise" : "FAIL");
+        if (!pok) ++failures;
     }
 
     // ---- combine
@@ -485,6 +516,22 @@ int main() {
     const double bytes = (double) kT * kK * (2.0 * kFF * mxfp4_row_bytes(kIn) + (double) kOut * mxfp4_row_bytes(kFF));
     std::printf("bench: 5 rows x top-3 expert layer %.1f us (%.0f GB/s of pair-reads)\n", 1000.0 * ms / kReps,
                 bytes / (ms / kReps * 1e-3) / 1e9);
+    {
+        Dev<uint8_t> dgws_b(dspark_moe_group_workspace_bytes());
+        float ms_g = 0;
+        cudaEventRecord(e0, qs);
+        for (int i = 0; i < kReps; ++i) {
+            const basalt::kernels::PdlScope pdl(true, true);
+            dspark_moe_group(did.p, kT, kK, nullptr, 0, dgws_b.p, qs);
+            dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws_b.p, kT * kK, 10.f, dhq.p, qs);
+            dspark_moe_down_grouped(dd.p, kFF, kOut, dhq.p, dgws_b.p, kT * kK, false, dout.p, qs);
+        }
+        cudaEventRecord(e1, qs);
+        cudaEventSynchronize(e1);
+        cudaEventElapsedTime(&ms_g, e0, e1);
+        std::printf("bench: 5 rows x top-3 grouped cpasync+PDL %.1f us (%.0f GB/s of pair-reads)\n",
+                    1000.0 * ms_g / kReps, bytes / (ms_g / kReps * 1e-3) / 1e9);
+    }
 
     // ---- staged latents: a verify window's rows projected together (8 slots, as DsparkDrafter::stage) and the accepted
     // ones committed into a ring hold the bits a projection of only those rows would write (as DsparkDrafter::inject)

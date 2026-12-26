@@ -17,6 +17,9 @@ constexpr int kThreads = 256, kWarps = kThreads / 32;
 __device__ __forceinline__ float rd(float v) { return v; }
 __device__ __forceinline__ float rd(__half v) { return __half2float(v); }
 __device__ __forceinline__ float rd(__nv_bfloat16 v) { return __bfloat162float(v); }
+template <class T> __device__ __forceinline__ T zero_v() { return 0.0f; }
+template <> __device__ __forceinline__ __half zero_v<__half>() { return __short_as_half(0); }
+template <> __device__ __forceinline__ __nv_bfloat16 zero_v<__nv_bfloat16>() { return __short_as_bfloat16(0); }
 __device__ __forceinline__ void wr(float& d, float v) { d = v; }
 __device__ __forceinline__ void wr(__nv_bfloat16& d, float v) { d = __float2bfloat16_rn(v); }
 
@@ -26,32 +29,53 @@ struct SamePos {
 
 constexpr int kRanks = 8;         // ranks a pass of `shrink` takes
 
-/// The ranks r0 .. r0 + 7 of z[t][r] = A[r] . x[t] for the rows t of `mask`, given to `put(t, r, value)`. A thread sums its
-/// own columns, a warp its lanes, the block its warps: the order is the same whatever R is and wherever z goes. The loads of
-/// 4 columns of the 8 ranks are in flight together.
-template <int R, class Pos, class F, class X, class Put>
+/// The ranks r0 .. r0 + G - 1 of z[t][r] = A[r] . x[t] for the rows t of `mask`, given to `put(t, r, value)`. A thread sums its
+/// own columns, a warp its lanes, the block its warps: the order is the same whatever R or G is and wherever z goes. The loads of
+/// U columns of the G ranks are in flight together.
+template <int R, class Pos, int G = kRanks, class F, class X, class Put>
 __device__ __forceinline__ void shrink_pass(const F* a, int r0, int rank, int in, const X* x, int64_t ld, unsigned mask,
-                                            float (*part)[R][kRanks], const Put& put) {
-    constexpr int G = kRanks, U = 4;
+                                            float (*part)[R][G], const Put& put) {
+    constexpr int U = R * G > 64 ? 2 : 4;   // columns at a time: the sums of a wide block leave registers for two
+    using Xi = std::conditional_t<R <= 8, X, float>;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     float s[G][R] = {};
     for (int i0 = tid; i0 < in; i0 += U * kThreads) {
-        float xi[U][R], ai[U][G];
+        Xi xi[U][R];
+        F ai[U][G];
 #pragma unroll
         for (int u = 0; u < U; ++u) {
             const int i = i0 + u * kThreads;
             const bool there = i < in;
 #pragma unroll
-            for (int t = 0; t < R; ++t) xi[u][t] = there && (R == 1 || (mask >> t & 1)) ? rd(x[t * ld + Pos::at(i)]) : 0.0f;
+            for (int t = 0; t < R; ++t) {
+                const bool live = there && (R == 1 || (mask >> t & 1));
+                if constexpr (R <= 8) xi[u][t] = live ? x[t * ld + Pos::at(i)] : zero_v<X>();
+                else xi[u][t] = live ? rd(x[t * ld + Pos::at(i)]) : 0.0f;
+            }
 #pragma unroll
-            for (int g = 0; g < G; ++g) ai[u][g] = there && r0 + g < rank ? rd(a[(int64_t) (r0 + g) * in + i]) : 0.0f;
+            for (int g = 0; g < G; ++g) ai[u][g] = there && r0 + g < rank ? a[(int64_t) (r0 + g) * in + i] : zero_v<F>();
         }
 #pragma unroll
-        for (int u = 0; u < U; ++u)
+        for (int u = 0; u < U; ++u) {
+            if constexpr (R <= 8) {
+                float xv[R];
 #pragma unroll
-            for (int g = 0; g < G; ++g)
+                for (int t = 0; t < R; ++t) xv[t] = rd(xi[u][t]);
 #pragma unroll
-                for (int t = 0; t < R; ++t) s[g][t] = fmaf(ai[u][g], xi[u][t], s[g][t]);
+                for (int g = 0; g < G; ++g) {
+                    const float av = rd(ai[u][g]);
+#pragma unroll
+                    for (int t = 0; t < R; ++t) s[g][t] = fmaf(av, xv[t], s[g][t]);
+                }
+            } else {
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float av = rd(ai[u][g]);
+#pragma unroll
+                    for (int t = 0; t < R; ++t) s[g][t] = fmaf(av, xi[u][t], s[g][t]);
+                }
+            }
+        }
     }
 #pragma unroll
     for (int g = 0; g < G; ++g) {
@@ -79,21 +103,23 @@ template <int R, class Pos, class F, class X>
 __device__ __forceinline__ void shrink(const F* a, int rank, int in, const X* x, int64_t ld, unsigned mask, float (*z)[kMaxRank],
                                        float (*part)[R][kRanks]) {
     for (int r0 = 0; r0 < rank; r0 += kRanks) {
-        shrink_pass<R, Pos>(a, r0, rank, in, x, ld, mask, part, [&](int t, int r, float v) { z[t][r] = v; });
+        shrink_pass<R, Pos, kRanks>(a, r0, rank, in, x, ld, mask, part, [&](int t, int r, float v) { z[t][r] = v; });
         __syncthreads();
     }
 }
 
 /// y[t][j] += scale (z[t] . B[:, j]) + bias[j] for the columns lo .. hi - 1 and the rows of `mask`; Full: all R of them. C: a
-/// thread's columns at a time.
-template <int R, bool Full, int C, class F, class Y>
+/// thread's columns at a time; Threads: block width. Rank accumulation stays sequential (r = 0 .. rank - 1) regardless of R, C,
+/// or Threads so windows and prompt chunks produce bit-identical results.
+template <int R, bool Full, int C, int Threads = kThreads, class F, class Y>
 __device__ __forceinline__ void expand_rows(const F* b, const float* bias, float scale, int rank, int out, int lo, int hi, Y* y,
                                             int64_t ld, unsigned mask, const float* z, int64_t z_ld) {
-    constexpr int U = R * C > 64 ? 2 : 4;   // ranks at a time: the sums of a wide block leave registers for two
-    for (int j0 = lo + (int) threadIdx.x; j0 < hi; j0 += C * kThreads) {
+    constexpr int U = R * C > 64 ? 2 : (Threads < kThreads && R * C <= 8 ? 8 : 4);
+    for (int j0 = lo + (int) threadIdx.x; j0 < hi; j0 += C * Threads) {
         float s[C][R] = {};
         for (int r0 = 0; r0 < rank; r0 += U) {
-            float zr[U][R], bj[U][C];
+            float zr[U][R];
+            F bj[U][C];
 #pragma unroll
             for (int u = 0; u < U; ++u) {
                 const bool there = r0 + u < rank;
@@ -101,20 +127,22 @@ __device__ __forceinline__ void expand_rows(const F* b, const float* bias, float
                 for (int t = 0; t < R; ++t) zr[u][t] = there && (Full || (mask >> t & 1)) ? z[t * z_ld + r0 + u] : 0.0f;
 #pragma unroll
                 for (int c = 0; c < C; ++c) {
-                    const int j = j0 + c * kThreads;
-                    bj[u][c] = there && j < hi ? rd(b[(int64_t) (r0 + u) * out + j]) : 0.0f;
+                    const int j = j0 + c * Threads;
+                    bj[u][c] = there && j < hi ? b[(int64_t) (r0 + u) * out + j] : zero_v<F>();
                 }
             }
 #pragma unroll
             for (int u = 0; u < U; ++u)
 #pragma unroll
-                for (int c = 0; c < C; ++c)
+                for (int c = 0; c < C; ++c) {
+                    const float bv = rd(bj[u][c]);
 #pragma unroll
-                    for (int t = 0; t < R; ++t) s[c][t] = fmaf(bj[u][c], zr[u][t], s[c][t]);
+                    for (int t = 0; t < R; ++t) s[c][t] = fmaf(bv, zr[u][t], s[c][t]);
+                }
         }
 #pragma unroll
         for (int c = 0; c < C; ++c) {
-            const int j = j0 + c * kThreads;
+            const int j = j0 + c * Threads;
             if (j >= hi) break;
             const float add = bias ? bias[j] : 0.0f;
             float v[R];
@@ -130,11 +158,13 @@ __device__ __forceinline__ void expand_rows(const F* b, const float* bias, float
     }
 }
 
-template <int R, int C = 4, class F, class Y>
+template <int R, int C = 4, int Threads = kThreads, class F, class Y>
 __device__ __forceinline__ void expand(const F* b, const float* bias, float scale, int rank, int out, int lo, int hi, Y* y,
                                        int64_t ld, unsigned mask, const float* z, int64_t z_ld) {
-    if (R == 1 || mask == (1u << R) - 1u) expand_rows<R, true, C>(b, bias, scale, rank, out, lo, hi, y, ld, mask, z, z_ld);
-    else expand_rows<R, false, C>(b, bias, scale, rank, out, lo, hi, y, ld, mask, z, z_ld);
+    if (R == 1 || mask == (1u << R) - 1u)
+        expand_rows<R, true, C, Threads>(b, bias, scale, rank, out, lo, hi, y, ld, mask, z, z_ld);
+    else
+        expand_rows<R, false, C, Threads>(b, bias, scale, rank, out, lo, hi, y, ld, mask, z, z_ld);
 }
 
 /// `run` with the factor type of `f` (its rows are widened as they are read).

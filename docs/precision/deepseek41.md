@@ -9,7 +9,7 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 ## Summary
 
 - **Placement decides rounding.** A GPU expert and a CPU expert differ by about 1% of a layer's routed output, so a different RAM
-  tier size can change the text. A fixed prompt on a fixed memory budget repeats exactly.
+  tier size can change the text. For repeatable prompt routing across restarts, pin placement and use `--reproducible`.
 - **Drafting does not change output.** With placement fixed, every row of a verify window equals plain decode's, bit for bit.
 - **Against BF16:** the published pack scores KLD 0.2779 and top-1 83.88% ([table](#against-the-bf16-reference)).
 
@@ -50,7 +50,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
   (paired difference +0.000531 ± 0.000772) and top-1 agreement by +0.0314 ± 0.0983 percentage points.
   These are paired standard errors over 100 WikiText-2 chunks with FP8 KV and speculation off
   ([measurement and revisions](https://github.com/jesdga95/basalt/pull/2293)).
-- **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly.
+- **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly; for repeatable prompt routing across restarts when heterogeneous CPU+GPU prefill is active, pin placement and use `--reproducible`.
   A different RAM tier size can change the text.
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
 - **STQ `v8` GPU modes:** Supported on single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer` (including `-DPEER_ADA=ON`). Peer decode runs the same `exl3_expert_grouped_v8` float-activation kernel as the main card (bitwise identical per expert); peer prefill runs the same fused (`<= 24` rows) and FP16-dequant + GEMM (`> 24` rows) kernels over peer-homed and rate-balanced RAM experts, matching single-card prefill within FP16 GEMM rounding. W16 type ids `192..212` and `213..216` decode a 16-bit PAIR1 window and W18 type ids `217..227` an 18-bit window (rates 44..64); a mixed `16+18` pack selects the window per expert, with decode bit-exact against the CPU reference for both windows.
@@ -91,6 +91,13 @@ noise:
 
 Paired by chunk, the KLD difference is +0.00016 (95% CI -0.00113 to +0.00145) and top-1 -0.05 points (-0.24 to +0.14).
 
+On a single discrete card without peers or STQ/EXL3 layers, prompt chunks of at least 128 tokens with fewer than
+50,000 routed pairs can assign RAM experts to a multi-worker CPU pool using measured costs. GPU MMQ uses q8_1
+activations, while CPU experts use the same native quantization as decode (for example Q8_K for IQ weights).
+Each distinct input is quantized once, even when several experts use it. The split depends on the measured rates,
+cached per model instance, format and active worker count. Recalibration can change the split and hence rounding.
+`--reproducible` skips calibration and retains the fixed limit of eight rows per CPU expert.
+
 ### Prompt skip
 
 Past layer 20, a row reads only its own 127-position window and layer 20's compressed rows. A row more than 2,668 positions from the
@@ -103,7 +110,7 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
 
 ## Verify windows
 
-`--spec` runs up to 8 rows at once (the default is 6). With placement fixed (`--diag-tier-frozen --diag-tier-ram 304`), every row's logits equal plain decode's, bit for bit, in windows of 2, 3, 5 and 8 rows, for the drafter too. Sampled text at
+`--spec` runs up to 8 rows at once (the default; 6 with `--suffix-draft 0`). With placement fixed (`--diag-tier-frozen --diag-tier-ram 304`), every row's logits equal plain decode's, bit for bit, in windows of 2, 3, 5 and 8 rows, for the drafter too. Sampled text at
 temperature 1 matches plain decode. With tiers moving, rows round as under any placement: forced through the plain text, 15 to 25 prose
 picks and 1 to 6 code picks differ over 800 tokens.
 

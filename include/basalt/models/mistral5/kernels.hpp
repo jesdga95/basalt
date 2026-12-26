@@ -267,7 +267,8 @@ constexpr size_t kv_row_bytes(KvFmt f) {
     if (f == KvFmt::Nvfp4) return 2 * ((size_t) kSdsaHeadDim / 2 + (size_t) kSdsaHeadDim / 16);
     return 2 * (size_t) kSdsaHeadDim + 16;
 }
-constexpr const char* kv_fmt_name(KvFmt f) {
+/// A K/V format by the name --kv gives it.
+constexpr const char* kv_name(KvFmt f) {
     return f == KvFmt::Fp8 ? "fp8" : f == KvFmt::Int8 ? "int8" : f == KvFmt::Nvfp4 ? "nvfp4" : "bf16";
 }
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
@@ -281,9 +282,11 @@ struct SdsaCache {
     /// The cell stride: a position's cells of every cache side by side in one range (core::PooledKv::add_cells), each
     /// cache's rows `cs` bytes apart; 0: each cache's rows packed on their own.
     int64_t cs = 0;
+    /// Optional independent stride for `idx` when split from `kv` (e.g., hybrid idx-in-VRAM + kv-in-host-VMM); 0 uses `cs`.
+    int64_t idx_cs = 0;
 };
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
-constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
+constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (c.cs ? c.cs : (int64_t) kIdxRowBytes); }
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);

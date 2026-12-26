@@ -122,6 +122,7 @@ struct SchemaConverter::Impl {
     std::set<std::pair<const SchemaNode*, size_t>> open_all_of;   // with the number of named $refs on entry
     std::vector<std::string> errors;
     bool skipped_pattern = false;
+    size_t max_permute = 1;
     std::vector<uint32_t> excl_tag_pts;
     std::string excl_string_rule, excl_string1_rule, excl_object_rule, excl_array_rule, excl_value_rule;
 
