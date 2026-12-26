@@ -132,6 +132,17 @@ class ParserTest(unittest.TestCase):
         parser = Qwen4().parser(False, tools)
         self.assertEqual(split(parser.feed("Literal" + tail) + parser.finish())[1], "Literal" + tail)
 
+    def test_orphan_controls_with_crlf_after_thinking(self):
+        tools = [{"name": "read", "parameters": {"type": "object"}}]
+        tail = "\r\n</parameter>\r\n</function>\r\n</tool_call>"
+        for cuts in ((), tuple(range(1, 100))):
+            reply = "Thought</think>Story." + tail + "\r\n"
+            self.assertEqual(split(events(reply, True, tools, cuts)), ("Thought", "Story.", []))
+            for text in ("Example:" + tail + "\r\nMore", "Example:\r\n```" + tail):
+                self.assertEqual(split(events(text, False, tools, cuts)), ("", text, []))
+        parser = Qwen4().parser(False, tools)
+        self.assertEqual(split(parser.feed("Literal" + tail) + parser.finish())[1], "Literal" + tail)
+
     def test_compact_thinking_then_the_answer(self):
         for cuts in ((), (5, 9), tuple(range(1, 40, 3))):
             r, c, calls = split(events("let me see</think>The answer is 4.", cuts=cuts))
