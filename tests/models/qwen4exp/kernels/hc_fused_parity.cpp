@@ -18,6 +18,7 @@
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -30,7 +31,6 @@
 #include <cstring>
 #include <random>
 #include <array>
-#include <chrono>
 #include <string>
 #include <vector>
 

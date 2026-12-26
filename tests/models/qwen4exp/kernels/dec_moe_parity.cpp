@@ -24,6 +24,8 @@
 // with and without peer entries, alone and behind the VRAM call (what CUDA0 waits for the peer).
 #include "dec_moe_parity.hpp"
 
+#include <sstream>
+
 using namespace dec_moe_parity_test;
 
 int main(int argc, char** argv) {

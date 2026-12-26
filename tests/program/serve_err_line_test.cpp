@@ -2,7 +2,8 @@
 // the same text to engine.log.
 #include "err_line.hpp"
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
+
 #include <cstdio>
 #include <filesystem>
 #include <string>

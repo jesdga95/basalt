@@ -7,7 +7,6 @@
 // grammar accepts, and only a state with no allowed token at all ends the request. Nothing here knows a GPU or an OS.
 #pragma once
 
-#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -15,6 +14,7 @@
 #include <string_view>
 #include <vector>
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 

@@ -132,7 +132,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/prefill.cpp
   src/models/qwen4exp/decode/dflash2.cpp
   src/models/qwen4exp/decode/dflash2_commit.cpp
-  src/models/qwen4exp/decode/dflash2_load.cpp
+  src/models/qwen4exp/decode/dflash2_load.cpp src/models/qwen4exp/decode/dflash2_vocab.cpp src/models/qwen4exp/decode/dflash2_vocab_map.cpp
   src/models/qwen4exp/decode/dmtp.cpp
   src/models/qwen4exp/decode/dmtp_load.cpp
   src/models/qwen4exp/decode/mtp/context.cpp
@@ -169,6 +169,7 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/run.cpp
   src/models/qwen4exp/prefill/inputs.cpp
   src/models/qwen4exp/prefill/ple.cpp
+  src/models/qwen4exp/prefill/staging.cpp
   src/models/qwen4exp/prefill/stream.cpp
   src/models/qwen4exp/prefill/ahead.cpp
   src/models/qwen4exp/prefill/layer.cpp

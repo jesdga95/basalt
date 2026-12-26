@@ -1,5 +1,6 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
 #include "err_line.hpp"
+#include "basalt/log_text.hpp"
 #include "park_due.hpp"
 #include "state.hpp"
 #include "sleep_order.hpp"

@@ -2,16 +2,15 @@
 #include "adapter.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <algorithm>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels::adapter {
 
 void launched(const char* what) {
     if (const cudaError_t e = cudaPeekAtLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 namespace {
@@ -318,7 +317,7 @@ void step_launch(const Args& p, cudaStream_t s) {
 /// Launches rows 0 .. p.rows - 1 (at most 65535, a grid's height) of a decode window. The step takes one launch or two; its
 /// bits are the same. A window's rows are FP32 or BF16 and its destinations FP32; a prompt chunk's may be FP16 or BF16 too.
 void step_window(Args& p, Num x_num, Num y_num, const Scratch& scratch, cudaStream_t s) {
-    if (x_num == Num::F16 || y_num != Num::F32) throw std::invalid_argument("adapter: unsupported rows of a window");
+    if (x_num == Num::F16 || y_num != Num::F32) basalt::throw_invalid("adapter: unsupported rows of a window");
     const bool in_place = p.d[0].y == p.x;
     bool wide = false;
     int total_out = 0;
@@ -354,8 +353,8 @@ void step_chunk(Args& p, Num x_num, Num y_num, const Scratch& scratch, cudaStrea
 }
 
 void step(Args& p, Num x_num, Num y_num, const Scratch& scratch, void* stream) {
-    if (p.n < 1 || p.n > kMaxDests || y_num == Num::F16) throw std::invalid_argument("adapter: unsupported launch");
-    if (p.d[0].y == p.x && p.n != 1) throw std::invalid_argument("adapter: a step on its own input stands alone");
+    if (p.n < 1 || p.n > kMaxDests || y_num == Num::F16) basalt::throw_invalid("adapter: unsupported launch");
+    if (p.d[0].y == p.x && p.n != 1) basalt::throw_invalid("adapter: a step on its own input stands alone");
     if (p.chunk) step_chunk(p, x_num, y_num, scratch, (cudaStream_t) stream);
     else step_window(p, x_num, y_num, scratch, (cudaStream_t) stream);
     launched("adapter step");
@@ -384,7 +383,7 @@ size_t scratch_floats(int n, int64_t rows, int max_rank) {
 
 void window(const void* x, Num x_num, int64_t x_ld, int in, const Dest* dests, int n, Num y_num, int rows, const RowMap& map,
             const Scratch& scratch, void* stream) {
-    if (rows > kSlab) throw std::invalid_argument("adapter: a window of that many rows");
+    if (rows > kSlab) basalt::throw_invalid("adapter: a window of that many rows");
     if (rows < 1) return;
     Args p = args(x, x_ld, in, dests, n, rows, &map);
     step(p, x_num, y_num, scratch, stream);
@@ -401,7 +400,7 @@ void chunk(const void* x, Num x_num, int64_t x_ld, int in, const Dest* dests, in
 
 void embed_window(const int32_t* ids, int in, const Dest& dest, int rows, const RowMap& map, void* stream) {
     if (rows < 1) return;
-    if (rows > kSlab) throw std::invalid_argument("adapter: a window of that many rows");
+    if (rows > kSlab) basalt::throw_invalid("adapter: a window of that many rows");
     Args p = args(ids, 0, in, &dest, 1, rows, &map);
     p.first[1] = (dest.out + kTile - 1) / kTile;
     step_launch<int32_t>(p, (cudaStream_t) stream);

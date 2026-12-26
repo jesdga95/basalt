@@ -17,9 +17,7 @@
 
 #include <atomic>
 #include <cstdlib>
-#include <mutex>
 #include <utility>
-#include <vector>
 
 namespace basalt::kernels::moe {
 namespace {

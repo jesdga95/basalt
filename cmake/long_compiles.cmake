@@ -6,7 +6,8 @@
 if(BASALT_MODEL_QWEN4EXP)
 # the peer window kernel: one kernel a file, with the experts of every format in it
 add_library(model_qwen4exp_peer STATIC
-  src/models/qwen4exp/kernels/dec_moe_peer_full.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_mix.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_exl3.cu
   src/models/qwen4exp/kernels/dec_moe_peer.cu)
 target_include_directories(model_qwen4exp_peer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_peer PUBLIC ${_gpu_runtime_target})

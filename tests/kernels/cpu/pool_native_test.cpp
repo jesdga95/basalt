@@ -18,10 +18,10 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/platform/clock.hpp"
 #include "../../platform/guard_pages.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>

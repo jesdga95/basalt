@@ -5,10 +5,10 @@
 #include "basalt/core/trace_recorder.hpp"
 
 #include "basalt/core/trace.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>

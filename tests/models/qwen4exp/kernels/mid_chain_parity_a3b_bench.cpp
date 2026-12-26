@@ -9,6 +9,7 @@
 #include "basalt/kernels/pdl.hpp"
 
 #include <algorithm>
+#include <random>
 #include <vector>
 
 namespace mid_chain_parity_test {

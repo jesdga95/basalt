@@ -263,16 +263,17 @@ __device__ __forceinline__ bool dm_formats_built(const NativeExpertLayout& L) {
 
 // The phases as dm_experts_any runs them, once a ring each.  Most are functions the kernel calls: a body compiled by
 // itself takes less time than inlined among all the others, and its rows are read as fast or faster.  The gate/up formats
-// that run two rows a warp (gu2.cuh) use every register a thread has here and lose up to 15 % in a call: those are inlined.
+// that run two rows a warp (gu2.cuh) use every register a thread has here and lose up to 15 % in a call: those are inlined,
+// but for CALLS, the EXL3 packs' kernel, where they are the exception and would take the registers of the EXL3 rows.
 template<int TG, int TU = TG>
 __device__ __noinline__ DmGuItems dm_experts_gu_call(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate,
                                                      float* up, unsigned int* done, int b, int nb, bool gu2) {
     return dm_experts_gu<TG, true, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
 }
-template<int TG, int TU = TG>
+template<bool CALLS, int TG, int TU = TG>
 __device__ __forceinline__ DmGuItems dm_experts_gu_fn(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate,
                                                       float* up, unsigned int* done, int b, int nb, bool gu2) {
-    if constexpr (kGu2Q2<TG>) return dm_experts_gu<TG, true, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
+    if constexpr (kGu2Q2<TG> && !CALLS) return dm_experts_gu<TG, true, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
     else return dm_experts_gu_call<TG, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
 }
 template<int TD>
@@ -283,6 +284,7 @@ __device__ __noinline__ void dm_experts_down_fn(DmShared& sm, const NativeExpert
 
 // dm_experts for the layer's formats, whichever built combination they are: the gate/up phase of its gate/up formats,
 // then the down phase of its down format.
+template<bool CALLS = false>
 __device__ __forceinline__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
                                float* out, unsigned int* done, int b, int nb, bool gu2 = false,
                                const DmWatch* watch = nullptr) {
@@ -291,14 +293,14 @@ __device__ __forceinline__ void dm_experts_any(DmShared& sm, const block_q8_1* x
     if (L.up_type != L.gu_type) {
         switch (L.gu_type * 100 + L.up_type) {
 #define DM_MIX_GU(TG, TU, TD) \
-            case TG * 100 + TU: gu = dm_experts_gu_fn<TG, TU>(sm, xq, L, gate, up, done, b, nb, gu2); break;
+            case TG * 100 + TU: gu = dm_experts_gu_fn<CALLS, TG, TU>(sm, xq, L, gate, up, done, b, nb, gu2); break;
             DM_MIX(DM_MIX_GU)
 #undef DM_MIX_GU
             default: break;
         }
     } else {
         switch (L.gu_type) {
-#define DM_GU_CASE(TG) case TG: gu = dm_experts_gu_fn<TG>(sm, xq, L, gate, up, done, b, nb, gu2); break;
+#define DM_GU_CASE(TG) case TG: gu = dm_experts_gu_fn<CALLS, TG>(sm, xq, L, gate, up, done, b, nb, gu2); break;
             DM_GU_FMTS(DM_GU_CASE)
 #undef DM_GU_CASE
             default: break;
