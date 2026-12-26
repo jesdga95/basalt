@@ -1,7 +1,9 @@
 // src/models/deepseek41/dspark_markov.cu - fused Markov gather, confidence, bias and argmax kernels for the
-// DSpark drafter (see dspark_kernels.hpp).
+// DSpark drafter (see dspark_kernels.hpp and dspark_head_1bit.hpp).
+#include "models/deepseek41/dspark_head_1bit.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -596,6 +598,272 @@ __global__ void __launch_bounds__(256) k_markov_bias_conf_batch(
     }
 }
 
+constexpr int kMarkovQ80RowBytes = (kMarkovRank / 32) * 34;
+
+struct Q81BlockM {
+    __half2 ds;
+    int8_t qs[32];
+};
+
+__device__ __forceinline__ int load_b2_ldg(const void* p) {
+    const uint16_t* u = static_cast<const uint16_t*>(p);
+    return (int) __ldg(u) | ((int) __ldg(u + 1) << 16);
+}
+
+__device__ __forceinline__ void markov_step_greedy_q8_0_solo_dev(const uint8_t* __restrict__ w2_q8,
+                                                                 const Q81BlockM* __restrict__ w1_q8,
+                                                                 const float* __restrict__ logits, int n_vocab,
+                                                                 bool aligned4, int32_t* __restrict__ tok_out,
+                                                                 FusedMarkovWs* __restrict__ ws) {
+    constexpr int kUnroll = 4;
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    __shared__ bool last;
+
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int blk = lane >> 2, sub = lane & 3;
+    const int* xp = reinterpret_cast<const int*>(w1_q8[blk].qs);
+    const int xq0 = __ldg(xp + 2 * sub);
+    const int xq1 = __ldg(xp + 2 * sub + 1);
+    const float xd = __low2float(w1_q8[blk].ds);
+    const int blk_off = blk * 34, q_off = blk_off + 2 + sub * 8;
+
+    const int warp_id = (int) blockIdx.x * 8 + warp;
+    const int total_warps = (int) gridDim.x * 8;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+
+    int v = warp_id * kUnroll;
+    const int step_v = total_warps * kUnroll;
+    const int limit_u = n_vocab - (kUnroll - 1);
+    for (; v < limit_u; v += step_v) {
+        float lv[kUnroll];
+        if (lane == 0) {
+            if (aligned4) {
+                const float4 f4 = __ldg(reinterpret_cast<const float4*>(logits + v));
+                lv[0] = f4.x; lv[1] = f4.y; lv[2] = f4.z; lv[3] = f4.w;
+            } else {
+#pragma unroll
+                for (int u = 0; u < kUnroll; ++u) lv[u] = __ldg(logits + v + u);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+            const uint8_t* row = w2_q8 + (size_t) (v + u) * kMarkovQ80RowBytes;
+            const uint16_t db = __ldg(reinterpret_cast<const uint16_t*>(row + blk_off));
+            int p = __dp4a(load_b2_ldg(row + q_off), xq0, 0);
+            p = __dp4a(load_b2_ldg(row + q_off + 4), xq1, p);
+            const float s = warp_sum((__half2float(__ushort_as_half(db)) * xd) * (float) p);
+            if (lane == 0) {
+                const float val = lv[u] + s;
+                if (argmax_better(val, v + u, bv, bi)) bv = val, bi = v + u;
+            }
+        }
+    }
+    for (; v < n_vocab; ++v) {
+        const uint8_t* row = w2_q8 + (size_t) v * kMarkovQ80RowBytes;
+        const uint16_t db = __ldg(reinterpret_cast<const uint16_t*>(row + blk_off));
+        int p = __dp4a(load_b2_ldg(row + q_off), xq0, 0);
+        p = __dp4a(load_b2_ldg(row + q_off + 4), xq1, p);
+        const float s = warp_sum((__half2float(__ushort_as_half(db)) * xd) * (float) p);
+        if (lane == 0) {
+            const float val = __ldg(logits + v) + s;
+            if (argmax_better(val, v, bv, bi)) bv = val, bi = v;
+        }
+    }
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = lane < 8 ? sv[lane] : -INFINITY;
+        bi = lane < 8 ? si[lane] : 0x7fffffff;
+#pragma unroll
+        for (int o = 4; o; o >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+            if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
+        }
+        if (lane == 0) {
+            ws->val[0][blockIdx.x] = bv;
+            ws->idx[0][blockIdx.x] = bi;
+            __threadfence();
+            last = atomicInc(&ws->done, gridDim.x - 1) == gridDim.x - 1;
+        }
+    }
+    __syncthreads();
+    if (!last || warp != 0) return;
+    __threadfence();
+    bv = -INFINITY;
+    bi = 0x7fffffff;
+    for (int b = lane; b < (int) gridDim.x; b += 32) {
+        const float v_b = *(volatile float*) &ws->val[0][b];
+        const int i_b = *(volatile int32_t*) &ws->idx[0][b];
+        if (argmax_better(v_b, i_b, bv, bi)) bv = v_b, bi = i_b;
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
+    }
+    if (lane == 0) *tok_out = bi == 0x7fffffff ? 0 : bi;
+}
+
+__global__ void __launch_bounds__(256)
+k_markov_step_greedy_q8_0_solo(const uint8_t* __restrict__ w2_q8, const Q81BlockM* __restrict__ w1_q8,
+                               const float* __restrict__ logits, int n_vocab, bool aligned4,
+                               int32_t* __restrict__ tok_out, FusedMarkovWs* __restrict__ ws) {
+    markov_step_greedy_q8_0_solo_dev(w2_q8, w1_q8, logits, n_vocab, aligned4, tok_out, ws);
+}
+
+__device__ __forceinline__ void markov_step_greedy_q8_0_batch_dev(const uint8_t* __restrict__ w2_q8,
+                                                                  const Q81BlockM* __restrict__ w1_q8,
+                                                                  const float* __restrict__ logits, int32_t* dtok_batch,
+                                                                  int tok_stride, int step_i, int n_vocab, int n_slots,
+                                                                  int slot_logit_rows, FusedMarkovWs* __restrict__ ws) {
+    constexpr int kUnroll = 2;
+    __shared__ int s_xq[kDsparkMaxBatchSlots][8][8];
+    __shared__ float s_xd[kDsparkMaxBatchSlots][8];
+    __shared__ float sv[kDsparkMaxBatchSlots][8];
+    __shared__ int32_t si[kDsparkMaxBatchSlots][8];
+    __shared__ bool last;
+
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int idx = tid; idx < n_slots * 64; idx += 256) {
+        const int s = idx >> 6, b = (idx >> 3) & 7, j = idx & 7;
+        s_xq[s][b][j] = reinterpret_cast<const int*>(w1_q8[(size_t) s * 8 + b].qs)[j];
+        if (j == 0) s_xd[s][b] = __low2float(w1_q8[(size_t) s * 8 + b].ds);
+    }
+    __syncthreads();
+
+    const int blk = lane >> 2, sub = lane & 3;
+    const int blk_off = blk * 34, q_off = blk_off + 2 + sub * 8;
+    const int warp_id = (int) blockIdx.x * 8 + warp;
+    const int total_warps = (int) gridDim.x * 8;
+    const size_t log_stride = (size_t) slot_logit_rows * n_vocab;
+
+    float my_bv = -INFINITY;
+    int my_bi = 0x7fffffff;
+    int v = warp_id * kUnroll;
+    const int step_v = total_warps * kUnroll;
+    const int limit_u = n_vocab - (kUnroll - 1);
+    for (; v < limit_u; v += step_v) {
+#pragma unroll 1
+        for (int u = 0; u < kUnroll; ++u) {
+            const uint8_t* row = w2_q8 + (size_t) (v + u) * kMarkovQ80RowBytes;
+            const float dw = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(row + blk_off))));
+            const int w0 = load_b2_ldg(row + q_off), w1 = load_b2_ldg(row + q_off + 4);
+            const float* log_p = logits + ((size_t) step_i * n_vocab + v + u);
+#pragma unroll 1
+            for (int s = 0; s < n_slots; ++s) {
+                int p = __dp4a(w0, s_xq[s][blk][2 * sub], 0);
+                p = __dp4a(w1, s_xq[s][blk][2 * sub + 1], p);
+                const float acc = warp_sum((dw * s_xd[s][blk]) * (float) p);
+                if (lane == s) {
+                    const float val = __ldg(log_p) + acc;
+                    if (argmax_better(val, v + u, my_bv, my_bi)) my_bv = val, my_bi = v + u;
+                }
+                log_p += log_stride;
+            }
+        }
+    }
+    for (; v < n_vocab; ++v) {
+        const uint8_t* row = w2_q8 + (size_t) v * kMarkovQ80RowBytes;
+        const float dw = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(row + blk_off))));
+        const int w0 = load_b2_ldg(row + q_off), w1 = load_b2_ldg(row + q_off + 4);
+        const float* log_p = logits + ((size_t) step_i * n_vocab + v);
+#pragma unroll 1
+        for (int s = 0; s < n_slots; ++s) {
+            int p = __dp4a(w0, s_xq[s][blk][2 * sub], 0);
+            p = __dp4a(w1, s_xq[s][blk][2 * sub + 1], p);
+            const float acc = warp_sum((dw * s_xd[s][blk]) * (float) p);
+            if (lane == s) {
+                const float val = __ldg(log_p) + acc;
+                if (argmax_better(val, v, my_bv, my_bi)) my_bv = val, my_bi = v;
+            }
+            log_p += log_stride;
+        }
+    }
+    if (lane < n_slots) { sv[lane][warp] = my_bv; si[lane][warp] = my_bi; }
+    __syncthreads();
+    finalize_batch_argmax(sv, si, n_slots, warp, lane, dtok_batch, tok_stride, step_i, ws, last);
+}
+
+__global__ void __launch_bounds__(256)
+k_markov_step_greedy_q8_0_batch(const uint8_t* __restrict__ w2_q8, const Q81BlockM* __restrict__ w1_q8,
+                                const float* __restrict__ logits, int32_t* dtok_batch, int tok_stride, int step_i,
+                                int n_vocab, int n_slots, int slot_logit_rows, FusedMarkovWs* __restrict__ ws) {
+    markov_step_greedy_q8_0_batch_dev(w2_q8, w1_q8, logits, dtok_batch, tok_stride, step_i, n_vocab, n_slots,
+                                      slot_logit_rows, ws);
+}
+
+__device__ __forceinline__ void markov_bias_q8_0_dev(const uint8_t* __restrict__ w2_q8,
+                                                     const Q81BlockM* __restrict__ w1_q8,
+                                                     const float* __restrict__ logits, int n_vocab, int n_slots,
+                                                     int slot_logit_rows, int step_i, float* __restrict__ col_batch) {
+    constexpr int kUnroll = 2;
+    __shared__ int s_xq[kDsparkMaxBatchSlots][8][8];
+    __shared__ float s_xd[kDsparkMaxBatchSlots][8];
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int idx = tid; idx < n_slots * 64; idx += 256) {
+        const int s = idx >> 6, b = (idx >> 3) & 7, j = idx & 7;
+        s_xq[s][b][j] = reinterpret_cast<const int*>(w1_q8[(size_t) s * 8 + b].qs)[j];
+        if (j == 0) s_xd[s][b] = __low2float(w1_q8[(size_t) s * 8 + b].ds);
+    }
+    __syncthreads();
+
+    const int blk = lane >> 2, sub = lane & 3;
+    const int blk_off = blk * 34, q_off = blk_off + 2 + sub * 8;
+    const int warp_id = (int) blockIdx.x * 8 + warp;
+    const int total_warps = (int) gridDim.x * 8;
+    const size_t log_stride = (size_t) slot_logit_rows * n_vocab;
+
+    int v = warp_id * kUnroll;
+    const int step_v = total_warps * kUnroll;
+    const int limit_u = n_vocab - (kUnroll - 1);
+    for (; v < limit_u; v += step_v) {
+#pragma unroll 1
+        for (int u = 0; u < kUnroll; ++u) {
+            const uint8_t* row = w2_q8 + (size_t) (v + u) * kMarkovQ80RowBytes;
+            const float dw = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(row + blk_off))));
+            const int w0 = load_b2_ldg(row + q_off), w1 = load_b2_ldg(row + q_off + 4);
+            const float* log_p = logits + ((size_t) step_i * n_vocab + v + u);
+            float* col_p = col_batch + (v + u);
+#pragma unroll 1
+            for (int s = 0; s < n_slots; ++s) {
+                int p = __dp4a(w0, s_xq[s][blk][2 * sub], 0);
+                p = __dp4a(w1, s_xq[s][blk][2 * sub + 1], p);
+                const float acc = warp_sum((dw * s_xd[s][blk]) * (float) p);
+                if (lane == 0) *col_p = __ldg(log_p) + acc;
+                log_p += log_stride;
+                col_p += (size_t) n_vocab;
+            }
+        }
+    }
+    for (; v < n_vocab; ++v) {
+        const uint8_t* row = w2_q8 + (size_t) v * kMarkovQ80RowBytes;
+        const float dw = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(row + blk_off))));
+        const int w0 = load_b2_ldg(row + q_off), w1 = load_b2_ldg(row + q_off + 4);
+        const float* log_p = logits + ((size_t) step_i * n_vocab + v);
+        float* col_p = col_batch + v;
+#pragma unroll 1
+        for (int s = 0; s < n_slots; ++s) {
+            int p = __dp4a(w0, s_xq[s][blk][2 * sub], 0);
+            p = __dp4a(w1, s_xq[s][blk][2 * sub + 1], p);
+            const float acc = warp_sum((dw * s_xd[s][blk]) * (float) p);
+            if (lane == 0) *col_p = __ldg(log_p) + acc;
+            log_p += log_stride;
+            col_p += (size_t) n_vocab;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+k_markov_bias_q8_0(const uint8_t* __restrict__ w2_q8, const Q81BlockM* __restrict__ w1_q8,
+                   const float* __restrict__ logits, int n_vocab, int n_slots, int slot_logit_rows, int step_i,
+                   float* __restrict__ col_batch) {
+    markov_bias_q8_0_dev(w2_q8, w1_q8, logits, n_vocab, n_slots, slot_logit_rows, step_i, col_batch);
+}
+
 }  // namespace
 
 size_t dspark_markov_workspace_bytes() { return sizeof(FusedMarkovWs); }
@@ -672,6 +940,39 @@ void dspark_markov_bias_conf_batch(const uint16_t* w1, const uint16_t* w2, const
         w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, n_slots, slot_logit_rows,
         conf_stride, col_batch, dconf_batch);
     check_cuda("dspark_markov_bias_conf_batch");
+}
+
+void dspark_markov_step_greedy_q8_0(const void* w2_q8_0, const void* w1_q8_1, const float* logits, int32_t* tok_batch,
+                                    int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
+                                    void* markov_ws, void* stream) {
+    if (n_vocab <= 0 || n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
+        throw std::invalid_argument("dspark_markov_step_greedy_q8_0: shape");
+    const int blocks = std::min(kMaxMarkovBlocks, std::max(n_slots, (n_vocab + 31) / 32));
+    auto* ws = static_cast<FusedMarkovWs*>(markov_ws);
+    auto st = (cudaStream_t) stream;
+    if (n_slots == 1) {
+        const float* row_log = logits + (size_t) step_i * n_vocab;
+        const bool aligned4 = (reinterpret_cast<uintptr_t>(row_log) & 15u) == 0u;
+        k_markov_step_greedy_q8_0_solo<<<(unsigned) blocks, 256, 0, st>>>(
+            static_cast<const uint8_t*>(w2_q8_0), static_cast<const Q81BlockM*>(w1_q8_1), row_log, n_vocab, aligned4,
+            tok_batch + step_i + 1, ws);
+    } else {
+        k_markov_step_greedy_q8_0_batch<<<(unsigned) blocks, 256, 0, st>>>(
+            static_cast<const uint8_t*>(w2_q8_0), static_cast<const Q81BlockM*>(w1_q8_1), logits, tok_batch, tok_stride,
+            step_i, n_vocab, n_slots, slot_logit_rows, ws);
+    }
+    check_cuda("dspark_markov_step_greedy_q8_0");
+}
+
+void dspark_markov_bias_q8_0(const void* w2_q8_0, const void* w1_q8_1, const float* logits, int n_vocab, int n_slots,
+                             int slot_logit_rows, int step_i, float* col_batch, void* stream) {
+    if (n_vocab <= 0 || n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
+        throw std::invalid_argument("dspark_markov_bias_q8_0: shape");
+    const int blocks = std::min(kMaxMarkovBlocks, std::max(n_slots, (n_vocab + 31) / 32));
+    k_markov_bias_q8_0<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(w2_q8_0), static_cast<const Q81BlockM*>(w1_q8_1), logits, n_vocab, n_slots,
+        slot_logit_rows, step_i, col_batch);
+    check_cuda("dspark_markov_bias_q8_0");
 }
 
 }  // namespace basalt::models::deepseek41

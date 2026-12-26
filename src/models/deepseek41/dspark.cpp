@@ -56,6 +56,20 @@ int DsparkDrafter::feature_floats() const { return kN * (int) p_->target_layers.
 void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
     Impl& d = *p_;
     core::OnDevice g(d.device);
+    if (d.head_1bit && !d.head_1bit_ready && d.head.p && d.head.type == 30) {
+        const int V = d.main.geo().n_vocab;
+        if (dspark_head_1bit_supported(kN, V, 1)) {
+            dspark_head_1bit_pack(d.head.p, kN, (int64_t) V, d.head_1bit, nullptr);
+            if (cudaDeviceSynchronize() == cudaSuccess) {
+                d.head_1bit_ready = true;
+                basalt::log::info("basalt deepseek41", "dspark 1-bit head proxy: %.1f MiB on GPU %d",
+                                  (double) dspark_head_1bit_bytes(kN, (int64_t) V) / (1024.0 * 1024.0), d.device);
+            } else {
+                cudaGetLastError();
+            }
+        }
+        return;
+    }
     const size_t wsb = kernels::q6k_vhead_scratch_bytes();
     if (d.head_on_main) {
         if (!d.main.vhead_proxy() || d.vhead_ws) return;

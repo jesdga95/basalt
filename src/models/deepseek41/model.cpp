@@ -25,6 +25,7 @@
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
+#include "models/deepseek41/dspark_head_1bit.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
@@ -100,10 +101,16 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
     try {
         GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
         for (const TensorInfo& t : g.tensors()) {
+            if (t.name == "markov_w1.weight" && t.type == 30) continue;   // stays in host-mapped RAM
             uint64_t b = t.type == kMxfp4 ? t.elements() / (uint64_t) kMxfp4BlockElems * (uint64_t) kMxfp4BlockBytes : tensor_payload_bytes(t);
+            if (t.name == "markov_w2.weight" && t.type == 30) b = core::conv_out_bytes(core::Conv::Bf16ToQ8_0, b);
             if (keep > 0 && t.name.find("_exps.") != std::string::npos && !t.shape.empty() && t.shape.back() > (uint64_t) keep)
                 b = b / t.shape.back() * (uint64_t) keep;
             bytes += b + (t.type == kMxfp4 ? (uint64_t) kMxfp4Pad : 0);
+        }
+        if (const auto it = pack.tensors.find("output.weight"); it != pack.tensors.end() && it->second.type == 30 &&
+            dspark_head_1bit_supported((int) pack.geo.n_embd, pack.geo.n_vocab, 1)) {
+            bytes += dspark_head_1bit_bytes((int) pack.geo.n_embd, pack.geo.n_vocab);
         }
     } catch (const std::exception& e) {
         err = std::string("the drafter's section: ") + e.what();
