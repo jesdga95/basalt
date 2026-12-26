@@ -424,7 +424,8 @@ class WebApp(unittest.TestCase):
         for icon in (b'"web/favicon.svg"', b'"web/favicon-32.png"', b'"web/apple-touch-icon.png"'):
             self.assertIn(icon, body)
         self.assertLess(body.index(b'"web/app.css"'), body.index(b'"web/rtl.css"'))
-        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/rtl.css", "text/css"),
+        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"),
+                           ("/web/chat_bench.css", "text/css"), ("/web/rtl.css", "text/css"),
                            ("/web/mark.svg", "image/svg+xml"),
                            ("/web/favicon.svg", "image/svg+xml"), ("/web/favicon-32.png", "image/png"),
                            ("/web/apple-touch-icon.png", "image/png"), ("/web/salty-cards.webp", "image/webp"),
