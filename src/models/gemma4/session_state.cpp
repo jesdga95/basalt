@@ -266,8 +266,10 @@ void Session::kv_trim(int64_t positions) {
         cudaStreamSynchronize(stream_);
         graphs_.clear();
         direct_.clear();
+        nocapture_.clear();
         ds_.graphs.clear();
         ds_.direct.clear();
+        ds_.nocapture.clear();
     }
     pooled_.trim(positions, m_.kv_pool());
 }

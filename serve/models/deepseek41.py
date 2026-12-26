@@ -31,6 +31,8 @@ INVOKE_PREFIX = INVOKE_START + ' name="'
 PARAM_PREFIX = PARAM_START + ' name="'
 _BROKEN_PARAM = f'<{enc.dsml_token}<parameter name="'
 _BROKEN_NAME = f'<{enc.dsml_token} name="'
+_BARE_WORD = re.compile(re.escape(f"<{enc.dsml_token} ") + r"\w+")
+_ORPHAN_END = "\n".join((PARAM_END, INVOKE_END, CALLS_END))
 _HEADER_LIMIT = 512  # bound the undecided text even if a damaged header never ends
 _BROKEN_HEAD = re.compile(r'(?:' + re.escape(_BROKEN_PARAM) + '|' + re.escape(_BROKEN_NAME)
                           + r'[^"<>\n]+">\n' + re.escape(PARAM_PREFIX) + r')[^"<>\n]+" string="(?:true|false)">')
@@ -220,6 +222,15 @@ class DeepseekParser:
                 return True
             if _BROKEN_PARAM.startswith(start) or _BROKEN_NAME.startswith(start):
                 return False
+            # A bare word in place of the header is ambiguous until all three closers arrive.
+            word = _BARE_WORD.match(start, 0, _HEADER_LIMIT)
+            if word and word.end() < _HEADER_LIMIT:
+                if start.startswith(_ORPHAN_END, word.end()):
+                    self._answer_start = False
+                    self.buf = start[word.end() + len(_ORPHAN_END):]
+                    return True
+                if len(start) - word.end() < len(_ORPHAN_END) and _ORPHAN_END.startswith(start[word.end():]):
+                    return False
             if start.startswith((_BROKEN_PARAM, _BROKEN_NAME)) and len(start) < _HEADER_LIMIT:
                 if ">" not in start or (start.startswith(_BROKEN_NAME) and start.count(">") == 1):
                     return False
@@ -385,6 +396,9 @@ class DeepseekParser:
         if self.pending is not None:
             self.buf = "".join(self.pending) + self.buf
             self.pending = None
+            # No second thinking close arrived. Apply the same answer checks as for a normal close.
+            out.extend(self.feed(""))
+            self._restore_gap()
         if self.state == "call":
             if self.call is None and not self.block_called and self.sub != "orphan":
                 out.append(Event("content", CALLS_START + self.buf))

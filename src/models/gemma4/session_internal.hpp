@@ -107,6 +107,7 @@ struct Drafts {
     float* lp_h = nullptr;          // pinned: each draft's log probability row
     std::map<int, core::CapturedGraph> graphs;
     std::set<int> direct;
+    std::set<int> nocapture;        // draft counts whose graph found no device memory: they run direct
     int pending = 0;
 };
 
@@ -227,6 +228,12 @@ private:
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: full layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
+    std::set<uint64_t> nocapture_;                     // the shapes whose graph found no device memory: they run direct
+    bool no_graph_noted_ = false;                      // the warning below was given
+    void note_no_graph() {
+        if (!std::exchange(no_graph_noted_, true))
+            basalt::log::warn("basalt gemma4", "no device memory for a window's graph: such windows run without one, a little slower");
+    }
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
     float* lp_ = nullptr;

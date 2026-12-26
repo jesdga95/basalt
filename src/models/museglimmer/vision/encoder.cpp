@@ -24,6 +24,7 @@ namespace {
 constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4 = 45, kTypeMxfp8 = 46;
 constexpr int kPatchRow = 2 * 3 * 14 * 14;
 constexpr int kChunk = 2048;                    // rows of a product's chunk
+constexpr int kMaxBatch = 32;                     // pictures or frame pairs in one pass of the tower
 constexpr int kWindow = 32;                      // patches a window side
 constexpr uint64_t kCublasWorkspace = 32ull << 20;
 
@@ -365,11 +366,7 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
     return true;
 }
 
-bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, int& w, int& h, std::string& err) {
-    if (!impl_) {
-        err = "started without --vision";
-        return false;
-    }
+static bool read_picture(const uint8_t* data, size_t bytes, int max_cells, Rgb& pic, ImagePlan& p, std::string& err) {
     basalt::vision::Image img;
     std::vector<uint8_t> alpha;
     if (!basalt::vision::decode_image(data, bytes, img, err, basalt::vision::kMaxImagePixels, &alpha)) return false;
@@ -378,13 +375,79 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
     src.h = img.h;
     src.px = std::move(img.rgb);
     composite_white(src, alpha);
-    const ImagePlan p = plan_image(src.w, src.h, impl_->g.max_image_tokens);
-    const Rgb pic = resize_lanczos(std::move(src), p.w(), p.h());
-    if (!run(pic, nullptr, 1, rows, err)) return false;
+    p = plan_image(src.w, src.h, max_cells);
+    pic = resize_lanczos(src, p.w(), p.h());
+    return true;
+}
+
+bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, int& w, int& h, std::string& err) {
+    if (!impl_) {
+        err = "started without --vision";
+        return false;
+    }
+    Rgb pic;
+    ImagePlan p;
+    if (!read_picture(data, bytes, impl_->g.max_image_tokens, pic, p, err) || !run(pic, nullptr, 1, rows, err)) return false;
     w = p.w();
     h = p.h();
     n_rows = p.cells();
     return true;
+}
+
+int ImageEncoder::batch_patches() const {
+    if (!impl_) return 0;
+    if (impl_->carve(nullptr, 4).bytes > impl_->scratch.size()) return impl_->g.max_patches();   // the room kept for one picture
+    int lo = 1, hi = impl_->g.max_patches() / 4;   // cells of 2 x 2 patches
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (impl_->carve(nullptr, 4 * mid).bytes <= impl_->scratch.size()) lo = mid;
+        else hi = mid - 1;
+    }
+    return 4 * lo;
+}
+
+bool ImageEncoder::encode_images(const std::vector<std::vector<uint8_t>>& files,
+                                 const std::function<bool(size_t, std::vector<float>&&, int, int, int)>& done, std::string& err) {
+    if (!impl_) {
+        err = "started without --vision";
+        return false;
+    }
+    const int most = batch_patches();
+    std::vector<Rgb> pics;
+    std::vector<ImagePlan> plans;
+    std::vector<std::vector<float>> rows;
+    int held = 0;
+    size_t first = 0;
+    auto flush = [&] {
+        std::vector<Frame> frames;
+        for (const Rgb& p : pics) frames.push_back({&p, nullptr});
+        if (!run_batch(frames, 1, rows, err)) return false;
+        for (size_t i = 0; i < pics.size(); ++i)
+            if (!done(first + i, std::move(rows[i]), plans[i].cells(), plans[i].w(), plans[i].h())) {
+                err = "a picture's rows could not be written";
+                return false;
+            }
+        first += pics.size();
+        pics.clear();
+        plans.clear();
+        held = 0;
+        return true;
+    };
+    for (const std::vector<uint8_t>& f : files) {
+        Rgb pic;
+        ImagePlan p;
+        if (!read_picture(f.data(), f.size(), impl_->g.max_image_tokens, pic, p, err)) {
+            const std::string why = err;
+            if (!pics.empty() && !flush()) return false;   // the pictures before it are given first
+            err = why;
+            return false;
+        }
+        if (!pics.empty() && ((int) pics.size() == kMaxBatch || held + p.patches() > most) && !flush()) return false;
+        held += p.patches();
+        pics.push_back(std::move(pic));
+        plans.push_back(p);
+    }
+    return pics.empty() || flush();
 }
 
 bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int w, int h,
@@ -407,19 +470,33 @@ bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int 
         f.px.assign(frames.begin() + (ptrdiff_t) (bytes * i), frames.begin() + (ptrdiff_t) (bytes * (i + 1)));
         return f;
     };
-    std::vector<float> rows;
-    for (int i = 0; i < n; i += 2) {
-        const Rgb a = frame(i), b = frame(std::min(i + 1, n - 1));
-        if (!run(a, &b, g.video_pool, rows, err)) return false;
-        if (!group(rows, per_group)) {
-            err = "the video's rows could not be written";
-            return false;
-        }
+    std::vector<std::vector<float>> rows;
+    const int pairs = std::clamp(batch_patches() / std::max(1, (w / 14) * (h / 14)), 1, kMaxBatch);
+    for (int i = 0; i < n; i += 2 * pairs) {
+        std::vector<Rgb> held;
+        for (int j = i; j < std::min(i + 2 * pairs, n + n % 2); ++j) held.push_back(frame(std::min(j, n - 1)));
+        std::vector<Frame> batch;
+        for (size_t j = 0; j < held.size(); j += 2) batch.push_back({&held[j], &held[j + 1]});
+        if (!run_batch(batch, g.video_pool, rows, err)) return false;
+        for (size_t j = 0; j < batch.size(); ++j)
+            if (!group(rows[j], per_group)) {
+                err = "the video's rows could not be written";
+                return false;
+            }
     }
     return true;
 }
 
 bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>& out, std::string& err, std::vector<float>* shuffled) {
+    const Frame f{&a, b};
+    std::vector<std::vector<float>> rows;
+    if (!run_batch({&f, 1}, pool, rows, err, shuffled)) return false;
+    out = std::move(rows[0]);
+    return true;
+}
+
+bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vector<std::vector<float>>& out, std::string& err,
+                             std::vector<float>* shuffled) {
     if (!impl_) {
         err = "started without --vision";
         return false;
@@ -428,45 +505,92 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
     const Geometry& g = m.g;
     const int W = g.width, F = g.ff, P = g.proj_hidden, E = g.text_width, H = g.heads;
     const int cell = 28 * pool;
-    if (pool < 1 || a.w % cell || a.h % cell || a.w < cell || a.h < cell || (b && (b->w != a.w || b->h != a.h))) {
-        err = "a frame of whole " + std::to_string(cell) + "-pixel cells, both frames of one size";
-        return false;
+    // a picture's patches are rows [at, at + n) of every buffer of the batch
+    struct Pic {
+        int gh, gw, at, n, nm;
+    };
+    std::vector<Pic> pics;
+    int n = 0;
+    for (const Frame& f : frames) {
+        const Rgb& a = *f.a;
+        if (pool < 1 || a.w % cell || a.h % cell || a.w < cell || a.h < cell || (f.b && (f.b->w != a.w || f.b->h != a.h))) {
+            err = "a frame of whole " + std::to_string(cell) + "-pixel cells, both frames of one size";
+            return false;
+        }
+        const int gh = a.h / 14, gw = a.w / 14;
+        if ((int64_t) n + (int64_t) gh * gw > g.max_patches()) {
+            err = "a picture past the encoder's largest";
+            return false;
+        }
+        pics.push_back({gh, gw, n, gh * gw, gh * gw / (4 * pool * pool)});
+        n += gh * gw;
     }
-    const int gh = a.h / 14, gw = a.w / 14, n = gh * gw, nm = n / (4 * pool * pool);
-    if (n > g.max_patches()) {
-        err = "a picture past the encoder's largest";
-        return false;
+    if (pics.empty()) return true;
+    if (!m.open(n, err)) {
+        if (frames.size() == 1) return false;
+        out.resize(frames.size());   // no room for all of them: one at a time
+        for (size_t i = 0; i < frames.size(); ++i) {
+            std::vector<std::vector<float>> one;
+            if (!run_batch(frames.subspan(i, 1), pool, one, err, shuffled)) return false;
+            out[i] = std::move(one[0]);
+        }
+        err.clear();
+        return true;
     }
-    if (!m.open(n, err)) return false;
     const Impl::Region r = m.carve(m.base, m.region_patches);
     cudaStream_t s = m.s;
     bool ok = true;
 
     // the window order and the attention's blocks: each window's queries over its keys, then each frame's
-    std::vector<int32_t> order;
-    std::vector<int> wins;
-    window_order(gh, gw, kWindow, order, wins);
-    std::vector<AttnBlock> tab;
-    int at = 0;
-    for (int len : wins) {
-        for (int q = 0; q < len; q += 64) tab.push_back({at + q, at + std::min(q + 64, len), at, at + len});
-        at += len;
+    std::vector<int32_t> order, place((size_t) n);   // a picture's raster patches; each raster patch's place in its window order
+    std::vector<AttnBlock> tab, full;
+    for (const Pic& p : pics) {
+        std::vector<int32_t> o;
+        std::vector<int> wins;
+        window_order(p.gh, p.gw, kWindow, o, wins);
+        int at = p.at;
+        for (int len : wins) {
+            for (int q = 0; q < len; q += 64) tab.push_back({at + q, at + std::min(q + 64, len), at, at + len});
+            at += len;
+        }
+        for (int q = 0; q < p.n; q += 64) full.push_back({p.at + q, p.at + std::min(q + 64, p.n), p.at, p.at + p.n});
+        for (int i = 0; i < p.n; ++i) place[(size_t) (p.at + o[(size_t) i])] = i;
+        order.insert(order.end(), o.begin(), o.end());
     }
-    const int n_win = (int) tab.size();
-    for (int q = 0; q < n; q += 64) tab.push_back({q, std::min(q + 64, n), 0, n});
-    const int n_full = (int) tab.size() - n_win;
+    const int n_win = (int) tab.size(), n_full = (int) full.size();
+    tab.insert(tab.end(), full.begin(), full.end());
     if ((int) tab.size() > 2 * Impl::max_blocks(m.region_patches)) {
         err = "the encoder's attention table";
         return false;
     }
-    const size_t frame = (size_t) n * 14 * 14 * 3;
-    std::vector<int32_t> place((size_t) n);   // each raster patch's place in the window order
-    for (int i = 0; i < n; ++i) place[(size_t) order[(size_t) i]] = i;
+    // the products' chunks: whole pieces of at most kChunk rows of a picture, as many as fit. cuBLAS runs a piece at a
+    // time, the rows a picture has alone, so its kernel and its rounding are the same in any batch.
+    struct Piece {
+        int pic, r0, rows;
+    };
+    struct Chunk {
+        int r0 = 0, rows = 0;
+        std::vector<Piece> pieces;
+    };
+    std::vector<Chunk> chunks;
+    for (int i = 0; i < (int) pics.size(); ++i)
+        for (int r0 = 0; r0 < pics[(size_t) i].n; r0 += kChunk) {
+            const int rc = std::min(kChunk, pics[(size_t) i].n - r0), at = pics[(size_t) i].at + r0;
+            if (chunks.empty() || chunks.back().rows + rc > kChunk) chunks.push_back({at, 0, {}});
+            chunks.back().pieces.push_back({i, at, rc});
+            chunks.back().rows += rc;
+        }
+    constexpr size_t kPatchBytes = 14 * 14 * 3;
     ok = cuda_ok(cudaMemcpyAsync(r.order, order.data(), order.size() * 4, cudaMemcpyHostToDevice, s), "the window order", err) &&
          cuda_ok(cudaMemcpyAsync(r.at, place.data(), place.size() * 4, cudaMemcpyHostToDevice, s), "the window order", err) &&
-         cuda_ok(cudaMemcpyAsync(r.blocks, tab.data(), tab.size() * sizeof(AttnBlock), cudaMemcpyHostToDevice, s), "the blocks", err) &&
-         cuda_ok(cudaMemcpyAsync(r.rgb, a.px.data(), frame, cudaMemcpyHostToDevice, s), "the picture", err) &&
-         (!b || cuda_ok(cudaMemcpyAsync(r.rgb + frame, b->px.data(), frame, cudaMemcpyHostToDevice, s), "the picture", err));
+         cuda_ok(cudaMemcpyAsync(r.blocks, tab.data(), tab.size() * sizeof(AttnBlock), cudaMemcpyHostToDevice, s), "the blocks", err);
+    for (size_t i = 0; ok && i < pics.size(); ++i) {
+        const size_t frame = (size_t) pics[i].n * kPatchBytes;
+        uint8_t* to = r.rgb + (size_t) 2 * pics[i].at * kPatchBytes;
+        ok = cuda_ok(cudaMemcpyAsync(to, frames[i].a->px.data(), frame, cudaMemcpyHostToDevice, s), "the picture", err) &&
+             (!frames[i].b ||
+              cuda_ok(cudaMemcpyAsync(to + frame, frames[i].b->px.data(), frame, cudaMemcpyHostToDevice, s), "the picture", err));
+    }
     if (!ok) return false;
 
     const float one = 1.f, zero = 0.f;
@@ -524,17 +648,19 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
 
     // the patch rows, their embedding (fp32), the position table and ln_pre into window order
     const uint8_t* G0 = r.globals;
-    float* rows = (float*) r.big1;
-    float* emb = (float*) r.big2;
-    if (ok) {
-        launch_patch_rows(r.rgb, b ? r.rgb + frame : r.rgb, gw, n, rows, s);
-        ok = blas_ok(cublasGemmEx(m.blas, CUBLAS_OP_T, CUBLAS_OP_N, W, n, kPatchRow, &one, G0 + m.g_patch, CUDA_R_32F, kPatchRow,
+    for (size_t i = 0; ok && i < pics.size(); ++i) {
+        const Pic& p = pics[i];
+        const uint8_t* rgb = r.rgb + (size_t) 2 * p.at * kPatchBytes;
+        float* rows = (float*) r.big1 + (size_t) p.at * kPatchRow;
+        float* emb = (float*) r.big2 + (size_t) p.at * W;
+        launch_patch_rows(rgb, frames[i].b ? rgb + (size_t) p.n * kPatchBytes : rgb, p.gw, p.n, rows, s);
+        ok = blas_ok(cublasGemmEx(m.blas, CUBLAS_OP_T, CUBLAS_OP_N, W, p.n, kPatchRow, &one, G0 + m.g_patch, CUDA_R_32F, kPatchRow,
                                   rows, CUDA_R_32F, kPatchRow, &zero, emb, CUDA_R_32F, W, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                      "the patch embedding", err);
+        if (ok)
+            launch_embed(emb, r.order + p.at, (const float*) (G0 + m.g_pos), g.grid, (const float*) (G0 + m.g_pre_w),
+                         (const float*) (G0 + m.g_pre_b), r.x + (size_t) p.at * W, p.n, W, p.gh, p.gw, g.eps, s);
     }
-    if (ok)
-        launch_embed(emb, r.order, (const float*) (G0 + m.g_pos), g.grid, (const float*) (G0 + m.g_pre_w),
-                     (const float*) (G0 + m.g_pre_b), r.x, n, W, gh, gw, g.eps, s);
 
     uint16_t* q = (uint16_t*) r.big1;
     uint16_t* k = q + (size_t) n * W;
@@ -546,26 +672,31 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         const uint8_t* L = r.layer[bi];
         auto F32 = [&](uint64_t off) { return (const float*) (L + off); };
         // attention: q, k, v a chunk of rows at a time, then the window's or frame's attention, then proj
-        for (int r0 = 0; r0 < n; r0 += kChunk) {
-            const int rc = std::min(kChunk, n - r0);
+        for (const Chunk& c : chunks) {
+            const int r0 = c.r0, rc = c.rows;
             launch_ln_mx8(r.x + (size_t) r0 * W, F32(m.ls.ln1w), F32(m.ls.ln1b), rc, W, g.eps, r.act, s);
             mx8(L + m.ls.qkv, 3 * W, W, rc, r.cbuf);
-            launch_qkv(r.cbuf, F32(m.ls.qkv_b), r.order, r.inv, gw, r0, rc, n, H, q, k, v, s);
+            for (const Piece& p : c.pieces)
+                launch_qkv(r.cbuf + (size_t) (p.r0 - r0) * 3 * W, F32(m.ls.qkv_b), r.order, r.inv, pics[(size_t) p.pic].gw, p.r0,
+                           p.rows, n, H, q, k, v, s);
         }
         if (g.full[(size_t) l]) launch_attention(q, k, v, r.blocks + n_win, n_full, n, H, att, s);
         else launch_attention(q, k, v, r.blocks, n_win, n, H, att, s);
-        for (int r0 = 0; r0 < n; r0 += kChunk) {
-            const int rc = std::min(kChunk, n - r0);
+        for (const Chunk& c : chunks) {
+            const int r0 = c.r0, rc = c.rows;
             launch_mx8(att + (size_t) r0 * W, nullptr, false, rc, W, W, r.act, s);
             mx8(L + m.ls.out, W, W, rc, r.cbuf);
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.out_b), rc, W, s);
         }
         // the MLP: fc1's codes widened to BF16 once (exact), BF16 rows; GELU into MXFP8 rows for fc2
         launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
-        for (int r0 = 0; ok && r0 < n; r0 += kChunk) {
-            const int rc = std::min(kChunk, n - r0);
+        for (const Chunk& c : chunks) {
+            const int r0 = c.r0, rc = c.rows;
             launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.hb, s);
-            if (!linear(r.hb, r.fc1w, r.cbuf, rc, W, F, CUDA_R_16BF, CUDA_R_16BF, m.up_scale[(size_t) l])) break;
+            for (const Piece& p : c.pieces)
+                linear(r.hb + (size_t) (p.r0 - r0) * W, r.fc1w, r.cbuf + (size_t) (p.r0 - r0) * F, p.rows, W, F, CUDA_R_16BF,
+                       CUDA_R_16BF, m.up_scale[(size_t) l]);
+            if (!ok) break;
             launch_mx8(r.cbuf, F32(m.ls.up_b), true, rc, F, F, r.act, s);
             mx8(L + m.ls.down, W, F, rc, r.cbuf);
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.down_b), rc, W, s);
@@ -573,33 +704,38 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         cudaEventRecord(m.freed[bi], s);
         if (ok && l + 2 < g.layers) fetch(l + 2);
     }
-    if (ok) {
-        // ln_post, the pool x pool average and the 2 x 2 shuffle (raster order again), then gelu(fc2(gelu(fc1 x))), the
-        // projection, its RMS norm
-        uint16_t* sh = (uint16_t*) r.big1;
-        launch_post_pool_shuffle(r.x, r.at, (const float*) (G0 + m.g_post_w), (const float*) (G0 + m.g_post_b), gh, gw, pool, W,
-                                 g.eps, sh, s);
+    // ln_post, the pool x pool average and the 2 x 2 shuffle (raster order again), then gelu(fc2(gelu(fc1 x))), the projection,
+    // its RMS norm: a picture at a time, each in its own part of the buffers
+    out.resize(pics.size());
+    for (size_t i = 0; ok && i < pics.size(); ++i) {
+        const Pic& p = pics[i];
+        const int nm = p.nm;
+        float* x = r.x + (size_t) p.at * W;
+        uint8_t* big1 = r.big1 + (size_t) p.at * 3 * W * 2;
+        uint16_t* sh = (uint16_t*) big1;
+        launch_post_pool_shuffle(x, r.at + p.at, (const float*) (G0 + m.g_post_w), (const float*) (G0 + m.g_post_b), p.gh, p.gw,
+                                 pool, W, g.eps, sh, s);
         if (shuffled) {
             std::vector<uint16_t> hb((size_t) nm * 4 * W);
             ok = ok && cuda_ok(cudaMemcpyAsync(hb.data(), sh, hb.size() * 2, cudaMemcpyDeviceToHost, s), "the shuffled rows", err) &&
                  cuda_ok(cudaStreamSynchronize(s), "the shuffled rows", err);
             shuffled->resize(hb.size());
-            for (size_t i = 0; i < hb.size(); ++i) {
-                const uint32_t u = (uint32_t) hb[i] << 16;
-                std::memcpy(&(*shuffled)[i], &u, 4);
+            for (size_t j = 0; j < hb.size(); ++j) {
+                const uint32_t u = (uint32_t) hb[j] << 16;
+                std::memcpy(&(*shuffled)[j], &u, 4);
             }
         }
-        float* a1 = (float*) r.big2;
-        uint16_t* h1 = (uint16_t*) r.x;
+        float* a1 = (float*) r.big2 + (size_t) p.at * W;
+        uint16_t* h1 = (uint16_t*) x;
         linear(sh, G0 + m.g_fc1, a1, nm, 4 * W, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
         linear(h1, G0 + m.g_fc2, a1, nm, P, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
-        float* y = (float*) r.big1;
+        float* y = (float*) big1;
         linear(h1, G0 + m.g_proj, y, nm, P, E, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_rms(y, nm, E, g.text_eps, s);
-        out.resize((size_t) nm * E);
-        ok = ok && cuda_ok(cudaMemcpyAsync(out.data(), y, out.size() * 4, cudaMemcpyDeviceToHost, s), "the rows", err);
+        out[i].resize((size_t) nm * E);
+        ok = ok && cuda_ok(cudaMemcpyAsync(out[i].data(), y, out[i].size() * 4, cudaMemcpyDeviceToHost, s), "the rows", err);
     }
     ok = cuda_ok(cudaStreamSynchronize(s), "the encoder", err) && ok;
     cudaStreamSynchronize(m.cs);

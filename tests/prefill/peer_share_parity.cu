@@ -911,6 +911,39 @@ int main() {
                     run_prepared_regrow("fallback");
                 }
             }
+            // Preallocated fixed `Dims::reduce_tokens`: peer_bytes match, release_reduce keeps d_acc, raw+red parity.
+            {
+                basalt::prefill::PeerShare::Dims df = d;
+                df.reduce_tokens = T;
+                const uint64_t delta = basalt::prefill::PeerShare::peer_bytes(df) - basalt::prefill::PeerShare::peer_bytes(d);
+                basalt::prefill::PeerShare fixed_sh, bad_f;
+                std::string ferr;
+                if (delta != basalt::core::cuda_malloc_bytes((size_t) T * (size_t) N * 4) ||
+                    !fixed_sh.open(0, 1, df, ferr)) ++fail;
+                else {
+                    fixed_sh.release_reduce();
+                    cudaMemsetAsync(dacc, 0, (size_t) T * N * 4, st);
+                    basalt::prefill::PeerShare::Reduce rf{dw, (int64_t) T * K, dacc, false};
+                    if (!fixed_sh.can_reduce(T) || !fixed_sh.run(Lz, dx, T, ex, ddst, st, ferr, &rf) ||
+                        !fixed_sh.join(st, ferr) || !rf.active) ++fail;
+                    cudaMemsetAsync(ddst, 0, (size_t) T * K * N * 4, st);
+                    if (!fixed_sh.run(Lz, dx, T, ex, ddst, st, ferr, nullptr) || !fixed_sh.join(st, ferr)) ++fail;
+                    ck(cudaStreamSynchronize(st), "fixed reduce");
+                    std::vector<float> got_f((size_t) T * N), blk((size_t) T * K * N), got_raw((size_t) T * K * N);
+                    cudaMemcpy(got_f.data(), dacc, got_f.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(blk.data(), ddst, blk.size() * 4, cudaMemcpyDeviceToHost);
+                    size_t rr = 0;
+                    for (int e = 0; e < E; ++e)
+                        for (int32_t p : rt.pairs[(size_t) e])
+                            std::memcpy(got_raw.data() + (size_t) p * N, blk.data() + N * rr++, (size_t) N * 4);
+                    const bool red_eq = std::memcmp(got_f.data(), got_acc.data(), got_f.size() * 4) == 0;
+                    const Err raw_e = compare(got_raw, first, rt);
+                    std::printf("peer share fixed reduce_tokens: red_eq=%d raw_max_rel=%.3g\n", (int) red_eq, raw_e.max_rel);
+                    if (!red_eq || raw_e.max_rel > 1e-2) ++fail;
+                }
+                df.reduce_primary = true;
+                if (bad_f.open(0, 1, df, ferr)) ++fail;
+            }
             cudaFree(dw);
             cudaFree(dacc);
         }

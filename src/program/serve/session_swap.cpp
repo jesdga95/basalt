@@ -11,6 +11,8 @@
 
 namespace basalt::program::serve {
 
+constexpr size_t kImagesAhead = 32;   // the pictures read ahead for encode_images
+
 // The second read may move ahead of the first write only for distinct files. A different spelling or a link can
 // name the same file. Unknown paths (including a not-yet-created input) keep the serial read-after-write order.
 static bool independent_image_input(const std::string& output, const std::string& input) {
@@ -299,6 +301,19 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         holds[0].positions = std::max<int64_t>(holds[0].positions, (int64_t) ids.size());
         holds[0].active = holds[0].active || solo_busy;
     }
+    struct ImagesDone {
+        basalt::model::ModelSession& session;
+        bool active = true;
+        ~ImagesDone() noexcept {
+            if (!active) return;
+            try { session.images_done(); }
+            catch (...) { basalt::log::error("basalt serve", "image encoder cleanup failed"); }
+        }
+        void finish() {
+            active = false;
+            session.images_done();
+        }
+    } images_done{session()};
     session().images_begin(holds);
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
@@ -420,6 +435,33 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         for (size_t i = 0; i + 1 < words.size() && fail.empty();) {
             std::vector<uint8_t> first_bytes;
             if (!read_image(i, first_bytes)) { fail = "cannot read the image " + words[i]; break; }
+            if (i + 3 < words.size() && session().batches_images()) {
+                // A picture is read ahead while the output before it does not exist yet, so its file cannot be that output.
+                std::vector<std::vector<uint8_t>> files;
+                files.push_back(std::move(first_bytes));
+                std::error_code ec;
+                for (size_t j = i + 2; j + 1 < words.size() && files.size() < kImagesAhead; j += 2) {
+                    const std::string& out = words[j - 1];
+                    if (std::filesystem::exists(std::filesystem::path{std::u8string(out.begin(), out.end())}, ec) || ec) break;
+                    const std::string& in = words[j];
+                    if (!std::filesystem::is_regular_file(std::filesystem::path{std::u8string(in.begin(), in.end())}, ec)) break;
+                    std::vector<uint8_t> bytes;
+                    if (!read_image(j, bytes)) break;   // reported when its turn comes, after the pictures before it
+                    files.push_back(std::move(bytes));
+                }
+                if (files.size() > 1) {
+                    auto start = Clock::now();
+                    const basalt::model::Result er = session().encode_images(files, [&](size_t n, basalt::model::ImageEncoding&& image) {
+                        finish_image(i + n * 2, std::move(image), start);
+                        start = Clock::now();
+                        return fail.empty();
+                    });
+                    if (!er.ok() && fail.empty()) fail = er.message.empty() ? "image encoding failed" : er.message;
+                    i += files.size() * 2;
+                    continue;
+                }
+                first_bytes = std::move(files.front());
+            }
             const auto te = Clock::now();
             basalt::model::ImageEncoding first;
             // An output reused as the next input must be written before that input is read.
@@ -464,7 +506,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             }
         }
     }
-    session().images_done();
+    images_done.finish();
     // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
     if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());

@@ -429,13 +429,15 @@ def request_tools(req: dict):
         if ns_description:
             description = ns_description + ("\n\n" + description if description else "")
         if kind == "function":
-            params = tool.get("parameters")
+            # Match the Chat and Messages adapters for MCP functions in mixed lists.
+            key = "inputSchema" if "inputSchema" in tool and "parameters" not in tool else "parameters"
+            params = tool.get(key)
             if params is not None and not isinstance(params, dict):
-                raise ResponsesError(f'tool "{name}": "parameters" must be an object (its JSON schema)',
-                                     param + ".parameters")
+                raise ResponsesError(f'tool "{name}": "{key}" must be an object (its JSON schema)',
+                                     f"{param}.{key}")
             if isinstance(params, dict) and params.get("properties") is not None and not isinstance(params["properties"], dict):
-                raise ResponsesError(f'tool "{name}": "parameters.properties" must be an object',
-                                     param + ".parameters.properties")
+                raise ResponsesError(f'tool "{name}": "{key}.properties" must be an object',
+                                     f"{param}.{key}.properties")
             params = params or {"type": "object", "properties": {}}
         else:                                        # custom: free-form text, maybe in a grammar the model reads
             fmt = tool.get("format") or {}
@@ -526,7 +528,7 @@ def request_tools(req: dict):
             flat = f"{namespace}.{name}" if namespace else name
             if flat in names:
                 return
-            params = entry.get("parameters")
+            params = entry.get("parameters", entry.get("inputSchema"))
             desc = entry.get("description")
             add({"type": "function", "name": name,
                  "description": desc if isinstance(desc, str) else "",

@@ -178,15 +178,26 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
         untiered_park_floor(), disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
     const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
     if (!keep) ++park_figures.not_stored;   // below the token minimum: never stored, and until now silent
+    const bool disk_wants = keep && disk.enabled() && tokens >= disk_min_floor();
+    const bool can_stream = disk_wants && session().streams_cells();
+    const bool stream_first = basalt::program::serve::idle_slot_prefers_stream(park_mode_route(), can_stream, integrated_gpu);
+    const auto guard = guard_park_floor();
+    bool written = false, beside_failed = false, refused_before = false;
+    auto stream = [&] {
+        std::string se;
+        written = write_streamed(ids, imgs, cks, adapter, guard, "disk write", se, true,
+                                 in_window_ ? nullptr : &beside_failed, &refused_before);
+    };
+    bool stored = stream_first && disk_has(ids, imgs, cks, adapter);
+    if (stream_first && !stored) stream();
+    const bool try_ram = keep && !stored && (!stream_first ||
+        basalt::program::serve::idle_slot_asks_ram_after_stream(stream_first, written, refused_before));
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
-    // --conversation-cache-park-mode stream: the disk tier takes the park, so no RAM is asked for its image. A pool
-    // slot's park is outside the RAM tier's byte budget, so only the mode keeps it out of RAM here.
-    const bool stream_park = park_prefers_stream();
     const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter;
     basalt::core::Admission ram_why;
-    bool to_ram = keep && !stream_park && slot_park_fits(est, cks, merge_solo, warm_credit) &&
+    bool to_ram = try_ram && slot_park_fits(est, cks, merge_solo, warm_credit) &&
         capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor, &ram_why);
-    if (keep && !stream_park && !to_ram) {
+    if (try_ram && !to_ram) {
         shed_park_pool();
         to_ram = slot_park_fits(est, cks, merge_solo) && capture_admit_shedding(est + park_prefault_inflight_bytes(), floor, &ram_why);
     }
@@ -222,19 +233,13 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
     // RAM short and not on disk yet: written straight to the disk tier. A session that streams its cells writes it from
     // the session; any other captures its image, held only until the writer has it. Either needs only the RAM guard's
     // floor, not the RAM tier's.
-    const basalt::core::ConversationFloor guard = guard_park_floor();
-    bool to_disk = false, written = false, beside_failed = false;
-    const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, adapter);
-    if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_floor()) {
-        bool refused_before = false;
-        if (session().streams_cells()) {
-            std::string se;
-            written = write_streamed(ids, imgs, cks, adapter, guard, "disk write", se, true,
-                                     in_window_ ? nullptr : &beside_failed, &refused_before);
-        }
+    bool to_disk = false;
+    if (!stream_first && !to_ram && keep && disk.enabled()) stored = disk_has(ids, imgs, cks, adapter);
+    if (!to_ram && !stored && disk_wants) {
+        if (!stream_first && can_stream) stream();
         // a model that copies its cells gets the image, and so does a stream refused before it began: the route of
         // the single way Basalt had before --conversation-cache-park-mode
-        if (!written && (!session().streams_cells() || basalt::program::serve::park_asks_other_route(written, refused_before)) &&
+        if (!written && (!can_stream || basalt::program::serve::park_asks_other_route(written, refused_before)) &&
             disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
             basalt::core::SavedConversation image;
             std::string e;

@@ -24,7 +24,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <filesystem>
 #include <sstream>
 #include <limits>
 #include <map>
@@ -56,25 +55,14 @@ basalt::platform::HostMemory total_host_memory(const basalt::platform::HostMemor
 
 namespace {
 
-uint64_t fnv1a_bytes(uint64_t h, const void* data, size_t n) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < n; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ull;
-    }
-    return h;
-}
-
 uint64_t complement_fingerprint(const std::string& path, uint64_t file_off, uint64_t bytes,
                                 const std::vector<uint64_t>& offsets) {
-    std::error_code ec;
-    const auto canon = std::filesystem::weakly_canonical(path, ec);
-    const std::string p = ec ? path : canon.string();
     uint64_t h = 14695981039346656037ull;
-    h = fnv1a_bytes(h, p.data(), p.size());
-    h = fnv1a_bytes(h, &file_off, sizeof(file_off));
-    h = fnv1a_bytes(h, &bytes, sizeof(bytes));
-    if (!offsets.empty()) h = fnv1a_bytes(h, offsets.data(), offsets.size() * sizeof(uint64_t));
+    h = mix_canonical_path(h, path);
+    h = fnv1a64(reinterpret_cast<const uint8_t*>(&file_off), sizeof(file_off), h);
+    h = fnv1a64(reinterpret_cast<const uint8_t*>(&bytes), sizeof(bytes), h);
+    if (!offsets.empty())
+        h = fnv1a64(reinterpret_cast<const uint8_t*>(offsets.data()), (uint64_t) offsets.size() * sizeof(uint64_t), h);
     return h;
 }
 
