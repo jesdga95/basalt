@@ -78,7 +78,8 @@ protected:
     basalt::program::ScriptGuard script_guard{};
     bool grammar_dead{};   // the grammar allowed no token: the reply ends as an error
     int64_t grammar_resamples{};
-    basalt::program::PplGate* ppl{};
+    basalt::program::PplGate::Session* ppl{};
+    std::unique_ptr<basalt::program::PplGate::Session> ppl_own{};
     bool bad{};
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
@@ -229,6 +230,8 @@ protected:
     virtual Flow set_sampling() = 0;
     virtual void limit_parts() {}
     virtual void prompt_parts_begin() {}
+    virtual void prompt_sfx_begin() {}
+    virtual void prompt_sfx_end() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.

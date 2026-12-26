@@ -199,13 +199,9 @@ public:
     /// `lazy`: a store's ring is backed from its owner's pool as the sequence grows (`store_arena`, which the slot's session
     /// maps and gives back with its cells), instead of whole at load.
     void set_stores(int n, std::vector<int64_t> cells = {}, bool lazy = false) { n_stores_ = n; store_cells_ = std::move(cells); lazy_stores_ = lazy; }
-    /// store_floor_bytes of store `id` (a slot's, or main_store()) as load laid it out: 0 for a store it did not make.
-    uint64_t store_floor_bytes(int id, uint64_t gran, int64_t positions) const;
     /// The elastic working K/V without stores, sized from the flags before load (0 for a nonelastic ring).
     static uint64_t working_floor_bytes(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, uint64_t gran,
                                         int64_t positions);
-    /// The corresponding bytes from the loaded state (0 without an elastic working K/V).
-    uint64_t working_floor_bytes(uint64_t gran, int64_t positions) const;
     KvArena* store_arena(int id) const { return id >= 0 && (size_t) id < store_arena_.size() ? store_arena_[(size_t) id] : nullptr; }
     int main_store() const { return n_stores_; }
     bool use_store(int id, std::string& err);

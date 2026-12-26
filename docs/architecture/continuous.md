@@ -70,7 +70,11 @@ newest-first preemption with preempted requests resuming before new ones) with t
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
 - **Skip-ahead.** A long prompt read can give way at a chunk boundary (`BYIELD`) when its
   [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for a waiting
-  request at most half its length. A read may give way twice. Longer requests wait for a read that gave way to finish.
+  request with at most half as much to read as the read has left. A waiting prompt counts with the tokens it still has to
+  read: the server asks the engine what an idle slot or a conversation in RAM holds of it (`LEFT`), also between two
+  chunks of a read, and counts it in full until the answer comes. A read gives way until the reads that passed it, each
+  counted as at least 2048 tokens, add up to its own length, and not in its last two chunks. Longer requests wait for a
+  read that gave way to finish.
   When the pool cannot hold the shorter request beside it, the read keeps the cells of the part it read and backs the rest
   again when it goes on; with no slot running that part too can leave VRAM, as an idle conversation does.
   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle
@@ -136,7 +140,8 @@ These are the limits a model states today, and why:
 | Qwen3.8-Flash-Next, Qwen4-35B-A3B | while other slots decode, prompt chunks of 8192 rows between windows (`prefill_beside_rows` past its grid); a read of two chunks or less stays one part (`prefill_between_min_rows`); an alone read on one card with every expert resident and room for its own prompt buffers goes in parts of 65536 rows (`prefill_alone_rows`), none under 16384 (`prefill_alone_min_rows`); other alone reads stay one part | the prompt path lends the expert cache's tail and the CPU pool, which the windows use, so a chunk gives the borrowed slots back at its end; a read of 16K stalls the slots about as long as a split read's longest stall; a peer's prompt split reads a whole part as a pipeline over both cards, which a grid cut for windows between its chunks would restart a chunk at a time |
 | Qwen4-35B-A3B | same slot limits as Flash-Next. At eight experts per token, the device can plan 32 rows | its hyper-connection reads (`hc8`, at the 2048 widths) run a wider window in tiles of 8 rows, each row bitwise what it is alone |
 | Qwen3.8-Flash-Next, Qwen4-35B-A3B, `--kv` k8v4 or streamed fp16 | every slot runs the verifier's solo windows, the slots taking turns (`batch_rows` 0, no `init_slots`) | the segment attention of batch windows reads unrotated INT8, K8V5, NVFP4 (resident or streamed) or resident FP16 K/V; k8v4 and streamed FP16 have no such kernel, so their rounds are one window a slot, not one window for the round |
-| Qwen3.8-Flash-Next, `--kv-resident`, `--vram-elastic` or a context the elastic base covers | no pool: `--max-running N` slots, each holding its whole context (or its resident K/V budget) | the elastic KV maps cells from a shared pool; a resident budget is a fixed per-slot K/V window |
+| Qwen3.8-Flash-Next and Qwen4-35B-A3B with `--kv-resident` and an elastic pool | active slots have a fixed GPU K/V window and grow the pooled index as needed | the first session owns the shared RoPE table. An extra slot gives its window back when its conversation leaves VRAM |
+| Qwen3.8-Flash-Next and Qwen4-35B-A3B without an elastic pool | sessions allocate their GPU state up front | applies to disk streaming (one conversation), tensor mode, `--vram-elastic`, a context within the base or a device without CUDA VMM |
 
 `--diag-batch-check`'s mixed-step check (a read beside a round) runs only for a model that reads beside windows. A lone slot
 takes the solo loop's lookup rules (a long match taking the window, no drafter pass behind a reliable match) for every model:

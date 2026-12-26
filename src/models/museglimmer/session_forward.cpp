@@ -48,7 +48,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         try {
             const bool share = !tree && !positions && !view_ && head > 0 &&
                                share_head_window(rows, pos0, mirrored_, remaining) && prepare_heads(pos0);
-            if (!split_window(rows, head, logits_, key, err, dma_prefix, share) || !check(err)) return false;
+            if (!split_window(rows, head, logits_, key, err, tree, dma_prefix, share) || !check(err)) return false;
             if (share) mirrored_ = pos0 + rows;
             return true;
         } catch (const std::exception& e) {
@@ -324,7 +324,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
-        if (w.stq_o.blob) {
+        // The fused STQ epilogue leaves only the product's transformed input, not the rows in x.act an adapter reads.
+        const bool o_fused = w.stq_o.blob && !touched(l, At::O);
+        if (o_fused) {
             a.stq_suh = w.stq_o.suh();
             a.stq_hi = x.stq.act_hi;
             a.stq_inv = x.stq.act_inv;
@@ -334,7 +336,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         if (paired) capture_heads(*share, a, l, rows, st);
         else attn_rows(a, qd, rows, st);
         if (used_buf >= 0) cudaEventRecord(x.kv_copy_ready[used_buf], st);
-        if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        if (o_fused) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.act, true, x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
         // the post-attention norm and residual, then the MLP's input
@@ -342,6 +345,14 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
         if (m_.pack().mx8) {
             mx8_mlp(x, w, rows, st);
+        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob &&
+                   (touched(l, At::MlpGate) || touched(l, At::MlpUp) || touched(l, At::Down))) {
+            float* up = x.gu + (size_t) x.R * g_.n_ff;
+            stq_dense_gemm(dense_of(w.stq_gate), x.act, true, x.gu, g_.n_ff, rows, x.stq, st);
+            stq_dense_gemm(dense_of(w.stq_up), x.act, true, up, g_.n_ff, rows, x.stq, st);
+            adapt(x, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
+            bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
+            stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
                           x.stq, st);
