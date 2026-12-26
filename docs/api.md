@@ -13,6 +13,8 @@ check that both pages still render.
   `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, `/pause`, `/v1/vram`,
   `/v1/trace`, `/v1/cache/clear`, `/v1/answer_now`), with the llama.cpp and KoboldCpp compatibility routes
   (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
+- When the engine reports timings, `/v1/responses` includes `timings` in the final response object.
+  For streams, look in `response` on the `response.completed` or `response.incomplete` event.
 - On `/v1/responses`, replayed `compaction` or `context_compaction` snapshots leave one
   `[Compacted context unavailable]` notice in the system prompt. Send readable conversation items too.
   A snapshot alone returns HTTP 400.
