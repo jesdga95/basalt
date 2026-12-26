@@ -218,8 +218,9 @@ It reads five target layers, each as the next layer's block input (the hyper-con
 causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
 the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
 that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row, and its selector holds the
-listed tokens' rows on the card: the whole codebooks stay in pinned host memory, read for the other tokens (the same
-values, so the same drafts). It is
+listed tokens' rows on the card. The other tokens use the full codebooks in pinned host memory. If the verifier runs
+out of pinned memory during startup, Basalt tries to move the full tables to the main card (about 243 MiB on the
+NVFP4 pack) and retries the failed allocation once. The table values stay the same. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 
 ## Speed

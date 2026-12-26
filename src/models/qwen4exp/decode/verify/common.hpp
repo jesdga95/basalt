@@ -30,10 +30,12 @@ struct Bump {
     }
 };
 
-inline bool mapped(size_t bytes, void** h, void** d, const char* buffer = nullptr, std::string* err = nullptr) {
+inline bool mapped(size_t bytes, void** h, void** d, const char* buffer = nullptr, std::string* err = nullptr,
+                   bool* pin_oom = nullptr) {
     // The peer card writes its rows here, so only peer mappings need to be portable.
     const unsigned flags = cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0);
     cudaError_t status = cudaHostAlloc(h, bytes, flags);
+    if (pin_oom) *pin_oom = status == cudaErrorMemoryAllocation;
     const char* api = "cudaHostAlloc";
     if (status == cudaSuccess) {
         std::memset(*h, 0, bytes);
