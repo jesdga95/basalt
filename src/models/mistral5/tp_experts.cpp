@@ -191,11 +191,7 @@ void TpExpertStore::ring_r0(int l, int rows, const float* x, const int32_t* ids,
     moe_ring(ids, rows, p.k, ring_tab_r0(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, st0);
 }
 
-void TpExpertStore::log_ids_r0(int l, int rows, const int32_t* ids, cudaStream_t side0) {
-    Impl& p = *impl_;
-    const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * p.pairs, ids, (size_t) rows * p.k * sizeof(int32_t), cudaMemcpyDeviceToDevice, side0);
-    if (ce != cudaSuccess) p.fail(std::string("choice log copy: ") + cudaGetErrorString(ce));
-}
+int32_t* TpExpertStore::choices_r0(int l) const { return impl_->d_log + (size_t) l * impl_->pairs; }
 
 void TpExpertStore::mark_done(int rank, int l, cudaStream_t side) {
     Impl& p = *impl_;
