@@ -72,6 +72,7 @@ int main() {
     // The cutoff applies to each picture even when the group would exceed it.
     check_rows(400, 1024, 2, false);
     check_rows(400, 1024, 3, false);
+    check_rows(660, 1024, 2, false);
     check_rows(1024, 1024, 2, false);
     check_rows(1025, 1024, 2, true);
     check_rows(8192, 1024, 3, true);

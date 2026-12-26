@@ -1,6 +1,7 @@
 // src/models/mistral5/session_image_group.cpp - adjacent pictures sharing one prompt expert pass.
 #include "models/mistral5/session_internal.hpp"
 
+#include "models/mistral5/experts.hpp"
 #include "models/mistral5/image_group.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -72,10 +73,11 @@ model::Result Session::prefill_image_group(const model::PrefillImageSpan* images
         if (callbacks.stop && callbacks.stop()) return {};
         return {model::Status::Error, "mistral5: an image pass ended early"};
     }
-    hist_.insert(hist_.end(), (size_t) plan.rows_total, g_.img_token);
     head_rows_ = 0;
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, "mistral5: the pictures failed: " + core::cuda_error_text(e)};
+    if (m_.experts()->failed(err)) return {model::Status::Error, err};
+    hist_.insert(hist_.end(), (size_t) plan.rows_total, g_.img_token);
     stale_ = false;
     cells_valid_ = end;
     if (callbacks.progress) callbacks.progress(plan.rows_total);
