@@ -174,7 +174,7 @@ modes it runs.
 - Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache, as decode reads those it
   brings into RAM: a prompt goes through them once, and their copies in the cache would only cost CPU time and free RAM. Below
   the read-ahead threshold a layer's reads all start as soon as its routing is known.
-- `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
+- `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
   tokens were kept.
