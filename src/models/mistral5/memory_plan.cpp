@@ -56,7 +56,8 @@ struct Dense {
         for (const char* n : {"attn_qkv", "attn_out", "idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"}) add(b + n);
     }
     void moe(const std::string& b) {
-        for (const char* n : {"moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"})
+        if (b != "mtp." || pk.find(b + "moe_norm")) add(b + "moe_norm");   // a drafter routing after its mixer has none
+        for (const char* n : {"moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"})
             add(b + n);
     }
 };
@@ -133,6 +134,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     } else if ((g.gdp.heads % 2) != 0 || (g.n_head % 2) != 0 || (g.n_ff % 256) != 0 || (V % 256) != 0 ||
                (g.gdp.out_cols() % 256) != 0 || ((g.n_head * g.head_dim) % 256) != 0 || (g.n_latent % 4) != 0) {
         p.why = "mistral5: pack geometry is not divisible for --gpu-mode tensor";
+    } else if (const std::string u = tensor_unsupported(pk); !u.empty()) {
+        p.why = "mistral5: --gpu-mode tensor does not compute " + u + "; use --gpu-mode peer";
     }
     Geometry lg = g;   // each card's half of the heads and the MLP rows
     lg.gdp.heads = g.gdp.heads / 2;
@@ -173,7 +176,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         // the subset draft head split as draft_vocab_tp2 splits it: the spare rows and their ids on the second card
         std::vector<int32_t> ids;
         std::string path, note;
-        if (const std::string e = read_draft_ids((int) V, ids, path, note); !e.empty()) {
+        if (const std::string e = read_draft_ids(g, ids, path, note); !e.empty()) {
             if (p.why.empty()) p.why = "mistral5: " + e;
         } else if (ids.empty()) {
             if (p.why.empty()) p.why = "mistral5: --gpu-mode tensor with MTP requires a subset draft vocabulary (omit --draft-vocab none)";
@@ -402,7 +405,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (mtp) {
         std::vector<int32_t> ids;
         std::string path, note;
-        if (const std::string e = read_draft_ids(g.n_vocab, ids, path, note); !e.empty()) {
+        if (const std::string e = read_draft_ids(g, ids, path, note); !e.empty()) {
             p.why = "mistral5: " + e;
         } else {
             w_bytes += draft_head_bytes(g, ids.size());

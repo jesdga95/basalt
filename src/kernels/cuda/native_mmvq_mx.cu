@@ -791,15 +791,22 @@ void native_mxfp8_mmvq_packed(const void* weights, const void* packed, float* y,
     if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 packed MMVQ launch: ") + cudaGetErrorString(e));
 }
 
-bool native_mxfp8_pairs(uint8_t* weights, int n_in, void* scratch, size_t bytes, bool& packed) {
+bool native_mxfp8_pairs_fit(int n_in, int n_out) {
+    // the shapes a pair_down instantiation covers
+    if (n_out == 3072) return n_in == 2048 || n_in == 4096 || n_in == 6144 || n_in == 12288;
+    if (n_out == 5632) return n_in == 7168 || n_in == 22528;
+    return false;
+}
+
+bool native_mxfp8_pairs(uint8_t* weights, int n_in, int n_out, void* scratch, size_t bytes, bool& packed) {
     packed = false;
-    if (n_in != 2048 && n_in != 4096 && n_in != 6144 && n_in != 12288) return true;
-    const size_t size = 3072ull * (size_t) (n_in / 128) * kMxBlock;
+    if (!native_mxfp8_pairs_fit(n_in, n_out)) return true;
+    const size_t size = (size_t) n_out * (size_t) (n_in / 128) * kMxBlock;
     if (!scratch || bytes < size + sizeof(unsigned)) return true;
     auto* dst = static_cast<uint8_t*>(scratch);
     auto* flag = reinterpret_cast<unsigned*>(dst + size);
     if (cudaMemset(flag, 0, sizeof(unsigned)) != cudaSuccess) return false;
-    pair_layout<<<dim3(192, (unsigned) (n_in / 256)), 256>>>(weights, dst, n_in, flag);
+    pair_layout<<<dim3((unsigned) (n_out / 16), (unsigned) (n_in / 256)), 256>>>(weights, dst, n_in, flag);
     unsigned invalid = 1;
     if (cudaGetLastError() != cudaSuccess ||
         cudaMemcpy(&invalid, flag, sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess)
@@ -810,22 +817,28 @@ bool native_mxfp8_pairs(uint8_t* weights, int n_in, void* scratch, size_t bytes,
     return true;
 }
 
-void native_mxfp8_paired_mmvq(const uint8_t* w, const void* xq, float* y, int n_in, int ncols, void* stream) {
-    if ((n_in != 2048 && n_in != 4096 && n_in != 6144 && n_in != 12288) || ncols < 1 || ncols > 32)
+void native_mxfp8_paired_mmvq(const uint8_t* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (!native_mxfp8_pairs_fit(n_in, n_out) || ncols < 1 || ncols > 32)
         throw std::invalid_argument("invalid paired MXFP8 window");
     const auto* x = static_cast<const uint32_t*>(xq);
     const auto s = static_cast<cudaStream_t>(stream);
+    const dim3 grid((unsigned) (n_out / 16));
     if (ncols <= 4) {
-        if (n_in == 2048)       launch_pdl(pair_down<2048>, dim3(192), dim3(512), 0, s, w, x, y, ncols);
-        else if (n_in == 4096)  launch_pdl(pair_down<4096>, dim3(192), dim3(512), 0, s, w, x, y, ncols);
-        else if (n_in == 6144)  launch_pdl(pair_down<6144>, dim3(192), dim3(512), 0, s, w, x, y, ncols);
-        else                    launch_pdl(pair_down<12288>, dim3(192), dim3(512), 0, s, w, x, y, ncols);
+        if (n_out == 3072) {
+            if (n_in == 2048)       launch_pdl(pair_down<2048, 3072>, grid, dim3(512), 0, s, w, x, y, ncols);
+            else if (n_in == 4096)  launch_pdl(pair_down<4096, 3072>, grid, dim3(512), 0, s, w, x, y, ncols);
+            else if (n_in == 6144)  launch_pdl(pair_down<6144, 3072>, grid, dim3(512), 0, s, w, x, y, ncols);
+            else                    launch_pdl(pair_down<12288, 3072>, grid, dim3(512), 0, s, w, x, y, ncols);
+        } else {
+            if (n_in == 7168)       launch_pdl(pair_down<7168, 5632>, grid, dim3(512), 0, s, w, x, y, ncols);
+            else                    launch_pdl(pair_down<22528, 5632>, grid, dim3(512), 0, s, w, x, y, ncols);
+        }
     } else if (ncols <= 8) {
-        launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 0, true>, dim3(192), dim3(512), 0, s, w, x, y, n_in, 3072, 3072, ncols);
+        launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 0, true>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, n_out, ncols);
     } else if (ncols <= 16) {
-        launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 0, true>, dim3(192), dim3(512), 0, s, w, x, y, n_in, 3072, 3072, ncols);
+        launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 0, true>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, n_out, ncols);
     } else {
-        launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16, 0, true>, dim3(192), dim3(256), 0, s, w, x, y, n_in, 3072, 3072, ncols);
+        launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16, 0, true>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, n_out, ncols);
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("paired MXFP8 MMVQ launch: ") + cudaGetErrorString(e));

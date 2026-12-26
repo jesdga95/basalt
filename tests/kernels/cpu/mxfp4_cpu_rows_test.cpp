@@ -800,6 +800,7 @@ void run_bench() {
     }
     bench_sparse_down(1024, 2048, threads);
     bench_sparse_down(768, 4096, threads);
+    bench_sparse_down(1536, 7168, threads);
 }
 
 }  // namespace
@@ -866,6 +867,7 @@ int main(int argc, char** argv) {
     bad += check_dispatch();
     bad += check_sparse_down(1024, 2048);
     bad += check_sparse_down(768, 4096);   // a gateless MXFP4 expert of 768 x 4096
+    bad += check_sparse_down(1536, 7168);  // Mistral 5 Flash's 1536 x 7168
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");
     if (bench) run_bench();
     return bad ? 1 : 0;

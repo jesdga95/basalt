@@ -22,7 +22,8 @@ constexpr int kRows = 16;            ///< rows of a decode window
 constexpr int kBatchCap = 128;       ///< rows of a batch window (every running slot's window side by side) at most
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
-constexpr int kSdsaMaxHeads = 16;    ///< its query heads
+constexpr int kSdsaHeadTile = 16;    ///< its query heads one block attends (the rows of an MMA tile)
+constexpr int kSdsaMaxHeads = 32;    ///< its query heads at most: whole tiles, a block each
 constexpr int kIdxDim = 128;         ///< the indexer's head width
 constexpr int kIdxMaxHeads = 8;      ///< its heads at most
 constexpr int kGdpK = 128;           ///< the DeltaProduct's key width
@@ -165,9 +166,11 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
                size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
-/// Fused on-card expert plan (k=10, 512 experts, rows <= 32) and latent q8_1 quantization (width 768), bit-identical
-/// to native_quantize_q8_1 followed by moe_plan.
-void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
+/// Whether moe_plan_q8 takes a window: k=10 of 512 experts, 1..32 rows, a latent of 768 or 1536.
+bool moe_plan_q8_fits(int rows, int k, int n_expert, int latent);
+/// Fused on-card expert plan and latent q8_1 quantization (a shape moe_plan_q8_fits takes), bit-identical to
+/// native_quantize_q8_1 followed by moe_plan.
+void moe_plan_q8(const int32_t* ids, int rows, int latent, const unsigned long long* tab, const float* lat, void* q8,
                  unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream);
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
@@ -179,6 +182,7 @@ struct GdpShape {
     int64_t history_floats(int rows) const { return (int64_t) tiles(rows) * (conv - 1) * conv_cols(); }
     int heads = 24, n = 3;    ///< heads, Householder steps a token
     int conv = 4;             ///< the causal convolution's taps
+    float decay_lower_bound = -1e30f;   ///< the floor on the log decay (the pack's gdp.decay_lower_bound; none by default)
     int q_cols() const { return heads * kGdpK; }
     int k_cols() const { return heads * n * kGdpK; }
     int v_cols() const { return heads * n * kGdpV; }
@@ -337,7 +341,7 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
                       const uint8_t* const* row_kv = nullptr);
 /// Row count for a full prompt pass within `limit`, leaving the last pass its remaining rows. When `decouple_scores`
 /// is true (outer attend loop over pre-scored `w.sel`), snaps cleanly to a full GPU wave of `sdsa_attend_rows`.
-int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaMaxHeads, KvFmt fmt = KvFmt::Bf16,
+int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaHeadTile, KvFmt fmt = KvFmt::Bf16,
                    bool decouple_scores = false);
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.

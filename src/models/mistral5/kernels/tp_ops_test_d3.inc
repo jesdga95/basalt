@@ -89,9 +89,10 @@ double d3_time(cudaStream_t st0, const std::function<void(cudaStream_t)>& f) {
     return best;
 }
 
-void test_moe_plan_q8(cudaStream_t st) {
+// kLat: the latent width, Mistral 5 Nano's 768 or Flash's 1536.
+void test_moe_plan_q8(cudaStream_t st, int kLat) {
     Rng g{0x91a8u};
-    constexpr int kExp = 512, kTop = 10, kLat = 768;
+    constexpr int kExp = 512, kTop = 10;
     std::vector<unsigned long long> tab(kExp, 0);
     for (int e = 0; e < kExp; ++e)
         if (g.below(100) < 75) tab[e] = 0x10000000ULL + (unsigned long long) e * 4096ULL;
@@ -118,7 +119,7 @@ void test_moe_plan_q8(cudaStream_t st) {
             CK(cudaSetDevice(0));
             bk::native_quantize_q8_1(d_lat.p, q0.p, kLat, rows, st);
             bk::moe_plan(d_ids.p, rows, kTop, kExp, dt.p, ptr0.p, st0.p, ng0.p, dst0.p, tok0.p, st);
-            m5::moe_plan_q8(d_ids.p, rows, dt.p, d_lat.p, q1.p, ptr1.p, st1.p, ng1.p, dst1.p, tok1.p, st);
+            m5::moe_plan_q8(d_ids.p, rows, kLat, dt.p, d_lat.p, q1.p, ptr1.p, st1.p, ng1.p, dst1.p, tok1.p, st);
             CK(cudaStreamSynchronize(st));
             const auto hq0 = q0.down(), hq1 = q1.down();
             const int hng0 = ng0.down()[0], hng1 = ng1.down()[0];
@@ -135,8 +136,8 @@ void test_moe_plan_q8(cudaStream_t st) {
                 for (int i = 0; i < n; ++i) dd += hdst0[i] != hdst1[i], td += htok0[i] != htok1[i];
             }
             expect(qd == 0 && hng0 == hng1 && pd == 0 && sd == 0 && dd == 0 && td == 0,
-                   "moe_plan_q8 rows=%d all_off=%d: q_diff=%d ng=%d/%d ptr=%d start=%d dst=%d tok=%d",
-                   rows, all_off, qd, hng0, hng1, pd, sd, dd, td);
+                   "moe_plan_q8 latent=%d rows=%d all_off=%d: q_diff=%d ng=%d/%d ptr=%d start=%d dst=%d tok=%d",
+                   kLat, rows, all_off, qd, hng0, hng1, pd, sd, dd, td);
         }
     }
     // Invalid IDs (-1) alongside resident expert 0 in both narrow (rows=4) and wide (rows=7) kernels: checked
@@ -155,7 +156,7 @@ void test_moe_plan_q8(cudaStream_t st) {
         d_ids.up(ids);
         d_lat.up(std::vector<float>((size_t) rows * kLat, 0.f));
         CK(cudaSetDevice(0));
-        m5::moe_plan_q8(d_ids.p, rows, d_tab.p, d_lat.p, q1.p, ptr1.p, st1.p, ng1.p, dst1.p, tok1.p, st);
+        m5::moe_plan_q8(d_ids.p, rows, kLat, d_tab.p, d_lat.p, q1.p, ptr1.p, st1.p, ng1.p, dst1.p, tok1.p, st);
         CK(cudaStreamSynchronize(st));
         std::vector<std::vector<int>> by_exp(kExp);
         for (int i = 0; i < pairs; ++i)
@@ -177,39 +178,45 @@ void test_moe_plan_q8(cudaStream_t st) {
         for (size_t i = 0; !bad && i < exp_ptr.size(); ++i) bad += hptr[i] != exp_ptr[i];
         for (size_t i = 0; !bad && i < exp_st.size(); ++i) bad += hst[i] != exp_st[i];
         for (size_t i = 0; !bad && i < exp_dst.size(); ++i) bad += hdst[i] != exp_dst[i] || htok[i] != exp_tok[i];
-        expect(bad == 0, "moe_plan_q8 invalid-id rows=%d: bad=%d ng=%d/%zu", rows, bad, hng, exp_ptr.size());
+        expect(bad == 0, "moe_plan_q8 latent=%d invalid-id rows=%d: bad=%d ng=%d/%zu", kLat, rows, bad, hng, exp_ptr.size());
     }
 }
 
+// The paired down shapes: Mistral 5 Nano's (M = 3072) and Flash's (M = 5632).
+struct PairShape { int K, M; };
+
 void test_mx_pair_and_full32(cudaStream_t st) {
     Rng g{0xfa32u};
-    // 1. Paired MXFP8 down (K=2048/4096/6144/12288, M=3072) with ~80% zero ReLU^2 activations + dense + NaN rejection.
-    for (int K : {2048, 4096, 6144, 12288}) {
-        const size_t wbytes = 3072ull * (size_t) (K / 128) * 132;
-        const auto hw = mx_rows(g, 3072, K);
+    // 1. Paired MXFP8 down (Nano: M=3072, K=2048/4096/6144/12288; Flash: M=5632, K=7168/22528) with ~80% zero ReLU^2
+    // activations + dense + NaN rejection.
+    for (PairShape ps : {PairShape{2048, 3072}, PairShape{4096, 3072}, PairShape{6144, 3072}, PairShape{12288, 3072},
+                         PairShape{7168, 5632}, PairShape{22528, 5632}}) {
+        const int K = ps.K, M = ps.M;
+        const size_t wbytes = (size_t) M * (size_t) (K / 128) * 132;
+        const auto hw = mx_rows(g, M, K);
         DBuf<uint8_t> dw_orig(0, wbytes), dw_pair(0, wbytes), scr(0, wbytes + 64);
         dw_orig.up(hw);
         dw_pair.up(hw);
         bool packed = false;
         CK(cudaSetDevice(0));
-        const bool ok_pack = bk::native_mxfp8_pairs(dw_pair.p, K, scr.p, scr.n, packed);
-        expect(ok_pack && packed, "native_mxfp8_pairs K=%d packed=%d", K, (int) packed);
+        const bool ok_pack = bk::native_mxfp8_pairs(dw_pair.p, K, M, scr.p, scr.n, packed);
+        expect(ok_pack && packed, "native_mxfp8_pairs K=%d M=%d packed=%d", K, M, (int) packed);
         for (int nc : {1, 2, 4, 8, 16, 32}) {
             std::vector<float> hx((size_t) nc * K, 0.f);
             for (size_t i = 0; i < hx.size(); ++i)
                 if (nc == 2 || g.below(100) < 20) hx[i] = g.uni(0.f, 4.f);   // nc=2 dense, others 80% zero
-            DBuf<float> dx(0, hx.size()), dy0(0, (size_t) nc * 3072), dy1(0, (size_t) nc * 3072);
+            DBuf<float> dx(0, hx.size()), dy0(0, (size_t) nc * M), dy1(0, (size_t) nc * M);
             DBuf<uint8_t> dq(0, (size_t) nc * (K / 32) * 36);
             dx.up(hx);
             bk::native_quantize_q8_1(dx.p, dq.p, K, nc, st);
-            bk::native_mxfp8_mmvq(dw_orig.p, dq.p, dy0.p, K, 3072, nc, st);
-            bk::native_mxfp8_paired_mmvq(dw_pair.p, dq.p, dy1.p, K, nc, st);
+            bk::native_mxfp8_mmvq(dw_orig.p, dq.p, dy0.p, K, M, nc, st);
+            bk::native_mxfp8_paired_mmvq(dw_pair.p, dq.p, dy1.p, K, M, nc, st);
             CK(cudaStreamSynchronize(st));
             const auto a = dy0.down(), b = dy1.down();
             int diff = 0;
             for (size_t i = 0; i < a.size(); ++i) diff += std::memcmp(&a[i], &b[i], 4) != 0;
-            expect(diff == 0, "native_mxfp8_paired_mmvq K=%d nc=%d: %d of %zu floats differ", K, nc, diff, a.size());
-            if (nc == 32) {
+            expect(diff == 0, "native_mxfp8_paired_mmvq K=%d M=%d nc=%d: %d of %zu floats differ", K, M, nc, diff, a.size());
+            if (nc == 32 && M == 3072) {
                 DBuf<float> dy2(0, (size_t) 32 * 3072);
                 const bool ok_p = bk::native_mxfp8_full32(dw_pair.p, dq.p, dy2.p, K, 3072, true, scr.p, scr.n, st);
                 CK(cudaStreamSynchronize(st));
@@ -225,7 +232,7 @@ void test_mx_pair_and_full32(cudaStream_t st) {
             DBuf<uint8_t> dbad(0, wbytes);
             dbad.up(bad);
             bool pbad = true;
-            expect(bk::native_mxfp8_pairs(dbad.p, K, scr.p, scr.n, pbad) && !pbad && dbad.down() == bad,
+            expect(bk::native_mxfp8_pairs(dbad.p, K, M, scr.p, scr.n, pbad) && !pbad && dbad.down() == bad,
                    "native_mxfp8_pairs NaN rejection");
         }
     }
@@ -272,45 +279,49 @@ void bench_d3(cudaStream_t st0) {
     DBuf<unsigned long long> d_tab(0, 512), ptr(0, 320);
     d_tab.up(tab);
     DBuf<int32_t> ids(0, 320), start(0, 322), ng(0, 1), dst(0, 320), tok(0, 320);
-    DBuf<float> lat(0, 32 * 768);
-    DBuf<uint8_t> q8(0, 32 * 24 * 36);
+    DBuf<float> lat(0, 32 * 1536);
+    DBuf<uint8_t> q8(0, 32 * 48 * 36);
     std::vector<int32_t> hids(320);
     for (int i = 0; i < 320; ++i) hids[i] = (int32_t) g.below(512);
     ids.up(hids);
-    for (int rows : {1, 4, 8, 16, 32}) {
-        const double a = d3_time(st0, [&](cudaStream_t st) {
-            bk::native_quantize_q8_1(lat.p, q8.p, 768, rows, st);
-            bk::moe_plan(ids.p, rows, 10, 512, d_tab.p, ptr.p, start.p, ng.p, dst.p, tok.p, st);
-        });
-        const double b = d3_time(st0, [&](cudaStream_t st) {
-            m5::moe_plan_q8(ids.p, rows, d_tab.p, lat.p, q8.p, ptr.p, start.p, ng.p, dst.p, tok.p, st);
-        });
-        std::printf("  rows %2d: %6.2f | %6.2f  (%.3fx)\n", rows, a, b, b / a);
+    for (int lt : {768, 1536}) {
+        for (int rows : {1, 4, 5, 8, 16, 32}) {
+            const double a = d3_time(st0, [&](cudaStream_t st) {
+                bk::native_quantize_q8_1(lat.p, q8.p, lt, rows, st);
+                bk::moe_plan(ids.p, rows, 10, 512, d_tab.p, ptr.p, start.p, ng.p, dst.p, tok.p, st);
+            });
+            const double b = d3_time(st0, [&](cudaStream_t st) {
+                m5::moe_plan_q8(ids.p, rows, lt, d_tab.p, lat.p, q8.p, ptr.p, start.p, ng.p, dst.p, tok.p, st);
+            });
+            std::printf("  latent %4d rows %2d: %6.2f | %6.2f  (%.3fx)\n", lt, rows, a, b, b / a);
+        }
     }
     std::printf("bench pair_down 80%% zero (us a call, graph of %d): dense | paired\n", kD3Calls);
-    for (int K : {2048, 6144}) {
-        const size_t wbytes = 3072ull * (size_t) (K / 128) * 132;
-        const auto hw = mx_rows(g, 3072, K);
+    for (PairShape ps : {PairShape{2048, 3072}, PairShape{6144, 3072}, PairShape{7168, 5632}, PairShape{22528, 5632}}) {
+        const int K = ps.K, M = ps.M;
+        const size_t wbytes = (size_t) M * (size_t) (K / 128) * 132;
+        const auto hw = mx_rows(g, M, K);
         DBuf<uint8_t> dw0(0, wbytes), dw1(0, wbytes), scr(0, wbytes + 64), dq(0, (size_t) 32 * (K / 32) * 36);
-        DBuf<float> dx(0, (size_t) 32 * K), dy(0, (size_t) 32 * 3072);
+        DBuf<float> dx(0, (size_t) 32 * K), dy(0, (size_t) 32 * M);
         dw0.up(hw);
         dw1.up(hw);
         bool packed = false;
-        (void) bk::native_mxfp8_pairs(dw1.p, K, scr.p, scr.n, packed);
+        (void) bk::native_mxfp8_pairs(dw1.p, K, M, scr.p, scr.n, packed);
         std::vector<float> hx((size_t) 32 * K, 0.f);
         for (size_t i = 0; i < hx.size(); ++i) if (g.below(100) < 20) hx[i] = g.uni(0.f, 4.f);
         dx.up(hx);
         bk::native_quantize_q8_1(dx.p, dq.p, K, 32, st0);
         CK(cudaStreamSynchronize(st0));
-        for (int nc : {1, 2, 4, 32}) {
+        for (int nc : {1, 2, 3, 4, 5, 32}) {
+            if (nc == 32 && M != 3072) continue;
             const double a = d3_time(st0, [&](cudaStream_t st) {
-                bk::native_mxfp8_mmvq(dw0.p, dq.p, dy.p, K, 3072, nc, st);
+                bk::native_mxfp8_mmvq(dw0.p, dq.p, dy.p, K, M, nc, st);
             });
             const double b = d3_time(st0, [&](cudaStream_t st) {
                 if (nc == 32) bk::native_mxfp8_full32(dw1.p, dq.p, dy.p, K, 3072, true, scr.p, scr.n, st);
-                else bk::native_mxfp8_paired_mmvq(dw1.p, dq.p, dy.p, K, nc, st);
+                else bk::native_mxfp8_paired_mmvq(dw1.p, dq.p, dy.p, K, M, nc, st);
             });
-            std::printf("  K %4d nc %2d: %6.2f | %6.2f  (%.3fx)\n", K, nc, a, b, b / a);
+            std::printf("  M %4d K %5d nc %2d: %6.2f | %6.2f  (%.3fx)\n", M, K, nc, a, b, b / a);
         }
     }
     std::printf("bench full32 unpaired (us a call, graph of %d): mmvq | full32\n", kD3Calls);

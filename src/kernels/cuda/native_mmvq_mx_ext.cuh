@@ -44,17 +44,17 @@ __device__ __forceinline__ unsigned all_columns(unsigned word) {
     return word | __shfl_xor_sync(0xffffffffu, word, 8);
 }
 
-// Sparse paired MXFP8 GEMV for 1..4 columns (K a multiple of 512, M = 3072): skips every weight pair whose
-// Q8_1 activation bytes are zero across all live columns while preserving exact dense accumulation order.
-template <int K>
+// Sparse paired MXFP8 GEMV for 1..4 columns (K a multiple of 512, M output rows a multiple of 16): skips every weight
+// pair whose Q8_1 activation bytes are zero across all live columns while preserving exact dense accumulation order.
+template <int K, int M>
 __global__ void __launch_bounds__(512, 2)
 pair_down(const unsigned char* __restrict__ w, const unsigned* __restrict__ x, float* __restrict__ y, int t_count) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ float partial[16 * 128];
     pdl_launch_dependents();
     pdl_wait();
+    static_assert(K % 512 == 0 && M % 16 == 0);
     constexpr int nb = K / 32;
-    constexpr int M = 3072;
     const int r = blockIdx.x;
     const int tid = threadIdx.x, wp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
     const int c = g % 4 < t_count ? g % 4 : 0;

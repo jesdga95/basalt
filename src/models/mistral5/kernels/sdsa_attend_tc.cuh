@@ -125,7 +125,7 @@ struct AttnTcSmem {
     float m[MAX_H], l[MAX_H], alpha[MAX_H];
 };
 static_assert(sizeof(AttnTcSmem<8>) <= 24576, "AttnTcSmem<8> must fit 4 CTAs/SM in 100 KiB");
-static_assert(sizeof(AttnTcSmem<kSdsaMaxHeads>) <= 32768, "AttnTcSmem<16> must fit 3 CTAs/SM in 100 KiB");
+static_assert(sizeof(AttnTcSmem<kSdsaHeadTile>) <= 32768, "AttnTcSmem<16> must fit 3 CTAs/SM in 100 KiB");
 
 template <KvFmt F>
 __device__ __forceinline__ void tc_quant_q4(float4 v, float inv, uint32_t& packed, float4& deq, float qsc) {
@@ -207,10 +207,12 @@ __device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[
     tc_cp_async_commit();
 }
 
-template <KvFmt F, int MAX_H, bool ALIGNED16>
+// TILED: the block attends one tile of MAX_H of the row's `heads` (blockIdx.y), their queries at qr; else all of them.
+template <KvFmt F, int MAX_H, bool ALIGNED16, bool TILED = false>
 __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, float scale,
                                     const uint8_t* __restrict__ cache, size_t rb, const int32_t* __restrict__ sel_r,
                                     int32_t nk, float* __restrict__ out, int r, AttnTcSmem<MAX_H>& sm, bool use_sel) {
+    const int hn = TILED ? min(MAX_H, heads - (int) blockIdx.y * MAX_H) : heads;   // the heads this block attends
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int grp = warp >> 2, wq = warp & 3;
@@ -228,7 +230,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
 #pragma unroll
         for (int gp = 0; gp < 2; ++gp) {
             uint32_t p_hi = 0u, p_lo = 0u;
-            if (h < heads) {
+            if (h < hn) {
                 const float4 v = *reinterpret_cast<const float4*>(qr + (size_t) h * kTcD + gp * 128 + lane * 4);
                 const float a0 = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
                 const float amax0 = tc_red_max<32>(a0);
@@ -358,7 +360,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
             if (sm_h < MAX_H) {
                 const float2 s0 = *reinterpret_cast<const float2*>(&sm.s[0][sm_h][sm_kp]);
                 const float2 s1 = *reinterpret_cast<const float2*>(&sm.s[1][sm_h][sm_kp]);
-                const bool live = sm_h < heads;
+                const bool live = sm_h < hn;
                 const float sv0 = (live && sm_kp < nt_cur) ? (s0.x + s1.x) : -INFINITY;
                 const float sv1 = (live && sm_kp + 1 < nt_cur) ? (s0.y + s1.y) : -INFINITY;
                 const float mx = tc_red_max<16>(fmaxf(sv0, sv1));
@@ -464,24 +466,24 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
         }
     }
 
-    float* out_r = out + (size_t) r * heads * kTcD;
+    float* out_r = out + ((size_t) r * heads + (TILED ? (size_t) blockIdx.y * MAX_H : 0)) * kTcD;
     const float inv_l0 = 1.0f / sm.l[g];
-    const float inv_l1 = (MAX_H > 8 && g + 8 < heads) ? (1.0f / sm.l[g + 8]) : 0.f;
+    const float inv_l1 = (MAX_H > 8 && g + 8 < hn) ? (1.0f / sm.l[g + 8]) : 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
-        if (g < heads)
+        if (g < hn)
             *reinterpret_cast<float2*>(out_r + (size_t) g * kTcD + d) =
                 make_float2(o[j][0] * inv_l0, o[j][1] * inv_l0);
         if constexpr (MAX_H > 8) {
-            if (g + 8 < heads)
+            if (g + 8 < hn)
                 *reinterpret_cast<float2*>(out_r + (size_t) (g + 8) * kTcD + d) =
                     make_float2(o[j][2] * inv_l1, o[j][3] * inv_l1);
         }
     }
 }
 
-template <KvFmt F, int MAX_H, bool ALIGNED16 = true>
+template <KvFmt F, int MAX_H, bool ALIGNED16 = true, bool TILED = false>
 __device__ void attend_rows_tc_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                      const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                      const uint8_t* __restrict__ cache, size_t rb, float* __restrict__ out, int r0,
@@ -490,9 +492,9 @@ __device__ void attend_rows_tc_stage(const float* __restrict__ q, int64_t ld_q, 
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     if (nk <= 0) return;
-    const float* qr = q + (size_t) r * ld_q;
+    const float* qr = q + (size_t) r * ld_q + (TILED ? (size_t) blockIdx.y * MAX_H * kTcD : 0);
     const int32_t* sel_r = sel + (size_t) r * top_k;
-    attend_rows_tc_impl<F, MAX_H, ALIGNED16>(qr, heads, scale, cache, rb, sel_r, nk, out, r, sm, n > top_k);
+    attend_rows_tc_impl<F, MAX_H, ALIGNED16, TILED>(qr, heads, scale, cache, rb, sel_r, nk, out, r, sm, n > top_k);
 }
 
 // Fast-path for TP=2 Mistral 5 (heads == 8, 16B-aligned cache, n > top_k): recomputes lane masks per phase to hit
@@ -682,7 +684,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
     }
 }
 
-template <KvFmt F, int MAX_H = kSdsaMaxHeads, bool ALIGNED16 = true, bool SKIP_SEL = false>
+template <KvFmt F, int MAX_H = kSdsaHeadTile, bool ALIGNED16 = true, bool SKIP_SEL = false, bool TILED = false>
 __global__ void __launch_bounds__(kTcThreads, 3) attend_rows_tc_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
     int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0) {
@@ -695,7 +697,7 @@ __global__ void __launch_bounds__(kTcThreads, 3) attend_rows_tc_kernel(
 #endif
     ) {
         if (nk <= 64 || (SKIP_SEL && n > top_k)) return;
-        attend_rows_tc_stage<F, MAX_H, ALIGNED16>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, out, r0,
+        attend_rows_tc_stage<F, MAX_H, ALIGNED16, TILED>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, out, r0,
                                                   *reinterpret_cast<AttnTcSmem<MAX_H>*>(dyn_smem));
     }
 }
@@ -723,12 +725,14 @@ inline void optin_tc_smem(K kernel) {
         throw std::runtime_error("mistral5 sdsa_attend_rows: smem opt-in failed");
 }
 
-template <KvFmt F, int MAX_H>
+// TILED: a block a row and tile of MAX_H heads.
+template <KvFmt F, int MAX_H, bool TILED = false>
 inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows,
                                        int heads, int top_k, float scale, const uint8_t* kv, int64_t cs, float* out,
                                        cudaStream_t st) {
     const bool a16 = ((((uintptr_t) kv) | (size_t) cs) & 15u) == 0u;
-    if constexpr (MAX_H == 8) {
+    const dim3 grid((unsigned) rows, TILED ? (unsigned) ((heads + MAX_H - 1) / MAX_H) : 1u);
+    if constexpr (MAX_H == 8 && !TILED) {
         if (a16 && heads == 8) {
             static std::atomic<int> s[64];
             int dev = 0;
@@ -748,21 +752,21 @@ inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32
         static std::atomic<int> s[64];
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && !s[dev].load(std::memory_order_acquire)) {
-            optin_tc_smem<decltype(&attend_rows_tc_kernel<F, MAX_H, true, false>), MAX_H>(
-                attend_rows_tc_kernel<F, MAX_H, true, false>);
+            optin_tc_smem<decltype(&attend_rows_tc_kernel<F, MAX_H, true, false, TILED>), MAX_H>(
+                attend_rows_tc_kernel<F, MAX_H, true, false, TILED>);
             s[dev].store(1, std::memory_order_release);
         }
-        attend_rows_tc_kernel<F, MAX_H, true, false><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
+        attend_rows_tc_kernel<F, MAX_H, true, false, TILED><<<grid, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
             q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
     } else {
         static std::atomic<int> s[64];
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && !s[dev].load(std::memory_order_acquire)) {
-            optin_tc_smem<decltype(&attend_rows_tc_kernel<F, MAX_H, false, false>), MAX_H>(
-                attend_rows_tc_kernel<F, MAX_H, false, false>);
+            optin_tc_smem<decltype(&attend_rows_tc_kernel<F, MAX_H, false, false, TILED>), MAX_H>(
+                attend_rows_tc_kernel<F, MAX_H, false, false, TILED>);
             s[dev].store(1, std::memory_order_release);
         }
-        attend_rows_tc_kernel<F, MAX_H, false, false><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
+        attend_rows_tc_kernel<F, MAX_H, false, false, TILED><<<grid, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
             q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
     }
 }

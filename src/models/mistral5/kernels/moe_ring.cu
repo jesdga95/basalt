@@ -52,10 +52,13 @@ __device__ __forceinline__ void quantize_latent(const float* lat, Q81* q8, int i
     if (i % 32 == 0) q8[i / 32].ds = bk::q8_1_ds(d, sum);
 }
 
-// Block 0 forms the stable on-card expert plan (9-bit ballot radix count); other blocks quantize latent rows to q8_1.
+// Block 0 forms the stable on-card expert plan (9-bit ballot radix count); other blocks quantize latent rows (LT wide)
+// to q8_1.
+template <int LT>
 __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pairs, const unsigned long long* tab,
                                                      const float* lat, Q81* q8, unsigned long long* ptr,
                                                      int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok) {
+    static_assert(LT % 64 == 0, "the quantizing blocks cover a row in whole blocks");
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int t = threadIdx.x;
@@ -114,7 +117,7 @@ __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pai
 }
 
 // 65-320 routes (rows 7..32): publish resident masks and 9 bit planes per warp, then ballot-count in stable order.
-template <int W>
+template <int W, int LT>
 __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids, int pairs,
                                                               const unsigned long long* tab, const float* lat, Q81* q8,
                                                               unsigned long long* ptr, int32_t* start, int32_t* ng,
@@ -124,7 +127,7 @@ __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids
     const int t = threadIdx.x;
     if (blockIdx.x != 0) {
         const int i = (blockIdx.x - 1) * (32 * W) + t;
-        if (i < (pairs / 10) * 768) quantize_latent(lat, q8, i);
+        if (i < (pairs / 10) * LT) quantize_latent(lat, q8, i);
         return;
     }
     const int lane = t & 31, warp = t >> 5;
@@ -276,20 +279,28 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
 
 }  // namespace
 
-void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
+bool moe_plan_q8_fits(int rows, int k, int n_expert, int latent) {
+    return rows >= 1 && rows <= 32 && k == 10 && n_expert == 512 && (latent == 768 || latent == 1536);
+}
+
+void moe_plan_q8(const int32_t* ids, int rows, int latent, const unsigned long long* tab, const float* lat, void* q8,
                  unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream) {
     if (rows <= 0) return;
-    if (rows > 32) throw std::runtime_error("mistral5 moe_plan_q8: rows > 32");
+    if (!moe_plan_q8_fits(rows, 10, 512, latent)) throw std::runtime_error("mistral5 moe_plan_q8: rows or latent width");
     const auto launch = [&](auto kernel, int warps) {
-        const int blocks = 1 + (rows * 24 + warps - 1) / warps;
+        const int blocks = 1 + (rows * (latent / 32) + warps - 1) / warps;
         bk::launch_pdl(kernel, dim3(blocks), dim3(32 * warps), 0, (cudaStream_t) stream, ids, rows * 10, tab, lat,
                        static_cast<Q81*>(q8), ptr, start, ng, dst, tok);
     };
-    if (rows <= 6) launch(plan_q8_kernel, 2);
-    else if (rows <= 9) launch(plan_q8_wide_kernel<3>, 3);
-    else if (rows <= 12) launch(plan_q8_wide_kernel<4>, 4);
-    else if (rows <= 16) launch(plan_q8_wide_kernel<5>, 5);
-    else launch(plan_q8_wide_kernel<10>, 10);
+    const auto go = [&]<int LT>() {
+        if (rows <= 6) launch(plan_q8_kernel<LT>, 2);
+        else if (rows <= 9) launch(plan_q8_wide_kernel<3, LT>, 3);
+        else if (rows <= 12) launch(plan_q8_wide_kernel<4, LT>, 4);
+        else if (rows <= 16) launch(plan_q8_wide_kernel<5, LT>, 5);
+        else launch(plan_q8_wide_kernel<10, LT>, 10);
+    };
+    if (latent == 768) go.template operator()<768>();
+    else go.template operator()<1536>();
     check("moe_plan_q8");
 }
 

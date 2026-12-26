@@ -376,7 +376,10 @@ uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts,
                      int expert_cache, uint64_t free, uint64_t reserve);
 /// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
 /// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.
-std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& path, std::string& note);
+std::string read_draft_ids(const Geometry& g, std::vector<int32_t>& ids, std::string& path, std::string& note);
+/// What of the pack --gpu-mode tensor does not compute (the router's bias on the logits, a floor on the decay, a drafter
+/// routing after its mixer), or empty when it runs the pack.
+std::string tensor_unsupported(const Pack& p);
 /// The device bytes the MTP head takes beside the weights: the draft head's rows, their map and the spare rows' staging
 /// (`ids` tokens in the list, 0 for the whole head, which takes no rows of its own) and the 2-bit copy of its rows.
 uint64_t draft_head_bytes(const Geometry& g, size_t ids);

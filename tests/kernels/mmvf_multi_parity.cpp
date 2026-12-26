@@ -47,10 +47,14 @@ int main(int argc, char** argv) {
     std::normal_distribution<float> nd(0.f, 1.f);
     const int max_tok = 256;
     int bad = 0;
-    for (const int n_in : {2048, 4096, 512, 3072, 768, 64, 128, 192, 256, 320, 384, 448}) {
+    for (const int n_in : {2048, 4096, 512, 3072, 768, 64, 128, 192, 256, 320, 384, 448, 5632, 1536}) {
         const bool latent = n_in == 3072 || n_in == 768;
+        // Mistral 5 Flash's: the latent down projection, the decay and indexer key rows from the 5632-wide residual,
+        // and the latent up projection
+        const bool flash = n_in == 5632 || n_in == 1536;
         std::vector<int> outputs = {32, 128, 257, 512, 2048};
         if (latent) outputs = {3072 * 768 / n_in};
+        if (flash) outputs = n_in == 5632 ? std::vector<int>{1536, 160, 144} : std::vector<int>{5632};
         if (n_in < 512) outputs = {257};   // cover every block size, also across an unaligned pair
         for (const int n_out : outputs) {
             std::mt19937 samples(31);
@@ -89,7 +93,7 @@ int main(int argc, char** argv) {
                 std::vector<float> want(ref.begin(), ref.begin() + (size_t) n_tok * n_out);
                 got.resize(want.size());
                 const size_t d = ndiff(got, want);
-                if (latent && n_tok == 4) {
+                if ((latent || flash) && n_tok == 4) {
                     double max_abs = 0., max_rel = 0.;
                     for (int t = 0; t < n_tok; ++t) {
                         for (int r = 0; r < n_out; ++r) {
@@ -109,7 +113,7 @@ int main(int argc, char** argv) {
                     std::printf("MMVF %d x %d vs FP64: max abs %.3e relative %.3e hash %016llx\n", n_in, n_out, max_abs, max_rel,
                                 (unsigned long long) h);
                     const uint64_t expected = n_in == 3072 ? 0x94d6b4fb9ec54bb3ull : 0x21aa44d4ae545ab8ull;
-                    if (max_abs > 1.e-5 || h != expected) ++bad;
+                    if (max_abs > (flash ? 1.e-4 : 1.e-5) || (latent && h != expected)) ++bad;
                 }
                 if (d) { std::printf("multi n_in %d n_out %d n_tok %d: %zu outputs differ\n", n_in, n_out, n_tok, d); ++bad; }
                 if (n_out >= 2) {   // the same weight as two halves of a pair (plus 256+1 and unaligned 127+130 on 257)
@@ -158,6 +162,34 @@ int main(int argc, char** argv) {
                 }
                 cudaEventDestroy(a);
                 cudaEventDestroy(b);
+            }
+            if (flash) {   // L2 cold: a decode window's projection reads weights no earlier launch left in L2
+                const size_t fb = (size_t) 256 << 20;
+                uint8_t* flush = dalloc<uint8_t>(fb);
+                cudaEvent_t a, b;
+                cudaEventCreate(&a); cudaEventCreate(&b);
+                const std::vector<int> cold_tok = n_in == 5632 ? std::vector<int>{1, 2, 3, 4, 5, 6, 8, 9, 16}
+                                                               : std::vector<int>{1, 2, 3, 4, 5, 8, 9, 16, 32};
+                for (const int n_tok : cold_tok) {
+                    std::vector<float> t;
+                    for (int i = 0; i < 17; ++i) {
+                        ck(cudaMemset(flush, i, fb), "flush");
+                        cudaEventRecord(a);
+                        k::bf16_gemv_fp32_mmvf_multi(dx, n_in, dw, dy, n_out, n_in, n_out, n_tok, nullptr);
+                        cudaEventRecord(b);
+                        cudaEventSynchronize(b);
+                        float ms = 0;
+                        cudaEventElapsedTime(&ms, a, b);
+                        if (i >= 2) t.push_back(1000.0 * ms);
+                    }
+                    std::sort(t.begin(), t.end());
+                    const double us = t[t.size() / 2];
+                    std::printf("cold multi n_in %d n_out %d n_tok %d: %.2f us %.1f GB/s of weights\n", n_in, n_out, n_tok, us,
+                                2.0 * n_in * n_out / (us * 1.e3));
+                }
+                cudaEventDestroy(a);
+                cudaEventDestroy(b);
+                cudaFree(flush);
             }
             cudaFree(dw); cudaFree(dx); cudaFree(dy); cudaFree(dref);
         }
