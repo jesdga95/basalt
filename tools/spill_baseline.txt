@@ -351,8 +351,6 @@
 64	void basalt::kernels::(anonymous namespace)::tp_allreduce_f32_multi_kernel<256>(float const*, float*, float*, float*, int, int, int, unsigned long*, unsigned long*, unsigned long*, unsigned int*, unsigned long*, unsigned int const*, unsigned int*)
 32	void basalt::kernels::q4_flash::(anonymous namespace)::attn_chunk_v2<1, false>(basalt::kernels::q4_flash::(anonymous namespace)::AttnArgs)
 32	void basalt::kernels::q4_flash::(anonymous namespace)::attn_chunk_v2<1, true>(basalt::kernels::q4_flash::(anonymous namespace)::AttnArgs)
-8	void basalt::kernels::q4_flash::(anonymous namespace)::gr_down_staged_kernel<6>(basalt::kernels::q4_flash::(anonymous namespace)::GrMulti)
-8	void basalt::kernels::q4_flash::(anonymous namespace)::gr_down_staged_kernel<8>(basalt::kernels::q4_flash::(anonymous namespace)::GrMulti)
 32	void basalt::kernels::q4_flash::(anonymous namespace)::kv_post_kernel<false, true>(basalt::kernels::QsaDecKvPost, int, int, int, basalt::kernels::q4_flash::(anonymous namespace)::RopeArgs)
 32	void basalt::kernels::q4_flash::(anonymous namespace)::kv_post_kernel<true, true>(basalt::kernels::QsaDecKvPost, int, int, int, basalt::kernels::q4_flash::(anonymous namespace)::RopeArgs)
 32	void basalt::kernels::q4_flash::(anonymous namespace)::kv_post_seg_kernel<false, false>(basalt::kernels::QsaDecKvPost, basalt::kernels::QsaSegTable, int, int, int, basalt::kernels::q4_flash::(anonymous namespace)::RopeArgs)
