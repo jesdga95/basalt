@@ -366,23 +366,25 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return budget > used ? budget - used : 0;
     };
     // An external loan unmaps whole segments. Only the ordinary scratch loan can retain displaced copies.
-    const int staged_layers = boundary_ >= 0 ? 0 : (tier->peers().empty() ? 4 : 2);
+    int staged_layers = boundary_ >= 0 ? 0 : (tier->peers().empty() ? 4 : 2);
     int most = most_off();
     bool shrunk = false;
-    // the full-width chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them) and the
-    // stream of the short last piece when the read has one to ride (ride()): that piece is not one of the pass limit's chunks.
-    // The piece's stream is sized in steps of kMinChunk like every other buffer, so a kernel that reads the padding of its last
-    // tile stays inside it.
     const bool shared = boundary_ < 0 && most > 0;
-    int tail_rows = shared && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
+    const int init_want = rows_;
+    int tail_rows = 0, chunks = 1;
+    uint64_t extra_per_row = 0, extra = 0;
     rode_ = ride_ > 0;
-    const auto whole = [&] {   // the chunks of the read that are not its riding piece, at the buffers' present width
+    const auto whole = [&] {
         const int rem = rows % rows_;
         return std::max(1, (rows + rows_ - 1) / rows_ - (tail_rows > 0 && rem > 0 && rem <= ride_ ? 1 : 0));
     };
-    const int chunks = shared ? std::min(pass_limit(), (rows + rows_ - 1) / rows_) : 1;
-    const uint64_t extra_per_row = (chunks - 1) * pass_row_bytes(g);
-    uint64_t extra = shared ? ((uint64_t) (std::min(pass_limit(), whole()) - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g) : 0;
+    const auto reset_extra = [&] {
+        tail_rows = shared && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
+        chunks = shared ? std::min(pass_limit(), (rows + rows_ - 1) / rows_) : 1;
+        extra_per_row = (chunks - 1) * pass_row_bytes(g);
+        extra = shared ? ((uint64_t) (std::min(pass_limit(), whole()) - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g) : 0;
+    };
+    reset_extra();
     for (int round = 0;; ++round) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
@@ -441,6 +443,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             own = work_bytes(rows_) + kMargin;
             // Retry the shared expert pass at the new width. Its extra streams shrank too.
             extra = rows_ * extra_per_row;
+            round = -1;
+            continue;
+        }
+        if (!lent && banks_ == 2) {
+            banks_ = 1;
+            staged_layers = 0;
+            rows_ = fit_ = init_want;
+            own = work_bytes(rows_) + kMargin;
+            reset_extra();
+            basalt::log::info("basalt mistral5", "prompt path: single-buffered staging, retrying up to %d rows", rows_);
             round = -1;
             continue;
         }
