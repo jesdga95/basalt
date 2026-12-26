@@ -4,12 +4,14 @@ for low and medium (the template words it as an efficient reasoning level); high
 from __future__ import annotations
 
 from serve.models.qwen import Qwen
+from serve.util.text import IM_END
 
 
 class Dory2(Qwen):
     name = "dory2"
     effort_turn = ""                        # the template states no effort in a trailing turn
     caps = {**Qwen.caps, "supports_preserve_reasoning": False}
+    stop_texts = (IM_END, "</s>")          # the release's end tokens; "<|endoftext|>" is no token of its vocabulary
 
     def template_kwargs(self, kwargs: dict) -> dict:
         out = super().template_kwargs(kwargs)

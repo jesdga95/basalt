@@ -7,6 +7,7 @@ from serve.frontend import effort_kwargs
 from serve.models import dialect_for
 from serve.models.dory2 import Dory2
 from serve.models.qwen import Qwen
+from serve.util.text import IM_END
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 TEMPLATE = (FIXTURES / "dory2_chat_template.jinja").read_text(encoding="utf-8")
@@ -71,6 +72,12 @@ class Template(unittest.TestCase):
         self.assertIn("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
                       prompt)
         self.assertIn("<tool_response>\n18 C\n</tool_response>", prompt)
+
+
+class Stops(unittest.TestCase):
+    def test_only_the_releases_end_tokens_end_a_reply(self):
+        self.assertEqual(Dory2.stop_texts, (IM_END, "</s>"))
+        self.assertNotIn("<|endoftext|>", Dory2.stop_texts)
 
 
 class Parser(unittest.TestCase):
