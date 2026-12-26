@@ -9,7 +9,9 @@
 //   1. against FP64, the error is at most 1.5e-3 of the output scale, on sampled queries of both kernels;
 //   2. a call over a tile-aligned part of the queries gives those queries' bits of the whole call: FP32 rows, and the
 //      BF16 gated entry's rows with their int8 image;
-//   3. coverage: the tiles take the kernels the case expects (both by union size, or split-D only).
+//   3. coverage: the tiles take the kernels the case expects (both by union size, or split-D only);
+//   4. a NaN in one query head's row makes that head's output NaN and moves no other output.
+// A build for sm_89 must also have the integer query-key products.
 // Each case also times the gated entry over its call (median of 5, after an L2 flush).
 // --dump PATH [--layers L,...]: the records of a BASALT_QSA_DUMP file (qsa layer, p0, T, cap, then T x cap ids) with
 // random K/V and queries. --bench times them on the BF16 gated entry with its int8 image, as the prompt path calls it,
@@ -408,6 +410,20 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
             same_parts &= eq;
         }
     }
+    // 4. a NaN in a query of either kernel's tiles
+    bool nan_seen = true;
+    for (const std::vector<int64_t>* from : {&on_union, &on_split}) {
+        if (from->empty()) continue;
+        const int64_t head = std::min(nq - 1, (*from)[from->size() / 2] * UQ + 3) * NH + 5;
+        const float nan = std::nanf(""), was = d.q[(size_t) (head * HD + 77)];
+        ck(cudaMemcpy(d.dq + head * HD + 77, &nan, 4, cudaMemcpyHostToDevice), "upload");
+        const std::vector<float> with = d.rows(p, 0, nq);
+        ck(cudaMemcpy(d.dq + head * HD + 77, &was, 4, cudaMemcpyHostToDevice), "upload");
+        const size_t at = (size_t) (head * HD), after = at + HD;
+        for (size_t i = at; i < after; ++i) nan_seen &= std::isnan(with[i]);
+        nan_seen &= std::memcmp(with.data(), rows.data(), at * 4) == 0 &&
+                    std::memcmp(with.data() + after, rows.data() + after, (rows.size() - after) * 4) == 0;
+    }
     // the whole call's outputs must be finite
     size_t bad = 0;
     for (float f : rows) bad += std::isfinite(f) ? 0 : 1;
@@ -420,12 +436,12 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
     const bool covered = expect == Expect::Any || (expect == Expect::Both && both) ||
                          (expect == Expect::SplitOnly && on_union.empty());
     const double us = d.time_gated(p, nq, 5);
-    const bool ok = err[0] <= 1.5e-3 * scale && err[1] <= 1.5e-3 * scale && same_parts && covered && bad == 0;
+    const bool ok = err[0] <= 1.5e-3 * scale && err[1] <= 1.5e-3 * scale && same_parts && covered && nan_seen && bad == 0;
     std::printf("%s %s: %lld queries at %lld, cap %lld; vs FP64 union tiles %.3g, split-D tiles %.3g (output scale %.3g); "
-                "parts %s; %zu of %zu tiles split-D%s; gated %.1f us\n",
+                "parts %s; %zu of %zu tiles split-D%s%s; gated %.1f us\n",
                 ok ? "PASS" : "FAIL", name, (long long) nq, (long long) (ctx - nq), (long long) cap, err[0], err[1], scale,
                 aligned ? (same_parts ? "bitwise" : "DIFFER") : "-", on_split.size(), U.size(),
-                bad ? " NON-FINITE OUTPUT" : "", us);
+                bad ? " NON-FINITE OUTPUT" : "", nan_seen ? "" : " A NaN QUERY IS LOST OR SPREADS", us);
     return ok;
 }
 
@@ -594,6 +610,10 @@ int main(int argc, char** argv) {
         }
     }
     int fails = 0;
+    if (k::qsa_prompt_union_integer_qk() != (BASALT_CUDA_CC < 90)) {
+        std::printf("FAIL: the int8 pool's union kernel is not this architecture's\n");
+        ++fails;
+    }
     if (!do_bench) {
         struct Case { const char* name; int64_t ctx, nq; bool aligned; Expect expect; };
         const bool sweep = std::getenv("BASALT_QSA_UNION_CAP") != nullptr;   // a swept cap: coverage is not checked

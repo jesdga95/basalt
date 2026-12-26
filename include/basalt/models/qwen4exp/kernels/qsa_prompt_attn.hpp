@@ -63,6 +63,9 @@ bool qsa_prompt_attn_union_bf16(const uint16_t* q, const QsaAttnPools& pools, co
                                 void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes = nullptr,
                                 float* q_scales = nullptr);
 
+/// Whether this build walks a union over an int8 pool with integer query-key products (sm_89).
+bool qsa_prompt_union_integer_qk();
+
 /// Whether the direct-decode NVFP4 BF16 gated union kernel can launch on the active CUDA device.
 bool qsa_prompt_union_nvfp4_ready();
 

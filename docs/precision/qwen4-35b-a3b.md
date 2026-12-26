@@ -27,7 +27,9 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   batched prompt can round differently from the decode windows that produced the reply.
 - **Prompt attention:** eight adjacent queries walk the union of their selected blocks once (FP16 MMAs, FP32
   accumulation) when that union holds at most 2,048 blocks; any other tile takes split-D per query, which sums in
-  another order. A query's bits depend on its tile alone; `qsa_prompt_union_parity` bounds both kernels against FP64.
+  another order. On sm_89 the walk over an int8 KV pool sums the query-key products as integers over the pool's codes, the
+  queries as 15-bit integers under one scale a row, and the values in FP16 for 64 keys at a time. A query's bits depend on
+  its tile alone; `qsa_prompt_union_parity` bounds the kernels against FP64.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
