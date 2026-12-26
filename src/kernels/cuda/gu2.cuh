@@ -507,7 +507,7 @@ void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cud
     (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
 }
 
-template<typename... KArgs, typename... Args>
+template<int Threads = 256, typename... KArgs, typename... Args>
 void launch_dependent(void (*kernel)(KArgs...), dim3 grid, cudaStream_t s, Args... args) {
-    launch_dependent_smem(kernel, grid, 0, s, args...);
+    launch_dependent_smem<Threads>(kernel, grid, 0, s, args...);
 }
