@@ -176,6 +176,18 @@ class ModelDiscovery(Up):
             with self.subTest(bad=bad), self.assertRaises(ValidationError):
                 model.validate({**row, **bad})
 
+    def test_multi_model_rows_for_clients_that_reject_unknown_fields(self):
+        self.router.max_loaded = 2
+        self.register(0, "Alpha")
+        self.router.front.card = {"gpus": 2, "gpu_ids": [0, 1], "slots": 4, "kv": "int8", "video": True}
+        listing = self.response("/v1/models")
+        model = self.spec["components"]["schemas"]["Model"]
+        strict = Draft202012Validator({**model, "additionalProperties": False})
+        for row in listing["data"]:
+            strict.validate(row)
+        with self.assertRaises(ValidationError):
+            Draft202012Validator(self.spec["components"]["schemas"]["ModelList"]).validate({})
+
     def test_the_unknown_id_error_matches_the_documented_404(self):
         error = self.response("/v1/models/missing", 404)["error"]
         self.assertEqual(error["code"], "model_not_found")

@@ -305,6 +305,11 @@ def _schemas() -> dict:
                 "error": {"type": "string", "description": "why the check or load failed"}}},
             "asleep": {"type": "boolean"},
             "parked_mib": {"type": ["integer", "null"], "description": "RAM held for a parked model, null if not parked"},
+            "running": {"type": "integer", "description": "requests granted to this model with max-loaded-models above one"},
+            "queued": {"type": "integer", "description": "requests waiting for this model with max-loaded-models above one"},
+            "basalt": {"type": "object", "properties": {
+                "gpus": {"type": "integer"}, "gpu_ids": {"type": "array", "items": {"type": "integer"}},
+                "kv": {"type": "string"}, "slots": {"type": "integer"}, "video": {"type": "boolean"}}},
             "context_length": {"type": "integer", "description": "omitted when the context is not yet known"},
             "meta": {"type": "object", "required": ["n_ctx"], "properties": {
                 "n_ctx": {"type": "integer", "description": "context length, or 0 if unknown"}}},
@@ -319,7 +324,7 @@ def _schemas() -> dict:
             "reasoning": {"type": "object", "properties": {
                 "supported_efforts": {"type": "array", "items": {"type": "string"}},
                 "default_effort": {"type": ["string", "null"], "description": "the level a request naming no effort gets, one of supported_efforts; null for a model with no effort levels"}}}}},
-        "ModelList": {"type": "object", "properties": {
+        "ModelList": {"type": "object", "required": ["object", "data", "models"], "properties": {
             "object": {"const": "list"}, "data": {"type": "array", "items": _ref("Model")},
             "models": {"type": "array", "items": _ref("Model")}}},
         "TokenizeRequest": {"type": "object", "properties": {
@@ -380,13 +385,12 @@ def _paths() -> dict:
         "/v1/completions/stream": {"post": {
             "tags": ["Chat"], "summary": "a streaming-input session: the body's lines feed it as it runs",
             "operationId": "createCompletionStream",
-            "requestBody": {"required": True, "content": {"application/x-ndjson": {
-                "schema": _ref("SessionRequest"),
+            "requestBody": {"required": True, "content": {"application/x-ndjson": {"schema": _ref("SessionRequest")}},
                 "description": "NDJSON: the first line is the request object (SessionRequest); every line after "
                                "is one input chunk, {\"prompt\": text} or {\"prompt_tokens\": [ids]}, optionally "
                                "with \"sampling\" overrides or a \"max_tokens\" cap; each chunk continues the "
                                "session's context. The body's end ends the session's input. Chunked or by "
-                               "Content-Length."}}},
+                               "Content-Length."},
             "responses": {"200": {"description": "the session: text/event-stream events (\"chunk\"/\"text\", "
                                                   "\"chunk\"/\"done\", \"done\", keep-alives) by default, or one "
                                                   "JSON object under \"stream\": false",
