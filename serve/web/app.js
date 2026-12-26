@@ -28,7 +28,7 @@ function sbChart(a, lo, hi, accent, limit) {
 }
 /* ---- session figures ---- */
 const uptime = () => num(M?.started) && M.started > 0 ? dur(Date.now() - M.started * 1000) : "-";
-function drawTotals(t) {
+function drawTotals(t, model) {
   const n = t && num(t.requests) ? t : null;
   const cost = n && num(n.cost_usd) && n.cost_usd > 0 ? `<b>${usd(n.cost_usd)}</b> · ` : "";
   html($("#totals"), n ? `${cost}<b>${esc(BTI18N.t('totals.line', { requests: fmt(n.requests), prompt: big(n.prompt), output: big(n.written) }))}</b>` : "");
@@ -37,8 +37,7 @@ function drawTotals(t) {
   const cachePrices = n && ((n.cost_cache_write_per_million != null && n.cost_cache_write_per_million !== ci) || (n.cost_cache_hit_per_million != null && n.cost_cache_hit_per_million !== ci));
   const pricing = n && (ci || n.cost_output_per_million) ? BTI18N.t(cachePrices ? 'totals.pricingCache' : 'totals.pricingBase', { input: ci, output: n.cost_output_per_million, write: n.cost_cache_write_per_million ?? ci, hit: n.cost_cache_hit_per_million ?? ci }) : "";
   title($("#totals"), (tip + (pricing ? `\n${pricing}` : "")) || BTI18N.t('totals.pricingAndTotals'));
-  lastTotals = t;
-  $("#totals").onclick = () => openPricing();
+  $("#totals").onclick = () => { if (model && t) openPricing(model, t); };
 }
 
 
@@ -661,7 +660,7 @@ function draw() {
   const models = M.models || [];
   const listed = live.models ? M.loaded_requests : reqs;     // the Requests tab: with several models loaded, all of theirs
   const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
-  drawTotals(M.totals);
+  drawTotals(M.totals, eng.model);
   // no model: the screen saver takes the hero, with one line on how to load one
   $(".hero").classList.toggle("empty", none);
   const noneEl = $("#none");
@@ -792,7 +791,7 @@ function confirm({ title, yes, no }) {
   return new Promise(done => { d.onclose = () => done(d.returnValue === "yes"); });
 }
 
-let lastTotals = null;
+let lastTotals = null, pricing = null, pricePending = null;
 const priceVal = id => { const v = $(id).value.trim(); return v === "" ? null : Math.max(0, parseFloat(v) || 0); };
 // the dialog's live figure: the same formula as serve/totals.py, from the counts and the rates as typed
 function pricePreview() {
@@ -803,21 +802,31 @@ function pricePreview() {
   $("#p-cost").textContent = usd(cost);
   for (const id of ["#p-cw", "#p-ch"]) $(id).placeholder = String(inp);
 }
-function openPricing() {
+function openPricing(model, totals) {
   let d = $("#pricing-dlg");
   if (!d) {
     d = document.createElement("dialog"); d.id = "pricing-dlg"; d.className = "price";
     const field = (id, label, ph = "") => `<label class="price-f"><span data-i18n="${label}"></span><span class="price-in"><i>$</i>`
       + `<input id="${id}" type="number" inputmode="decimal" step="any" min="0" placeholder="${ph}" autocomplete="off"></span></label>`;
-    d.innerHTML = `<form method="dialog" id="p-form"><div class="price-head"><h3 data-i18n="pricing.title"></h3><p data-i18n="pricing.lede"></p></div><div class="price-sum"><div class="cost" id="p-cost">$0</div><div class="meta" id="p-meta"></div></div><div class="price-since" id="p-since"></div><div class="price-grid">${field("p-in", "pricing.input", "0")}${field("p-out", "pricing.output", "0")}${field("p-cw", "pricing.cacheWrite")}${field("p-ch", "pricing.cacheHit")}<div class="price-note" data-i18n="pricing.note"></div></div><div class="price-foot"><button type="button" class="price-reset" id="p-reset" data-i18n="pricing.resetTotals"></button><span class="price-msg" id="p-msg"></span><span class="grow"></span><button type="button" class="price-ghost" id="p-close" data-i18n="pricing.cancel"></button><button type="submit" class="price-save" data-i18n="pricing.save"></button></div></form>`;
+    d.innerHTML = `<form method="dialog" id="p-form"><div class="price-head"><h3 data-i18n="pricing.title"></h3><p data-i18n="pricing.lede"></p><p id="p-model"></p></div><div class="price-sum"><div class="cost" id="p-cost">$0</div><div class="meta" id="p-meta"></div></div><div class="price-since" id="p-since"></div><div class="price-grid">${field("p-in", "pricing.input", "0")}${field("p-out", "pricing.output", "0")}${field("p-cw", "pricing.cacheWrite")}${field("p-ch", "pricing.cacheHit")}<div class="price-note" data-i18n="pricing.note"></div></div><div class="price-foot"><button type="button" class="price-reset" id="p-reset" data-i18n="pricing.resetTotals"></button><span class="price-msg" id="p-msg"></span><span class="grow"></span><button type="button" class="price-ghost" id="p-close" data-i18n="pricing.cancel"></button><button type="submit" class="price-save" data-i18n="pricing.save"></button></div></form>`;
     BTI18N.apply(d);
     document.body.append(d);
     $("#p-form").onsubmit = e => { e.preventDefault(); savePricing(); };
     $("#p-close").onclick = () => d.close();
     $("#p-reset").onclick = resetTotals;
+    d.addEventListener("close", () => {
+      if (d.open) return;                              // already reopened
+      clearTimeout($("#p-reset")._t);
+      pricing = null;
+    });
     d.addEventListener("input", pricePreview);
     d.onclick = e => { if (e.target === d) d.close(); };
   }
+  pricing = { model };
+  lastTotals = totals;
+  $("#p-model").textContent = model;
+  priceControls();
+  clearTimeout($("#p-reset")._t);
   const t = lastTotals || {}, ci = t.cost_input_per_million || 0;
   $("#p-in").value = ci || "";
   $("#p-out").value = t.cost_output_per_million || "";
@@ -851,18 +860,42 @@ function drawPricing() {
 }
 const resetLabel = (b, key) => { b.setAttribute("data-i18n", key); BTI18N.apply(b); };
 const authHeaders = () => ({ "Content-Type": "application/json", ...(apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {}) });
-async function savePricing() {
-  const body = { cost_input_per_million: priceVal("#p-in") ?? 0, cost_output_per_million: priceVal("#p-out") ?? 0,
-                 cost_cache_write_per_million: priceVal("#p-cw"), cost_cache_hit_per_million: priceVal("#p-ch") };
+function priceControls() {
+  const dlg = $("#pricing-dlg");
+  for (const el of dlg.querySelectorAll("input")) el.disabled = pricePending === pricing;
+  for (const el of dlg.querySelectorAll(".price-save, #p-reset")) el.disabled = !!pricePending;
+}
+async function pricePost(path, change) {
+  const owner = pricing, dlg = $("#pricing-dlg");
+  if (!owner || pricePending || !dlg.open) return;
+  const current = () => pricing === owner && dlg.open;
+  pricePending = owner;
+  priceControls();
+  const reset = $("#p-reset");
+  clearTimeout(reset._t); reset.classList.remove("armed"); resetLabel(reset, 'ui.resetTotals');
   try {
-    const r = await fetch("api/pricing", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
+    const r = await fetch(path, { method: "POST", headers: authHeaders(), body: JSON.stringify({ model: owner.model, ...change }) });
+    if (!current()) return;
     const d = await r.json().catch(() => ({}));
+    if (!current()) return;
     if (!r.ok) return priceMsg(d.error?.message ? { text: d.error.message } : { key: 'ui.errorStatus', params: { status: r.status } }, "err");
-    $("#pricing-dlg").close();
-  } catch (e) { priceMsg({ text: e.message }, "err"); }
+    if (path === "api/pricing") { dlg.close(); return; }
+    priceMsg({ key: 'ui.totalsReset' }, "ok");
+    lastTotals = { ...lastTotals, requests: 0, prompt: 0, reused: 0, written: 0, since: Date.now() / 1000 };
+    sinceNow = true; drawPricing(); pricePreview();
+  } catch (e) { if (current()) priceMsg({ text: e.message }, "err"); }
+  finally {
+    pricePending = null;
+    if (dlg.open && pricing) priceControls();            // a reopened dialog may now submit
+  }
+}
+function savePricing() {
+  return pricePost("api/pricing", { cost_input_per_million: priceVal("#p-in") ?? 0, cost_output_per_million: priceVal("#p-out") ?? 0,
+    cost_cache_write_per_million: priceVal("#p-cw"), cost_cache_hit_per_million: priceVal("#p-ch") });
 }
 // two clicks: the first arms it (and says what it does), the second resets
-async function resetTotals() {
+function resetTotals() {
+  if (!pricing || pricePending) return;
   const b = $("#p-reset");
   if (!b.classList.contains("armed")) {
     b.classList.add("armed"); resetLabel(b, 'ui.clickAgainToReset');
@@ -870,15 +903,7 @@ async function resetTotals() {
     clearTimeout(b._t); b._t = setTimeout(() => { b.classList.remove("armed"); resetLabel(b, 'ui.resetTotals'); priceMsg(""); }, 4000);
     return;
   }
-  clearTimeout(b._t); b.classList.remove("armed"); resetLabel(b, 'ui.resetTotals');
-  try {
-    const r = await fetch("api/totals-reset", { method: "POST", headers: authHeaders(), body: "{}" });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) return priceMsg(d.error?.message ? { text: d.error.message } : { key: 'ui.errorStatus', params: { status: r.status } }, "err");
-    priceMsg({ key: 'ui.totalsReset' }, "ok");
-    lastTotals = { ...(lastTotals || {}), requests: 0, prompt: 0, reused: 0, written: 0, since: Date.now() / 1000 };
-    sinceNow = true; drawPricing(); pricePreview();
-  } catch (e) { priceMsg({ text: e.message }, "err"); }
+  return pricePost("api/totals-reset", {});
 }
 
 /* ---- a language switch: every string on this view is read from state at draw time, so redraw from it. The static markup was
