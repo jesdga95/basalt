@@ -2,7 +2,8 @@
 add_library(mistral5_kernels STATIC src/models/mistral5/kernels/ops.cu src/models/mistral5/kernels/moe_ring.cu src/models/mistral5/kernels/peer.cu
   src/models/mistral5/kernels/sdsa.cu
   src/models/mistral5/kernels/streams.cu src/models/mistral5/kernels/vision.cu
-  src/models/mistral5/kernels/tp_ops.cu src/models/mistral5/kernels/prefill_tp2_ops.cu
+  src/models/mistral5/kernels/tp_ops.cu src/models/mistral5/kernels/tp_draft_reduce.cu
+  src/models/mistral5/kernels/prefill_tp2_ops.cu
   src/models/mistral5/kernels/gdp_scan_tc.cu)
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -41,6 +42,10 @@ if(BUILD_TESTING)
   target_include_directories(mistral5_sdsa_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_sdsa_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_sdsa_parity COMMAND mistral5_sdsa_parity)
+  add_executable(mistral5_mx_screen_drawn_test src/models/mistral5/kernels/mx_screen_drawn_test.cpp)
+  target_include_directories(mistral5_mx_screen_drawn_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_mx_screen_drawn_test PRIVATE kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_mx_screen_drawn_test COMMAND mistral5_mx_screen_drawn_test)
   add_executable(mistral5_peer_exchange_parity src/models/mistral5/kernels/peer_exchange_parity.cpp)
   target_include_directories(mistral5_peer_exchange_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_peer_exchange_parity PRIVATE mistral5_kernels ${_gpu_runtime_target})

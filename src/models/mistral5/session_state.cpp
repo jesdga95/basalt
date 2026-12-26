@@ -200,6 +200,10 @@ void Session::kv_trim(int64_t positions) {
     }
     positions = std::max<int64_t>(positions, 0);
     cells_valid_ = std::min(cells_valid_, positions);
+    if (positions == 0) {
+        ds_.drawn_active = false;
+        ds_.drawn_n = 0;
+    }
     if (m_.vram_loan()) {
         if (positions == 0) stale_ = false;
         return;   // keep the backing promised to this slot for the duration of the loan
@@ -413,6 +417,8 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     head_rows_ = 0;
     head_full_ = true;
     stale_ = false;
+    ds_.drawn_active = false;
+    ds_.drawn_n = 0;
     return {};
 }
 
