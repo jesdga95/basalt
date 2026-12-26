@@ -218,17 +218,22 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
-    if (zero_) {
-        const float constants[] = {0.f, 1.f};   // the products' beta, and the alpha of a matrix without a tensor scale
-        if (cudaMemcpy(zero_, constants, sizeof(constants), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaStreamSynchronize(nullptr) != cudaSuccess) {   // there before any chunk's stream reads them
-            cudaGetLastError();
-            park();   // the next call starts over
-            err = "cannot set the drafter products' constants";
-            return false;
-        }
+    if (!set_constants()) {
+        park();   // the next call starts over
+        err = "cannot set the drafter products' constants";
+        return false;
     }
     return true;
+}
+
+bool PromptPath::set_constants() {
+    if (!zero_) return true;
+    const float constants[] = {0.f, 1.f};   // the products' beta, and the alpha of a matrix without a tensor scale
+    if (cudaMemcpy(zero_, constants, sizeof(constants), cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaStreamSynchronize(nullptr) == cudaSuccess)   // there before any chunk's stream reads them
+        return true;
+    cudaGetLastError();
+    return false;
 }
 
 const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {

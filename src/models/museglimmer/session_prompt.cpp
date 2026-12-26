@@ -81,9 +81,9 @@ model::Result Session::lend_encoder() {
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the session stream failed"};
     if (m_.shared_region()) {
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "museglimmer: prompt buffers still in use"};
-        enc.set_lender({[](uint64_t, std::string&) { return true; }, [model = &m_] {
-            if (!model->restore_projections()) {
-                basalt::log::error("basalt museglimmer", "cannot restore GGUF projections after vision, stopping before decode");
+        enc.set_lender({[](uint64_t, std::string&) { return true; }, [model = &m_, sh = sh_.get()] {
+            if (!model->restore_projections() || !sh->prompt.set_constants()) {
+                basalt::log::error("basalt museglimmer", "cannot restore the shared workspace after vision, stopping before decode");
                 std::abort();
             }
         }});

@@ -53,6 +53,7 @@ public:
     /// (unpark: false when the card no longer has their room). Nothing may run a chunk between the two.
     void park();
     bool unpark(std::string& err);
+    bool set_constants();             ///< the drafter products' constants, again after an encoder wrote over a shared region
     /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
     cudaStream_t beside_stream() const { return beside_; }
     /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap), through its

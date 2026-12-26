@@ -370,6 +370,9 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
     return mat(name, rows, K, reads, file, nv, err);
 }
 
+// kernels' modules, library handles and streams, where a start does not count each region
+constexpr uint64_t kUncounted = 256 * kMiB;
+
 // One plain GGUF slot: attach_bytes includes lay_own. Budget the same three page-rounded
 // regions and graph allowance as attach(). place_native still protects against allocator drift.
 static bool exact_slot(const Geometry& g, int sessions, bool drafter) {
@@ -387,7 +390,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     p.geo = g;
     p.has_stq = has_stq;
     p.mx8 = mx8;
-    return attach_bytes(p, context, kv, sessions, drafter, rows) + (exact_slot(g, sessions, drafter) ? 0 : 256 * kMiB);
+    return attach_bytes(p, context, kv, sessions, drafter, rows) + (exact_slot(g, sessions, drafter) ? 0 : kUncounted);
 }
 
 namespace {
@@ -688,7 +691,7 @@ bool MuseGlimmerModel::restore_projections() const {
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     const int cards = cut_.cards();
-    const bool cache = cards == 1 && exact_slot(geo(), std::max(1, req.sessions), has_drafter()) && !mapped_copies_.empty();
+    const bool cache = cards == 1 && geo().native && req.sessions <= 1 && !mapped_copies_.empty();
     if (cache && mapped_copies_.front().mat == &embd_)
         std::rotate(mapped_copies_.begin(), mapped_copies_.begin() + 1, mapped_copies_.end());
     if (cache && vis_.staged()) {
@@ -696,7 +699,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         const uint64_t region = vis_.region_bytes();
         const int64_t stage_cells = kv_ != KvType::F16 ? ctx_ : 0;
         const uint64_t cached =
-            place_vision_copies(vision_copies_, PromptPath::bytes(geo(), false, pack_.has_stq, stage_cells, pack_.mx8), region);
+            place_vision_copies(vision_copies_, PromptPath::bytes(geo(), has_drafter(), pack_.has_stq, stage_cells, pack_.mx8), region);
         if (cached) {
             shared_region_ = static_cast<uint8_t*>(device_buf(region));
             if (shared_region_) {
@@ -743,7 +746,9 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
     if (cache) {
-        const uint64_t keep = one_conv(0) + floor_extras_[0];
+        // beside a drafter, what plan() leaves for the allocations nobody counts (shared_bytes) stays free too
+        const uint64_t uncounted = has_drafter() ? kUncounted : 0;
+        const uint64_t keep = one_conv(0) + floor_extras_[0] + uncounted;
         uint64_t room = pool_room(), remaining = 0, cached = 0;
         size_t count = 0;
         struct ExtraCached {
