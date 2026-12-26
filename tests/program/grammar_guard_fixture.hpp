@@ -132,6 +132,7 @@ inline ToolForm atem_form() {
     f.call_join_end = "<|message|>";
     f.call_start = "<atem";
     f.call_note = " constrain=";
+    f.think_to = "self";
     return f;
 }
 

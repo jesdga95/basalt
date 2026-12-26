@@ -16,7 +16,8 @@ from pathlib import Path
 from serve.engine import lifeline, vision_debug as debug
 from serve.engine.image_source import VIDEO, ImageSources, load_image
 from serve.engine.media_file import (DataUriHashCache, Media, MediaFile, MediaManifest, ReadMedia, VideoRows,
-                                     _unlink_quietly, note_rkey, read_cached_raw, rkey_of, trim_raw_keys, video_rows)
+                                     _unlink_quietly, enc_path as _enc_path, note_rkey, read_cached_raw, rkey_of,
+                                     trim_raw_keys, video_rows)
 from serve.engine.vision_env import (GPU_MODES, VISION_MODES, VISION_USAGE, check_gpu, child_env, engine_args,
                                      gpu_card_name, gpu_list, gpu_text, gpus_in_play, vision_card, vision_env,
                                      vision_item, vision_mode)
@@ -38,18 +39,6 @@ VIDEO_MAX_TOKENS = 8192                         # one video's merged tokens over
 # work that stall the server).
 PILLOW_FORMATS = ("JPEG", "PNG", "BMP", "GIF", "WEBP", "TIFF", "AVIF", "HEIF", "TGA", "PPM", "QOI")
 _decodes = threading.Semaphore(4)               # reads run outside the request turn: this bounds Pillow's memory
-
-
-def _enc_path(path) -> str:
-    """Quote a path the sidecar's ENC or ENCV line would otherwise split: the sidecar reads \\ and \" escapes."""
-    text = os.fspath(path)
-    if not isinstance(text, str):
-        raise TypeError("encoder paths must be text")
-    if "\r" in text or "\n" in text or "\0" in text:
-        raise ValueError("encoder paths cannot contain CR, LF or NUL")
-    if not any(ch.isspace() or ch == '"' for ch in text):
-        return text
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
