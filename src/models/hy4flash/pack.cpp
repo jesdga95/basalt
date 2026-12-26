@@ -10,6 +10,120 @@ namespace basalt::models::hy4flash {
 using core::Json;
 using namespace basalt::model::pack_json;
 
+bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t section_bytes,
+                          std::vector<ExpertLayer>& out, std::string& err) {
+    std::istringstream in(text);
+    std::string line;
+    out.assign((size_t) g.n_layers, ExpertLayer{});
+    struct ELine {
+        int layer, expert, gu, d, up;
+        uint64_t blob;
+    };
+    std::vector<ELine> elines;
+    int seen = 0, version = 0;
+    while (std::getline(in, line)) {
+        if (line.rfind("# experts v", 0) == 0) version = std::atoi(line.c_str() + 11);
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream ls(line);
+        if (version >= 8 && line.size() > 1 && line[0] == 'e' && (line[1] == ' ' || line[1] == '\t')) {
+            char tag = 0;
+            long long l = -1, e = -1, gu = -1, d = -1, up = -1;
+            unsigned long long by = 0;
+            if (!(ls >> tag >> l >> e >> gu >> d >> up >> by) || tag != 'e' || l < g.n_dense || l >= g.n_layers ||
+                e < 0 || e >= g.n_expert || by == 0) {
+                err = "experts.layout: bad per-expert line '" + line + "'";
+                return false;
+            }
+            if (up != gu) {   // v8: the up rows' type; this model's kernels take one gate/up type per expert
+                err = "experts.layout: layer " + std::to_string(l) + " expert " + std::to_string(e) +
+                      "'s gate and up differ in type";
+                return false;
+            }
+            elines.push_back({(int) l, (int) e, (int) gu, (int) d, (int) up, (uint64_t) by});
+            continue;
+        }
+        long long l, gu, d, up = -1;
+        unsigned long long off, by;
+        if (!(ls >> l >> gu >> d >> off >> by) || l < g.n_dense || l >= g.n_layers || by == 0 ||
+            out[(size_t) l].present || (version >= 8 && off > section_bytes) || (version >= 7 && !(ls >> up))) {
+            err = "experts.layout: bad line '" + line + "'";
+            return false;
+        }
+        if (version >= 7 && up != gu) {   // v7: the up rows' type; this model's kernels take one gate/up type
+            err = "experts.layout: layer " + std::to_string(l) + "'s gate and up differ in type";
+            return false;
+        }
+        out[(size_t) l] = {true, (int) gu, (int) d, off, by, {}, {}, {}, {}};
+        ++seen;
+    }
+    if (seen != g.n_layers - g.n_dense) {
+        err = "experts.layout lists " + std::to_string(seen) + " layers, the model has " +
+              std::to_string(g.n_layers - g.n_dense) + " with experts";
+        return false;
+    }
+    // v8: a layer with `e` lines gets one type and one exact blob size per expert, the blobs laid out one after
+    // another from the layer's offset; the layer line's bytes stay the widest blob, the slot the tier sizes with.
+    for (int l = g.n_dense; l < g.n_layers; ++l) {
+        ExpertLayer& el = out[(size_t) l];
+        bool has_e = false;
+        for (const ELine& x : elines)
+            if (x.layer == l) has_e = true;
+        if (!has_e) {
+            if (version >= 8) {   // a v8 uniform layer packs n_expert blobs of the layer's bytes from its offset
+                const uint64_t room = section_bytes - el.offset;   // v8: off <= section_bytes is refused above
+                if (el.blob_bytes > room / (uint64_t) g.n_expert || el.blob_bytes * (uint64_t) g.n_expert > room) {
+                    err = "experts.layout: layer " + std::to_string(l) + " runs past the end of experts";
+                    return false;
+                }
+            }
+            continue;
+        }
+        el.expert_gu_type.assign((size_t) g.n_expert, 0);
+        el.expert_d_type.assign((size_t) g.n_expert, 0);
+        el.expert_off.assign((size_t) g.n_expert, 0);
+        el.expert_bytes.assign((size_t) g.n_expert, 0);
+        std::vector<uint8_t> seen_e((size_t) g.n_expert, 0);
+        uint64_t max_seen = 0;
+        for (const ELine& x : elines) {
+            if (x.layer != l) continue;
+            if (seen_e[(size_t) x.expert]) {
+                err = "experts.layout: duplicate expert " + std::to_string(x.expert) + " in layer " + std::to_string(l);
+                return false;
+            }
+            if (x.blob > el.blob_bytes) {
+                err = "experts.layout: layer " + std::to_string(l) + " expert " + std::to_string(x.expert) +
+                      " exceeds layer slot bytes";
+                return false;
+            }
+            seen_e[(size_t) x.expert] = 1;
+            el.expert_gu_type[(size_t) x.expert] = x.gu;
+            el.expert_d_type[(size_t) x.expert] = x.d;
+            el.expert_bytes[(size_t) x.expert] = x.blob;
+            if (x.blob > max_seen) max_seen = x.blob;
+        }
+        for (int e = 0; e < g.n_expert; ++e) {
+            if (!seen_e[(size_t) e]) {
+                err = "experts.layout: layer " + std::to_string(l) + " missing expert " + std::to_string(e);
+                return false;
+            }
+        }
+        if (max_seen != el.blob_bytes) {
+            err = "experts.layout: layer " + std::to_string(l) + " slot bytes do not match widest expert";
+            return false;
+        }
+        uint64_t sum = 0;
+        for (int e = 0; e < g.n_expert; ++e) {
+            el.expert_off[(size_t) e] = sum;
+            if (el.expert_bytes[(size_t) e] > section_bytes - el.offset - sum) {
+                err = "experts.layout: layer " + std::to_string(l) + " runs past the end of experts";
+                return false;
+            }
+            sum += el.expert_bytes[(size_t) e];
+        }
+    }
+    return true;
+}
+
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
     const Json& meta = p.file.meta();
@@ -129,35 +243,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     p.experts_range = p.file.range("experts");
     std::vector<uint8_t> text;
     if (!p.file.read("experts.layout", text, err)) return false;
-    {
-        std::istringstream in(std::string(text.begin(), text.end()));
-        std::string line;
-        p.experts.assign((size_t) g.n_layers, ExpertLayer{});
-        int seen = 0, version = 0;
-        while (std::getline(in, line)) {
-            if (line.rfind("# experts v", 0) == 0) version = std::atoi(line.c_str() + 11);
-            if (line.empty() || line[0] == '#') continue;
-            std::istringstream ls(line);
-            long long l, gu, d, up = -1;
-            unsigned long long off, by;
-            if (!(ls >> l >> gu >> d >> off >> by) || l < g.n_dense || l >= g.n_layers || by == 0 ||
-                p.experts[(size_t) l].present || (version >= 7 && !(ls >> up))) {
-                err = "experts.layout: bad line '" + line + "'";
-                return false;
-            }
-            if (version >= 7 && up != gu) {   // v7: the up rows' type; this model's kernels take one gate/up type
-                err = "experts.layout: layer " + std::to_string(l) + "'s gate and up differ in type";
-                return false;
-            }
-            p.experts[(size_t) l] = {true, (int) gu, (int) d, off, by};
-            ++seen;
-        }
-        if (seen != g.n_layers - g.n_dense) {
-            err = "experts.layout lists " + std::to_string(seen) + " layers, the model has " +
-                  std::to_string(g.n_layers - g.n_dense) + " with experts";
-            return false;
-        }
-    }
+    if (!parse_experts_layout(std::string(text.begin(), text.end()), g, p.experts_range.bytes, p.experts, err))
+        return false;
 
     if (const Json* ej = meta.get("engram"); ej && ej->is_object()) {
         EngramInfo& e = p.engram;

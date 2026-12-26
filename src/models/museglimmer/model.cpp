@@ -275,21 +275,7 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
             err = "out of device memory loading " + name;
             return false;
         }
-        core::LoadItem it;
-        it.file = file;
-        it.off = t->offset;
-        it.bytes = t->bytes;
-        it.dev = p;
-        it.device = load_dev_;
-        reads.add(it);
-        stq.blob = static_cast<const uint8_t*>(p);
-        stq.rows = rows;
-        stq.K = K;
-        stq.rate_n = rate_n;
-        stq.window = basalt::kernels::cpu::stq_pair_window(t->type);
-        stq.bytes = t->bytes;
-        weight_bytes_ += t->bytes;
-        return true;
+        return proj_mat_into_dev(name, rows, K, reads, file, p, t->bytes, nv, stq, err);
     }
     return mat(name, rows, K, reads, file, nv, err);
 }
@@ -301,6 +287,13 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     p.has_stq = has_stq;
     p.mx8 = mx8;
     return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split) + 256 * kMiB;
+}
+
+bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram) {
+    // Both placements keep the table's FP32 scale on the card.
+    constexpr uint64_t scale = core::cuda_malloc_bytes(sizeof(float));
+    if (free_vram < one_conv || free_vram - one_conv < scale) return false;
+    return core::cuda_malloc_bytes(table_bytes) > free_vram - one_conv - scale;
 }
 
 bool MuseGlimmerModel::mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
@@ -362,6 +355,29 @@ bool MuseGlimmerModel::mat_into_dev(const std::string& name, int64_t rows, int64
     return m.scale != nullptr;
 }
 
+bool MuseGlimmerModel::proj_mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
+                                         void* dev_dst, uint64_t dst_cap, Mat& nv, StqMat& stq, std::string& err) {
+    const TensorRef* t = pack_.find(name + ".weight");
+    int rate_n = 0;
+    if (t && stq_pair_type(t->type, rate_n)) {
+        if (t->section != "stq" || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
+            t->bytes != stq_pair_blob_bytes(rows, K, rate_n) || t->bytes > dst_cap) {
+            err = name + ".weight: malformed STQ_PAIR1 tensor";
+            return false;
+        }
+        core::LoadItem it;
+        it.file = file, it.off = t->offset, it.bytes = t->bytes, it.dev = dev_dst, it.device = load_dev_;
+        reads.add(it);
+        stq.blob = static_cast<const uint8_t*>(dev_dst);
+        stq.rows = rows, stq.K = K, stq.rate_n = rate_n;
+        stq.window = basalt::kernels::cpu::stq_pair_window(t->type), stq.bytes = t->bytes;
+        weight_bytes_ += t->bytes;
+        return true;
+    }
+    if (!t || t->bytes > dst_cap) { err = name + ".weight: slab capacity mismatch"; return false; }
+    return mat_into_dev(name, rows, K, reads, file, dev_dst, nv, err);
+}
+
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
     std::string err;
@@ -412,7 +428,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
     // Keep token_embd in mapped pinned host RAM on single-card loads whose weights + workspace + one conversation exceed free VRAM.
-    bool map_embd_host = false;
+    bool map_embd_host = false, defer_embd = false;
+    std::optional<uint64_t> host_pinnable;
     if (!cut_.split() && !pack_.mx8) {
         size_t free_b0 = 0, total_b0 = 0;
         const cudaError_t mem_err = basalt::core::gpu_mem_info(&free_b0, &total_b0);
@@ -421,29 +438,35 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             basalt::log::warn("basalt museglimmer", "could not query free VRAM before placement (%s); keeping token_embd on device",
                               cudaGetErrorString(mem_err));
         }
-        const std::optional<uint64_t> host_pinnable = basalt::platform::known_pinnable_memory();
+        host_pinnable = platform::known_pinnable_memory();
         const SingleCardPlacement pl =
             kv_auto ? plan_auto_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense)
                     : plan_single_card_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense);
         map_embd_host = pl.map_embd_host;
+        // With device KV, leave a resident input table until the other allocations reveal the actual remaining VRAM.
+        defer_embd = !req.kv_host_vmm && mem_err == cudaSuccess && !map_embd_host;
     }
 
+    // Keep the input first in the file reads even when its allocation comes last.
+    core::LoadPlan card_reads;
+    core::LoadPlan& head_reads = defer_embd ? card_reads : reads;
+    const int head_file = head_reads.file_fd(fd_);
+    const auto load_embd = [&](bool host) {
+        return host ? mat_host_mapped("token_embd", Vr, E, reads, file, embd_, err)
+                    : mat("token_embd", Vr, E, reads, file, embd_, err);
+    };
     if (pack_.mx8) {
         if (!mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err))
             return fail(err);
     } else {
-        if (map_embd_host) {
-            if (!mat_host_mapped("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
-        } else {
-            if (!mat("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
-        }
-        if (!mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+        if (!defer_embd && !load_embd(map_embd_host)) return fail(err);
+        if (!mat("output", Vr, E, head_reads, head_file, head_, err)) return fail(err);
     }
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
     load_dev_ = device_;
-    if (req.draft && g.draft.layers > 0 && !load_drafter(reads, file, err)) return fail(err);
+    if (req.draft && g.draft.layers > 0 && !load_drafter(head_reads, head_file, err)) return fail(err);
     // the window layers' rotary tables for the longest context the model takes (a global layer rotates nothing), on
     // every card
     {
@@ -516,7 +539,6 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     const size_t dev_mark = dev_.size();
     const uint64_t weight_mark = weight_bytes_;
-    const LayerSlab slab = make_layer_slab(g);
     auto place_layers = [&](core::LoadPlan& layer_reads) -> bool {
         const int layer_file = layer_reads.file_fd(fd_);
         layers_.assign((size_t) g.n_layers, LayerWeights{});
@@ -529,23 +551,27 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             load_dev_ = device_of(card_of(l));
             w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
             const uint64_t before = weight_bytes_;
+            LayerSlab slab;
             if (pack_.mx8) {
                 if (!mx8_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, err) ||
                     !mx8_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, err) ||
                     !mx8_mat(b + "ffn_gate_up", 2 * (int64_t) g.n_ff, E, layer_reads, layer_file, w.gate_up, err) ||
                     !mx8_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.down, err))
                     return false;
-            } else if (layer_nvfp4_packable(pack_, l)) {
+            } else if (make_layer_slab(pack_, l, slab)) {
                 uint8_t* dbase = static_cast<uint8_t*>(device_buf(slab.slab_bytes));
                 if (!dbase) {
                     err = "out of device memory loading layer " + std::to_string(l);
                     return false;
                 }
-                if (!mat_into_dev(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, dbase + slab.off_qgkv, w.qgkv, err) ||
-                    !mat_into_dev(b + "attn_output", E, qd, layer_reads, layer_file, dbase + slab.off_o, w.o, err) ||
-                    !mat_into_dev(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, dbase + slab.off_gate, w.gate, err) ||
-                    !mat_into_dev(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, dbase + slab.off_up, w.up, err) ||
-                    !mat_into_dev(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, dbase + slab.off_down, w.down, err))
+                auto into = [&](const char* k, int64_t r, int64_t c, uint64_t off, uint64_t end, Mat& m, StqMat& s) {
+                    return proj_mat_into_dev(b + k, r, c, layer_reads, layer_file, dbase + off, end - off, m, s, err);
+                };
+                if (!into("attn_qgkv", 2 * qd + 2 * kd, E, slab.off_qgkv, slab.off_o, w.qgkv, w.stq_qgkv) ||
+                    !into("attn_output", E, qd, slab.off_o, slab.off_gate, w.o, w.stq_o) ||
+                    !into("ffn_gate", g.n_ff, E, slab.off_gate, slab.off_up, w.gate, w.stq_gate) ||
+                    !into("ffn_up", g.n_ff, E, slab.off_up, slab.off_down, w.up, w.stq_up) ||
+                    !into("ffn_down", E, g.n_ff, slab.off_down, slab.slab_bytes, w.down, w.stq_down))
                     return false;
             } else if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, w.stq_qgkv, err) ||
                 !proj_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, w.stq_o, err) ||
@@ -618,14 +644,15 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                               model::cut_layers(split_placement(), (size_t) miss.card, g.n_layers).c_str());
         }
     }
-    core::LoadPlan layer_reads;
-    if (!place_layers(layer_reads)) return fail(err);
-    reads.append(layer_reads);
+    if (!place_layers(card_reads)) return fail(err);
     size_t free_b = 0, total_b = 0;
-    if (const cudaError_t mem_err = basalt::core::gpu_mem_info(&free_b, &total_b); mem_err != cudaSuccess) {
+    const auto measure = [&]() -> model::Result {
+        const cudaError_t mem_err = basalt::core::gpu_mem_info(&free_b, &total_b);
+        if (mem_err == cudaSuccess) return {};
         (void) cudaGetLastError();
         return fail(std::string("cannot query free VRAM: ") + cudaGetErrorString(mem_err));
-    }
+    };
+    if (auto r = measure(); !r.ok()) return r;
     program::log_vram_reserve("basalt museglimmer", reserve);
     const uint64_t spare = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
@@ -672,6 +699,17 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
     }
     const uint64_t one_conv = one_conv_with(alloc_slots);
+    if (defer_embd) {
+        const TensorRef* t = pack_.find("token_embd.weight");
+        if (t && embedding_spill_fits(t->bytes, one_conv, free_b)) {
+            // A failed refresh cannot lift a known pin limit. If both readings failed, let the driver decide.
+            if (const auto pins = platform::known_pinnable_memory()) host_pinnable = pins;
+            map_embd_host = !host_pinnable || *host_pinnable >= t->bytes;
+        }
+        if (!load_embd(map_embd_host)) return fail(err);
+        if (auto r = measure(); !r.ok()) return r;
+    }
+    reads.append(card_reads);
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) + " MiB available; lower --max-context")};

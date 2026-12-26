@@ -22,6 +22,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     mirrored_ = std::min<int64_t>(mirrored_, r.pos);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
+    if (ds_) ds_->rewind(r.pos);   // even an interrupted read supersedes the last offer
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
@@ -171,6 +172,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     mirrored_ = std::min<int64_t>(mirrored_, pos);
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in
+    draft_reset(pos + n_rows);   // pictures have no draft projection, even when replacing text
     std::string err;
     const int E = g_.n_embd;
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt

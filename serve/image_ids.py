@@ -10,15 +10,44 @@ from collections import OrderedDict
 from serve.frontend import IMAGE_PARTS, _image_source
 
 
-def image_parts(req):
-    """Image content parts in message order, including Anthropic tool-result content."""
+def _response_images(req):
+    """Only the content slots read by the Responses API, never tool arguments or arbitrary JSON."""
+    def images(content):
+        for part in content if isinstance(content, list) else [content]:
+            if isinstance(part, dict) and part.get("type") in ("input_image", "image_url"):
+                yield part
+
+    if isinstance(req.get("instructions"), list):
+        yield from images(req["instructions"])
+    items = req.get("input")
+    if not isinstance(items, list):
+        return
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type") or ("message" if "role" in item else None)
+        if kind == "message" and isinstance(item.get("content"), list):
+            yield from images(item["content"])
+        elif kind in ("function_call_output", "custom_tool_call_output"):
+            yield from images(item.get("output"))
+
+
+def _contents(req, responses):
+    if responses:
+        yield from _response_images(req)
+        return
     messages = req.get("messages")
     if not isinstance(messages, list):
         return
     for message in messages:
-        if not isinstance(message, dict):
-            continue
-        pending = [message.get("content")]
+        if isinstance(message, dict):
+            yield message.get("content")
+
+
+def image_parts(req, responses=False):
+    """Apply one image-part traversal to the content slots selected by each route."""
+    for content in _contents(req, responses):
+        pending = [content]
         while pending:
             part = pending.pop()
             if isinstance(part, list):
@@ -73,14 +102,14 @@ class ImageIds:
         return data
 
     @staticmethod
-    def requested(req):
-        return any("uuid" in part for part in image_parts(req))
+    def requested(req, *, responses=False):
+        return any("uuid" in part for part in image_parts(req, responses))
 
-    def request(self, req, scope, vision, allowed):
+    def request(self, req, scope, vision, allowed, *, responses=False):
         """Resolve OpenAI/Anthropic image content before the model's dialect normalizes it."""
         result = copy.deepcopy(req)
         resolved_bytes = 0
-        for index, part in enumerate(image_parts(result)):
+        for index, part in enumerate(image_parts(result, responses)):
             if "uuid" not in part:
                 continue
             if vision is None:

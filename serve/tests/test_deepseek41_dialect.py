@@ -322,11 +322,11 @@ class Parse(unittest.TestCase):
         p.feed("hmm</think>")
         self.assertEqual(p.state, "content")
 
-    def test_cut_off_call_is_closed_without_a_tool_call(self):
+    def test_cut_off_call_stays_open_without_a_tool_call(self):
         reasoning, content, calls, streamed = parse(CALLS + '<｜DSML｜ invoke name="f">\n'
                                                     '<｜DSML｜ parameter name="s" string="true">abc', False)
         self.assertEqual((reasoning, content, calls), ("", "", []))
-        self.assertEqual(streamed, ['{"s":"abc"}'])
+        self.assertEqual(streamed, ['{"s":"abc'])
 
     def test_unfinished_block_header_is_text(self):
         _, content, calls, _ = parse("hello <｜DSML｜ ca", False)

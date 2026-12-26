@@ -520,6 +520,12 @@ target_link_libraries(resume_yield_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(resume_yield_test)
 basalt_cpu_test(NAME resume_yield_test COMMAND resume_yield_test)
 set_tests_properties(resume_yield_test PROPERTIES TIMEOUT 60)
+add_executable(sfx_sync_task_test tests/program/sfx_sync_task_test.cpp)
+target_include_directories(sfx_sync_task_test PRIVATE src/program/serve)
+target_link_libraries(sfx_sync_task_test PRIVATE Threads::Threads warnings)
+basalt_embed_manifest(sfx_sync_task_test)
+basalt_cpu_test(NAME sfx_sync_task_test COMMAND sfx_sync_task_test)
+set_tests_properties(sfx_sync_task_test PROPERTIES TIMEOUT 60)
 set_tests_properties(protocol_lines_test PROPERTIES TIMEOUT 60)
 add_executable(auto_plan_test tests/program/auto_plan_test.cpp)
 target_link_libraries(auto_plan_test PRIVATE engine_session warnings)
@@ -660,6 +666,10 @@ target_include_directories(kv_arena_cow_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(kv_arena_cow_test PRIVATE core ${_gpu_runtime_target})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
    (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
+    # --wrap does not reach a call between two LTO objects. elastic_array.cpp makes every call the test fails, so the
+    # test compiles it itself, without LTO.
+    target_sources(kv_arena_cow_test PRIVATE src/core/elastic_array.cpp)
+    target_compile_options(kv_arena_cow_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-lto>)
     target_compile_definitions(kv_arena_cow_test PRIVATE BASALT_TEST_VMM_FAULTS=1)
     target_link_options(kv_arena_cow_test PRIVATE
         "-Wl,--wrap=_ZN6basalt4core3vmm8map_onlyEPhmy"
