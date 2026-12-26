@@ -2,7 +2,9 @@
 /* The Models view: every model the docs list, with the packs found on this machine and the ones the config loads, from
    /api/model-catalog. A model with no pack here can be downloaded: the page asks /api/model-catalog/download, polls
    /api/model-catalog/downloads for the progress, pauses through /api/model-catalog/download/pause and resumes or
-   cancels through /api/model-catalog/download/resume|cancel. It registers
+   cancels through /api/model-catalog/download/resume|cancel. A pack on disk joins the --config file through
+   /api/model-catalog/config (the next start loads it) and is deleted through /api/model-catalog/delete once the
+   console's dialog is confirmed. It registers
    with shell.js like the other views: start() fetches and polls while the page is shown, stop() ends the polls, and
    state() takes the top bar's stream to mark the packs that are loaded. */
 (globalThis.BTViews ??= {}).models = (() => {
@@ -27,6 +29,9 @@ const ICON = {
   downloaded: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.2 8.2l2 2 3.6-4.2"/></svg>`,
   notDownloaded: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7.5M5 7.2 8 10.2l3-3M3 13.5h10"/></svg>`,
   loaded: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8.8 1.8 3.6 8.8h3.4l-.8 5.4 5.2-7h-3.4z"/></svg>`,
+  configured: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 5.3L10.5 2.9L13.5 2.9L13.7 5.3L15.6 6.1L17.3 4.5L19.5 6.7L17.9 8.4L18.7 10.3L21.1 10.5L21.1 13.5L18.7 13.7L17.9 15.6L19.5 17.3L17.3 19.5L15.6 17.9L13.7 18.7L13.5 21.1L10.5 21.1L10.3 18.7L8.4 17.9L6.7 19.5L4.5 17.3L6.1 15.6L5.3 13.7L2.9 13.5L2.9 10.5L5.3 10.3L6.1 8.4L4.5 6.7L6.7 4.5L8.4 6.1z"/><circle cx="12" cy="12" r="2.9"/></svg>`,
+  delete: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.7h10M6.2 4.7V3h3.6v1.7M4.5 4.7l.6 8.3h5.8l.6-8.3M6.8 7.3v3.8M9.2 7.3v3.8"/></svg>`,
+  restart: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.6 13.4a7.8 7.8 0 1 1-1.9-6.7L20 9M20 4.2V9h-4.8"/></svg>`,
   download: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7.5M5 7.2 8 10.2l3-3M3 13.5h10"/></svg>`,
   unload: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 10.2V2.7M5 5.5 8 2.5l3 3M3 13.5h10"/></svg>`,
   spinner: `<svg class="ic spin" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2a5.8 5.8 0 1 0 5.8 5.8"/></svg>`,
@@ -38,6 +43,7 @@ const ICON = {
 let active = false, catalog = null, error = "", timer = null, loaded = new Set(), expanded = new Set();
 let downloads = {}, pending = new Set(), progressTimer = null;
 let servePend = new Set(), serveErr = {};
+let configing = new Set(), deleting = new Set(), packErr = {};
 let catDir = "", catCustom = false, dirEditing = false, dirBusy = false, dirError = "", dirSaved = 0, dirInput = "";
 
 const gib = n => typeof n === "number" ? BTI18N.t('models.gib', { n: n >= 10737418240 ? (n / 1073741824).toFixed(1) : (n / 1073741824).toFixed(2) }) : "";
@@ -64,26 +70,54 @@ function serveButton(pack) {
   return `<button type="button" class="btn sm" data-act="${act}" data-serve="${esc(alias)}">${act === "unload" ? ICON.unload : ICON.download}<span>${esc(BTI18N.t(act === "unload" ? 'ui.unload' : 'ui.load'))}</span></button>`;
 }
 
-function serveCell(pack) {
-  const btn = serveButton(pack);
-  return btn ? `<span class="mserve">${btn}</span>` : "";
+/* a pack's configured state: the blue gear of a pack the config names, the grey one of a pack only on disk */
+function configBadge(pack) {
+  const key = pack.registered ? 'models.config' : 'models.onDisk';
+  return `<span class="mstate sm${pack.registered ? " cfg" : ""}" role="img" aria-label="${esc(BTI18N.t(key))}" title="${esc(BTI18N.t(key))}">${ICON.configured}</span>`;
+}
+
+function liveBadge(pack) {
+  return pack && pack.serve && pack.serve.loaded
+    ? `<span class="mstate hot" role="img" aria-label="${esc(BTI18N.t('ui.loaded'))}" title="${esc(BTI18N.t('ui.loaded'))}">${ICON.loaded}</span>` : "";
+}
+
+function configButton(pack) {
+  const label = `<span>${esc(BTI18N.t('models.configAdd'))}</span>`;
+  if (configing.has(pack.file)) return `<button type="button" class="btn q sm" disabled>${ICON.spinner}${label}</button>`;
+  return `<button type="button" class="btn sm" data-act="config" data-file="${esc(pack.file)}">${ICON.configured}${label}</button>`;
+}
+
+function deleteButton(pack) {
+  const label = esc(BTI18N.t('models.delete'));
+  const busy = deleting.has(pack.file);
+  return `<button type="button" class="btn q sm mdel" data-act="delete" data-file="${esc(pack.file)}" aria-label="${label}" title="${label}"${busy ? " disabled" : ""}>${busy ? ICON.spinner : ICON.delete}</button>`;
+}
+
+/* a pack's row: its configured state, what can be done with it — load or unload where the config names it, else add
+   it to the config or delete it — and its file. A pack the config names but the server does not serve yet waits for a
+   restart, which the row says. */
+function packRow(pack, live) {
+  const acts = [live, serveButton(pack)];
+  if (!pack.registered && pack.size != null) acts.push(configButton(pack), deleteButton(pack));
+  const buttons = acts.filter(Boolean).join("");
+  const why = packErr[pack.file];
+  const restart = pack.registered && pack.size != null && !pack.serve
+    ? `<p class="mnote">${ICON.restart}<span>${esc(BTI18N.t('models.restartToLoad'))}</span></p>` : "";
+  return `<div class="mpack">
+      <span class="mfile">${esc(pack.alias || pack.file)}</span>
+      ${configBadge(pack)}
+      ${buttons ? `<span class="mserve">${buttons}</span>` : ""}
+      <span class="mmeta">${esc(pack.file)}${pack.size != null ? ` · ${esc(gib(pack.size))}` : ""}</span>
+      ${restart}
+      ${why ? `<p class="mfail">${ICON.warn}<span>${esc(BTI18N.t('models.packFailed', { why }))}</span></p>` : ""}
+    </div>`;
 }
 
 /* the packs no documented model claims: the config's own entries, listed under the cards */
 function localSection() {
   const local = (catalog && catalog.local) || [];
   if (!local.length) return "";
-  const rows = local.map(pack => {
-    const btn = serveButton(pack);
-    const live = pack.serve && pack.serve.loaded
-      ? `<span class="mstate hot" role="img" aria-label="${esc(BTI18N.t('ui.loaded'))}" title="${esc(BTI18N.t('ui.loaded'))}">${ICON.loaded}</span>` : "";
-    return `<div class="mpack">
-      <span class="mfile">${esc(pack.alias || pack.file)}</span>
-      <span class="mtag${pack.registered ? "" : " dim"}">${esc(BTI18N.t(pack.registered ? 'models.config' : 'models.onDisk'))}</span>
-      ${btn ? `<span class="mserve">${live}${btn}</span>` : ""}
-      <span class="mmeta">${esc(pack.file)}${pack.size != null ? ` · ${esc(gib(pack.size))}` : ""}</span>
-    </div>`;
-  }).join("");
+  const rows = local.map(pack => packRow(pack, liveBadge(pack))).join("");
   return `<section class="mlocal" aria-label="${esc(BTI18N.t('models.localTitle'))}">
     <h2 class="mlocal-title">${esc(BTI18N.t('models.localTitle'))} <span class="mlocal-count">${int(local.length)}</span></h2>
     <p class="mlocal-hint">${esc(BTI18N.t('models.localHint'))}</p>
@@ -139,6 +173,8 @@ function card(model) {
     : `<span class="mstate" role="img" aria-label="${esc(BTI18N.t('models.badgeNotDownloaded'))}" title="${esc(BTI18N.t('models.badgeNotDownloaded'))}">${ICON.notDownloaded}</span>`;
   const isLive = packs.some(p => loaded.has(p.alias));
   const live = isLive ? `<span class="mstate hot" role="img" aria-label="${esc(BTI18N.t('ui.loaded'))}" title="${esc(BTI18N.t('ui.loaded'))}">${ICON.loaded}</span>` : "";
+  const configured = model.configured
+    ? `<span class="mstate cfg" role="img" aria-label="${esc(BTI18N.t('models.config'))}" title="${esc(BTI18N.t('models.config'))}">${ICON.configured}</span>` : "";
   const subParts = [kind, context, model.drafter].filter(Boolean).map(v => `<span>${esc(v)}</span>`);
   const inputIcons = (model.input || []).filter(i => INPUT_ICON[i]);
   if (inputIcons.length) subParts.push(`<span class="minputs">${inputIcons.map(i =>
@@ -152,15 +188,10 @@ function card(model) {
   if (model.pack) spec.push([BTI18N.t('models.fPack'),
     `<a href="${esc(model.pack)}" target="_blank" rel="noopener">${esc(BTI18N.t('models.repo'))}</a>`]);
   const specHtml = spec.map(([k, v]) => `<div class="mcell"><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("");
-  const rows = packs.map(p => `<div class="mpack">
-      <span class="mfile">${esc(p.alias || p.file)}</span>
-      <span class="mtag${p.registered ? "" : " dim"}">${esc(BTI18N.t(p.registered ? 'models.config' : 'models.onDisk'))}</span>
-      ${serveCell(p)}
-      <span class="mmeta">${esc(p.file)}${p.size != null ? ` · ${esc(gib(p.size))}` : ""}</span>
-    </div>`).join("");
+  const rows = packs.map(p => packRow(p, "")).join("");
   const why = packs.map(p => p.alias && serveErr[p.alias]).find(Boolean);
   return `<details class="mcard" role="listitem"${isLive ? ' data-live="1"' : ""} data-model="${esc(model.id)}"${expanded.has(model.id) ? " open" : ""}>
-    <summary class="mhead"><h2>${esc(model.name || model.id)}</h2><div class="msub">${sub}</div><div class="mflags">${badge}${live}</div></summary>
+    <summary class="mhead"><h2>${esc(model.name || model.id)}</h2><div class="msub">${sub}</div><div class="mflags">${badge}${configured}${live}</div></summary>
     <div class="mcard-body">
       <dl class="mspec">${specHtml}</dl>
       <div class="mbody">${rows || `<p class="mempty">${esc(BTI18N.t('models.noPack'))}</p>`}</div>
@@ -340,6 +371,54 @@ async function requestServe(act, alias) {
   if (ok) refresh(); else draw();
 }
 
+/* a pack on disk joins the --config file: the server loads it at its next start, so the row says the restart waits */
+async function requestConfig(file) {
+  if (!file || configing.has(file)) return;
+  configing.add(file);
+  delete packErr[file];
+  draw();
+  try {
+    const r = await fetch("api/model-catalog/config", { method: "POST", cache: "no-store",
+      headers: Object.assign({ "Content-Type": "application/json" }, headers()),
+      body: JSON.stringify({ file }) });
+    const body = await r.json().catch(() => ({}));
+    if (r.status === 401) { BTLock.show(!!apiKey()); throw new Error(BTI18N.t('models.needKey')); }
+    if (!r.ok) throw new Error((body.error && body.error.message) || `HTTP ${r.status}`);
+    BTLock.hide();
+    catalog = body; error = "";
+  } catch (e) {
+    packErr[file] = e.message || String(e);
+  }
+  configing.delete(file);
+  draw();
+}
+
+/* deleting a pack on disk asks first, in the console's own dialog */
+async function requestDelete(file) {
+  if (!file || deleting.has(file)) return;
+  const box = BTViews.console;
+  const yes = box && box.confirm
+    ? await box.confirm({ title: "models.deleteAsk", yes: "models.delete", no: "models.cancel" }) : false;
+  if (!yes) return;
+  deleting.add(file);
+  delete packErr[file];
+  draw();
+  try {
+    const r = await fetch("api/model-catalog/delete", { method: "POST", cache: "no-store",
+      headers: Object.assign({ "Content-Type": "application/json" }, headers()),
+      body: JSON.stringify({ file }) });
+    const body = await r.json().catch(() => ({}));
+    if (r.status === 401) { BTLock.show(!!apiKey()); throw new Error(BTI18N.t('models.needKey')); }
+    if (!r.ok) throw new Error((body.error && body.error.message) || `HTTP ${r.status}`);
+    BTLock.hide();
+    catalog = body; error = "";
+  } catch (e) {
+    packErr[file] = e.message || String(e);
+  }
+  deleting.delete(file);
+  draw();
+}
+
 async function send(path, id) {
   const r = await fetch(path, { method: "POST", cache: "no-store",
     headers: Object.assign({ "Content-Type": "application/json" }, headers()),
@@ -378,6 +457,8 @@ function onAction(ev) {
   if (!btn) return;
   const id = btn.getAttribute("data-model"), act = btn.getAttribute("data-act");
   if (act === "load" || act === "unload") return requestServe(act, btn.getAttribute("data-serve"));
+  if (act === "config") return requestConfig(btn.getAttribute("data-file"));
+  if (act === "delete") return requestDelete(btn.getAttribute("data-file"));
   if (!id) return;
   if (act === "download") requestDownload(id);
   else if (act === "cancel") cancelDownload(id);

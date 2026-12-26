@@ -233,6 +233,85 @@ class Api(unittest.TestCase):
         status, _ = self._post("/api/model-catalog/download", {"model": "Alpha-Model"},
                                origin="http://elsewhere.example")
         self.assertEqual(status, 403)
+        for path in ("/api/model-catalog/config", "/api/model-catalog/delete"):
+            status, _ = self._post(path, {"file": "x.basalt"}, origin="")
+            self.assertEqual(status, 403, path)
+
+    def test_the_config_route_adds_a_pack_on_disk_to_the_config_file(self):
+        from serve.config_edit import ConfigEditor
+        shared = self.httpd.router.shared
+        keep, pack = Path(self.tmp.name) / "Keep-Me.basalt", Path(self.tmp.name) / "Added-Pack.basalt"
+        keep.write_bytes(b"k" * 10)
+        pack.write_bytes(b"x" * 10)
+        config = Path(self.tmp.name) / "basalt_config.json"
+        config.write_text(json.dumps({"version": 2, "models": [{"model": str(keep), "alias": "keep"}]}) + "\n",
+                          encoding="utf-8")
+        old = (getattr(shared, "config_editor", None), getattr(shared, "config_entries", None),
+               getattr(shared, "config_dir", None))
+        shared.config_editor = ConfigEditor(str(config), ["--mock-engine", "--config", str(config)], None, lambda: [])
+        shared.config_entries = [{"model": str(keep), "alias": "keep"}]
+        shared.config_dir = self.tmp.name
+        try:
+            status, body = self._post("/api/model-catalog/config", {"file": pack.name})
+            self.assertEqual(status, 200, body)
+            saved = json.loads(config.read_text(encoding="utf-8"))["models"]
+            self.assertIn({"model": str(pack), "alias": "Added-Pack"}, saved)
+            row = next(p for p in body["local"] if p["file"] == pack.name)
+            self.assertTrue(row["registered"])
+            self.assertIsNone(row["serve"], "the next start loads it, so nothing is served yet")
+            status, again = self._post("/api/model-catalog/config", {"file": pack.name})
+            self.assertEqual(status, 409, again)
+            self.assertIn("names", again["error"]["message"])
+            status, body = self._post("/api/model-catalog/config", {"file": "No-Such-Pack.basalt"})
+            self.assertEqual(status, 404, body)
+            status, body = self._post("/api/model-catalog/config", {"file": "../Escape.basalt"})
+            self.assertEqual(status, 400, body)
+            self.assertIn("a pack's file name", body["error"]["message"])
+        finally:
+            for name, value in zip(("config_editor", "config_entries", "config_dir"), old):
+                if value is None:
+                    shared.__dict__.pop(name, None)
+                else:
+                    setattr(shared, name, value)
+
+    def test_the_config_route_refuses_a_server_whose_settings_are_not_known(self):
+        status, body = self._post("/api/model-catalog/config", {"file": "Added-Pack.basalt"})
+        self.assertEqual(status, 409, body)
+        self.assertIn("settings are not known", body["error"]["message"])
+
+    def test_the_delete_route_removes_a_pack_on_disk(self):
+        shared = self.httpd.router.shared
+        pack = Path(self.tmp.name) / "Orphan-Delete.basalt"
+        pack.write_bytes(b"x" * 10)
+        old_dir = getattr(shared, "model_dir", None)
+        shared.model_dir = Path(self.tmp.name)
+        try:
+            status, body = self._post("/api/model-catalog/delete", {"file": pack.name})
+            self.assertEqual(status, 200, body)
+            self.assertFalse(pack.exists())
+            self.assertNotIn(pack.name, [p["file"] for p in body["local"]])
+        finally:
+            if old_dir is None:
+                shared.__dict__.pop("model_dir", None)
+            else:
+                shared.model_dir = old_dir
+
+    def test_the_delete_route_refuses_a_pack_the_config_names(self):
+        shared = self.httpd.router.shared
+        pack = Path(self.tmp.name) / "Named-Delete.basalt"
+        pack.write_bytes(b"x" * 10)
+        old = (shared.config_entries, shared.config_dir)
+        shared.config_entries = [{"alias": "Named-Delete", "model": str(pack)}]
+        shared.config_dir = self.tmp.name
+        try:
+            status, body = self._post("/api/model-catalog/delete", {"file": pack.name})
+            self.assertEqual(status, 409, body)
+            self.assertTrue(pack.exists())
+            self.assertIn("the config names", body["error"]["message"])
+        finally:
+            shared.config_entries, shared.config_dir = old
+        status, body = self._post("/api/model-catalog/delete", {"file": "No-Such-Pack.basalt"})
+        self.assertEqual(status, 404, body)
 
     def test_the_folder_route_changes_the_folder_and_scans_it(self):
         folder = Path(self.tmp.name) / "chosen"

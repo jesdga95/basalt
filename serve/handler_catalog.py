@@ -5,6 +5,9 @@ the routes. handler_pages mixes it into page_routes.
 """
 from __future__ import annotations
 
+import copy
+from pathlib import Path
+
 from serve.security import may_save
 
 CATALOG_ROUTES = {
@@ -12,6 +15,8 @@ CATALOG_ROUTES = {
     "/api/model-catalog/download/pause": "a download can be paused",
     "/api/model-catalog/download/resume": "a paused download can be resumed",
     "/api/model-catalog/download/cancel": "a download can be cancelled",
+    "/api/model-catalog/config": "a pack on disk can be added to the config file",
+    "/api/model-catalog/delete": "a pack on disk can be deleted",
     "/api/model-catalog/dir": "the model folder can be changed",
 }
 
@@ -140,6 +145,86 @@ def catalog_routes(router, shared):
                 return self._json(409, {"error": {"message": f"no download for {model_id} is running"}})
             self._json(202, {"status": "cancelling", "model": model_id})
 
+        def _pack_param(self, req) -> str:
+            """The file name of the pack an add-to-config or delete route acts on."""
+            name = req.get("file")
+            if not isinstance(name, str) or not name.strip() or Path(name.strip()).name != name.strip():
+                raise ValueError("file: a pack's file name")
+            return name.strip()
+
+        def _named_entries(self, entries) -> list:
+            """The config's model entries for the pack guards: the file on disk where the server has one, so an edit the
+            console saved since the start counts too."""
+            from serve.config import read_config
+            editor = getattr(shared, "config_editor", None)
+            if editor is not None and editor.path:
+                try:
+                    return read_config(editor.path)["models"]
+                except (OSError, ValueError):
+                    pass
+            return entries or []
+
+        def _catalog_config(self, req) -> None:
+            """POST /api/model-catalog/config {"file": NAME}: add the pack on disk to the --config file as a model entry,
+            aliased by its file name's stem. The file is read at start only, so the next start loads the pack: the page
+            shows it configured from now on."""
+            from serve import model_catalog
+            from serve.config import read_config
+            from serve.config_edit import NEW, Conflict
+            editor = getattr(shared, "config_editor", None)
+            if editor is None:
+                return self._json(409, {"error": {"message": "this server's settings are not known"}})
+            name = self._pack_param(req)
+            entries = getattr(shared, "config_entries", None) or []
+            base = getattr(shared, "config_dir", "") or None
+            path = model_catalog.pack_path(entries, base, getattr(shared, "model_dir", None), name)
+            if path is None:
+                return self._json(404, {"error": {"message": f"no pack {name} is in the folders this page scans"}})
+            if model_catalog.names_pack(self._named_entries(entries), base, path):
+                return self._json(409, {"error": {"message": f"the config names {name} already"}})
+            if router.registering:
+                return self._json(503, {"error": {"message": "the server is still starting: try again in a moment"}})
+            changes = {"model": str(path), "alias": path.stem}
+            try:
+                proposal = editor.propose(NEW, changes, True)
+            except ValueError as e:
+                return self._json(400, {"error": {"message": str(e)}})
+            if "revision" not in proposal:
+                return self._json(409, {"error": {"message": "the config file can't be written here: it is read-only"}})
+            try:
+                done = editor.save(NEW, changes, proposal["revision"])
+            except Conflict as e:
+                return self._json(409, {"error": {"message": str(e)}})
+            except OSError as e:
+                return self._json(500, {"error": {"message": f"the config file can't be written: {e.strerror or e}"}})
+            try:
+                shared.config_entries = copy.deepcopy(read_config(editor.path)["models"])
+            except (OSError, ValueError):
+                pass
+            print(f"[server] {done['file']}: {name} added to the config from the models page, the file before is "
+                  f"{done['backup']} (used at the next start)", flush=True)
+            self._json(200, self._catalog_body())
+
+        def _catalog_delete(self, req) -> None:
+            """POST /api/model-catalog/delete {"file": NAME}: delete a pack on disk. A pack the config names is refused,
+            because the next start would not find it: its config entry goes first."""
+            from serve import model_catalog
+            name = self._pack_param(req)
+            entries = getattr(shared, "config_entries", None) or []
+            base = getattr(shared, "config_dir", "") or None
+            path = model_catalog.pack_path(entries, base, getattr(shared, "model_dir", None), name)
+            if path is None:
+                return self._json(404, {"error": {"message": f"no pack {name} is in the folders this page scans"}})
+            if model_catalog.names_pack(self._named_entries(entries), base, path):
+                return self._json(409, {"error": {"message": f"the config names {name}: remove its entry from the "
+                                                             "config first"}})
+            try:
+                path.unlink()
+            except OSError as e:
+                return self._json(500, {"error": {"message": f"{name} could not be deleted: {e.strerror or e}"}})
+            print(f"[server] {name} deleted from the models page ({path.parent})", flush=True)
+            self._json(200, self._catalog_body())
+
         def _catalog_post(self, path: str, req: dict) -> bool:
             """The models page's POST routes; False when no such route exists. Every one of them writes to disk, so
             they take the config's saving policy: the page's own Origin, and — without an API key — a browser on the
@@ -147,15 +232,17 @@ def catalog_routes(router, shared):
             routes = {"/api/model-catalog/download": self._catalog_download, "/api/model-catalog/dir": self._catalog_dir,
                       "/api/model-catalog/download/cancel": self._catalog_cancel,
                       "/api/model-catalog/download/pause": self._catalog_pause,
-                      "/api/model-catalog/download/resume": self._catalog_resume}
+                      "/api/model-catalog/download/resume": self._catalog_resume,
+                      "/api/model-catalog/config": self._catalog_config,
+                      "/api/model-catalog/delete": self._catalog_delete}
             action = routes.get(path)
             if action is None:
                 return False
             if not may_save(self.client_address, self.headers, shared.api_key, shared.host_names):
-                return self._json(403, {"error": {"message": "the model folder and its downloads can be changed only "
-                                                             "from the server's own page, and without an API key only "
-                                                             "from a browser on the server's own machine or its "
-                                                             "private network"}})
+                return self._json(403, {"error": {"message": "the models page's folder, downloads and packs can be "
+                                                             "changed only from the server's own page, and without an "
+                                                             "API key only from a browser on the server's own machine "
+                                                             "or its private network"}})
             action(req)
             return True
 
