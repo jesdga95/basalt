@@ -112,6 +112,27 @@ void group_case(ImageEncoder& enc, const Geometry& g, int w, int h) {
     check(worst_steps <= 2 && worst_cos >= 0.9999, what);
 }
 
+// pictures and frame pairs of several sizes in one pass of the tower: each one's rows are those it has alone
+void batch_case(ImageEncoder& enc, const Geometry& g) {
+    const Rgb pics[] = {pattern(28, 28), pattern(448, 700), pattern(1008, 56), pattern(924, 924), pattern(252, 644)};
+    const int cell = g.video_cell();
+    const Rgb pairs[] = {pattern(5 * cell, 3 * cell), pattern(4 * cell, 2 * cell), pattern(5 * cell, 3 * cell), pattern(4 * cell, 2 * cell)};
+    std::string err;
+    auto same = [&](const std::vector<ImageEncoder::Frame>& frames, int pool) {
+        std::vector<std::vector<float>> rows;
+        if (!enc.run_batch(frames, pool, rows, err) || rows.size() != frames.size()) return false;
+        for (size_t i = 0; i < frames.size(); ++i) {
+            std::vector<float> alone;
+            if (!enc.run(*frames[i].a, frames[i].b, pool, alone, err) || alone != rows[i]) return false;
+        }
+        return true;
+    };
+    std::vector<ImageEncoder::Frame> stills;
+    for (const Rgb& p : pics) stills.push_back({&p, nullptr});
+    check(same(stills, 1), "five pictures of different sizes in one pass give the rows each has alone " + err);
+    check(same({{&pairs[0], &pairs[2]}, {&pairs[1], &pairs[3]}}, g.video_pool), "two frame pairs in one pass likewise " + err);
+}
+
 void scratch_case(ImageEncoder& enc, const Geometry& g) {
     const Rgb small = pattern(224, 112);
     const Rgb frame = pattern(18 * g.video_cell(), 13 * g.video_cell());
@@ -192,6 +213,7 @@ int main(int argc, char** argv) {
     if (!enc.stage(g, fd, find, err)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
     group_case(enc, g, 224, 112);   // wider than tall
     group_case(enc, g, 112, 336);   // taller than wide
+    batch_case(enc, g);
     enc.release();
     scratch_case(enc, g);
     basalt::platform::close_fd(fd);
