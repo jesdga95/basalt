@@ -5,6 +5,8 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 
 namespace basalt::core {
@@ -89,9 +91,9 @@ bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err) {
     return err.empty();
 }
 
-void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err, bool host_vmm) {
+void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err, bool host_vmm, bool shareable) {
     auto a = std::make_unique<ElasticArray>();
-    if (!a->open(per_cell * (uint64_t) cells, err, 1, false, host_vmm)) return nullptr;
+    if (!a->open(per_cell * (uint64_t) cells, err, 1, shareable, host_vmm)) return nullptr;
     void* p = a->data();
     arrays_.push_back(std::move(a));
     cell_.push_back(per_cell);
@@ -100,7 +102,7 @@ void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err, bool hos
 }
 
 int64_t PooledKv::add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err,
-                            bool host_vmm) {
+                            bool host_vmm, bool shareable) {
     std::vector<uint64_t> off;
     uint64_t pos = 0;
     for (const uint64_t c : per_cell) {
@@ -109,7 +111,7 @@ int64_t PooledKv::add_cells(const std::vector<uint64_t>& per_cell, int64_t cells
     }
     at.clear();
     if (pos == 0) return 0;
-    uint8_t* base = static_cast<uint8_t*>(add(pos, cells, err, host_vmm));
+    uint8_t* base = static_cast<uint8_t*>(add(pos, cells, err, host_vmm, shareable));
     if (!base) return 0;
     if (stride_ == 0) stride_ = (int64_t) pos;
     for (const uint64_t o : off) at.push_back(base + o);
@@ -129,16 +131,49 @@ void* PooledKv::add_fixed(uint64_t bytes, std::string& err) {
 namespace {
 // the bytes array i of a session backing `positions` positions maps
 uint64_t want_bytes(uint64_t per_cell, uint64_t fixed, int64_t positions, uint64_t capacity) {
-    return positions <= 0 ? 0 : per_cell > 0 ? std::min<uint64_t>((uint64_t) positions * per_cell, capacity) : fixed;
+    return positions <= 0 ? 0 : per_cell > 0 ? pooled_kv_span_bytes(per_cell, positions, capacity) : fixed;
 }
 }  // namespace
+
+void PooledKv::release_all_locked(SharedKvPool& shared) {
+    uint64_t freed = unmapped_held_;
+    unmapped_held_ = 0;
+    for (auto& a : arrays_) {
+        uint64_t af = 0;
+        a->release_mappings(&af);
+        if (!a->host_vmm()) freed += af;
+    }
+    if (freed > 0) shared.pool.give(freed);
+    backed_ = 0;
+}
+
+void PooledKv::recompute_backed_locked() {
+    if (backed_ <= 0) {
+        backed_ = 0;
+        return;
+    }
+    int64_t limit = backed_;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (!arrays_[i]->usable()) {
+            limit = 0;
+            break;
+        }
+        if (cell_[i] > 0) {
+            limit = std::min<int64_t>(limit, (int64_t) (arrays_[i]->backed() / cell_[i]));
+        } else if (arrays_[i]->backed() < fixed_[i]) {
+            limit = 0;
+            break;
+        }
+    }
+    backed_ = std::max<int64_t>(0, limit);
+}
 
 bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free) {
     refused = false;
     if (arrays_.empty() || positions <= backed_) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
-    uint64_t grow = backed_ == 0 ? unmapped_ : 0;
-    const uint64_t extra = grow;
+    const uint64_t extra = unmapped_held_ == 0 && positions > 0 ? unmapped_ : 0;
+    uint64_t grow = extra;
     for (size_t i = 0; i < arrays_.size(); ++i)
         if (!arrays_[i]->host_vmm())
             grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
@@ -148,47 +183,274 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
               std::to_string(shared.pool.free() >> 20) + " MiB free, " + std::to_string(grow >> 20) + " MiB needed)";
         return false;
     }
-    uint64_t got = 0;
+    std::vector<uint64_t> prev_backed(arrays_.size(), 0);
+    for (size_t i = 0; i < arrays_.size(); ++i) prev_backed[i] = arrays_[i]->backed();
+    uint64_t got = 0, fail_freed = 0;
     bool ok = true;
     size_t done = 0;   // the caches this call grew whole
     for (; done < arrays_.size(); ++done) {
-        const uint64_t before = arrays_[done]->backed();
-        ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free, err, stream, &shared.reservoir);
-        if (!arrays_[done]->host_vmm()) got += arrays_[done]->backed() - before;
+        const uint64_t before = prev_backed[done];
+        uint64_t rel = 0;
+        ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free,
+                                   err, stream, &shared.reservoir, &rel);
+        if (!arrays_[done]->host_vmm()) {
+            const uint64_t after = arrays_[done]->backed();
+            if (after >= before) got += after - before;
+            fail_freed += rel;
+        }
         if (!ok) break;
     }
-    if (got + extra < grow) shared.pool.give(grow - got - extra);
+    pooled_kv_cow_pool_reconcile(shared.pool, grow, got + extra, fail_freed);
     if (!ok) {
-        // the caches this call grew give their new pages back, so every cache backs `backed_` positions again (a failed
-        // first back keeps nothing a trim would not reach)
+        // the caches this call grew give their new pages back, so every cache returns to its pre-call backing
         uint64_t undone = 0;
         for (size_t i = 0; i < done; ++i) {
-            const uint64_t had = arrays_[i]->backed();
-            arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity()), &shared.reservoir);
-            if (!arrays_[i]->host_vmm()) undone += had - arrays_[i]->backed();
+            if (arrays_[i]->backed() <= prev_backed[i]) continue;
+            uint64_t af = 0;
+            arrays_[i]->trim(prev_backed[i], &shared.reservoir, &af);
+            if (!arrays_[i]->host_vmm()) undone += af;
         }
-        shared.pool.give(undone);
-        if (backed_ == 0) shared.pool.give(extra);
+        shared.pool.give(undone + extra);
+        recompute_backed_locked();
         refused = true;
         err = "the KV cells could not be mapped (" + err + ")";
         return false;
     }
+    unmapped_held_ += extra;
     backed_ = positions;
     return true;
 }
 
 void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
-    if (arrays_.empty() || positions >= backed_) return;
+    if (arrays_.empty()) return;
     if (positions < 0) positions = 0;
     const std::lock_guard<std::mutex> lk(shared.mu);
+    if (positions >= backed_ && (positions > 0 || unmapped_held_ == 0)) {
+        bool any_past = false;
+        for (size_t i = 0; i < arrays_.size(); ++i)
+            if (arrays_[i]->backed() > want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity())) {
+                any_past = true;
+                break;
+            }
+        if (!any_past) return;
+    }
     uint64_t freed = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
-        const uint64_t before = arrays_[i]->backed();
-        arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), &shared.reservoir);
-        if (!arrays_[i]->host_vmm()) freed += before - arrays_[i]->backed();
+        uint64_t af = 0;
+        arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), &shared.reservoir, &af);
+        if (!arrays_[i]->host_vmm()) freed += af;
     }
-    shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
-    backed_ = positions;
+    if (positions == 0) {
+        freed += unmapped_held_;
+        unmapped_held_ = 0;
+    }
+    if (freed > 0) shared.pool.give(freed);
+    backed_ = std::min(backed_, positions);
+}
+
+uint64_t PooledKv::share_prefix_from(PooledKv& src, int64_t positions, SharedKvPool& shared, std::string& err) {
+    err.clear();
+    if (this == &src || arrays_.empty() || arrays_.size() != src.arrays_.size() || positions < 0) return 0;
+    bool any_work = false;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] != src.cell_[i] || fixed_[i] != src.fixed_[i]) return 0;
+        if (cell_[i] == 0) continue;
+        if (arrays_[i]->read_only_end() > 0 ||
+            (positions > 0 && arrays_[i]->shareable() && src.arrays_[i]->shareable() && !arrays_[i]->plain() &&
+             !src.arrays_[i]->plain()))
+            any_work = true;
+    }
+    if (!any_work) return 0;
+    if (!usable() || !src.usable()) {
+        err = "the KV caches' backing is uncertain";
+        return 0;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = "cannot synchronize device before sharing KV prefix";
+        return 0;
+    }
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    if (!usable() || !src.usable()) {
+        err = "the KV caches' backing is uncertain";
+        return 0;
+    }
+    uint64_t total_shared = 0;
+    bool trimmed_any = false;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0) continue;
+        ElasticArray& dst_a = *arrays_[i];
+        ElasticArray& src_a = *src.arrays_[i];
+        const bool can_share = dst_a.shareable() && src_a.shareable() && !dst_a.plain() && !src_a.plain();
+        const PooledPrefixSpan span =
+            pooled_kv_prefix_span(cell_[i], positions, positions, dst_a.capacity(), dst_a.granule(), can_share);
+        uint64_t dst_freed = 0, src_freed = 0;
+        std::string why;
+        const uint64_t shared_b =
+            span.share_bytes > 0 ? dst_a.share_prefix_from(src_a, span.share_bytes, why, &dst_freed, &src_freed) : 0;
+        if (!dst_a.host_vmm() && dst_freed + src_freed > 0) shared.pool.give(dst_freed + src_freed);
+        if (!why.empty()) {
+            if (!src.usable()) src.release_all_locked(shared);
+            release_all_locked(shared);
+            err = "sharing KV prefix pages failed: " + why;
+            return 0;
+        }
+        // Any pre-existing read-only extents past `shared_b` belong to a replaced conversation: unmap them instead of
+        // privatizing stale bytes so tail backing goes through normal pool accounting.
+        if (dst_a.read_only_end() > shared_b) {
+            uint64_t tail_freed = 0;
+            dst_a.trim(shared_b, &shared.reservoir, &tail_freed);
+            if (!dst_a.host_vmm() && tail_freed > 0) shared.pool.give(tail_freed);
+            if (!dst_a.usable() || dst_a.backed() > shared_b) {
+                release_all_locked(shared);
+                err = "trimming stale read-only KV tail past shared prefix failed";
+                return 0;
+            }
+            trimmed_any = true;
+        }
+        total_shared += shared_b;
+    }
+    if (trimmed_any) recompute_backed_locked();
+    return total_shared;
+}
+
+bool PooledKv::trim_read_only(int64_t keep_positions, SharedKvPool& shared) {
+    if (arrays_.empty() || !has_read_only()) return usable();
+    if (keep_positions <= 0) {
+        trim(0, shared);
+        return usable();
+    }
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    if (!usable()) return false;
+    bool trimmed = false;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0) continue;
+        ElasticArray& a = *arrays_[i];
+        const PooledWriteBounds b =
+            pooled_kv_write_bounds(cell_[i], keep_positions, keep_positions, a.capacity(), a.granule(), a.read_only_end());
+        if (!b.needs_trim_tail) continue;
+        uint64_t freed = 0;
+        a.trim(b.keep_byte, &shared.reservoir, &freed);
+        if (!a.host_vmm() && freed > 0) shared.pool.give(freed);
+        trimmed = true;
+    }
+    if (trimmed) recompute_backed_locked();
+    return usable();
+}
+
+bool PooledKv::privatize_from(int64_t position, SharedKvPool& shared, void* stream, bool& refused, std::string& err,
+                              uint64_t keep_free) {
+    refused = false;
+    if (arrays_.empty()) return true;
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    if (!usable()) {
+        err = "the KV caches' backing is uncertain";
+        return false;
+    }
+    uint64_t need = 0;
+    bool any_ro = false;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0) continue;
+        const uint64_t off = pooled_kv_span_bytes(cell_[i], position, arrays_[i]->capacity());
+        if (arrays_[i]->read_only_end() <= off) continue;
+        any_ro = true;
+        if (!arrays_[i]->host_vmm()) need += arrays_[i]->privatize_bytes(off);
+    }
+    if (!any_ro) return true;
+    if (need > 0 && !shared.pool.take(need)) {
+        refused = true;
+        err = "the KV pool has no room to privatize shared prefix (" + std::to_string(shared.pool.free() >> 20) +
+              " MiB free, " + std::to_string(need >> 20) + " MiB needed)";
+        return false;
+    }
+    uint64_t total_alloc = 0, total_freed = 0;
+    bool ok = true;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0) continue;
+        const uint64_t off = pooled_kv_span_bytes(cell_[i], position, arrays_[i]->capacity());
+        if (arrays_[i]->read_only_end() <= off) continue;
+        uint64_t alloc_b = 0, freed_b = 0;
+        ok = arrays_[i]->privatize_from(off, keep_free, err, stream, &shared.reservoir, &alloc_b, &freed_b);
+        if (!arrays_[i]->host_vmm()) {
+            total_alloc += alloc_b;
+            total_freed += freed_b;
+        }
+        if (!ok) break;
+    }
+    pooled_kv_cow_pool_reconcile(shared.pool, need, total_alloc, total_freed);
+    if (!ok) {
+        if (!usable()) recompute_backed_locked();
+        refused = usable();
+        err = "the shared KV prefix could not be privatized (" + err + ")";
+        return false;
+    }
+    return true;
+}
+
+bool PooledKv::has_read_only() const {
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (cell_[i] > 0 && arrays_[i]->read_only_end() > 0) return true;
+    return false;
+}
+
+bool PooledKv::needs_privatize(int64_t position) const {
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0) continue;
+        const uint64_t off = pooled_kv_span_bytes(cell_[i], position, arrays_[i]->capacity());
+        if (arrays_[i]->read_only_end() > off) return true;
+    }
+    return false;
+}
+
+uint64_t PooledKv::privatize_bytes(int64_t position) const {
+    uint64_t n = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0 || arrays_[i]->host_vmm()) continue;
+        const uint64_t off = pooled_kv_span_bytes(cell_[i], position, arrays_[i]->capacity());
+        if (arrays_[i]->read_only_end() > off) n += arrays_[i]->privatize_bytes(off);
+    }
+    return n;
+}
+
+uint64_t PooledKv::shared_bytes() const {
+    uint64_t n = 0;
+    for (const auto& a : arrays_)
+        if (!a->host_vmm()) n += a->shared_bytes();
+    return n;
+}
+
+uint64_t PooledKv::unique_backing(std::unordered_set<unsigned long long>& seen) const {
+    uint64_t n = 0;
+    for (const auto& a : arrays_) n += a->unique_bytes(seen);
+    return n;
+}
+
+uint64_t PooledKv::unique_device_backing(std::unordered_set<unsigned long long>& seen) const {
+    uint64_t n = 0;
+    for (const auto& a : arrays_)
+        if (!a->host_vmm()) n += a->unique_bytes(seen);
+    return n;
+}
+
+uint64_t PooledKv::shared_prefix_for_ptr(const PooledKv& other, const void* ptr, const void* other_ptr,
+                                         uint64_t& ptr_offset) const {
+    ptr_offset = 0;
+    if (!ptr || !other_ptr || arrays_.size() != other.arrays_.size()) return 0;
+    const auto p = reinterpret_cast<uintptr_t>(ptr);
+    const auto op = reinterpret_cast<uintptr_t>(other_ptr);
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0) continue;
+        const ElasticArray& a = *arrays_[i];
+        const ElasticArray& oa = *other.arrays_[i];
+        if (!a.data() || !oa.data()) continue;
+        const auto base = reinterpret_cast<uintptr_t>(a.data());
+        if (p < base || p >= base + a.capacity()) continue;
+        const uint64_t off = (uint64_t) (p - base);
+        const auto obase = reinterpret_cast<uintptr_t>(oa.data());
+        if (op < obase || op >= obase + oa.capacity() || (uint64_t) (op - obase) != off) return 0;
+        ptr_offset = off;
+        return a.shared_prefix_with(oa, a.backed());
+    }
+    return 0;
 }
 
 uint64_t PooledKv::backing() const {
@@ -205,8 +467,7 @@ uint64_t PooledKv::device_backing() const {
 }
 
 uint64_t PooledKv::pool_held() const {
-    if (backed_ <= 0) return 0;
-    uint64_t n = unmapped_;
+    uint64_t n = unmapped_held_;
     for (const auto& a : arrays_)
         if (!a->host_vmm()) n += a->reclaimable(0);
     return n;
@@ -241,7 +502,7 @@ uint64_t PooledKv::least_backing() const {
 }
 
 uint64_t PooledKv::growth(int64_t positions) const {
-    uint64_t n = backed_ == 0 && positions > 0 ? unmapped_ : 0;
+    uint64_t n = unmapped_held_ == 0 && positions > 0 ? unmapped_ : 0;
     for (size_t i = 0; i < arrays_.size(); ++i)
         if (!arrays_[i]->host_vmm())
             n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
