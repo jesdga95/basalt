@@ -354,6 +354,7 @@ int Engine::init_memory() {
         }
     }
     report_expert_tiers();
+    share_slots();
     // a VRAM shrink's RAM homes stop 256 MiB above the reserve
     src.set_homes_reserve(256ull << 20);
     if (const uint64_t avail = basalt::platform::available_memory(); avail > 0)

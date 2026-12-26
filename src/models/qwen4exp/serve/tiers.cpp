@@ -887,20 +887,6 @@ int Engine::init_tiers() {
     for (int64_t l = 1; xq_across && l < g.n_layers; ++l)
         xq_across = !basalt::kernels::cpu::expert_layout().has_per_expert(l) &&
                     basalt::kernels::cpu::expert_layout().blob_bytes(l) == basalt::kernels::cpu::expert_layout().blob_bytes(0);
-    // one card and a pack of several sizes, one a layer: the layers of one size share their slots
-    xq_pools = 0;
-    bool per_layer = !xq_across && !peer.valid() && xpeers.empty() && !multi_gpu;
-    for (int64_t l = 0; per_layer && l < g.n_layers; ++l) per_layer = !basalt::kernels::cpu::expert_layout().has_per_expert(l);
-    if (per_layer) {
-        std::map<int64_t, int32_t> size;
-        for (int64_t l = 0; l < g.n_layers; ++l) size.emplace((int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l), 0);
-        for (auto& s : size) s.second = xq_pools++;
-        xq_pool_of.clear();
-        for (int64_t l = 0; l < g.n_layers; ++l) xq_pool_of.push_back(size.at((int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l)));
-        if (xq_pools == g.n_layers) xq_pools = 0;
-        else if (!drive.d.usage.empty() && o.adapt_every > 0 && o.adapt_swaps > 0)
-            basalt::log::info("basalt serve", "adaptive tier: layers of one expert size share their slots (%d sizes)", xq_pools);
-    }
 
     xq_stage = 0;   // 0 idle, 1 evictions copying to RAM, 2 incoming experts copying to their slots
     xq_saturated = false;   // the last round had at least kSatRatio times --adapt-swaps misses to swap
@@ -925,6 +911,24 @@ int Engine::init_tiers() {
     // a drain), and the RAM pages of its experts
     xq_unsettled = false;
     return 0;
+}
+
+// One card and a pack of several expert sizes, one a layer: the layers of one size share their slots. Not when only the
+// file holds some experts at the start (`tier_spill`): the more frequent swaps can then cost more than their hits save.
+void Engine::share_slots() {
+    xq_pools = 0;
+    bool per_layer = !xq_across && !peer.valid() && xpeers.empty() && !multi_gpu && tier_spill.experts == 0;
+    for (int64_t l = 0; per_layer && l < g.n_layers; ++l) per_layer = !basalt::kernels::cpu::expert_layout().has_per_expert(l);
+    if (per_layer) {
+        std::map<int64_t, int32_t> size;
+        for (int64_t l = 0; l < g.n_layers; ++l) size.emplace((int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l), 0);
+        for (auto& s : size) s.second = xq_pools++;
+        xq_pool_of.clear();
+        for (int64_t l = 0; l < g.n_layers; ++l) xq_pool_of.push_back(size.at((int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l)));
+        if (xq_pools == g.n_layers) xq_pools = 0;
+        else if (!drive.d.usage.empty() && o.adapt_every > 0 && o.adapt_swaps > 0)
+            basalt::log::info("basalt serve", "adaptive tier: layers of one expert size share their slots (%d sizes)", xq_pools);
+    }
 }
 
 }  // namespace basalt::models::qwen4exp::serve

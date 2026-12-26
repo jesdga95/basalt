@@ -831,6 +831,7 @@ private:
     int init_prompt();
     int init_verify();
     int init_tiers();
+    void share_slots();
     int init_memory();
     int capture_windows();
 };
