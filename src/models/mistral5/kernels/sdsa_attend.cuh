@@ -26,6 +26,11 @@ struct Part {
     float m, l;
 };
 
+// A row's chunk parts keep a place for every head of its tiles of kSdsaHeadTile heads.
+__host__ __device__ constexpr int part_heads(int heads) {
+    return (heads + kSdsaHeadTile - 1) / kSdsaHeadTile * kSdsaHeadTile;
+}
+
 __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&v);
@@ -80,7 +85,7 @@ __device__ __forceinline__ void unpack16_to_smem(uint4 raw, __nv_bfloat16* dst) 
 
 // Single K/V staging buffer plus unioned s/p keeps static block smem within half of the 48 KiB carveout for 2 blocks/SM
 // (and shrinks for MAX_H == 8 so higher CTA residency fits).
-template <int MAX_H = kSdsaMaxHeads>
+template <int MAX_H = kSdsaHeadTile>
 struct AttnSmem {
     __nv_bfloat16 kv[kAttnKeys][kKvLd];
     union {
@@ -90,7 +95,7 @@ struct AttnSmem {
     float ks[2][kAttnKeys], vs[2][kAttnKeys];
     float m[MAX_H], l[MAX_H], alpha[MAX_H];
 };
-static_assert(sizeof(AttnSmem<kSdsaMaxHeads>) <= 22528, "AttnSmem<16> must fit 2 blocks per SM in 48 KiB static smem");
+static_assert(sizeof(AttnSmem<kSdsaHeadTile>) <= 22528, "AttnSmem<16> must fit 2 blocks per SM in 48 KiB static smem");
 static_assert(sizeof(AttnSmem<8>) <= 20480, "AttnSmem<8> must fit 3+ blocks per SM on sm_120");
 
 template <KvFmt F>
@@ -153,16 +158,19 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem<MAX
 
 // Warps 0-3 take dims 0-127 (scale group 0), 4-7 dims 128-255; K and V global gathers overlap with PV and QK^T MMAs.
 // WHOLE_ROW == false: chunk c of row r0 + blockIdx.y into parts/outs; WHOLE_ROW == true: all keys of row r0 + blockIdx.x
-// normalised directly into out.
-template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaMaxHeads>
+// normalised directly into out. TILED: a block attends one tile of MAX_H of the row's heads (blockIdx.y of a whole row,
+// blockIdx.z of a chunk); else all of them (at most MAX_H).
+template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaHeadTile, bool TILED = false>
 __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                   const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                   const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
                                   float* __restrict__ outs, float* __restrict__ out, int r0, AttnSmem<MAX_H>& sm) {
-    static_assert(MAX_H == 8 || MAX_H == kSdsaMaxHeads, "MAX_H must be 8 or kSdsaMaxHeads");
+    static_assert(MAX_H == 8 || MAX_H == kSdsaHeadTile, "MAX_H must be 8 or kSdsaHeadTile");
     const int rs = WHOLE_ROW ? (int) blockIdx.x : (int) blockIdx.y;
     const int r = r0 + rs;
     const int c = WHOLE_ROW ? 0 : (int) blockIdx.x;
+    const int h0 = TILED ? (WHOLE_ROW ? (int) blockIdx.y : (int) blockIdx.z) * MAX_H : 0;   // the tile's first head
+    const int hn = TILED ? min(MAX_H, heads - h0) : heads;                                // and its heads
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     const int32_t k0 = WHOLE_ROW ? 0 : c * kAttnChunk;
@@ -191,7 +199,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     uint32_t qa[8][kQRegs];
     {
         const float* qr = q + (size_t) r * ld_q;
-        auto at = [&](int h, int d) { return h < heads ? qr[(size_t) h * kSdsaHeadDim + d] : 0.f; };
+        auto at = [&](int h, int d) { return h < hn ? qr[(size_t) (h0 + h) * kSdsaHeadDim + d] : 0.f; };
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             const int d = grp * 128 + ks * 16 + 2 * t;
@@ -260,7 +268,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
             if (h < MAX_H) {
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
-                    sv[e] = h < heads && kp + e < nt ? (sm.s[0][h][kp + e] + sm.s[1][h][kp + e]) * scale : -INFINITY;
+                    sv[e] = h < hn && kp + e < nt ? (sm.s[0][h][kp + e] + sm.s[1][h][kp + e]) * scale : -INFINITY;
                     mx = fmaxf(mx, sv[e]);
                 }
             }
@@ -340,51 +348,53 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
 
     if constexpr (WHOLE_ROW) {
         const float l0 = sm.l[g];
-        const float l1 = (MAX_H > 8 && g + 8 < kSdsaMaxHeads) ? sm.l[g + 8] : 1.f;
+        const float l1 = (MAX_H > 8 && g + 8 < kSdsaHeadTile) ? sm.l[g + 8] : 1.f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
-            if (g < heads)
-                *reinterpret_cast<float2*>(out + ((size_t) r * heads + g) * kSdsaHeadDim + d) =
+            if (g < hn)
+                *reinterpret_cast<float2*>(out + ((size_t) r * heads + h0 + g) * kSdsaHeadDim + d) =
                     make_float2(o[j][0] / l0, o[j][1] / l0);
             if constexpr (MAX_H > 8) {
-                if (g + 8 < heads)
-                    *reinterpret_cast<float2*>(out + ((size_t) r * heads + g + 8) * kSdsaHeadDim + d) =
+                if (g + 8 < hn)
+                    *reinterpret_cast<float2*>(out + ((size_t) r * heads + h0 + g + 8) * kSdsaHeadDim + d) =
                         make_float2(o[j][2] / l1, o[j][3] / l1);
             }
         }
     } else {
-        const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads;
+        const size_t pi = ((size_t) rs * chunks + c) * (TILED ? part_heads(heads) : kSdsaHeadTile) + (size_t) h0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
-            if (g < heads) *reinterpret_cast<float2*>(outs + (pi + g) * kSdsaHeadDim + d) = make_float2(o[j][0], o[j][1]);
+            if (g < hn) *reinterpret_cast<float2*>(outs + (pi + g) * kSdsaHeadDim + d) = make_float2(o[j][0], o[j][1]);
             if constexpr (MAX_H > 8) {
-                if (g + 8 < heads)
+                if (g + 8 < hn)
                     *reinterpret_cast<float2*>(outs + (pi + g + 8) * kSdsaHeadDim + d) = make_float2(o[j][2], o[j][3]);
             }
         }
-        if (tid < heads) parts[pi + tid] = {sm.m[tid], sm.l[tid]};
+        if (tid < hn) parts[pi + tid] = {sm.m[tid], sm.l[tid]};
     }
 }
 
-template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaMaxHeads>
+template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaHeadTile, bool TILED = false>
 __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                    const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                    const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
                                    float* __restrict__ outs, float* __restrict__ out, int r0) {
     __shared__ __align__(16) AttnSmem<MAX_H> sm;
-    attend_tiles_body<F, WHOLE_ROW, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, rb, chunks, parts, outs, out,
+    attend_tiles_body<F, WHOLE_ROW, MAX_H, TILED>(q, ld_q, pos, sel, heads, top_k, scale, cache, rb, chunks, parts, outs, out,
                                            r0, sm);
 }
 
 // Block per (head, row), 256 threads (1 per head dim): computes per-head chunk weights once in smem, reduces coalesced,
-// and writes fp32 (Q8 == false) or bit-exact Q8_1 blocks (Q8 == true, 1 warp = 32 values = 1 block).
-template <bool Q8>
+// and writes fp32 (Q8 == false) or bit-exact Q8_1 blocks (Q8 == true, 1 warp = 32 values = 1 block). TILED: the parts of
+// tiled attention (part_heads a chunk).
+template <bool Q8, bool TILED = false>
 __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_k, int chunks,
                             const Part* __restrict__ parts, const float* __restrict__ outs, float* __restrict__ out,
                             ::basalt::kernels::Q81Fm* __restrict__ out_q8, int r0) {
     const int h = (int) blockIdx.x, rs = (int) blockIdx.y, r = r0 + rs;
+    const int ph = TILED ? part_heads(heads) : kSdsaHeadTile;
     const int d = (int) threadIdx.x;
     const int64_t n = (int64_t) pos[r] + 1;
     const int64_t nk = n > top_k ? top_k : n;
@@ -393,10 +403,10 @@ __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_
     __shared__ float s_M, s_L;
     if (d == 0) {
         float M = -INFINITY;
-        for (int c = 0; c < nc; ++c) M = fmaxf(M, parts[((size_t) rs * chunks + c) * kSdsaMaxHeads + h].m);
+        for (int c = 0; c < nc; ++c) M = fmaxf(M, parts[((size_t) rs * chunks + c) * ph + h].m);
         float L = 0.f;
         for (int c = 0; c < nc; ++c) {
-            const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads + h;
+            const size_t pi = ((size_t) rs * chunks + c) * ph + h;
             const float a = expf(parts[pi].m - M);
             if (c < kMaxCachedChunks) s_a[c] = a;
             L += parts[pi].l * a;
@@ -409,12 +419,12 @@ __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_
     float O = 0.f;
     if (nc <= kMaxCachedChunks) {
         for (int c = 0; c < nc; ++c) {
-            const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads + h;
+            const size_t pi = ((size_t) rs * chunks + c) * ph + h;
             O += outs[pi * kSdsaHeadDim + d] * s_a[c];
         }
     } else {
         for (int c = 0; c < nc; ++c) {
-            const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads + h;
+            const size_t pi = ((size_t) rs * chunks + c) * ph + h;
             O += outs[pi * kSdsaHeadDim + d] * expf(parts[pi].m - M);
         }
     }
