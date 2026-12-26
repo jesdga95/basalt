@@ -894,6 +894,27 @@ class QuotedMarkers(unittest.TestCase):
     def text_of(self, events):
         return {kind: "".join(e.text for e in events if e.kind == kind) for kind in ("reasoning", "content")}
 
+    def test_private_use_characters_are_not_framing_tokens(self):
+        for char in "\U000f2602\U000f2603\U000f2604\U000f2605":
+            value = "x" + char + "y"
+            reply = (" to=self" + M_MESSAGE + value + M_EOM + M_START + "assistant to=user" + M_MESSAGE
+                     + value + M_EOT)
+            for chunk in (None, 1, 5):
+                with self.subTest(char=ord(char), chunk=chunk):
+                    self.assertEqual(merged(parse_written(reply, chunk)), [("reasoning", value), ("content", value)])
+
+    def test_private_use_characters_in_tool_values(self):
+        value = "x\U000f2602\U000f2603\U000f2604\U000f2605y"
+        reply = (' to=get_weather' + M_MESSAGE + '<atem:invoke name="get_weather">'
+                 '<atem:parameter name="city">' + value + '</atem:parameter></atem:invoke>' + M_EOT)
+        for chunk in (None, 1, 5):
+            for stream in (False, True):
+                events = parse_written(reply, chunk, WEATHER, stream_tools=stream)
+                self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"city": value}])
+                if stream:
+                    self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")),
+                                     {"city": value})
+
     def test_quoted_markers_stay_in_the_reasoning(self):
         quoted = "format: `<|eom|><|start|>assistant` suffix"
         reply = " to=self" + M_MESSAGE + quoted + M_EOM + M_START + "assistant to=user" + M_MESSAGE + "OK" + M_EOT

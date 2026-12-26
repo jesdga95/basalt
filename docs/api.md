@@ -24,6 +24,9 @@ check that both pages still render.
   `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can
   include the matching schemas. Expanded references together may take up to 64 MiB per request.
   The grammar and reply parser use the full tool list.
+- A [video part](running.md#video) can set `timestamp_offset` to the clip's start time in seconds (finite,
+  nonnegative, default 0). With `"timestamp_offset": 450`, a group at 3 seconds is labelled 453 seconds in the
+  prompt. Sampling and cached video embeddings are unchanged.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
@@ -41,9 +44,13 @@ check that both pages still render.
   object, and every line after is one input chunk (`{"prompt": text}` or `{"prompt_tokens": [ids]}`, optionally
   with `"sampling"` overrides or a `"max_tokens"` cap). The body is read as it arrives - chunked or by
   `Content-Length` - and each chunk continues the session's context while the session generates; the body's
-  end ends the input. Each chunk inherits the request's token cap unless it sets its own. With no cap,
-  or with `max_tokens` set to 0 or -1, the reply can use the space left after all inputs so far and the
-  previous replies. The answer streams as SSE (`{"chunk": i, "text": ...}` per piece, `{"chunk": i, "done": ...}`
+  end ends the input. A chunk's sampling overrides apply to that chunk alone. The same sampler limits
+  and `--more-samplers` setting as on `/v1/completions` apply. A bad override ends the session before
+  that chunk generates, with HTTP 400 before the answer starts or an error event after it starts.
+  Each chunk uses the first non-null cap in this order: the chunk's `max_tokens`,
+  its `sampling.max_new`, then the request's cap. The cap must be an integer of at least -1. With no
+  cap, or with a cap of 0 or -1, the reply can use the space left after all inputs and previous replies.
+  The answer streams as SSE (`{"chunk": i, "text": ...}` per piece, `{"chunk": i, "done": ...}`
   at each chunk's end, `{"done": ...}` for the session); `"stream": false` answers the whole session as one
   JSON object. A session runs raw, as `/v1/completions` does: no chat template, no tool parsing. A token-id
   session (`prompt_tokens`) takes no string `stop`: a stop can cut a token, and the session continues with
@@ -61,8 +68,23 @@ check that both pages still render.
   # the chunks continue the session either way. A client that streams the body (chunked) instead
   # feeds the session while it runs - the route reads both encodings alike.
   ```
+- When `max_tokens` cuts off a tool call, the server leaves partial streamed arguments open. Check the finish reason
+  before running a tool. The arguments may already be valid JSON when the stream ends before the call's closing marker.
+  A truncated reply ends with `length` (`max_tokens` on `/v1/messages`, `incomplete` on `/v1/responses`).
+  A non-streaming reply omits the unfinished call.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
+- On `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/messages/count_tokens`, an image part may
+  name a `uuid`. On Responses use `input_image` in a message or in a function or custom tool's output.
+  Send its data or URL on the first request. Later requests may send `{"type":"image_url","image_url":null,"uuid":"frame-1"}`.
+  This also works for an image in a tool result's content.
+  With an API key the references belong to that key. Without a key, save the response's
+  `X-Basalt-Image-Session` header and send it on later requests. Knowing an image UUID alone grants no access.
+  The server retains up to 64 images and 64 MiB per loaded service in an LRU. A retained UUID always names its
+  original pixels, including when a client resends different data; give a changed frame a new UUID.
+  One request may resolve at most 64 MiB of UUID image bytes, counting each repeated reference.
+  Eviction or a server restart makes a reference return HTTP 400 with `Cache miss for image at index N but data
+  is not provided.` Resend the image data in that case. Image file and URL access checks apply on upload.
 - Basalt's fields beyond OpenAI's (the reasoning effort tiers, `thinking`, `repetition_penalty`,
   `penalty_last_n`, `session_id`) are named in each request's schema and kept where the model takes them.
 - The three routes answer on both listeners of `--web-port`, as `/health` does: the API's documentation belongs
