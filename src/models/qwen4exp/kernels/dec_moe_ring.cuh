@@ -48,7 +48,7 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
             if (v >= target) break;
             spin_pause();
             if ((++spins & 255u) != 0u) continue;
-            if (dm_ld(w.abort) != 0u) { ok = false; break; }
+            if (dm_counter(w.abort) != 0u) { ok = false; break; }
             if (blockIdx.x == 0 && doorbell_load_relaxed(const_cast<const uint32_t*>(w.seq_m)) == 0xffffffffu) {
                 dm_abort(w, nullptr, 3u, 2u, -1, v, target);
                 ok = false;

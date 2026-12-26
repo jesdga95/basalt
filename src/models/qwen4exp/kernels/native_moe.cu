@@ -25,6 +25,7 @@
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/kernels/doorbell.cuh"
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -106,7 +107,7 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
     const int64_t tk = blockIdx.y;
     if (threadIdx.x == 0 && peer_done != nullptr) {
         if (plan->counts[2] > 0) while (doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) < ring) __nanosleep(100);
-        if (plan->counts[3] > 0) while (*host_flag < ring) __nanosleep(100);
+        if (plan->counts[3] > 0) while (doorbell_load_relaxed(host_flag) < ring) __nanosleep(100);
         __threadfence_system();
     }
     if (threadIdx.x < k) s_kind[threadIdx.x] = plan->kind[tk * k + threadIdx.x];
@@ -200,7 +201,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
         if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
             if (cpu) {
                 st_release_gpu(cpu_seen, ring | 0x80000000u);   // waiting for the pool
-                while (*cpu_done < ring) __nanosleep(64);
+                while (doorbell_load_relaxed(cpu_done) < ring) __nanosleep(64);
                 __threadfence_system();
             }
             st_release_gpu(cpu_seen, pmark ? ring | 0x40000000u : ring);   // (pmark: waiting for the peers' rows)

@@ -42,9 +42,9 @@ __device__ __forceinline__ uint64_t ld_acquire_gpu_u64(const uint64_t* ptr) {
 // A wait that times out or sees the abort word: the timeout word marks the pair as failed (the host fails the window
 // and resets the pair, tp_sync_recover) and the abort word ends every other wait of the pair on both cards at once.
 __device__ __forceinline__ void give_up(const uint32_t* abort_flag, uint32_t* timeout_flag) {
-    doorbell_store_relaxed(timeout_flag, 1u);
-    atomicExch_system(const_cast<uint32_t*>(abort_flag), 1u);
-    __threadfence_system();
+    // Each writer publishes the same value. Mapped memory need not support atomic exchange.
+    doorbell_store_release(timeout_flag, 1u);
+    doorbell_store_release(const_cast<uint32_t*>(abort_flag), 1u);
 }
 
 // The arrival publishes this block's stores and acquires prior arrivals. Wrap

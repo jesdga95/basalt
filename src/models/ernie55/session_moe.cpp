@@ -323,26 +323,24 @@ bool ErnieSession::run_moe_experts_decode(int moe_l, int T, const float* x_lat, 
 // The published ids have landed in the mapped staging (the stream goes on meanwhile); a launch that failed never
 // writes them.
 bool ErnieSession::await_ids(std::string& err) {
-    const volatile uint32_t* seq = h_words_;
-    if (*seq == seq_want_) {
-        std::atomic_thread_fence(std::memory_order_acquire);
+    std::atomic_ref<uint32_t> seq(*h_words_);
+    if (seq.load(std::memory_order_acquire) == seq_want_) {
         return true;
     }
     (void) cudaStreamQuery(stream_);   // flush the driver queue before spinning
     {   // the spin counts as the window's gpu_wait; the fallback sync below times itself
         core::window_sync::HostSpin spin;
         for (int s = 0; s < (1 << 22); ++s) {
-            if (*seq == seq_want_) {
-                std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq.load(std::memory_order_acquire) == seq_want_) {
                 return true;
             }
             platform::cpu_relax();
         }
     }
     core::window_sync::host_sync(stream_);
-    if (*seq == seq_want_) return true;
+    if (seq.load(std::memory_order_acquire) == seq_want_) return true;
     err = "ernie55: the router's ids did not arrive";
-    seq_want_ = *seq;
+    seq_want_ = seq.load(std::memory_order_acquire);
     return false;
 }
 

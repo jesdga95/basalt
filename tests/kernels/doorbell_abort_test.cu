@@ -1,6 +1,7 @@
 // Device waits with a host writer of mapped flags and payloads.
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/tp_sync.cuh"
 
 #include <cuda_runtime.h>
 
@@ -33,6 +34,10 @@ __global__ void consume(Bell* bell, const uint32_t* seq) {
 
 __global__ void read_payload(Bell* bell) {
     bell->observed = __ldcv(&bell->payload);
+}
+
+__global__ void timeout_writers(Bell* bell) {
+    bk::tp_detail::give_up(&bell->abort, &bell->started);
 }
 
 cudaError_t poll_stream(cudaStream_t stream, Clock::duration timeout) {
@@ -217,6 +222,39 @@ int main() {
         fail("legacy three-argument wait", "sequence did not order the payload read", host, stream);
     std::printf("  legacy wait: immediate not-ready observed: %s (diagnostic only)\n", legacy_waiting ? "yes" : "no");
     passed("legacy three-argument wait", start);
+
+    for (bool exact : {true, false}) {
+        const char* name = exact ? "wait_word" : "wait_flag_ge overshoot";
+        watchdog.set_case(name);
+        start = Clock::now();
+        watchdog.reset_bell();
+        std::thread writer([host] {
+            std::this_thread::sleep_for(10ms);
+            publish(*host, legacy_payload);
+        });
+        if (exact) bk::wait_word(&device->flag, kWant, stream);
+        else bk::wait_flag_ge(&device->flag, kWant - 1, stream);
+        read_payload<<<1, 1, 0, stream>>>(device);
+        bk::signal_flag(&device->started, kWant, stream);
+        check(cudaGetLastError(), name, host, stream);
+        wait_for_consumer(*host, stream);
+        if (SystemWord(host->started).load(cuda::memory_order_acquire) != kWant || host->observed != legacy_payload)
+            fail(name, "incorrect signal or payload", host, stream);
+        writer.join();
+        drain(*host, stream, name);
+        passed(name, start);
+    }
+
+    watchdog.set_case("concurrent TP timeout");
+    start = Clock::now();
+    watchdog.reset_bell();
+    timeout_writers<<<32, 128, 0, stream>>>(device);
+    check(cudaGetLastError(), "timeout writers", host, stream);
+    drain(*host, stream, "concurrent TP timeout");
+    if (SystemWord(host->abort).load(cuda::memory_order_acquire) != 1 ||
+        SystemWord(host->started).load(cuda::memory_order_acquire) != 1)
+        fail("concurrent TP timeout", "missing abort or timeout", host, stream);
+    passed("concurrent TP timeout", start);
 
     watchdog.set_case("teardown");
     check(cudaStreamDestroy(stream), "destroy stream");
