@@ -167,7 +167,9 @@ void exercise_length(model::ModelSession& s, model::ModelSession& copy, int64_t 
 
     size_t head_bytes = 0;
     const std::vector<uint8_t> state = save_running(s, at, &head_bytes);
-    check(state.size() == s.running_bytes(), "running_state matches running_bytes()" + tag);
+    // running_bytes() is the size with the window rings full; before they fill, a checkpoint holds only the cells used
+    if (at > 2048) check(state.size() == s.running_bytes(), "the running state of full rings is running_bytes() long" + tag);
+    else check(state.size() < s.running_bytes(), "the running state of part-filled rings is below running_bytes()" + tag);
 
     std::vector<core::ConversationKv> kv;
     check(s.save_cells(kv, at).ok(), "save_cells succeeds" + tag);
