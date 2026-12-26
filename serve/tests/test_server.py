@@ -246,14 +246,21 @@ class FitMaxTokens(unittest.TestCase):
     def test_overshoot_is_clamped_to_the_room(self):
         for api in ("openai", "anthropic"):
             with self.subTest(api=api):
-                s, b, pt, ct = self.call(api, max_tokens=CTX)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    s, b, pt, ct = self.call(api, max_tokens=CTX)
                 self.assertEqual(s, 200, b)
                 self.assertEqual(self.engine.last_max_new, CTX - CTX_SLACK - pt)
+                self.assertEqual(out.getvalue().count("shortened to"), 1)
+                self.assertIn(f"max_tokens {CTX} shortened to {CTX - CTX_SLACK - pt}", out.getvalue())
 
     def test_a_budget_that_fits_is_unchanged(self):
-        s, b, _, ct = self.call("openai", max_tokens=50)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            s, b, _, ct = self.call("openai", max_tokens=50)
         self.assertEqual(s, 200, b)
         self.assertEqual(self.engine.last_max_new, 50)
+        self.assertNotIn("shortened to", out.getvalue())
 
     def test_no_room_is_still_a_400(self):
         _, _, pt0, _ = self.call("openai", max_tokens=1)

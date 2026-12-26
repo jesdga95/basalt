@@ -38,6 +38,7 @@ using basalt::program::CommonOptions;
 [[maybe_unused]] void put(const char* name, basalt::kernels::cpu::PoolAffinity v) { put(name, (int) v); }
 [[maybe_unused]] void put(const char* name, CommonOptions::ScriptFilter v) { put(name, (int) v); }
 [[maybe_unused]] void put(const char* name, CommonOptions::ConversationEviction v) { put(name, (int) v); }
+[[maybe_unused]] void put(const char* name, CommonOptions::ConversationParkMode v) { put(name, (int) v); }
 [[maybe_unused]] void put(const char* name, const std::pair<std::string, float>& v) {
     put((std::string(name) + ".file").c_str(), v.first);
     put((std::string(name) + ".scale").c_str(), v.second);
@@ -59,7 +60,9 @@ void dump_common(const CommonOptions& o) {
     put("temperature", o.temperature); put("native_shards", o.native_shards); put("pool_workers", o.pool_workers);
     put("pool_affinity", o.pool_affinity); put("resident_budget", o.resident_budget); put("expert_cache", o.expert_cache);
     put("peer_reserve_mib", o.peer_reserve_mib); put("no_prompt_skip", o.no_prompt_skip); put("kv", o.kv);
-    put("kv_resident", o.kv_resident); put("ple_io", o.ple_io); put("diag_rows", o.diag_rows);
+    put("peer_reserve_given", o.peer_reserve_given);
+    put("kv_resident", o.kv_resident); put("ple_io", o.ple_io); put("ple_io_given", o.ple_io_given); put("diag_rows", o.diag_rows);
+    put("engram_cache_rows", o.engram_cache_rows);
     put("diag_gpu_cut", o.diag_gpu_cut); put("expert_profile", o.expert_profile); put("vram_reserve_mib", o.vram_reserve_mib);
     put("vram_reserve_given", o.vram_reserve_given); put("grammar", o.grammar); put("script_filter", o.script_filter);
     put("more_samplers", o.more_samplers); put("kv_floor", o.kv_floor); put("batch", o.batch);
@@ -78,11 +81,14 @@ void dump_common(const CommonOptions& o) {
     put("diag_gpu_ref", o.diag_gpu_ref); put("images", o.images); put("image_at", o.image_at);
     put("image_pad_given", o.image_pad_given); put("image_pad_id", o.image_pad_id); put("video_pad_id", o.video_pad_id);
     put("serve", o.serve); put("generates", o.generates); put("vision", o.vision);
-    put("vision_in_engine", o.vision_in_engine); put("prompt_cache", o.prompt_cache); put("checkpoint_pool_mib", o.checkpoint_pool_mib);
-    put("conversation_cache_prefault_mib", o.conversation_cache_prefault_mib); put("conversation_cache_mib", o.conversation_cache_mib); put("conversation_cache_slots", o.conversation_cache_slots);
+    put("vision_in_engine", o.vision_in_engine); put("prompt_cache", o.prompt_cache); put("prompt_cache_every", o.prompt_cache_every);
+    put("late_edit_checkpoint", o.late_edit_checkpoint);
+    put("checkpoint_pool_mib", o.checkpoint_pool_mib);
+    put("conversation_cache_prefault_mib", o.conversation_cache_prefault_mib); put("conversation_cache_mib", o.conversation_cache_mib);
+    put("conversation_cache_page_lock", o.conversation_cache_page_lock); put("conversation_cache_slots", o.conversation_cache_slots);
     put("conversation_cache_min_free_mib", o.conversation_cache_min_free_mib); put("conversation_cache_min_tokens", o.conversation_cache_min_tokens); put("conversation_cache_disk_min_tokens", o.conversation_cache_disk_min_tokens);
     put("conversation_cache_dir", o.conversation_cache_dir); put("conversation_cache_disk_mib", o.conversation_cache_disk_mib); put("conversation_cache_disk_queue_mib", o.conversation_cache_disk_queue_mib);
-    put("conversation_cache_eviction", o.conversation_cache_eviction); put("prompt_cache_root", o.prompt_cache_root); put("turn_token", o.turn_token);
+    put("conversation_cache_eviction", o.conversation_cache_eviction); put("conversation_cache_park_mode", o.conversation_cache_park_mode); put("prompt_cache_root", o.prompt_cache_root); put("turn_token", o.turn_token);
     put("turn_token_given", o.turn_token_given); put("reply_role_token", o.reply_role_token); put("system_role_token", o.system_role_token);
     put("tail_role_token", o.tail_role_token);
     put("rope.type", o.rope.type); put("rope.scale", o.rope.scale); put("rope.freq_base", o.rope.freq_base);
@@ -116,9 +122,7 @@ void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
     put("qwen4exp.adapt_every_given", o.adapt_every_given); put("qwen4exp.peer_exclusive_given", o.peer_exclusive_given); put("qwen4exp.adapt_decay", o.adapt_decay);
     put("qwen4exp.adapt_decay_set", o.adapt_decay_set); put("qwen4exp.prefill_cpu_share", o.prefill_cpu_share); put("qwen4exp.diag_fixed_experts", o.diag_fixed_experts);
     put("qwen4exp.peer_device", o.peer_device); put("qwen4exp.peer_devices", o.peer_devices); put("qwen4exp.adapt_swaps", o.adapt_swaps);
-    put("qwen4exp.adapt_swaps_given", o.adapt_swaps_given); put("qwen4exp.short_read", o.short_read); put("qwen4exp.cvec_files", o.cvec_files);
-    put("qwen4exp.cvec_first", o.cvec_first); put("qwen4exp.cvec_last", o.cvec_last); put("qwen4exp.cvec_mode", o.cvec_mode);
-    put("qwen4exp.cvec_single", o.cvec_single); put("qwen4exp.prompt_cache_every", o.prompt_cache_every);
+    put("qwen4exp.adapt_swaps_given", o.adapt_swaps_given); put("qwen4exp.short_read", o.short_read);
 }
 #endif
 

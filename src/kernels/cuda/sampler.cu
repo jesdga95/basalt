@@ -56,6 +56,7 @@
 #include "sampler_split.cuh"
 #include "sampler_sort.cuh"
 #include "sampler_wide.cuh"
+#include "sampler_compact.cuh"
 
 namespace basalt::kernels {
 
@@ -221,6 +222,10 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
             !stream_capturing(stream))
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax, &done);
+        if ((p.row_seeds != nullptr || p.row_counters != nullptr) && !(k > kSelMax || split == 3)) {
+            basalt::log::error("basalt", "sample_tokens: row_seeds and row_counters are for the wide path (a list longer than %d)", kSelMax);
+            std::exit(1);
+        }
         const dim3 grid((unsigned) n_blocks, (unsigned) n_tokens);
         if (k > kSelMax || split == 3) {
             sample_wide(logits, n_tokens, n_vocab, history, history_len, p, k, out, query, n_query, qprob, stream);
@@ -320,6 +325,25 @@ void sample_tokens_split(int split, const float* logits, int n_tokens, int n_voc
                          int history_len, const SamplerParams& p, int* out, const int* query, int n_query, float* qprob,
                          void* stream) {
     sample_tokens_impl(split, logits, n_tokens, n_vocab, history, history_len, p, out, query, n_query, qprob, stream);
+}
+
+void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
+    row_top_prob_kernel<<<(unsigned) n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "row_top_prob launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
+    if (n <= 0) return;
+    map_ids_kernel<<<(unsigned) ((n + 63) / 64), 64, 0, (cudaStream_t) stream>>>(ids, table, n);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "map_ids launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 

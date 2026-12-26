@@ -79,6 +79,22 @@ class Pictures(unittest.TestCase):
         self.assertEqual(self.pads(), 15)
         self.assertEqual(self.encoder.seen, [[URL, URL + "AA"]])
 
+    def test_adjacent_pictures_in_one_message_expand_contiguously(self):
+        self.chat([self.picture({"type": "text", "text": "Attached:"},
+                                {"type": "image_url", "image_url": {"url": URL}},
+                                {"type": "image_url", "image_url": {"url": URL + "AA"}})])
+        pad = self.tok.encode(IMAGE, parse_special=True)[0]
+        self.assertEqual(self.pads(), 15)
+        self.assertEqual(self.encoder.seen, [[URL, URL + "AA"]])
+        first = self.engine.last_prompt.index(pad)
+        self.assertEqual(self.engine.last_prompt[first:first + 15], [pad] * 15)
+
+    def test_consecutive_image_only_user_messages(self):
+        self.chat([self.picture({"type": "image_url", "image_url": {"url": URL}}),
+                   self.picture({"type": "image_url", "image_url": {"url": URL + "AA"}})])
+        self.assertEqual(self.pads(), 15)
+        self.assertEqual(self.encoder.seen, [[URL, URL + "AA"]])
+
     def test_a_picture_in_a_later_turn(self):
         self.chat([{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"},
                    self.picture({"type": "image_url", "image_url": {"url": URL}}, {"type": "text", "text": "this?"})])

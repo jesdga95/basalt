@@ -243,6 +243,38 @@ bool mmq_checks(ggml_type t, int64_t w_rows, int64_t w_cols, std::mt19937& rng) 
     return pass;
 }
 
+// Gathered, repeated rows at a nontrivial stride must pack just like a dense copy,
+// including the zero fill from the last partial column block up to the padded width.
+bool row_layout(std::mt19937& rng) {
+    const int ids[] = {3, 1, 3, 0, 2};
+    constexpr int rows = 5;
+    for (int width : {640, 2304, 5120}) {
+        const int stride = width + 12;
+        std::vector<float> x(4 * stride), packed(rows * width);
+        std::uniform_real_distribution<float> uniform(-5.0f, 5.0f);
+        for (float& v : x) v = uniform(rng);
+        for (int r = 0; r < rows; ++r)
+            std::copy_n(x.data() + ids[r] * stride, width, packed.data() + r * width);
+        Dev src(x.size() * 4), dense(packed.size() * 4), index(sizeof(ids));
+        ck(cudaMemcpy(src.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "strided input");
+        ck(cudaMemcpy(dense.p, packed.data(), packed.size() * 4, cudaMemcpyHostToDevice), "dense input");
+        ck(cudaMemcpy(index.p, ids, sizeof(ids), cudaMemcpyHostToDevice), "row order");
+        const size_t bytes = mmq::q8_bytes(rows, width);
+        Dev a(bytes), b(bytes);
+        for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_IQ1_S, GGML_TYPE_Q2_K}) {
+            ck(cudaMemset(a.p, 0, bytes), "clear strided");
+            ck(cudaMemset(b.p, 0, bytes), "clear dense");
+            mmq::quantize((const float*) src.p, (const int32_t*) index.p, a.p, t, width, stride, rows, nullptr);
+            mmq::quantize((const float*) dense.p, nullptr, b.p, t, width, width, rows, nullptr);
+            std::vector<uint8_t> lhs(bytes), rhs(bytes);
+            ck(cudaMemcpy(lhs.data(), a.p, bytes, cudaMemcpyDeviceToHost), "strided output");
+            ck(cudaMemcpy(rhs.data(), b.p, bytes, cudaMemcpyDeviceToHost), "dense output");
+            if (lhs != rhs) return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -250,6 +282,11 @@ int main() {
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) return 77;
     if (!mmq::built() || !mmq::supported(GGML_TYPE_IQ1_S) || !mmq::supported(GGML_TYPE_IQ1_M) || !mmq::supported(GGML_TYPE_IQ2_XXS)) {
         std::printf("MMQ does not cover IQ1_S / IQ1_M / IQ2_XXS in this build\n");
+        return 1;
+    }
+    std::mt19937 input_rng(113);
+    if (!row_layout(input_rng)) {
+        std::printf("strided MMQ quantization differs from dense rows\n");
         return 1;
     }
     std::mt19937 rng(7);

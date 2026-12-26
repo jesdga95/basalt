@@ -54,37 +54,137 @@ class Flags(unittest.TestCase):
         self.assertNotIn("preexec_fn", popen.call_args.kwargs)
         contain.assert_called_once_with(popen.return_value)
 
-    def test_posix_starts_from_the_anchor_thread_with_a_child_setup(self):
+    def test_posix_starts_from_the_anchor_thread_in_its_own_group_without_a_preexec_fn(self):
         seen = {}
 
         def fake(args, **kw):
-            seen["thread"], seen["kw"] = threading.current_thread().name, kw
+            seen["thread"], seen["args"], seen["kw"] = threading.current_thread().name, args, kw
             return mock.Mock()
 
         with mock.patch.object(lifeline, "WINDOWS", False), mock.patch.object(subprocess, "Popen", fake):
-            lifeline.popen(["x"], cwd="/")
+            lifeline.popen([sys.executable, "--serve"], cwd="/")
         self.assertEqual(seen["thread"], "engine-anchor")
         self.assertNotEqual(seen["thread"], threading.current_thread().name)
         self.assertEqual(seen["kw"]["cwd"], "/")
+        self.assertEqual(seen["kw"]["process_group"], 0)
         self.assertNotIn("creationflags", seen["kw"])
-        self.assertTrue(callable(seen["kw"]["preexec_fn"]))
+        # a preexec_fn runs Python in the forked child of a threaded server and can deadlock on a lock another thread held
+        self.assertNotIn("preexec_fn", seen["kw"])
+        if lifeline._prctl is not None:
+            self.assertEqual(seen["args"][-2:], [sys.executable, "--serve"])
+            self.assertEqual(seen["args"][0], sys.executable)
 
-    def test_the_child_setup_makes_a_group_sets_the_death_signal_and_chains(self):
-        calls = []
-        then = mock.Mock()
-        with mock.patch.object(os, "setpgid", lambda *a: calls.append(("setpgid", a))), \
-                mock.patch.object(lifeline, "_prctl", lambda *a: calls.append(("prctl", a))), \
-                mock.patch.object(os, "getppid", return_value=77):
-            lifeline._child_setup(77, then)()
-        self.assertEqual(calls, [("setpgid", (0, 0)),
-                                 ("prctl", (lifeline.PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0))])
-        then.assert_called_once_with()
+    def test_runnable_searches_caller_env_path(self):
+        with mock.patch.object(lifeline.shutil, "which", return_value="/custom/bin/my-engine") as which:
+            self.assertTrue(lifeline._runnable(["my-engine"], None, env={"PATH": "/custom/bin"}))
+            which.assert_called_with("my-engine", path="/custom/bin")
+            self.assertTrue(lifeline._runnable(["my-engine"], None, env={}))
+            which.assert_called_with("my-engine", path=os.defpath)
+            self.assertTrue(lifeline._runnable(["my-engine"], None, env={b"PATH": b"/custom/bin"}))
+            which.assert_called_with("my-engine", path="/custom/bin")
 
+        def only_custom(prog, path=None):
+            return "/custom/bin/my-engine" if prog == "my-engine" and path == "/custom/bin" else None
+
+        with mock.patch.object(lifeline, "WINDOWS", False), \
+                mock.patch.object(lifeline, "_prctl", object()), \
+                mock.patch.object(lifeline.shutil, "which", side_effect=only_custom), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            lifeline.popen(["my-engine", "--serve"], env={"PATH": "/custom/bin"})
+        wrapped = popen.call_args.args[0]
+        self.assertEqual(wrapped[0], sys.executable)
+        self.assertEqual(wrapped[-2:], ["my-engine", "--serve"])
+
+        # os.environ rejects bytes keys (TypeError in encodekey): popen() with env=None must not probe b"LC_CTYPE" on it.
+        with mock.patch.object(lifeline, "WINDOWS", False), \
+                mock.patch.object(lifeline, "_prctl", object()), \
+                mock.patch.object(lifeline.shutil, "which", return_value="/usr/bin/my-engine"), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            lifeline.popen(["my-engine", "--serve"])
+        self.assertEqual(popen.call_args.args[0][0], sys.executable)
+
+        # Relative and empty PATH entries resolve under cwd before shutil.which runs.
+        with mock.patch.object(lifeline.shutil, "which", return_value="/work/bin/my-engine") as which:
+            self.assertTrue(lifeline._runnable(["my-engine"], "/work", env={"PATH": "bin" + os.pathsep + ""}))
+            want_path = os.pathsep.join((os.path.join("/work", "bin"), os.path.join("/work", "")))
+            which.assert_called_with("my-engine", path=want_path)
+
+        # A bytes-only mapping (matching POSIX os.environb) must never receive str key lookups.
+        class BytesEnv(dict):
+            def get(self, key, default=None):
+                if isinstance(key, str):
+                    raise TypeError("bytes expected, not str")
+                return super().get(key, default)
+
+            def __contains__(self, key):
+                if isinstance(key, str):
+                    raise TypeError("bytes expected, not str")
+                return super().__contains__(key)
+
+        benv = BytesEnv({b"PATH": b"/custom/bin", b"LC_CTYPE": b"C"})
+        with mock.patch.object(lifeline, "WINDOWS", False), \
+                mock.patch.object(lifeline, "_prctl", object()), \
+                mock.patch.object(lifeline.shutil, "which", side_effect=only_custom), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            lifeline.popen(["my-engine", "--serve"], env=benv)
+        self.assertEqual(popen.call_args.args[0][0], sys.executable)
+        self.assertEqual(popen.call_args.args[0][-3:], ["0", "my-engine", "--serve"])
+
+    @unittest.skipUnless(os.supports_bytes_environ, "bytes environment")
+    def test_bytes_environ_and_relative_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root, "bin")
+            folder.mkdir()
+            (folder / "my-engine").symlink_to(sys.executable)
+            with mock.patch.dict(os.environb, {b"PATH": b"bin", b"LC_CTYPE": b"C"}), \
+                    mock.patch.object(lifeline, "_prctl", object()), mock.patch.object(subprocess, "Popen") as popen:
+                lifeline.popen(["my-engine"], cwd=root, env=os.environb)
+                wrapped = popen.call_args.args[0]
+                self.assertEqual(wrapped[0], sys.executable)
+                self.assertEqual(wrapped[-2:], ["0", "my-engine"])
+
+    def test_executable_override_is_not_wrapped(self):
+        self.assertFalse(lifeline._runnable([sys.executable], None, executable="/bin/true"))
+        with mock.patch.object(lifeline, "WINDOWS", False), \
+                mock.patch.object(lifeline, "_prctl", object()), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            lifeline.popen(["ignored"], executable="/bin/true")
+        self.assertEqual(popen.call_args.args[0], ["ignored"])
+        self.assertEqual(popen.call_args.kwargs["executable"], "/bin/true")
+
+    @unittest.skipUnless(lifeline.LINUX, "Linux")
+    def test_a_missing_binary_raises_from_popen_itself(self):
+        with self.assertRaises(FileNotFoundError):
+            lifeline.popen(["/no/such/engine", "--serve"])
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(FileNotFoundError):
+            lifeline.popen(["./no-such-engine"], cwd=d)
+
+    @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
+    def test_the_wrapper_sets_the_death_signal_and_becomes_the_command(self):
+        code = "import ctypes, os; v = ctypes.c_int(); " \
+               "ctypes.CDLL(None).prctl(2, ctypes.byref(v), 0, 0, 0); print(v.value, os.getpid())"
+        out = subprocess.run(lifeline._with_death_signal([sys.executable, "-c", code], os.getpid()),
+                             capture_output=True, text=True, timeout=30, check=True).stdout.split()
+        self.assertEqual(out[0], "9")                       # PR_GET_PDEATHSIG: SIGKILL survived the exec
+
+    @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None and os.path.exists("/bin/sh"), "needs PR_SET_PDEATHSIG")
+    def test_the_command_sees_the_callers_signals_environment_and_exit_status(self):
+        # the wrapper is Python: its SIGPIPE/SIGXFSZ ignores and its LC_CTYPE coercion (C locale) must not reach the command
+        script = 'grep SigIgn /proc/$$/status; echo "LC=${LC_CTYPE-unset} HOME=$HOME A=$1"; exit 7'
+        env = {"PATH": os.environ["PATH"], "HOME": "/x y", "LANG": "C"}
+        child = lifeline.popen(["/bin/sh", "-c", script, "sh", "a b \u00fc"], env=env, stdout=subprocess.PIPE, text=True)
+        out = child.communicate(timeout=30)[0]
+        self.assertEqual(child.returncode, 7)
+        ignored = int(out.split("SigIgn:")[1].split()[0], 16)      # SIGINT may be ignored by the test runner's own shell
+        self.assertEqual(ignored & (1 << (signal.SIGPIPE - 1) | 1 << (signal.SIGXFSZ - 1)), 0)
+        self.assertIn("LC=unset HOME=/x y A=a b \u00fc", out)
+
+    @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
     def test_a_parent_that_already_died_kills_the_child(self):
-        with mock.patch.object(os, "setpgid"), mock.patch.object(lifeline, "_prctl"), \
-                mock.patch.object(os, "getppid", return_value=1), mock.patch.object(os, "kill") as kill:
-            lifeline._child_setup(77)()
-        kill.assert_called_once_with(os.getpid(), signal.SIGKILL)
+        done = subprocess.run(lifeline._with_death_signal([sys.executable, "-c", "print('ran')"], 1),
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, -signal.SIGKILL)
+        self.assertEqual(done.stdout, "")
 
     def test_the_job_object_is_a_no_op_off_windows(self):
         if os.name == "nt":

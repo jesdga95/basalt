@@ -1,0 +1,38 @@
+{
+  "submitter": "devlingx",
+  "date": "2026-12-19",
+  "commit": "0a44663b1b",
+  "engine_version": "0.9.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 330,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9,
+      "sm_mhz": 3210,
+      "mem_mhz": 15301
+    }
+  ],
+  "ram_gib": 90,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 77.0,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7669.6,
+  "prefill_64k_tps": 7767.9,
+  "decode_tps": 207.4,
+  "decode_conv_tps": 128.0,
+  "decode_struct_tps": 251.4,
+  "decode_prose_tps": 130.7,
+  "accept_conv_pct": 57.1,
+  "accept_struct_pct": 83.4,
+  "accept_prose_pct": 51.4,
+  "draft_len_conv": 1.2,
+  "draft_len_struct": 2.5,
+  "draft_len_prose": 1.0,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

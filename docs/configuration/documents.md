@@ -10,6 +10,9 @@ works against Basalt.
 | Chat Completions | `{"type": "file", "file": {"filename": "...", "file_data": "data:application/pdf;base64,..."}}` | `file_data` |
 | Responses | `{"type": "input_file", "filename": "...", "file_data": "data:application/pdf;base64,..."}` | `file_data` or `file_url` |
 
+The base64 may be on one line or wrapped in lines, as MIME encoders write it; spaces and line breaks in it are skipped, as in an
+image's `data:` URL.
+
 A `url` source or a `file_url` is an `http(s)` URL, a `file:` URL or a path, read under the same rules as an image named that way
 ([image sources](image-sources.md)): from this machine any of them, from elsewhere only hosts and directories the server allows. A
 harness on the same machine can name the file instead of sending its bytes on every turn.
@@ -28,8 +31,13 @@ pages 40-55 of a long manual without parsing it.
   (`[page K: scanned, as an image]`). A page with under 200 characters of text (a slide, a stamped scan) gives its text and then its
   largest image, when that has at least 512 x 512 pixels (`[page K, with its image]`). Images need `--vision`; a system prompt cannot
   hold one. A page with neither text nor image says `[page K: no text]`.
-- A Word (`.docx`) file is its paragraphs and tables (cells split by ` | `), a PowerPoint (`.pptx`) file its slides' text in
-  presentation order (`[slide K]`, `slides="N"`), an Excel (`.xlsx`) file each sheet's rows (`[sheet NAME]`, `sheets="N"`).
+- What a form's fields are filled in with follows their page under `[page K: filled form fields]`, one `name: value` line each in the
+  order of the page. The name is the field's tooltip when it has one. A ticked box says `checked`, a group of options the one chosen.
+  Empty and hidden fields are left out.
+- A Word (`.docx`) file is its paragraphs and tables (cells split by ` | `, the rows of a table in a cell by `; `), with the text of
+  content controls and text boxes in place and tracked changes as accepted, a PowerPoint (`.pptx`) file its slides' text in
+  presentation order (`[slide K]`, `slides="N"`), an Excel (`.xlsx`) file each sheet's rows (`[sheet NAME]`, `sheets="N"`),
+  a blank cell an empty place between its neighbours.
 - A text document (`text/*`, JSON, YAML, XML) is its text. A `content` document (Anthropic) is its own text and image blocks.
 
 The same bytes give the same text every time, and a parsed PDF is kept, so a conversation that resends its document on every turn keeps

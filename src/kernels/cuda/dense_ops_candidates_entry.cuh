@@ -28,8 +28,8 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
     }
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
-        launch_pdl(candidate_pairs_kernel, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
-                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel);
+        launch_pdl(candidate_pairs_kernel<false>, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
+                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale);
         launch_pdl(candidate_walk_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs, ids,
                    conf, draw, u_scale, c_scale);
     } else {
@@ -109,7 +109,7 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
             if (lane == 0) {
                 const float us = u_scale ? u_scale[p] : 1.0f;
                 const float cs = c_scale ? c_scale[p] : 1.0f;
-                edge_s[k] = cand >= 0 ? us * row[3 + 2 * k] + cs * v : -INFINITY;
+                edge_s[k] = cand >= 0 ? tree_edge(p, us, row[3 + 2 * k], cs, v) : -INFINITY;
             }
         }
         __syncthreads();
@@ -210,15 +210,125 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
     }
 }
 
+// Grow the same tree as candidate_tree_kernel from the normalized rows. Each expanded node keeps
+// its best remaining child, with the lowest pool index winning ties.
+__global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
+    const float* __restrict__ lp_rows, int stride, int top, const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
+    DraftTree* __restrict__ out, const float* __restrict__ pairs) {
+    pdl_wait();
+    __shared__ float pool[32 * 64];
+    __shared__ float rb_score[32];
+    __shared__ int rb_k[32];
+    __shared__ float node_score[32];
+    __shared__ float node_edge_p[32];
+    __shared__ int32_t node_tok[32];
+    __shared__ int32_t node_par[32];
+    __shared__ int32_t node_dep[32];
+    __shared__ int32_t node_k[32];   // a node's candidate in its row (the anchor's: 0)
+    const int lane = threadIdx.x;
+    const int32_t a0 = *anchor;
+
+    // The highest score, then the lowest index. Row and pool indices both belong to lane index % 32.
+    // Order the float bits as signed integers, tying the two zeros. Read the winner's original bits.
+    const auto best = [](float& score, int& index) {
+        const int bits = __float_as_int(score);
+        const int key = bits < 0 ? -(bits & 0x7fffffff) : bits;
+        const int top_key = __reduce_max_sync(0xffffffffu, key);
+        const int win = __reduce_min_sync(0xffffffffu, key == top_key && index >= 0 ? index : 64);
+        score = __shfl_sync(0xffffffffu, score, win & 31);
+        index = win == 64 ? -1 : win;
+    };
+    // row n's best entry into rb_score[n], rb_k[n] (-1: none)
+    const auto row_best = [&](int n) {
+        float b = -INFINITY;
+        int bk = -1;
+        for (int k = lane; k < top; k += 32)
+            if (pool[n * top + k] > b) b = pool[n * top + k], bk = k;
+        best(b, bk);
+        if (lane == 0) rb_score[n] = b, rb_k[n] = bk;
+        __syncwarp();
+    };
+    // node n's children into its pool row, when it has them
+    const auto expand = [&](int n) {
+        const int p = node_dep[n];
+        const float* nr = pairs + ((size_t) p * top + node_k[n]) * top;
+        for (int k = lane; k < top; k += 32) pool[n * top + k] = node_score[n] + nr[k];
+        __syncwarp();
+        row_best(n);
+    };
+    if (lane == 0) {
+        node_tok[0] = a0;
+        node_par[0] = -1;
+        node_dep[0] = 0;
+        node_k[0] = 0;
+        node_score[0] = 0.0f;
+        node_edge_p[0] = 1.0f;
+    }
+    rb_k[lane] = -1;
+    __syncwarp();
+    if (max_depth > 0 && n_nodes > 1) expand(0);
+    for (int node = 1; node < n_nodes; ++node) {
+        int br = lane < node && rb_k[lane] >= 0 ? lane : -1;   // a row never expanded has no entries (nor a score)
+        float b = br >= 0 ? rb_score[lane] : -INFINITY;
+        best(b, br);
+        if (br >= 0) {
+            const int k = rb_k[br];
+            __syncwarp();
+            if (lane == 0) {
+                pool[br * top + k] = -INFINITY;
+                node_tok[node] = __float_as_int(lp_rows[(size_t) node_dep[br] * stride + 2 + 2 * k]);
+                node_par[node] = br;
+                node_dep[node] = node_dep[br] + 1;
+                node_k[node] = k;
+                node_score[node] = b;
+                node_edge_p[node] = expf(b - node_score[br]);
+            }
+            __syncwarp();
+            row_best(br);
+            if (node + 1 < n_nodes && node_dep[node] < max_depth) expand(node);
+        } else {
+            if (lane == 0) {
+                node_tok[node] = 0;
+                node_par[node] = 0;
+                node_dep[node] = 1;
+                node_k[node] = 0;
+                node_score[node] = -INFINITY;
+                node_edge_p[node] = 0.0f;
+            }
+            __syncwarp();
+        }
+    }
+    if (lane == 0) {
+        out->n_nodes = n_nodes;
+        uint32_t m[32];
+        for (int i = 0; i < n_nodes; ++i) {
+            out->tokens[i] = node_tok[i];
+            out->parent[i] = node_par[i];
+            out->depth[i] = node_dep[i];
+            out->edge_p[i] = node_edge_p[i];
+            m[i] = (i == 0) ? 1u : (m[node_par[i]] | (1u << i));
+            out->mask[i] = m[i];
+        }
+    }
+}
+
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
-                    const float* u_scale, const float* c_scale) {
+                    const float* u_scale, const float* c_scale, float* pairs) {
     if (n_nodes <= 0 || n_nodes > 32 || top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_tree: invalid n_nodes=%d top=%d rank=%d", n_nodes, top, rank);
         std::exit(1);
     }
-    candidate_tree_kernel<<<1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream>>>(
-        lp_rows, stride, top, h, pred, succ, rank, anchor, max_depth, n_nodes, out, u_scale, c_scale);
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (pairs != nullptr && max_depth > 0 && max_depth <= 65535) {   // the depths are the pair launch's grid height
+        launch_pdl(candidate_pairs_kernel<true>, dim3((unsigned) top, (unsigned) max_depth), dim3((unsigned) (std::min(top, 32) * 32)), 0,
+                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{}, u_scale, c_scale);
+        launch_pdl(candidate_tree_pairs_kernel, dim3(1), dim3(32), 0, st, lp_rows, stride, top, anchor, max_depth,
+                   n_nodes, out, (const float*) pairs);
+    } else {
+        candidate_tree_kernel<<<1, rank, (size_t) rank * sizeof(float), st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor,
+                                                                               max_depth, n_nodes, out, u_scale, c_scale);
+    }
     check("candidate_tree");
 }
 

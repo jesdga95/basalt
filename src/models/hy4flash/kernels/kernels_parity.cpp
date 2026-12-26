@@ -499,7 +499,10 @@ void test_read_ahead() {
     r.p[1] = w + r.n[0];
     r.n[1] = (wb - r.n[0]) & ~15ull;
     rf.p[0] = flush;
-    rf.n[0] = flush_b;
+    // Flush both ordinary lines and the lines retained for later projections.
+    rf.n[0] = flush_b / 2;
+    rf.p[1] = flush + rf.n[0];
+    rf.n[1] = flush_b - rf.n[0];
     auto timed = [&](auto&& before, auto&& fn) {
         double us = 0;
         for (int i = 0; i < 20; ++i) {
@@ -531,7 +534,9 @@ void test_read_ahead() {
     const double u_cold = timed(cold, product);
     const std::vector<float> y_cold = host(y, (size_t) R * n_out);
     const double u_ahead = timed([&] { cold(); l2_read_ahead(r, mark, never, st); }, product);
-    const bool same = fnv(host(y, (size_t) R * n_out)) == fnv(y_cold);
+    const auto result = host(y, (size_t) R * n_out);
+    const bool same = std::memcmp(result.data(), y_cold.data(), result.size() * sizeof(float)) == 0;
+    std::printf("%-30s %016llx\n", "  read-ahead hash", (unsigned long long) fnv(result));
     std::printf("bench: gate product %d -> %d, %d rows: %.1f us from memory (%.0f GB/s), %.1f us read ahead (%.0f GB/s), same bits %s\n", n_in, n_out,
                 R, u_cold, wb / u_cold / 1e3, u_ahead, wb / u_ahead / 1e3, same ? "yes" : "NO");
     failures += !same;
@@ -569,6 +574,7 @@ int main() {
     test_engram();
     test_indexer();
     test_select_long();
+    test_select_crowded_bin();
     bench_indexer_batch();
     test_fp8();
     test_query();
@@ -580,6 +586,7 @@ int main() {
     test_prompt_vs_decode_nvfp4();
     test_fp4_batch_nvfp4();
     test_fused_q8_planes();
+    test_stq_prompt_helpers();
     test_read_ahead();
     bench_hc_plain();
     bench_mla();

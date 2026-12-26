@@ -653,7 +653,39 @@ bool lazy_tests(cudaStream_t s) {
         CK(cudaStreamDestroy(o));
         CK(cudaFree(wbuf)); CK(cudaFree(ids)); CK(cudaFree(ptab));
     }
-    std::printf("dec_commit lazy (n_keep 1..8, %d cases, launch forms, stop words, epochs, form changes, read-ahead): %s; GPU vs CPU max rel diff %.2e\n",
+    // Reuse the contiguous input rows as one wide layer. Compare with the ordinary commit,
+    // including stale counts just above the two smaller graph buckets.
+    static_assert(NL * MT >= 32);
+    auto a = lazy_args(z);
+    a.n_layers = 1;
+    a.h_stride = 32 * C;
+    a.gb_stride = 32 * HV;
+    for (int keep : {9, 17, 31, 32}) {
+        for (int width : {8, 16, 32}) {
+            if (keep > width + 1) continue;
+            set_commit(z.commit, keep, 100);
+            reset();
+            gdn_commit_layers(a, s, 32, width);
+            CK(cudaStreamSynchronize(s));
+            const auto ref = host(z.g.state, bytes);
+            for (bool lazy : {false, true}) {
+                reset();
+                lazy_begin(z, s);
+                if (lazy) gdn_commit_lazy(a, z.ctl, 1, nullptr, 0, s, 32, nullptr, width);
+                else {
+                    gdn_commit_layers_dyn(a, z.ctl, s, 32, width);
+                    gdn_commit_finish(a, z.ctl, s, FIN_BLOCKS, width);
+                }
+                CK(cudaStreamSynchronize(s));
+                ++cases;
+                if (host(z.g.state, bytes) != ref) {
+                    std::printf("  commit keep=%d width=%d lazy=%d: state differs\n", keep, width, (int) lazy);
+                    ok = false;
+                }
+            }
+        }
+    }
+    std::printf("dec_commit lazy (n_keep 1..8 and wide buckets, %d cases, launch forms, stop words, epochs, form changes, read-ahead): %s; GPU vs CPU max rel diff %.2e\n",
                 cases, ok ? "BITWISE" : "FAILED", worst);
     if (worst > 1e-4) { std::printf("  lazy: the commit is off the CPU reference\n"); ok = false; }
     return ok;

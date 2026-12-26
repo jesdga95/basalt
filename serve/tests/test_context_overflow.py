@@ -7,8 +7,9 @@ from unittest import mock
 
 from serve.frontend import ChatTemplate
 from serve.engine.mock import MockEngine
+from serve.engine.process_lines import request_err
 from serve.handler import serve
-from serve.prompt import CTX_SLACK
+from serve.prompt import CTX_SLACK, PromptText
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -65,6 +66,43 @@ class ContextOverflow(unittest.TestCase):
                         self.assertIn("exceeds the context window", message)
                         self.assertIn(f"prompt ({prompt} tokens)", message)
                         self.assertIn(detail, message)
+                        if path == "/v1/messages":       # Anthropic's own wording first, ours after it
+                            want = ("prompt is too long" if budget is None or prompt > CTX - CTX_SLACK - 1
+                                    else "input length and `max_tokens` exceed context limit")
+                            self.assertTrue(message.startswith(want), message)
+                        if path == "/v1/responses":      # the Responses shape: a typed context error
+                            self.assertEqual(body["error"]["code"], "context_length_exceeded")
+                            self.assertEqual(body["error"]["param"], "input")
+
+    def test_text_prompt_refusals_keep_the_api_shape_before_streaming(self):
+        # Batched generation settles the count in Python; solo generation receives a coded ERR from the engine.
+        for prompt, budget, code, keyword in ((CTX - CTX_SLACK, 1, "context_no_room", "prompt is too long"),
+                                              (1024, CTX, "context_overflow", "input length and `max_tokens` exceed context limit")):
+            for protocol in (False, True):
+                def counted(ids, max_new, sampling, cancel, embeddings=None, session=None):
+                    self.assertIsInstance(ids, PromptText)
+                    yield None
+                    if protocol:
+                        err = f"{code} prompt={prompt} max_new={budget} context={CTX}: prompt ({prompt} tokens) exceeds the context"
+                        raise request_err(err, ids.explain(err))
+                    ids.settle(prompt, max_new, CTX)
+                    yield None
+
+                for path, key in APIS:
+                    for stream in (False, True):
+                        with self.subTest(protocol=protocol, path=path, stream=stream, prompt=prompt):
+                            with mock.patch.object(self.engine, "takes_text", True, create=True), \
+                                    mock.patch.object(self.engine, "generate", counted):
+                                status, content_type, body = self.post(path, key, prompt, budget, stream)
+                            self.assertEqual(status, 400, body)
+                            self.assertIn("application/json", content_type)
+                            message = body["error"]["message"]
+                            self.assertIn("exceeds the context window", message)
+                            if path == "/v1/messages":
+                                self.assertTrue(message.startswith(keyword), message)
+                            if path == "/v1/responses":
+                                self.assertEqual(body["error"]["code"], "context_length_exceeded")
+                                self.assertEqual(body["error"]["param"], "input")
 
     def test_one_token_of_room_answers_and_none_is_rejected(self):
         for path, key in APIS:

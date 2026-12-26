@@ -64,21 +64,23 @@ def make(d: Path, k2=(4, 3), drop=None, extra=None, mismatch=None):
 NG_VOCAB = [1 + h % 3 for h in range(E.NGRAM_HEADS)]   # 16 heads of 1 .. 3 rows: 31 rows in all
 NG_OFFSETS = [sum(NG_VOCAB[:h]) for h in range(E.NGRAM_HEADS)]
 NG_ROWS = sum(NG_VOCAB)
+NG_WIDTH = 160   # values a row
 NG_KV = {"general.architecture": "m", "m.ple.head_offsets": NG_OFFSETS, "m.ple.head_vocab_sizes": NG_VOCAB,
          "m.ple.layer_multipliers": [3, 5, 7]}
 
 
 def make_ngram(path: Path, k=3, shard_rows=(12, 12, 7), gap=False, offsets=None, fmt="exl3_ngram_trellis",
-               bias_value=None, cut=0, scale_bits=None, md=None):
-    """An n-gram table file of the given shards; returns (rows uint16 [n, 1 + 10 k], bias fp16 [16, 160]).
+               bias_value=None, cut=0, scale_bits=None, md=None, width=NG_WIDTH, row_words=None):
+    """An n-gram table file of the given shards and row width; returns (rows uint16 [n, 1 + width k / 16], bias fp16
+    [16, width]).
     `cut` drops that many bytes of the last tensor's data while its header still claims them; `scale_bits` is the fp16
     scale of row 5, `md` entries replace the file's __metadata__."""
     rng = np.random.default_rng(11)
     stem = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
-    bias = (rng.standard_normal((E.NGRAM_HEADS, X.NGRAM_DIM)) * 0.01).astype("<f2")
+    bias = (rng.standard_normal((E.NGRAM_HEADS, width)) * 0.01).astype("<f2")
     if bias_value is not None:
         bias[3, 5] = bias_value
-    rows = rng.integers(0, 65536, size=(sum(shard_rows), 1 + 10 * k), dtype=np.uint16)
+    rows = rng.integers(0, 65536, size=(sum(shard_rows), row_words or 1 + width * k // 16), dtype=np.uint16)
     rows[:, 0] = 0x3800 + rows[:, 0] % 0x400   # finite scales
     if scale_bits is not None:
         rows[5, 0] = scale_bits
@@ -96,7 +98,7 @@ def make_ngram(path: Path, k=3, shard_rows=(12, 12, 7), gap=False, offsets=None,
     raw = path.read_bytes()
     n = int.from_bytes(raw[:8], "little")
     head = json.loads(raw[8:8 + n])
-    head["__metadata__"] = {"format": fmt, "codebook": "mul1", "row_dim": "160", "K": str(k), "rows": str(sum(shard_rows)),
+    head["__metadata__"] = {"format": fmt, "codebook": "mul1", "row_dim": str(width), "K": str(k), "rows": str(sum(shard_rows)),
                             **(md or {})}
     hb = json.dumps(head).encode()
     path.write_bytes(len(hb).to_bytes(8, "little") + hb + raw[8 + n:])
@@ -114,7 +116,7 @@ class NgramTableTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / E.NGRAM_FILE
             rows, bias = make_ngram(p, k=3)
-            ng = E.NgramTable(p, NG_KV, NG_ROWS)
+            ng = E.NgramTable(p, NG_KV, NG_ROWS, NG_WIDTH)
             self.assertEqual((ng.k, ng.rows, ng.row_bytes, ng.type_id, ng.type_name), (3, NG_ROWS, 62, 183, "EXL3R_3"))
             part = ng.part()
             self.assertEqual((part.size, b"".join(part.chunks)), (rows.nbytes, rows.tobytes()))
@@ -126,16 +128,23 @@ class NgramTableTest(unittest.TestCase):
             p = Path(tmp) / E.NGRAM_FILE
             for k in range(1, 9):
                 make_ngram(p, k=k)
-                ng = E.NgramTable(p, NG_KV, NG_ROWS)
+                ng = E.NgramTable(p, NG_KV, NG_ROWS, NG_WIDTH)
                 self.assertEqual((ng.type_id, ng.row_bytes), (180 + k, 2 + 20 * k))
 
-    def test_a_table_of_another_row_width_names_the_flag_that_skips_it(self):
-        # Qwen4-35B-A3B's table is 128 values a row (n_embd 2048 / 16); the engine's EXL3R_<K> rows are 160
+    def test_rows_are_the_base_tables_width(self):
+        # Qwen4-35B-A3B's table is 128 values a row (n_embd 2048 / 16), Flash-Next's 160
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / E.NGRAM_FILE
-            make_ngram(p, k=3, md={"row_dim": "128"})
-            with self.assertRaisesRegex(S.ConvertError, "rows of 128 values.*--ngram-from-base"):
-                E.NgramTable(p, NG_KV, NG_ROWS)
+            rows, bias = make_ngram(p, k=8, width=128)
+            ng = E.NgramTable(p, NG_KV, NG_ROWS, 128)
+            self.assertEqual((ng.k, ng.row_bytes, ng.type_id, ng.bias_shape), (8, 2 + 16 * 8, 188, [128, 16]))
+            self.assertEqual(ng.bias, bias.tobytes())
+            self.assertEqual(b"".join(ng.part().chunks), rows.tobytes())
+            with self.assertRaisesRegex(S.ConvertError, "rows of 128 values, the base pack's table 160.*--ngram-from-base"):
+                E.NgramTable(p, NG_KV, NG_ROWS, 160)
+            make_ngram(p, k=3, width=128, row_words=1 + 160 * 3 // 16)   # rows of 160 in a table of 128
+            with self.assertRaisesRegex(S.ConvertError, "not a scale and a ring of 128 values"):
+                E.NgramTable(p, NG_KV, NG_ROWS, 128)
 
     def test_other_tables_are_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -147,33 +156,33 @@ class NgramTableTest(unittest.TestCase):
             for kw, rows in bad:
                 make_ngram(p, **kw)
                 with self.assertRaises(S.ConvertError, msg=str(kw)):
-                    E.NgramTable(p, NG_KV, rows)
+                    E.NgramTable(p, NG_KV, rows, NG_WIDTH)
             make_ngram(p)
             for key in ("head_offsets", "head_vocab_sizes", "layer_multipliers"):
                 with self.assertRaises(S.ConvertError, msg=key):
-                    E.NgramTable(p, {k: v for k, v in NG_KV.items() if not k.endswith(key)}, NG_ROWS)
+                    E.NgramTable(p, {k: v for k, v in NG_KV.items() if not k.endswith(key)}, NG_ROWS, NG_WIDTH)
             with self.assertRaises(S.ConvertError):
-                E.NgramTable(p, {**NG_KV, "m.ple.head_vocab_sizes": NG_VOCAB[::-1]}, NG_ROWS)
+                E.NgramTable(p, {**NG_KV, "m.ple.head_vocab_sizes": NG_VOCAB[::-1]}, NG_ROWS, NG_WIDTH)
 
     def test_a_non_finite_row_scale_is_refused_while_the_rows_are_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / E.NGRAM_FILE
             for bits in (0x7C00, 0xFC00, 0x7E00, 0xFFFF):
                 make_ngram(p, scale_bits=bits)
-                ng = E.NgramTable(p, NG_KV, NG_ROWS)
+                ng = E.NgramTable(p, NG_KV, NG_ROWS, NG_WIDTH)
                 with self.assertRaisesRegex(S.ConvertError, "row 5 has a non-finite scale"):
                     b"".join(ng.part().chunks)
                 with self.assertRaisesRegex(S.ConvertError, "row 5 has a non-finite scale"):
                     b"".join(ng._chunks(chunk=3 * ng.row_bytes + 1))   # across chunk boundaries
             make_ngram(p, scale_bits=0x7BFF)   # the largest finite fp16
-            ng = E.NgramTable(p, NG_KV, NG_ROWS)
+            ng = E.NgramTable(p, NG_KV, NG_ROWS, NG_WIDTH)
             self.assertEqual(b"".join(ng._chunks(chunk=1)), b"".join(ng.part().chunks))
 
     def test_a_table_cut_short_after_its_header_check_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / E.NGRAM_FILE
             make_ngram(p)
-            ng = E.NgramTable(p, NG_KV, NG_ROWS)
+            ng = E.NgramTable(p, NG_KV, NG_ROWS, NG_WIDTH)
             os.truncate(p, ng.offset + ng.row_bytes)   # one row left of the table
             with self.assertRaises(S.ConvertError):
                 for _ in ng._chunks(chunk=ng.row_bytes):
@@ -183,10 +192,10 @@ class NgramTableTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / E.NGRAM_FILE
             make_ngram(p, shard_rows=(12, 12, 10))   # 3 rows past the heads' 31, as a real table pads its end
-            self.assertEqual(E.NgramTable(p, NG_KV, NG_ROWS + 3).rows, NG_ROWS + 3)
+            self.assertEqual(E.NgramTable(p, NG_KV, NG_ROWS + 3, NG_WIDTH).rows, NG_ROWS + 3)
             make_ngram(p, shard_rows=(12, 12, 5))
             with self.assertRaises(S.ConvertError):
-                E.NgramTable(p, NG_KV, NG_ROWS - 2)
+                E.NgramTable(p, NG_KV, NG_ROWS - 2, NG_WIDTH)
 
 
 class DenseJobTest(unittest.TestCase):
@@ -355,7 +364,7 @@ class NgramSourceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / E.NGRAM_FILE
             make_ngram(p, k=3)
-            ng = E.NgramTable(p, NG_KV, NG_ROWS)
+            ng = E.NgramTable(p, NG_KV, NG_ROWS, NG_WIDTH)
             line = E.ngram_source(ng, tmp, "base.basalt", "Q8_0")
             self.assertIn("3 bits per value", line)
             self.assertIn(f"{NG_ROWS} rows", line)
@@ -784,6 +793,19 @@ class FromExl3Test(unittest.TestCase):
         self.assertEqual([s["path"] for s in meta["sources"]], ["model-00001-of-00001.safetensors", E.NGRAM_FILE])
         self.assertEqual(ModelFile(str(out)).names(), ModelFile(str(base)).names())
         self.assertEqual(ModelFile(str(out)).read("tokenizer"), b"tokens")
+
+    def test_a_table_of_128_value_rows_is_taken_when_the_bases_is(self):
+        rows, bias = make_ngram(self.ck / E.NGRAM_FILE, k=8, width=128)
+        entry = {"type": "Q8_0", "type_id": 8, "shape": [128, NG_ROWS], "bytes": NG_ROWS * 136}
+        out, log = self.convert(self.base(table=(self.rng.integers(0, 256, NG_ROWS * 136, dtype=np.uint8).tobytes(), entry)))
+        self.assertIn("EXL3 rows of 8 bits per value", log)
+        meta, tensor = self.read(out)
+        t = meta["tensors"]
+        self.assertEqual({k: t[E.NGRAM_BIAS_NAME][k] for k in ("type", "shape", "bytes")}, {"type": "F16", "shape": [128, 16], "bytes": 4096})
+        self.assertEqual({k: t[E.NGRAM_NAME][k] for k in ("type", "type_id", "shape", "bytes")},
+                         {"type": "EXL3R_8", "type_id": 188, "shape": [128, NG_ROWS], "bytes": NG_ROWS * 130})
+        self.assertEqual(tensor(E.NGRAM_BIAS_NAME), bias.tobytes())
+        self.assertEqual(tensor(E.NGRAM_NAME), rows.tobytes())
 
     def test_the_pack_is_named_after_the_bases_model(self):
         make_ngram(self.ck / E.NGRAM_FILE, k=3)

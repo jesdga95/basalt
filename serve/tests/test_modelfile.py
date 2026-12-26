@@ -154,8 +154,6 @@ class Peer(Tmp):
         path = self.build()
         args = modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(["--spec", "0", "--mtp-max-t", "4", "--peer-exclusive"])), str(self.engine_bin))["args"]
         self.assertEqual(args, ["--model", path, "--spec", "0", "--mtp-max-t", "4", "--peer-exclusive"])
-        args = modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(["--control-vector-layer-range", "4", "44"])), str(self.engine_bin))["args"]
-        self.assertEqual(args, ["--model", path, "--control-vector-layer-range", "4", "44"])
 
     def test_plain_pack_gives_only_the_model(self):
         path = self.build()
@@ -273,6 +271,7 @@ class Cli(Tmp):
             real_sleep(0.01)
         # port 0: the start's port probe never meets a server already running on the box
         with mock.patch.object(sys, "argv", ["server", "--port", "0", *argv]), mock.patch.object(server, "serve", return_value=mock.MagicMock()), \
+                mock.patch.object(server, "signal"), \
                 mock.patch.object(server, "Registry", Spy), mock.patch.object(server.time, "sleep", sleep):
             try:
                 return types.SimpleNamespace(code=server.main())

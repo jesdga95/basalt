@@ -1,0 +1,38 @@
+{
+  "submitter": "lem-n",
+  "date": "2026-12-18",
+  "commit": "1a30e60d3f",
+  "engine_version": "0.9.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-27B",
+  "gpus": [
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2325,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "AMD Ryzen Threadripper PRO 3975WX, 32 cores",
+  "ram_gbps": 136.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7253.6,
+  "prefill_64k_tps": 5108.3,
+  "decode_tps": 267.7,
+  "decode_conv_tps": 132.6,
+  "decode_struct_tps": 419.9,
+  "decode_prose_tps": 108.6,
+  "accept_conv_pct": 43.4,
+  "accept_struct_pct": 87.2,
+  "accept_prose_pct": 37.6,
+  "draft_len_conv": 5.8,
+  "draft_len_struct": 14.3,
+  "draft_len_prose": 4.9,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

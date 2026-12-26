@@ -51,6 +51,32 @@ int main() {
         expect("below the minimum nothing is taken", c.take(4, 1).empty());
         expect("padded to the alignment with the first", c.take(1, 4) == std::vector<int32_t>({30, 31, 32, 30}));
     }
+    {
+        DraftCtx c;
+        c.init(100, base.data(), 4, 10, 10);
+        const std::vector<int32_t> p1 = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+        c.prompt(p1.data(), (int64_t) p1.size());
+        const auto out = c.take(1, 4);
+        expect("truncating padded take keeps aligned prefix",
+               out == std::vector<int32_t>({10, 11, 12, 13, 14, 15, 16, 17}) && c.rows() == 8);
+        const std::vector<int32_t> p2 = {18, 19};
+        c.prompt(p2.data(), (int64_t) p2.size());
+        expect("tokens dropped by truncation can be queued again after clear",
+               c.take(0, 1) == std::vector<int32_t>({18, 19}));
+    }
+    {
+        DraftCtx c;
+        c.init(100, base.data(), 4, 10, 10);
+        const std::vector<int32_t> p1 = {10, 11, 12, 13, 14, 15, 16, 17};
+        c.prompt(p1.data(), (int64_t) p1.size());
+        (void) c.take(1, 4);
+        c.note(20);
+        expect("take that truncates to zero returns empty", c.take(1, 4).empty());
+        const std::vector<int32_t> p3 = {20};
+        c.prompt(p3.data(), (int64_t) p3.size());
+        expect("token dropped by zero-keep truncation can be queued again",
+               c.take(0, 1) == std::vector<int32_t>({20}));
+    }
     std::printf(failures ? "spec_draft_ctx_test: %d failed\n" : "spec_draft_ctx_test: all passed\n", failures);
     return failures ? 1 : 0;
 }

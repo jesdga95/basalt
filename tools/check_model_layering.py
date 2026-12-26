@@ -31,6 +31,19 @@ files = [ROOT / "CMakeLists.txt"] + sorted(ROOT.glob("cmake/*.cmake")) + sorted(
 text = "\n".join(f.read_text(encoding="utf-8") for f in dict.fromkeys(files))
 
 
+def tree_files(*dirs):
+    """The files under dirs, as paths relative to ROOT: git's list in a checkout (untracked files stay out), else
+    what is on disk, as in a release archive. A tree unpacked inside another repository is no checkout of its own."""
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=ROOT, capture_output=True, text=True,
+                             check=True)
+    except (OSError, subprocess.CalledProcessError):
+        top = None
+    if top is not None and pathlib.Path(top.stdout.strip()).resolve() == ROOT:
+        return subprocess.check_output(["git", "ls-files", *dirs], cwd=ROOT, text=True).split()
+    return sorted(p.relative_to(ROOT).as_posix() for d in dirs for p in (ROOT / d).rglob("*") if p.is_file())
+
+
 def owner(target):
     """The model a target belongs to; None when it is shared."""
     for m in MODELS:
@@ -65,7 +78,7 @@ for name, words in statements(text, "target_link_libraries"):
     bad = [w for w in words if owner(w) and owner(w) != who]
     fail("target " + name + " links another model's library", bad)
 
-tracked = subprocess.check_output(["git", "ls-files", "src", "include"], cwd=ROOT, text=True).split()
+tracked = tree_files("src", "include")
 hits = []
 for f in tracked:
     if f.startswith(("src/models/", "include/basalt/models/")) or not f.endswith((".cpp", ".hpp", ".cu", ".cuh", ".h", ".inc")):
@@ -102,7 +115,7 @@ for f in tracked:
             hits.append(f"{f}:{n}: {line.strip()[:100]}")
 fail("shared code holds a model's width", hits)
 
-py = subprocess.check_output(["git", "ls-files", "serve"], cwd=ROOT, text=True).split()
+py = tree_files("serve")
 hits = []
 for f in py:
     if not f.endswith(".py") or f.startswith(("serve/models/", "serve/tests/")):

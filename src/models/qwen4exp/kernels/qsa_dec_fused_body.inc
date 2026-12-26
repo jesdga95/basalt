@@ -63,7 +63,7 @@ __device__ __forceinline__ void rope_row(float* row, int pos, int d, const RopeA
 // inf scale here either; this file runs with fast math, so the division keeps its pinned form.
 __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
                                               const int32_t* table, int8_t* codes, uint16_t* scales, int8_t* host_codes,
-                                              uint16_t* host_scales, float* wmax) {
+                                              uint16_t* host_scales, int64_t ring_blocks, float* wmax) {
     const int groups = HD / KV_Q8_GROUP, g = d / KV_Q8_GROUP, t = d % KV_Q8_GROUP;
     const float xq = basalt::kernels::q8_1_finite(x);
     float a = abs_ieee(xq);
@@ -84,7 +84,8 @@ __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int
         if (t == 0) scales[row * groups + g] = gs.sbits;
     }
     if (host_codes != nullptr) {
-        const long long row = ((pos / page_size) * n_kv_heads + h) * page_size + (pos % page_size);
+        const long long blk = ring_blocks > 0 ? ((pos / page_size) % ring_blocks) : (pos / page_size);
+        const long long row = (blk * n_kv_heads + h) * page_size + (pos % page_size);
         host_codes[row * HD + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) host_scales[row * groups + g] = gs.sbits;
     }
@@ -394,9 +395,9 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         } else if (KV8) {
             kp[d] = y;
             append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q,
-                          a.host.k_scale, sums);
+                          a.host.k_scale, a.host.ring_blocks, sums);
             append_q8_row(v, d, pos, h, n_kv, page_size, a.page_table, a.v_q, a.v_scale, a.host.v_q,
-                          a.host.v_scale, sums);
+                          a.host.v_scale, a.host.ring_blocks, sums);
         } else {
             // qsa.cu's kv_append_kernel, per row: [page][kv_head][page_size][head_dim]. The value is held to the
             // finite half range, as the INT8 append and the prefill append hold it: past fp16's max it would store inf.

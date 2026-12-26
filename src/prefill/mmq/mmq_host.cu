@@ -79,7 +79,21 @@ struct CachingPool : ggml_cuda_pool {
             if (!b.used && b.size >= size) { b.used = true; *actual_size = b.size; return b.p; }
         const basalt::core::OnDevice od(device);
         void * p = nullptr;
-        CUDA_CHECK(cudaMalloc(&p, size));
+        const cudaError_t e = cudaMalloc(&p, size);
+        if (e != cudaSuccess) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                (void) cudaGetLastError();
+                free_b = total_b = 0;
+            }
+            basalt::log::error("basalt",
+                               "mmq: %s: cudaMalloc(%zu B / %.1f MiB) on CUDA%d (free %.1f / %.1f MiB, pool %zu bufs)\n"
+                               "  in %s at %s:%d",
+                               cudaGetErrorString(e), size, (double) size / 1048576.0, device,
+                               (double) free_b / 1048576.0, (double) total_b / 1048576.0, bufs.size(),
+                               __func__, __FILE__, __LINE__);
+            std::abort();
+        }
         bufs.push_back({p, size, true});
         *actual_size = size;
         return p;

@@ -61,6 +61,22 @@ class LiveRate(unittest.TestCase):
                 self.svc._progress(0, st=st)
             self.assertIn(want, out.getvalue())
 
+    def test_waiting_slot_does_not_print_the_readers_progress(self):
+        eng = self.svc.engine = ProcessEngine.__new__(ProcessEngine)
+        eng.batch = 2
+        eng._start_read()
+        eng._note_live("PL 1600 3838 3900 410.3")
+        st = {"started": time.time() - 10, "first_token": None, "prompt_tokens": 3838}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            waiter = threading.Thread(target=self.svc._progress, args=(0,), kwargs={"st": dict(st, slot=1)})
+            waiter.start()
+            waiter.join()
+            self.svc._progress(0, st=dict(st, slot=0))
+        waiting, reading = out.getvalue().splitlines()
+        self.assertIn("s2 read  pp=3838 ", waiting)
+        self.assertNotIn("t/s", waiting)
+        self.assertIn("s1 read  pp=1600/3838 410t/s ", reading)
+
     def test_done_line_formats(self):
         from serve.service_core import done_line, request_timings
         last = {"prompt_ms": 1200.0, "decode_ms": 8560.0, "generated": 412, "reused": 3700,
@@ -86,7 +102,10 @@ class LiveRate(unittest.TestCase):
         self.assertEqual(done_line(0, 100, 0, "stop", False, None, None, 0.0),
                          "[server] s1 done  pp=100/0c  tg=0  end=stop")
         self.assertEqual(done_line(None, 100, 7, "error", False, None, 0.5, 21.0),
-                         "[server] s? done  pp=100/0c  tg=7  ttft=0.5s  end=error")
+                         "[server] s? done  input=100  pp=?/?c  tg=7  ttft=0.5s  end=error")
+        self.assertEqual(done_line(0, 80203, 0, "error", False, None, None, 0.0),
+                         "[server] s1 done  input=80203  pp=?/?c  tg=0  end=error")
+        self.assertIn("pp=3839/3838c", done_line(0, 3839, 10, "error", False, tm, None, 0.0))
         self.assertIn("tg=20 21.0t/s", done_line(0, 100, 20, "stop", False, None, 0.5, 21.0))
 
     def live(self, rows, now):
@@ -116,6 +135,50 @@ class LiveRate(unittest.TestCase):
         self.assertEqual(self.live([(0, 0, 100, 2.0, 0, 0)], now),
                          "[server] live | s1 tg=0/100 0.0t/s | total 0t/s")
         self.assertNotIn("acc=", self.live([(0, 454, 2048, 4.0, 150, 454)], now))      # exact figures only on the done line
+
+    def test_live_line_uses_the_last_two_seconds_not_the_mean_since_the_first_token(self):
+        from types import SimpleNamespace
+        now = time.time()
+        rate, n = [], 0
+        for i in range(2400):
+            n += 1
+            rate.append((now - 10 + i / 300, n))
+        for i in range(300):
+            n += 1
+            rate.append((now - 2 + (i + 1) / 150, n))
+        self.svc.engine = SimpleNamespace(batch=4)
+        self.svc.live_reqs = {0: ({"busy": True, "slot": 0, "generated": n, "max_tokens": 4096,
+                                   "started": now - 11, "first_token": now - 10}, rate)}
+        line = self.svc.live_line(now)
+        self.assertIn(" 150.0t/s", line)   # the last 2 s, not the 270 mean since the first token
+        self.assertIn("| total 150t/s", line)
+
+    def test_window_stats_reuses_thread_storage(self):
+        from unittest.mock import patch
+        eng = ProcessEngine.__new__(ProcessEngine)
+        eng._reset_windows()
+        with patch("serve.engine.process.threading") as threads:
+            eng._count_window(3)
+            self.assertEqual(eng.window_stats(), (1, 3))
+            threads.local.assert_not_called()
+
+    def test_concurrent_first_windows_keep_both_counts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        eng = ProcessEngine.__new__(ProcessEngine)
+        both = threading.Barrier(2, timeout=10)
+
+        def local():
+            both.wait()  # both threads reached the first lookup before either stored a value
+            return threading.local()
+
+        def count(tokens):
+            eng._count_window(tokens)
+            both.wait()
+            return eng.window_stats()
+
+        with patch("serve.engine.process.threading", SimpleNamespace(local=local)), ThreadPoolExecutor(2) as pool:
+            self.assertEqual(list(pool.map(count, (3, 5))), [(1, 3), (1, 5)])
 
     def test_the_engine_counts_windows_per_thread(self):
         eng = ProcessEngine.__new__(ProcessEngine)
@@ -186,6 +249,7 @@ class LiveRate(unittest.TestCase):
         self.svc.status.update(first_token=time.time(), generated=1)
         self.assertEqual(self.svc._prefill_tok_s_mean(), 0.0)
         self.assertEqual(list(gen), [])
+        self.assertEqual((engine.progress, engine.prefill_tok_s_mean), (None, None))
         timings = request_timings(12000, 1, engine.last)
         self.assertEqual(timings["prompt_per_second"], 1000.0)
         engine.lines.put("PP 8000 12000")
@@ -247,11 +311,13 @@ class LiveRate(unittest.TestCase):
         try:
             body = json.dumps({"model": "basalt", "max_tokens": self.TOKENS, "stream": True,
                                "messages": [{"role": "user", "content": "hi"}]}).encode()
-            with urllib.request.urlopen(urllib.request.Request(base + "/v1/chat/completions", data=body,
-                                                               headers={"Content-Type": "application/json"}),
-                                        timeout=30) as r:
+            log = io.StringIO()
+            req = urllib.request.Request(base + "/v1/chat/completions", data=body,
+                                         headers={"Content-Type": "application/json"})
+            with contextlib.redirect_stdout(log), urllib.request.urlopen(req, timeout=30) as r:
                 text = r.read().decode()
             self.assertIn('"error"', text)
+            self.assertIn("pp=?/?c  tg=3", log.getvalue())
             row = svc.metrics()["requests"][0]
             self.assertEqual(row["finish"], "error")
             self.assertEqual(row["output_tokens"], 3)
@@ -357,9 +423,12 @@ class WebApp(unittest.TestCase):
         self.assertIn(b"\"web/app.js\"", body)   # relative (works behind a path-prefixed proxy)
         for icon in (b'"web/favicon.svg"', b'"web/favicon-32.png"', b'"web/apple-touch-icon.png"'):
             self.assertIn(icon, body)
-        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/mark.svg", "image/svg+xml"),
+        self.assertLess(body.index(b'"web/app.css"'), body.index(b'"web/rtl.css"'))
+        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/rtl.css", "text/css"),
+                           ("/web/mark.svg", "image/svg+xml"),
                            ("/web/favicon.svg", "image/svg+xml"), ("/web/favicon-32.png", "image/png"),
-                           ("/web/apple-touch-icon.png", "image/png"), ("/web/salty-card-wave.webp", "image/webp"),
+                           ("/web/apple-touch-icon.png", "image/png"), ("/web/salty-cards.webp", "image/webp"),
+                           ("/web/buddy.css", "text/css"), ("/web/buddy-art.js", "javascript"), ("/web/salty-pixel.webp", "image/webp"),
                            ("/fonts/geist-latin-wght.woff2", "font/woff2"),
                            ("/fonts/geist-mono-latin-wght.woff2", "font/woff2")):
             with self.subTest(path=path):
@@ -431,7 +500,7 @@ class WebApp(unittest.TestCase):
     def test_build_model_path_and_slot_status(self):
         engine = self.svc.engine
         engine.model_path = "models/example.gguf"
-        engine.info = {"version": "0.1.21"}
+        self.svc.build = {"version": "0.1.21", "commit": "4503d9a78a"}   # the binary's --version, read once at start
         try:
             props = json.loads(self.get("/props")[2])
             self.assertEqual(props["model_path"], engine.model_path)
@@ -449,7 +518,7 @@ class WebApp(unittest.TestCase):
         finally:
             with self.svc.status_lock:
                 self.svc.status["busy"] = False
-            del engine.model_path, engine.info
+            del engine.model_path, self.svc.build
         props = json.loads(self.get("/props")[2])
         self.assertNotIn("build_info", props)
         self.assertNotIn("model_path", props)
@@ -619,6 +688,19 @@ class UsageAndStatus(unittest.TestCase):
         self.assertEqual(s["last_timings"]["cache_n"], ClockedEngine.REUSED)
         self.assertIn("at", s["last_timings"])
         self.assertIsNone(s["context"]["elastic_kv_ceiling"])             # an engine without an elastic KV
+
+    def test_v1_status_needs_no_history(self):
+        from serve.util.telemetry import Telemetry
+        tel = Telemetry.__new__(Telemetry)
+        tel.lock = threading.Lock()
+        tel.now = {"gpus": [{"mem_used": 3 << 20}], "ram_used": 2 << 30, "ram_total": 8 << 30}
+        tel.static = {"gpus": [{"name": "card"}]}
+        self.addCleanup(setattr, self.svc, "telemetry", self.svc.telemetry)
+        self.svc.telemetry = tel
+        machine = self.svc.v1_status()["machine"]
+        self.assertEqual(machine["gpu"]["name"], "card")
+        self.assertEqual(machine["gpu"]["used_mib"], 3)
+        self.assertEqual(machine["ram"], {"used_gib": 2, "total_gib": 8})
 
     def test_v1_status_elastic_kv_ceiling(self):
         """The ceiling is the engine's latest INFO elastic_kv_ceiling, as it moves."""
