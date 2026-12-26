@@ -7,7 +7,7 @@ Hy4.1-flash has [its own page](hy41-flash.md).
 ## Summary
 
 - **Against BF16:** the published pack scores mean KLD 0.209 and top-1 86.14% ([below](#against-the-bf16-reference)).
-- **STQ-Trellis pack:** the community `4.000 bpw` pack scores mean KLD 0.1741 and top-1 87.05% against BF16
+- **STQ-Trellis pack:** the community `4.000 bpw` v2 pack with FP16 KV scores mean KLD 0.1601 and top-1 87.82% against BF16
   ([below](#stq-trellis-pair1-v8-pack)).
 - **Placement decides rounding.** A GPU expert and a CPU expert round their activations differently, so a different tier size
   can change the text. With the tiers pinned, a fixed prompt repeats exactly.
@@ -177,6 +177,12 @@ Measured against the BF16 wikitext reference (`hy4flash-bf16-base.kld`, 100 chun
 |---|---|---:|---:|---:|---:|---:|
 | `Hy4-Flash-STQ-4.000bpw-v2.basalt` (`f0ab6e8d`) | `fp16` | 0.1601 | 0.0220 | 2.559 | 87.82% | 19.83 (18.42) |
 | `Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt` (`661502de`, archived `v1`) | `fp8` | 0.1741 | 0.0241 | 2.870 | 87.05% | 19.66 (18.42) |
+
+A separate [paired run](https://gist.github.com/florian862-art/6f240c897589c1d0ace0e97d772ef34c) on `2ef87fe3c` kept all
+experts on two RTX PRO 6000 Blackwell cards in split mode with FP16 KV and the Engram in RAM. Against the same BF16
+reference (100 WikiText chunks, 25,500 rows, T 1), v2 reduced mean KLD by 0.05127 ± 0.00605 and raised top-1 agreement
+by 1.56 ± 0.25 percentage points compared with NVFP4. Perplexity rose from 17.36 to 19.74 (ratio 1.13687 ± 0.01171).
+Errors are paired bootstrap standard errors over chunks.
 
 Separately (not a BF16 comparison), a 36-conversation multi-domain teacher-forced probe (`13,334` assistant rows, `--kv fp16`)
 scored `v2` against the `25L-Q5_K / 16L-Q4_K-Q5_K` hybrid pack at mean KLD `0.0135` (median `0.000047`), top-1 `97.05%`, PPL
