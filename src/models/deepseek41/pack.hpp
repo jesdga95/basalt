@@ -65,7 +65,8 @@ struct EngramInfo {
     std::string path;              ///< the part file that holds the table
     uint64_t file_offset = 0;      ///< offset of row 0 in `path`
     uint64_t rows = 0;
-    int type = 20;                 ///< ggml row type: IQ4_NL (20), Q5_K (13), Q6_K (14), MXFP4 (39) or MXFP8 (43)
+    int type = 20;                 ///< ggml row type: IQ4_NL (20), Q5_K (13), Q6_K (14), MXFP4 (39), MXFP8 (43),
+                                   ///< Q2_0 (42) or Q4_K (12)
     uint32_t row_bytes = 144;
     int row_values = 256;
     std::vector<int> layers;       ///< model layers with an Engram

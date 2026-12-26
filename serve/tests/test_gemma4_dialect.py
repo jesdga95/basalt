@@ -316,18 +316,18 @@ class Parse(unittest.TestCase):
                          [("tool_call", "enable_tools", {"tool_names": ["alert"], "opts": {}})])
 
     def test_malformed_and_truncated_top_level_quoted_keys(self):
-        for body, args in ((r'"\u12zz":1', {}), ('"a" 1', {}), ('<|"|>a<|"|> 1', {}), ('a:1, "b" 2', {"a": 1})):
+        for body, args in ((r'"\u12zz":1', "{"), ('"a" 1', "{"), ('<|"|>a<|"|> 1', "{"), ('a:1, "b" 2', '{"a":1')):
             reply = "Before." + call("f", body) + "After."
             for chunk in splits(reply):
                 events = parse(reply, chunk)
-                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), args, (body, chunk))
+                self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), args, (body, chunk))
                 self.assertFalse([e for e in events if e.kind == "tool_call"], body)
                 self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Before.After.", (body, chunk))
         head = CALL + "call:f{"
-        for cut, want in (('a:1, "b', {"a": 1}), ('a:1, "b" ', {"a": 1}), ('a:1, <|"|>b<|"|> ', {"a": 1}), ('a: ', {})):
+        for cut, want in (('a:1, "b', '{"a":1'), ('a:1, "b" ', '{"a":1'), ('a:1, <|"|>b<|"|> ', '{"a":1'), ('a: ', "{")):
             for chunk in splits(cut):
                 events = parse(head + cut, chunk)
-                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), want, (cut, chunk))
+                self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), want, (cut, chunk))
                 self.assertFalse([e for e in events if e.kind == "tool_call"], cut)
 
     def test_a_string_is_streamed_as_it_arrives(self):
@@ -367,24 +367,24 @@ class Parse(unittest.TestCase):
                 self.assertEqual(merged(events), [("content", reply)])
                 self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_args", "tool_call")])
 
-    def test_a_cut_off_call_is_not_a_call_and_streams_valid_json(self):
+    def test_a_cut_off_call_is_not_a_call_and_stays_open(self):
         head = CALL + "call:f{"
-        for cut, want in (('s:<|"|>hel', {"s": "hel"}), ('s:<|"|>hello<|"|>,', {"s": "hello"}), ("n:42,", {"n": 42}),
-                          ('s:<|"|>a<|"|>,n:tr', {"s": "a"}), ('s:<|"|>a<|"|>,k', {"s": "a"}), ('s:<|"|>a<|"|>,k:', {"s": "a"}),
-                          ("l:[1,2", {}), ("o:{p:[{q:null}", {}), ("n:4", {}), ("", {}), ('s:<|"|>x<|', {"s": "x<|"})):
+        for cut, want in (('s:<|"|>hel', '{"s":"hel'), ('s:<|"|>hello<|"|>,', '{"s":"hello"'), ("n:42,", '{"n":42'),
+                          ('s:<|"|>a<|"|>,n:tr', '{"s":"a"'), ('s:<|"|>a<|"|>,k', '{"s":"a"'), ('s:<|"|>a<|"|>,k:', '{"s":"a"'),
+                          ("l:[1,2", "{"), ("o:{p:[{q:null}", "{"), ("n:4", "{"), ("", "{"), ('s:<|"|>x<|', '{"s":"x')):
             for chunk in splits(cut):
                 events = parse(head + cut, chunk)
                 args = "".join(e.text for e in events if e.kind == "tool_args")
-                self.assertEqual(json.loads(args), want, (cut, chunk))
+                self.assertEqual(args, want, (cut, chunk))
                 self.assertFalse([e for e in events if e.kind == "tool_call"], cut)
 
     def test_a_call_that_makes_no_sense_is_dropped_and_the_answer_goes_on(self):
-        for body, args in (("a:1,b:what", {"a": 1}), ("a:[1;2]", {}), ('a:1 b:2', {}), ("a:{x 1}", {}),
-                           ('a:<|"|>x<|"|> junk', {"a": "x"}), (r'a:"\u12zz"', {}), (r'a:"\u12"', {})):
+        for body, args in (("a:1,b:what", '{"a":1'), ("a:[1;2]", "{"), ("a:1 b:2", "{"), ("a:{x 1}", "{"),
+                           ('a:<|"|>x<|"|> junk', '{"a":"x"'), (r'a:"\u12zz"', "{"), (r'a:"\u12"', "{")):
             reply = "Before." + call("f", body) + "After."
             for chunk in splits(reply):
                 events = parse(reply, chunk)
-                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), args, (body, chunk))
+                self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), args, (body, chunk))
                 self.assertFalse([e for e in events if e.kind == "tool_call"], body)
                 self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Before.After.", (body, chunk))
 
@@ -429,7 +429,7 @@ class Parse(unittest.TestCase):
         self.assertLess(scalar.call_count, 10 * len(items))         # three values an item, each looked at a few times
 
     def test_truncated_and_aborted_long_string_tool_argument(self):
-        # Truncated mid-string (and mid-QUOTE): finish() materializes buffered chunks and closes valid JSON.
+        # Truncated mid-string (and mid-QUOTE): the call stays open where the string was cut.
         payload = "chunk-" * 400
         for tail in ("", "<|", "<|\""):
             p = Gemma4Parser(thinking=False, tools=TOOLS)
@@ -440,14 +440,13 @@ class Parse(unittest.TestCase):
                 evs += p.feed(tail)
             evs += p.finish()
             streamed = "".join(e.text for e in evs if e.kind == "tool_args")
-            self.assertEqual(json.loads(streamed), {"s": payload + tail}, tail)
-            self.assertEqual(p.args["s"], payload + tail, tail)
+            self.assertEqual(streamed, '{"s":"' + payload, tail)
             self.assertFalse([e for e in evs if e.kind == "tool_call"], tail)
 
-        # Malformed call after a long string closes cleanly and resumes content after CALL_END.
+        # Malformed call after a long string stays open, and content resumes after CALL_END.
         reply = "Pre." + call("f", 's:' + QUOTE + payload + QUOTE + " bad") + "Post."
         events = parse(reply, 11)
-        self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"s": payload})
+        self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), '{"s":"' + payload + '"')
         self.assertFalse([e for e in events if e.kind == "tool_call"])
         self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Pre.Post.")
 

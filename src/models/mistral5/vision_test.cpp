@@ -97,5 +97,39 @@ int main() {
                     ok_pin ? "ok" : "FAIL", full / 1048576.0, ring / 1048576.0, ok_ample, ok_leaf, ok_res);
         fail += !ok_pin;
     }
+    // the temporary device region sized from a picture's cells, for the Mistral 5 Nano vision geometry
+    Geometry g{};
+    g.n_embd = 3072;
+    g.v_layers = 30;
+    g.v_width = 2048;
+    g.v_ff = 6144;
+    g.v_heads = 16;
+    g.v_patch = 14;
+    g.v_image = 1540;
+    g.v_merge = 2;
+    struct Room {
+        int w, h, cols, rows;
+        uint64_t bytes;
+    };
+    const Room rooms[] = {
+        {1540, 1540, 55, 55, 916275200ull},
+        {1024, 1024, 37, 37, 590692352ull},
+        {1280, 720, 46, 26, 556679168ull},
+        {512, 512, 19, 19, 392511488ull},
+    };
+    const uint64_t most = ImageEncoder::region_bytes(g);
+    for (const Room& t : rooms) {
+        const ImagePlan p = plan_image(t.w, t.h, g.v_image);
+        const uint64_t b = ImageEncoder::region_bytes(g, p.cols, p.rows);
+        const bool ok = p.cols == t.cols && p.rows == t.rows && b == t.bytes && b <= most;
+        std::printf("%s %dx%d: %dx%d cells, region %llu bytes\n", ok ? "ok" : "FAIL", t.w, t.h, p.cols, p.rows,
+                    (unsigned long long) b);
+        fail += !ok;
+    }
+    if (ImageEncoder::region_bytes(g, 55, 55) != most) {
+        std::printf("FAIL largest plan: region %llu != %llu\n", (unsigned long long) ImageEncoder::region_bytes(g, 55, 55),
+                    (unsigned long long) most);
+        ++fail;
+    }
     return fail ? 1 : 0;
 }

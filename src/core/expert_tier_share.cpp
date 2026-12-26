@@ -1,6 +1,7 @@
 // src/core/expert_tier_share.cpp - post-pinning prompt PeerShare sizing on second cards.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -97,6 +98,20 @@ void ExpertTier::tune_share(size_t card) {
     } else {
         auto fallback = std::make_unique<prefill::PeerShare>();
         if (fallback->open(device_, dev, base_d, ignore)) shares_[card] = std::move(fallback);
+    }
+}
+
+// Each layer's prompt-share prices, from the main card and the card that holds the layer (blocks_ is set).
+void ExpertTier::fill_share_rates() {
+    int main_dev = 0;
+    cudaGetDevice(&main_dev);
+    const core::DeviceRates r0 = core::device_rates(main_dev);
+    rates_.assign((size_t) n_layers_, {});
+    for (size_t card = 0; card < blocks_.lo.size() && card < peers_.size(); ++card) {
+        const core::DeviceRates r1 = core::device_rates(peers_[card]->device());
+        for (int l = blocks_.lo[card]; l < blocks_.hi[card]; ++l) {
+            rates_[(size_t) l] = prefill::share_rates(r0.link_bytes, r0.sm_hz, r1.link_bytes, r1.sm_hz, s_.n_embd, s_.n_ff);
+        }
     }
 }
 

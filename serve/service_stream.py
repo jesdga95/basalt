@@ -30,7 +30,8 @@ class ServiceStream:
     """Service's streaming-input session: the raw run over a stream of prompt chunks."""
 
     def run_stream(self, stream: InputStream, max_new: int, sampling: dict | None, cancel: threading.Event,
-                   session: str | None = None, live=None, pin_session: bool = False) -> Iterator[tuple[str, object]]:
+                   session: str | None = None, live=None, pin_session: bool = False,
+                   *, check_override=None) -> Iterator[tuple[str, object]]:
         """Yield ("piece", str) as text arrives, ("ping", None) as heartbeat (also while the producer is slow),
         ("chunk", (index, done)) when a chunk's generation ends (done in the raw path's shape), then
         ("done", {...}) for the session: finish, completion_tokens over all chunks, the last prompt's
@@ -89,6 +90,8 @@ class ServiceStream:
                     cap = max(1, ctx - CTX_SLACK) if ctx > 0 else 4096
                 prompt_obj = PromptText(self.tok, context, (), clip=unset or self.fit_max_tokens)
             chunk_sampling = {**(sampling or {}), **own} if own else sampling
+            if own and check_override is not None:
+                check_override(chunk_sampling)
             reply: list[str] = []
             gen_ids: list[int] = []
             chunk_done = None

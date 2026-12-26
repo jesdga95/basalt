@@ -91,6 +91,8 @@ struct CardMemory {
     int64_t experts = 0;           ///< routed experts resident here at start
     int64_t experts_full = 0;      ///< resident once the whole context is in use (elastic KV takes their room)
     uint64_t expert_bytes = 0;
+    int sessions = 0;              ///< tensor mode: the slots planned here, each card holding a half of every expert
+    uint64_t tensor_keep = 0;      ///< tensor mode: what comes after the slot states, with the reserve and all halves
     uint64_t used() const { return weights + kv + workspace + runtime + vision + expert_bytes; }
 };
 
@@ -188,8 +190,8 @@ struct TierPeers {
 /// (plan_tier) on the room they leave of `c.free`, with `peers` the second cards' blocks of layers (ExpertTier::peer_spec,
 /// plan_peers) first; its experts at start (beside a short prompt) and at the whole context (the KV's growth past `c.kv`,
 /// beyond what the reserve keeps for it, takes the tier's slots past its homes), and the experts the host computes. A tier
-/// that cannot open sets p.why to `refusal`.
-void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& refusal, MemoryPlan& p, const TierPeers* peers = nullptr);
+/// that cannot open sets p.why to `refusal`. Returns the placement (empty for a tier that cannot open).
+TierFit plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& refusal, MemoryPlan& p, const TierPeers* peers = nullptr);
 
 /// One card's KV floor (--kv-pool full|N) in a dry run: its shape, the family's own function the start holds it by
 /// (core::KvFloorShape), beside the plan's figures where the start holds it: `free` the card's free memory then, `budget`

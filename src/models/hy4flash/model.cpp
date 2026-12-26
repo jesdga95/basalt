@@ -234,7 +234,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
         // plus the 64 MiB its open() keeps back for streams and driver overhead: 384 MiB covers the worst chunk.
         s.peer_prefill_reserve_bytes = 384ull << 20;
     }
-    s.host.bytes = [this] { return engram_ ? engram_->ram_bytes() : 0; };
+    if (card == 0) s.host.bytes = [this] { return engram_ ? engram_->ram_bytes() : 0; };
     return s;
 }
 

@@ -6,6 +6,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/platform/system.hpp"
@@ -244,6 +245,8 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     // The EMA lags one window, negligible at window cadence. Batch windows keep the uniform weight:
     // several sessions share the table and one slot's acceptance cannot speak for all of them.
     drive.d.usage_weight = w * surprise_weight(slot.acc_);
+    const bool prioritize = loan_return_.state.active() && shape_index() == kA3bShape;
+    if (prioritize) loan_return_.state.begin_window(drive.d.usage);
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
@@ -251,6 +254,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
     }
+    if (prioritize) loan_return_.state.end_window(drive.d.usage);
     if (loan_return_.state.active()) ++loan_return_.windows;
     if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
     solo_T_ = r.n_tokens;

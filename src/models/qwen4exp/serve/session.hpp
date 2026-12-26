@@ -87,6 +87,10 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
+    uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                   const ModelSession* const* idle = nullptr, int n_idle = 0) override {
+        return e_.slot_preempt_room_wanted(b_, positions, prompt_tokens, idle, n_idle);
+    }
     void kv_room_take() override;
     int64_t kv_ceiling() override;
     std::string take_vram_line() override;
@@ -118,9 +122,15 @@ public:
 
     // pictures
     bool reads_patches() const override;
-    void images_begin(const std::vector<ImageKvHold>& holds) override { e_.vis_kv_holds = holds; }
+    void images_begin(const std::vector<ImageKvHold>& holds) override;
     basalt::model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                        basalt::model::ImageGrid& grid) override;
+    basalt::model::Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
+                                            size_t second_bytes, basalt::model::ImageEncoding& first,
+                                            basalt::model::ImageEncoding& second) override;
+    bool pairs_images() const override {
+        return e_.o.vision_in_engine && e_.tp.active && e_.aux_vis_enc != nullptr && e_.aux_vis_command;
+    }
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     void images_done() override;
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,

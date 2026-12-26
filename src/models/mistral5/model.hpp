@@ -145,6 +145,7 @@ public:
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
     KvFmt kv_fmt() const { return kv_; }
     bool kv_host_vmm() const { return kv_host_vmm_; }
+    uint64_t kv_host_bytes() const { return kv_host_bytes_; }   ///< every slot's cells in host memory at the full context
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
@@ -183,6 +184,8 @@ public:
     /// --gpu-mode tensor each card of the pair has its own, of the same cells.
     core::SharedKvPool& kv_pool(int rank = 0) const { return kv_pool_[rank]; }
     int reserve_mib() const { return reserve_mib_; }
+    /// The RAM the expert tier could take when it was sized (core::ram_tier_room); 0 without a reading of the free RAM.
+    uint64_t tier_ram_room() const { return tier_ram_room_; }
     // Unified memory can raise the initial floor above the configured VRAM reserve without a loan.
     bool vram_loan() const { return tier_->above_start_floor(); }
     /// Soft device-byte reserve KV growth tries to leave free for a prompt chunk: a full-width chunk's buffers and the
@@ -228,6 +231,7 @@ private:
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes, int rank = 0);
+    void* dense_buf(uint64_t bytes);
     bool pack_paired_downs(int rank, std::string& err);
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
@@ -286,6 +290,9 @@ private:
     bool kv_host_vmm_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_[2];
+    uint8_t* dense_arena_ = nullptr;
+    uint64_t dense_arena_bytes_ = 0;
+    uint64_t dense_at_ = 0;
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Mx8 head_[2];
@@ -308,7 +315,7 @@ private:
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
-    uint64_t prompt_reserve_bytes_ = 0;
+    uint64_t prompt_reserve_bytes_ = 0, tier_ram_room_ = 0, kv_host_bytes_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     std::unique_ptr<TpExpertStore> tp_experts_;
@@ -378,5 +385,7 @@ std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& 
 uint64_t draft_head_bytes(const Geometry& g, size_t ids);
 /// The dry run (--gpu-plan's memory section): the main card's start and, in gpu-mode peer, the experts' blocks on the others.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+/// Sum of 256-byte-aligned dense tensor bytes packed into the main card's single dense weight arena.
+uint64_t dense_weight_bytes(const Pack& pack, bool mtp, std::string& missing);
 
 }  // namespace basalt::models::mistral5
