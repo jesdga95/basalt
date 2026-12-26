@@ -116,6 +116,246 @@ void test_ar_stream_step(Ranks& rk) {
             }
 }
 
+// Chains of steps of mixed row counts, with signal exchanges between them on the same pair and the ranks skewed both ways,
+// from one graph replayed `replays` times: the streams, which keep every update whole, equal the single-GPU chain bit for bit
+// on both ranks. Then updates of NaNs with every bit set, which must arrive like any other value.
+void test_ar_step_chain(Ranks& rk, int replays, const char* when) {
+    constexpr int W = 3072, kCalls = 50, kMaxRows = 32, kRows[] = {1, 1, 5, 1, 32, 9, 1, 8, 2};
+    constexpr size_t kPad = 4u << 20, nu = (size_t) kMaxRows * W, ns = nu * m5::kStreams;
+    const bool is_bf16 = rk.sync[0].link == bk::TpLink::P2P;
+    Rng rng{0x50a4ull};
+    std::vector<float> s0(ns), u[2] = {std::vector<float>(nu + kCalls), std::vector<float>(nu + kCalls)}, sum(nu);
+    for (float& x : s0) x = rng.uni(-1.f, 1.f);
+    for (auto& v : u)
+        for (float& x : v) x = rng.uni(-1.f, 1.f);
+    // call c reads its update from 4 * (c % 12) floats on, so a value left from another turn of the slot is a wrong one
+    const auto at = [](int c) { return (size_t) 4 * (c % 12); };
+    const std::vector<float> wr = {0.3f, -0.2f, 0.9f}, keep((size_t) m5::kStreams, 40.f), norm(W, 1.f);
+    DBuf<float> ds[2] = {{0, ns}, {1, ns}}, du[2] = {{0, nu + kCalls}, {1, nu + kCalls}}, dw[2] = {{0, wr.size()}, {1, wr.size()}},
+                dk[2] = {{0, keep.size()}, {1, keep.size()}}, dn[2] = {{0, norm.size()}, {1, norm.size()}},
+                dout[2] = {{0, nu}, {1, nu}}, dsig[2] = {{0, 64}, {1, 64}};
+    DBuf<uint8_t> pad[2] = {{0, kPad}, {1, kPad}};
+    for (int r = 0; r < 2; ++r) du[r].up(u[r]), dw[r].up(wr), dk[r].up(keep), dn[r].up(norm);
+
+    DBuf<float> rs(0, ns), ru(0, nu), rout(0, nu);
+    rs.up(s0);
+    for (int c = 0; c < kCalls; ++c) {
+        for (size_t i = 0; i < nu; ++i) {
+            const float a = u[0][at(c) + i], b = u[1][at(c) + i];
+            sum[i] = is_bf16 ? bf16_round(a) + bf16_round(b) : a + b;
+        }
+        ru.up(sum);
+        const m5::StreamRead rd[1] = {{dk[0].p, dn[0].p, rout.p, nullptr}};
+        m5::stream_step(rs.p, ru.p, nullptr, dw[0].p, dk[0].p, 0.9f, rd, 1, 1e-5f, kRows[c % std::size(kRows)], W, rk.st[0]);
+        CK(cudaStreamSynchronize(rk.st[0]));
+    }
+    const std::vector<float> want = rs.down();
+
+    int bad = 0;
+    {
+        Graphs gr(rk, [&](int r, cudaStream_t st) {
+            for (int c = 0; c < kCalls; ++c) {
+                if (c % 5 == 0 && r == (c / 5) % 2) CK(cudaMemsetAsync(pad[r].p, c, kPad, st));
+                if (c % 7 == 3) bk::tp_allreduce_f32(du[r].p, dsig[r].p, 64, rk.sync[r], st);
+                const m5::StreamRead rd[1] = {{dk[r].p, dn[r].p, dout[r].p, nullptr}};
+                m5::tp_ar_stream_step(ds[r].p, du[r].p + at(c), nullptr, dw[r].p, dk[r].p, 0.9f, rd, 1, 1e-5f,
+                                      kRows[c % std::size(kRows)], W, rk.sync[r], st);
+            }
+        });
+        for (int i = 0; i < replays; ++i) {
+            ds[0].up(s0), ds[1].up(s0);
+            gr.replay();
+            rk.sync_all();
+            bad += !same_bits(ds[0].down(), want) + !same_bits(ds[1].down(), want);
+        }
+    }
+    expect(bad == 0 && rk.healthy(), "tp_ar_stream_step %s chain%s: %d exchanges, %d of %d streams differ from the single-GPU chain",
+           rk.name(), when, replays * kCalls, bad, 2 * replays);
+
+    std::vector<float> ones(nu + kCalls);
+    std::memset(ones.data(), 0xff, ones.size() * sizeof(float));
+    for (int r = 0; r < 2; ++r) du[r].up(ones), ds[r].up(s0);
+    for (int rows : {1, 1, 1, 1, 1, 3})
+        rk.run([&](int r, cudaStream_t st) {
+            const m5::StreamRead rd[1] = {{dk[r].p, dn[r].p, dout[r].p, nullptr}};
+            m5::tp_ar_stream_step(ds[r].p, du[r].p, nullptr, dw[r].p, dk[r].p, 0.9f, rd, 1, 1e-5f, rows, W, rk.sync[r], st);
+        });
+    rk.sync_all();
+    bool nan = true;
+    for (int r = 0; r < 2; ++r) {
+        const auto o = dout[r].down();
+        for (size_t i = 0; i < (size_t) 3 * W; ++i) nan = nan && std::isnan(o[i]);
+    }
+    expect(nan && rk.healthy(), "tp_ar_stream_step %s%s: all-ones NaN updates arrive as NaNs", rk.name(), when);
+}
+
+// n floats a failed kernel must leave as they are: each its own bits, none zero or NaN.
+std::vector<float> canary_f32(size_t n, uint32_t base) {
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t b = base + (uint32_t) i;
+        std::memcpy(&v[i], &b, 4);
+    }
+    return v;
+}
+std::vector<uint8_t> canary_u8(size_t n) {
+    std::vector<uint8_t> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = (uint8_t) (1 + i % 251);
+    return v;
+}
+
+// The device itself reported a failed wait (the host raises the abort word only).
+bool device_gave_up(const Ranks& rk) { return *reinterpret_cast<const volatile uint32_t*>(rk.sync[0].h_timeout) != 0u; }
+
+// Two steps only rank 0 launched, aborted while they wait: they store nothing, and the pair is as good as new.
+void test_ar_step_recovery(Ranks& rk) {
+    constexpr int W = 3072;
+    const auto s0 = canary_f32((size_t) W * m5::kStreams, 0x3f000000u), o0 = canary_f32(W, 0x41000000u);
+    DBuf<float> s(0, s0.size()), u(0, W), g(0, m5::kStreams), n(0, W), o(0, W);
+    s.up(s0), o.up(o0), u.up(std::vector<float>(W, 1.f)), n.up(std::vector<float>(W, 1.f));
+    const m5::StreamRead rd[1] = {{g.p, n.p, o.p, nullptr}};
+    for (int i = 0; i < 2; ++i)
+        m5::tp_ar_stream_step(s.p, u.p, nullptr, g.p, g.p, 0.9f, rd, 1, 1e-5f, 1, W, rk.sync[0], rk.st[0]);
+    (void) cudaStreamQuery(rk.st[0]);
+    bk::tp_sync_abort(rk.sync[0]);
+    CK(cudaStreamSynchronize(rk.st[0]));
+    const bool kept = same_bits(s.down(), s0) && same_bits(o.down(), o0), reported = device_gave_up(rk);
+    std::string err;
+    const bool recovered = bk::tp_sync_recover(rk.sync, 5000, err);
+    expect(kept && reported && recovered && rk.healthy(),
+           "tp_ar_stream_step %s: a lone rank gives up on abort (outputs kept %d, reported %d) and the pair recovers %s",
+           rk.name(), kept, reported, err.c_str());
+    test_ar_step_chain(rk, 4, " after the recovery");
+}
+
+// One rank's step while the peer's values do not come: none of them or, over P2P, all but a few words of the middle row
+// (the test writes the word inbox in the peer's place). The wait ends by the abort word or by its own timeout. A row that
+// misses a value, and every row past the step's, keeps each output byte; a row that has all of its values stores the
+// single-GPU step's; the device reports the failure; and after the reset both ranks' step is right again.
+void test_ar_step_failed_wait(Ranks& rk) {
+    constexpr int W = 3072, V = W / 4, kRows = 3, kS = m5::kStreams;
+    constexpr size_t nu = (size_t) (kRows + 1) * W, ns = nu * kS, qb = (W / 32) * 36, nq = (kRows + 1) * qb;
+    const bool words = rk.sync[0].link == bk::TpLink::P2P;
+    struct Miss { const char* what; int lo, hi; };   // the words [lo, hi) of the middle row; hi == 0: everything
+    std::vector<Miss> misses = {{"everything", 0, 0}};
+    if (words) misses.insert(misses.end(), {{"word 0", 0, 1}, {"the last word", V - 1, V}, {"one warp's words", 416, 448}});
+    Rng rng{0xfa11ull};
+    std::vector<float> s0(ns), u[2] = {std::vector<float>(nu), std::vector<float>(nu)}, sum(nu), norm(W);
+    for (float& x : s0) x = rng.uni(0.25f, 1.f);
+    for (auto& v : u)
+        for (float& x : v) x = rng.uni(-1.f, 1.f);
+    for (float& x : norm) x = rng.uni(0.5f, 1.5f);
+    for (size_t i = 0; i < nu; ++i) sum[i] = words ? bf16_round(u[0][i]) + bf16_round(u[1][i]) : u[0][i] + u[1][i];
+    const std::vector<float> gate = {0.3f, -0.2f, 0.9f}, c0 = canary_f32(nu, 0x41000000u), c1 = canary_f32(nu, 0x42000000u);
+    const std::vector<uint8_t> cq = canary_u8(nq);
+    DBuf<float> ds[2] = {{0, ns}, {1, ns}}, du[2] = {{0, nu}, {1, nu}}, dg[2] = {{0, gate.size()}, {1, gate.size()}},
+                dn[2] = {{0, norm.size()}, {1, norm.size()}}, do0[2] = {{0, nu}, {1, nu}}, do1[2] = {{0, nu}, {1, nu}};
+    DBuf<uint8_t> dq[2] = {{0, nq}, {1, nq}};
+    for (int r = 0; r < 2; ++r) du[r].up(u[r]), dg[r].up(gate), dn[r].up(norm);
+    DBuf<float> rs(0, ns), ru(0, nu), ro0(0, nu), ro1(0, nu);
+    ru.up(sum);
+    int n_case = 0;
+    for (int rows : {1, kRows}) {
+        rs.up(s0);
+        const m5::StreamRead rrd[2] = {{dg[0].p, dn[0].p, ro0.p, nullptr}, {dg[0].p, dn[0].p, ro1.p, nullptr}};
+        m5::stream_step(rs.p, ru.p, nullptr, dg[0].p, dg[0].p, 0.9f, rrd, 2, 1e-5f, rows, W, rk.st[0]);
+        CK(cudaStreamSynchronize(rk.st[0]));
+        const auto want_s = rs.down(), want_o0 = ro0.down(), want_o1 = ro1.down();
+        for (int nr : {0, 1, 2})
+            for (const Miss& m : misses)
+                for (bool timeout : {false, true}) {
+                    if (timeout && (rows == 1 || nr != 1)) continue;   // a second each
+                    const int me = n_case++ & 1, hole = rows / 2;
+                    const bk::TpSync& sy = rk.sync[me];
+                    auto step = [&](int r, cudaStream_t st) {
+                        const m5::StreamRead rd[2] = {{dg[r].p, dn[r].p, do0[r].p, nr == 1 ? dq[r].p : nullptr},
+                                                      {dg[r].p, dn[r].p, do1[r].p, dq[r].p}};
+                        m5::tp_ar_stream_step(ds[r].p, du[r].p, nullptr, dg[r].p, dg[r].p, 0.9f, rd, nr, 1e-5f, rows, W,
+                                              rk.sync[r], st);
+                    };
+                    ds[me].up(s0), do0[me].up(c0), do1[me].up(c1), dq[me].up(cq);
+                    if (m.hi > 0) {
+                        std::vector<uint16_t> wire((size_t) rows * W);
+                        for (size_t i = 0; i < wire.size(); ++i) wire[i] = bf16_rne(u[1 - me][i]);
+                        std::fill_n(wire.begin() + (size_t) hole * W + 4 * m.lo, 4 * (m.hi - m.lo), (uint16_t) 0xffff);
+                        uint64_t ep = 0;
+                        CK(cudaSetDevice(rk.dev[me]));
+                        CK(cudaMemcpy(&ep, sy.my_epoch, sizeof ep, cudaMemcpyDeviceToHost));
+                        const size_t slot = (size_t) ((ep + 1) % (uint64_t) bk::TpSync::kSlots);
+                        CK(cudaMemcpy(sy.my_words + slot * (size_t) (sy.max_f32_elems / 4), wire.data(),
+                                      wire.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                        CK(cudaDeviceSynchronize());
+                    }
+                    if (!timeout) bk::tp_sync_abort(sy);
+                    CK(cudaSetDevice(rk.dev[me]));
+                    step(me, rk.st[me]);
+                    CK(cudaStreamSynchronize(rk.st[me]));
+                    const bool reported = device_gave_up(rk) && !rk.healthy();
+
+                    const auto g_s = ds[me].down(), g_o0 = do0[me].down(), g_o1 = do1[me].down();
+                    const auto g_q = dq[me].down();
+                    int touched = 0, wrong = 0;   // rows
+                    for (int row = 0; row <= kRows; ++row) {
+                        const size_t at = (size_t) row * W, sat = at * kS, qat = (size_t) row * qb;
+                        const bool keep = row >= rows || m.hi == 0 || row == hole;
+                        const bool k0 = std::memcmp(&g_o0[at], &c0[at], W * 4) == 0, k1 = std::memcmp(&g_o1[at], &c1[at], W * 4) == 0;
+                        const bool kq = std::memcmp(&g_q[qat], &cq[qat], qb) == 0;
+                        if (keep) {
+                            touched += !(k0 && k1 && kq && std::memcmp(&g_s[sat], &s0[sat], (size_t) kS * W * 4) == 0);
+                            continue;
+                        }
+                        bool ok = std::memcmp(&g_s[sat], &want_s[sat], (size_t) kS * W * 4) == 0;
+                        ok = ok && k0 == (nr < 1) && k1 == (nr < 2) && kq == (nr < 1);
+                        for (int c = 0; c < W && ok; ++c)
+                            ok = (nr < 1 || std::fabs(g_o0[at + c] - want_o0[at + c]) <= 1e-4f) &&
+                                 (nr < 2 || std::fabs(g_o1[at + c] - want_o1[at + c]) <= 1e-4f);
+                        wrong += !ok;
+                    }
+
+                    std::string err;
+                    const bool recovered = bk::tp_sync_recover(rk.sync, 5000, err) && rk.healthy();
+                    bool reuse = false;
+                    if (recovered) {
+                        ds[0].up(s0), ds[1].up(s0);
+                        rk.run(step);
+                        reuse = rk.healthy() && same_bits(ds[0].down(), want_s) && same_bits(ds[1].down(), want_s);
+                    }
+                    expect(reported && touched == 0 && wrong == 0 && recovered && reuse,
+                           "tp_ar_stream_step %s rank %d rows=%d reads=%d, %s missing, %s: reported %d, %d kept rows touched, "
+                           "%d whole rows wrong, recovered %d, reuse exact %d %s", rk.name(), me, rows, nr, m.what,
+                           timeout ? "timeout" : "abort", reported, touched, wrong, recovered, reuse, err.c_str());
+                    if (!recovered) return;
+                }
+    }
+    test_ar_step_chain(rk, 4, " after the failed waits");
+}
+
+// The drafter's fused all-reduce on one rank alone: it reports the failure and leaves both outputs as they were.
+void test_mtp_ffn_failed_wait(Ranks& rk) {
+    constexpr int W = 3072;
+    int n_case = 0;
+    for (int rows : {1, 3})
+        for (bool timeout : {false, true}) {
+            const int me = n_case++ & 1;
+            const size_t n = (size_t) rows * W;
+            const auto c = canary_f32(n, 0x41000000u);
+            const auto cq = canary_u8((size_t) rows * (W / 32) * 36);
+            DBuf<float> a(me, n), res(me, n), norm(me, W), out(me, n);
+            DBuf<uint8_t> q(me, cq.size());
+            a.up(std::vector<float>(n, 1.f)), res.up(std::vector<float>(n, 1.f)), norm.up(std::vector<float>(W, 1.f));
+            out.up(c), q.up(cq);
+            if (!timeout) bk::tp_sync_abort(rk.sync[me]);
+            CK(cudaSetDevice(rk.dev[me]));
+            m5::tp_mtp_ffn_ar_norm(a.p, a.p, res.p, norm.p, 1e-5f, rows, W, out.p, q.p, rk.sync[me], rk.st[me]);
+            CK(cudaStreamSynchronize(rk.st[me]));
+            const bool reported = device_gave_up(rk), kept = same_bits(out.down(), c) && q.down() == cq;
+            std::string err;
+            const bool recovered = bk::tp_sync_recover(rk.sync, 5000, err) && rk.healthy();
+            expect(reported && kept && recovered, "tp_mtp_ffn_ar_norm %s rank %d rows=%d alone, %s: reported %d, outputs kept %d, "
+                   "recovered %d %s", rk.name(), me, rows, timeout ? "timeout" : "abort", reported, kept, recovered, err.c_str());
+        }
+}
+
 void bench_ar_wire(Ranks& rk) {
     constexpr int W = 3072, kCalls = 200, kMaxRows = 32;
     std::vector<float> host((size_t) kMaxRows * m5::kStreams * W);

@@ -41,6 +41,9 @@ struct TpSync {
 
     float* my_recv_f32 = nullptr;   ///< [kSlots * max_f32_elems] (local VRAM, or the host region)
     float* peer_recv_f32 = nullptr; ///< the peer's my_recv_f32
+    uint64_t* my_words = nullptr;   ///< P2P with `words`: local VRAM [kSlots * max_f32_elems / 4], four BF16 a word that
+                                    ///< is its own arrival flag (tp_sync.cuh, kWordEmpty until the peer writes it)
+    uint64_t* peer_words = nullptr; ///< the peer's my_words
 
     // Separate epoch/signal pair for rank-1 -> rank-0 LM head logit / top-k push
     uint64_t* head_epoch = nullptr;
@@ -98,9 +101,10 @@ struct TpSync {
 /// `max_f32_elems` per slot (zero or a multiple of four) and, with `sliced_elems` > 0 (the prompt path's pair), the sliced all-reduce's receive area,
 /// streams and events (with `sliced_f32`, an FP32 all-gather receive area instead of the BF16 one); a decode pair of
 /// 65536 or more a slot also has rank 0's head top-k inbox. `packed`: the prompt pair of the packed all-reduce
-/// (tp_packed_*), with a send area in place of the all-gather one.
+/// (tp_packed_*), with a send area in place of the all-gather one.  With `words`, a P2P pair also has the inbox of
+/// self-flagging words.
 bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_t sliced_elems, TpLink link,
-                   std::string& err, bool sliced_f32 = false, bool packed = false);
+                   std::string& err, bool sliced_f32 = false, bool packed = false, bool words = false);
 
 /// Frees paired TP=2 sync buffers.
 void tp_sync_free(TpSync pair[2]);
@@ -112,9 +116,10 @@ void tp_sync_abort(const TpSync& sync);
 bool tp_sync_timed_out(const TpSync& sync);
 
 /// After a failed window: raises the abort word (so no wait of the pair still spins), waits up to `wait_ms` for both
-/// cards to finish their work, then zeroes the pair's counters, flags and host epochs and clears the abort and timeout
-/// words, so the next all-reduce starts as the first did.  Nothing to do (true) when the pair did not fail.  False with
-/// `err` when a card did not finish in time or reports an error: the cards no longer agree, and the engine ends.
+/// cards to finish their work, then zeroes the pair's counters, flags and host epochs, empties its word inbox and clears
+/// the abort and timeout words, so the next all-reduce starts as the first did.  Nothing to do (true) when the pair did
+/// not fail.  False with `err` when a card did not finish in time or reports an error: the cards no longer agree, and the
+/// engine ends.
 bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err);
 
 /// Deterministic 2-GPU FP32 All-Reduce (`out = rank0_in + rank1_in`, in-place safe). n_elems must be divisible by 4;

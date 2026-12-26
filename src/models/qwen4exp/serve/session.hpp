@@ -3,6 +3,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include "fixed_prefix.hpp"
 #include "basalt/core/head_draws.hpp"
 #include <limits>
 
@@ -35,6 +36,11 @@ public:
         return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
     }
     int64_t prompt_checkpoint_rows() const override;
+    std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const override {
+        if (!e_.tp.active || !e_.pf_parts.empty() || e_.o.prompt_cache_every != 0) return std::nullopt;
+        return fixed_prefix_cut(from, before, e_.sp.chunk(), e_.tp.sp.chunk(), e_.o.short_read,
+                                prefill_mixed_images());
+    }
     bool shares_prompt_prefixes() const override;
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }

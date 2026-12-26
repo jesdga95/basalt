@@ -17,6 +17,7 @@
 #include "basalt/platform/win.hpp"
 #include <fcntl.h>   // _O_BINARY
 #include <io.h>      // _fileno, _setmode
+#include <dwmapi.h>   // DwmSetWindowAttribute
 #include <psapi.h>   // K32GetProcessMemoryInfo
 #else
 #include <fcntl.h>
@@ -207,6 +208,33 @@ bool leave_background_priority() {
     return raised;
 }
 
+namespace {
+
+DWORD WINAPI battery_window_thread(void*) {
+    HINSTANCE self = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = self;
+    wc.hIcon = LoadIconW(self, MAKEINTRESOURCEW(1));   // the program's icon (src/platform/basalt.rc.in)
+    wc.lpszClassName = L"BasaltBatteryUsage";
+    if (RegisterClassW(&wc) == 0) return 0;
+    HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"Basalt", WS_POPUP,
+                                  -32000, -32000, 1, 1, nullptr, nullptr, self, nullptr);
+    if (window == nullptr) return 0;
+    BOOL cloak = TRUE;   // DWM never draws it; it still counts as visible
+    (void) DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof cloak);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+    return 0;
+}
+
+}  // namespace
+
+void show_in_battery_usage() {
+    if (HANDLE h = CreateThread(nullptr, 0, battery_window_thread, nullptr, 0, nullptr)) CloseHandle(h);
+}
+
 bool gpu_memory_pages() { return true; }
 
 bool StayAwake::supported() noexcept { return true; }
@@ -308,6 +336,8 @@ void prefer_oom_victim() {
 
 bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
 bool leave_background_priority() { return false; }   // a nice value is the user's to choose here
+
+void show_in_battery_usage() {}   // nothing to show on this OS
 
 // WSL2 reaches the GPU through the Windows driver, which pages
 bool gpu_memory_pages() { return host_os_name() == "WSL2"; }
