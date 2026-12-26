@@ -194,6 +194,40 @@ class StreamSession(unittest.TestCase):
     def test_a_bad_chunk_line_is_a_400_before_the_stream(self):
         self.assertEqual(self.post(ndjson(REQUEST) + b"{oops}\n")[0], 400)
 
+    def test_a_sampling_cap_is_checked_before_generation(self):
+        for cap in (False, 0.5, -2, "1", []):
+            with self.subTest(cap=cap):
+                body = ndjson(REQUEST, {"prompt": "A", "sampling": {"max_new": cap}})
+                status, _, rest = self.post(body)
+                self.assertEqual(status, 400)
+                self.assertIn("max_new", json.loads(rest)["error"]["message"])
+        self.assertEqual(self.engine.requests, [])
+
+    def test_a_chunk_cap_takes_precedence_over_the_sampling_cap(self):
+        body = ndjson({"stream": False, "max_tokens": 2},
+                      {"prompt": "A", "max_tokens": None, "sampling": {"max_new": 1}},
+                      {"prompt": "B", "max_tokens": 3, "sampling": {"max_new": 1}},
+                      {"prompt": "C", "sampling": {"max_new": None}})
+        status, _, rest = self.post(body)
+        self.assertEqual(status, 200)
+        self.assertEqual([c["text"] for c in json.loads(rest)["chunks"]], ["o", "two", "tw"])
+
+    def test_a_bad_sampling_cap_ends_the_stream_after_the_previous_chunk(self):
+        body = ndjson(REQUEST, {"prompt": "A"},
+                      {"prompt": "B", "max_tokens": None, "sampling": {"max_new": "bad-cap"}},
+                      {"prompt": "C"})
+        status, _, rest = self.post(body)
+        events, _, done = self.events(rest)
+        self.assertEqual(status, 200)
+        self.assertTrue(done)
+        self.assertEqual(len(self.engine.requests), 1)
+        self.assertEqual([e["chunk"] for e in events if "done" in e], [0])
+        self.assertEqual(sum("error" in e for e in events), 1)
+        error = events[-1]["error"]
+        self.assertEqual(error["type"], "invalid_request_error")
+        self.assertIn("max_new", error["message"])
+        self.assertNotIn("bad-cap", error["message"])
+
     def test_an_ids_session_with_a_string_stop_is_a_400(self):
         body = ndjson({**REQUEST, "stop": ["ne"]}, {"prompt_tokens": [65]}, {"prompt_tokens": [66]})
         status, _, rest = self.post(body)
