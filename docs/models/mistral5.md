@@ -145,6 +145,7 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   beside a peer, or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
   the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
+  Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
 - **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
   RAM mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
   `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
