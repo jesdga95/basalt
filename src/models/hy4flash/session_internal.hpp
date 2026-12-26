@@ -302,19 +302,17 @@ private:
     // session_engram.cpp
     bool engram(int l, int64_t pos0, int R, const int32_t* tokens, std::string& err);
 
-    // What the Engram reads of a prompt need is known from the token ids alone: every Engram layer's rows for the whole chunk are
-    // asked for before the first layer runs, so the SSD works while the GPU does the layers in between.
+    // Read one Engram layer ahead, so later lookups leave the first layer's reads at the front of the queue.
     struct Prefetch {
         std::vector<float> valid;
         std::vector<uint8_t> raw;    // the rows read here, in order
-        std::vector<int> at;         // [row] its place in raw, or -1 for a row asked for early
+        std::vector<int> at;         // [row] its place in raw, or -1 - k for early_[k]
         ngram::PleReader::Ticket tk;
         bool issued = false, collected = false;
     };
     std::vector<Prefetch> pf_;
     int64_t pf_pos0_ = 0;
     int pf_R_ = 0;
-    std::vector<int> pf_own_;
     // Next prompt chunk's first Engram layer pre-issued while the current chunk finishes layers after its last Engram layer.
     Prefetch next_pf_;
     int64_t next_pf_pos0_ = 0;
@@ -322,19 +320,17 @@ private:
     int64_t next_chunk_pos0_ = 0;
     int next_chunk_R_ = 0;
     const int32_t* next_chunk_toks_ = nullptr;
-    // A decode window's rows are known before it runs: the anchor's when the drafter starts, each draft's as the heads make it.
-    // Their Engram rows are asked for then (every Engram layer's rows of a window row in one ticket), so they land during the
-    // draft instead of during layer 0; the window takes a row whose position, token and two tokens before match.
+    // Start the first Engram layer's reads as the drafter produces the anchor and each draft.
+    // The verifier reuses a row only when the position, token and two preceding tokens match.
     struct EarlyRow {
         int64_t pos = 0;
         int32_t tok = 0, p1 = 0, p2 = 0;
         float valid = 1.f;
-        std::vector<uint8_t> raw;    // [Engram layer][column][row bytes]
+        std::vector<uint8_t> raw;    // [column][row bytes]
         ngram::PleReader::Ticket tk;
         bool collected = false;
     };
     std::vector<EarlyRow> early_;
-    std::vector<int> early_of_;      // [window row] its early row, or -1
     int64_t early_pos_ = -1;         // the window the drafter is making
     int32_t early_tok_[kMaxWindow] = {};
 
@@ -442,6 +438,17 @@ private:
     bool ensure_tier_staging(std::string& err);
     bool ensure_tier(std::string& err);
     bool moe(int l, int R, std::string& err, bool fuse_tail = false);
+    bool warm_routes_ = false;
+    std::vector<int> warm_ids_;
+    bool warm_experts(int tl, int rows, std::string& err);
+    // The host may still be reading this layer's hint as the card publishes the next.
+    // Alternate the unused tail of the mapped id buffer and the two prompt events.
+    static int hint_offset(int tl) {
+        static_assert(kLookupK >= 3 * kSoloK);
+        return (1 + (tl & 1)) * kSoloK;
+    }
+    cudaEvent_t hint_event(int tl) const { return (tl & 1) ? ids_done_ : ids_ev_; }
+    void moe_router(int l, int R, int32_t* ids, float* weights, bool lossy);
     void moe_head(int l, int R, bool prompt);
     void moe_tail(int l, int R);
 
@@ -498,10 +505,9 @@ private:
     bool await_ids(std::string& err);
 
     // While a layer's weighted sum waits for the CPU's and the second card's rows, the card's memory idles once its own experts
-    // are done: the next layer's two largest products, its attention gate and output (the head after the last layer), are read
-    // into L2 meanwhile, up to kReadAheadBytes, so those products read L2 instead of memory. The requests start behind the
-    // card's experts and stop once the wait is over; they change no result.
-    static constexpr uint64_t kReadAheadBytes = 56ull << 20;
+    // are done. Read the next layer's attention gate, query expansion and output weights into L2 in order of use, up to
+    // kReadAheadBytes. The final layer reads the vocabulary head. The requests stop once the wait is over.
+    static constexpr uint64_t kReadAheadBytes = 80ull << 20;
     void read_ahead(int l, uint32_t word, cudaStream_t st);
     bool moe_group(int l, int tl, const kernels::NativeExpertLayout& lay, int g0, int G, std::string& err);
     template <class Put>
