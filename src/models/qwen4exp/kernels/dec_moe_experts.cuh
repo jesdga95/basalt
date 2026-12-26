@@ -20,8 +20,7 @@ constexpr int kDmTileEnt = 12;            // entries of one group the down phase
 constexpr int kDmSpan = 64;               // down rows per work item
 
 __device__ __forceinline__ unsigned int dm_ld(const unsigned int* word) {
-    return cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(*const_cast<unsigned int*>(word))
-        .load(cuda::memory_order_relaxed);
+    return device_load_relaxed(word);
 }
 
 constexpr int kDmTileEnt8 = 8;   // entries of one expert an item of the tensor-core experts takes (dm_tile_experts)

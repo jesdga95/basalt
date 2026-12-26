@@ -156,7 +156,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     if (tid == 0) {
         const unsigned int arrived = atomicAdd(a.ctr, 1u) + 1u;
         if (arrived == gridDim.x) {
-            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
+            fence_acquire_device();
             *a.ctr = 0u;
             __threadfence_system();
             if (a.stats != nullptr) a.stats[0] = dm_clock();

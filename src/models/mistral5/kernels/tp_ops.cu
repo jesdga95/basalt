@@ -280,7 +280,7 @@ __device__ __forceinline__ bool doorbell_spin_tp(const uint32_t* flag, uint32_t 
             until_abort = abort_every;
         }
         if (bk::doorbell_load_relaxed(flag) == want) {
-            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+            bk::fence_acquire_system();
             return true;
         }
         spin_pause();

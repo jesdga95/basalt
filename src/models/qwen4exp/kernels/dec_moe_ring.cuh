@@ -25,7 +25,7 @@ __device__ __forceinline__ bool dm_arrive(unsigned int* arrive, unsigned int tar
         last = atomicAdd(arrive, 1u) + 1u == target;
         if (last) {
             // Acquire all earlier arrivals before reusing the counters they observed.
-            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
+            fence_acquire_device();
             for (int g = 0; g < ng; ++g) done[g] = 0u;
             __threadfence();
         }
@@ -228,7 +228,7 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const uint8_t* 
         // Acquire the length and list only after observing their publication.
         s_n = 0;
         if (dm_ld(go) < next && dm_ld(a.arrive + kDmWarmRing) >= next) {
-            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
+            fence_acquire_device();
             s_n = a.arrive[kDmWarmN];
         }
     }
