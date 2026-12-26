@@ -180,6 +180,7 @@ struct Prefill::Impl {
     int device = -1;
     float* hand[2] = {};
     int64_t hand_rows = 0;                   // the rows each hand-off buffer holds
+    size_t hand_row_bytes = 0;               // ... and a row's bytes: BF16 from `init`, FP32 from `reserve_hand_off`
     // the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;
