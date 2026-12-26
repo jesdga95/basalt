@@ -1,5 +1,6 @@
 #include "grouped_plan.hpp"
 #include "run.hpp"
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
