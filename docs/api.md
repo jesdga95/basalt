@@ -66,8 +66,9 @@ check that both pages still render.
   ```
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
-- On `/v1/chat/completions` and `/v1/messages`, an image content part may name a `uuid`. Send its data or URL on
-  the first request; later requests may send `{"type":"image_url","image_url":null,"uuid":"frame-1"}`.
+- On `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/messages/count_tokens`, an image part may
+  name a `uuid`. On Responses use `input_image` in a message or in a function or custom tool's output.
+  Send its data or URL on the first request. Later requests may send `{"type":"image_url","image_url":null,"uuid":"frame-1"}`.
   This also works for an image in a tool result's content.
   With an API key the references belong to that key. Without a key, save the response's
   `X-Basalt-Image-Session` header and send it on later requests. Knowing an image UUID alone grants no access.
