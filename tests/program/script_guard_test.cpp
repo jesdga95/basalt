@@ -425,6 +425,53 @@ void test_pending_utf8_guard() {
           "fallback cannot complete a banned Bopomofo or Hangul character");
 }
 
+void test_prefix_primitives() {
+    // 0: "hello" (Latin), 1: "Привет" (Cyrillic), 2: "`", 3: "```", 4: "\xE3", 5: "\x90\x80" (CJK Ext-A),
+    // 6: "\x88\x80" (neutral E3 cont U+3200), 7: "<eos>"
+    std::vector<std::string> bytes = {"hello", "Привет", "`", "```", "\xE3", "\x90\x80", "\x88\x80", "<eos>"};
+    std::vector<int32_t> ends = {7};
+    ScriptVocab sv;
+    sv.build(bytes, ends);
+    const std::vector<float> no_bias;
+    const std::vector<int64_t> eos = {7};
+
+    // 1. redraw_bias switches to pending_utf8_bias only when utf8_len > 0 at accepted prefix.
+    ScriptGuard g;
+    const int64_t prompt[] = {0};
+    g.begin(CommonOptions::ScriptFilter::ban_cjk, &sv, prompt, 1);
+    std::shared_ptr<const std::vector<float>> sb;
+    std::vector<float> scratch;
+    const std::vector<float>* bp = nullptr;
+    check(g.redraw_bias(&sv, no_bias, sb, scratch, bp) && bp != nullptr && (*bp)[0] == 0.0f && (*bp)[5] == 0.0f,
+          "redraw_bias uses static bias when utf8_len == 0");
+
+    g.advance_token(&sv, 4);   // commit ambiguous 0xE3 (e.g. from grammar redraw)
+    check(g.utf8_len == 1 && g.utf8_buf[0] == 0xE3u && g.emitted_pos == 1, "advance_token records pending 0xE3");
+    check(g.redraw_bias(&sv, no_bias, sb, scratch, bp) && bp != nullptr && std::isinf((*bp)[0]) &&
+              std::isinf((*bp)[5]) && (*bp)[6] == 0.0f,
+          "redraw_bias uses pending_utf8_bias when accepted prefix ends with 0xE3");
+
+    g.advance_token(&sv, 6);   // commit neutral continuation
+    check(g.utf8_len == 0 && g.emitted_pos == 2, "advance_token clears pending UTF-8 after completion");
+
+    // 2. ban-latin: redraw_bias suppresses script bias inside code spans, and resampled tick/fence updates state.
+    const int64_t ru_prompt[] = {1};
+    g.begin(CommonOptions::ScriptFilter::ban_latin, &sv, ru_prompt, 1);
+    check(g.redraw_bias(&sv, no_bias, sb, scratch, bp) && (*bp)[0] < 0.0f,
+          "ban-latin redraw_bias penalizes Latin outside code spans");
+    int32_t out_tick[] = {0};  // Latin outside code -> resampled to "`" (opens inline code)
+    int emit_a = 0, a = 0;
+    check(g.check_window(&sv, out_tick, 0, emit_a, a, 1, eos, no_bias,
+                         [&](int, const std::vector<float>&, int32_t& tok) { tok = 2; return true; }),
+          "ban-latin resample to backtick succeeds");
+    check(g.inline_open, "check_window updates inline_open when resample picks a backtick");
+    check(!g.redraw_bias(&sv, no_bias, sb, scratch, bp) && bp == &no_bias,
+          "ban-latin redraw_bias is inactive inside an open code span");
+    g.advance_token(&sv, 2);
+    check(!g.inline_open && g.redraw_bias(&sv, no_bias, sb, scratch, bp),
+          "closing backtick re-enables ban-latin redraw_bias");
+}
+
 }  // namespace
 
 int main() {
@@ -434,6 +481,7 @@ int main() {
     test_vocab_and_guard();
     test_ban_latin();
     test_pending_utf8_guard();
+    test_prefix_primitives();
     if (g_fail == 0) std::printf("script_guard_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
 }
