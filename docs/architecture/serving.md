@@ -103,6 +103,7 @@ Batch slots retain the checkpoint at the final media block's end alongside the r
 changed text suffix can reuse the projected rows. This anchor shares the ordinary checkpoint pool and may be evicted
 under pressure. Text-only requests use the shared-prefix policy above.
 `INFO prefill_yield_media=1` allows the Python scheduler to request a yield for a prompt with embeddings.
+A model that reads pictures inside the text's chunks parks such a read at a chunk's end, as a text read.
 A resumed image admission can yield again if the first turn went to the image encoder.
 Before the parked read continues, newly admitted slots with zero or one output token get a turn of up to sixteen tokens, so framing tokens
 can pass through the server's stream parser too. A parked partition belongs to the exact
@@ -146,6 +147,19 @@ or rebuild the engine when updating the Python server.
 The engine looks for the longest start of the prompt it holds before anything moves. When a picture past it came without its
 rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
 and the server sends the request again with those rows, from its cache or encoded again.
+
+With batch slots a model says when other conversations may go on while a request's pictures are encoded (`encode_turns`):
+
+| `encode_turns` | Their windows run | Used by |
+| --- | --- | --- |
+| `None`, the default | once all the pictures are encoded | |
+| `BetweenImages` | before each picture; a video is one piece | Qwen4-35B-A3B |
+| `InsideImage` | every few layers of the encoder, in a video too | Muse Glimmer on one card |
+
+Unless it is `None` (`INFO encode_yields=1`), an encode also gives way as a long prompt read does. The server weighs it in
+tokens, and sends `EYIELD` when a request under half of that waits. The engine ends the encode with the pictures or video
+groups under way and answers `ENC YIELDED <n>`; the server admits the other request and then sends the rest. A video's
+frames stay in RAM until its encode goes on.
 
 ### Image embedding handles
 

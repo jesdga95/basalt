@@ -173,6 +173,22 @@ struct FakeSession final : basalt::model::ModelSession {
         grid = {1, 1};
         return {};
     }
+
+    int video_groups = 0;
+    std::vector<int> video_from;   // each encode_video call's first group
+    bool reads_video() const override { return video_groups > 0; }
+    basalt::model::Result encode_video(const std::string&, double, int, int from,
+                                       const std::function<VideoNext(const std::vector<float>&, int)>& group, int& groups,
+                                       basalt::model::ImageGrid& grid, std::vector<double>& times) override {
+        video_from.push_back(from);
+        for (int g = from; g < video_groups; ++g)
+            if (group(std::vector<float>(kEmbd, (float) g), 1) != VideoNext::Go && g + 1 < video_groups)
+                return {basalt::model::Status::Error, "stopped"};
+        groups = video_groups;
+        grid = {1, 1};
+        times.assign((size_t) groups, 0.0);
+        return {};
+    }
 };
 
 struct FakeModel final : basalt::model::LoadedModel {
@@ -913,6 +929,34 @@ int main() {
         try { h.rt->enc_command("ENC"); }
         catch (const ImageError&) { threw = true; }
         CHECK(threw && h.sess->image_begins == 4 && h.sess->image_dones == 4 && h.sess->image_encodes == 2);
+    }
+
+    // EYIELD ends an encode after the picture or group under way; the rest is asked for again.
+    {
+        const auto image = dir / "yield.bin";
+        std::ofstream(image, std::ios::binary).put('x');
+        const auto out = [&](int i) { return dir / ("yield" + std::to_string(i) + ".sve"); };
+        Harness h;
+        std::ostringstream command;
+        command << "ENC";
+        for (int i = 0; i < 3; ++i) command << ' ' << image << ' ' << out(i);
+        h.rt->in_lines = {"EYIELD"};
+        CHECK(h.rt->enc_command(command.str()));
+        CHECK(h.sess->image_encodes == 1 && h.rt->in_lines.empty());
+        CHECK(std::filesystem::exists(out(0)) && !std::filesystem::exists(out(1)));
+        CHECK(h.rt->enc_command(command.str()));
+        CHECK(h.sess->image_encodes == 4 && std::filesystem::exists(out(2)));
+
+        h.sess->video_groups = 3;
+        std::ostringstream video;
+        video << "ENCV " << image << ' ' << out(3);
+        const uintmax_t record = 5 * sizeof(int32_t) + kEmbd * sizeof(float);
+        h.rt->in_lines = {"EYIELD"};
+        CHECK(h.rt->enc_command(video.str()));
+        CHECK(std::filesystem::file_size(out(3)) == record);
+        CHECK(h.rt->enc_command(video.str() + " from=1"));
+        CHECK(std::filesystem::file_size(out(3)) == 3 * record);
+        CHECK(h.sess->video_from == std::vector<int>({0, 1}));
     }
 
     if (g_fail) {

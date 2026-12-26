@@ -26,6 +26,7 @@ namespace {
 constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4 = 45, kTypeMxfp8 = 46;
 constexpr int kPatchRow = 2 * 3 * 14 * 14;
 constexpr int kChunk = 2048;                    // rows of a product's chunk
+constexpr int kTurnLayers = 10;                  // layers between two turns of the other sessions
 constexpr int kMaxBatch = 32;                     // pictures or frame pairs in one pass of the tower
 constexpr int kWindow = 32;                      // patches a window side
 constexpr uint64_t kCublasWorkspace = 32ull << 20;
@@ -76,6 +77,7 @@ struct ImageEncoder::Impl {
 
     basalt::vision::RegionLender lender;
     std::span<uint8_t> scratch;
+    std::function<bool()> turn;
     bool lent = false;
     bool reuse_logged = false;
     uint8_t* base = nullptr;       // the open region
@@ -266,6 +268,9 @@ void ImageEncoder::set_lender(basalt::vision::RegionLender lender, std::span<uin
     if (!impl_) return;
     impl_->lender = std::move(lender);
     impl_->scratch = scratch;
+}
+void ImageEncoder::set_turn(std::function<bool()> turn) {
+    if (impl_) impl_->turn = std::move(turn);
 }
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 uint64_t ImageEncoder::region_bytes(int cells) const { return impl_ ? vision::region_bytes(impl_->g, cells) : 0; }
@@ -549,11 +554,12 @@ bool ImageEncoder::encode_images(std::span<const std::vector<uint8_t>> files,
         std::vector<Frame> frames;
         for (const Rgb& p : pics) frames.push_back({&p, nullptr});
         if (!run_batch(frames, 1, rows, err)) return false;
-        for (size_t i = 0; i < pics.size(); ++i)
-            if (!done(first + i, std::move(rows[i]), plans[i].cells(), plans[i].w(), plans[i].h())) {
-                err = "a picture's rows could not be written";
-                return false;
-            }
+        bool on = true;
+        for (size_t i = 0; i < pics.size(); ++i) on = done(first + i, std::move(rows[i]), plans[i].cells(), plans[i].w(), plans[i].h()) && on;
+        if (!on) {
+            err = "stopped after a picture's rows";
+            return false;
+        }
         first += pics.size();
         pics.clear();
         plans.clear();
@@ -577,7 +583,7 @@ bool ImageEncoder::encode_images(std::span<const std::vector<uint8_t>> files,
     return pics.empty() || flush();
 }
 
-bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int w, int h,
+bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int w, int h, int from,
                                  const std::function<bool(const std::vector<float>&, int)>& group, int& per_group, std::string& err) {
     if (!impl_) {
         err = "started without --vision";
@@ -599,17 +605,18 @@ bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int 
     };
     std::vector<std::vector<float>> rows;
     const int pairs = std::clamp(batch_patches() / std::max(1, (w / 14) * (h / 14)), 1, kMaxBatch);
-    for (int i = 0; i < n; i += 2 * pairs) {
+    for (int i = 2 * from; i < n; i += 2 * pairs) {
         std::vector<Rgb> held;
         for (int j = i; j < std::min(i + 2 * pairs, n + n % 2); ++j) held.push_back(frame(std::min(j, n - 1)));
         std::vector<Frame> batch;
         for (size_t j = 0; j < held.size(); j += 2) batch.push_back({&held[j], &held[j + 1]});
         if (!run_batch(batch, g.video_pool, rows, err)) return false;
-        for (size_t j = 0; j < batch.size(); ++j)
-            if (!group(rows[j], per_group)) {
-                err = "the video's rows could not be written";
-                return false;
-            }
+        bool on = true;
+        for (size_t j = 0; j < batch.size(); ++j) on = group(rows[j], per_group) && on;
+        if (!on && i + 2 * pairs < n) {
+            err = "stopped after a group's rows";
+            return false;
+        }
     }
     return true;
 }
@@ -833,6 +840,13 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         }
         cudaEventRecord(m.freed[bi], s);
         if (ok && l + 2 < g.layers) fetch(l + 2);
+        if (ok && m.turn && (l + 1) % kTurnLayers == 0) {
+            ok = cuda_ok(cudaStreamSynchronize(s), "the encoder", err);
+            if (ok && !m.turn()) {
+                err = "stopped";
+                ok = false;
+            }
+        }
     }
     // The last layer has consumed both staging buffers on s. Reuse them for one adapter upload per batch.
     ok = ok && cuda_ok(cudaMemcpyAsync(r.tail, m.host + m.g_bytes, m.g_tail, cudaMemcpyHostToDevice, s), "the adapter's weights", err);

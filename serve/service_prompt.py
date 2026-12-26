@@ -1,6 +1,7 @@
 """A request's prompt: rendering, thinking switches, encoding, images and video, fitting, and its progress lines."""
 from __future__ import annotations
 
+import contextlib
 import sys
 import time
 from dataclasses import dataclass
@@ -635,6 +636,28 @@ class ServicePrompt:
                 return self._encode_items(media, images, videos, image_access)
         return self._encode_items(media, images, videos, image_access)
 
+    @contextlib.contextmanager
+    def _queued(self):
+        """A request that waits, for what must not unload the engine under it."""
+        with self.status_lock:
+            self.status["queued"] += 1
+        try:
+            yield
+        finally:
+            with self.status_lock:
+                self.status["queued"] -= 1
+
+    def _encode_read(self, media, datas, videos) -> tuple[list, float]:
+        started = time.monotonic()
+        if not videos:
+            self.embeddings.path, results = self.vision.encode(datas)
+        else:
+            jobs = [(item["type"], data, None if item["type"] == "image" else
+                     {"max_tokens": self.video_max_tokens, **{k: item[k] for k in VIDEO_SAMPLING if k in item}})
+                    for item, data in zip(media, datas)]
+            self.embeddings.path, results = self.vision.encode_media(jobs)
+        return results, (time.monotonic() - started) * 1000
+
     def _encode_items(self, media, images, videos, image_access):
         # before the fifo: a slow source must not hold the turn
         hlocal = getattr(self.vision, "_hash_local", None)
@@ -658,19 +681,19 @@ class ServicePrompt:
                     raise ModelBusy("too many images are waiting to be encoded; try again shortly")
                 self.images_waiting += held
             try:
-                # encode under the fifo: the encoder and a running engine must not use the GPU together
-                with self.fifo:
-                    if getattr(self.vision, "in_engine", False) or self._vision_down():
-                        self.ensure_loaded()
-                    started = time.monotonic()
-                    if not videos:
-                        self.embeddings.path, results = self.vision.encode(datas)
-                    else:
-                        jobs = [(item["type"], data, None if item["type"] == "image" else
-                                 {"max_tokens": self.video_max_tokens, **{k: item[k] for k in VIDEO_SAMPLING if k in item}})
-                                for item, data in zip(media, datas)]
-                        self.embeddings.path, results = self.vision.encode_media(jobs)
-                    ms = (time.monotonic() - started) * 1000
+                # encode under the fifo: the encoder and a running engine must not use the GPU together. An engine with
+                # batch slots orders its own encoder with its requests, and new ones have to reach it meanwhile.
+                with contextlib.ExitStack() as waits:
+                    with self.fifo:
+                        if getattr(self.vision, "in_engine", False) or self._vision_down():
+                            self.ensure_loaded()
+                        beside = getattr(self.vision, "in_engine", False) and getattr(self.engine, "batch", 0)
+                        if beside:
+                            waits.enter_context(self._queued())
+                        else:
+                            results, ms = self._encode_read(media, datas, videos)
+                    if beside:
+                        results, ms = self._encode_read(media, datas, videos)
             finally:
                 with self.images_lock:
                     self.images_waiting -= held

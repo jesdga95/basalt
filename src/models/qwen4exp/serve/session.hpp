@@ -144,6 +144,7 @@ public:
         return e_.o.vision_in_engine && e_.tp.active && e_.aux_vis_enc != nullptr && e_.aux_vis_command;
     }
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
+    EncodeTurns encode_turns() const override { return EncodeTurns::BetweenImages; }
     void images_done() override;
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
                                              const basalt::model::PrefillCallbacks&) override;

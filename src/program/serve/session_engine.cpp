@@ -128,8 +128,11 @@ int SessionRuntime::init_after_input() {
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
     if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
-    std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
-                sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1 media_references=1" : " media_cache=1 media_references=1");
+    // a request that passes an encode has to be able to write before the rest of it
+    const bool encode_yields = sessions_[0]->encode_turns() != basalt::model::ModelSession::EncodeTurns::None;
+    std::printf("INFO %s media_cache=1 media_references=1%s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
+                encode_yields ? " encode_yields=1" : "",
+                sessions_[0]->prefill_yieldable() || sessions_[0]->prefill_pictures_as_text() ? " prefill_yield_media=1" : "");
     kv_ceiling_note();
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);

@@ -63,14 +63,14 @@ inline bool prompt_first_windows_before_resume(bool at_start, bool resumed_parti
 inline bool prompt_first_turn_takes_lines(bool resumed, bool yieldable) { return resumed && yieldable; }
 
 /// Apply leading stops for active slots. Lines that change nothing a window runs are passed over and stay in the queue
-/// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), and a stop for a slot
-/// that is not running (one that ended meanwhile, or the slot being admitted). These lines do not hold running slots
-/// behind a long read. Any other command keeps its place before the next window.
+/// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), "EYIELD" (the encode under way
+/// takes it), and a stop for a slot that is not running (one that ended meanwhile, or the slot being admitted). These lines
+/// do not hold running slots behind a long read. Any other command keeps its place before the next window.
 template <class Slot>
 bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
     for (size_t i = 0; i < lines.size();) {
         const std::string& cmd = lines[i];
-        if (cmd == "TRACE") { ++i; continue; }   // passed over, not popped
+        if (cmd == "TRACE" || cmd == "EYIELD") { ++i; continue; }   // passed over, not popped
         if (cmd.rfind("BSTOP ", 0) != 0) return false;
         const int b = std::atoi(cmd.c_str() + 6);
         if (b < 0 || b >= (int) slots.size() || !slots[(size_t) b].active) { ++i; continue; }
