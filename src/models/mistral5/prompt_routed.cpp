@@ -162,8 +162,12 @@ void PromptPath::routed_experts(int l, const float* lat, const int32_t* ids, int
 
 void PromptPath::cpu_wait() {
     if (!cpu_pending_) return;
-    cpu_fut_.wait();
     cpu_pending_ = false;
+    try {
+        cpu_fut_.get();
+    } catch (const std::exception& e) {   // the read this batch belonged to has failed already
+        basalt::log::warn("basalt mistral5", "prompt path: the CPU's experts of a failed read: %s", e.what());
+    }
 }
 
 void PromptPath::cpu_merge(float* out, cudaStream_t st) {
