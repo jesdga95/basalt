@@ -93,8 +93,11 @@ inline bool protect_loan(uint64_t loan, uint64_t savings, uint64_t free_out, uin
 /// Zero when both the total room and a single contiguous block for staging fit.
 inline uint64_t prompt_room_shortfall(uint64_t own_bytes, uint64_t staging_bytes, uint64_t stage_room,
                                       uint64_t free_above, uint64_t floor, uint64_t ext_bytes,
-                                      uint64_t arena_bytes, uint64_t kv_grow_bytes = 0) {
-    const uint64_t total_need = own_bytes + staging_bytes;
+                                      uint64_t arena_bytes, uint64_t kv_grow_bytes = 0,
+                                      bool direct_staging = false, uint64_t savings = 0) {
+    // Match prompt_need: only direct copies credit sharing and keep the floor out of staging.
+    const uint64_t total_need = prompt_need(own_bytes, savings, 0, staging_bytes, 0, 0, 0, floor, direct_staging);
+    if (direct_staging) floor = 0;
     const uint64_t stage_block = staging_bytes > 0 ? staging_bytes + stage_room : 0;
     uint64_t rem_grow = kv_grow_bytes;
     auto take = [&](uint64_t& bucket) {

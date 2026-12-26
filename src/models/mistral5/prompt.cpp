@@ -191,6 +191,13 @@ uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
 
 uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
 
+uint64_t PromptPath::layout_savings(int rows) const {
+    const Geometry& g = m_.geo();
+    const uint64_t budget = prompt_work_bytes(g, rows, m_.context(), false) + input_bytes(g, rows, false);
+    const uint64_t used = prompt_work_bytes(g, rows, m_.context(), true) + input_bytes(g, rows, true);
+    return budget > used ? budget - used : 0;
+}
+
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
     const size_t n = (std::max<size_t>(bytes, 16) + 255) & ~size_t(255);
@@ -358,11 +365,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     boundary_ = m_.vram_loan() ? tier->mapped_base() : -1;
     banks_ = boundary_ >= 0 ? 1 : 2;
     uint64_t own = work_bytes(rows_) + kMargin;
-    const auto savings = [&] {
-        const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false);
-        const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true) + input_bytes(g, rows_, true);
-        return budget > used ? budget - used : 0;
-    };
+    const auto savings = [&] { return layout_savings(rows_); };
     // An external loan unmaps whole segments. Only the ordinary scratch loan can retain displaced copies.
     const int staged_layers = boundary_ >= 0 ? 0 : (tier->peers().empty() ? 4 : 2);
     const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
@@ -618,6 +621,7 @@ uint64_t PromptPath::held_bytes() const {
 }
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary) {
+    if (!m_.experts()->release_copies(st, err)) return false;
     core::ExpertTier* tier = m_.tier();
     if (boundary >= 0) {
         if (!tier->reclaim_to(boundary, err)) return false;

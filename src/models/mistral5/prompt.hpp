@@ -180,6 +180,7 @@ private:
     cudaError_t alloc_all();
     void free_all();
     uint64_t work_bytes(int R) const;
+    uint64_t layout_savings(int rows) const;
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;

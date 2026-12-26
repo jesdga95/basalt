@@ -218,6 +218,10 @@ int main() {
                             }
                         }
     // prompt_room_shortfall: checks total room + contiguous single-block staging after deducting KV growth (MiB).
+    expect_mib(prompt_room_shortfall(1500, 1800, 32, 3000, 512, 0, 0, 0, true, 300), 0,
+               "shared layout avoids needless parking for direct staging");
+    expect_mib(prompt_room_shortfall(1500, 1800, 32, 1800, 512, 0, 1500, 0, true, 300), 32,
+               "direct staging cannot count the floor as contiguous room");
     expect_mib(prompt_room_shortfall(1500, 1800, 32, 4000, 512, 0, 0, 0), 0, "ample free room fits chunk and staging");
     expect_mib(prompt_room_shortfall(1500, 3500, 32, 2000, 512, 0, 3000, 0), 532,
                "total fits across free+arena, but neither single block fits contiguous staging");
