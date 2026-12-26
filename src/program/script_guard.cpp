@@ -76,50 +76,13 @@ inline bool valid_utf8_second(uint8_t lead, uint8_t b1) {
     return true;
 }
 
-uint16_t classify_codepoint(uint32_t cp) {
+// A split prefix is decisive only if every possible completion lies in one script range.
+uint16_t classify_codepoint(uint32_t prefix, int missing = 0) {
+    const int shift = 6 * missing;
+    const uint32_t lo = prefix << shift;
+    const uint32_t hi = lo | ((1u << shift) - 1u);
     for (const ScriptRange& r : kScriptRanges) {
-        if (cp >= r.lo && cp <= r.hi) return r.mask;
-    }
-    return 0;
-}
-
-// Classifies an unambiguous incomplete UTF-8 prefix (1..3 bytes where have < need).
-uint16_t classify_incomplete_utf8(uint8_t lead, int need, int have, uint8_t b1) {
-    if (need == 2 && have == 1) {
-        if (lead >= 0xD0u && lead <= 0xD3u) return kScriptCyrillic;  // U+0400..U+04FF
-        if (lead == 0xD7u) return kScriptHebrew;                     // U+05C0..U+05FF
-        if (lead >= 0xD8u && lead <= 0xDBu) return kScriptArabic;    // U+0600..U+06FF
-        return 0;
-    }
-    if (need == 3) {
-        // 0xE4..0xE9 is strictly U+4000..U+9FFF (CJK Ext-A / Unified Ideographs).
-        if (lead >= 0xE4u && lead <= 0xE9u) return kScriptCJK;
-        // 0xEB..0xEC is strictly U+B000..U+CFFF (Hangul Syllables).
-        if (lead >= 0xEBu && lead <= 0xECu) return kScriptHangul;
-        if (have >= 2) {
-            if (lead == 0xE0u) {
-                if (b1 >= 0xA4u && b1 <= 0xA5u) return kScriptDevanagari;  // U+0900..U+097F
-                if (b1 >= 0xB8u && b1 <= 0xB9u) return kScriptThai;        // U+0E00..U+0E7F
-            } else if (lead == 0xE1u) {
-                if (b1 >= 0x84u && b1 <= 0x87u) return kScriptHangul;      // U+1100..U+11FF
-            } else if (lead == 0xE3u) {
-                if (b1 == 0x80u) return kScriptCJK;                        // U+3000..U+303F
-                if (b1 >= 0x81u && b1 <= 0x83u) return kScriptKana;        // U+3040..U+30FF
-                if (b1 == 0x85u) return kScriptHangul;                     // U+3140..U+317F (Hangul Jamo)
-                if (b1 >= 0x90u && b1 <= 0xBFu) return kScriptCJK;         // U+3400..U+3FFF (CJK Ext-A)
-            } else if (lead == 0xEAu) {
-                if (b1 >= 0xB0u) return kScriptHangul;                     // U+AC00..U+AFFF (not Yi U+A000..U+A4CF)
-            } else if (lead == 0xEDu) {
-                if (b1 >= 0x80u && b1 <= 0x9Fu) return kScriptHangul;      // U+D000..U+D7FF (Hangul Syllables + Jamo B)
-            } else if (lead == 0xEFu) {
-                if (b1 >= 0xA4u && b1 <= 0xABu) return kScriptCJK;         // U+F900..U+FAFF (CJK Compat)
-                if (b1 == 0xBCu) return kScriptCJK;                        // U+FF00..U+FF3F (Fullwidth)
-            }
-        }
-        return 0;
-    }
-    if (need == 4 && have >= 2) {
-        if (lead == 0xF0u && b1 >= 0xA0u && b1 <= 0xAEu) return kScriptCJK;  // U+20000..U+2EFFF (CJK Ext B-F)
+        if (lo >= r.lo && hi <= r.hi) return r.mask;
     }
     return 0;
 }
@@ -201,14 +164,10 @@ uint16_t classify_utf8_scripts(std::string_view text) {
             if (have == 1 ? !valid_utf8_second(lead, b) : !is_utf8_cont(b)) break;
             ++have;
         }
-        if (have == need) {
+        if (have == need || i + (size_t) have == n) {
             uint32_t cp = (need == 2) ? (lead & 0x1Fu) : (need == 3) ? (lead & 0x0Fu) : (lead & 0x07u);
-            for (int k = 1; k < need; ++k) cp = (cp << 6) | ((uint8_t) text[i + (size_t) k] & 0x3Fu);
-            mask |= classify_codepoint(cp);
-        } else if (i + (size_t) have == n) {
-            // Only classify an incomplete sequence when it reaches the end of the token (a split BPE boundary).
-            const uint8_t b1 = have >= 2 ? (uint8_t) text[i + 1] : 0u;
-            mask |= classify_incomplete_utf8(lead, need, have, b1);
+            for (int k = 1; k < have; ++k) cp = (cp << 6) | ((uint8_t) text[i + (size_t) k] & 0x3Fu);
+            mask |= classify_codepoint(cp, need - have);
         }
         i += (size_t) have;
     }
@@ -327,9 +286,24 @@ void ScriptVocab::advance_pending_utf8(uint8_t pending[4], uint8_t& pending_len,
 uint16_t ScriptVocab::prompt_scripts(const int64_t* ids, size_t n) const {
     if (ids == nullptr || scripts_.empty()) return 0;
     uint16_t mask = 0;
+    uint8_t pending[4]{};
+    uint8_t len = 0;
     for (size_t i = 0; i < n; ++i) {
-        const int64_t id = ids[i];
-        if (id >= 0 && (size_t) id < scripts_.size()) mask |= scripts_[(size_t) id];
+        if (ids[i] < 0 || (size_t) ids[i] >= scripts_.size()) {
+            len = 0;
+            continue;
+        }
+        const int32_t id = (int32_t) ids[i];
+        if (len == 0) {
+            mask |= scripts_[(size_t) id];
+            if ((utf8_flags_[(size_t) id] & kUtf8EndsIncomplete) == 0) continue;
+        } else {
+            uint16_t bits = 0;
+            bool broken = false;
+            eval_pending_token(pending, len, id, bits, broken);
+            mask |= bits;
+        }
+        advance_pending_utf8(pending, len, id);
     }
     return mask;
 }

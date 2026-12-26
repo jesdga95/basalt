@@ -78,6 +78,11 @@ void test_classify() {
     check(classify_utf8_scripts(split_emoji) == 0, "split UTF-8 Emoji prefix NOT flagged");
     check(classify_utf8_scripts(split_math) == 0, "split UTF-8 Math prefix NOT flagged as Arabic");
     check(classify_utf8_scripts(split_e3_lone) == 0, "ambiguous lone 0xE3 left for pending UTF-8 guard");
+    check(classify_utf8_scripts("\xE4") == 0 && classify_utf8_scripts("\xE4\xB7") == 0 &&
+              classify_utf8_scripts("\xE4\xB7\x80") == 0,
+          "Yijing symbols stay unguarded across token boundaries");
+    check(classify_utf8_scripts("\xF0\xAE") == 0 && classify_utf8_scripts("\xEF\xBC") == 0,
+          "prefixes spanning a script boundary stay undecided");
 }
 
 void test_decode_pack_bytes() {
@@ -315,6 +320,14 @@ void test_pending_utf8_guard() {
     sv.build(bytes, ends);
     const std::vector<int64_t> eos = {12};
     const std::vector<float> no_bias;
+
+    const int64_t prompt[] = {1, 2, 3};
+    ScriptGuard automatic;
+    automatic.begin(CommonOptions::ScriptFilter::auto_mode, &sv, prompt, 3);
+    check((automatic.banned_mask & (kScriptKana | kScriptCJK)) == 0,
+          "auto allows Kana and Kanji for a split Hiragana prompt");
+    const int64_t interrupted[] = {1, 12, 2, 3};
+    check(sv.prompt_scripts(interrupted, 4) == 0, "end tokens interrupt split prompt bytes");
 
     // 1. Hard ban on CJK + Kana (preserving Hangul): 0xE3 + 0x81 (Hiragana あ) must be caught on byte 2
     //    and continuation-aware bias must ban 0x81, 0x90\x80, ASCII "ok" while allowing Hangul Jamo 0x84\xB1.
