@@ -66,7 +66,11 @@ public:
         return {{"<|im_end|>", "</s>"}, "<|im_start|>", "", "", "assistant", "system"};
     }
 
-    program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
+    program::grammar::ToolForm tool_form() const override {
+        program::grammar::ToolForm form = program::qwen_tool_form();
+        form.call_tail = "\n";   // the release writes `</tool_call>\n<|im_end|>`
+        return form;
+    }
 
     // --loops: the recurrent loop count, read by plan(). --loop-draft: the drafter's token count, read by plan().
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {

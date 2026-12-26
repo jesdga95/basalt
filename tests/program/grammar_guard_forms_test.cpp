@@ -300,6 +300,41 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
         CHECK(scan_text(name, other) == (int) char_ids(other).size() - 1);
         set_tool_form(saved_tf);
     }
+    {   // A form that names the text after its last call (Dory 2.0 writes `</tool_call>\n<|im_end|>`): with the tail the
+        // turn may end after the newline, without it the end token is refused there; a second call still follows the newline
+        const ToolForm saved_tf = tool_form();
+        ToolForm tailed = basalt::program::qwen_tool_form();
+        tailed.call_tail = "\n";
+        const PackVocab cv = load_chars();
+        std::string err;
+        const std::string tools =
+            R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)"
+            R"("properties":{"flag":{"type":"boolean"}},"required":["flag"]}}}],"tool_choice":"auto"})";
+        const std::string call = "<tool_call>\n<function=f>\n<parameter=flag>\ntrue\n</parameter>\n</function>\n</tool_call>";
+        const std::string second = "<tool_call>\n<function=f>\n<parameter=flag>\nfalse\n</parameter>\n</function>\n</tool_call>";
+        const std::vector<int32_t> end_token = {98};
+        set_tool_form(tailed);
+        {
+            Guard g(cv);
+            CHECK(g.begin(tools, nullptr, 0, err) && g.on());
+            CHECK(scan_text(g, call + "\n") == -1);
+            CHECK(g.scan(end_token.data(), 1, 0) == -1);   // the turn ends after the newline
+        }
+        {
+            Guard g(cv);
+            CHECK(g.begin(tools, nullptr, 0, err) && g.on());
+            CHECK(scan_text(g, call + "\n" + second) == -1);   // a second call after the newline still works
+            CHECK(g.scan(end_token.data(), 1, 0) == -1);
+        }
+        set_tool_form(basalt::program::qwen_tool_form());
+        {
+            Guard g(cv);
+            CHECK(g.begin(tools, nullptr, 0, err) && g.on());
+            CHECK(scan_text(g, call + "\n") == -1);
+            CHECK(g.scan(end_token.data(), 1, 0) == 0);   // refused after the newline, as before the tail existed
+        }
+        set_tool_form(saved_tf);
+    }
     {   // Reply-opened thinking (<|channel>thought\n ... <channel|>): the prompt ends at <|turn>model\n without
         // opening thinking, so the model itself emits <|channel> before the answer (Gemma 4).
         const ReplyForm saved_rf = reply_form();
