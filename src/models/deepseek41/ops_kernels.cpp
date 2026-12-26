@@ -51,6 +51,13 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     st_sc_.assign((size_t) nl, nullptr);
     cws_l_.assign((size_t) nl, nullptr);
     for (int il = 0; il < nl; ++il) {
+        if (card_ == 1 && il == m_.mirrored()) {   // lab: the copy of the first card's last caches (mirror_rows)
+            const int ratio = g_.compress_ratio[(size_t) il];
+            const int64_t cap = (int64_t) ctx_ / ratio + 1;
+            comp_kv_[il] = static_cast<uint8_t*>(pk_[il].add(lat_b_, cap, err));
+            comp_ik_[il] = comp_kv_[il] ? static_cast<uint8_t*>(pk_[il].add(idx_b_, cap, err)) : nullptr;
+            if (!comp_ik_[il]) return false;
+        }
         if (m_.card_of(il) != card_) continue;   // a card allocates only the layers it runs (and its streams above)
         // the ring and the compressor's state live with the conversation (fixed regions of the pool)
         ring_[il] = carve((uint64_t) kWindowSlots * win_row_bytes(fmt_));
@@ -294,7 +301,7 @@ void KernelOps::turn_regions(std::vector<core::DeviceRegion>& out) const {
 }
 
 void KernelOps::reset() {
-    win_n_ = 0;
+    win_n_ = 0, undo_n_ = 0;
     if (fixed_.backed() < 1) return;   // unmapped: its first position maps it zeroed
     core::OnDevice here(dev_);   // the memsets name no device: they stand where the card's state lives
     for (size_t il = 0; il < st_kv_.size(); ++il) {
@@ -308,12 +315,50 @@ void KernelOps::reset() {
 bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                      void* stream, std::string& err) {
     if (!ensure_positions(pos0 + n_tokens, err) || !batch_open(err)) return false;
+    batch_->part(0, 0, caches());
     return batch_->run(il, pos0, n_tokens, x, out, stream, err);
 }
 
-bool KernelOps::open_batch(int max_tokens, std::string& err) {
-    close_batch();
-    core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
+bool KernelOps::attention_part(LayerOps& lead, int part, int r0, int il, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) {
+    auto& l = static_cast<KernelOps&>(lead);
+    if (!ensure_positions(pos0 + n_tokens, err) || !l.batch_open(err)) return false;
+    l.batch_->part(part, r0, caches());
+    return out != nullptr ? l.batch_->run(il, pos0, n_tokens, x, out, stream, err) : l.batch_->compress_only(il, pos0, n_tokens, x, stream, err);
+}
+
+std::string KernelOps::lab_state(int64_t positions) {
+    core::OnDevice here(dev_);
+    cudaDeviceSynchronize();
+    std::string out;
+    std::vector<uint8_t> h;
+    const auto sum = [&](const void* dev, size_t bytes) -> unsigned {
+        if (dev == nullptr || bytes == 0) return 0;
+        h.resize(bytes);
+        if (cudaMemcpy(h.data(), dev, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
+        uint64_t x = 14695981039346656037ull;
+        for (uint8_t b : h) x = (x ^ b) * 1099511628211ull;
+        return (unsigned) (x >> 40);
+    };
+    for (size_t il = 0; il < ring_.size(); ++il) {
+        if (!ring_[il]) continue;
+        const int ratio = g_.compress_ratio[il];
+        const size_t rows = pk_[il].empty() || ratio < 1 ? 0 : (size_t) (positions / ratio), state = st_kv_[il] ? (size_t) ratio * kLatent * 4 : 0;
+        char b[120];
+        if (const char* path = std::getenv("LAB_STATE"); path != nullptr && std::getenv("LAB_STATE_RAW") != nullptr) {   // the window's rows as they stand: [layer][rows][row bytes]
+            sum(ring_[il], (size_t) std::min<int64_t>(positions, kWindowSlots) * win_row_bytes(fmt_));
+            if (std::FILE* const f = std::fopen((std::string(path) + "." + std::to_string(positions) + "." + std::to_string(card_) + ".raw").c_str(), il == (size_t) m_.tier_lo(card_) ? "wb" : "ab"); f != nullptr) {
+                std::fwrite(h.data(), 1, h.size(), f);
+                std::fclose(f);
+            }
+        }
+        std::snprintf(b, sizeof b, " %zu:%06x/%06x/%06x", il, sum(ring_[il], (size_t) std::min<int64_t>(positions, kWindowSlots) * win_row_bytes(fmt_)),
+                      rows ? sum(comp_kv_[il], rows * lat_b_) ^ sum(comp_ik_[il], rows * idx_b_) : 0u, state ? sum(st_kv_[il], state) ^ sum(st_sc_[il], state) : 0u);
+        out += b;
+    }
+    return out;
+}
+
+AttnCaches KernelOps::caches() {
     AttnCaches c;
     c.ring = &ring_;
     c.comp_kv = &comp_kv_;
@@ -325,6 +370,13 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[1] = freq_[1];
     c.rope = rope_;
     c.adapter = &adapter_;
+    return c;
+}
+
+bool KernelOps::open_batch(int max_tokens, std::string& err) {
+    close_batch();
+    core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
+    const AttnCaches c = caches();
     auto& shared = m_.shared_attn_batch(card_);
     int& shared_cap = m_.shared_attn_batch_cap(card_);
     const bool cacheable = prefillp::attn_batch_cacheable(max_tokens);
@@ -382,14 +434,66 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
     }
     if (!ensure_tier(err)) return false;
     commit_window(pos, stream);
-    if (T > 1) {
+    if (T > 1 || as_window_) {
         win_pos0_ = pos;
         win_n_ = T;
     }
     return stage_positions(pos, T, stream);
 }
 
+bool KernelOps::commit_unjudged(void* stream) {
+    undo_n_ = 0;
+    if (win_n_ < 2) return true;   // its one row is the text's: the next window's start takes it in
+    core::OnDevice here(dev_);
+    const auto compressing = [&](int il) { return m_.card_of(il) == card_ && g_.compress_ratio[(size_t) il] && kv_source(il) == il; };
+    if (undo_ws_.empty()) {
+        int n = 0;
+        for (int il = 0; il < g_.n_layers; ++il) n += compressing(il);
+        const size_t floats = (size_t) 2 * kMaxT * kLatent;
+        void* mem = nullptr;
+        if (n == 0 || cudaMalloc(&mem, (size_t) n * floats * 4 + kMaxT * 4) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        allocs_.push_back(mem);
+        undo_ws_.assign((size_t) g_.n_layers, nullptr);
+        float* at = (float*) mem;
+        for (int il = 0; il < g_.n_layers; ++il)
+            if (compressing(il)) undo_ws_[(size_t) il] = at, at += floats;
+        undo_pos_ = (int32_t*) at;
+    }
+    const size_t rows = (size_t) win_n_ * kLatent * 4;
+    for (int il = 0; il < g_.n_layers; ++il) {
+        if (undo_ws_[(size_t) il] == nullptr) continue;
+        const float* const ws = (const float*) cws_l_[(size_t) il];
+        if (cudaMemcpyAsync(undo_ws_[(size_t) il], ws, rows, cudaMemcpyDeviceToDevice, (cudaStream_t) stream) != cudaSuccess) return false;
+        if (g_.compress_ratio[(size_t) il] > 1 &&
+            cudaMemcpyAsync(undo_ws_[(size_t) il] + kMaxT * kLatent, ws + kMaxT * kLatent, rows, cudaMemcpyDeviceToDevice, (cudaStream_t) stream) != cudaSuccess)
+            return false;
+    }
+    const int n = win_n_;
+    const int64_t at = win_pos0_;
+    commit_window(at + n, stream);
+    undo_n_ = n, undo_pos0_ = at;
+    return true;
+}
+
 void KernelOps::commit_window(int64_t next_pos, void* stream) {
+    if (undo_n_ > 0) {   // lab: the window before the last one was taken in whole; now it is judged
+        const int64_t kept = next_pos - undo_pos0_;
+        const bool whole = kept >= undo_n_;
+        undo_n_ = 0;
+        if (!whole) {   // the state holds the last rows of a group: those that stayed are written once more, and the window staged behind them never was
+            win_n_ = 0;
+            if (kept < 1) return;
+            int32_t at[kMaxT];
+            for (int i = 0; i < (int) kept; ++i) at[i] = (int32_t) (undo_pos0_ + i);
+            put_words(at, undo_pos_, (int) kept, stream);
+            for (int il = 0; il < g_.n_layers; ++il)
+                if (undo_ws_[(size_t) il] != nullptr) compress_window_commit(compress_args(il), undo_pos_, (int) kept, undo_ws_[(size_t) il], stream);
+            return;
+        }
+    }
     if (!win_n_) return;
     const int q = (int) std::clamp<int64_t>(next_pos - win_pos0_, 0, win_n_);
     win_n_ = 0;
@@ -510,7 +614,7 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
     const uint64_t lat_b = ctxp::latent_row_bytes(cache_format()), idx_b = ctxp::index_row_bytes(cache_format());
     std::vector<int> ratios;   // the card's kv-source layers: their caches' rows over the whole context
     for (int il = 0; il < g.n_layers; ++il)
-        if (card_of(il) == card && g.compress_ratio[(size_t) il] && kv_source(il) == il) ratios.push_back(g.compress_ratio[(size_t) il]);
+        if (keeps_cache(card, il)) ratios.push_back(g.compress_ratio[(size_t) il]);
     const int64_t ctx = context();
     core::KvFloorShape s;
     s.label = cards() > 1 ? "CUDA" + std::to_string(card_device(card)) : std::string();
@@ -527,6 +631,50 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
     // the expert tier, opened after the floor, keeps its least placement beside the staging the session makes first
     s.after = session_bytes() + core::ExpertTier::least_free(tier_spec(card), tier_reserve(card));
     return s;
+}
+
+// lab: LAB_CUT behind the last kv source. A window's or a chunk's rows of its caches leave the first card (`out`) into pinned memory and enter the second one's copy of them, in the streams' order.
+bool KernelOps::mirror_rows(bool out, int64_t pos, int n, uint8_t*& host, void* stream, std::string& err) {
+    const int s = m_.mirrored();
+    if (s < 0 || n < 1) return true;
+    const uint64_t ratio = (uint64_t) g_.compress_ratio[(size_t) s], r0 = (uint64_t) pos / ratio, rows = (uint64_t) (pos + n - 1) / ratio - r0 + 1;
+    const auto st = (cudaStream_t) stream;
+    for (int q = 0; q < 2; ++q) {
+        const uint64_t b = q ? idx_b_ : lat_b_;
+        uint8_t* const dev = (q ? comp_ik_ : comp_kv_)[(size_t) s] + r0 * b;
+        if (cudaMemcpyAsync(out ? host : dev, out ? dev : host, rows * b, out ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            err = "deepseek41: the last cache's rows did not cross the cut";
+            return false;
+        }
+        host += rows * b;
+    }
+    return true;
+}
+
+// The candidate lists that the first card's last index source left for `rows` rows, which end at position `end`: `ids` [rows][kMaxCandBlocks] and their lengths. No list is longer than the blocks there are.
+bool mirror_lists(bool out, int32_t* ids, int32_t* n, int rows, int64_t end, uint8_t*& host, void* stream, std::string& err) {
+    const size_t wide = (size_t) std::min<int64_t>(kMaxCandBlocks, end / IndexerArgs{}.block_size + 2) * 4, pitch = (size_t) kMaxCandBlocks * 4;
+    const auto st = (cudaStream_t) stream;
+    const cudaMemcpyKind kind = out ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+    if (cudaMemcpyAsync(out ? (void*) host : n, out ? (const void*) n : host, (size_t) rows * 4, kind, st) != cudaSuccess ||
+        cudaMemcpy2DAsync(out ? (void*) (host + (size_t) rows * 4) : ids, out ? wide : pitch, out ? (const void*) ids : host + (size_t) rows * 4, out ? pitch : wide, wide, (size_t) rows, kind, st) != cudaSuccess) {
+        err = "deepseek41: the candidate lists did not cross the cut";
+        return false;
+    }
+    host += (size_t) rows * (4 + wide);
+    return true;
+}
+
+bool KernelOps::mirror_window_lists(bool out, int rows, int64_t end, uint8_t*& host, void* stream, std::string& err) {
+    return m_.mirrored() < 0 || mirror_lists(out, sc_->cand, sc_->cand_n, rows, end, host, stream, err);
+}
+
+bool KernelOps::mirror_chunk_lists(bool out, int rows, int64_t end, uint8_t*& host, void* stream, std::string& err) {
+    int32_t *ids = nullptr, *n = nullptr;
+    if (m_.mirrored() < 0) return true;
+    if (!batch_open(err)) return false;
+    batch_->lists(ids, n);
+    return mirror_lists(out, ids, n, rows, end, host, stream, err);
 }
 
 void KernelOps::trim_to(int64_t keep) {
@@ -599,8 +747,16 @@ uint64_t DsModel::slot_buffer_bytes(int) const { return 2 * core::cuda_malloc_by
 
 core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     const prefillp::Dims d = prompt_dims();
-    const uint64_t mod_room = d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
-    const uint64_t caches = context_bytes(card);
+    // lab: LAB_MODULE_ROOM=MiB is kept instead (after every kernel has loaded nearly all of the room is still free); LAB_VHEAD=1 adds the
+    // verify head's copy on the head card
+    static const char* const lab_room = std::getenv("LAB_MODULE_ROOM");
+    uint64_t mod_room = lab_room != nullptr ? (uint64_t) std::atoll(lab_room) << 20 : d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
+    if (lab_vhead() && card == head_card()) mod_room += 224ull << 20;
+    if (core::ExpertTier::lab_ghost()) mod_room += (uint64_t) core::ExpertTier::lab_guests() * d.expert_blob_bytes;
+    // lab: LAB_CTX_ROOM=N: only the caches of N positions stay free from the start. A conversation that grows past them takes the
+    // memory from the tier's copies then (ensure_positions), which hold experts until that day
+    static const int64_t lab_ctx = [] { const char* v = std::getenv("LAB_CTX_ROOM"); return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 0; }();
+    const uint64_t caches = lab_ctx > 0 && lab_ctx < context() ? context_bytes(card, lab_ctx) : context_bytes(card);
     core::ExpertTier::Reserve r;
     // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
     // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
@@ -610,7 +766,7 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
-                                          prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::kMaxChunk, context())));
+                                          prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::max_chunk(), context())));
     r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + (card == 0 && pack_.vision.bytes ? kVisionRoom : 0);
     r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
     r.modules = mod_room;

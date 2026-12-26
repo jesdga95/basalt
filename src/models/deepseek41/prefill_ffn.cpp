@@ -1,14 +1,28 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "basalt/core/lab_clock.hpp"
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "models/deepseek41/prefill_ffn_lab.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 
 namespace basalt::models::deepseek41 {
+
 
 PrefillFfnImpl::~PrefillFfnImpl() {
     core::OnDevice here(device_);
     for (auto& p : stq_peers_)
         if (p) p->close();
     (void) stop_prefetch();
+    next_reads_.reset();
     if (copy_) cudaStreamSynchronize(copy_);
+    if (back_) cudaStreamSynchronize(back_);
+    if (votes_dev_) cudaFree(votes_dev_);   // behind the last sync of the layers' stream
+    if (votes_) cudaFreeHost(votes_);
     for (auto ev : file_free_) if (ev) cudaEventDestroy(ev);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
@@ -43,6 +57,9 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (x_f16_ev_) cudaEventDestroy(x_f16_ev_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
+    if (back_) cudaStreamDestroy(back_);
+    for (cudaEvent_t e : {out_ev_, in_ev_, sum_done_, stage_[0].back, stage_[1].back})
+        if (e) cudaEventDestroy(e);
     for (void* p : dev_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
@@ -50,6 +67,10 @@ PrefillFfnImpl::~PrefillFfnImpl() {
 bool PrefillFfnImpl::init(std::string& err) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
+    if (!ctx_.reserve()) {
+        err = "out of device memory for the prompt's products";
+        return false;
+    }
     all_stq_ = !m_.pack().experts.empty();
     for (const ExpertLayer& e : m_.pack().experts) {
         if (layer_is_exl3(e)) {
@@ -85,7 +106,10 @@ bool PrefillFfnImpl::init(std::string& err) {
                                               has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
     const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
                                               has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
-    bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
+    const int64_t tiles_most = prefill::iq1s::most_tiles((int64_t) R, kStageExperts);
+    tiles_on_ = lab_tiles() >= 2 && tiles_.reserve();
+    bool ok = dev(xq1_, tiles_on_ ? std::max(xq1_bytes, prefill::iq1s::tile_bytes(tiles_most, g_.n_embd)) : xq1_bytes) &&
+              dev(xq2_, tiles_on_ ? std::max(xq2_bytes, prefill::iq1s::tile_bytes(tiles_most, g_.n_ff_exp)) : xq2_bytes) &&
               (all_stq_ ? dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t))
                         : (dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd)) &&
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
@@ -118,12 +142,13 @@ bool PrefillFfnImpl::init(std::string& err) {
         ok = ok && cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess &&
              cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
     }
-    ok = ok && pin(h_ids_, E * 4);
+    ok = ok && pin(h_ids_, E * 4) && (prompt_skip() <= 0.0 || pin(h_w_, E * 4));
     for (int i = 0; i < 2; ++i) {
         ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
              cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
     }
-    const size_t stage_cap = all_stq_ ? 1 : (size_t) kStageExperts;
+    stage_n_ = prefillp::stage_experts(cap_);
+    const size_t stage_cap = all_stq_ ? 1 : (size_t) stage_n_;
     for (int i = 0; i < 2; ++i) {
         Stage& b = stage_[i];
         b.host = host.stage[i];
@@ -132,7 +157,10 @@ bool PrefillFfnImpl::init(std::string& err) {
              pin(b.h_w_gu, kStageExperts * sizeof(void*)) && pin(b.h_w_dn, kStageExperts * sizeof(void*)) &&
              cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) == cudaSuccess;
+        if (tiles_on_) ok = ok && dev(b.plan, prefill::iq1s::plan_bytes((int64_t) R, kStageExperts)) && pin(b.h_plan, prefill::iq1s::plan_bytes((int64_t) R, kStageExperts));
     }
+    ok = ok && cudaStreamCreateWithFlags(&back_, cudaStreamNonBlocking) == cudaSuccess;
+    for (cudaEvent_t* e : {&out_ev_, &in_ev_, &sum_done_, &stage_[0].back, &stage_[1].back}) ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
     ok = ok && cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaStreamCreateWithFlags(&ids_st_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&
@@ -228,6 +256,7 @@ void PrefillFfnImpl::detach() {
     }
     primed_.clear();
     if (copy_) cudaStreamSynchronize(copy_);
+    lab_detach();
     for (auto ev : file_free_)
         if (ev) cudaEventSynchronize(ev);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
@@ -290,13 +319,7 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     if (!has_stq_) recent_.resize(tokens.size());
 }
 
-static bool stage_ok(cudaError_t rc, std::string& err) {
-    if (rc == cudaSuccess) return true;
-    err = std::string("deepseek41: staging prompt experts: ") + cudaGetErrorString(rc);
-    return false;
-}
-
-bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) {
+bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err, const float* w) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
     if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
@@ -305,8 +328,10 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     const size_t bytes = (size_t) T * (size_t) g_.n_used * sizeof(*ids);
     if (!stage_ok(cudaEventRecord(ids_ev_in_, st), err) ||
         !stage_ok(cudaStreamWaitEvent(ids_st_, ids_ev_in_, 0), err) ||
-        !stage_ok(cudaMemcpyAsync(h_ids_, ids, bytes, cudaMemcpyDeviceToHost, ids_st_), err) ||
-        !stage_ok(cudaEventRecord(ids_ev_out_, ids_st_), err)) return false;
+        !stage_ok(cudaMemcpyAsync(h_ids_, ids, bytes, cudaMemcpyDeviceToHost, ids_st_), err)) return false;
+    w_staged_ = w != nullptr && h_w_ != nullptr;
+    if (w_staged_ && !stage_ok(cudaMemcpyAsync(h_w_, w, bytes, cudaMemcpyDeviceToHost, ids_st_), err)) return false;   // (a float each, as wide as an id)
+    if (!stage_ok(cudaEventRecord(ids_ev_out_, ids_st_), err)) return false;
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
     if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
@@ -319,7 +344,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
         ahead_primed_ = true;
-        if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
+        if (!has_stq_ && tier_ && reads_ahead(T)) {
             ahead_ = start_ahead();
             if (ahead_) {
                 const int lim =
@@ -338,7 +363,7 @@ bool PrefillFfnImpl::stage_next(int il, std::string& err) {
     if (!tier_ || (size_t) next >= recent_.size()) return true;
     const ExpertLayer& layer = m_.pack().experts[(size_t) (il + 1)];
     const int count = prefillp::EarlyExperts::limit(layer_tokens_[(size_t) next], layer.has_per_expert());
-    if (!count || !direct_weights(layer, g_)) return true;
+    if (!count || !direct_weights(layer, g_) || stage_n_ < kStageExperts) return true;
     // The current layer has consumed both groups, including any slots exchanged between the two buffers.
     if (!stage_ok(cudaStreamWaitEvent(copy_, h_done_[il & 1], 0), err)) return false;
     const size_t stride = staged_stride(layer);
@@ -379,6 +404,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         tier_ = ops_->expert_tier(terr);
         if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
     }
+    auto& pc = lab::PromptClock::get();
+    auto lap = lab::PromptClock::C::now();
     // All three paths consume the same host IDs and reuse a map from two layers ago.
     const bool staged = ids_staged_layer_ == il && ids_staged_tokens_ == T;
     if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
@@ -387,6 +414,50 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         if (!stage_ok(cudaStreamSynchronize(st), err)) return false;
         if (!stage_ok(core::device_copy(h_ids_, ids, (size_t) T * K * sizeof(*ids), cudaMemcpyDeviceToHost), err))
             return false;
+    }
+    pc.lap(pc.ids, lap);
+    ++pc.layers;
+    // lab: LAB_PTRACE names a file; every layer of every prompt chunk appends {layer, tokens, k, 1} int32, the ids int32 and their weights fp32
+    static std::FILE* const lab = [] { const char* v = std::getenv("LAB_PTRACE"); return v != nullptr ? std::fopen(v, "wb") : nullptr; }();
+    if (lab != nullptr) {
+        static std::mutex mu;
+        std::vector<float> hw((size_t) T * K);
+        if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
+        std::lock_guard<std::mutex> lk(mu);
+        const int32_t head[4] = {il, T, K, 1};
+        std::fwrite(head, sizeof head, 1, lab);
+        std::fwrite(h_ids_, 4, (size_t) T * K, lab);
+        std::fwrite(hw.data(), 4, hw.size(), lab);
+        std::fflush(lab);
+    }
+    // lab: LAB_PTRACE_X names a file; for the layers in LAB_PTRACE_L (3,12,22,32,38) {layer, tokens, n_embd, 2} int32, the ids int32, their weights fp32, a scale fp32 for every row and the rows the experts read, int8
+    static std::FILE* const labx = [] { const char* v = std::getenv("LAB_PTRACE_X"); return v != nullptr ? std::fopen(v, "wb") : nullptr; }();
+    if (labx != nullptr) {
+        static const std::string layers = [] { const char* v = std::getenv("LAB_PTRACE_L"); return "," + std::string(v != nullptr ? v : "3,12,22,32,38") + ","; }();
+        if (layers.find("," + std::to_string(il) + ",") != std::string::npos) {
+            static std::mutex mu;
+            std::vector<float> hw((size_t) T * K), hx((size_t) T * g_.n_embd);
+            if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err) ||
+                !stage_ok(cudaMemcpy(hx.data(), x, hx.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
+            std::lock_guard<std::mutex> lk(mu);
+            const int32_t head[4] = {il, T, g_.n_embd, 3};
+            std::fwrite(head, sizeof head, 1, labx);
+            std::fwrite(h_ids_, 4, (size_t) T * K, labx);
+            std::fwrite(hw.data(), 4, hw.size(), labx);
+            // the rows as int8 behind their scales (the largest number of each row is 127 of them)
+            std::vector<int8_t> small(hx.size());
+            std::vector<float> scale((size_t) T);
+            for (int t = 0; t < T; ++t) {
+                const float* const r = hx.data() + (size_t) t * g_.n_embd;
+                float m = 1e-9f;
+                for (int i = 0; i < g_.n_embd; ++i) m = std::max(m, std::fabs(r[i]));
+                scale[(size_t) t] = m / 127.0f;
+                for (int i = 0; i < g_.n_embd; ++i) small[(size_t) t * g_.n_embd + i] = (int8_t) std::lround(r[i] / scale[(size_t) t]);
+            }
+            std::fwrite(scale.data(), 4, scale.size(), labx);
+            std::fwrite(small.data(), 1, small.size(), labx);
+            std::fflush(labx);
+        }
     }
     const int buf = il & 1;
     if (!stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
@@ -404,13 +475,15 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
-        if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+        if (!has_stq_ && tier_ && reads_ahead(T)) ahead_ = start_ahead();
     }
     ahead_primed_ = false;
     const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
     if (ahead_) return routed_ahead(il, T, x, w, out, st, err, input_ready);
     int32_t* const map_h = h_map_[buf];
-    std::vector<std::vector<int32_t>> by((size_t) g_.n_expert);   // pair = t * K + slot
+    std::vector<std::vector<int32_t>>& by = by_;   // pair = t * K + slot
+    by.resize((size_t) g_.n_expert);
+    for (auto& v : by) v.clear();
     for (int e = 0; e < T * K; ++e) {
         if (h_ids_[e] < 0 || h_ids_[e] >= g_.n_expert) {
             err = "deepseek41: router returned a bad expert id";
@@ -422,9 +495,19 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
     const int tl = il - tier_lo_;
+    next_routed(il, by);
+    // lab: LAB_PROMPT_HEAT: the prompt's hottest file experts go from the card's stage back into RAM, into places of RAM experts that
+    // the chunk does not use or whose own copy to the card is queued already (the same stream keeps the order)
+    const bool heat = tier_ && core::ExpertTier::prompt_heat() > 0.0;
+    std::vector<int32_t> heat_in, heat_out, card_in, card_out;
+    if (heat) {
+        tier_->heat_add(il - tier_lo_, h_ids_, T, K, lab_mark_.size() >= (size_t) T ? lab_mark_.data() + (lab_mark_.size() - (size_t) T) : nullptr);
+        tier_->heat_plan_card(il - tier_lo_, card_in, card_out);
+    }
+    if (!lab_skip(il, T, w, staged, by, used, map_h, st, err)) return false;
     // The reads of all the layer's file experts start now, in launch order: the drive works while the launches run.
+    // lab: LAB_NEXT's reads have the ring to themselves, and an order that changes below starts them there.
     files_ = {};
-    std::copy_if(used.begin(), used.end(), std::back_inserter(files_.experts), [&](int e) { return in_file(tl, e); });
     struct Drain {   // no read outlives the layer
         core::FileReads& reads;
         ~Drain() {
@@ -432,10 +515,27 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             (void) reads.wait(ignored);
         }
     } const drain{blob_reads_};
-    if (!files_.experts.empty() && !start_files(tl, err)) return false;
+    const bool rolling = tier_ && next_ready(el), reorders = (lab_tiles() > 0 && tier_) || (up_layer_ == il && !up_.empty());
+    const auto start_layer = [&] {
+        std::copy_if(used.begin(), used.end(), std::back_inserter(files_.experts), [&](int e) { return in_file(tl, e); });
+        return files_.experts.empty() || start_files(tl, err);
+    };
+    if (!rolling && !reorders && !start_layer()) return false;
     Share share;
     if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
+    // lab: the CPU and the other card read the places of the experts they compute until the layer's end: those stay
+    std::vector<uint8_t> stays(heat ? (size_t) g_.n_expert : 0, 0);
+    if (heat) {
+        for (int e = 0; e < g_.n_expert; ++e) stays[(size_t) e] = !by[(size_t) e].empty();
+        for (int e : used) stays[(size_t) e] = 0;
+    }
 
+    const bool ups = up_layer_ == il && !up_.empty();
+    lab_order(il, by, used);
+    std::vector<uint8_t> passed((size_t) g_.n_expert, 0);   // the experts of the groups so far
+    if (!rolling && reorders && !start_layer()) return false;
+    next_need(il, used);
+    pc.lap(pc.plan, lap);
     const bool zero_copy = direct_weights(el, g_);
     const bool early = il == early_layer_;
     early_layer_ = -1;
@@ -444,18 +544,32 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                                     used.begin() + std::min<size_t>(used.size(), prefillp::EarlyExperts::kSlots));
     const uint64_t first = launch_;
     const size_t stride = staged_stride(el);
-    if (!used.empty()) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
 
+    // lab: LAB_TILES=2: the IQ1_S kernels read an expert where it lies, so only those that are copied to the card count against the stage's places
+    const bool tiled = tiles_on_ && zero_copy && tier_ && prefill::iq1s::fits(el.gu_type, 2 * (int64_t) g_.n_ff_exp, g_.n_embd);
+    const bool tiled_down = tiled && prefill::iq1s::fits(el.d_type, g_.n_embd, g_.n_ff_exp);
+    const bool wide = tiled && !early;
+    if (!used.empty()) mmq::quantize(x, nullptr, xq_tok_, tiled ? prefill::iq1s::kRowsType : el.gu_type, g_.n_embd, g_.n_embd, T, st);
     // the main card's rows first, in launch order; the second card's and the CPU's blocks after them
+    int swaps = 0;   // lab: LAB_COLDEST
+    std::vector<uint8_t> moved;   // lab: experts that a swap has just sent to RAM: their bytes are on their way on another stream than the file experts', so their places stay until the layer's end
     int64_t pos = 0;
     size_t bnd_off = 0;
     for (size_t b0 = 0; b0 < used.size();) {
         // experts of this launch: up to kStageExperts, up to max_rows_ rows
-        int nb = 0;
+        int nb = 0, staged = 0;
         int64_t rows = 0, max_rows = 0;
-        while (b0 + (size_t) nb < used.size() && nb < kStageExperts) {
-            const int64_t c = (int64_t) by[(size_t) used[b0 + (size_t) nb]].size();
+        bool on_card[kStageExperts] = {};
+        while (b0 + (size_t) nb < used.size() && nb < (wide ? kStageExperts : stage_n_)) {
+            const int e = used[b0 + (size_t) nb];
+            const int64_t c = (int64_t) by[(size_t) e].size();
             if (nb > 0 && rows + c > max_rows_) break;
+            if (wide) {
+                on_card[nb] = tier_->locate(il - tier_lo_, e).dev != nullptr;
+                if (!on_card[nb] && staged == stage_n_) break;
+                if (const Up* const u = ups && !on_card[nb] ? crossed(il, e) : nullptr; nb > 0 && u != nullptr && u->stage != (int) (launch_ & 1)) break;   // it lies in the other stage
+                staged += !on_card[nb];
+            }
             rows += c;
             max_rows = std::max(max_rows, c);
             ++nb;
@@ -464,16 +578,34 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         if (early && group == 0) early_.match(used, nb);
         Stage& B = stage_[launch_++ & 1];
         // Reuse the pinned arrays once copied, and the same set of device slots once consumed.
-        if (!stage_ok(cudaEventSynchronize(B.copied), err) || !stage_ok(cudaStreamWaitEvent(copy_, B.done, 0), err))
+        lap = lab::PromptClock::C::now();
+        if (!stage_ok(cudaEventSynchronize(B.copied), err) || !stage_ok(cudaStreamWaitEvent(copy_, B.done, 0), err) || !stage_ok(cudaStreamWaitEvent(copy_, B.back, 0), err))
             return false;
+        pc.lap(pc.stage, lap);
+        ++pc.groups, pc.used += nb;
         const auto* slots = early ? early_.slots + (group & 1) * kStageExperts : nullptr;
-        auto destination = [&](int q) { return slots ? slots[q].dst : B.blobs + stride * (size_t) q; };
+        int place[kStageExperts];
+        bool here[kStageExperts] = {}, full[kStageExperts] = {};
+        for (int q = 0, k = 0; q < nb; ++q) place[q] = on_card[q] ? 0 : k++;
+        if (ups && group < 2) {
+            for (int q = 0; q < nb; ++q)
+                if (const Up* const u = crossed(il, used[b0 + (size_t) q]); u != nullptr && u->stage == (int) (&B - stage_)) place[q] = u->slot, here[q] = full[u->slot] = true, ++pc.up_used;
+            for (int q = 0, k = 0; q < nb; ++q)
+                if (!here[q] && !on_card[q]) {
+                    while (full[k]) ++k;
+                    place[q] = k++;
+                }
+        }
+        for (int q = 0; q < nb; ++q) passed[(size_t) used[b0 + (size_t) q]] = 1;
+        auto destination = [&](int q) { return slots ? slots[q].dst : B.blobs + stride * (size_t) place[q]; };
         struct DownCopy {
             uint8_t* dst;
             const uint8_t* src;
         } down[kStageExperts];
         int nd = 0;
-        std::vector<int> from_file;
+        std::vector<int> from_file, from_ring, took;
+        const int parity = (int) (&B - stage_);
+        if (rolling) next_free(parity);   // its copies were waited for above
         for (int q = 0; q < nb; ++q) {
             const int e = used[b0 + (size_t) q];
             uint8_t* dst = destination(q);
@@ -485,6 +617,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                 continue;
             } else if (src.dev) {
                 if (!stage_ok(cudaMemcpyAsync(dst, src.dev, L.bytes, cudaMemcpyDeviceToDevice, copy_), err)) return false;
+            } else if (here[q] && zero_copy) {   // it has crossed ahead of the routing
             } else if (src.pinned) {
                 if (!slots || !slots[q].ready(group, e, src.pinned)) {
                     const size_t bytes = zero_copy ? L.down_off : L.bytes;
@@ -492,15 +625,64 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                     if (zero_copy) down[nd++] = {dst + L.down_off, src.pinned + L.down_off};
                 }
             } else {
-                from_file.push_back(q);
+                int k = -1;
+                if (rolling) {
+                    const bool guessed = next_piece(il, e) >= 0 && std::find(need_.begin(), need_.end(), e) == need_.end();
+                    pc.ahead_used += guessed;
+                    if ((k = next_piece(il, e)) < 0) next_pump(), k = next_piece(il, e);
+                    if (k < 0) {   // the places are all taken: those the other stage copies from are free when it has them
+                        if (!stage_ok(cudaEventSynchronize(stage_[1 - parity].copied), err)) return false;
+                        next_free(1 - parity);
+                        next_pump(), k = next_piece(il, e);
+                    }
+                    if (k < 0) need_.erase(std::remove(need_.begin() + (ptrdiff_t) need_at_, need_.end(), e), need_.end());   // read as before
+                }
+                if (k >= 0) {
+                    lap = lab::PromptClock::C::now();
+                    const bool ok = next_reads_->wait(&next_[(size_t) k]->job);
+                    pc.lap(pc.read, lap);
+                    if (ok) {
+                        if (!stage_ok(cudaMemcpyAsync(dst, next_[(size_t) k]->job.dst, L.bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
+                        from_ring.push_back(q), took.push_back(k);
+                        ++pc.blobs, pc.mb += 1e-6 * (double) L.bytes;
+                    } else {
+                        next_[(size_t) k]->expert = -1;
+                        k = -1;
+                    }
+                }
+                if (k < 0) from_file.push_back(q);
             }
             B.h_w_gu[q] = dst;
             B.h_w_dn[q] = dst + L.down_off;
         }
-        for (int q : from_file) {
-            const uint8_t* const src = take_file(tl, used[b0 + (size_t) q], err);
-            if (!src || !stage_ok(cudaMemcpyAsync(destination(q), src, L.bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
+        if (rolling && !from_file.empty()) {   // lab: what found no place in the ring
+            const size_t cap = m_.prompt_host().stage_cap;   // the whole launch, or a few at a time beside the ring (LAB_NEXT)
+            for (size_t i0 = 0; i0 < from_file.size(); i0 += cap) {
+            const size_t i1 = std::min(i0 + cap, from_file.size());
+            std::vector<core::FileReads::Blob> blobs;
+            for (size_t i = i0; i < i1; ++i) {
+                const uint64_t e = (uint64_t) used[b0 + (size_t) from_file[i]];
+                blobs.push_back({m_.pack().experts_range.offset + el.offset + e * el.blob_bytes, (uint64_t) L.bytes, B.host + slot_ * (i - i0)});
+            }
+            if (i0 > 0 && !stage_ok(cudaStreamSynchronize(copy_), err)) return false;   // the ones before have left the stage
+            lap = lab::PromptClock::C::now();
+            if (!read_blobs(blobs, err)) return false;
+            pc.lap(pc.read, lap);
+            pc.blobs += (long) blobs.size(), pc.mb += 1e-6 * (double) L.bytes * (double) blobs.size();
+            for (size_t i = i0; i < i1; ++i)
+                if (!stage_ok(cudaMemcpyAsync(destination(from_file[i]), B.host + slot_ * (i - i0), L.bytes, cudaMemcpyHostToDevice,
+                                              copy_), err)) return false;
+            }
+        } else {
+            for (int q : from_file) {
+                lap = lab::PromptClock::C::now();
+                const uint8_t* const src = take_file(tl, used[b0 + (size_t) q], err);
+                pc.lap(pc.read, lap);
+                ++pc.blobs, pc.mb += 1e-6 * (double) L.bytes;
+                if (!src || !stage_ok(cudaMemcpyAsync(destination(q), src, L.bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
+            }
         }
+        from_file.insert(from_file.end(), from_ring.begin(), from_ring.end());   // new to the memory like the ones read now
         if (zero_copy) {
             const size_t bytes = (size_t) nb * sizeof(void*);
             if (!stage_ok(cudaMemcpyAsync(B.w_gu, B.h_w_gu, bytes, cudaMemcpyHostToDevice, copy_), err) ||
@@ -519,16 +701,24 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         }
         int32_t* const bnd_d = bnd_all_ + bnd_off;
         bnd_off += (size_t) (nb + 1);
+        const prefill::iq1s::Plan plan = tiled ? prefill::iq1s::plan(bnd_h, nb, B.h_plan) : prefill::iq1s::Plan{};
+        if (tiled && !stage_ok(cudaMemcpyAsync(B.plan, B.h_plan, plan.bytes(), cudaMemcpyHostToDevice, copy_), err)) return false;
         // Queue the row indices before the down weights so the gather need only wait for gate/up.
         if (!stage_ok(cudaMemcpyAsync(B.tok, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, copy_), err) ||
             !stage_ok(cudaMemcpyAsync(bnd_d, bnd_h, (size_t) (nb + 1) * 4, cudaMemcpyHostToDevice, copy_), err) ||
             !stage_ok(cudaEventRecord(B.copied, copy_), err) || !stage_ok(cudaStreamWaitEvent(st, B.copied, 0), err))
             return false;
-        mmq::gather_q8(xq_tok_, T, B.tok, xq1_, rows, g_.n_embd, st);
+        for (int k : took) next_[(size_t) k]->expert = -1, next_[(size_t) k]->drain = parity;   // free again once that event is through
+        if (rolling) next_pump();
+        if (tiled) tiles_.gather(xq_tok_, T, B.tok, plan, B.plan, g_.n_embd, xq1_, st);
+        else mmq::gather_q8(xq_tok_, T, B.tok, xq1_, rows, g_.n_embd, st);
         for (int i = 0; i < nd; ++i)
             if (!stage_ok(cudaMemcpyAsync(down[i].dst, down[i].src, L.bytes - L.down_off, cudaMemcpyHostToDevice, copy_),
                           err)) return false;
         if (nd && !stage_ok(cudaEventRecord(B.copied, copy_), err)) return false;
+        const mmq::ClampedTails tails = clamped_tails_of(el, zero_copy ? B.w_gu : nullptr, B.blobs, bnd_d, nb);   // NVFP4's scale tails reach the activation with the down rows
+        std::vector<int> each((size_t) nb);
+        for (int q = 0; q < nb; ++q) each[(size_t) q] = (int) by[(size_t) used[b0 + (size_t) q]].size();
         mmq::Product p;
         p.w = zero_copy ? nullptr : B.blobs;
         p.w_ptrs = zero_copy ? B.w_gu : nullptr;
@@ -544,40 +734,127 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         p.max_rows = max_rows;
         p.dst = gu_;
         p.ld_dst = p.w_rows;
-        ctx_.run(p, st);
-        // NVFP4 scale tails reach the activation with the down rows.
+        if (lab_tiles() > 0) p.opt_rows = best_tile(each);
+        if (tiled) tiles_.product(el.gu_type, B.w_gu, plan, B.plan, p.w_rows, p.w_cols, xq1_, gu_, p.ld_dst, st);
+        else ctx_.run(p, st);
         if (nd && !stage_ok(cudaStreamWaitEvent(st, B.copied, 0), err)) return false;
-        const mmq::ClampedTails tails = clamped_tails_of(el, zero_copy ? B.w_gu : nullptr, B.blobs, bnd_d, nb);
-        mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st, &tails);
-        mmq::Product d;
-        d.w = zero_copy ? nullptr : (B.blobs + L.down_off);
-        d.w_ptrs = zero_copy ? B.w_dn : nullptr;
-        d.type = el.d_type;
-        d.w_rows = g_.n_embd;
-        d.w_cols = g_.n_ff_exp;
-        d.expert_bytes = stride;
-        d.n = nb;
-        d.xq = xq2_;
-        d.bounds = bnd_d;
-        d.ids = ident_ + pos;
-        d.total_rows = rows;
-        d.max_rows = max_rows;
-        d.dst = rows_;
-        d.ld_dst = g_.n_embd;
-        ctx_.run(d, st);
+        if (tiled_down) {
+            tiles_.gate(gu_, plan, B.plan, g_.n_ff_exp, g_.clamp_exp[(size_t) il], xq2_, st);
+            tiles_.product(el.d_type, B.w_dn, plan, B.plan, g_.n_embd, g_.n_ff_exp, xq2_, rows_ + pos * g_.n_embd, g_.n_embd, st);
+        } else {
+            mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st, &tails);
+            mmq::Product d = p;
+            d.w = zero_copy ? nullptr : (B.blobs + L.down_off);
+            d.w_ptrs = zero_copy ? B.w_dn : nullptr;
+            d.type = el.d_type;
+            d.w_rows = g_.n_embd;
+            d.w_cols = g_.n_ff_exp;
+            d.xq = xq2_;
+            d.ids = ident_ + pos;
+            d.dst = rows_;
+            d.ld_dst = g_.n_embd;
+            ctx_.run(d, st);
+        }
+        // the hottest go from the stage into slots of the card's coldest whose products are queued (this stream keeps the order);
+        // then RAM takes the next ones from the file, planned anew because the experts gone to the card count as held twice
+        // lab: LAB_COLDEST=N: a new expert takes the place of the coldest that card and RAM hold together. As it was, the hottest went to the card and what left the card was gone, however cold RAM's own were: 40% more reads
+        // for the prompts of an agent. Then up to N experts of a layer that RAM holds change places with much colder ones of the card, so that the reply finds the hot ones there
+        static const int coldest = [] { const char* v = std::getenv("LAB_COLDEST"); return v != nullptr ? std::atoi(v) : -1; }();
+        if (heat && coldest >= 0) {
+            std::vector<uint8_t> free((size_t) g_.n_expert);
+            moved.resize((size_t) g_.n_expert);
+            for (int e = 0; e < g_.n_expert; ++e) free[(size_t) e] = !stays[(size_t) e] && !moved[(size_t) e] && (passed[(size_t) e] || by[(size_t) e].empty());
+            const auto hot = [&](int q) { return tier_->heat_of(tl, used[b0 + (size_t) q]); };
+            std::sort(from_file.begin(), from_file.end(), [&](int a, int b) { return hot(a) != hot(b) ? hot(a) > hot(b) : a < b; });
+            // The order of the copies: what leaves the card goes over back_, behind this group's copies to the card (they read the RAM places that are given up) and behind the products and slot copies
+            // queued so far; a slot is written again on the products' stream once its bytes have left.
+            struct Copy {
+                uint8_t* to;
+                const uint8_t* from;
+            };
+            std::vector<Copy> fresh, slots_in, out, in;
+            for (int q : from_file) {
+                const core::ExpertTier::Coldest c = tier_->heat_coldest(tl, free, false);
+                if (c.expert < 0) break;
+                if (!c.twice && hot(q) <= c.heat + 0.5f) continue;
+                const int e = used[b0 + (size_t) q];
+                if (c.on_card) slots_in.push_back({tier_->heat_take_card(tl, e, c.expert), destination(q)});
+                else fresh.push_back({tier_->heat_take(tl, e, c.expert), destination(q)});
+                moved[(size_t) e] = 1, free[(size_t) e] = 0;   // its bytes are on their way
+            }
+            std::vector<int> ram;
+            for (int q = 0; q < nb && swaps < coldest; ++q)
+                if (const core::ExpertTier::Source src = tier_->locate(tl, used[b0 + (size_t) q]); !src.dev && src.pinned && std::find(from_file.begin(), from_file.end(), q) == from_file.end()) ram.push_back(q);
+            std::sort(ram.begin(), ram.end(), [&](int a, int b) { return hot(a) != hot(b) ? hot(a) > hot(b) : a < b; });
+            for (int q : ram) {
+                if (swaps >= coldest) break;
+                const core::ExpertTier::Coldest c = tier_->heat_coldest(tl, free, true);
+                if (c.expert < 0 || hot(q) <= 1.5f * c.heat + 4.0f) break;
+                uint8_t *slot = nullptr, *place = nullptr;
+                const int e = used[b0 + (size_t) q];
+                if (!tier_->heat_swap(tl, e, c.expert, slot, place)) continue;
+                ++swaps;
+                moved[(size_t) c.expert] = moved[(size_t) e] = 1, free[(size_t) c.expert] = free[(size_t) e] = 0;
+                out.push_back({place, slot}), in.push_back({slot, destination(q)});
+            }
+            const auto copy_all = [&](const std::vector<Copy>& v, cudaMemcpyKind kind, cudaStream_t on) {
+                for (const Copy& c : v)
+                    if (!stage_ok(cudaMemcpyAsync(c.to, c.from, L.bytes, kind, on), err)) return false;
+                return true;
+            };
+            if (!copy_all(slots_in, cudaMemcpyDeviceToDevice, st)) return false;
+            if (!fresh.empty() || !out.empty()) {
+                if (!stage_ok(cudaEventRecord(in_ev_, st), err) || !stage_ok(cudaStreamWaitEvent(back_, in_ev_, 0), err) || !stage_ok(cudaStreamWaitEvent(back_, B.copied, 0), err)) return false;
+                if (!copy_all(out, cudaMemcpyDeviceToHost, back_) || !stage_ok(cudaEventRecord(out_ev_, back_), err)) return false;
+                if (!copy_all(fresh, cudaMemcpyDeviceToHost, back_) || !stage_ok(cudaEventRecord(B.back, back_), err)) return false;
+                if (!out.empty() && (!stage_ok(cudaStreamWaitEvent(st, out_ev_, 0), err) || !copy_all(in, cudaMemcpyDeviceToDevice, st))) return false;
+            }
+        } else {
+        if (!card_in.empty())
+            for (int q = 0; q < nb; ++q) {
+                const int e = used[b0 + (size_t) q];
+                if (std::find(card_in.begin(), card_in.end(), e) == card_in.end()) continue;
+                const auto o = std::find_if(card_out.begin(), card_out.end(), [&](int32_t v) { return v >= 0 && (passed[(size_t) v] || by[(size_t) v].empty()); });
+                if (o == card_out.end()) break;
+                uint8_t* const to = tier_->heat_take_card(tl, e, *o);
+                *o = -1;
+                if (!stage_ok(cudaMemcpyAsync(to, destination(q), L.bytes, cudaMemcpyDeviceToDevice, st), err)) return false;
+            }
+        if (heat && !from_file.empty()) tier_->heat_plan(tl, heat_in, heat_out);
+        if (heat && !from_file.empty() && !heat_in.empty())
+            for (int q : from_file) {
+                const int e = used[b0 + (size_t) q];
+                if (std::find(heat_in.begin(), heat_in.end(), e) == heat_in.end()) continue;
+                const auto o = std::find_if(heat_out.begin(), heat_out.end(), [&](int32_t v) { return v >= 0 && !stays[(size_t) v] && (passed[(size_t) v] || by[(size_t) v].empty()); });
+                if (o == heat_out.end()) break;
+                uint8_t* const to = tier_->heat_take(tl, e, *o);
+                *o = -1;
+                if (!stage_ok(cudaMemcpyAsync(to, destination(q), L.bytes, cudaMemcpyDeviceToHost, copy_), err)) return false;
+            }
+        }
         if (!stage_ok(cudaEventRecord(B.done, st), err)) return false;
         b0 += (size_t) nb;
         pos += rows;
     }
     if (!files_.experts.empty() && !stage_ok(cudaEventRecord(ring_free_, copy_), err)) return false;
     // The other card reuses the pinned staging once these copies finish.
-    if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1 && !stage_ok(cudaStreamSynchronize(copy_), err)) return false;
-    if (!finish_share(share, stream, err)) return false;
+    if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
+        if (!stage_ok(cudaStreamSynchronize(copy_), err) || !stage_ok(cudaStreamSynchronize(back_), err)) return false;
+        next_end();
+    }
+    // lab: LAB_EARLY_UP: the lists that the sum waits for go over the copies' own stream, before the next layer's experts: the card's copy engine takes the streams' copies as they come, and a few KB stood behind 16 experts
+    const bool lists_first = heat && early_up_most() > 0;
+    if (lists_first && !stage_ok(cudaStreamWaitEvent(copy_, sum_done_, 0), err)) return false;   // the sum before reads the map and the rows
+    if (!finish_share(share, stream, err, lists_first ? (void*) copy_ : stream)) return false;
     if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
         return false;
-    if (!stage_ok(cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st), err) ||
-        !stage_ok(cudaEventRecord(h_done_[buf], st), err)) return false;
+    if (!stage_ok(cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, lists_first ? copy_ : st), err) ||
+        !stage_ok(cudaEventRecord(h_done_[buf], lists_first ? copy_ : st), err)) return false;
+    if (lists_first && !stage_ok(cudaStreamWaitEvent(st, h_done_[buf], 0), err)) return false;
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, share.peer_acc);
+    if (lists_first && !stage_ok(cudaEventRecord(sum_done_, st), err)) return false;
+    if (heat) tier_->heat_stamp(il - tier_lo_);
+    if (heat && early_up_most() > 0) return early_up(il, err);
     return stage_next(il, err);
 }
 
@@ -635,9 +912,12 @@ void PrefillFfnImpl::set_split_stq(StqPeerPrefill* peer, const prefill::ShareRat
 bool PrefillFfnImpl::dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
-    if (!mmq::fits(type, rows) || mmq::q8_bytes(kSharedRows, cols) > mmq::q8_bytes(max_rows_, g_.n_embd)) return false;
-    for (int t0 = 0; t0 < T; t0 += kSharedRows) {
-        const int nc = std::min(kSharedRows, T - t0);
+    if (!mmq::fits(type, rows)) return false;
+    int step = kSharedRows;   // a wider row than the experts' takes more of the buffer: fewer at a time then
+    while (mmq::q8_bytes(step, cols) > mmq::q8_bytes(max_rows_, g_.n_embd)) step /= 2;
+    if (step < 64) return false;
+    for (int t0 = 0; t0 < T; t0 += step) {
+        const int nc = std::min(step, T - t0);
         const int32_t b[2] = {0, nc};
         put_words(b, sbnd_, 2, stream);
         mmq::quantize(x + (size_t) t0 * cols, nullptr, xq1_, type, cols, cols, nc, stream);

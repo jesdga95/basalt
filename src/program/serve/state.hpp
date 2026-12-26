@@ -554,6 +554,7 @@ public:
         int64_t produced = 0, max_new = 0;
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
+        Clock::time_point waits_from{};   ///< lab: since when its unread text waits for a shared read (batch_group_read)
         std::optional<DecodeTiming> decode_timing;
         std::optional<FirstTokenTiming> first_token_timing;   ///< a request's, when this slot writes its first token
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window

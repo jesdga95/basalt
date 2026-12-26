@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -122,6 +123,13 @@ struct CardScratch {
     float* ex_rows = nullptr;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
+    int32_t *h_wants = nullptr, *d_wants_host = nullptr;   // lab: route_wants
+    float *h_rw = nullptr, *d_rw_host = nullptr;           // lab: LAB_LATE_RAM: the routed weights beside the ids
+    float *h_late[2] = {}, *d_late[2] = {};                // lab: the late experts' rows, of even and of odd layers
+    float* d_pend[2] = {};                                 // lab: LAB_PLAN_LATE: their weights, on the card
+    float *h_logits = nullptr, *d_logits_host = nullptr;   // lab: LAB_TRACE_L, the router's logits of a window
+    float *h_early = nullptr, *d_early_host = nullptr;     // lab: [layer][row][expert] the look ahead's logits
+    int early_rows = 0;
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t* d_peer_join = nullptr;                 // on-card completion word signaled via P2P (tail of ex_rows)
     uint32_t join_seq = 0;                           // the value h_join was last armed with
@@ -215,13 +223,27 @@ public:
     size_t turn_bytes() const override;
     void turn_regions(std::vector<core::DeviceRegion>& out) const override;
 
-    void turn_restored() override { win_n_ = 0; }
+    void turn_restored() override { win_n_ = 0, undo_n_ = 0; }
     void reset() override;
 
     void begin_token(int64_t, int n_tokens) override {
+        heavy_.clear(), heavy_layers_ = 0;   // lab
+        settle();
         if (tier_) tier_->begin_token(n_tokens);
     }
+    void nan_report(int64_t pos, int n_tokens) override;
+    /// lab: LAB_NAN=2: a layer's rows as this window computes them: the inputs and the processor's rows are looked at here, the card's by it.
+    struct NanLayer { int T = 0, planned = 0; int32_t id[64]; const uint8_t* dev[64]; };
+    std::vector<NanLayer> nan_;
+    unsigned long long* nan_mask_ = nullptr;   // mapped: [layer] the card's rows, [n_layers + layer] the sum's
+    int nan_said_ = 0;
+    void nan_places(int il, const core::ExpertTier::Lookup& lk, bool reading, const char* what);   // does every expert the processor has just computed still own its place?
+    static bool nan_on() { static const bool on = [] { const char* v = std::getenv("LAB_NAN"); return v != nullptr && std::atoi(v) >= 2; }(); return on; }
+    void nan_inputs(int il, int T, int planned);
+    void nan_host(const char* what, int il, const core::ExpertTier::Lookup& lk, const int* start, const int* row, const float* rows, bool reading);
+    void nan_card(int il, int T, const core::ExpertTier::Lookup& lk, const int* uidx, const float* out, void* stream);
     void end_window() override {
+        settle();
         if (tier_) {
             for (const auto& p : tier_->peers()) {
                 if (p) {
@@ -234,15 +256,23 @@ public:
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;
+    bool attention_part(LayerOps& lead, int part, int r0, int il, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) override;
+    AttnCaches caches();
+    std::string lab_state(int64_t positions) override;
     bool open_batch(int max_tokens, std::string& err) override;
     void close_batch() override;
     bool batch_open(std::string& err) const;
 
     bool compress_batch(int il, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) override {
-        return ensure_positions(pos0 + n_tokens, err) && batch_open(err) && batch_->compress_only(il, pos0, n_tokens, x, stream, err);
+        if (!ensure_positions(pos0 + n_tokens, err) || !batch_open(err)) return false;
+        batch_->part(0, 0, caches());
+        return batch_->compress_only(il, pos0, n_tokens, x, stream, err);
     }
     bool stage_token(int64_t pos, int T, void* stream, std::string& err) override;
     void commit_window(int64_t next_pos, void* stream) override;
+    void set_as_window(bool on) override { as_window_ = on; }
+    int64_t backed_positions() const override { return backed_positions_; }
+    bool commit_unjudged(void* stream) override;
     bool attention_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
 
     bool shared_expert_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override {
@@ -254,6 +284,9 @@ public:
 
     void trim_positions() override { trim_to(m_.keep_positions(backed_positions_, card_)); }
     void trim_to(int64_t keep) override;
+    bool mirror_rows(bool out, int64_t pos, int n, uint8_t*& host, void* stream, std::string& err) override;
+    bool mirror_window_lists(bool out, int rows, int64_t end, uint8_t*& host, void* stream, std::string& err) override;
+    bool mirror_chunk_lists(bool out, int rows, int64_t end, uint8_t*& host, void* stream, std::string& err) override;
     uint64_t kv_backing() const override;
     uint64_t kv_pool_held() const override;
     uint64_t kv_growth(int64_t positions) const override;
@@ -294,7 +327,83 @@ public:
         overlap_fn_ = fn;
         overlap_ctx_ = ctx;
     }
-    void await_ids(cudaStream_t st, int n_ids);
+    void set_next_head(bool (*fn)(void*), void* ctx) override {
+        next_fn_ = fn;
+        next_ctx_ = ctx;
+    }
+    void next_head(int tl, bool copies, cudaStream_t st);
+    bool await_ids(cudaStream_t st, int n_ids, bool blocked = false);
+    int32_t* wants_out() override { return sc_->d_wants_host; }
+    float* logits_out() override { return sc_->d_logits_host; }
+    float* early_out(int il) override { return sc_->d_early_host ? sc_->d_early_host + (size_t) il * sc_->early_rows * g_.n_expert : nullptr; }
+    void ask_early(int il, int T);   // lab
+    void set_named() override { named_ = true; }
+    void set_plan(const int32_t* ids) override;
+    bool plan_loaded_ = false;
+    void set_far(FarShared* far) override { far_ = far; }
+    void far_send(int il, int T, const float* x, void* stream) override;
+    void set_behind(void* event) override { behind_ = static_cast<cudaEvent_t>(event); }
+    void set_two_windows(bool on) override { two_windows_ = on; }
+    const std::vector<int32_t>* heavy_choices(int layers) const override { return heavy_layers_ == layers ? &heavy_ : nullptr; }
+    bool two_windows_ = false;
+    FarShared* far_ = nullptr;            // lab: LAB_FAR
+    cudaStream_t far_in_ = nullptr;       // the results that come in, beside the experts
+    cudaEvent_t far_ev_[2] = {};
+    cudaEvent_t behind_ = nullptr;
+    const int32_t* plan_ids_ = nullptr;   // lab: LAB_PLAN
+    bool planned_window(int il, int T, const float* w, float* out, float* shared_out, void* stream, std::string& err);
+    /// lab: LAB_PLAN_LATE=1: in planned windows the experts that RAM holds join the next layer's sum. The processor then has a layer's time for them and the card waits for none of
+    /// it. Not from a card's last layer: there is no sum behind it that could take them.
+    static bool plan_late() {
+        static const bool on = [] { const char* v = std::getenv("LAB_PLAN_LATE"); return v != nullptr && v[0] == '1'; }();
+        return on;
+    }
+    static float late_most() {   // LAB_LATE_MOST=x: one that carries this part of its token's weight or more is waited for all the same
+        static const float x = [] { const char* v = std::getenv("LAB_LATE_MOST"); return v != nullptr ? (float) std::atof(v) : 2.f; }();
+        return x;
+    }
+    bool late_open_ = false;   // the last layer left its experts from RAM to the next one's sum: the pool may still be at them
+    bool named_ = false;   // lab: LAB_WARM: this layer's head names the next layer's experts
+    void set_ghost(const Ghost* g) override { ghost_ = g; }
+    static float late_ram() {
+        static const float x = [] { const char* v = std::getenv("LAB_LATE_RAM"); return v != nullptr ? (float) std::atof(v) : 0.f; }();
+        return x;
+    }
+    void set_late(bool on) override;
+    void stage_routes(int T, const int32_t* ids, const float* w, void* stream) override {
+        if (sc_->d_rw_host == nullptr) return stage_ids(T, ids, stream);
+        deepseek41::stage_routes(ids, w, d_ids_host_, sc_->d_rw_host, T * g_.n_used, stream);
+    }
+    bool ghost_go() override;
+    bool ghost_layer(int il, int T, bool compute, const float* w, float* out, float* shared_out, void* stream, bool& on, std::string& err) override;
+    bool ghost_window(int il, int T, bool compute, const float* w, float* out, float* shared_out, void* stream, bool& on, std::string& err);
+    bool ghost_wait(int il, int T, core::ExpertTier::Lookup& lk, const int* start, const int* tok, const int* row, std::string& err);
+    void ghost_keep(int il, int T, const float* w, const float* out, void* stream);
+    void ghost_back(int il, int T, void* stream);
+    bool ghost_buffers(std::string& err);
+    bool launch_share(int il, const kernels::NativeExpertLayout& L, const core::ExpertTier::Lookup& lk, const void* act, int& nhits, void* stream,
+                      std::string& err);
+    void learn_wants(int tl, int T, const int32_t* ids, int k);   // lab
+    void take_wants(int T);
+    void lab_quiet(int il) const;
+    // lab: LAB_SIZES
+    struct SizeNote {
+        std::vector<int32_t> ids;
+        bool out = false;
+    };
+    static constexpr size_t kSizeFloats = 256;
+    std::vector<SizeNote> size_;
+    float *size_host_ = nullptr, *lab_zero_ = nullptr;
+    void size_note(int il, int T);
+    float* size_out(int il);
+    int32_t want_[kLookupK] = {};   // the window's wishes, taken before a look ahead writes its own
+    int n_want_ = 0;
+    void take_choices(int il, int T);   // lab: LAB_RULE=1: what the router chose, by place, computed or left out
+    int32_t choice_[kLookupK] = {};
+    int n_choice_ = 0;
+    std::vector<int32_t> heavy_;   // lab: LAB_SEE_LEARN: the window's heavy choices on this card, row << 20 | layer * n_expert + expert
+    int heavy_layers_ = 0;         // the layers they come from
+    uint8_t want_heavy_[kLookupK] = {};
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                     std::string& err);
     bool shared_expert(int il, const float* x, float* out, void* stream, std::string& err) override {
@@ -367,10 +476,48 @@ private:
     int adapter_ = -1;       // the conversation's
     bool adapted_ = false;   // the window's rows have adapters
     int win_n_ = 0;
+    bool as_window_ = false;   // lab: LAB_PIPE: the one row staged is a guess
+    int undo_n_ = 0;           // lab: the rows of the window that commit_unjudged took in last, from undo_pos0_ on; what they brought is in undo_ws_ [layer], laid out as a compressor workspace
+    int64_t undo_pos0_ = 0;
+    int32_t* undo_pos_ = nullptr;
+    std::vector<float*> undo_ws_;
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
     bool (*overlap_fn_)(void*) = nullptr;
+    bool (*next_fn_)(void*) = nullptr;
+    void* next_ctx_ = nullptr;
+    bool gap_marked_ = false;   // next_head put the copies' mark in front of the next layer already
+    // lab: the look ahead
+    const Ghost* ghost_ = nullptr;
+    LateRows late_ram_{};       // LAB_LATE_RAM: the last layer's late rows, still being computed
+    int late_ram_n_ = 0;        // how many experts (0: nothing is out)
+    bool late_ram_on_ = false;
+    // lab: a layer's books (the experts that earned a place on the card, the copies there, the wishes of the background loader): done by the host once
+    // the next layer is launched, not before (LAB_BOOKS=0: at once, as it was)
+    struct Books {
+        bool open = false, promote = false;
+        int tl = 0, T = 0, n = 0, pieces = 0;
+        int32_t ids[core::ExpertTier::kMaxK];
+        core::ExpertTier::Lookup lk;
+    } books_;
+    void keep_books(int tl, int T, const core::ExpertTier::Lookup& lk, const int32_t* ids, int n, bool promote, int pieces, cudaStream_t st);
+    void settle();
+    float *gh_x2_ = nullptr, *gh_coef_ = nullptr, *gh_w_ = nullptr, *gh_sum_ = nullptr, *gh_zero_ = nullptr;
+    bool late_buffers(std::string& err);   // lab: LAB_LATE
+    float *late_acc_ = nullptr, *late_w_ = nullptr, *late_zero_ = nullptr;
+    std::vector<uint8_t> late_used_;       // [layer] late parts wait for its sum
+    struct LatePart { int from, to; float w[4]; };   // LAB_LATE_HC: the part of layer `from` and how much of it each stream holds by now
+    std::vector<LatePart> late_parts_;
+    float late_post_[4] = {};
+    bool late_carry(int il, void* stream, std::string& err);
+    int32_t* gh_sel_ = nullptr;
+    std::vector<float> gh_x_;
+    std::chrono::steady_clock::time_point gh_t0_{};
+    double gh_ms_ = 3.0;   // what a layer's reads usually take
     void* overlap_ctx_ = nullptr;
 };
+
+/// lab: LAB_TRACE (ops_kernels_lab.cpp): the experts of a layer of a decode window, written down
+void lab_trace(int il, int rows, int k, int width, const int32_t* ids, const float* x, int n_expert, const float* logits);
 
 }  // namespace basalt::models::deepseek41

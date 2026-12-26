@@ -91,12 +91,37 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
                           direct_vram_ssd_ ? "the staging ring" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (heated_ + heated_card_ > 0)
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab heat: %lld experts of prompts kept on the card, %lld in RAM", tag, (long long) heated_card_, (long long) heated_);
+    if (looks_ahead())
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab early: %lld experts read ahead, %lld of them asked for (%lld still on their way), %lld found no free reader", tag,
+                          (long long) early_reads_, (long long) early_used_, (long long) early_met_, (long long) unlearned_);
+    if (wait_[0].n + wait_[1].n + wait_[2].n > 0)
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab waits: %ld for an expert nobody had named (%ld experts), %.2f ms each; %ld for one a map had named (%ld), %.2f ms; %ld for one a look ahead had named (%ld), %.2f ms", tag, wait_[0].n,
+                          wait_[0].experts, wait_[0].ms / std::max(1L, wait_[0].n), wait_[1].n, wait_[1].experts, wait_[1].ms / std::max(1L, wait_[1].n), wait_[2].n, wait_[2].experts, wait_[2].ms / std::max(1L, wait_[2].n));
+    if (!wait_by_.empty()) {
+        std::string by;
+        for (int l = 0; l < n_layers_; ++l) by += " " + std::to_string((int) wait_by_[(size_t) l * 2]) + "+" + std::to_string((int) wait_by_[(size_t) l * 2 + 1]);
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab waits by layer, ms, not named + named:%s", tag, by.c_str());
+    }
+    if (swapped_ + not_kept_ > 0)
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab swap: %lld experts went from the card to RAM, %lld were worth less than all there", tag, (long long) swapped_, (long long) not_kept_);
+    if (!guests_.empty())
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab guests: %lld experts copied ahead, %lld uses, %lld found no place", tag, (long long) guests_in_,
+                          (long long) guests_met_, (long long) guests_late_);
+    if (learning())
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab learn: %lld experts read behind the decode, %lld wishes found every reader busy", tag,
+                          (long long) learned_, (long long) unlearned_);
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
             basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, line.c_str());
     else
         cudaGetLastError();
+    if (c[0] > 0)   // lab
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab: the entries left out carried %.2f%% of the routed weight", tag, 100.0 * (double) c[6] * 1e-6 / ((double) c[0] / s_.top_k));
+    if (c[0] > 0 && c[7] > 0)   // lab: LAB_AUTO
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab: the quick rules would have left out %.2f%% of it", tag, 100.0 * (double) c[7] * 1e-6 / ((double) c[0] / s_.top_k));
 }
 
 }  // namespace basalt::core

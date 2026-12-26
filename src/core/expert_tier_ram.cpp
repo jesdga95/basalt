@@ -14,6 +14,9 @@
 #include "basalt/platform/memory.hpp"
 #include "../kernels/cpu/sectors/async.hpp"
 
+#include <cstdlib>
+#include <mutex>
+#include <cstring>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -209,6 +212,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_queued_ = true;
     // the layout: one span per layer, its free places included
     ram_allocations_.resize((size_t) n_layers_);
+    slack_ = std::getenv("LAB_LAND") != nullptr && homes_.main == 0 && homes_.file > 0 && peers_.empty() && !any_per_expert() ? 4096 : 0;
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
@@ -354,10 +358,13 @@ bool ExpertTier::attach(std::string& err) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
     }
+    if (std::getenv("LAB_SPREAD") != nullptr && !spread(err)) return false;   // lab
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
     for (size_t c = 0; c < shares_.size(); ++c) tune_share(c);
+    pool_open();   // lab
+    guests_open();
     return true;
 }
 
@@ -527,71 +534,6 @@ void ExpertTier::close_fetch_scratch() {
     fetch_scratch_bank_bytes_ = 0;
     fetch_scratch_bank_ = 0;
     fetch_scratch_used_ = false;
-}
-
-bool ExpertTier::held(int layer, int e) const {
-    return res_[(size_t) layer * n_expert_ + e] >= 0 || peer_blob(layer, e) != nullptr;
-}
-
-// The lossy routing flags' table, counters and zero row, once the slots are placed; off when every expert is held.
-bool ExpertTier::open_route(std::string& err) {
-    if (s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f) return true;
-    bool all = true;
-    for (int l = 0; all && l < n_layers_; ++l)
-        for (int e = 0; all && e < n_expert_; ++e) all = held(l, e);
-    if (all) {
-        if (s_.route_tail_skip > 0) basalt::log::info(s_.area.c_str(), "route-tail-skip is off: every expert is held by a GPU");
-        if (s_.route_prior > 0.0f) basalt::log::info(s_.area.c_str(), "route-prior is off: every expert is held by a GPU");
-        return true;
-    }
-    const size_t n = (size_t) n_layers_ * n_expert_;
-    if (cudaMalloc((void**) &held_dev_, n * 4) != cudaSuccess || cudaHostAlloc((void**) &held_pin_, n * 4, cudaHostAllocPortable) != cudaSuccess ||
-        cudaMalloc((void**) &route_counts_, 8 * 8) != cudaSuccess || cudaMemset(route_counts_, 0, 8 * 8) != cudaSuccess ||
-        cudaMalloc((void**) &zero_row_, (size_t) s_.n_embd * 4) != cudaSuccess || cudaMemset(zero_row_, 0, (size_t) s_.n_embd * 4) != cudaSuccess ||
-        cudaMemset(held_dev_, 0xff, n * 4) != cudaSuccess || cudaEventCreateWithFlags(&held_ev_, cudaEventDisableTiming) != cudaSuccess) {
-        cudaGetLastError();
-        err = s_.name + ": cannot allocate the lossy routing flags' tables";
-        return false;
-    }
-    held_pub_.assign(n, -1);
-    route_tail_skip_ = s_.route_tail_skip;
-    route_prior_ = s_.route_prior;
-    return true;
-}
-
-void ExpertTier::publish_held(cudaStream_t stream) {
-    if (held_dev_ == nullptr) return;
-    cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging
-    const size_t ne = (size_t) n_expert_;
-    for (int l = 0; l < n_layers_;) {
-        // a run of layers that changed goes out in one copy
-        const auto changed = [&](int layer) {
-            bool c = false;
-            int32_t* pin = held_pin_ + (size_t) layer * ne;
-            int32_t* pub = held_pub_.data() + (size_t) layer * ne;
-            for (int e = 0; e < n_expert_; ++e) {
-                const int32_t v = held(layer, e) ? 0 : -1;
-                c |= v != pub[e];
-                pin[e] = pub[e] = v;
-            }
-            return c;
-        };
-        if (!changed(l)) {
-            ++l;
-            continue;
-        }
-        int hi = l + 1;
-        while (hi < n_layers_ && changed(hi)) ++hi;
-        cudaMemcpyAsync(held_dev_ + (size_t) l * ne, held_pin_ + (size_t) l * ne, (size_t) (hi - l) * ne * 4, cudaMemcpyHostToDevice, stream);
-        l = hi + 1;   // layer hi was checked (and is unchanged, or past the end)
-    }
-    cudaEventRecord(held_ev_, stream);
-}
-
-kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
-    kernels::ResidentTabs t;
-    if (held_dev_ != nullptr) t.add(held_dev_ + (size_t) layer * n_expert_);
-    return t;
 }
 
 // The RAM tier's experts have landed (the pass's pinned staging is freed by then): its spans are pinned.

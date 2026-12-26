@@ -3,6 +3,7 @@
 
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/lab_small_reads.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -10,6 +11,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -97,6 +100,50 @@ struct RowCache {
     }
     const uint8_t* find(uint32_t row) { return touch(row, nullptr); }
     void insert(uint32_t row, const uint8_t* bytes) { touch(row, bytes); }
+
+    // lab: LAB_ROW_FILE=path: the rows at hand outlive the engine. The file holds a header, then each row's number and bytes, the oldest of a set first.
+    // A file of another table is not used: some of its rows are compared with the table itself.
+    struct Head {
+        char magic[8] = {'B', 'S', 'R', 'O', 'W', 'S', '0', '1'};
+        uint64_t table_rows = 0, count = 0;
+        uint32_t width = 0, spare = 0;
+    };
+    void save(const char* path, uint64_t table_rows) {
+        const std::string tmp = std::string(path) + ".new";
+        std::FILE* const f = std::fopen(tmp.c_str(), "wb");
+        if (f == nullptr) return;
+        Head h;
+        h.table_rows = table_rows, h.count = used, h.width = (uint32_t) width;
+        bool ok = std::fwrite(&h, sizeof h, 1, f) == 1;
+        for (size_t set = 0; ok && set < sets; ++set)
+            for (size_t w = WAYS; ok && w-- > 0;)
+                if (const Entry& e = index[set * WAYS + w]; e.row != EMPTY)
+                    ok = std::fwrite(&e.row, 4, 1, f) == 1 && std::fwrite(address(e.slot), width, 1, f) == 1;
+        ok = std::fclose(f) == 0 && ok;
+        if (!ok || std::rename(tmp.c_str(), path) != 0) std::remove(tmp.c_str());
+    }
+    void load(const char* path, uint64_t table_rows, const std::string& table, uint64_t table_offset) {
+        std::FILE* const f = std::fopen(path, "rb");
+        if (f == nullptr) return;
+        std::FILE* const t = std::fopen(table.c_str(), "rb");
+        Head h, want;
+        bool ok = t != nullptr && std::fread(&h, sizeof h, 1, f) == 1 && std::memcmp(h.magic, want.magic, 8) == 0 && h.table_rows == table_rows && h.width == width;
+        std::vector<uint8_t> bytes(width), there(width);
+        const uint64_t every = std::max<uint64_t>(1, h.count / 24);
+        uint64_t n = 0;
+        for (; ok && n < h.count; ++n) {
+            uint32_t row = 0;
+            ok = std::fread(&row, 4, 1, f) == 1 && std::fread(bytes.data(), width, 1, f) == 1 && row < table_rows;
+            if (ok && n % every == 0)
+                ok = std::fseek(t, (long) (table_offset + (uint64_t) row * width), SEEK_SET) == 0 && std::fread(there.data(), width, 1, t) == 1 &&
+                     std::memcmp(there.data(), bytes.data(), width) == 0;
+            if (ok) insert(row, bytes.data());
+        }
+        if (t != nullptr) std::fclose(t);
+        std::fclose(f);
+        if (!ok) init(sets * WAYS, (uint32_t) width);   // nothing of a file that does not fit
+        basalt::log::info("basalt", "lab: %llu n-gram rows at hand from %s%s", (unsigned long long) used, path, ok ? "" : " (it does not fit this table)");
+    }
 };
 
 struct Use {
@@ -454,6 +501,7 @@ struct PleReader::Impl {
         for (;;) {
             // Idle: wait for work. While rows are being asked for, the wait ends in time for a keep-alive read.
             while (!(stop || !queue.empty() || busy())) {
+                platform::lab_small_reads().store(0, std::memory_order_relaxed);
                 const double now = now_us();
                 const double due = keepalive_due(now);
                 if (due < 0) cv_work.wait(lk);
@@ -552,6 +600,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         close();
         return false;
     }
+    if (const char* v = std::getenv("LAB_ROW_FILE"); v != nullptr && *v != 0) impl_->cache.load(v, n_rows, path, table_offset);
     impl_->error.clear();
     impl_->keep_us = 0;
     impl_->last_issue_us = impl_->last_read_us = 0;
@@ -614,6 +663,7 @@ void PleReader::close() {
         }
     }
     m.file.close();
+    if (const char* v = std::getenv("LAB_ROW_FILE"); v != nullptr && *v != 0 && m.cache.used > 0) m.cache.save(v, m.n_rows);
     m.mapped_data = nullptr;
     m.ram_mode = false;
     m.n_rows = 0;
@@ -714,6 +764,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     }
     // the ticket is known before its reads are planned; it completes once every page it counts is read
     m.tickets[id].pending = 1;
+    platform::lab_small_reads().store(1, std::memory_order_relaxed);   // lab: the drive is wanted; the worker clears it once nothing is out
     lk.unlock();
     // Expand every missed row into its 1 (or 2, when straddling a 4 KiB boundary) page slices, then sort and group
     // by page offset so any second page of a straddling row coalesces with rows starting on that same page.
@@ -773,6 +824,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         if (failed) {
             ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) n_batch);
         } else {
+            platform::lab_small_reads().store(1, std::memory_order_relaxed);
             for (size_t p = p0; p < p1; ++p) {
                 const uint32_t a = start[order[p]], b = start[order[p] + 1];
                 Job& j = m.queue.emplace_back();

@@ -34,11 +34,12 @@ FileReads::~FileReads() {
     platform::free_aligned(stage_);
 }
 
-bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere) {
+bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere, int depth) {
     fd_ = fd;
+    depth_ = std::clamp(depth, 1, kDepth);
     std::string why;
-    if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
-        stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
+    if (direct_.open(path, why, std::min(kReaders, depth_), mapped_elsewhere)) {
+        stage_ = (uint8_t*) platform::alloc_aligned(kStage * (size_t) depth_, kAlign);
         if (stage_ == nullptr) {
             err = "cannot allocate the file read buffers";
             return false;
@@ -140,7 +141,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
             uint8_t* dst = b.dst + (lo - b.off);
             // the O_DIRECT contract holds: land the piece in its slot, no staging copy
-            const bool direct = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
+            const bool direct = (b.slack || (at == lo && stop == hi)) && (reinterpret_cast<uintptr_t>(dst - (lo - at)) % kAlign) == 0;
             pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct, i});
             ++progress[i].pending;
         }
@@ -162,7 +163,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         while (next < pieces_.size()) {
             const size_t i = next++;
             const Piece& pc = pieces_[i];
-            uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
+            uint8_t* into = pc.direct ? pc.dst - pc.skip : stage_ + (size_t) buf * kStage;
             if (direct_.submit(pc.at, into, pc.length, (uint64_t) buf, err)) {
                 piece_of[buf] = (int) i;
                 active[buf] = true;
@@ -172,7 +173,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             by_cache(pieces_[i]);
         }
     };
-    for (int buf = 0; buf < kDepth; ++buf) submit(buf);
+    for (int buf = 0; buf < depth_; ++buf) submit(buf);
     platform::Completion done[kDepth];
     while (in_flight > 0) {
         const int n = direct_.wait(done, kDepth, -1);

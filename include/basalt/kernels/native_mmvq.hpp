@@ -214,6 +214,9 @@ void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void*
                                   float cap, void* stream);
 
 bool native_mmvq_supported(int ggml_type) noexcept;
+/// lab (LAB_KW): `groups` matrices of `rows` rows behind each other, group g's values of a token at [token][g][n_in] and its sums at [token][g][row], through the kernel that streams
+/// the weights past the tensor cores; false: it does not take this shape, or it is off.
+bool native_mmvq_streamed(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int rows, int groups, int ncols, void* stream);
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);

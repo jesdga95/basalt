@@ -14,6 +14,18 @@ namespace basalt::models::deepseek41 {
 class DsModel;
 class LayerOps;
 
+/// lab: one conversation's rows in a read that several share (Prefill::run_parts).
+struct PrefillPart {
+    LayerOps* ops[2] = {nullptr, nullptr};   ///< its layer ops by card (the same twice on one card)
+    const int32_t* tokens = nullptr;
+    int n = 0;
+    int64_t pos0 = 0;
+    std::vector<int32_t>* hist = nullptr;    ///< its token history, extended here
+    bool left = false;                       ///< set by the read: some of its rows stopped short of the last layers (Prefill::left_rows)
+    std::function<void(int layer, const float* x, int T, void* stream)> tap;    ///< as Prefill::layer_tap, for its own rows
+    std::function<bool(int T, int64_t pos0, std::string& err)> done;            ///< as Prefill::chunk_done
+};
+
 class Prefill {
 public:
     virtual ~Prefill() = default;
@@ -28,6 +40,9 @@ public:
     virtual bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
                      std::string& err, const model::PrefillCallbacks& callbacks,
                      const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
+    /// lab: several conversations' tokens in the same chunks: an expert that more than one of them needs is read once. Of the conversation at the head of a chunk, the longest, the rows
+    /// far from its end stop where they would in a read of its own; every other row runs through all layers.
+    virtual bool run_parts(std::vector<PrefillPart>&, std::string&, const model::PrefillCallbacks&) { return false; }
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;
     /// The same for n rows of input embeddings [n][n_embd] (an encoded picture) in place of token embeddings. The
@@ -52,12 +67,15 @@ public:
     virtual void detach() = 0;
 };
 
+/// lab: LAB_NARROW=1: the most rows of a chunk that go through the second card's layers when the rest stops at the layer where it begins (0: all of them, or there is no such card).
+int narrow_rows(const DsModel& model);
+
 /// `ops` and `stream` (a cudaStream_t) outlive the result.
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err);
 
 /// With gpu-mode split: the layers below `model.split_at()` run on `ops[0]` and `stream[0]`, the rest on `ops[1]` and
 /// `stream[1]` (cudaStream_t); the chunks' state crosses the cut through the object's staging. They outlive the result.
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps* const ops[2], void* const stream[2], int max_chunk,
-                                      std::string& err);
+                                      std::string& err, bool wide = true);   // lab: wide: every row may go through all layers (no LAB_NARROW)
 
 }  // namespace basalt::models::deepseek41

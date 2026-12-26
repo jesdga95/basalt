@@ -158,6 +158,9 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// lab: optional: the most drafts of this window that may count (-1: all). The session wants the row behind them again, with more care
+    /// (LAB_LOOK): the next window then starts with that row's token.
+    int* most_accepted = nullptr;
     /// Upper bound on reply tokens left including this window, or zero if unknown. A scheduling hint only.
     int64_t output_remaining = 0;
 };
@@ -214,6 +217,23 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// lab: ids[from..to) is about to be read, after ids[0..from): what the read takes from the drive for the tokens alone may be asked for now.
+    virtual void prefill_soon(const int32_t* ids, int64_t from, int64_t to) {
+        (void) ids;
+        (void) from;
+        (void) to;
+    }
+    /// lab: this chat's reply goes on after other chats had the cards (LAB_TURNS): what it needs may have left the memory.
+    virtual void turn_begins() {}
+    /// lab: whether prefill_group reads several sessions' prompt parts in one pass. A slot then enters with any length of its text unread, and a round reads what waits together.
+    virtual bool prefill_groups() const { return false; }
+    /// lab: prefill_chunk for `n` sessions of this model at once, ss[0] being this one: each request's tokens at its own position.
+    virtual Result prefill_group(ModelSession* const* ss, const PrefillRequest* rq, int n) {
+        (void) ss;
+        (void) rq;
+        (void) n;
+        return {Status::NotImplemented, ""};
+    }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
@@ -313,6 +333,12 @@ public:
         (void) sessions; (void) reqs; (void) n;
         return {Status::NotImplemented, "split pipeline not supported"};
     }
+    /// lab: LAB_PAIR: two chats can go through the two cards at once, each in windows of its own: the two stages called with one session run its lone window's halves.
+    virtual bool pairs() const { return false; }
+    /// ... its caches grow only while no other chat's half is at work: true when they must for `positions`.
+    virtual bool grows_alone(int64_t positions) const { (void) positions; return false; }
+    /// ... from now on (or no longer) its windows run so: own_window() leaves their length to the policy.
+    virtual void set_paired(bool) {}
     /// Marks whether another microbatch's card-1 stage 1 is concurrently in flight, so card-0 drafting skips
     /// card-1 work that stage 1 owns.
     virtual void set_split_pipeline_overlap(bool) {}
@@ -415,6 +441,8 @@ public:
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }
+    /// lab: LAB_PIPE=1: the session runs drafted tokens ahead by itself (its first card's layers beside the second card's of the window before): the rows of the next window, whose first half is under way; 0: the policy decides.
+    virtual int piped_rows() const { return 0; }
     /// For a drafter that sets its windows' length itself (a stop rule in its chain): the rows of the next window over its
     /// drafts `chance[0..n)` (one plus the drafts it keeps); the draft policy then only weighs a lookup proposal against
     /// them. 0: the policy picks the length from the drafts' stated chances.

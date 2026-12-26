@@ -28,6 +28,7 @@ struct SlotWin {
     int a = 0;
     int kept = 0;
     int tree_acc = -1;
+    int most_acc = -1;   // lab: DecodeRequest::most_accepted
     std::string line;
     const char* fin = nullptr;
     int want = 0;

@@ -600,6 +600,136 @@ __global__ void __launch_bounds__(256) k_markov_bias_conf_batch(
 
 size_t dspark_markov_workspace_bytes() { return sizeof(FusedMarkovWs); }
 
+// lab: the second Markov table as bytes, a scale a row (largest value / 127).
+__global__ void __launch_bounds__(256) k_w2_bytes(const uint16_t* __restrict__ w2, int n_vocab, int8_t* __restrict__ q, float* __restrict__ scale) {
+    for (int v = (int) blockIdx.x; v < n_vocab; v += (int) gridDim.x) {
+        const float x = bf16f(w2[(size_t) v * kMarkovRank + threadIdx.x]);
+        __shared__ float top[8];
+        const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+        float m = fabsf(x);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (lane == 0) top[warp] = m;
+        __syncthreads();
+        m = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) m = fmaxf(m, top[i]);
+        const float d = m / 127.f;
+        q[(size_t) v * kMarkovRank + threadIdx.x] = (int8_t) (d > 0.f ? __float2int_rn(x / d) : 0);
+        if (threadIdx.x == 0) scale[v] = d;
+        __syncthreads();
+    }
+}
+
+// lab: a chain step over the byte table: the token before it as bytes too, the products as integers. Where the chain up to here is right with less than
+// the chance `least` (conf0[0..step)) nobody will use its token: nothing is read. Argmax: the best token; else the whole column for the sampler.
+template <bool Argmax>
+__global__ void __launch_bounds__(256) k_markov_bytes(const uint16_t* __restrict__ w1, const int8_t* __restrict__ w2, const float* __restrict__ scale,
+                                                      const float* __restrict__ logits, const float* __restrict__ conf_w_tail,
+                                                      const float* __restrict__ conf_hp_row, const int32_t* __restrict__ tok_in, int n_vocab,
+                                                      const float* __restrict__ conf0, int step, float least, float* __restrict__ col,
+                                                      int32_t* __restrict__ tok_out, float* __restrict__ conf_out, FusedMarkovWs* __restrict__ ws) {
+    constexpr int kUnroll = 4;
+    __shared__ float red[8], sv[8];
+    __shared__ int32_t si[8];
+    __shared__ bool last;
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    float reach = 1.f;
+    for (int i = 0; i < step; ++i) reach *= conf0[i];
+    if (reach < least) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            *conf_out = 0.f;
+            if (Argmax) *tok_out = 0;
+        }
+        return;
+    }
+    const int32_t prev = *tok_in;
+    const float pt = bf16f(w1[(size_t) prev * kMarkovRank + threadIdx.x]);
+    if (blockIdx.x == 0) {
+        const float cs = block_sum(conf_hp_row[threadIdx.x] + conf_w_tail[threadIdx.x] * pt, red);
+        if (threadIdx.x == 0) *conf_out = 1.f / (1.f + expf(-cs));
+    }
+    // the row of the token before, eight bytes a lane
+    float pr[8], m = 0.f;
+    load_w1_lane(w1, prev, lane, pr);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, fabsf(pr[i]));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const float dp = m / 127.f;
+    int p[2] = {0, 0};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) p[i / 4] |= (dp > 0.f ? __float2int_rn(pr[i] / dp) & 0xff : 0) << (8 * (i % 4));
+
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    const int total = (int) gridDim.x * 8;
+    for (int v = ((int) blockIdx.x * 8 + warp) * kUnroll; v < n_vocab; v += total * kUnroll) {
+        int2 q[kUnroll];
+        const int n = min(kUnroll, n_vocab - v);
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) q[u] = __ldg(reinterpret_cast<const int2*>(w2 + (size_t) (v + min(u, n - 1)) * kMarkovRank + lane * 8));
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+            if (u >= n) break;
+            int s = __dp4a(q[u].y, p[1], __dp4a(q[u].x, p[0], 0));
+#pragma unroll
+            for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            if (lane != 0) continue;
+            const float val = logits[v + u] + scale[v + u] * dp * (float) s;
+            if (!Argmax) col[v + u] = val;
+            else if (argmax_better(val, v + u, bv, bi)) bv = val, bi = v + u;
+        }
+    }
+    if constexpr (Argmax) {
+        if (lane == 0) sv[warp] = bv, si[warp] = bi;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            bv = sv[0], bi = si[0];
+            for (int i = 1; i < 8; ++i)
+                if (argmax_better(sv[i], si[i], bv, bi)) bv = sv[i], bi = si[i];
+            ws->val[0][blockIdx.x] = bv;
+            ws->idx[0][blockIdx.x] = bi;
+            __threadfence();
+            last = atomicInc(&ws->done, gridDim.x - 1) == gridDim.x - 1;
+        }
+        __syncthreads();
+        if (!last || warp != 0) return;
+        __threadfence();
+        bv = -INFINITY, bi = 0x7fffffff;
+        for (int b = lane; b < (int) gridDim.x; b += 32) {
+            const float v_b = *(volatile float*) &ws->val[0][b];
+            const int i_b = *(volatile int32_t*) &ws->idx[0][b];
+            if (argmax_better(v_b, i_b, bv, bi)) bv = v_b, bi = i_b;
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+            if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
+        }
+        if (lane == 0) *tok_out = bi == 0x7fffffff ? 0 : bi;
+    }
+}
+
+void dspark_w2_bytes(const uint16_t* w2, int n_vocab, int8_t* q, float* scale, void* stream) {
+    k_w2_bytes<<<1024, 256, 0, (cudaStream_t) stream>>>(w2, n_vocab, q, scale);
+    check_cuda("dspark_w2_bytes");
+}
+
+void dspark_markov_bytes(const uint16_t* w1, const int8_t* w2, const float* scale, const float* logits, const float* conf_w_tail, const float* conf_hp_row,
+                         const int32_t* tok_in, int n_vocab, const float* conf0, int step, float least, float* col, int32_t* tok_out, float* conf_out,
+                         void* workspace, void* stream) {
+    const int blocks = std::min(kMaxMarkovBlocks, std::max(1, (n_vocab + 31) / 32));
+    if (col != nullptr)
+        k_markov_bytes<false><<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(w1, w2, scale, logits, conf_w_tail, conf_hp_row, tok_in, n_vocab, conf0,
+                                                                                    step, least, col, tok_out, conf_out, static_cast<FusedMarkovWs*>(workspace));
+    else
+        k_markov_bytes<true><<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(w1, w2, scale, logits, conf_w_tail, conf_hp_row, tok_in, n_vocab, conf0,
+                                                                                   step, least, col, tok_out, conf_out, static_cast<FusedMarkovWs*>(workspace));
+    check_cuda("dspark_markov_bytes");
+}
+
 void dspark_conf_h(const float* w, const float* hcout, int h_rows_per_slot, int n_steps, int n_hidden, int n_slots,
                    int conf_stride, float* conf_hp, void* stream) {
     if (n_steps <= 0 || n_slots <= 0) return;

@@ -62,25 +62,6 @@ constexpr float kLayerSlotWeights[40] = {
     0.956f, 0.980f, 1.012f, 0.989f, 1.017f, 1.070f, 1.076f, 1.096f,
 };
 
-// ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
-
-// what a card holds for a forward's row buffers and state whatever its layers (the prompt path halves its chunk until
-// the buffers fit, so this is the floor a run needs, not what it spends)
-constexpr uint64_t kSplitPromptFloor = 1ull << 30;
-
-/// The device bytes of the layer's window ring and compressed caches at `positions` (ops_kernels.cpp's allocations).
-uint64_t layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFormat f) {
-    uint64_t bytes = (uint64_t) kWindowSlots * (uint64_t) win_row_bytes(f);   // its window ring
-    const int ratio = g.compress_ratio[(size_t) il];
-    if (ratio == 0) return bytes;
-    if (ctxp::owns_cache(il, ratio)) {   // the caches, the compressor's partial-group state and its workspace
-        const uint64_t rows = ctxp::cache_rows(positions, ratio);
-        bytes += rows * (ctxp::latent_row_bytes(f) + ctxp::index_row_bytes(f));
-        bytes += 2ull * (uint64_t) ratio * kLatent * 4 + compress_workspace_bytes();
-    }
-    return bytes;
-}
-
 // The drafter's MXFP4 tensor type (its block geometry: dspark_kernels.hpp).
 constexpr int kMxfp4 = 39;
 
@@ -88,8 +69,7 @@ constexpr int kMxfp4 = 39;
 
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
-    const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-    return widen ? t.bytes * 2 : t.bytes;
+    return t.bytes;
 }
 
 bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
@@ -131,6 +111,10 @@ DsModel::~DsModel() {
         if (vhead_proxy_) cudaFree(vhead_proxy_);
         if (vhead_ws_) cudaFree(vhead_ws_);
     }
+    for (size_t il = 0; il < early_gate_.size(); ++il) {
+        core::OnDevice here(card_device(card_of((int) il)));
+        cudaFree(early_gate_[il]);
+    }
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);
@@ -150,11 +134,17 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        // the router reads its gate as F32; BF16 widens exactly (the compressor and indexer kernels read BF16)
-        const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-        if (widen) {
-            d.type = 0;
-            d.bytes = t.bytes * 2;
+        // a router gate whose F32 values are all BF16 ones goes to the card as BF16: half the room, half the reading, the same bits
+        std::vector<uint16_t> narrow;
+        if (t.type == 0 && name.find("ffn_gate_inp.weight") != std::string::npos && t.bytes % 8 == 0 && std::getenv("LAB_WIDE_GATE") == nullptr) {
+            std::vector<uint32_t> wide((size_t) (t.bytes / 4));
+            if (platform::pread_all(embd_fd_, wide.data(), t.bytes, t.offset) &&
+                std::all_of(wide.begin(), wide.end(), [](uint32_t v) { return (v & 0xffffu) == 0; })) {
+                narrow.resize(wide.size());
+                std::transform(wide.begin(), wide.end(), narrow.begin(), [](uint32_t v) { return (uint16_t) (v >> 16); });
+                d.type = 30;
+                d.bytes = t.bytes / 2;
+            }
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = model::pack_json::tensor_layer(name);
@@ -164,16 +154,77 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             err = "out of device memory loading " + name;
             return false;
         }
+        if (!narrow.empty()) {
+            if (cudaMemcpy(d.ptr, narrow.data(), d.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "copying " + name + " to the GPU failed";
+                return false;
+            }
+            total += d.bytes;
+            dev_.emplace(name, std::move(d));
+            continue;
+        }
         core::LoadItem it;
         it.file = dense_file;
         it.off = t.offset;
         it.bytes = t.bytes;
         it.dev = d.ptr;
         it.device = d.device;
-        it.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
+        it.conv = core::Conv::Copy;
         plan.add(it);
         total += d.bytes;
         dev_.emplace(name, std::move(d));
+    }
+    if (const int ahead = core::ExpertTier::lab_early(); ahead > 0) {   // lab
+        const auto floats = [&](int layer, const char* suffix) {
+            const TensorRef& t = pack_.tensors.at("blk." + std::to_string(layer) + "." + suffix);
+            std::vector<uint8_t> raw((size_t) t.bytes);
+            std::vector<float> v;
+            if (!platform::pread_all(embd_fd_, raw.data(), t.bytes, t.offset)) return v;
+            v.resize((size_t) (t.bytes / (t.type == 30 ? 2 : 4)));
+            if (t.type != 30) std::memcpy(v.data(), raw.data(), (size_t) t.bytes);
+            else
+                for (size_t i = 0; i < v.size(); ++i) {
+                    const uint32_t w = (uint32_t) ((const uint16_t*) raw.data())[i] << 16;
+                    std::memcpy(&v[i], &w, 4);
+                }
+            return v;
+        };
+        const int L = pack_.geo.n_layers;
+        const size_t n = (size_t) pack_.geo.n_embd;
+        early_bias_.resize((size_t) L);
+        for (int il = 0; il < L; ++il) early_bias_[(size_t) il] = floats(il, "exp_probs_b.bias");
+        for (int il = 0; il + ahead < L; ++il) {
+            const std::vector<float> own = floats(il, "ffn_norm.weight"), later = floats(il + ahead, "ffn_norm.weight"), gate = floats(il + ahead, "ffn_gate_inp.weight");
+            if (own.size() != n || later.size() != n || gate.empty()) {
+                err = "lab: the look ahead cannot read layer " + std::to_string(il);
+                return false;
+            }
+            std::vector<uint16_t> out(gate.size());
+            for (size_t i = 0; i < gate.size(); ++i) {
+                const float f = own[i % n] != 0.0f ? gate[i] * later[i % n] / own[i % n] : 0.0f;
+                uint32_t w;
+                std::memcpy(&w, &f, 4);
+                out[i] = (uint16_t) ((w + 0x7fffu + ((w >> 16) & 1u)) >> 16);
+            }
+            core::OnDevice here(card_device(card_of(il)));
+            void* p = nullptr;
+            if (cudaMalloc(&p, out.size() * 2) != cudaSuccess || cudaMemcpy(p, out.data(), out.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "lab: no room for the look ahead";
+                return false;
+            }
+            early_gate_.push_back(p);
+            total += out.size() * 2;
+        }
+    }
+    if (FarShared::wanted() && cards() == 2) {   // lab
+        far_ = std::make_unique<FarShared>();
+        if (!far_->open(*this, embd_fd_, err)) return false;
+        total += far_->bytes();
+    }
+    if (SeeShared::wanted()) {   // lab
+        see_ = std::make_unique<SeeShared>();
+        if (!see_->open([this](int il) { return card_device(card_of(il)); }, (int) pack_.geo.n_embd, pack_.geo.n_expert, pack_.geo.n_layers, err)) return false;
+        total += see_->bytes();
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
@@ -212,12 +263,14 @@ static std::vector<int> cache_ratios(const Geometry& g) {
 
 uint64_t DsModel::context_bytes() const { return ctxp::context_bytes(context(), cache_ratios(pack_.geo), cache_format_); }
 
-uint64_t DsModel::context_bytes(int card) const {
+uint64_t DsModel::context_bytes(int card) const { return context_bytes(card, context()); }
+
+uint64_t DsModel::context_bytes(int card, int64_t positions) const {
     const Geometry& g = pack_.geo;
     std::vector<int> ratios;
     for (int il = 0; il < g.n_layers; ++il)
-        if (card_of(il) == card && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
-    return ctxp::context_bytes(context(), ratios, cache_format_);
+        if (keeps_cache(card, il)) ratios.push_back(g.compress_ratio[(size_t) il]);
+    return ctxp::context_bytes(positions, ratios, cache_format_);
 }
 
 int64_t DsModel::keep_positions(int64_t backed) const {
@@ -228,7 +281,7 @@ int64_t DsModel::keep_positions(int64_t backed, int card) const {
     const Geometry& g = pack_.geo;
     std::vector<int> ratios;
     for (int il = 0; il < g.n_layers; ++il)
-        if (card_of(il) == card && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
+        if (keeps_cache(card, il)) ratios.push_back(g.compress_ratio[(size_t) il]);
     return prefillp::keep_positions(backed, ratios, cache_format_);
 }
 
@@ -291,6 +344,24 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         if (!split_pool_)   // the tier specs come in card order; the first one's pool is the shared one
             split_pool_ = std::make_shared<kernels::cpu::ExpertPool>(
                 kernels::cpu::start_pool_workers(tiers_.pool_workers, tiers_.pool_affinity_given, aff), aff);
+        // lab: LAB_CPU_GROUPS=1: each chiplet computes its own half of every expert, so that it finds in its cache what it read there (LAB_WARM needs it)
+        if (const char* v = std::getenv("LAB_CPU_GROUPS"); v != nullptr && split_pool_->groups() == 0) {
+            std::vector<std::vector<int>> groups = platform::cpu_l3_groups(/*respect_affinity=*/true), cores;
+            if (v[0] != '2') {   // a worker a physical core, none on the host's (2: anywhere in its group); the group with most cores first, it gets the odd worker
+                const std::vector<int> all = kernels::cpu::physical_cores(/*skip_first=*/true, aff);
+                const auto of = [&](const std::vector<int>& g) {
+                    std::vector<int> c;
+                    for (int k : all)
+                        if (std::find(g.begin(), g.end(), k) != g.end()) c.push_back(k);
+                    return c;
+                };
+                std::stable_sort(groups.begin(), groups.end(), [&](const auto& a, const auto& b) { return of(a).size() > of(b).size(); });
+                for (const auto& g : groups) cores.push_back(of(g));
+            }
+            const bool on = split_pool_->split_by_groups(groups, cores);
+            basalt::log::info("basalt deepseek41", "lab: the pool's workers %s %d groups%s", on ? "stand in" : "could not be divided into", (int) groups.size(),
+                              cores.empty() ? "" : ", a physical core each");
+        }
         s.shared_pool = split_pool_;
     }
     s.pool_affinity = tiers_.pool_affinity;
@@ -312,8 +383,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         return layer.expert_gu_type.empty() && compact_iq(layer.gu_type) && compact_iq(layer.d_type);
     });
     s.claims_per_row = kClaimsPerRow;
-    s.victim_half_life = kVictimHalfLife;
-    s.admit_margin = kAdmitMargin;
+    s.victim_half_life = std::getenv("LAB_HALF_LIFE") != nullptr ? std::atoi(std::getenv("LAB_HALF_LIFE")) : kVictimHalfLife;   // lab; 0: the slot used longest ago gives way
+    s.admit_margin = std::getenv("LAB_MARGIN") != nullptr ? std::atoi(std::getenv("LAB_MARGIN")) : kAdmitMargin;   // lab
     s.lend_segment = 128ull << 20;
     if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
         s.layer_weights.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);
@@ -323,14 +394,14 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     for (const auto& tl : s.layers) max_layer_blob = std::max(max_layer_blob, tl.blob_bytes);
     if (max_layer_blob > 0)
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
-    s.ring_pieces = prefillp::kRingPieces;
+    s.ring_pieces = prefillp::ring_most();
     // The single-card STQ reader stages individual blobs in banks, not whole layers of MMQ groups.
     const bool all_stq = !pack_.experts.empty() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
     if (prefillp::stq_file_reader_allowed(cards(), s.gpus.mode != program::GpuMode::One, all_stq) && s.share_stride) {
         s.ring_pieces = prefillp::file_pieces(s.share_stride, platform::DirectFile::alignment());
         s.keep_direct = core::current_device_integrated();
     }
-    s.share_max_tokens = prefillp::kMaxChunk;
+    s.share_max_tokens = prefillp::max_chunk();
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
     bool has_stq_layer = false;
     uint64_t max_stq_blob = 0;
@@ -414,6 +485,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     }
     d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
+    for (int i = 0; i < 3; ++i) d.attn_small_bytes[i] = attn_batch_fixed_bytes(cache_format_, g.adapter_rank, 128 << i);
     d.attn_token_bytes = attn_batch_token_bytes();
     return d;
 }
@@ -428,7 +500,7 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
         for (int c = 0; c < 2; ++c) {
             std::vector<int> ratios;
             for (int il = 0; il < g.n_layers; ++il)
-                if (card_of(il) == c && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
+                if (keeps_cache(c, il)) ratios.push_back(g.compress_ratio[(size_t) il]);
             core::OnDevice here(card_device(c));
             uint64_t free_b = 0, total_b = 0;
             std::string why;
@@ -525,192 +597,6 @@ bool DsModel::open_mmproj(vision::Mmproj& mp, std::string& err) const {
         return false;
     }
     return mp.open(pack_.vision, err, "deepseek41v");
-}
-
-model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
-    const Geometry& g = pack_.geo;
-    // the cut is planned at the context the run will size: --max-context, or the shared default; a layer's ring and caches
-    // count for one conversation (the slots beside it take theirs from each card's KV pool as they run)
-    const int64_t want = req_ && req_->max_context > 0 ? req_->max_context : ctxp_default();
-    model::SplitSpec s;
-    for (int l = 0; l < g.n_layers; ++l) {
-        uint64_t bytes = 0;
-        for (const auto& [name, t] : pack_.tensors)
-            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
-        bytes += layer_cache_bytes(g, l, want, cache_format_);
-        s.layer.push_back(bytes);
-    }
-    // what each card holds whatever its layers: the head side's global tensors, the decode indexer workspace,
-    // the drafter on its card, and the prompt buffers' floor on both
-    uint64_t head_side = 0;
-    uint64_t card0_side = 0;
-    for (const auto& [name, t] : pack_.tensors)
-        if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
-            head_side += tensor_dev_bytes(name, t);
-    const uint64_t ws_bytes = ctxp::workspace_bytes(want);
-    split_dsp_head_ = split_dsp_card0_ = 0;
-    if (req_ && req_->draft && !pack_.dspark.empty()) {
-        uint64_t dsp = 0;
-        std::string derr;
-        if (dspark_weight_bytes(pack_, req_->draft_experts, req_->profile_dir, dsp, derr)) {
-            // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark_load.cpp)
-            split_dsp_head_ = dsp + kDrafterScratch;
-            const TensorRef* ow = pack_.find("output.weight");
-            split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);
-            if (req_->drafter_device >= 0 && c.cards.size() == 2 &&
-                req_->drafter_device == c.cards[0].device && req_->drafter_device != c.cards[1].device) {
-                card0_side += split_dsp_card0_;
-            } else if (req_->drafter_device < 0 ||
-                       (c.cards.size() == 2 && req_->drafter_device == c.cards[1].device)) {
-                head_side += split_dsp_head_;
-            }
-        } else
-            basalt::log::warn("basalt deepseek41", "the drafter's bytes cannot be counted: %s", derr.c_str());
-    }
-    s.fixed = {kSplitPromptFloor + ws_bytes + card0_side, kSplitPromptFloor + ws_bytes + head_side};
-    split_room_.clear();
-    uint64_t room_total = 0;
-    for (const model::GpuCards::Card& card : c.cards) {
-        core::OnDevice here(card.device);
-        size_t free_b = 0, total_b = 0;
-        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
-        split_room_.push_back(r);
-        room_total += r;
-    }
-    s.room = split_room_;
-    split_spec_ = s;   // mandatory non-expert bytes: split_place validates snapped cuts against these, not optional experts
-    // Weight each routed-expert layer by its share of both cards' leftover expert VRAM for automatic cuts:
-    // otherwise head_side (head + drafter) exceeds half the non-expert bytes and leaves card 1 with zero layers.
-    uint64_t base_total = s.fixed[0] + s.fixed[1];
-    int n_moe = 0;
-    for (int l = 0; l < g.n_layers; ++l) {
-        base_total += s.layer[(size_t) l];
-        if ((size_t) l < pack_.experts.size() && pack_.experts[(size_t) l].blob_bytes > 0) ++n_moe;
-    }
-    if (c.diag_cut <= 0 && c.cards.size() == 2 && c.cards[0].device != c.cards[1].device && n_moe > 0 && room_total > base_total) {
-        const uint64_t per_moe = (room_total - base_total) * 3 / 4 / (uint64_t) n_moe;
-        for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
-            const uint64_t full_e = pack_.experts[(size_t) l].total_bytes(g.n_expert);
-            if (full_e > 0) s.layer[(size_t) l] += std::min(per_moe, full_e);
-        }
-    }
-    return s;
-}
-
-bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {
-    const Geometry& g = pack_.geo;
-    const int wanted = cut.first[1];
-    // A layer reads its kv source's and index source's caches through device pointers (ops_kernels.cpp), which stand on
-    // the card that runs the layer that owns them: the only cuts whose cards read nothing across are the kv-source
-    // layers themselves (context_policy.hpp's split_cuts).
-    const std::vector<int> cuts = ctxp::split_cuts(g.n_layers);
-    if (cuts.empty()) {   // a pack that ends at its last cache layer cannot divide between cards at all
-        err = "gpu-mode split: " + std::to_string(g.n_layers) + " layers leave no cut between the cache layers";
-        return false;
-    }
-    // What each card would hold at a cut, from the spec split_spec kept; `fits` compares that with the room the cards had.
-    const auto count = [&](int at, uint64_t need[2]) {
-        need[0] = split_spec_.fixed.empty() ? 0 : split_spec_.fixed[0];
-        need[1] = split_spec_.fixed.size() < 2 ? 0 : split_spec_.fixed[1];
-        for (int l = 0; l < g.n_layers; ++l) need[l >= at] += split_spec_.layer[(size_t) l];
-    };
-    const bool same_dev = gpus_.diag_same || (devices.size() > 1 && devices[0] == devices[1]);
-    const auto fits = [&](const uint64_t need[2]) {
-        if (same_dev) return split_room_.empty() || need[0] + need[1] <= split_room_[0];
-        for (int c = 0; c < 2; ++c)
-            if (c < (int) split_room_.size() && need[c] > split_room_[(size_t) c]) return false;
-        return true;
-    };
-    // The approved cut stands when it is a valid boundary; else the snap tries the boundaries nearest to it (equal
-    // distance: the smaller first) and takes the first whose re-count fits both cards' room.
-    std::vector<int> order = cuts;
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        const int da = std::abs(a - wanted), db = std::abs(b - wanted);
-        return da != db ? da < db : a < b;
-    });
-    int cut_l = wanted;
-    uint64_t need[2] = {0, 0};
-    bool counted = false;   // `need` counts the bytes for cut_l, as this cut sees them
-    if (std::find(cuts.begin(), cuts.end(), wanted) == cuts.end()) {
-        cut_l = order.front();   // no byte was counted to choose between them: the nearest boundary
-        if (!split_spec_.layer.empty()) {   // the driver approved its cut against its own bytes: re-count the snapped ones
-            for (int at : order) {
-                count(at, need);
-                if (!fits(need)) continue;
-                cut_l = at;
-                counted = true;
-                break;
-            }
-            if (!counted) {   // no boundary fits: the nearest one gives the refusal its numbers
-                cut_l = order.front();
-                count(cut_l, need);
-                for (int c = 0; c < 2; ++c)
-                    if (c < (int) split_room_.size() && need[c] > split_room_[(size_t) c]) {
-                        err = "gpu-mode split: no cut between the cache layers fits both cards: before layer " +
-                              std::to_string(cut_l) + ", card " + std::to_string(c) + " holds " + model::gib(need[c]) +
-                              " and has only " + model::gib(split_room_[(size_t) c]);
-                        return false;
-                    }
-            }
-        }
-    }
-    if (cut_l != wanted)
-        basalt::log::info("basalt deepseek41", "layer split: the cut moved from layer %d to %d: every card runs the layers that read its own caches",
-                          wanted, cut_l);
-    // The drafter's card: honors explicit --drafter-device when set; otherwise the head card shares its output matrix
-    // in place, and card 0 can take it with a copy when that leaves the larger expert slots per layer on the bottleneck
-    // card. `count` gives the mandatory non-expert bytes for both snapped and unsnapped cuts consistently.
-    count(cut_l, need);
-    const bool forced_card0 = req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
-                              req_->drafter_device == devices[0] && req_->drafter_device != devices[1];
-    const bool forced_card1 = req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
-                              req_->drafter_device == devices[1];
-    const bool forced_other = req_ && req_->drafter_device >= 0 && !forced_card0 && !forced_card1;
-    const uint64_t base_no_drafter[2] = {
-        forced_card0 && need[0] > split_dsp_card0_ ? need[0] - split_dsp_card0_ : need[0],
-        (!forced_card0 && !forced_other && need[1] > split_dsp_head_) ? need[1] - split_dsp_head_ : need[1],
-    };
-    std::vector<uint64_t> layer_avg_blob((size_t) g.n_layers, 0);
-    for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
-        const ExpertLayer& el = pack_.experts[(size_t) l];
-        layer_avg_blob[(size_t) l] =
-            el.has_per_expert() ? (el.total_bytes(g.n_expert) / (uint64_t) el.expert_bytes.size()) : el.blob_bytes;
-    }
-    uint64_t expert_slot_bytes[2] = {0, 0};
-    ctxp::mean_expert_slot_bytes(layer_avg_blob, cut_l, expert_slot_bytes);
-    const uint64_t room[2] = {split_room_.size() > 0 ? split_room_[0] : 0,
-                              split_room_.size() > 1 ? split_room_[1] : 0};
-    if (forced_card0)
-        drafter_card_ = 0;
-    else if (forced_card1 || forced_other)
-        drafter_card_ = 1;
-    else
-        drafter_card_ = ctxp::choose_drafter_card(room, base_no_drafter, expert_slot_bytes, split_dsp_head_, split_dsp_card0_,
-                                                  same_dev);
-    split_need_ = {base_no_drafter[0], base_no_drafter[1]};
-    if (!forced_other && split_dsp_head_ > 0) {
-        if (drafter_card_ == 0) split_need_[0] += split_dsp_card0_;
-        else split_need_[1] += split_dsp_head_;
-    }
-    cut_ = cut_l;
-    second_ = devices.size() > 1 ? devices[1] : -1;
-    tier_lo_[0] = 0;
-    tier_n_[0] = cut_l;
-    tier_lo_[1] = cut_l;
-    tier_n_[1] = g.n_layers - cut_l;
-    basalt::log::info("basalt deepseek41", "layer split: layers 0..%d on CUDA%d, %d..%d with the head on CUDA%d", cut_ - 1,
-                      device_, cut_, g.n_layers - 1, second_);
-    if (split_dsp_head_ > 0)
-        basalt::log::info("basalt deepseek41", "drafter card %d (%.2f GiB beside it)", drafter_card_,
-                          (double) (drafter_card_ == 0 ? split_dsp_card0_ : split_dsp_head_) / (1024.0 * 1024.0 * 1024.0));
-    return true;
-}
-
-std::string DsModel::split_part(size_t card) const {
-    if (card >= split_need_.size()) return {};
-    const std::string tail = drafter_card_ == 0 ? (card == 0 ? ", drafter" : ", head")
-                                                : (card == 0 ? "" : ", head and drafter");
-    return "with their experts and caches (" + model::gib(split_need_[card]) + ")" + tail;
 }
 
 std::string DsModel::gpu_report(int card) const {
@@ -918,11 +804,11 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         VheadProxyBudget b;
         b.has_q6k_head = true;
         b.explicit_tier_cap = explicit_cap;
-        b.all_experts_on_gpu = (t == nullptr) || (t->gpu_slots() >= total_exp);
+        b.all_experts_on_gpu = (t == nullptr) || (t->gpu_slots() >= total_exp) || lab_vhead();
         b.free_bytes = free_b;
         b.free_floor = t ? t->free_floor() : ((uint64_t) tiers_.vram_reserve_mib << 20);
         // Preserve remaining KV growth room and kernel-module room beside free_floor.
-        b.headroom_bytes = tr.copies > kv_credit ? tr.copies - kv_credit : 0;
+        b.headroom_bytes = lab_vhead() ? 0 : tr.copies > kv_credit ? tr.copies - kv_credit : 0;
         b.proxy_bytes = need_bytes;
         return vhead_proxy_fits(b);
     };

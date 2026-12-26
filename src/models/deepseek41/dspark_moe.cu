@@ -502,6 +502,15 @@ __global__ void __launch_bounds__(256, 4) k_down_cpasync(const uint8_t* __restri
 
 size_t dspark_moe_group_workspace_bytes() { return sizeof(MoeGroupWs); }
 
+__global__ void k_count_ids(const int32_t* __restrict__ ids, int n, unsigned* __restrict__ counts) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && ids[i] >= 0) atomicAdd(&counts[ids[i]], 1u);
+}
+
+void dspark_count(const int32_t* ids, int n, unsigned* counts, void* stream) {
+    if (n > 0) k_count_ids<<<(n + 63) / 64, 64, 0, (cudaStream_t) stream>>>(ids, n, counts);
+}
+
 void dspark_moe_group(const int32_t* ids, int n_tokens, int k, const int32_t* live_rows, int live_stride,
                       void* workspace, void* stream) {
     const int pairs = n_tokens * k;

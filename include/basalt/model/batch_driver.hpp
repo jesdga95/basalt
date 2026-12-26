@@ -203,6 +203,7 @@ public:
 
     Result decode_batch_stage0(ModelSession* const* peers, const DecodeRequest* reqs, int n) final {
         if (n < 1) return {Status::Error, std::string(batch_name()) + ": empty split pipeline batch"};
+        if (n == 1 && lone_stages()) return peers[0] == this ? lone_stage0(reqs[0]) : Result{Status::Error, std::string(batch_name()) + ": a chat's half runs on its own session"};   // lab
         const std::string who = batch_name();
         if (!batch_stage0_capable() || batch_captured()) return {Status::NotImplemented, who + ": split pipeline not supported"};
         std::vector<BatchSession*> ss;
@@ -246,6 +247,7 @@ public:
     }
 
     Result decode_batch_stage1(ModelSession* const* peers, const DecodeRequest* reqs, int n) final {
+        if (n == 1 && lone_stages()) return peers[0] == this ? lone_stage1(reqs[0]) : Result{Status::Error, std::string(batch_name()) + ": a chat's half runs on its own session"};   // lab
         const std::string who = batch_name();
         if (!split_stage_.active || (int) split_stage_.ss.size() != n)
             return {Status::Error, who + ": stage 1 called without a matching stage 0"};
@@ -344,6 +346,11 @@ protected:
     /// sync after every take and draw, and is empty on an earlier exit. False: the window was stopped and nothing of it
     /// is taken.
     virtual bool batch_end(std::optional<cudaError_t> synced) { return synced == cudaSuccess; }
+
+    // ---- lab: LAB_PAIR: a stage called with one session runs its lone window's half
+    virtual bool lone_stages() const { return false; }
+    virtual Result lone_stage0(const DecodeRequest&) { return {Status::NotImplemented, "no halves of a lone window"}; }
+    virtual Result lone_stage1(const DecodeRequest&) { return {Status::NotImplemented, "no halves of a lone window"}; }
 
     // ---- optional 2-card split-pipeline hooks (host-steered split models)
     virtual bool batch_stage0_capable() const { return false; }

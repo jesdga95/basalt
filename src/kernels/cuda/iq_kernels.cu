@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
+#include <utility>
 #include "basalt/log.hpp"
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
@@ -375,6 +376,8 @@ int native_expert_phase() { return g_exp_phase; }
 void native_grouped_set_mma_hint(bool on) {
     t_gu_mma_hint = on ? 1 : 0;
 }
+int native_grouped_set_tokens(int tokens) { return std::exchange(t_tokens, tokens); }
+int native_grouped_set_spare(int sms) { return std::exchange(t_spare_sms, sms); }
 
 namespace {
 

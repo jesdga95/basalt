@@ -15,6 +15,8 @@
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/log.hpp"
 
+#include "iq1s_many.hpp"
+
 #include <cstdlib>
 
 namespace basalt::kernels::cpu {
@@ -163,5 +165,14 @@ void q2_0_gguf_rows_multi_avx2(const uint8_t*, size_t, int, const ActQ* const*, 
 }
 void act_quant_q8_1(const float*, int, ActQ&) { absent("act_quant_q8_1"); }
 void act_quant_q8_1_avx2(const float*, int, ActQ&) { absent("act_quant_q8_1_avx2"); }
+
+namespace many {   // ManyRows::fits says no
+void pack_row(const float*, int64_t, uint8_t*) { absent("many::pack_row"); }
+void strip(Form, const uint8_t*, size_t, int, size_t, int64_t, const uint64_t*, const uint8_t* const*, int, int, int, float*, size_t, Scratch&, Ahead) {
+    absent("many::strip");
+}
+void glu(const float*, const float*, size_t, int, int, int, float, float* const*) { absent("many::glu"); }
+void take(const float*, size_t, int, int, const float*, float*) { absent("many::take"); }
+}  // namespace many
 
 }  // namespace basalt::kernels::cpu

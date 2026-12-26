@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -154,6 +155,7 @@ bool ExpertTier::place_with_reloc(int layer, int e, bool allow_base, uint64_t st
 }
 
 bool ExpertTier::finish_bulk() {
+    if (bulk_late_) std::fill(bulk_src_.begin(), bulk_src_.end(), 0), bulk_late_ = false;
     const bool base_ok = base_ready();
     if (bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_) return base_ok;
     const cudaError_t ce = cudaStreamSynchronize(copy_stream_);
@@ -300,7 +302,35 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
 }
 
 bool ExpertTier::restore(bool ranked_too) {
-    restore_enqueue(ranked_too);
+    const auto lab_empty = [&] {   // lab: how many of the card's slots hold no expert
+        int64_t n = 0;
+        for (int l = 0; l < n_layers_; ++l)
+            for (int64_t s = base_lo_[(size_t) l]; s < base_lo_[(size_t) l] + live_n(l); ++s) n += owner_[(size_t) s] < 0;
+        return (long long) n;
+    };
+    const long long lab_before = lab_empty();
+    struct Say {
+        const ExpertTier& t;
+        const decltype(lab_empty)& now;
+        long long before;
+        ~Say() { basalt::log::info(t.s_.area.c_str(), "lab restore: %lld slots, %lld empty before, %lld after", (long long) t.slots(), before, now()); }
+    } say{*this, lab_empty, lab_before};
+    if (lab_refill()) {
+        restore_enqueue(false);
+        refill_enqueue();
+        // lab: LAB_BULK_LATE=1: nobody waits for these copies (a slow link takes 0.2 s for a prompt's 200 places). Until they have landed the processor computes these experts from RAM, where
+        // their places stay (take_place); begin_token takes them in, settle() waits for them
+        static const bool late = [] { const char* v = std::getenv("LAB_BULK_LATE"); return v != nullptr && v[0] == '1'; }();
+        if (late && !bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_ && !bulk_submit_failed_ && base_ready() && token_ > 0 &&
+            (bulk_ev_ != nullptr || cudaEventCreateWithFlags(&bulk_ev_, cudaEventDisableTiming) == cudaSuccess) && cudaEventRecord(bulk_ev_, copy_stream_) == cudaSuccess) {
+            bulk_src_.resize((size_t) n_layers_ * n_expert_);
+            for (const BulkPending& b : bulk_pending_) bulk_src_[(size_t) b.layer * n_expert_ + b.expert] = 1;
+            bulk_late_ = true;
+            return true;
+        }
+    } else {
+        restore_enqueue(ranked_too);
+    }
     return finish_bulk();
 }
 
@@ -755,8 +785,11 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
             return false;
         }
         const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
-        const bool all = free_b >= free_floor_ + (uint64_t) lent;
-        const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
+        // lab: LAB_KEEP_FREE=MiB: at least this much stays free behind a prompt. A chat's windows make their graphs when a size first comes up (80 MiB for its first replies), the desktop comes and
+        // goes with 50 to 150 MiB, and a chat's caches grow: with the floor alone a card was full after some thirty turns, and the engine ended at the next graph
+        static const uint64_t lab_keep = [] { const char* v = std::getenv("LAB_KEEP_FREE"); return v != nullptr ? (uint64_t) std::max(0, std::atoi(v)) << 20 : (uint64_t) 0; }();
+        const bool all = free_b >= std::max(free_floor_, lab_keep) + (uint64_t) lent;
+        const uint64_t keep = std::max(lab_keep, (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_));
         const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
         std::string e;
         const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
@@ -810,124 +843,6 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     return true;
 }
 
-// The start's one plan of the slots beside the base arena: read once, after everything else the start allocates, then
-// held for good (a prompt's shrink and grow open the same size again). An exact --expert-cache the card cannot hold
-// stops the start.
-bool ExpertTier::rebalance_weighted_base(uint64_t& free_b, uint64_t room, std::string& err) {
-    if (homes_.main != 0 || s_.layer_weights.empty() || ext_n_ <= 0 || per_layer_ <= 0) return true;
-    const int64_t new_cap = std::max<int64_t>(per_layer_, n_expert_ - ext_n_);
-    bool overflow = false;
-    for (int l = 0; l < n_layers_; ++l)
-        if (base_n(l) > new_cap) { overflow = true; break; }
-    if (!overflow) return true;
-    // Moving slots to smaller experts can free room for a larger extension. Rebalance once more if it
-    // would overfill a layer, then cap it. Only the final layout needs its experts copied back.
-    settle();
-    std::fill(res_.begin(), res_.end(), -1);
-    for (int pass = 0; pass < 2; ++pass) {
-        base_layer_cap_ = std::max<int64_t>(per_layer_, n_expert_ - ext_n_);
-        if (!resize_weighted_base(free_b, room, err)) return false;
-        if (ext_n_ <= n_expert_ - base_layer_cap_) break;
-    }
-    ext_n_ = std::min<int64_t>(ext_n_, n_expert_ - base_layer_cap_);
-    if (recalled() ? restore(true) : seed_copies(per_layer_, /*base_shares=*/true)) return true;
-    err = s_.name + ": failed to refill balanced VRAM expert tier";
-    return false;
-}
-
-bool ExpertTier::resize_weighted_base(uint64_t& free_b, uint64_t room, std::string& err) {
-    owner_.clear();
-    busy_.clear();
-    phys_.clear();
-    live_.clear();
-    base_cap_.clear();
-    cache_.close();
-    if (!reopen_base(per_layer_, err)) return false;
-    uint64_t total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
-        return false;
-    }
-    const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
-    const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
-    const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
-    ext_n_ = any_per_expert() ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, room, free_floor_, max_ext)) : uniform_ext;
-    return true;
-}
-
-bool ExpertTier::plan_ext(std::string& err) {
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
-        return false;
-    }
-    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !direct_vram_ssd_ && exact_per_layer_ <= 0;
-    // a lead-copies tier holds every expert its copy slots can take in the base slots (its RAM holds no more), so extra slots
-    // beside the prompt workspaces could not be filled; an exact --expert-cache still opens them to honour the count
-    const bool no_ext_filler = lead_on_ && exact_per_layer_ <= 0;
-    if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
-        ext_n_ = 0;
-    } else {
-        const int64_t uniform_ext = core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
-        const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
-        const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
-        ext_n_ = any_per_expert()
-            ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, reserve_ + modules_, free_floor_, max_ext))
-            : uniform_ext;
-        if (!rebalance_weighted_base(free_b, reserve_ + modules_, err)) return false;
-    }
-    if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_n_)) {
-        err = core::exact_slots_refusal(s_.expert_cache, per_layer_ + ext_n_, " per layer", free_b,
-                                        s_.vram_reserve_mib);
-        return false;
-    }
-    grow_start();
-    if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
-    return true;
-}
-
-// An explicit new --vram-reserve-mib: the one place the size is planned again after the start.
-bool ExpertTier::replan(int64_t mib, std::string& err) {
-    if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
-    set_free_floor(mib);
-    lend_all();
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
-        return false;
-    }
-    base_layer_cap_ = 0;
-    if (lent_per_layer_ > 0) {
-        const int64_t n = (homes_.main == 0 && any_per_expert())
-            ? fit_tiered_slots(free_b, reserve_, free_floor_, lent_per_layer_)
-            : core::policy::reclaim_slots(free_b, reserve_, free_floor_, one_each_, lent_per_layer_);
-        if (n >= 1 && !reopen_base(n, err)) return false;   // nothing fits above the new reserve: the slots stay lent
-        if (n >= 1) planned_per_layer_ = n;
-        if (!core::device_memory(-1, free_b, total_b, why)) {
-            err = s_.name + ": cannot query the free device memory: " + why;
-            return false;
-        }
-    }
-    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !direct_vram_ssd_ && exact_per_layer_ <= 0;
-    const bool no_ext_filler = lead_on_ && exact_per_layer_ <= 0;   // as in plan_ext
-    if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
-        ext_n_ = 0;
-    } else {
-        const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
-        const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
-        const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
-        const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
-        ext_n_ = any_per_expert() ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, room, free_floor_, max_ext)) : uniform_ext;
-        if (!rebalance_weighted_base(free_b, room, err)) return false;
-    }
-    grow_start();
-    if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
-    open_fetch_scratch(/*after_reclaim=*/token_ > 0);
-    return true;
-}
 void ExpertTier::grow_start() {
     if (ext_per_layer_ >= ext_n_ || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
     const int64_t n = fit_ext_slots(ext_n_);
@@ -970,7 +885,7 @@ void ExpertTier::grow_start() {
     else if (recalled()) restore_enqueue(true);   // what a shrink or lend took off the card goes back first
     else seed_copies_enqueue(n, /*base_shares=*/false);
 }
-bool ExpertTier::grow_finish() { return finish_bulk(); }
+bool ExpertTier::grow_finish() { return bulk_late_ ? true : finish_bulk(); }
 void ExpertTier::grow() {
     grow_start();
     grow_finish();

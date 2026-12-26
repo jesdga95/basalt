@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <limits>
 
@@ -134,7 +135,11 @@ SplitCut split_cut(const GpuCards& c, const SplitSpec& s) {
     for (int l = 0; l < L; ++l) below[(size_t) l + 1] = below[(size_t) l] + s.layer[(size_t) l];
     const Shares sh = shares_for(c, ShareUse::Split);
     cut.first.assign(n, 0);
-    if (c.diag_cut > 0) {
+    // lab: LAB_CUT=N: the second card's first layer, for a run without --diag-gpu-cut
+    static const int lab_cut = [] { const char* v = std::getenv("LAB_CUT"); return v != nullptr ? std::atoi(v) : 0; }();
+    if (lab_cut > 0 && n == 2 && lab_cut < L && c.diag_cut <= 0) {
+        cut.first[1] = lab_cut;
+    } else if (c.diag_cut > 0) {
         if (n != 2 || c.diag_cut >= L) {
             cut.error = "--diag-gpu-cut " + std::to_string(c.diag_cut) + ": expected a layer from 1 to " + std::to_string(L - 1) +
                         " with two cards";

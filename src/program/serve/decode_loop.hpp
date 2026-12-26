@@ -204,6 +204,16 @@ Flow Request::decode_loop(B& b) {
                 outv[(size_t) t] = ppl->token(p + t + 1);   // as if every draft were accepted: x, the MTP
             }
         }
+        static const bool forced_rows = std::getenv("LAB_FORCE_SCORE") != nullptr;   // lab: a fixed text's drafted replay is scored too (the rows that count)
+        if (ppl_forced && forced_rows && e0 == 0) {
+            for (int t = 0; t <= emit_a; ++t) {
+                std::vector<float> lg((size_t) runtime_.n_vocab);
+                if (!b.copy_logits(t, lg.data()) || !ppl->score(p + t, std::move(lg), runtime_.err)) {
+                    std::printf("ERR ppl: %s\n", runtime_.err.empty() ? "the head logits copy failed" : runtime_.err.c_str());
+                    return Flow::error;
+                }
+            }
+        }
         bool hold = false;
         if constexpr (kSpec) {
             if (!b.after_accept(T, a, e0, from_sfx, from_grammar, held_run, paired, hold)) {

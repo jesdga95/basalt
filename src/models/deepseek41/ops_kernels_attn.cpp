@@ -132,7 +132,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             for (int i = 0; i < n_segs; ++i) {
                 const CompressArgs ca = seg[i]->compress_args(il);
                 const float* xs = x + (size_t) row0[i] * kAttnEmbd;
-                if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
+                if (nr[i] > 1 || seg[i]->as_window_) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
                 else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
             }
         }
@@ -263,11 +263,48 @@ bool KernelOps::ensure_staging(std::string& err) {
         if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
             !c.host((void**) &c.h_join, 64, kMapped) || cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
             cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {
+            cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess || !c.host((void**) &c.h_wants, kLookupK * 4, kMapped) ||
+            cudaHostGetDevicePointer((void**) &c.d_wants_host, c.h_wants, 0) != cudaSuccess) {
             err = "deepseek41: cannot allocate the pinned expert staging";
             return false;
         }
-        for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
+        for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = c.h_wants[k] = kIdPending;
+        if (late_ram() > 0.f) {
+            const size_t late = (size_t) kLateRows * g_.n_embd * 4;
+            if (!c.host((void**) &c.h_rw, kLookupK * 4, kMapped) || cudaHostGetDevicePointer((void**) &c.d_rw_host, c.h_rw, 0) != cudaSuccess ||
+                !c.host((void**) &c.h_late[0], late, kMapped) || cudaHostGetDevicePointer((void**) &c.d_late[0], c.h_late[0], 0) != cudaSuccess ||
+                !c.host((void**) &c.h_late[1], late, kMapped) || cudaHostGetDevicePointer((void**) &c.d_late[1], c.h_late[1], 0) != cudaSuccess) {
+                err = "deepseek41: cannot allocate the lab's late rows";
+                return false;
+            }
+        }
+        if (plan_late()) {
+            const size_t late = (size_t) kLateRows * g_.n_embd * 4;
+            if (!c.h_rw && (!c.host((void**) &c.h_rw, kLookupK * 4, kMapped) || cudaHostGetDevicePointer((void**) &c.d_rw_host, c.h_rw, 0) != cudaSuccess)) {
+                err = "deepseek41: cannot allocate the lab's late rows";
+                return false;
+            }
+            for (int i = 0; i < 2; ++i)
+                if ((!c.h_late[i] && !c.host((void**) &c.h_late[i], late, kMapped)) || cudaHostGetDevicePointer((void**) &c.d_late[i], c.h_late[i], 0) != cudaSuccess ||
+                    !c.alloc((void**) &c.d_pend[i], (size_t) kLateRows * 4)) {
+                    err = "deepseek41: cannot allocate the lab's late rows";
+                    return false;
+                }
+        }
+        if (std::getenv("LAB_TRACE_L") != nullptr && (!c.host((void**) &c.h_logits, (size_t) rows * g_.n_expert * 4, kMapped) ||
+                                                      cudaHostGetDevicePointer((void**) &c.d_logits_host, c.h_logits, 0) != cudaSuccess)) {
+            err = "deepseek41: cannot allocate the lab's logit buffer";
+            return false;
+        }
+        if (core::ExpertTier::lab_early() > 0) {
+            c.early_rows = rows;
+            const size_t words = (size_t) g_.n_layers * rows * g_.n_expert;
+            if (!c.host((void**) &c.h_early, words * 4, kMapped) || cudaHostGetDevicePointer((void**) &c.d_early_host, c.h_early, 0) != cudaSuccess) {
+                err = "deepseek41: cannot allocate the lab's look ahead";
+                return false;
+            }
+            for (size_t i = 0; i < words; ++i) ((int32_t*) c.h_early)[i] = kIdPending;
+        }
         *c.h_join = 0;
         const size_t join_off = ((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255;
         c.d_peer_join = (uint32_t*) ((uint8_t*) c.ex_rows + join_off);

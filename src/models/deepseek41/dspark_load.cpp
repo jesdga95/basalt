@@ -39,11 +39,41 @@ uint64_t dspark_feature_bytes(const Pack& pack) {
     }
 }
 
+// lab: LAB_DRAFT_COUNT: the experts of each stage by how often its router would have chosen them, those never asked for in the order of the ranking they came with. A run of a few blocks leaves the file as it is.
+void DsparkDrafter::Impl::save_order() {
+    const char* const path = std::getenv("LAB_DRAFT_COUNT");
+    if (wanted == nullptr || path == nullptr || *path == 0) return;
+    std::vector<unsigned> n((size_t) kStages * kExperts, 0u);
+    if (cudaMemcpy(n.data(), wanted, n.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    unsigned long long all = 0;
+    for (unsigned v : n) all += v;
+    if (all < (unsigned long long) kStages * kT * kUsed * 200) return;
+    std::vector<std::pair<int32_t, int32_t>> order;
+    const std::vector<std::vector<int>> before = kept_experts(order_path, kExperts);
+    std::string in_kept;
+    for (int l = 0; l < kStages; ++l) {
+        std::vector<int> e((size_t) kExperts);
+        for (int i = 0; i < kExperts; ++i) e[(size_t) i] = i;
+        const unsigned* const c = n.data() + (size_t) l * kExperts;
+        std::stable_sort(e.begin(), e.end(), [&](int a, int b) { return c[a] > c[b]; });
+        for (int i : e) order.push_back({l, i});
+        unsigned long long sum = 0, kept = 0, best = 0;
+        for (int i = 0; i < kExperts; ++i) sum += c[i];
+        for (int i : kept_now[(size_t) l]) kept += c[i];
+        for (size_t i = 0; i < kept_now[(size_t) l].size(); ++i) best += c[e[i]];
+        in_kept += " " + std::to_string(100 * kept / std::max(sum, 1ull)) + "% (" + std::to_string(100 * best / std::max(sum, 1ull)) + "%)";
+    }
+    std::string err;
+    if (!core::write_expert_profile(path, main.tiers().paths.front(), kStages, kExperts, order, err)) basalt::log::warn("basalt deepseek41", "lab: the drafter's order was not saved: %s", err.c_str());
+    basalt::log::info("basalt deepseek41", "lab: the drafter's experts at hand were%s of its routers' choices, stage by stage (in brackets: as many experts chosen for this run)", in_kept.c_str());
+}
+
 DsparkDrafter::Impl::~Impl() {
     core::OnDevice g(device);
     if (stage_st) cudaStreamSynchronize(stage_st);
     if (br_st) cudaStreamSynchronize(br_st);
     if (st) cudaStreamSynchronize(st);
+    save_order();
     for (void* p : allocs) cudaFree(p);
     if (owned_vproxy) cudaFree(owned_vproxy);
     if (vhead_ws) cudaFree(vhead_ws);
@@ -191,6 +221,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     };
     // a stage's kept experts, and their router rows and biases, in ascending order
     const std::vector<std::vector<int>> keep = kept_experts(ranking, keep_asked);
+    kept_now = keep, order_path = ranking;
     auto experts_of = [&](const std::string& n, W& w, const std::vector<int>& k) {
         const TensorInfo* t = find(n);
         if (!t) return false;
@@ -230,6 +261,11 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
              ft(b + "hc_ffn_fn.weight", s.hc_ffn_fn, 20480 * 24) && ft(b + "hc_ffn_scale.weight", s.hc_ffn_scale, 3) &&
              ft(b + "hc_ffn_base.weight", s.hc_ffn_base, 24) && rows_of(b + "ffn_gate_inp.weight", s.router, (size_t) kN, kp) &&
              rows_of(b + "exp_probs_b.bias", s.router_bias, 1, kp);
+        if (ok && std::getenv("LAB_DRAFT_COUNT") != nullptr) {   // lab
+            std::vector<int> every((size_t) kExperts);
+            for (int i = 0; i < kExperts; ++i) every[(size_t) i] = i;
+            ok = rows_of(b + "ffn_gate_inp.weight", s.router_all, (size_t) kN, every) && rows_of(b + "exp_probs_b.bias", s.bias_all, 1, every);
+        }
         if (!ok) {
             if (err.empty()) err = "dspark: cannot upload stage " + std::to_string(l);
             return false;
@@ -239,6 +275,13 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             return false;
         }
         if (!buf(s.ring, (size_t) kWindowSlots * kLatent)) {
+            err = "dspark: out of device memory";
+            return false;
+        }
+    }
+    if (std::getenv("LAB_DRAFT_COUNT") != nullptr) {   // lab
+        if (!buf(wanted, (size_t) kStages * kExperts) || !buf(all_logits, (size_t) kT * kExperts) || !buf(all_ids, (size_t) kT * kUsed) ||
+            cudaMemset(wanted, 0, (size_t) kStages * kExperts * 4) != cudaSuccess) {
             err = "dspark: out of device memory";
             return false;
         }

@@ -1,6 +1,7 @@
 """A batched run: several requests decoded together in the engine's slots."""
 from __future__ import annotations
 
+import os
 import queue
 import time
 from dataclasses import dataclass, field
@@ -240,6 +241,14 @@ class EngineBatch:
                     holding, born = True, self.gen
                     attach()
                 solo_slot = None
+                # lab: LAB_GROUP_HOLD=ms: agents that start together arrive within some milliseconds of each other. A
+                # prompt with much new text waits that long for them, so that one pass reads them all.
+                hold = float(os.environ.get("LAB_GROUP_HOLD") or 0) / 1000
+                if hold > 0 and self.batch > 1 and not out and size() - max([0, *meets()]) > 256:
+                    until = time.monotonic() + hold
+                    while (time.monotonic() < until and self.waiting == 0 and not any(self.slot_busy)
+                           and not cancel.is_set()):
+                        time.sleep(0.002)
                 with self.slot_cv:
                     # With slot 0 as the solo session, a solo run on another slot's state is only possible when the
                     # engine runs it there (solo_any_slot); else every conversation stays in its own slot (a solo run

@@ -11,11 +11,13 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/lab_queue_reads.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/cpu/many_rows.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -24,6 +26,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/prefill/iq1s_tiles.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
@@ -116,7 +119,8 @@ public:
     bool init(std::string& err);
     bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;
-    bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
+    void lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0, bool more = false) override;
+    bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err, const float* w = nullptr) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
@@ -134,6 +138,11 @@ private:
     struct Share {
         CpuRows cpu;
         bool cpu_err = false;
+        std::vector<kernels::cpu::ManyRows::Expert> many;   // lab: LAB_CPU_MANY: whole experts, all their rows at once
+        std::vector<float> many_w;                          // their weights, [T][k], where the rows come back summed by token
+        size_t many_rows = 0;                               // the rows that come back
+        bool many_sum = false, many_ok = true;
+        double many_in = 0.0, many_run = 0.0;               // ms: the inputs' way to the host, the computing
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
@@ -187,7 +196,13 @@ private:
     bool plan_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                     std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err,
                     void* input_ready_event = nullptr);
-    bool finish_share(Share& s, void* stream, std::string& err);
+    bool finish_share(Share& s, void* stream, std::string& err, void* rows_over = nullptr);
+    bool lab_skip(int il, int T, const float* w, bool staged, std::vector<std::vector<int32_t>>& by, std::vector<int>& used, int32_t* map_h,
+                  cudaStream_t st, std::string& err);
+    void lab_order(int il, const std::vector<std::vector<int32_t>>& by, std::vector<int>& used);
+    static double lab_cpu_row_ms();
+    bool lab_cpu_share(int il, int T, const float* w, const std::vector<std::vector<int32_t>>& by, const std::vector<int>& used, Share& s,
+                       std::vector<uint8_t>& stays, std::vector<int32_t>& tok_row, std::string& err);
     void plan_peer();
     bool start_ahead();
     void release_done(bool wait_oldest);
@@ -202,6 +217,7 @@ private:
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
     bool stage_next(int il, std::string& err);
+    bool reads_ahead(int T) const;
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
 
     template <class P>
@@ -238,8 +254,34 @@ private:
         const void **h_w_gu = nullptr, **h_w_dn = nullptr;
         cudaEvent_t copied = nullptr, done = nullptr;
         int64_t blob_lo = 0, blob_hi = 0;
+        cudaEvent_t back = nullptr;   // lab: what goes from it to RAM has left it
+        void *plan = nullptr, *h_plan = nullptr;   // lab: LAB_TILES=2: the launch's chunks and tiles
     };
     Stage stage_[2];
+    kernels::cpu::ManyRows many_;     // lab: LAB_CPU_MANY
+    // lab: LAB_EARLY_UP=N: while the next layer's attention and router run, up to N experts that RAM holds and that this layer's rows would weigh the heaviest there cross into the two stages
+    struct Up {
+        int expert, stage, slot;
+        const uint8_t* src;
+    };
+    std::vector<Up> up_;
+    int up_layer_ = -1;
+    bool early_up(int il, std::string& err);
+    const Up* crossed(int il, int e) const {
+        if (up_layer_ != il) return nullptr;
+        for (const Up& u : up_)
+            if (u.expert == e && tier_->locate(il - tier_lo_, e).pinned == u.src) return &u;
+        return nullptr;
+    }
+    bool votes_there() const;
+    std::vector<float> many_hw_;      // the layer's weights on the host, when the part that leaves out light experts has read them
+    float* h_w_ = nullptr;            // lab: the same as they come with the routing (pinned), so that the host need not wait for what the card computes behind it
+    bool w_staged_ = false;
+    std::vector<std::vector<int32_t>> by_;   // each expert's pairs of the layer; kept from layer to layer for its memory
+    cudaStream_t back_ = nullptr;     // lab: LAB_COLDEST: the copies from the card to RAM: the bus carries both directions at once
+    cudaEvent_t sum_done_ = nullptr;   // lab: LAB_EARLY_UP: the layer's sum has read the map and the rows
+    double link_rate() const;          // bytes a second over the card's bus, asked for once: it opens the driver's library
+    cudaEvent_t out_ev_ = nullptr, in_ev_ = nullptr;   // lab: experts that change places: their slots are read, and written before
     prefillp::EarlyExperts early_;
     int early_layer_ = -1;
     std::vector<std::vector<int>> recent_;   // first main-card experts of each layer in the previous chunk
@@ -251,9 +293,14 @@ private:
     bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
     int run_layers_ = 0;
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
+    double skip_ = 0.0;                             // lab: the part of the weight that may be left out of the chunk at work (LAB_PROMPT_SKIP, LAB_PROMPT_START)
+    bool message_seen_ = false;                     // lab: the prompt read so far holds a message
+    int64_t start_end_ = -1;                        // lab: where the part of the instructions read last ended
+    std::vector<uint8_t> lab_mark_;                 // [row of the chunk] a special mark or one of the first words: the prompt shortcut spares it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
     static constexpr int kAheadBlobs = prefillp::kAheadSlots * kStageExperts;
     static constexpr int kAheadDesc = 24;
+    static int ahead_blobs() { return prefillp::ahead_slots() * kStageExperts; }   ///< the pool's, kAheadBlobs at most (lab: LAB_AHEAD)
     int64_t issued_ = 0, consumed_ = 0;
     uint8_t* ahead_pool_ = nullptr;
     Stage dstage_[kAheadDesc];
@@ -289,6 +336,9 @@ private:
     bool cpu_hrows_pending_ = false;
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
     basalt::prefill::mmq::Context ctx_;
+    basalt::prefill::iq1s::Context tiles_;   // lab: LAB_TILES=2, the IQ1_S experts' own kernels
+    bool tiles_on_ = false;
+    int stage_n_ = prefillp::kStageExperts;   // experts a launch stages (prefillp::stage_experts)
     bool has_stq_ = false, all_stq_ = false;
     cublasHandle_t blas_ = nullptr;
     cudaStream_t dq_st_ = nullptr;
@@ -306,6 +356,49 @@ private:
     // The other packs' experts that neither a card nor the RAM tier holds.
     core::FileReads blob_reads_;
     bool read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
+    // lab: LAB_NEXT=N: a layer's experts from the file go into the ring one after the other, as fast as its places are free again, so the drive
+    // always has a full queue (before: 32 at a time, each time to the last piece). Behind them, up to N experts that the next layer will
+    // probably ask for (those the prompts before used most), read while the cards end this layer and run the next one's attention. Once the
+    // next layer's routing is known, what it does not need and is not begun is dropped
+    struct Next {
+        core::LabQueueReads::Job job;
+        int layer = -1, expert = -1;   // whose bytes it holds or waits for
+        int drain = -1;                // the stage whose copies to the card still read it
+    };
+    std::vector<std::unique_ptr<Next>> next_;   // [ring piece]
+    std::unique_ptr<core::LabQueueReads> next_reads_;
+    struct Guess {
+        int layer, expert;
+    };
+    std::vector<int> need_;                     // this layer's experts from the file in the products' order
+    std::vector<Guess> guess_;                  // the next layers' likeliest, the nearest layer first
+    size_t need_at_ = 0, guess_at_ = 0;
+    int need_layer_ = -1;
+    // LAB_PROMPT_VOTES: what the next layer's router says about this layer's rows
+    static constexpr int kVotesFar = 4;
+    float *votes_dev_ = nullptr, *votes_ = nullptr;   // the sums on the card; mapped, a layer ahead each: [n_expert] and the number of the last ones written
+    uint32_t votes_seq_ = 0, votes_seqs_[kVotesFar] = {};
+    int votes_layer_ = -1;                      // whose votes the first part holds
+    int votes_layers_[kVotesFar] = {-1, -1, -1, -1};
+    // lab: LAB_VOTES_FAR=N (1 to 4): the freshest votes of each coming layer: a layer's rows say 86% of the surest half of the experts two layers on, 82% three, 78% four (the next: 94%), so the drive reads for several layers at once
+    struct Fresh {
+        int layer = -1, ahead = 0;
+        std::vector<float> v;
+    };
+    Fresh fresh_[8];                            // [layer % 8]
+    int votes_far() const override;
+    void votes(int il, int ahead, int T, const float* x, float* logits, float* gate32, void* stream) override;
+    void votes_take(int il);
+    void guess(int il);
+    bool next_open();
+    bool next_ready(const ExpertLayer& el);
+    void next_routed(int il, const std::vector<std::vector<int32_t>>& by);
+    void next_need(int il, const std::vector<int>& used);
+    void next_pump();
+    void next_free(int stage) { for (auto& n : next_) if (n->drain == stage) n->drain = -1; }
+    int next_piece(int il, int e) const;
+    void next_end();
+    void lab_detach();
     // The file's experts one layer of a short chunk routes to, read into the pinned ring in the order its launches take them.
     struct LayerFiles {
         std::vector<int> experts;

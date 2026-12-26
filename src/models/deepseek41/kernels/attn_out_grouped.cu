@@ -301,6 +301,7 @@ bool wo_a_grouped(int type, const void* wo_a, const void* xq, float* oa, int n_t
         return true;
     }
     const auto s = static_cast<cudaStream_t>(stream);
+    if (kernels::native_mmvq_streamed(type, wo_a, xq, oa, kAttnGroupIn, kAttnOutRank, kAttnGroups, n_tokens, stream)) return true;   // lab: LAB_KW
     if (type != 14 && type != 13 && type != 8) return false;
     if (n_tokens < 1 || n_tokens > 8) throw std::invalid_argument("wo_a_grouped: tokens");
     if (type == 14) launch<Q6Fmt>(wo_a, xq, oa, n_tokens, s);

@@ -60,6 +60,7 @@ struct Stage {
     float *hc_attn_fn = nullptr, *hc_attn_scale = nullptr, *hc_attn_base = nullptr;
     float *hc_ffn_fn = nullptr, *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
     float *router = nullptr, *router_bias = nullptr;
+    float *router_all = nullptr, *bias_all = nullptr;   ///< lab: LAB_DRAFT_COUNT: all kExperts rows, for the counts
     uint16_t* ring = nullptr;   ///< [kWindowSlots][512] fp16
     int n_exp = kExperts;       ///< routed experts kept, the router's choices
 };
@@ -90,6 +91,9 @@ struct DsparkDrafter::Impl {
     void* owned_vproxy = nullptr;  // 2-bit Q6_K proxy on drafter's own card when !head_on_main (freed in ~Impl)
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
     uint16_t *w1 = nullptr, *w2 = nullptr;
+    int8_t* w2_bytes = nullptr;    // lab: LAB_W2=8
+    float* w2_scale = nullptr;
+    bool make_w2_bytes(std::string& err);
     float* freq = nullptr;
     RopeTable rope;
     std::vector<float> mask_emb;
@@ -152,10 +156,19 @@ struct DsparkDrafter::Impl {
     uint16_t* store = nullptr;
     bool block_live = false;
     bool block_drawn = false;
+    int block_w = -1;            // lab: the window the running block belongs to
+    long bad_blocks = 0;
     int64_t block_pos = -1;
     int32_t block_anchor = -1;
     int n_out = kT;   // the rows the live block drafts
     std::string kept_note;
+    // lab: LAB_DRAFT_COUNT=file: what each stage's router would choose if it kept all of its experts, counted; the file gets their order at the end, for LAB_DRAFT_ORDER=file at the next start
+    unsigned* wanted = nullptr;   ///< [kStages][kExperts]
+    float* all_logits = nullptr;
+    int32_t* all_ids = nullptr;
+    void save_order();
+    std::vector<std::vector<int>> kept_now;
+    std::string order_path;
     uint64_t bytes_taken = 0;
     int64_t blocks = 0;
     double ms_body = 0, ms_head = 0;

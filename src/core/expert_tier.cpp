@@ -42,12 +42,16 @@ ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
     const core::OnDevice on(device_);
+    aside_stop();   // lab
     drain_direct_pending();
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
+    later_land(true);
     wait_stage_all();
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
+    save_order();
+    guests_close();
     if (copy_stream_) issue(-1, kAllPieces);
     if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
         std::string e;
@@ -62,6 +66,7 @@ ExpertTier::~ExpertTier() {
     close_fetch_scratch();
     close_direct_staging();
     if (gap_ev_) cudaEventDestroy(gap_ev_);
+    if (bulk_ev_) cudaEventDestroy(bulk_ev_);
     if (copy_stream_) cudaStreamDestroy(copy_stream_);
     if (out_stream_) cudaStreamDestroy(out_stream_);
     if (fetch_stream_) cudaStreamDestroy(fetch_stream_);
@@ -74,8 +79,11 @@ ExpertTier::~ExpertTier() {
     if (held_ev_) {
         cudaEventSynchronize(held_ev_);
         cudaEventDestroy(held_ev_);
+        if (addr_dev_) cudaFree(addr_dev_);
+        if (addr_pin_) cudaFreeHost(addr_pin_);
     }
     cudaFree(held_dev_);
+    if (counts_pin_ != nullptr) cudaFreeHost(counts_pin_);
     cudaFreeHost(held_pin_);
     cudaFree(route_counts_);
     cudaFree(zero_row_);
@@ -692,7 +700,19 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+        static const char* const lab_later = [] { const char* v = std::getenv("LAB_LATER"); return v != nullptr ? v : "12"; }();   // lab: experts read ahead at once
+        if (const char* v = looks_ahead() ? lab_later : std::getenv("LAB_LEARN");
+            v != nullptr && !direct_vram_ssd_ && (looks_ahead() || s_.route_tail_skip > 0 || s_.route_prior > 0.0f)) {
+            if (looks_ahead()) named_.assign((size_t) n_layers_ * n_expert_, 0);
+            const char* d = std::getenv("LAB_LEARN_DEPTH");   // lab: pieces of 1 MB in flight
+            for (int i = 0; i < std::atoi(v) + (looks_ahead() ? learn_beside() : 0) && i < 64; ++i) later_.push_back(std::make_unique<Later>());
+            if (lab_hot() > 0 && learn_beside() > 0) hot_.assign((size_t) n_layers_ * n_expert_, 0.0f), hot_at_.assign(hot_.size(), 0), wished_.assign(hot_.size(), 0);
+            if (lab_rule() == 1 && !hot_.empty()) sq_.assign(hot_.size(), {}), sq_at_.assign(hot_.size(), 0);
+            later_reads_ = std::make_unique<core::LabQueueReads>();
+            if (!later_.empty() && !later_reads_->open(s_.path, s_.fd, d ? std::atoi(d) : 4, err)) return false;
+        }
     }
+    if (lab_rule() == 2 && span_ > 0 && hot_.empty()) hot_.assign((size_t) n_layers_ * n_expert_, 0.0f), hot_at_.assign(hot_.size(), 0), wished_.assign(hot_.size(), 0);
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     if (!s_.shared_pool) {
         uint64_t resident_bytes = 0;

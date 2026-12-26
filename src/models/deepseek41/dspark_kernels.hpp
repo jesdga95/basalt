@@ -33,6 +33,9 @@ void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1
 /// Workspace bytes required by `dspark_moe_group` (holds up to 256 grouped expert pairs).
 size_t dspark_moe_group_workspace_bytes();
 
+/// lab: LAB_DRAFT_COUNT: ++counts[ids[i]] for every id of [n] that is not negative
+void dspark_count(const int32_t* ids, int n, unsigned* counts, void* stream);
+
 /// Groups active routed expert pairs (`n_tokens * k <= 256`) by expert id on-device for `dspark_moe_gate_up_grouped`
 /// and `dspark_moe_down_grouped`, recording inactive pairs (per `live_rows` / `live_stride`) for zeroing.
 void dspark_moe_group(const int32_t* ids, int n_tokens, int k, const int32_t* live_rows, int live_stride,
@@ -134,6 +137,13 @@ void dspark_conf_h(const float* w, const float* hcout, int h_rows_per_slot, int 
 void dspark_markov_step_greedy(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
                                const float* conf_hp_row, const int32_t* tok_in, int n_vocab, int32_t* tok_out,
                                float* conf_out, void* workspace, void* stream);
+
+/// lab (LAB_W2=8): the second Markov table as bytes with a scale a row, and a chain step over it. conf0[0..step): the chances of the chain's steps so
+/// far; below `least` together, the step is not computed (its chance 0). `col`: the whole column for a sampler, else the best token to *tok_out.
+void dspark_w2_bytes(const uint16_t* w2, int n_vocab, int8_t* q, float* scale, void* stream);
+void dspark_markov_bytes(const uint16_t* w1, const int8_t* w2, const float* scale, const float* logits, const float* conf_w_tail, const float* conf_hp_row,
+                         const int32_t* tok_in, int n_vocab, const float* conf0, int step, float least, float* col, int32_t* tok_out, float* conf_out,
+                         void* workspace, void* stream);
 
 /// Fused batched Markov gather + confidence tail + Markov bias + greedy argmax for `n_slots` in 1..kDsparkMaxBatchSlots.
 void dspark_markov_step_greedy_batch(const uint16_t* w1, const uint16_t* w2, const float* logits,

@@ -48,6 +48,9 @@ void router_logits_bf16_blocks(const float* x, const uint16_t* gate, int n_token
 void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
                  int32_t* ids, float* weights, void* stream);
 
+/// y[i] = the fp32 value of the BF16 gate[i]: a long prompt's product reads fp32 rows.
+void router_widen(const uint16_t* gate, float* y, int64_t n, void* stream);
+
 /// 512 sigmoid experts, top-10 (router_select's ids and weights from the same logits), and in the same launch the latent
 /// projection y[nt][768] = x[nt][3072] . w[768][3072]^T (bf16_gemv_fp32_mmvf's bits). nt must satisfy
 /// router_select_latent_rows; x 8-byte and w 4-byte aligned.

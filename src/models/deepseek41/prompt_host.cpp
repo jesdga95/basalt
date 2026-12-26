@@ -12,6 +12,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
+#include <cstdlib>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -55,8 +56,23 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
     return submitted == cudaSuccess && completed == cudaSuccess;
 }
 
+float* PromptHost::many(size_t rows, size_t n) const {
+    const size_t want = rows * n * sizeof(float);
+    if (want > many_bytes_) {
+        if (many_) cudaFreeHost(many_);
+        many_ = nullptr, many_bytes_ = 0;
+        void* v = nullptr;
+        if (cudaHostAlloc(&v, want + want / 4, cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        many_ = static_cast<float*>(v), many_bytes_ = want + want / 4;
+    }
+    return many_;
+}
+
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows})
+    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows, (void*) many_})
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }
@@ -72,7 +88,9 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         has_stq |= stq;
         all_stq &= stq;
     }
-    const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
+    if (std::getenv("LAB_NEXT") != nullptr) slot = (slot + 4095) / 4096 * 4096 + 4096;   // lab: room to lay an expert as it lies in the file
+    stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
+    if (!all_stq && std::getenv("LAB_NEXT") != nullptr) stage_cap = 4;   // lab: the experts come through the ring, the stages only take what finds no place there
     const bool wide_cpu = prefillp::adaptive_cpu_allowed(m.cards(), m.tiers().gpus.cards.size() > 1, has_stq,
                                                         m.tiers().reproducible, m.tiers().pool_workers) &&
                           !core::any_integrated_device();
@@ -128,7 +146,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
             return false;
         }
         bytes_ += rows_bytes;
-        engram_layer = (size_t) prefillp::kMaxChunk * cols * en.row_bytes;
+        engram_layer = (size_t) prefillp::max_chunk() * cols * en.row_bytes;
         for (std::vector<uint8_t>& r : engram_raw) take(r, engram_layer * en.layers.size());
     }
     // a picture's decode and patch rows grow in its slot's vectors while it is read and are freed with images_done: standing

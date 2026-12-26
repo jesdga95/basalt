@@ -39,9 +39,12 @@ public:
     size_t slot = 0;                    ///< bytes of one staged expert (staged_stride of the largest layer)
     uint8_t* ring = nullptr;            ///< [ring_pieces][slot], pinned
     int ring_pieces = 0;
+    size_t stage_cap = 0;               ///< experts each of the two stages holds in RAM on their way to the card
     uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
     int share_rows = 0;                 ///< capacity in distinct inputs and in output pairs
     float* hrows = nullptr;             ///< [share_rows][n_embd] distinct inputs, then CPU outputs, pinned and mapped
+    /// lab: LAB_CPU_MANY: pinned room for `rows` rows of n_embd floats, a chunk's inputs and then its sums; grows, nullptr when there is none
+    float* many(size_t rows, size_t n) const;
     uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized inputs
     struct GpuDeviceRates {
         int device = -1;
@@ -71,6 +74,8 @@ public:
     Image* take_image();
 
 private:
+    mutable float* many_ = nullptr;
+    mutable size_t many_bytes_ = 0;
     std::vector<Image> images_;
     int images_taken_ = 0;
     uint64_t pinned_ = 0, bytes_ = 0;

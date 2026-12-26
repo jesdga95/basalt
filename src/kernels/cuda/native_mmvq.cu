@@ -55,6 +55,7 @@
 #include "native_mmvq_small.cuh"
 #include "native_mmvq_multi.cuh"
 #include "native_mmvq_staged.cuh"
+#include "native_mmvq_kw.cuh"
 #include "native_mmvq_iq4xs_mma.cuh"
 #include "native_mmvq_q80_mma.cuh"
 
@@ -663,6 +664,10 @@ bool native_mmvq_supported(int ggml_type) noexcept {
            ggml_type == kNativeI8Row;
 }
 
+bool native_mmvq_streamed(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int rows, int groups, int ncols, void* stream) {
+    return kw::run(ggml_type, weights, x_q8_1, y, n_in, rows, groups, ncols, static_cast<cudaStream_t>(stream));
+}
+
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     if (ggml_type == kNativeI8Row) {
         validate_planes_shape(n_in, 1, 32);
@@ -701,6 +706,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream) {
     // the types whose kernels take at most MAX_NCOLS columns run a wider call in tiles of MAX_NCOLS columns: a column's
     // dots are its own, so its bits do not depend on its tile (the weights come from L2 after the first)
+    if (kw::run(ggml_type, weights, x_q8_1, y, n_in, n_out, 1, ncols, static_cast<cudaStream_t>(stream))) return;   // lab: LAB_KW
     if (ggml_type == kNativeI8Row) return native_i8row_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     if (ggml_type == 46) return native_mxfp8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     if (ggml_type == 30) return native_bf16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);

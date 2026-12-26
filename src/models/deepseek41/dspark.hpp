@@ -14,6 +14,8 @@
 #include "models/deepseek41/dspark_kernels.hpp"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <utility>
@@ -36,6 +38,9 @@ inline std::string dspark_ranking_file() {
 
 /// That file under `profile_dir`; empty when there is no folder.
 inline std::string dspark_ranking_path(const std::string& profile_dir) {
+    // lab: LAB_DRAFT_ORDER=file: that ranking instead (LAB_DRAFT_COUNT writes one), once it is there
+    if (const char* own = std::getenv("LAB_DRAFT_ORDER"); own != nullptr && *own != 0)
+        if (std::FILE* const f = std::fopen(own, "rb"); f != nullptr) return std::fclose(f), std::string(own);
     return profile_dir.empty() ? std::string() : profile_dir + "/" + dspark_ranking_file();
 }
 

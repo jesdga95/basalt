@@ -24,6 +24,15 @@ __global__ void k_add(const float* a, const float* b, float* out, int n) {
     if (i < n) out[i] = a[i] + b[i];
 }
 
+__global__ void k_late_inject(float* x, const float* d, float w0, float w1, float w2, float w3, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    x[i] += w0 * d[i];
+    x[n + i] += w1 * d[i];
+    x[2 * n + i] += w2 * d[i];
+    x[3 * n + i] += w3 * d[i];
+}
+
 __global__ void k_wsum(const float* rows, const float* w, int n_rows, int n, float* out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -198,6 +207,210 @@ void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens
     k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
 }
 
+__global__ void k_wait_number(const volatile uint32_t* word, const uint32_t* from, int add) {
+    const uint32_t want = *from + (uint32_t) add;
+    while ((int32_t) (*word - want) < 0) {
+        const long long t = clock64();
+        while (clock64() - t < 200) {}   // some 70 ns between two looks over the bus
+    }
+    __threadfence_system();
+}
+void wait_number(const uint32_t* word, const uint32_t* from, int add, void* stream) { k_wait_number<<<1, 1, 0, (cudaStream_t) stream>>>(word, from, add); }
+
+__global__ void k_raise_number(volatile uint32_t* word, const uint32_t* from, int add) {
+    __threadfence_system();
+    *word = *from + (uint32_t) add;
+    __threadfence_system();
+}
+void raise_number(uint32_t* word, const uint32_t* from, int add, void* stream) { k_raise_number<<<1, 1, 0, (cudaStream_t) stream>>>(word, from, add); }
+
+__global__ void k_mark_broken_rows(const float* x, int n, unsigned long long* mask) {
+    bool bad = false;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) bad = bad || !isfinite(x[(size_t) blockIdx.x * n + i]);
+    if (__syncthreads_or(bad) && threadIdx.x == 0) atomicOr(mask, 1ull << blockIdx.x);
+}
+void mark_broken_rows(const float* x, int n_rows, int n, unsigned long long* mask, void* stream) {
+    if (n_rows > 0) k_mark_broken_rows<<<std::min(n_rows, 64), 256, 0, (cudaStream_t) stream>>>(x, n, mask);
+}
+
+__global__ void k_row_sizes(WindowRowPtrs rows, const float* w, int N, int n, const float* out, float* host) {
+    const int r = blockIdx.x;
+    const float* const x = r < N ? rows.p[r] : out + (size_t) (r - N) * n;
+    __shared__ float s_sum[256];
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += 256) s += x[i] * x[i];
+    s_sum[threadIdx.x] = s;
+    for (int h = 128; h > 0; h >>= 1) {
+        __syncthreads();
+        if (threadIdx.x < h) s_sum[threadIdx.x] += s_sum[threadIdx.x + h];
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    host[r < N ? r : r + N] = s_sum[0];
+    if (r < N) host[N + r] = w[r];
+}
+void row_sizes(const WindowRowPtrs& rows, const float* w, int n_tokens, int k, int n, const float* out, float* host, void* stream) {
+    k_row_sizes<<<n_tokens * k + n_tokens, 256, 0, (cudaStream_t) stream>>>(rows, w, n_tokens * k, n, out, host);
+}
+
+__global__ void k_count_differing(const uint32_t* a, const uint32_t* b, int n, unsigned long long* counts) {
+    unsigned long long d = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) d += a[i] != b[i];
+    if (d) atomicAdd(&counts[0], d);
+    if (blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(&counts[1], (unsigned long long) n);
+}
+void count_differing(const void* a, const void* b, int n, unsigned long long* counts, void* stream) {
+    k_count_differing<<<16, 256, 0, (cudaStream_t) stream>>>((const uint32_t*) a, (const uint32_t*) b, n, counts);
+}
+
+// one block, a thread an entry
+__global__ void k_card_plan(const int* ids, kernels::ResidentTabs held, const unsigned long long* addr, int n, int k, CardPlan* p) {
+    __shared__ int s_id[CardPlan::kMax], s_first[CardPlan::kMax];   // the expert (-1: not the card's), and the first entry that names it
+    const int me = threadIdx.x;
+    if (me >= CardPlan::kMax) return;
+    const int e = me < n ? ids[me] : -1, id = e >= 0 && held.where(e) == 0 ? e : -1;
+    s_id[me] = id;
+    __syncthreads();
+    int f = me;
+    for (int j = 0; j < me; ++j)
+        if (s_id[j] == id) { f = j; break; }
+    s_first[me] = id >= 0 ? f : -1;
+    __syncthreads();
+    if (id >= 0) {
+        int at = 0, group = 0, before = 0;
+        for (int j = 0; j < n; ++j) {
+            const int q = s_first[j];
+            if (q < 0) continue;
+            at += q < f || (q == f && j < me);
+            before += q < f;
+            group += q == j && j < f;
+        }
+        p->dst[at] = me;
+        p->tok[at] = me / k;
+        if (f == me) p->ptr[group] = addr[id], p->start[group] = before;
+    }
+    if (me == 0) {
+        int groups = 0, entries = 0;
+        for (int j = 0; j < n; ++j) entries += s_first[j] >= 0, groups += s_first[j] == j;
+        p->start[groups] = entries;
+        p->ng = groups;
+    }
+}
+
+void make_card_plan(const int32_t* ids, const kernels::ResidentTabs& held, const unsigned long long* addr, int n, int k, CardPlan* plan, void* stream) {
+    k_card_plan<<<1, CardPlan::kMax, 0, (cudaStream_t) stream>>>(ids, held, addr, n, k, plan);
+}
+
+__global__ void k_wsum_choices(const int* ids, kernels::ResidentTabs held, const float* card_rows, const float* host_rows, const float* w, int n_rows, int n, float* out,
+                               const float* add) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int t = blockIdx.y;
+    float v[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int r = t * n_rows + k, e = k < n_rows ? ids[r] : -1;
+        v[k] = e < 0 ? 0.f : (held.where(e) == 0 ? card_rows : host_rows)[(size_t) r * n + i];
+    }
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        if (k < n_rows) s += w[t * n_rows + k] * v[k];
+    out[(size_t) t * n + i] = add ? s + add[(size_t) t * n + i] : s;
+}
+
+void weighted_sum_choices(const int32_t* ids, const kernels::ResidentTabs& held, const float* card_rows, const float* host_rows, const float* w, int n_tokens,
+                          int n_rows, int n, float* out, void* stream, const float* add) {
+    k_wsum_choices<<<dim3((unsigned) std::max(1, (n + 255) / 256), n_tokens), 256, 0, (cudaStream_t) stream>>>(ids, held, card_rows, host_rows, w, n_rows, n, out, add);
+}
+
+__global__ void k_wsum_late(const int* ids, kernels::ResidentTabs held, const float* card_rows, const float* host_rows, const float* w, float* pend, const float* was,
+                            const float* late_rows, float most, int n_rows, int n, float* out, const float* add, unsigned in_time) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int t = blockIdx.y;
+    float v[8], u[8], wu[8], sum = 0.f;
+    for (int k = 0; k < n_rows; ++k) sum += w[t * n_rows + k];   // as comes_late
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int r = t * n_rows + k, e = k < n_rows ? ids[r] : -1, at = e < 0 ? 2 : held.where(e);
+        const bool later = e >= 0 && at == 1 && pend != nullptr && w[r] < most * sum && !(t < 32 && (in_time >> t & 1u));
+        if (i == 0 && k < n_rows && pend != nullptr) pend[r] = later ? w[r] : 0.f;
+        v[k] = e < 0 || later ? 0.f : (at == 0 ? card_rows : host_rows)[(size_t) r * n + i];
+        wu[k] = k < n_rows && was != nullptr ? was[r] : 0.f;
+        u[k] = wu[k] != 0.f ? late_rows[(size_t) r * n + i] : 0.f;
+    }
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        if (k < n_rows) s += w[t * n_rows + k] * v[k];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) s += wu[k] * u[k];
+    out[(size_t) t * n + i] = add ? s + add[(size_t) t * n + i] : s;
+}
+
+void weighted_sum_late(const int32_t* ids, const kernels::ResidentTabs& held, const float* card_rows, const float* host_rows, const float* w, float* pend,
+                       const float* was, const float* late_rows, float most, int n_tokens, int n_rows, int n, float* out, void* stream, const float* add, uint32_t in_time) {
+    k_wsum_late<<<dim3((unsigned) std::max(1, (n + 255) / 256), n_tokens), 256, 0, (cudaStream_t) stream>>>(ids, held, card_rows, host_rows, w, pend, was, late_rows, most, n_rows, n,
+                                                                                                                out, add, in_time);
+}
+
+__global__ void k_add_late(LateRows r, int n_rows, int n, float* x) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int t = blockIdx.y;
+    float v[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] = k < n_rows && r.p[t * n_rows + k] != nullptr ? r.p[t * n_rows + k][i] : 0.f;
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        if (k < n_rows) s += r.w[t * n_rows + k] * v[k];
+    x[(size_t) t * n + i] += s;
+}
+
+void add_late_rows(const LateRows& rows, int n_tokens, int n_rows, int n, float* x, void* stream) {
+    k_add_late<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, n_rows, n, x);
+}
+
+__global__ void k_stage_routes(const int* ids, const float* w, int* to_ids, float* to_w, int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) to_w[i] = w[i];
+    __threadfence_system();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) to_ids[i] = ids[i];
+}
+
+void stage_routes(const int32_t* ids, const float* w, int32_t* to_ids, float* to_w, int n, void* stream) {
+    k_stage_routes<<<1, 64, 0, (cudaStream_t) stream>>>(ids, w, to_ids, to_w, n);
+}
+
+// lab: one block a row; the row's largest value, then the sum of the others' chances against it.
+__global__ void k_row_sure(const float* x, int n, float* out) {
+    __shared__ float s[32];
+    const int r = (int) blockIdx.x, tx = (int) threadIdx.x, nt = (int) blockDim.x, warps = nt / 32;
+    const float* v = x + (size_t) r * n;
+    float m = -INFINITY;
+    for (int i = tx; i < n; i += nt) m = fmaxf(m, v[i]);
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, o));
+    if (tx % 32 == 0) s[tx / 32] = m;
+    __syncthreads();
+    m = s[0];
+    for (int w = 1; w < warps; ++w) m = fmaxf(m, s[w]);
+    __syncthreads();
+    float z = 0.0f;
+    for (int i = tx; i < n; i += nt) z += expf(v[i] - m);
+    for (int o = 16; o; o >>= 1) z += __shfl_down_sync(0xffffffffu, z, o);
+    if (tx % 32 == 0) s[tx / 32] = z;
+    __syncthreads();
+    if (tx != 0) return;
+    z = 0.0f;
+    for (int w = 0; w < warps; ++w) z += s[w];
+    out[r] = 1.0f / z;
+}
+
+void row_sure(const float* x, int n_rows, int n, float* out, void* stream) {
+    if (n_rows > 0) k_row_sure<<<(unsigned) n_rows, 1024, 0, (cudaStream_t) stream>>>(x, n, out);
+}
+
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream) {
     if (n_rows <= 0) return;
     if (n_rows == 1) {
@@ -209,6 +422,15 @@ void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void
         k_argmax_rows<<<dim3(kArgmaxBlocks, (unsigned) nr), 256, 0, (cudaStream_t) stream>>>(
             x + (size_t) r0 * n, n, out + r0, (ArgmaxWs*) ws);
     }
+}
+
+__global__ void k_copy_spans(CopySpans s) {
+    const int b = blockIdx.x / 4, part = blockIdx.x % 4;   // four blocks a span
+    for (int i = part * 256 + threadIdx.x; i < s.words[b]; i += 1024) s.to[b][i] = s.from[b][i];
+}
+
+void copy_spans(const CopySpans& s, void* stream) {
+    if (s.n > 0) k_copy_spans<<<(unsigned) (4 * s.n), 256, 0, (cudaStream_t) stream>>>(s);
 }
 
 void copy_words(const void* src, void* dst, int n_words, void* stream) {
@@ -271,6 +493,10 @@ void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, fl
 }
 
 void add_inplace(float* out, const float* a, int n, void* stream) { add(out, a, out, n, stream); }
+
+void late_inject(float* x, const float* d, const float* w, int n, void* stream) {
+    k_late_inject<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(x, d, w[0], w[1], w[2], w[3], n);
+}
 
 void add(const float* a, const float* b, float* out, int n, void* stream) {
     k_add<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(a, b, out, n);

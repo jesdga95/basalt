@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,45 @@ constexpr size_t kFileBanks = 4;                   // two for read-ahead, two fo
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
+// lab: smaller reserves for a start (LAB_AHEAD 1..6 groups a card, LAB_RING 64..240 experts in RAM)
+inline int lab_int(const char* name, int least, int most) {
+    const char* v = std::getenv(name);
+    const int n = v != nullptr ? std::atoi(v) : most;
+    return n < least ? least : n > most ? most : n;
+}
+// lab: LAB_MAX_CHUNK=N: a prompt's largest piece. Of a layer's experts most are read from the drive for every piece: 19,593 tokens in pieces of 8,192 read 72 GB
+inline int max_chunk() {
+    static const int n = [] { const char* v = std::getenv("LAB_MAX_CHUNK"); return v != nullptr ? std::clamp(std::atoi(v) / 256 * 256, kHomeChunk, 65536) : kMaxChunk; }();
+    return n;
+}
+inline int ahead_slots() {
+    static const int n = lab_int("LAB_AHEAD", 1, kAheadSlots);
+    return n;
+}
+inline int ring_most() {
+    static const int n = lab_int("LAB_RING", 2 * kStageExperts, kRingPieces);
+    return n;
+}
+// lab: LAB_PROMPT_SMALL=1: a short prompt takes scratch for its own size. As it was, 60 tokens took what 1,024 need, 1.1 GiB a card: the cards gave up a tenth of their experts for it and filled the places again afterwards.
+inline bool small() {
+    static const bool on = [] { const char* v = std::getenv("LAB_PROMPT_SMALL"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+inline int least_chunk() { return small() ? 64 : 256; }
+// lab: LAB_STAGE=N (4 to 32) and LAB_PROMPT_SUB=256: a launch stages N experts at most and rows for one of them, the attention goes in steps of 256 tokens. The cards' experts make room for the scratch and are lost by
+// that, so its size is what the next prompt has to read again: ten experts a layer fewer at hand are 40 to 50% more reads. As it was: 1.1 GiB a card for 600 tokens, 2.1 for 2,400
+inline int most_stage() {
+    static const int n = lab_int("LAB_STAGE", 4, kStageExperts);
+    return n;
+}
+inline int most_sub() {
+    static const int n = lab_int("LAB_PROMPT_SUB", 128, 1024) >= 1024 ? 1024 : lab_int("LAB_PROMPT_SUB", 128, 1024) >= 512 ? 512 : lab_int("LAB_PROMPT_SUB", 128, 1024) >= 256 ? 256 : 128;
+    return n;
+}
+/// The attention's sub-chunk for chunks of `chunk` tokens (its buffers hold one).
+inline int attn_sub(int chunk) { return std::min(most_sub(), !small() || chunk > 512 ? 1024 : chunk > 256 ? 512 : chunk > 128 ? 256 : 128); }
+/// The experts a launch stages.
+inline int stage_experts(int chunk) { return std::min(most_stage(), !small() || chunk > 512 ? kStageExperts : chunk > 256 ? 16 : chunk > 128 ? 8 : 4); }
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
 constexpr int kCpuShareRows = 12288;               // pre-allocated pinned CPU output rows for heterogeneous prefill
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
@@ -145,6 +185,11 @@ struct Dims {
     uint64_t expert_blob_bytes = 0;   // the largest expert
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
+    uint64_t attn_small_bytes[3] = {0, 0, 0};   // lab: attn_fixed_bytes for sub-chunks of 128, 256 and 512 tokens
+    uint64_t attn_bytes(int chunk) const {
+        const int s = attn_sub(chunk);
+        return s >= 1024 ? attn_fixed_bytes : attn_small_bytes[s == 128 ? 0 : s == 256 ? 1 : 2];
+    }
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
     bool native_experts = true;       // some layer's experts run the MMQ products; false: every layer's are STQ/EXL3
 };
@@ -163,11 +208,12 @@ inline uint64_t per_token_bytes(const Dims& d) {
 
 /// (token, slot) rows one expert launch of a chunk handles.
 inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
+    if (most_stage() < kStageExperts) return std::clamp<int64_t>(chunk, 1024, std::max<int64_t>(kStageRows, max_chunk()));   // lab: an expert that every token uses fits, and the shared expert's step of 1,024
     // Flash 1214: 32 experts average 4096 routed rows at 8K. Allow 3x skew,
     // including a single expert receiving every token. Split larger groups
     // at expert boundaries rather than halving the entire prompt chunk.
     if (experts == 384 && n_used == 6 && chunk == kHomeChunk) return 3 * kHomeChunk / 2;
-    const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kShortChunk * n_used;
+    const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) (small() ? std::min(chunk, kShortChunk) : kShortChunk) * n_used;
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
 
@@ -176,17 +222,35 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk, d.n_expert);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // An all-STQ/EXL3 pack stages one expert per ring slot, MMQ products kStageExperts.
-    const uint64_t stage_exp = d.native_experts ? (uint64_t) kStageExperts : 1ull;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+    const uint64_t stage_exp = d.native_experts ? (uint64_t) stage_experts(chunk) : 1ull;
+    // lab: LAB_TILES=2: the rows lie in tiles of eight with fp32 scales (iq1s_tiles.hpp), an expert's last one half empty
+    const uint64_t tiles = lab_int("LAB_TILES", 0, 2) == 2 && std::getenv("LAB_TILES") != nullptr ? (R / 8 + kStageExperts) * ((uint64_t) (d.n_embd + d.n_ff_exp) * 73 / 8 + 80) : 0;
+    return std::max(q8, tiles) + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_bytes(chunk) +
            d.stq_dq_bytes;
 }
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
 
+/// lab: LAB_NARROW=1: what the second card of a split does not take for a chunk of `chunk` tokens when only the last `past` of them go through its layers (Prefill's narrow_rows): of the others its first
+/// layer's compressor reads four streams, their mixes and one normed row.
+inline uint64_t narrow_saving(const Dims& d, int chunk, int past) {
+    if (past <= 0 || chunk <= past) return 0;
+    const uint64_t all = 4 * (5 * (uint64_t) d.n_embd + 3 * (uint64_t) d.hc_coef + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) + d.attn_token_bytes;
+    return fixed_bytes(d, chunk) - fixed_bytes(d, past) - d.attn_bytes(chunk) + d.attn_bytes(past) + (per_token_bytes(d) - all) * (uint64_t) (chunk - past);
+}
+
+/// lab: whether long chunks stage their groups ahead at all (PrefillFfnImpl::reads_ahead): not with LAB_PROMPT_SKIP or LAB_TILES=2, whose queue of single experts takes their place
+inline bool stages_ahead() {
+    static const bool on = [] {
+        const char *s = std::getenv("LAB_PROMPT_SKIP"), *t = std::getenv("LAB_TILES");
+        return !(s != nullptr && std::atof(s) > 0.0) && !(t != nullptr && std::atoi(t) >= 2);
+    }();
+    return on;
+}
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products. A pack with STQ/EXL3 layers does
 /// not run the MMQ read-ahead ring, so it takes none.
 inline uint64_t ahead_bytes(const Dims& d) {
-    return d.stq_dq_bytes > 0 ? 0 : kAheadSlots * d.expert_blob_bytes * kStageExperts;
+    return d.stq_dq_bytes > 0 || !stages_ahead() ? 0 : (uint64_t) ahead_slots() * d.expert_blob_bytes * kStageExperts;
 }
 
 struct Fit {
@@ -201,7 +265,7 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
-inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
+inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = prefillp::max_chunk(), int min_chunk = kMinChunk) {
     Fit f;
     for (int c = max_chunk; c >= min_chunk; c /= 2) {
         if (c / 2 >= tokens && c / 2 >= min_chunk) continue;   // half of it holds the prompt

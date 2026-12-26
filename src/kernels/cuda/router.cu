@@ -355,7 +355,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     if (kSigmoid10 || e < n_expert) {
         s = score(logits[e], gate);
         b = bias ? s + bias[e] : s;
-        if (kPrior && held.held(e)) b += prior;
+        if (kPrior && held.held(e)) b += prior * held.share(e);
         if (isnan(b)) { b = -INFINITY; s = 0.f; }
     }
     float m = b;
@@ -924,6 +924,16 @@ void router_logits_bf16(const float* x, const uint16_t* gate, int n_tokens, cons
 void router_logits_bf16_blocks(const float* x, const uint16_t* gate, int n_tokens, const RouterArgs& a, float* logits, int blocks,
                                void* stream) {
     router_logits_impl(x, gate, n_tokens, a, logits, blocks, stream);
+}
+
+namespace {
+__global__ void router_widen_kernel(const uint16_t* __restrict__ gate, float* __restrict__ y, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (int64_t) gridDim.x * 256) y[i] = __uint_as_float((uint32_t) gate[i] << 16);
+}
+}  // namespace
+
+void router_widen(const uint16_t* gate, float* y, int64_t n, void* stream) {
+    if (n > 0) router_widen_kernel<<<1024, 256, 0, (cudaStream_t) stream>>>(gate, y, n);
 }
 
 void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,

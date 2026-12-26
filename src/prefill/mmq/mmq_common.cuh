@@ -236,6 +236,8 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+    // A buffer of `size` for the allocs to come, taken now: false when the device has no room for it.
+    virtual bool reserve(size_t size) { (void) size; return true; }
 };
 
 template<typename T>

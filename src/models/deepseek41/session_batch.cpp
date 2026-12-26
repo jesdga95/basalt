@@ -17,6 +17,7 @@ bool Session::batch_ready() const {
 // What step() does before the layers, on this session's stream: the draw, the drafter's rows of the last window, the
 // history, the positions staged (the last window's compressor commit), the rows' embeddings and their Engram reads.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    settle();   // lab: LAB_PIPE
     const int T = r.n_tokens;
     if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
         err = "a batch window of " + std::to_string(T) + " rows without row picks";
@@ -32,6 +33,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 }
 
 bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) {
+    settle();   // lab: LAB_PIPE
     const int T = r.n_tokens;
     if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
         err = "a batch window of " + std::to_string(T) + " rows without row picks";
@@ -47,6 +49,7 @@ bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& e
 }
 
 bool Session::batch_reserve_stage1(const model::DecodeRequest& r, std::string& err) {
+    settle();   // lab: LAB_PIPE
     core::OnDevice on1(cs_[(size_t) head_].dev);
     if (r.pos == 0) op_[(size_t) head_]->reset();
     if (!prepare_draw(r, err)) return false;
@@ -82,9 +85,32 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     return true;
 }
 
+void Session::batch_care(const model::BatchView& v) {
+    if (wait_start().empty() && care_ids().empty() && look_limit() <= 0.0f) return;
+    static const float usual = [] { const char* e = std::getenv("LAB_WAIT"); return e != nullptr ? (float) std::atof(e) : 1.0f; }();
+    static const float slow = [] { const char* e = std::getenv("LAB_LOOK_WAIT"); return e != nullptr ? std::max(1e-6f, (float) std::atof(e)) : wait_start().empty() ? usual : wait_start()[0].first; }();
+    uint32_t rows = 0;
+    for (int i = 0; i < v.n; ++i) {
+        Session* s = static_cast<Session*>(v.ss[i]);
+        const model::DecodeRequest& r = v.reqs[i];
+        const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        if (s->reply_from_ < 0 || r.pos < s->reply_from_) s->reply_from_ = r.pos;
+        const bool begins = !wait_start().empty() && r.pos - s->reply_from_ < wait_start()[0].second;
+        const uint32_t care = begins || (r.most_accepted == nullptr && r.n_tokens > 1) ? (sg.rows >= 32 ? ~0u : (1u << sg.rows) - 1u) : care_ids().empty() ? 0u : s->careful_tokens(r.tokens, r.n_tokens, r.pos);
+        if (sg.row0 < 32) rows |= care << sg.row0;
+    }
+    const int was = card_;
+    for (int c = 0; c < nc_; ++c) {
+        set_card(c);
+        if (lossy_) lossy_->set_row_waits(nullptr), lossy_->set_care(rows, usual, std::min(slow, usual));
+    }
+    set_card(was);
+}
+
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     err_.clear();
     LossyWindow lossy(*this);
+    batch_care(v);
     if (batch_layers(v)) return true;
     err = err_.empty() ? "deepseek41: the batch window failed" : err_;
     return false;
@@ -93,6 +119,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) {
     err_.clear();
     LossyWindow lossy(*this, 0, 1);
+    batch_care(v);
     if (batch_layers_stage0(v)) return true;
     err = err_.empty() ? "deepseek41: stage 0 failed" : err_;
     return false;
@@ -101,6 +128,7 @@ bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) 
 bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) {
     err_.clear();
     LossyWindow lossy(*this, head_, head_ + 1);
+    batch_care(v);
     if (batch_layers_stage1(v)) return true;
     err = err_.empty() ? "deepseek41: stage 1 failed" : err_;
     return false;
@@ -218,6 +246,13 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
     return true;
 }
 
+// lab: the window's conversations for DsModel::mirrored
+std::vector<Session::Crossing> Session::crossing(const model::BatchView& v) {
+    std::vector<Crossing> of;
+    for (int i = 0; i < v.n; ++i) of.push_back({static_cast<Session*>(v.ss[i]), v.reqs[i].pos, v.w.segs[(size_t) i].rows});
+    return of;
+}
+
 // Runs layers [il_lo, il_hi) of a batch window on the card that owns them. When `allow_cross_stage` is true
 // (serial batch_layers), handles the mid-cut hand-off and cross-card drafter staging inline; when false
 // (2-stage split pipeline), stage 0 and stage 1 run on separate threads without touching the other card.
@@ -240,22 +275,22 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     ra.k = g_.n_used;
     ra.weight_scale = g_.weight_scale;
     std::string err;
-    if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
+    ops_->set_ghost(nullptr);   // lab: a lone window's look ahead would replay that window's rows
+    // lab: LAB_PLAN: as in a lone window (step_impl); never what the last window left behind
+    const auto plan_window = [&] {
+        if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
+        ops_->set_far(nullptr);
+        ops_->set_late(false);
+        ops_->set_two_windows(!allow_cross_stage);
+        const bool plan = core::ExpertTier::lab_plan() && R * g_.n_used <= CardPlan::kMax && lossy_ && lossy_->card_addrs(0) != nullptr && !lossy_->waits_for_reads();
+        ops_->set_plan(plan ? ids_ : nullptr);
+        if (lossy_) lossy_->set_published(plan);
+    };
+    plan_window();
     const int32_t* wpos[2] = {nullptr, nullptr};
-    for (int il = il_lo; il < il_hi; ++il) {
+    // A layer's head: the last layer's expansion, the Engram, the drafter's taps, the attention, the routing and the shared expert.
+    const auto head = [&](int il) -> bool {
         const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
-        if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
-            hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
-            ops_->adapt_window(xcut_ - 1, At::Stream, x_, x_, R, st);
-            if (!hand_off_rows(R)) return false;
-            if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
-            set_card(head_);
-            st = stream_;
-            if (lossy_) lossy_->publish_held(stream_);
-            if (drafter_ && drafter_card_ == head_)
-                for (int i = 0; i < v.n; ++i)
-                    if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
-        }
         const size_t card = m_.card_of(il);   // the follower sessions' rows on the card that runs this layer
         if (expand) {
             hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
@@ -275,6 +310,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                     return fail("layer " + std::to_string(il) + " has no Engram tensors");
                 engram_apply(s->ekv_on(k, (int) card), (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n, st);
             }
+            if (!allow_cross_stage) core::LabQueueReads::quiet(2, false);   // lab: they are here
         }
         if (drafter_) {
             // the batch's first taps on this card's rows wait for the last staging to have read them, and for the
@@ -337,14 +373,42 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             ra.held = lossy_->held_tabs(il - m_.tier_lo(card_));   // its tier knows its layers from 0
             ra.prior = lossy_->route_prior();
         }
-        router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
+        route_rows(*m_.tensor(il, "ffn_gate_inp.weight"), normed_, wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
         if (lossy_ && lossy_->route_tail_skip() > 0)
             kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
-                                     lossy_->route_counts(), st);
+                                     lossy_->route_counts(), st, lossy_->learning() && ra.prior == 0.0f ? ops_->wants_out() : nullptr);   // lab: what the loader reads, as in a lone window
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
         ops_->stage_ids(R, ids_, st);
+        if (const uint16_t* gate = m_.early_gate(il); gate != nullptr && ops_->early_out(il) != nullptr && core::ExpertTier::lab_warm() == 0) {   // lab
+            router_logits_bf16(normed_, gate, R, ra, rlogits_, st);
+            copy_words(rlogits_, ops_->early_out(il), R * g_.n_expert, st);
+        }
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
-        if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
+        return ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_);
+    };
+    // lab: may layer il's head stand behind the sum of the layer before it, before the host joins the processor's share? As Session::head_follows; and only once a whole window has
+    // run on this card without it: a kernel's first launch may wait for the card, which would wait for the word that the host has yet to raise.
+    static bool ran[2] = {};
+    static const bool lab_follow = [] { const char* e = std::getenv("LAB_NEXT_HEAD"); return e == nullptr || e[0] != '0'; }();
+    const auto follows = [&](int il) { return lab_follow && ran[card_] && il < il_hi && !(split_ && il == xcut_) && !engram_at(il); };
+    bool went = false;
+    for (int il = il_lo; il < il_hi; ++il) {
+        if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
+            hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
+            ops_->adapt_window(xcut_ - 1, At::Stream, x_, x_, R, st);
+            if (!hand_off_rows(R, crossing(v))) return false;
+            if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
+            set_card(head_);
+            ops_->set_ghost(nullptr);
+            st = stream_;
+            plan_window();
+            if (drafter_ && drafter_card_ == head_)
+                for (int i = 0; i < v.n; ++i)
+                    if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
+        }
+        const size_t card = m_.card_of(il);
+        if (!went && !head(il)) return false;
+        went = false;
         if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
         if (drafter_ && il == feat_last_) {
             // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
@@ -366,7 +430,16 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 if (!se.empty()) return fail(se);
             }
         }
-        if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
+        struct Next {
+            const decltype(head)* go;
+            int il;
+            bool* went;
+        } next{&head, il + 1, &went};
+        if (follows(il + 1)) ops_->set_next_head([](void* c) { auto* h = static_cast<Next*>(c); return *h->went = (*h->go)(h->il); }, &next);
+        const bool ok = ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_);
+        ops_->set_next_head(nullptr, nullptr);
+        if (!ok) return false;
+        if (il + 1 == il_hi || (split_ && il + 1 == xcut_)) ran[card_] = true;
     }
     return true;
 }
@@ -422,7 +495,7 @@ bool Session::batch_layers_stage0(const model::BatchView& v) {
     if (!batch_layers_range(v, 0, xcut_, /*allow_cross_stage=*/false)) return false;
     hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
     ops_->adapt_window(xcut_ - 1, At::Stream, x_, x_, R, stream_);
-    if (!hand_off_out(R)) return false;
+    if (!hand_off_out(R, crossing(v))) return false;
     op_[0]->end_window();
     return true;
 }
@@ -432,7 +505,7 @@ bool Session::batch_layers_stage1(const model::BatchView& v) {
     const size_t n = (size_t) g_.n_embd;
     const int R = v.w.rows;
     set_card(head_);
-    if (!hand_off_in(R)) return false;
+    if (!hand_off_in(R, crossing(v))) return false;
     if (!batch_layers_range(v, xcut_, g_.n_layers, /*allow_cross_stage=*/false)) return false;
     void* st = stream_;
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);

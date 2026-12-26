@@ -20,16 +20,50 @@ struct ResidentTabs {
     static constexpr int kMax = 4;
     const int32_t* t[kMax] = {};
     int n = 0;
+    float ram = 1.f;   ///< lab: the part of --route-prior an expert held in RAM (table value 1) gains; one on a card (0) gains all of it
+    float wait = 0.f;  ///< lab: above 0, the tail is what carries less than this part of its token's weight, whatever its rank (1: all of it)
+    float wait_ram = 0.f;   ///< lab: the same for an expert held in RAM (table value 1): below it the CPU does not compute it either
+    int ram_most = 0;         ///< lab: above 0, a layer's processor computes at most so many experts of a window for certain, the heaviest ones (the sum of the cubes of their parts of the rows' weights)
+    float ram_under = 0.f;    ///< lab: ... a further one is left out in the rows where it carries less than this part
+    float card_under = 0.f;   ///< lab: an expert on a card is left out where every row that chose it gives it less than this part of its weight (not in rows with care, nor while
+                              ///< the limit for missing ones is a low one: a reply's start)
+    float care_ram = 0.f;    ///< lab: `wait_ram` for the rows with care (live[2])
+    float wait_draft = 0.f; ///< lab: above 0, the drafts' rows (all but a window's first) wait for a missing expert only from this part on
+    /// lab: where not null, on the card: [0] the part a missing expert is waited for from (instead of `wait`), [1] the same for the window's rows
+    /// whose bit is set in [2] (LAB_LOOK, LAB_WAIT_START). Read by every launch, so that a replayed graph sees this window's values.
+    const int32_t* live = nullptr;   ///< [3]: 1: the quick rules for experts in RAM (ram_most) hold in this window, 0: `ram_calm` alone (LAB_AUTO)
+    float heavy = 0.f;     ///< lab: LAB_SEE_LEARN: above 0, `wants` also tells which entries carry at least this part of their token's weight (kWantHeavy, kWantHeavyHere)
+    bool by_row = false;   ///< lab: LAB_ROW_WAIT: live[4 + r] (a float) times the limit for missing experts in row r of the window
+    float ram_calm = -1.f;   ///< lab: LAB_AUTO: `wait_ram` of a window without the quick rules (below 0: there is no such choice)
+    float quick_wait = 0.f;  ///< lab: LAB_AUTO: `wait` of the quick rules: what they would leave out is counted in every window (counts[7]), whichever hold
+    /// lab: 0 on a card, 1 in RAM, 2 nowhere
+    ROUTE_LOSSY_HD int where(int32_t e) const {
+        int v = 2;
+        for (int q = 0; q < n; ++q) {
+            if (t[q][e] == 0) return 0;
+            if (t[q][e] > 0) v = 1;
+        }
+        return v;
+    }
     void add(const int32_t* tab) { if (tab != nullptr && n < kMax) t[n++] = tab; }
     ROUTE_LOSSY_HD bool held(int32_t e) const {
         bool in = false;
         for (int q = 0; q < n; ++q) in |= t[q][e] >= 0;
         return in;
     }
+    ROUTE_LOSSY_HD float share(int32_t e) const {
+        if (ram == 1.f) return 1.f;
+        bool card = false;
+        for (int q = 0; q < n; ++q) card |= t[q][e] == 0;
+        return card ? 1.f : ram;
+    }
 };
 
+/// lab: what `wants` says of a heavy entry (ResidentTabs::heavy): an expert that is not on a card, with this bit; one that is, this value.
+constexpr int32_t kWantHeavy = 1 << 24, kWantHeavyHere = -2;
+
 /// The most window entries (tokens x k) one route_tail_skip call takes.
-constexpr int kRouteTailSkipMax = 128;
+constexpr int kRouteTailSkipMax = 512;
 
 /// The rank (0-based) of entry i by router weight among its token's k entries: the heavier first, a tie to the lower slot.
 ROUTE_LOSSY_HD inline int route_weight_rank(const float* w, int i, int k) {
@@ -56,7 +90,15 @@ ROUTE_LOSSY_HD inline bool route_tail_drop(const int32_t* ids, const uint8_t* ta
 /// router weight in its token (0-based, of k) gets id -1 and weight 0; the other weights are kept. n_entries <= 128;
 /// rank outside 1..k-1 leaves the window as it is.
 /// counts (device, optional): [0] entries, [1] entries no GPU holds, [2] entries dropped (added to).
+/// lab: wants (mapped host memory, optional): the entries as they were, an expert on a card as -1: what route_wants finds when no prior
+/// changed the choice.
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
-                     unsigned long long* counts, void* stream);
+                     unsigned long long* counts, void* stream, int32_t* wants = nullptr);
+
+/// lab: the experts the plain router would choose (no prior) and that no card holds, by rank: out[t * k + rank] is the expert or -1.
+/// Written straight to mapped host memory, before the ids of the same rows. SqrtSoftplus gate.
+/// `only_ram`: only those that RAM holds (table value 1); the others as -1.
+void route_wants(const float* logits, const float* bias, const ResidentTabs& held, int n_tokens, int n_expert, int k, int32_t* out,
+                 void* stream, bool only_ram = false);
 
 }  // namespace basalt::kernels

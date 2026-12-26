@@ -268,6 +268,7 @@ public:
     void relax_note_forced(int) {}
     int accept_drafts(int T);
     int tree_acc_ = -1;
+    int most_acc_ = -1;   // lab: DecodeRequest::most_accepted
     bool grammar_mutated_ = false;
     bool resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e);
     bool copy_logits(int row, float* out) { return rt_.session().copy_logits(row, out).ok(); }
@@ -289,9 +290,9 @@ public:
         hybrid_drafts_ = false;
         drafter_before_ = drafter_after_;
         drafter_after_ = false;
-        if (max_window() < 2 || ppl != nullptr) return true;
+        if (max_window() < 2 || (ppl != nullptr && req_ppl_force == 0)) return true;   // lab: a fixed text is drafted on as well (ppl_force)
         if (!will_draft && !(seed_slot && rt_.session().draft_on_admission())) return true;
-        if (!rt_.policy->draft_next()) return true;   // drafting does not pay now: a plain round
+        if (!rt_.policy->draft_next() && rt_.session().piped_rows() == 0) return true;   // drafting does not pay now: a plain round (lab: LAB_PIPE needs each token's guess)
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         // (the token test is the window's own room up to the drafter's fill cap: a lookup proposal never holds more
         // than max_window() - 1 tokens, so a window of 8 skips on the 7 it can carry; above that the cap decides)
