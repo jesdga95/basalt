@@ -42,12 +42,11 @@ __global__ void __launch_bounds__(kRefThreads, 1) q8_prep_uncertain_kernel(const
     uint16_t* unc = query_unc_idx(scratch, qi);
 
     const int active_iters = (cand_cnt + kRefThreads - 1) / kRefThreads;
-    uint32_t kL[kCandPerThread];
-    uint32_t kU[kCandPerThread];
+    uint32_t keys[kCandPerThread];
     uint32_t vmask = 0u;
     int tail_j = -1;
 
-    // Load cblk/cL/cU once coalesced into registers; zero global re-reads across all 8 radix passes.
+    // Pass A: load cblk + cL once coalesced into registers; zero global re-reads across all 4 lk_key passes.
 #pragma unroll
     for (int j = 0; j < kCandPerThread; ++j) {
         if (j >= active_iters) break;
@@ -56,23 +55,29 @@ __global__ void __launch_bounds__(kRefThreads, 1) q8_prep_uncertain_kernel(const
             const int b = cblk[i];
             const int w = (b < 0) ? 0 : (b < n_bid ? R : w_tail);
             if (w > 0) {
-                kL[j] = order_key(cL[i]);
-                kU[j] = order_key(cU[i]);
+                keys[j] = order_key(cL[i]);
                 vmask |= (1u << j);
                 if (b == n_bid) tail_j = j;
             } else {
-                kL[j] = 0u;
-                kU[j] = 0u;
+                keys[j] = 0u;
             }
         } else {
-            kL[j] = 0u;
-            kU[j] = 0u;
+            keys[j] = 0u;
         }
     }
 
-    const uint32_t lk_key = cta_radix_select_reg<kCandPerThread, false>(kL, vmask, active_iters, tail_j, w_tail, width,
+    const uint32_t lk_key = cta_radix_select_reg<kCandPerThread, false>(keys, vmask, active_iters, tail_j, w_tail, width,
                                                                         hist, s_digit, s_above);
-    const uint32_t uk_key = cta_radix_select_reg<kCandPerThread, false>(kU, vmask, active_iters, tail_j, w_tail, width,
+
+    // Pass B: reuse the same 16 register slots for cU (1 coalesced L2 read; keeps <= 64 regs/thread, STACK:0).
+#pragma unroll
+    for (int j = 0; j < kCandPerThread; ++j) {
+        if (j >= active_iters) break;
+        const int i = j * kRefThreads + t;
+        keys[j] = (((vmask >> j) & 1u) != 0u) ? order_key(cU[i]) : 0u;
+    }
+
+    const uint32_t uk_key = cta_radix_select_reg<kCandPerThread, false>(keys, vmask, active_iters, tail_j, w_tail, width,
                                                                         hist, s_digit, s_above);
 
     if (t == 0) s_unc_cnt = 0;
@@ -82,8 +87,8 @@ __global__ void __launch_bounds__(kRefThreads, 1) q8_prep_uncertain_kernel(const
         if (j >= active_iters) break;
         const int i = j * kRefThreads + t;
         const bool valid = ((vmask >> j) & 1u) != 0u;
-        const bool elim = valid && (kU[j] < lk_key);
-        const bool is_unc = valid && !elim && (kL[j] <= uk_key);
+        const bool elim = valid && (keys[j] < lk_key);
+        const bool is_unc = valid && !elim && (order_key(cL[i]) <= uk_key);
         if (elim) cblk[i] = -1;
         const unsigned umask = __ballot_sync(0xffffffffu, is_unc);
         if (umask != 0u) {
@@ -210,6 +215,7 @@ __device__ void emit_topk_query_cta(int qi, const float* pooled, int64_t ps, con
     const QueryMeta* meta = query_meta(scratch, qi);
     const int mode = meta->mode;
     const int w_tail = n_kv - n_bid * R;
+    uint32_t kL[kCandPerThread];
 
     if (mode == 1 && !meta->need_fallback) {
         const int cand_cnt = meta->cand_cnt;
@@ -217,7 +223,6 @@ __device__ void emit_topk_query_cta(int qi, const float* pooled, int64_t ps, con
         const float* cL = query_cand_L(scratch, qi);
 
         const int active_iters = (cand_cnt + kRefThreads - 1) / kRefThreads;
-        uint32_t kL[kCandPerThread];
         uint32_t vmask = 0u;
         int tail_j = -1;
 #pragma unroll
@@ -349,7 +354,7 @@ __device__ void emit_topk_query_cta(int qi, const float* pooled, int64_t ps, con
 
     // Both mode == 0 (populated by q8_scan) and need_fallback == 1 (populated in parallel by q8_rescore) land here.
     cta_block_topk_from_scores_1024(scores + (size_t) qi * max_blocks, n_kv, n_bid, (int) max_blocks, width, out,
-                                    sm.hist, s_warp, s_digit, s_above);
+                                    kL, sm.hist, s_warp, s_digit, s_above);
 }
 
 __global__ void __launch_bounds__(kRefThreads, 1) q8_emit_topk_solo_kernel(

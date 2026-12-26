@@ -278,15 +278,15 @@ __device__ __forceinline__ uint32_t cta_bitonic_sort_1024(uint32_t* buf0, uint32
 
     for (int size = 2; size <= 32 && size <= n_pow2; size <<= 1) warp_bitonic(size, size >> 1);
 
-    uint32_t* bufs[2] = {buf0, buf1};
     int cur = 0;
     for (int size = 64; size <= n_pow2; size <<= 1) {
         const bool asc = ((t & size) == 0);
         for (int stride = size >> 1; stride >= 32; stride >>= 1) {
-            if (act) bufs[cur][t] = v;
+            uint32_t* cur_buf = (cur == 0) ? buf0 : buf1;
+            if (act) cur_buf[t] = v;
             __syncthreads();
             if (act) {
-                const uint32_t p = bufs[cur][t ^ stride];
+                const uint32_t p = cur_buf[t ^ stride];
                 const bool keep_min = (asc == ((t & stride) == 0));
                 v = keep_min ? (v < p ? v : p) : (v > p ? v : p);
             }
@@ -300,7 +300,8 @@ __device__ __forceinline__ uint32_t cta_bitonic_sort_1024(uint32_t* buf0, uint32
 // Exact 1024-thread block_topk over `scores[0..min(n_bid, max_blocks - 1)]` (short context & fallback).
 // Uses per-warp histograms (zero SMEM atomics) and caches keys in registers when nb <= 16384 (<= 64K cells).
 __device__ void cta_block_topk_from_scores_1024(const float* sc, int n_kv, int n_bid, int max_blocks, int width,
-                                                int32_t* out, int (&hist)[kRefWarps][256], int* s_warp,
+                                                int32_t* out, uint32_t (&keys)[kCandPerThread],
+                                                int (&hist)[kRefWarps][256], int* s_warp,
                                                 int& s_digit, int& s_above) {
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int nb = (n_bid < max_blocks) ? (n_bid + 1) : max_blocks;
@@ -313,7 +314,6 @@ __device__ void cta_block_topk_from_scores_1024(const float* sc, int n_kv, int n
         const int per = (nb + kRefThreads - 1) / kRefThreads;
         const int b0 = t * per;
         const int b1 = (b0 + per < nb) ? (b0 + per) : nb;
-        uint32_t keys[kCandPerThread];
         uint32_t vmask = 0u;
         int tail_j = -1;
 #pragma unroll
