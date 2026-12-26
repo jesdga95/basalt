@@ -211,6 +211,17 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             return;
         }
     }
+    // Resolve the exact trip count for the fixed-size experts'
+    // original per-lane row dot. Never reinterpret a weight format.
+    if constexpr (TG == 40 || TG == 12) {
+        if (!g_old_kernels && !g_grouped_v1 && !g_gu_stage && L.n_embd == 1536 && L.n_ff == 1536 &&
+            L.gu_type == TG && L.up_type == TG && L.d_type == TG) {
+            static_assert(1536 % Fmt<TG>::qk == 0);
+            constexpr int kc = 1536 / Fmt<TG>::qk * Fmt<TG>::ipb;
+            native_gu_multi_kernel<TG, false, kc><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
+    }
     if constexpr (TG == 40) {   // NVFP4 n_embd 2048 (32 blocks * 4 calls = 128): the unrolled row
         if (!g_old_kernels && L.n_embd == 2048) {
             if (rows2 && L.n_ff % 2 == 0) {
@@ -278,6 +289,16 @@ template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                  float* out, bool dep = false, bool mxfp4_cpasync = false) {
+    if constexpr (TD == 40 || TD == 12) {
+        if (!g_old_kernels && !g_grouped_v1 && !down_sub8<TD>(L) && L.n_embd == 1536 && L.n_ff == 1536 &&
+            L.gu_type == TD && L.up_type == TD && L.d_type == TD) {
+            static_assert(1536 % Fmt<TD>::qk == 0);
+            constexpr int kc = 1536 / Fmt<TD>::qk * Fmt<TD>::ipb;
+            if (dep) launch_dependent(native_down_multi_kernel<TD, true, kc>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else native_down_multi_kernel<TD, false, kc><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            return;
+        }
+    }
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
