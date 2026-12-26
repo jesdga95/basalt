@@ -21,7 +21,8 @@ namespace basalt::models::mistral5::tp_ex_sparse {
 // same col-major bytes with zero GPU unpermuting anywhere.
 inline bool enable_sparse_down(int NL, int NE, int width, int n_ff_exp, const std::vector<uint64_t>& blob_bytes,
                                std::vector<core::RamAllocation>& ram, std::vector<kernels::cpu::NativeFmt>& fmt,
-                               size_t& down_off_out, size_t& down_bytes_out) {
+                               size_t& down_off_out, size_t& down_bytes_out,
+                               const std::vector<int64_t>* ram_counts = nullptr) {
     if (!(kernels::cpu::cpu_avx512_ok() || kernels::cpu::cpu_avx2_ok()) || !kernels::cpu::mxfp4_sparse_down_fits(width, n_ff_exp))
         return false;
     const size_t db = (size_t) width * (size_t) (n_ff_exp / 32) * 17;   // one MXFP4 W_down [width][n_ff_exp]
@@ -38,9 +39,11 @@ inline bool enable_sparse_down(int NL, int NE, int width, int n_ff_exp, const st
             for (;;) {
                 const int l = next_l.fetch_add(1, std::memory_order_relaxed);
                 if (l >= NL) break;
+                const int64_t cnt = ram_counts ? (*ram_counts)[(size_t) l] : NE;
                 uint8_t* base = ram[(size_t) l].data();
+                if (cnt <= 0 || !base) continue;
                 const uint64_t bb = blob_bytes[(size_t) l];
-                for (int e = 0; e < NE; ++e)
+                for (int64_t e = 0; e < cnt; ++e)
                     kernels::cpu::mxfp4_permute_down_colmajor(base + (size_t) e * bb + up_b, width, n_ff_exp);
             }
         });

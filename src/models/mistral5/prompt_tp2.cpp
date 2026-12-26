@@ -155,21 +155,16 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     };
 
     // Exact disjoint 50/50 staging count per rank: resident experts stay on their GPU, CPU experts balance to 256/256.
-    auto most_off_pair = [&](int& m0, int& m1) {
-        m0 = m1 = 0;
+    std::vector<int> c0_l((size_t) NL, 0), c1_l((size_t) NL, 0);
+    auto scan_res = [&] {
         for (int l = 0; l < NL; ++l) {
-            int c0 = 0, c1 = 0, st0 = 0, st1 = 0;
+            int c0 = 0, c1 = 0;
             for (int e = 0; e < NE; ++e) {
                 if (ex->resident_dev(0, l, e)) ++c0;
                 else if (ex->resident_dev(1, l, e)) ++c1;
             }
-            for (int e = 0; e < NE; ++e) {
-                if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e)) continue;
-                if (c0 <= c1) { ++c0; ++st0; }
-                else          { ++c1; ++st1; }
-            }
-            m0 = std::max(m0, st0);
-            m1 = std::max(m1, st1);
+            c0_l[(size_t) l] = c0;
+            c1_l[(size_t) l] = c1;
         }
     };
 
@@ -195,7 +190,8 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     uint64_t extra_need = target_extra_bytes(rows_, want_p);
     uint64_t own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
     int most0 = 0, most1 = 0;
-    most_off_pair(most0, most1);
+    scan_res();
+    most_cold_after(c0_l, c1_l, NE, 0, 0, most0, most1);
     bool did_lend = false;
     for (int round = 0;; ++round) {
         const uint64_t need0 = own + 2 * (uint64_t) most0 * slot;
@@ -211,7 +207,11 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         const uint64_t avail0 = free0 > floor ? free0 - floor : 0;
         const uint64_t avail1 = free1 > floor ? free1 - floor : 0;
         if (avail0 >= need0 && avail1 >= need1) break;
-        const bool lent = round < 8 && ex->lend(need0, need1, worker, /*allow_mtp=*/true);
+        uint64_t est0 = need0, est1 = need1;
+        predict_lend_needs(c0_l, c1_l, NE, slot, own, need0, need1, avail0, avail1,
+                           ex->mtp_mapped_bytes(0), ex->mtp_mapped_bytes(1), est0, est1);
+        const bool lent = round < 8 && (ex->lend(est0, est1, worker, /*allow_mtp=*/true) ||
+                                        ((est0 > need0 || est1 > need1) && ex->lend(need0, need1, worker, /*allow_mtp=*/true)));
         if (lent) did_lend = true;
         if (!lent && want_p > 1) {
             --want_p;
@@ -230,7 +230,8 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
             continue;
         }
         if (!lent) return fallback();
-        most_off_pair(most0, most1);
+        scan_res();
+        most_cold_after(c0_l, c1_l, NE, 0, 0, most0, most1);
     }
 
     // Unified pass_cap across BOTH GPUs from minimum spare VRAM above single-pass working set.

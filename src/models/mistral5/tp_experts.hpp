@@ -152,6 +152,7 @@ public:
     bool off_card() const;
     bool frozen() const;
     uint64_t free_floor() const;
+    uint64_t mtp_mapped_bytes(int rank) const;
     bool failed(std::string& err) const;
     int64_t gpu_slots(int rank = -1) const;   ///< -1: combined R0+R1; 0: R0; 1: R1
     uint64_t gpu_bytes(int rank = -1) const;

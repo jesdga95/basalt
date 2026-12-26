@@ -12,6 +12,32 @@ struct TpSlotSplit {
     int64_t short_of[2] = {-1, -1};
 };
 
+// Free VRAM staging slots reserved at the head of cache[r] per card for deferred-publication async promotions.
+constexpr int kAsyncStageSlots = 8;
+
+inline int64_t tp_async_stage_slots(int64_t avail, int n_moe, int n_expert, bool mtp, int rank, bool dynamic) {
+    if (!dynamic || n_moe <= 0) return 0;
+    const int64_t mtp_est = mtp ? (rank == 0 ? n_expert / 2 : n_expert - n_expert / 2) : 0;
+    const int64_t main_est = avail - mtp_est;
+    return main_est >= (int64_t) n_moe + 2 * kAsyncStageSlots ? kAsyncStageSlots : 0;
+}
+
+// Reserves head staging slots from `avail[2]` before slot planning when dynamic promotions are enabled.
+// Falls back to zero staging slots if an explicit `--expert-cache` count requires the unreserved total.
+inline void tp_reserve_stage_slots(const int64_t avail[2], int n_moe, int n_expert, bool mtp, bool dynamic,
+                                   int expert_cache, int64_t plan_avail[2], int64_t stage_out[2]) {
+    for (int r = 0; r < 2; ++r) {
+        stage_out[r] = tp_async_stage_slots(avail[r], n_moe, n_expert, mtp, r, dynamic);
+        plan_avail[r] = avail[r] - stage_out[r];
+    }
+    if (expert_cache > 0 && plan_avail[0] + plan_avail[1] < expert_cache) {
+        for (int r = 0; r < 2; ++r) {
+            stage_out[r] = 0;
+            plan_avail[r] = avail[r];
+        }
+    }
+}
+
 // An explicit count covers both cards and all active layers. Spread each rank's slots in layer
 // order, starting the second rank where the first left off so their remainders never stack.
 inline bool tp_exact_slots(TpSlotSplit& sp, const int64_t avail[2], int main, int experts, bool mtp, int count,
@@ -42,7 +68,7 @@ inline bool tp_exact_slots(TpSlotSplit& sp, const int64_t avail[2], int main, in
 }
 
 inline bool tp_ram_fits(uint64_t bytes, uint64_t budget, uint64_t available, uint64_t pending,
-                        uint64_t reserve, std::string& err) {
+                        uint64_t reserve, std::string& err, bool homes = false) {
     if (budget && bytes > budget) {
         err = "tensor mode needs " + std::to_string(bytes >> 20) + " MiB of expert RAM, above --resident-budget-gib";
         return false;
@@ -51,10 +77,194 @@ inline bool tp_ram_fits(uint64_t bytes, uint64_t budget, uint64_t available, uin
     const uint64_t remaining = available > pending ? available - pending : 0;
     const uint64_t tracking = core::pin_tracking_bytes(pending);
     if (remaining <= tracking || bytes > core::ram_tier_room(remaining - tracking, core::plan_reserve(reserve), true)) {
-        err = "tensor mode cannot pin the full expert store above the RAM reserve";
+        err = homes ? "tensor mode cannot pin the off-card expert store (" + std::to_string(bytes >> 20) +
+                          " MiB) above the RAM reserve"
+                    : "tensor mode cannot pin the full expert store above the RAM reserve";
         return false;
     }
     return true;
+}
+
+TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int top_k, bool mtp, int fixed,
+                           const std::vector<float>& weights);
+
+// Shared slot planning helper used by both dry-run memory planning and TpExpertStore::open().
+inline bool tp_plan_split(TpSlotSplit& sp, const int64_t avail[2], int n_moe, int n_expert, int top_k, bool mtp,
+                          int expert_cache, int diag_tier_vram, const std::vector<float>& weights,
+                          uint64_t free_bytes, int vram_reserve_mib, std::string& err, int64_t short_out[2] = nullptr) {
+    if (short_out) short_out[0] = short_out[1] = -1;
+    if (expert_cache > 0)
+        return tp_exact_slots(sp, avail, n_moe, n_expert, mtp, expert_cache, diag_tier_vram, free_bytes,
+                              vram_reserve_mib, err);
+    sp = tp_split_slots(avail, n_moe, n_expert, top_k, mtp, diag_tier_vram, weights);
+    if (short_out) short_out[0] = sp.short_of[0], short_out[1] = sp.short_of[1];
+    return true;
+}
+
+// Per-layer pinned RAM slot counts and total padded bytes in homes mode: only off-card experts live in RAM, plus two
+// swap spares (one per card so promotions never race across cards) when a layer has experts both on-card and in RAM
+// and dynamic promotions are enabled.
+template <class LayerVec, class PadFn>
+inline uint64_t tp_homes_ram_bytes(const LayerVec& layers, int n_expert, const TpSlotSplit& sp, bool dynamic,
+                                   PadFn&& pad_fn,
+                                   std::vector<int64_t>* ram_used_out = nullptr,
+                                   std::vector<int64_t>* ram_cap_out = nullptr,
+                                   std::vector<uint8_t>* has_spare_out = nullptr) {
+    const size_t nl = layers.size();
+    const size_t n_moe = sp.counts[0].size();
+    if (ram_used_out) ram_used_out->assign(nl, 0);
+    if (ram_cap_out) ram_cap_out->assign(nl, 0);
+    if (has_spare_out) has_spare_out->assign(nl, 0);
+    uint64_t total = 0;
+    for (size_t l = 0; l < nl; ++l) {
+        const int64_t on_card = l < n_moe ? (sp.counts[0][l] + sp.counts[1][l]) : (sp.mtp_n[0] + sp.mtp_n[1]);
+        const int64_t off_card = std::max<int64_t>(0, (int64_t) n_expert - on_card);
+        const bool spare = dynamic && off_card > 0 && on_card > 0;
+        const int64_t cap = off_card + (spare ? 2 : 0);
+        if (ram_used_out) (*ram_used_out)[l] = off_card;
+        if (ram_cap_out) (*ram_cap_out)[l] = cap;
+        if (has_spare_out) (*has_spare_out)[l] = spare ? 1 : 0;
+        if (cap > 0) total += pad_fn(layers[l].blob_bytes * (uint64_t) cap);
+    }
+    return total;
+}
+
+// Rounded allocation size for a LentStore chunk matching RamAllocation's 2 MiB padding and (when `slack` is true for
+// multi-segment chunks >= 256 MiB) 128 MiB VMM segment alignment + 1 segment of reuse headroom.
+inline uint64_t tp_lent_alloc_bytes(uint64_t total, bool slack) {
+    if (total == 0) return 0;
+    constexpr uint64_t kSegAlign = 128ull << 20;
+    constexpr uint64_t kRamPad = 2ull << 20;
+    const uint64_t aligned = (slack && total >= (256ull << 20)) ? ((total + kSegAlign + kSegAlign - 1) & ~(kSegAlign - 1)) : total;
+    return (aligned + kRamPad - 1) / kRamPad * kRamPad;
+}
+
+// Overflow-safe check that `bytes` plus driver pin-tracking overhead fits within `usable_pin`.
+inline bool tp_pin_headroom_fits(uint64_t bytes, uint64_t usable_pin) {
+    if (bytes == 0) return true;
+    const uint64_t track = core::pin_tracking_bytes(bytes);
+    return bytes <= usable_pin && track <= usable_pin - bytes;
+}
+
+struct TpLentRankPlan {
+    bool want_pin = false;
+    bool use_slack = false;
+    bool allow_alloc = false;
+    uint64_t need_pin = 0;       // bytes that will be newly pinned (includes capacity() when re-pinning an idle chunk)
+    uint64_t need_pageable = 0;  // bytes of newly allocated unpinned host RAM
+};
+
+// Plans pinning, slack rounding, and pageable headroom across both ranks together before LentStore::reserve() runs.
+// Reused pinned chunks cost 0 new bytes; reused unpinned chunks cost 0 new RAM bytes and `reuse_unpin_cap[r]` if
+// promoted to pinned (since cudaHostRegister pins the full chunk capacity).
+inline void tp_plan_lent_pair(const uint64_t need[2], const uint64_t reuse_pin_cap[2],
+                              const uint64_t reuse_unpin_cap[2], bool guard_ok, uint64_t usable_pin,
+                              uint64_t usable_pageable, TpLentRankPlan out[2]) {
+    auto add_sat = [](uint64_t a, uint64_t b) { return a > ~uint64_t{0} - b ? ~uint64_t{0} : a + b; };
+    auto pin_need = [&](int r, bool slack) -> uint64_t {
+        if (need[r] == 0 || reuse_pin_cap[r] > 0) return 0;
+        if (reuse_unpin_cap[r] > 0) return reuse_unpin_cap[r];
+        return tp_lent_alloc_bytes(need[r], slack);
+    };
+    auto alloc_need = [&](int r, bool slack) -> uint64_t {
+        if (need[r] == 0 || reuse_pin_cap[r] > 0 || reuse_unpin_cap[r] > 0) return 0;
+        return tp_lent_alloc_bytes(need[r], slack);
+    };
+    auto set_rank = [&](int r, bool pin, bool slack, bool allow) {
+        out[r].want_pin = pin;
+        out[r].use_slack = slack;
+        out[r].allow_alloc = allow;
+        out[r].need_pin = pin ? pin_need(r, slack) : 0;
+        out[r].need_pageable = pin ? 0 : alloc_need(r, slack);
+    };
+    auto pg_fits = [&](uint64_t b) { return b <= usable_pageable; };
+
+    out[0] = out[1] = TpLentRankPlan{};
+    // 1. Both ranks pinned (prefer slack rounding, fall back to exact padded bytes before downgrading to pageable).
+    if (guard_ok) {
+        for (bool slack : {true, false}) {
+            if (tp_pin_headroom_fits(add_sat(pin_need(0, slack), pin_need(1, slack)), usable_pin)) {
+                for (int r = 0; r < 2; ++r)
+                    set_rank(r, need[r] > 0 && (reuse_pin_cap[r] > 0 || pin_need(r, slack) > 0), slack, true);
+                return;
+            }
+        }
+        // 2. Pin one rank (prefer rank 0) when combined pinning does not fit, accounting for both ranks' new OS RAM
+        // against usable_pageable so the pinned rank + pageable rank together never exceed pageable headroom.
+        for (int pr = 0; pr < 2; ++pr) {
+            const int orank = 1 - pr;
+            if (need[pr] == 0 || reuse_pin_cap[pr] > 0) continue;
+            for (bool ps : {true, false}) {
+                if (!tp_pin_headroom_fits(pin_need(pr, ps), usable_pin)) continue;
+                const uint64_t pr_new = add_sat(alloc_need(pr, ps), core::pin_tracking_bytes(pin_need(pr, ps)));
+                const uint64_t oa_s = alloc_need(orank, true), oa_e = alloc_need(orank, false);
+                if (pg_fits(add_sat(pr_new, oa_s))) {
+                    set_rank(pr, true, ps, true);
+                    set_rank(orank, reuse_pin_cap[orank] > 0, true, true);
+                    return;
+                }
+                if (pg_fits(add_sat(pr_new, oa_e))) {
+                    set_rank(pr, true, ps, true);
+                    set_rank(orank, reuse_pin_cap[orank] > 0, false, true);
+                    return;
+                }
+            }
+        }
+    }
+    // 3. Pageable for any rank that cannot pin; keep already-pinned reusable chunks pinned.
+    const bool s_fit = pg_fits(add_sat(alloc_need(0, true), alloc_need(1, true)));
+    const bool e_fit = s_fit || pg_fits(add_sat(alloc_need(0, false), alloc_need(1, false)));
+    for (int r = 0; r < 2; ++r) {
+        const bool keep_pin = need[r] > 0 && reuse_pin_cap[r] > 0;
+        const bool is_reuse = reuse_pin_cap[r] > 0 || reuse_unpin_cap[r] > 0;
+        const bool allow = (need[r] == 0) || is_reuse || e_fit;
+        set_rank(r, keep_pin, s_fit, allow);
+    }
+}
+
+// Updates an exponential moving average of async promotion copy time per item (ms).
+inline double tp_ema_dma_ms(double prev_ms, double elapsed_ms, size_t items) {
+    if (items == 0 || elapsed_ms <= 0.0) return prev_ms;
+    const double per = elapsed_ms / (double) items;
+    return prev_ms > 0.0 ? 0.75 * prev_ms + 0.25 * per : per;
+}
+
+// Selects the destination card for a promotion when both cards have a valid victim.
+// Empty slots win first, then strictly fewer looks; on equal looks, measured copy-drain time breaks asymmetric
+// ties (within a 15% band, older recency stamp and then shorter queue win).
+inline int tp_pick_promo_rank(bool em0, bool em1, uint16_t vl0, uint64_t vt0, size_t q0, double ms0,
+                              uint16_t vl1, uint64_t vt1, size_t q1, double ms1) {
+    if (em0 != em1) return em0 ? 0 : 1;
+    if (vl0 != vl1) return vl0 < vl1 ? 0 : 1;
+    if (ms0 > 0.0 && ms1 > 0.0) {
+        const double e0 = (double) (q0 + 1) * ms0;
+        const double e1 = (double) (q1 + 1) * ms1;
+        if (e0 < e1 * 0.85) return 0;
+        if (e1 < e0 * 0.85) return 1;
+    }
+    if (vt0 != vt1) return vt0 < vt1 ? 0 : 1;
+    return q0 <= q1 ? 0 : 1;
+}
+
+// Saturating use counter for bounded async promotion queues: increments up to `admit_u` and leaves the counter
+// saturated while eligible so a rejected candidate retries on the next miss instead of restarting from 0.
+inline bool tp_note_pending_use(uint16_t& uses, int admit_u) {
+    if ((int) uses < admit_u) ++uses;
+    return (int) uses >= admit_u;
+}
+
+// Clears `uses` only when `promote()` actually enqueued the expert into a promotion batch.
+inline void tp_finish_enqueue(uint16_t& uses, bool enqueued) {
+    if (enqueued) uses = 0;
+}
+
+// Priority ordering for cross-layer promotion candidates: higher looks first, then newer kept-row timestamp (shared
+// across all layers of the same row), then lower (layer, expert) index for deterministic ties.
+inline bool tp_promo_cand_before(uint16_t looks_a, uint64_t stamp_a, int layer_a, int exp_a,
+                                 uint16_t looks_b, uint64_t stamp_b, int layer_b, int exp_b) {
+    if (looks_a != looks_b) return looks_a > looks_b;
+    if (stamp_a != stamp_b) return stamp_a > stamp_b;
+    return layer_a != layer_b ? layer_a < layer_b : exp_a < exp_b;
 }
 
 }  // namespace basalt::models::mistral5
