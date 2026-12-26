@@ -361,9 +361,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     const std::vector<float> os = down(dout_s, q.size()), oi = down(dout_i, q.size());
     const bool eq = std::memcmp(os.data(), oi.data(), q.size() * sizeof(float)) == 0;
     const bool fallback_ok = (k_short == 0x7f7f7f7fu) && (v_short == 0x7f7f7f7fu);
-    // the whole-block fallback loads the cells itself and never stages
-    const bool k_staged = k_used != 0x7f7f7f7fu, v_staged = v_used != 0x7f7f7f7fu;
-    const bool written_ok = BASALT_CUDA_CC >= 90 ? k_staged && v_staged : !k_staged && !v_staged;
+    const bool written_ok = k_used != 0x7f7f7f7fu && v_used != 0x7f7f7f7fu;
     char what[128];
     std::snprintf(what, sizeof what, "prompt staged == inline bitwise + fallback (%s, %s)", label, kind);
     check(eq && fallback_ok && written_ok, what);
