@@ -18,6 +18,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <future>
 
 namespace basalt::models::mistral5 {
 
@@ -355,9 +356,22 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
         err = "non-finite encoder weights";
         return false;
     };
-    if (!stage_matrices(m->host + m->g_merger, m->g_bytes - m->g_merger, m->adapter_scale)) return false;
+    if (!m->pinned_all && !stage_matrices(m->host + m->g_merger, m->g_bytes - m->g_merger, m->adapter_scale)) return false;
     if (m->pinned_all) {
         m->layer_scale.resize(m->layers);
+        // The matrices read so far are converted beside the next layers' reads.
+        std::array<std::future<bool>, 4> converting;
+        auto convert = [&](size_t at, uint8_t* data, uint64_t bytes, float& scale) {
+            std::future<bool>& f = converting[at % converting.size()];
+            if (f.valid() && !f.get()) {
+                err = "non-finite encoder weights";
+                return false;
+            }
+            // Permit deferred execution when no worker thread is available.
+            f = std::async([data, bytes, &scale] { return stage_vision_weights((uint16_t*) data, bytes / 2, scale); });
+            return true;
+        };
+        if (!convert(0, m->host + m->g_merger, m->g_bytes - m->g_merger, m->adapter_scale)) return false;
         for (int l = 0; l < m->layers; ++l) {
             uint8_t* base = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
             const std::string b = "v.blk." + std::to_string(l) + ".";
@@ -367,9 +381,14 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
                 !read(b + "ffn_down", kTypeBF16, (uint64_t) W * F * 2, base + ls.down) ||
                 !read(b + "attn_norm", kTypeF32, (uint64_t) W * 4, base + ls.attn_norm) ||
                 !read(b + "ffn_norm", kTypeF32, (uint64_t) W * 4, base + ls.ffn_norm) ||
-                !stage_matrices(base, ls.attn_norm, m->layer_scale[l]))
+                !convert((size_t) l + 1, base, ls.attn_norm, m->layer_scale[l]))
                 return false;
         }
+        for (std::future<bool>& f : converting)
+            if (f.valid() && !f.get()) {
+                err = "non-finite encoder weights";
+                return false;
+            }
     } else {
         m->layer_off.resize((size_t) m->layers);
         auto locate = [&](const std::string& name, int type, uint64_t bytes, uint64_t& off) {
