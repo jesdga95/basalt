@@ -75,7 +75,7 @@ ElasticArray::~ElasticArray() {
 std::shared_ptr<ElasticArray::Page> ElasticArray::alloc_page(KvReservoir* reservoir, uint64_t bytes, bool* oom) {
     if (oom) *oom = false;
     auto page = std::make_shared<Page>(0, reservoir, device_);
-    page->handle = reservoir ? reservoir->take(oom) : vmm::create(bytes, oom);
+    page->handle = reservoir ? reservoir->take(oom) : host_vmm_ ? vmm::create_host(bytes, oom) : vmm::create(bytes, oom);
     if (!page->handle) return nullptr;
     return page;
 }
@@ -95,11 +95,10 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
         (void) cudaGetLastError();
         dev = -1;
     }
-    const bool use_host = host_vmm && vmm::host_granularity() > 0;
-    if (use_host || vmm::supported()) {
+    const uint64_t g = host_vmm ? vmm::host_granularity() : vmm::supported() ? vmm::granularity() : 0;
+    if (g > 0) {
         constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
-        const uint64_t g = use_host ? vmm::host_granularity() : vmm::granularity();
-        if (g > 0 && bytes <= kMax - (g - 1)) {
+        if (bytes <= kMax - (g - 1)) {
             const uint64_t mult = step_granules > 0 ? (uint64_t) step_granules : 1;
             const uint64_t step = g <= kMax / mult ? g * mult : g;
             const uint64_t res = (bytes + g - 1) / g * g;
@@ -109,10 +108,14 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
                 step_ = step;
                 reserved_ = res;
                 base_ = va;
-                host_vmm_ = use_host;
+                host_vmm_ = host_vmm;
                 return true;
             }
         }
+    }
+    if (host_vmm) {
+        err = "cannot reserve the host VMM array";
+        return false;
     }
     void* p = nullptr;
     if (cudaMalloc(&p, (size_t) bytes) != cudaSuccess) {
@@ -184,7 +187,7 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     const OnDevice on_device(device_);
     // the first extent decides where the array's pages come from until it holds none again: its extents are all the
     // reservoir's one-granule pages or all its own mappings
-    if (extents_.empty()) reservoir_ = !host_vmm_ && reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr;
+    if (extents_.empty()) reservoir_ = reservoir && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr;
     return ensure_extents(n, keep_free, err, stream, reservoir_);
 }
 
@@ -194,7 +197,7 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
     const uint64_t max_chunk = step_ >= kMaxExtentBytes ? step_ : ((kMaxExtentBytes + step_ - 1) / step_) * step_;
     const uint64_t chunk_cap = (res || shareable_) ? gran_ : max_chunk;
     const uint64_t pages = (n + chunk_cap - 1) / chunk_cap;
-    const uint64_t free_pages = res ? res->free_pages() : 0;
+    const uint64_t free_pages = res && !host_vmm_ ? res->free_pages() : 0;
     const uint64_t fresh = host_vmm_ ? 0 : (res ? (pages > free_pages ? (pages - free_pages) * gran_ : 0) : n);
     if (!check_keep_free(fresh, keep_free, err)) return false;
 
@@ -213,46 +216,35 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
         }
         if (extents_.empty()) reservoir_ = nullptr;
     };
+    const char* const no_memory = host_vmm_ ? "out of host memory for the array" : "out of device memory for the array";
     uint64_t done = 0;
     while (done < n) {
         const uint64_t chunk = std::min(n - done, chunk_cap);
-        std::shared_ptr<Page> p;
-        if (host_vmm_) {
-            const unsigned long long h = vmm::map_host(base_ + start + done, chunk, &out_of_memory_);
-            if (!h) {
-                undo();
-                if (!unusable_) unusable_ = !out_of_memory_;
-                if (unusable_) release_mappings();
-                err = out_of_memory_ ? "out of host memory for the array" : "the array's new backing could not be mapped";
-                return false;
-            }
-            p = std::make_shared<Page>(h, nullptr, device_);
-        } else {
-            p = alloc_page(res, chunk, &out_of_memory_);
-            if (!p) {
-                undo();
-                err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be created";
-                return false;
-            }
-            if (!vmm::map_only(base_ + start + done, chunk, p->handle)) {
-                p.reset();
-                undo();
-                unusable_ = true;   // a failed map may leave the range in an unknown state
-                release_mappings();
-                err = "the array's new backing could not be mapped";
-                return false;
-            }
+        auto p = alloc_page(res, chunk, &out_of_memory_);
+        if (!p) {
+            undo();
+            err = out_of_memory_ ? no_memory : "the array's new backing could not be created";
+            return false;
+        }
+        if (!vmm::map_only(base_ + start + done, chunk, p->handle, &out_of_memory_)) {
+            undo();
+            if (!out_of_memory_) unusable_ = true;   // a failed map may leave the range in an unknown state
+            if (unusable_) release_mappings();
+            err = out_of_memory_ ? no_memory : "the array's new backing could not be mapped";
+            return false;
         }
         extents_.push_back({start + done, chunk, std::move(p), false});
         done += chunk;
     }
-    if (bool oom = false; !host_vmm_ && !vmm::set_access(base_ + start, n, false, &oom)) {
+    bool oom = false;
+    const bool access = host_vmm_ ? vmm::set_host_access(base_ + start, n, &oom) : vmm::set_access(base_ + start, n, false, &oom);
+    if (!access) {
         undo();
         // the device lacks the memory: the new pages are gone again, as when `create` says so, and a later grow may fit
         out_of_memory_ = oom && !unusable_;
         if (!oom) unusable_ = true;
         if (unusable_) release_mappings();
-        err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing access could not be set";
+        err = out_of_memory_ ? no_memory : "the array's new backing access could not be set";
         return false;
     }
     bool idle = false;

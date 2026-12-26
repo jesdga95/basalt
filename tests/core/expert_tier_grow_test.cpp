@@ -220,7 +220,8 @@ int main() {
     // The tiny tiers below reserve all but their target base from device_memory(). On a shared
     // pool the default RAM floor would be charged on top, leaving no room even for one slot.
     platform::set_ram_reserve(0);
-    auto open_with_ext = [&](core::ExpertTier& tier, int dev, bool keep_homes) -> bool {
+    constexpr uint64_t kReserve = 2ull << 20, kModules = 3ull << 20;
+    auto open_with_ext = [&](core::ExpertTier& tier, int dev, bool keep_homes, bool reserve_room = false) -> bool {
         CHECK(cudaSetDevice(dev) == cudaSuccess);
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -230,8 +231,8 @@ int main() {
         core::ExpertTier::Reserve res;
         if (keep_homes) res.homes = free_b - base_room;
         else res.copies = free_b - base_room;
-        res.beside_homes = 0;
-        res.modules = 0;
+        res.beside_homes = reserve_room ? kReserve : 0;
+        res.modules = reserve_room ? kModules : 0;
         core::LoadPlan plan;
         std::string oerr;
         if (!tier.open(res, h_rows, plan, oerr)) {
@@ -334,12 +335,20 @@ int main() {
     // 3. Copies-only tier: lend_all -> reclaim(restore=false) -> grow_start -> grow_finish syncs stream-0 base zeroing.
     {
         auto tier_p = std::make_unique<core::ExpertTier>(make_spec(0, /*keep_homes=*/false, "grow-copies")); auto& tier = *tier_p;
-        if (!open_with_ext(tier, 0, /*keep_homes=*/false)) return 1;
+        if (!open_with_ext(tier, 0, /*keep_homes=*/false, /*reserve_room=*/true)) return 1;
         const int64_t full_slots = tier.slots();
         CHECK(full_slots == kLayers * kTotalTarget);
         tier.shrink();
         CHECK(full_slots - tier.slots() > 128);
+        const uint64_t ext_bytes = (uint64_t) (full_slots - tier.slots()) * aligned;
+        CHECK(tier.restore_wanted() == ext_bytes + kReserve + kModules + tier.free_floor());
+        const uint64_t live_bytes = tier.restore_wanted(/*live_fit=*/true);
+        CHECK(live_bytes > ext_bytes + tier.free_floor() && live_bytes < ext_bytes + kReserve + kModules + tier.free_floor());
+        tier.begin_token();
+        CHECK(tier.restore_wanted() == ext_bytes + kReserve + tier.free_floor());
+        CHECK(tier.restore_wanted(/*live_fit=*/true) == live_bytes);
         tier.grow();
+        CHECK(tier.restore_wanted() == 0);
         tier.lend_all();
         CHECK(tier.slots() == 0);
         // Simulate a full card without allocating the remaining VRAM. The lend must survive until a later retry.
@@ -348,6 +357,7 @@ int main() {
         CHECK(!tier.reclaim(err, /*restore=*/true, &no_room));
         CHECK(no_room && !err.empty() && !tier.tier_failed() && tier.slots() == 0);
         CHECK(tier.closed_wanted(0) > tier.free_floor());
+        CHECK(tier.restore_wanted() == (uint64_t) full_slots * aligned + kReserve + tier.free_floor());
         CHECK(tier.locate(0, 0).dev == nullptr && tier.locate(0, 0).pinned != nullptr);
         tier.set_free_floor(-1);
         err.clear();

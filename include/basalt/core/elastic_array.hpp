@@ -22,7 +22,7 @@ public:
     /// Reserves `bytes` of address space; a grow maps whole steps of `step_granules` allocation granules. Without virtual
     /// memory management the whole array is allocated at once. Shareable ranges map one granule per handle so a prefix
     /// can end inside a grow; other ranges cap each mapping at 8 MiB (rounded up to a step) unless backed by a reservoir.
-    /// With `host_vmm`, backs the range with host NUMA VMM (pinned host RAM mapped into the GPU) when supported.
+    /// With `host_vmm`, requires host NUMA VMM (pinned host RAM mapped into the GPU).
     bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool shareable = false, bool host_vmm = false);
     /// The array on `bytes` of a range another array reserved, from `base` (whole granules from a granule; needs virtual
     /// memory management): this array backs and gives back its bytes there and never releases the range, which outlives it.
@@ -30,8 +30,8 @@ public:
     /// Backs at least the first `bytes` bytes (rounded up to the allocation granularity; the new bytes are zeroed, on
     /// `stream`, which this waits for: null is the legacy stream, whose work queues behind whatever else runs on the card).
     /// False with `err` when the device has no memory for them with `keep_free` left; what was backed stays.
-    /// With an active `reservoir` (a held KV floor) the new bytes are backed by its pages, one granule each: the floor's free
-    /// pages first (no device memory is asked for), new ones above it (those need `keep_free` left free). An array that
+    /// With an active `reservoir` of the array's memory type the new bytes are backed by its pages, one granule each:
+    /// the floor's free pages first, new ones above it (new device pages need `keep_free` left free). An array that
     /// has backing keeps the source of its first bytes (the reservoir, or its own mappings) until a trim leaves it none.
     bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr);
     /// The device bytes ensure(bytes) would back beyond what is backed now (its rounding included); 0 when it backs nothing.

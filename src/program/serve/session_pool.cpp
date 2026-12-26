@@ -2,6 +2,7 @@
 // back, the yields, and the memory replies.
 #include "idle_yield_policy.hpp"
 #include "basalt/core/diag_names.hpp"
+#include "preempt_policy.hpp"
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {
@@ -308,12 +309,9 @@ bool SessionRuntime::pool_trim_partials(int b) {
         const BSlot& sl = bs[(size_t) i];
         if (i == b || !sl.partial || sl.active) continue;
         basalt::model::ModelSession& s = *sessions_[(size_t) i];
-        const std::string held = s.kv_pool_line();
-        s.kv_trim((int64_t) sl.ids.size());
-        const std::string now = s.kv_pool_line();
-        if (now == held) continue;
+        if (!s.kv_trim_released((int64_t) sl.ids.size())) continue;
         basalt::log::info("basalt serve", "KV pool: slot %d keeps the %zu of %zu tokens its waiting read has read (%s)", i,
-                          sl.ids.size(), sl.partial_prompt.size(), now.c_str());
+                          sl.ids.size(), sl.partial_prompt.size(), s.kv_pool_line().c_str());
         left = true;
     }
     return left;
@@ -348,6 +346,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         const double now = busy_now();
         int parked = 0;
         for (const auto& it : pool_idle(b, solo)) {
+            if (pool_pressure(r) == model::KvPressure::Host) break;
             if (now - it.first < kParkAfterBusy && !idle_expired(it.second)) continue;
             if (park_refused(it.second) && !idle_expired(it.second)) continue;
             bool beside_failed = false;
@@ -377,6 +376,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         r = s.kv_back(positions);
         if (r.status != basalt::model::Status::Refused) return r;
     }
+    if (pool_pressure(r) == model::KvPressure::Host) return r;
     bool noted = false;
     for (const auto& idle : pool_idle(b, solo)) {
         if (!noted) {
@@ -389,7 +389,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         pool_park(idle.second, false, &beside_failed, b);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) {
+        if (pool_pressure(r) != model::KvPressure::Device) {
             if (r.ok()) s.kv_room_take();
             return r;
         }
@@ -402,10 +402,11 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
 /// With no slot running, whose end would give room back, the reads that gave way (to this very request, it may be) leave
 /// VRAM like idle conversations: waiting for one could have two of them wait for each other.
 basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions, int64_t prompt_tokens) {
-    basalt::model::Result r{basalt::model::Status::Refused, "running slots wait for room"};
-    if (pool_waiting() == 0) r = pool_back(b, positions, b != 0, false, prompt_tokens);
-    if (r.status == basalt::model::Status::Refused) r = preempt_for(b, positions, r);
-    if (r.status == basalt::model::Status::Refused && !batch_running() && release_partials(b))
+    const auto waiting = pool_waiting();
+    basalt::model::Result r{basalt::model::Status::Refused, "running slots wait for room", waiting};
+    if (waiting == model::KvPressure::None) r = pool_back(b, positions, b != 0, false, prompt_tokens);
+    if (pool_pressure(r) == model::KvPressure::Device) r = preempt_for(b, positions, r);
+    if (pool_pressure(r) == model::KvPressure::Device && !batch_running() && release_partials(b))
         r = pool_back(b, positions, b != 0, false, prompt_tokens);
     return r;
 }
@@ -538,11 +539,15 @@ bool SessionRuntime::expire_idle_conversations() {
     return left > 0;
 }
 
-/// The active slots that sat out the last round for want of room (none: a new batch request is admitted).
-int SessionRuntime::pool_waiting() const {
-    int n = 0;
-    for (size_t b = 0; b < pool_ready_.size() && b < bs.size(); ++b) n += bs[b].active && !pool_ready_[b];
-    return n;
+/// A host waiter rules out swapping more slots to RAM, even for an admission behind a device waiter.
+model::KvPressure SessionRuntime::pool_waiting() const {
+    auto waiting = model::KvPressure::None;
+    for (size_t b = 0; b < pool_wait_.size() && b < bs.size(); ++b) {
+        if (!bs[b].active || pool_wait_[b] == model::KvPressure::None) continue;
+        waiting = pool_wait_[b];
+        if (waiting == model::KvPressure::Host) break;
+    }
+    return waiting;
 }
 
 /// Whether any batch slot runs a request (one that may yet give its room back).

@@ -527,7 +527,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
         ext_n_ = 0;
     } else {
-        const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+        const uint64_t room = extension_room();
         const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
@@ -584,7 +584,7 @@ int64_t ExpertTier::fit_ext_slots(int64_t cap, bool live_fit) const {
     }
     // A prompt can retain mapped direct-file slots even while ext_per_layer_ is zero.
     const uint64_t open = (uint64_t) ext_.mapped_bytes();
-    const uint64_t room = live_fit ? 0 : (reserve_ + (token_ > 0 ? 0 : modules_));
+    const uint64_t room = live_fit ? 0 : extension_room();
     const uint64_t avail_b = free_b + open;
     int64_t n = std::min(cap, any_per_expert()
         ? fit_tiered_ext_slots(avail_b, room, free_floor_, cap)

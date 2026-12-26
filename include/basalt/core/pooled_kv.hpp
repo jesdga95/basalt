@@ -26,6 +26,8 @@ struct SharedKvPool {
     mutable std::mutex mu;
     /// The pages the sessions' growth takes from (kv_reservoir.hpp): empty unless a floor is held.
     KvReservoir reservoir;
+    /// Host NUMA pages are held independently: neither the granule nor the budget need match the card's.
+    KvReservoir host_reservoir;
     /// The floor asked on this card (--kv-pool full|N; 0: none) and the room the start leaves it (hold_kv_floor).
     int64_t floor_asked = 0;
     KvFloorCard floor_card;
@@ -38,6 +40,8 @@ struct SharedKvPool {
     /// open_reservoir, the pages its sessions took since counting toward it. False with `err` when the driver has no virtual
     /// memory management or the card cannot give them.
     bool hold_floor(uint64_t bytes, std::string& err);
+    /// Holds pinned host pages before any session backs a host cache.
+    bool hold_host_floor(uint64_t bytes, std::string& err);
 };
 
 /// Holds a model's KV floor on the current device (--kv-pool full|N; core/kv_floor.hpp) as `shape` lays it out on the card,
@@ -108,16 +112,21 @@ public:
     uint64_t least_backing() const;
     /// The device bytes back(positions) would map beyond what is mapped now (allocation rounding included).
     uint64_t growth(int64_t positions) const;
+    /// Additional host bytes back(positions) would map, before crediting free host floor pages.
+    uint64_t host_growth(int64_t positions) const;
     /// The device bytes of pages a session maps to back `positions` positions from nothing, allocation rounding included: its
     /// caches' cells and fixed regions, without the unmapped bytes (set_unmapped) that are not pages, whatever is backed now.
     /// 0 without virtual memory management, where the caches are allocated whole when they are made.
     uint64_t pages_growth(int64_t positions) const;
     /// False once a cache's map, clear or release could not be confirmed (ElasticArray::usable).
     bool usable() const;
-    /// The last back() failed only because the device lacked the memory (nothing was mapped by the failing cache).
-    bool out_of_memory() const;
+    /// The last back() failed for lack of memory, and whether that was a host cache.
+    bool out_of_memory() const { return oom_ != Oom::none; }
+    bool host_out_of_memory() const { return oom_ == Oom::host; }
 
 private:
+    enum class Oom { none, device, host };
+    Oom oom_ = Oom::none;
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
     int64_t backed_ = 0, stride_ = 0;

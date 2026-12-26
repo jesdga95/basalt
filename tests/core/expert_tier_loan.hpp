@@ -558,6 +558,7 @@ inline bool check_ext_partial_lend(basalt::core::ExpertTier& tier, int n_layers,
                                    int total_target, bool keep_homes, CheckFn&& check_res) {
     using namespace basalt;
     const int64_t full_slots = tier.slots();
+    const int64_t full_boundary = tier.mapped_base();
     const int64_t full_ext = tier.ext_live_slots();
     if (full_ext != (int64_t) n_layers * (total_target - base_target) || !tier.partial_lend()) return false;
     int hot_ext[2] = {-1, -1};
@@ -585,6 +586,7 @@ inline bool check_ext_partial_lend(basalt::core::ExpertTier& tier, int n_layers,
     const int64_t after_ext = tier.ext_live_slots();
     const int64_t after_slots = tier.slots();
     if (!(after_ext < full_ext && after_ext > 0) || full_slots - after_slots != full_ext - after_ext) return false;
+    if (tier.restore_wanted(/*live_fit=*/true) != tier.free_floor() + full_boundary - tier.mapped_base()) return false;
     for (int l = 0; l < n_layers; ++l)
         if (!tier.locate(l, hot_ext[0]).dev || !tier.locate(l, hot_ext[1]).dev) return false;
     if (!check_res(after_slots)) return false;

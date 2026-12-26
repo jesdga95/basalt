@@ -564,13 +564,8 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
         }
         return true;
     }
-    // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
-    // this arena directly, so reclaiming down to modules_ + free_floor_ keeps expert slots alive without starving CUDA
-    // graph capture or kernel module loading when vram-reserve-mib is 0. On v8 tiered caches, once decode has started
-    // (token_ > 0), modules and graphs are already resident, so 128 MiB of scratch headroom above free_floor_ suffices.
     const bool v8_tier = any_per_expert();
-    const uint64_t mod_room = (v8_tier && token_ > 0) ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
-    const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (mod_room > 0 ? std::min(reserve_, mod_room) : reserve_);
+    const uint64_t reclaim_room = base_room(v8_tier);
     const bool base_partial = !live_.empty() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_mapped_bytes();
     const bool ext_partial = ext_partial_lend() && lent_per_layer_ == 0 && ext_.mapped_bytes() < ext_.full_mapped_bytes();
     if (base_partial || ext_partial) {   // a bounded lend: map the unmapped tail(s) again

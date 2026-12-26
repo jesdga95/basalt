@@ -4,9 +4,9 @@
 
 namespace basalt::core {
 
-PageSource vmm_page_source() {
+PageSource vmm_page_source(bool host) {
     PageSource s;
-    s.create = [](uint64_t bytes, bool* oom) { return vmm::create(bytes, oom); };
+    s.create = host ? vmm::create_host : vmm::create;
     s.release = [](unsigned long long h) { vmm::release(h); };
     return s;
 }
@@ -37,8 +37,8 @@ bool KvReservoir::hold(uint64_t bytes, uint64_t granule, PageSource src, std::st
     for (uint64_t i = 0; i < lack; ++i) {
         const unsigned long long h = src_.create(granule, nullptr);
         if (h == 0) {
-            err = "the card gave " + std::to_string(((owned_ + i) * granule) >> 20) + " of the " + std::to_string((pages * granule) >> 20) +
-                  " MiB of the KV floor";
+            err = "only " + std::to_string(((owned_ + i) * granule) >> 20) + " of the " + std::to_string((pages * granule) >> 20) +
+                  " MiB of the KV floor could be allocated";
             while (free_.size() > had) {
                 src_.release(free_.back());
                 free_.pop_back();
