@@ -5,6 +5,7 @@
 
 #include "basalt/platform/memory.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -51,21 +52,53 @@ public:
     RamAllocation& operator=(const RamAllocation&) = delete;
     /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.  `huge`: back
     /// ordinary memory with transparent huge pages (see pin_reaches_cma).  `all_devices`: map host VMM on all cards
-    /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).
-    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true);
+    /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).  `host_devices`: the
+    /// cards that may read the arena (the model's cards); null with `all_devices` = every visible host-mappable card.
+    /// `card_slots`: what the caller's own expert slots hold of the current card.  WDDM's limit on host VMM follows the
+    /// VRAM that the rest of the model leaves, so it counts them as free.  `at`: where host VMM goes in a range the caller
+    /// reserved for several spans (vmm::reserve) and releases after them.
+    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true,
+                  const std::vector<int>* host_devices = nullptr, uint64_t card_slots = 0, uint8_t* at = nullptr);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
     uint64_t capacity() const { return capacity_; }
     bool allocation_pinned() const { return allocation_pinned_; }
-    bool vmm_capped() const { return vmm_capped_; }
+    bool needs_registration() const {
+        return data_ && !allocation_pinned_ && !(platform::kBoundHostRegistration && vmm_capped_);
+    }
 private:
+    friend struct RamAllocationFixture;
     uint8_t* data_ = nullptr;
     uint64_t bytes_ = 0, capacity_ = 0;
     bool allocation_pinned_ = false;
     bool vmm_capped_ = false;
     bool vmm_shared_ = false;
+    bool vmm_placed_ = false;   ///< in the caller's range
     int vmm_device_ = -1;
+};
+
+/// WDDM keeps host VMM mapped into a card up to a multiple of the VRAM that is free there, less a headroom.
+inline constexpr uint64_t kNvmlHeadroom = 512ull << 20, kNvmlPinRatio = 24;
+
+/// The free VRAM of the cards a host VMM span is mapped into: the least of NVML's readings and of cudaMemGetInfo's.
+struct MappedVram {
+    int slots_device = -1;   ///< the card that holds the caller's own expert slots
+    uint64_t slots = 0;      ///< and their bytes, which NVML counts as used there
+    uint64_t nvml = ~uint64_t(0), cuda = ~uint64_t(0);
+    bool has_nvml = true;    ///< every card has an NVML reading
+
+    void add(int device, uint64_t cuda_free, bool nvml_ok, uint64_t nvml_free) {
+        cuda = std::min(cuda, cuda_free);
+        if (nvml_ok) nvml = std::min(nvml, nvml_free + (device == slots_device ? slots : 0));
+        else has_nvml = false;
+    }
+    /// The host VMM they allow, from NVML's reading or, where a card has none, from cudaMemGetInfo's.
+    uint64_t pin_limit() const {
+        if (has_nvml) return nvml > kNvmlHeadroom ? (nvml - kNvmlHeadroom) * kNvmlPinRatio : 0;
+        constexpr uint64_t kCudaHeadroom = 256ull << 20;
+        return cuda > kCudaHeadroom ? (cuda - kCudaHeadroom) * 64ull : 0;
+    }
 };
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
@@ -86,9 +119,24 @@ const uint8_t* held_ram_device(const void* base);
 
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
-/// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), capped at WDDM's
-/// 50% physical-RAM shared-memory commit ceiling.  `all_devices` queries the shared multi-adapter allowance.
-bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false);
+/// What a small buffer pinned once the RAM tier is in may take: the least that budget and the limits the tier's host VMM keeps to (the
+/// cards' free memory sets one) still leave; none once the driver refused it an allocation. Beside a tier in one card's host VMM the
+/// reserve's cushion for delayed usage updates counts as left. False when neither is known.
+bool host_pin_left(uint64_t& left);
+/// The limit of a host VMM tier that is in: past `limit` by the reserve's cushion where the OS's budget (`os`) set it, never past what the
+/// card's memory (`card`) allows.
+inline uint64_t settled_pin_limit(uint64_t limit, uint64_t os, uint64_t card) {
+    return limit == os && os < card ? os + std::min(platform::kPinCushion, card - os) : limit;
+}
+/// What a limit of `limit` bytes with `pinned` of them taken leaves of `budget`.
+inline uint64_t pin_left(uint64_t budget, uint64_t limit, uint64_t pinned) {
+    return std::min(budget, limit > pinned ? limit - pinned : 0);
+}
+/// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), after the mapping reserve.
+/// `all_devices` queries the shared multi-adapter allowance.
+/// `devices`, when given, are the cards the mapping reaches (the model's cards), not every visible one.
+bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false,
+                         const std::vector<int>* devices = nullptr);
 /// Extra peer headroom for shared host VMM when each peer byte replaces one byte of a RAM tier of `bytes`.
 /// The peer takes whole multiples of `unit`. Zero when the reserve suffices or the budget is unknown.
 uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit);
@@ -103,6 +151,11 @@ inline uint64_t pin_tracking_bytes(uint64_t pinned) { return pinned / 36; }
 /// VRAM every card's context keeps for `pinned` bytes of registered host memory (its page tables: 8 bytes a 4 KiB page),
 /// whether the context was made before the registration or after it.
 inline uint64_t pin_mapping_bytes(uint64_t pinned) { return pinned / 512; }
+/// VRAM mapping reserved per card for a RAM tier pin: capped by an explicit resident budget and by the compact expert set.
+inline uint64_t pin_map_reserve_bytes(uint64_t ram_room, uint64_t resident_budget, uint64_t compact_total) {
+    const uint64_t room = resident_budget > 0 && resident_budget < ram_room ? resident_budget : ram_room;
+    return pin_mapping_bytes(room < compact_total ? room : compact_total);
+}
 
 /// Host memory an engine takes after its RAM tier has read the free RAM: the CUDA runtime's own host memory for the graphs it
 /// captures, the first request's buffers, the second card's context.  The tier's plan leaves it free beside the reserve; the

@@ -1,6 +1,7 @@
 // src/core/shared_ram.cpp - see include/basalt/core/shared_ram.hpp.
 #include "basalt/core/shared_ram.hpp"
 
+#include "basalt/core/pinned.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/shared_memory.hpp"
 
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <thread>
 
 namespace basalt::core {
@@ -57,6 +59,13 @@ bool wait_for_ready(Header* hdr, const char* label) {
 
 }  // namespace
 
+uint64_t mix_canonical_path(uint64_t h, const std::string& path) {
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(path, ec);
+    const std::string p = ec ? path : canon.string();
+    return fnv1a64(reinterpret_cast<const uint8_t*>(p.data()), (uint64_t) p.size(), h);
+}
+
 SharedRamRegion::SharedRamRegion() = default;
 SharedRamRegion::~SharedRamRegion() { close(); }
 
@@ -67,19 +76,12 @@ std::string SharedRamRegion::env_group() {
 
 std::string SharedRamRegion::make_key(const std::string& group, const std::string& tag, uint64_t fingerprint) {
     uint64_t h = 14695981039346656037ull;
-    auto mix = [&](const void* data, size_t n) {
-        const auto* p = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < n; ++i) {
-            h ^= p[i];
-            h *= 1099511628211ull;
-        }
-    };
     const uint8_t sep = 0xff;
-    mix(group.data(), group.size());
-    mix(&sep, 1);
-    mix(tag.data(), tag.size());
-    mix(&sep, 1);
-    mix(&fingerprint, sizeof(fingerprint));
+    h = fnv1a64(reinterpret_cast<const uint8_t*>(group.data()), (uint64_t) group.size(), h);
+    h = fnv1a64(&sep, 1, h);
+    h = fnv1a64(reinterpret_cast<const uint8_t*>(tag.data()), (uint64_t) tag.size(), h);
+    h = fnv1a64(&sep, 1, h);
+    h = fnv1a64(reinterpret_cast<const uint8_t*>(&fingerprint), sizeof(fingerprint), h);
     char buf[48];
     std::snprintf(buf, sizeof(buf), "basalt_%s_%016llx", tag.c_str(), (unsigned long long) h);
     return buf;

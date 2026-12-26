@@ -10,9 +10,10 @@
 #include <vector>
 
 using basalt::program::serve::HeldMeet;
+using basalt::program::serve::leads_pictures;
 using basalt::program::serve::meet_held;
-using basalt::program::serve::respell_before_media;
 using basalt::program::serve::respell_cap;
+using basalt::program::serve::respell_keeps_pads;
 using basalt::program::serve::shared_start;
 using basalt::program::serve::slot_cover;
 using basalt::program::serve::splice_held;
@@ -63,12 +64,24 @@ int run_prefix_anchor_test() {
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 12, 6};
         const HeldMeet m = meet(prompt, held);
         check(m.held == 4 && m.resume == 3 && m.respelled(), "a held text reply meets before the later image");
-        check(respell_before_media(m, 5) && respell_before_media(m, 3) && respell_before_media(m, -1),
-              "an image at or after the resume boundary does not block respelling");
-        check(!respell_before_media(m, 2), "an image before the resume boundary blocks respelling");
         Ids out;
         splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
         check(out == Ids({10, 11, 1, 2, 4, 5, 12, 6}), "respelling preserves the later image and the text after it");
+    }
+    {   // the held conversation read a picture before the reply it wrote in other pieces
+        const Ids held = {10, 12, 12, 1, 2}, prompt = {10, 12, 12, 3, 12, 6};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 5 && m.resume == 4 && m.respelled(), "a reply behind a picture meets the prompt");
+        const auto keeps = [&](const Ids& p, const Ids& h, bool pictures) {
+            return respell_keeps_pads(p.data(), h.data(), meet(p, h), pictures, 12, -1);
+        };
+        const Ids moved = {10, 1, 2, 12, 12, 11}, after = {10, 3, 12, 12, 11, 6};
+        check(meet(after, moved).held == 6 && keeps(after, moved, true), "a picture behind the reply keeps its pads");
+        check(!keeps(after, moved, false), "pads of a conversation that read no picture are not the prompt's");
+        using Image = basalt::core::ConversationImageKey;
+        const std::vector<Image> one = {{1, 7}}, other = {{1, 8}}, two = {{3, 7}, {9, 8}};
+        check(leads_pictures<Image>({}, one) && leads_pictures(one, two), "a held conversation's pictures lead the prompt's, wherever they start");
+        check(!leads_pictures(other, two) && !leads_pictures(two, one), "another picture, or one the prompt lacks, does not");
     }
     {   // two tokens of the model's one newline pair against the tokenizer's one token
         const Ids held = {10, 5, 5}, prompt = {10, 7, 6};
@@ -174,11 +187,11 @@ int run_prefix_anchor_test() {
         using basalt::core::ConversationCache;
         using basalt::core::ConversationCheckpoint;
         using basalt::core::SavedConversation;
-        const auto parked = [](const Ids& live, bool cvec) {
+        const auto parked = [](const Ids& live, uint64_t adapter) {
             SavedConversation s;
             s.live.ids = live;
             s.live.state_a.resize(64, 7);
-            s.cvec = cvec;
+            s.adapter = adapter;
             ConversationCheckpoint root;
             root.source = ConversationCheckpoint::kRoot;
             root.ids = {10, 11};
@@ -193,31 +206,31 @@ int run_prefix_anchor_test() {
         const Ids held = {10, 11, 1, 2, 4, 6, 6};          // the model wrote a, b; the client sends back ab
         const Ids prompt = {10, 11, 3, 4, 6, 6, 5, 6};     // canonical: ab is one token
         ConversationCache cache(1 << 20, 4);
-        cache.put(parked(held, true));
-        auto other = parked({10, 11, 1, 2, 4, 6, 6, 6}, false);   // another control-vector state: not a source
+        cache.put(parked(held, 0));
+        auto other = parked({10, 11, 1, 2, 4, 6, 6, 6}, 1);   // another adapter's: not a source
         cache.put(std::move(other));
-        const auto before = cache.best(prompt, {}, true);
+        const auto before = cache.best(prompt, {}, 0);
         check(before.tokens == 2 && !before.live, "unrespelled, the parked conversation is reached only through its root");
         int offered = 0;
         HeldMeet m;
         Ids from;
-        cache.each_live_ids(true, [&](const std::vector<int32_t>& ids) {
+        cache.each_live(0, [&](const std::vector<int32_t>& ids, const auto&) {
             ++offered;
             const HeldMeet k = meet(prompt, ids);
             if (k.held > m.held) { m = k; from = ids; }
         });
-        check(offered == 1, "each_live_ids offers only the entries of the wanted control-vector state");
+        check(offered == 1, "each_live offers only the entries read with the wanted adapter");
         check(m.held == 7 && m.resume == 6 && m.respelled(), "the parked live ids meet the canonical prompt");
         Ids out;
         splice_held(from.data(), m, prompt.data(), (int64_t) prompt.size(), out);
-        const auto after = cache.best(out, {}, true);
+        const auto after = cache.best(out, {}, 0);
         check(after.tokens == 7 && after.live, "respelled, the prompt reaches the parked conversation's live end");
-        SavedConversation pictured = parked({10, 11, 6, 6, 6}, true);   // another conversation, with a picture
+        SavedConversation pictured = parked({10, 11, 6, 6, 6}, 0);   // another conversation, with a picture
         pictured.live.imgs = {{2, 99}};
         cache.put(std::move(pictured));
-        offered = 0;
-        cache.each_live_ids(true, [&](const std::vector<int32_t>&) { ++offered; });
-        check(offered == 1, "a parked conversation with pictures is not offered");
+        size_t pictures = 0;
+        cache.each_live(0, [&](const std::vector<int32_t>&, const auto& imgs) { pictures += imgs.size(); });
+        check(pictures == 1, "a parked conversation is offered with its pictures");
     }
     constexpr int64_t ctx = 8 + 6 + 16;
     check(respell_cap(7, 6, 16, ctx + 1, false) == 16, "a longer prompt that leaves max_new room is taken");
@@ -234,13 +247,13 @@ int run_prefix_anchor_test() {
         HeldMeet best;
         int64_t cap = 0;
         const HeldMeet live{101, 100, false}, parked{102, 100, false};
-        check(respell_offer(live, 262125, 10, 262144, false, -1, 262135, best, cap), "live spelling fits");
-        check(!respell_offer(parked, 262125, 10, 262144, false, -1, 262135, best, cap) && best.held == 101 && cap == 10,
+        check(respell_offer(live, 262125, 10, 262144, false, 262135, best, cap), "live spelling fits");
+        check(!respell_offer(parked, 262125, 10, 262144, false, 262135, best, cap) && best.held == 101 && cap == 10,
               "over-cap parked spelling leaves the qualified live spelling");
-        check(respell_offer(parked, 262125, 10, 262145, false, -1, 262135, best, cap) && best.held == 102 && cap == 10,
+        check(respell_offer(parked, 262125, 10, 262145, false, 262135, best, cap) && best.held == 102 && cap == 10,
               "the longer spelling wins when it fits");
         const HeldMeet over{103, 100, false};   // grown 262128, one past the backed cells; the context leaves it room
-        check(!respell_offer(over, 262125, 10, 262200, false, -1, 262127, best, cap) && best.held == 102,
+        check(!respell_offer(over, 262125, 10, 262200, false, 262127, best, cap) && best.held == 102,
               "a respell past the backed cells leaves the qualified one");
     }
     return failures == 0 ? 0 : 1;

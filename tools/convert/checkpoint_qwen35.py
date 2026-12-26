@@ -580,12 +580,25 @@ VISION_TYPES = ("qwen3_5_vision", "qwen3_5_moe_vision", "qwen3_5_moe", "qwen3_5"
                 "qwen4_exp_vision")
 
 
+def image_processor(ck: C.Checkpoint) -> dict:
+    """The image processor's settings: preprocessor_config.json, or processor_config.json's image_processor (transformers 5
+    writes that file alone)."""
+    for file in ("preprocessor_config.json", "processor_config.json"):
+        if (ck.dir / file).is_file():
+            pp = json.loads((ck.dir / file).read_text(encoding="utf-8"))
+            pp = pp.get("image_processor", pp)
+            if "image_mean" in pp and "image_std" in pp:
+                return pp
+    raise S.ConvertError(f"{ck.dir}: the vision tower needs image_mean and image_std in preprocessor_config.json or "
+                         "processor_config.json")
+
+
 def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's qwen3vl_merger layout)."""
     vc = ck.config["vision_config"]
     if vc.get("model_type") not in VISION_TYPES or vc.get("deepstack_visual_indexes"):
         raise S.ConvertError("config.json: the vision tower is not the Qwen3-VL one without deepstack layers")
-    pp = json.loads((ck.dir / "preprocessor_config.json").read_text(encoding="utf-8"))
+    pp = image_processor(ck)
     w = GGUFWriter()
     for k, v, t in (("general.architecture", "clip", "string"), ("general.type", "mmproj", "string"),
                     ("general.name", name + " (mmproj)", "string"), ("clip.has_vision_encoder", True, "bool"),
@@ -830,6 +843,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
         drafter = Drafter(a.drafter, ck) if getattr(a, "drafter", None) else None
         if drafter:
             kv.update(drafter.kv())
+        image_processor(ck)      # mmproj() reads it after the weights: refuse before anything is written
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)

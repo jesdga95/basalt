@@ -1,9 +1,10 @@
 // src/models/mistral5/kernels/tp_ops.cu - Mistral 5 TP=2 CUDA kernels (basalt/models/mistral5/kernels.hpp, the "2-GPU
 // tensor parallelism" section): the vocab-sharded head's row gather, the masked MoE latent partial, and the fused
-// exchange kernels that fold a partial into the pair's deterministic FP32 all-reduce (the decode stream step may send
-// its partial as BF16 or MXFP8, tp_ar_wire.cuh: both ranks still sum the same decoded values, rank 0's first).
+// exchange kernels that fold a partial into the pair's deterministic FP32 all-reduce (over P2P the decode stream step
+// sends its partial as BF16 words that are their own arrival flags, tp_ar_wire.cuh: both ranks still sum the same decoded
+// values, rank 0's first).
 //
-// The fused kernels follow src/kernels/cuda/tp_allreduce.cu's protocol exactly: posted PUSH writes into the peer's
+// The other fused kernels follow src/kernels/cuda/tp_allreduce.cu's protocol exactly: posted PUSH writes into the peer's
 // 4-slot ring at `slot = ep & 3`, a system-scope release of the epoch into the peer's signal, an acquire spin on our
 // own, then `rank 0 + rank 1` in that order on both ranks (IEEE addition commutes, so both ranks hold the same bits).
 // Every kernel launched through launch_pdl calls pdl_wait() before its first global load (tools/check_pdl_order.py).
@@ -155,37 +156,38 @@ __device__ __forceinline__ uint32_t exchange_signal(uint64_t ep, uint64_t* my_ep
         st_release_sys_u64(peer_sig, ep);
         return 1u;
     } else {
-        __threadfence_system();
-        const uint32_t arrived = atomicAdd(arrive_cnt, 1u) + 1u;
-        if (arrived == (uint32_t) gridDim.x) {
-            atomicExch(arrive_cnt, 0u);
+        const bool last = last_arrival(arrive_cnt, gridDim.x);
+        if (last) {
             st_release_gpu_u64(my_epoch, ep);
             st_release_sys_u64(peer_sig, ep);
         }
-        return arrived;
+        return last ? gridDim.x : 0u;
     }
 }
 
 template <bool kMulti, bool kP2P>
-__device__ __forceinline__ void exchange_wait(uint64_t ep, uint32_t arrived, uint64_t* my_sig, uint64_t* local_ready,
+__device__ __forceinline__ bool exchange_wait(uint64_t ep, uint32_t arrived, uint64_t* my_sig, uint64_t* local_ready,
                                               const uint32_t* abort_flag, uint32_t* timeout_flag) {
     if constexpr (!kMulti || kP2P) {
-        spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
-    } else if (arrived == (uint32_t) gridDim.x) {
-        spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        return spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+    } else if (arrived == gridDim.x) {
+        if (!spin_wait_sig(my_sig, ep, abort_flag, timeout_flag)) return false;
         st_release_gpu_u64(local_ready, ep);
+        return true;
     } else {
-        spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag);
+        if (!spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag)) return false;
         (void) ld_acquire_sys_u64(my_sig);
+        return true;
     }
+    return true;
 }
 
 template <bool kMulti, bool kP2P>
-__device__ __forceinline__ void exchange(uint64_t ep, uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
+__device__ __forceinline__ bool exchange(uint64_t ep, uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
                                          uint32_t* arrive_cnt, uint64_t* local_ready, const uint32_t* abort_flag,
                                          uint32_t* timeout_flag) {
     const uint32_t arrived = exchange_signal<kMulti>(ep, my_epoch, peer_sig, arrive_cnt);
-    exchange_wait<kMulti, kP2P>(ep, arrived, my_sig, local_ready, abort_flag, timeout_flag);
+    return exchange_wait<kMulti, kP2P>(ep, arrived, my_sig, local_ready, abort_flag, timeout_flag);
 }
 
 // The epoch this exchange runs under (thread 0 only): the single-block form owns the counter, the multi-block form reads
@@ -213,11 +215,13 @@ struct SyncArgs {
     uint64_t* local_ready;
     const uint32_t* abort_flag;
     uint32_t* timeout_flag;
+    uint64_t* my_words;
+    uint64_t* peer_words;
 };
 
 SyncArgs sync_args(const TpSync& s) {
     return SyncArgs{s.my_recv_f32, s.peer_recv_f32, s.max_f32_elems, s.rank, s.my_epoch, s.my_sig, s.peer_sig,
-                    s.arrive_cnt, s.local_ready, s.d_abort, s.d_timeout};
+                    s.arrive_cnt, s.local_ready, s.d_abort, s.d_timeout, s.my_words, s.peer_words};
 }
 
 // ---- gather_rows_tp2 ------------------------------------------------------------------------------------------------
@@ -328,10 +332,10 @@ tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, con
     }
     __syncthreads();
     bk::pdl_launch_dependents();
-    if (tid == 0)
-        exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
+    const bool failed = tid == 0 &&
+        !exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
                                sa.timeout_flag);
-    __syncthreads();
+    if (__syncthreads_or(failed)) return;
 
     float ss = 0.f;
 #pragma unroll
@@ -369,11 +373,13 @@ __global__ void __launch_bounds__(32) tp_broadcast_i32_kernel(int32_t* val, int 
     auto at = [&](int j) { return 4 * lane + j < n ? __int_as_float(val[4 * lane + j]) : 0.f; };
     if (sa.rank == 0 && 4 * lane < n) st_wt_v4_f32(peer_v + lane, make_float4(at(0), at(1), at(2), at(3)));
     __syncwarp();
+    bool ok = true;
     if (lane == 0) {
         __threadfence_system();
         st_release_sys_u64(sa.peer_sig, ep);
-        spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag);
+        ok = spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag);
     }
+    if (!__all_sync(0xffffffffu, ok)) return;
     __syncwarp();
     if (sa.rank == 1 && 4 * lane < n) {
         const float4 r = ld_cg_v4_f32(my_v + lane);
@@ -407,7 +413,7 @@ tp_draft_screen_reduce_kernel(const float4* local, int32_t* out_id, float* out_p
     st_wt_v4_f32(reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride), mine);
     __threadfence_system();
     st_release_sys_u64(sa.peer_sig, ep);
-    spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag);
+    if (!spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag)) return;
     const float4 peer = ld_cg_v4_f32(reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride));
     const float4 p0 = sa.rank == 0 ? mine : peer, p1 = sa.rank == 0 ? peer : mine;
     const bool take1 = p1.y > p0.y;
@@ -456,10 +462,10 @@ tp_add_ar_kernel(const float* a, const float* b, float* out, int n_elems, SyncAr
     for (int i = gtid + kRegs * gstride; i < nv; i += gstride) st_wt_v4_f32(peer_v + i, add4(a4[i], b4[i]));
     __syncthreads();
     bk::pdl_launch_dependents();
-    if (tid == 0)
-        exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
+    const bool failed = tid == 0 &&
+        !exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
                                sa.timeout_flag);
-    __syncthreads();
+    if (__syncthreads_or(failed)) return;
 #pragma unroll
     for (int r = 0; r < kRegs; ++r) {
         const int i = gtid + r * gstride;
@@ -504,10 +510,10 @@ tp_mtp_ar_kernel(const float* x_in, const float* sdsa_partial, float* res_out, c
     }
     __syncthreads();
     bk::pdl_launch_dependents();
-    if (tid == 0)
-        exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
+    const bool failed = tid == 0 &&
+        !exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
                                sa.timeout_flag);
-    __syncthreads();
+    if (__syncthreads_or(failed)) return;
     const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride) + r * nv;
     const float4* x4 = reinterpret_cast<const float4*>(x_in + r * width_e);
     float4* res4 = reinterpret_cast<float4*>(res_out + r * width_e);
@@ -791,21 +797,19 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
 }
 
 namespace {
-// The decode stream step's launch: a block a row; BF16 wire over P2P, FP32 wire over host memory.
+// The decode stream step's launch: a block a row; BF16 words over P2P, FP32 wire over host memory.
 void launch_ar_step(const TpStepArgs& a, const SyncArgs& sa, int rows, bool p2p, cudaStream_t cs) {
-    const bool multi = rows > 1, u2 = a.update2 != nullptr;
     const dim3 g((unsigned) rows), b((unsigned) (a.width >> 2));
-    auto go = [&](auto wc) {
-        constexpr int w = decltype(wc)::value;
-        if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, false>, g, b, 0, cs, a, sa);
-        else if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, true>, g, b, 0, cs, a, sa);
-        else if (p2p && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, false>, g, b, 0, cs, a, sa);
-        else if (p2p) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, true>, g, b, 0, cs, a, sa);
-        else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, false>, g, b, 0, cs, a, sa);
-        else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, true>, g, b, 0, cs, a, sa);
+    auto go = [&](auto words) {
+        constexpr bool w = decltype(words)::value;
+        const bool multi = rows > 1, u2 = a.update2 != nullptr;
+        if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, false>, g, b, 0, cs, a, sa);
+        else if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true>, g, b, 0, cs, a, sa);
+        else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false>, g, b, 0, cs, a, sa);
+        else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true>, g, b, 0, cs, a, sa);
     };
-    if (p2p) go(std::integral_constant<int, kWireBF16>{});
-    else go(std::integral_constant<int, kWireF32>{});
+    if (p2p) go(std::true_type{});
+    else go(std::false_type{});
 }
 }  // namespace
 
@@ -832,9 +836,11 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
         stream_step(streams, update, nullptr, write, retain, max_forget, reads, n_reads, eps, rows, width, stream);
         return;
     }
+    const bool p2p = sync.link == TpLink::P2P;
+    if (p2p && sync.my_words == nullptr) throw std::runtime_error("mistral5 tp_ar_stream_step: the pair has no word inbox");
     TpStepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    launch_ar_step(a, sync_args(sync), rows, sync.link == TpLink::P2P, cs);
+    launch_ar_step(a, sync_args(sync), rows, p2p, cs);
     check("tp_ar_stream_step");
 }
 

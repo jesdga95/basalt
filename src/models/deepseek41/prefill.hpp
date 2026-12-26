@@ -44,6 +44,12 @@ public:
     }
     /// Closes any temporary split-mode PeerShare helpers so decode keeps 100% of VRAM.
     virtual void close_split_shares() {}
+    /// Token capacity this workspace was allocated for.
+    virtual int capacity() const = 0;
+    /// Rebinds this workspace to another session's LayerOps and streams without reallocating device memory.
+    virtual bool rebind(LayerOps* const ops[2], void* const stream[2], std::string& err) = 0;
+    /// Detaches from the current session's LayerOps, streams, and callbacks while keeping device workspaces alive.
+    virtual void detach() = 0;
 };
 
 /// `ops` and `stream` (a cudaStream_t) outlive the result.

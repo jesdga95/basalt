@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -33,7 +34,8 @@ public:
     bool stage(const Geometry& g, int fd, const TensorFind& find, std::string& err);
     bool staged() const { return impl_ != nullptr; }
     const Geometry& geometry() const;
-    void set_lender(basalt::vision::RegionLender lender);
+    /// Use the supplied device scratch in place until release. Only ask for room when the region outgrows it.
+    void set_lender(basalt::vision::RegionLender lender, std::span<uint8_t> scratch);
     uint64_t weights_bytes() const;
     /// The device bytes of the region for a picture of `cells` cells (default the largest picture).
     uint64_t region_bytes(int cells = 0) const;
@@ -45,12 +47,28 @@ public:
     /// patches is averaged (fp32, vLLM's _pool_video_features) before the 2 x 2 shuffle: a cell is one row. `shuffled`
     /// (diagnostic, may be null): the adapter's input rows [cells][4 x width] (bf16 values) as well.
     bool run(const Rgb& a, const Rgb* b, int pool, std::vector<float>& rows, std::string& err, std::vector<float>* shuffled = nullptr);
-    /// A video's sampled frames (`n` frames of w x h, RGB, in time order) a two-frame group at a time, each pair resized
-    /// with Pillow's LANCZOS to the video plan (plan_video; an odd last frame paired with itself) and pooled by the
-    /// geometry's video_pool: `group(rows, n)` takes each group's rows (false: stop). `per_group` the rows of a group.
+    /// One picture (`b` null) or frame pair of a batch.
+    struct Frame {
+        const Rgb* a = nullptr;
+        const Rgb* b = nullptr;
+    };
+    /// run() on several pictures or frame pairs at once, `rows[i]` those of frames[i]: each layer is streamed to the card
+    /// once for all of them, and every picture gets the rows it gets alone. Together at most the largest frame's patches.
+    bool run_batch(std::span<const Frame> frames, int pool, std::vector<std::vector<float>>& rows, std::string& err,
+                   std::vector<float>* shuffled = nullptr);
+    /// The patches a batch may hold: what fits the borrowed scratch, or the largest frame's
+    /// where the scratch holds no picture and the lender makes room.
+    int batch_patches() const;
+    /// The pictures of a request in order, as many at a time as batch_patches() holds: `done(i, rows, n_rows, w, h)` takes
+    /// each one's rows (false: stop).
+    bool encode_images(const std::vector<std::vector<uint8_t>>& files,
+                       const std::function<bool(size_t, std::vector<float>&&, int, int, int)>& done, std::string& err);
+    /// A video's sampled frames (`n` frames of w x h, the video plan's size, RGB, in time order) a two-frame group at a
+    /// time (an odd last frame paired with itself), pooled by the geometry's video_pool: `group(rows, n)` takes each
+    /// group's rows (false: stop). `per_group` the rows of a group.
     bool encode_frames(const std::vector<uint8_t>& frames, int n, int w, int h,
                        const std::function<bool(const std::vector<float>&, int)>& group, int& per_group, std::string& err);
-    /// The region goes back to the driver and its room to the lender.
+    /// Drop the view of borrowed scratch or free the owned region, then return the loan.
     void release();
 
     struct Impl;

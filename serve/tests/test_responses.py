@@ -198,7 +198,7 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names["mcp_fs.read"], ("mcp_fs", "read", "function"))
         self.assertEqual(names["apply_patch"], (None, "apply_patch", "custom"))
         self.assertEqual(skipped, ["web_search"])
-        self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": "none"})[0])
+        self.assertEqual(request_tools({"tools": TOOLS, "tool_choice": "none"}), request_tools({"tools": TOOLS}))
 
     def test_additional_tools_supply_the_live_set_when_top_level_tools_are_absent(self):
         tools, names, skipped = request_tools({"input": [
@@ -247,6 +247,21 @@ class Parsing(unittest.TestCase):
         ]}, tools, names)
         self.assertEqual([tool["name"] for tool in filtered], ["notes.summarize"])
         self.assertEqual(mode, "auto")
+
+    def test_mcp_schema_in_a_namespace_and_search_replay(self):
+        schema = {"type": "object", "properties": {"path": {"type": "string"}}}
+        member = {"name": "read", "inputSchema": schema}
+        ns = {"type": "namespace", "name": "fs", "tools": [member]}
+        for req in ({"tools": [ns]}, {"tools": [{"type": "tool_search"}],
+                                     "input": [{"type": "tool_search_output", "tools": [ns]}]}):
+            tools, _, _ = request_tools(req)
+            self.assertEqual(next(t for t in tools if t["name"] == "fs.read")["parameters"], schema)
+        member["inputSchema"] = {"properties": []}
+        with self.assertRaises(ResponsesError) as e:
+            request_tools({"tools": [ns]})
+        self.assertEqual(e.exception.param, "tools[0].tools[0].inputSchema.properties")
+        member["parameters"] = {"type": "object"}
+        self.assertEqual(request_tools({"tools": [ns]})[0][0]["parameters"], member["parameters"])
 
     def test_a_function_schema_that_is_not_an_object_is_refused(self):
         for bad in ("x", ["a"], 5, True):

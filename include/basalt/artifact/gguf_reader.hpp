@@ -175,6 +175,18 @@ inline const char* ggml_type_name(uint32_t t) {
     case 210: return "STQ_P1_N60";
     case 211: return "STQ_P1_N62";
     case 212: return "STQ_P1_N64";
+    // STQ-Trellis PAIR1 W18 experts (kernels/cpu/exl3_cpu.hpp): 217 + (n - 44) / 2, n = 44 .. 64
+    case 217: return "STQ_P1_W18_N44";
+    case 218: return "STQ_P1_W18_N46";
+    case 219: return "STQ_P1_W18_N48";
+    case 220: return "STQ_P1_W18_N50";
+    case 221: return "STQ_P1_W18_N52";
+    case 222: return "STQ_P1_W18_N54";
+    case 223: return "STQ_P1_W18_N56";
+    case 224: return "STQ_P1_W18_N58";
+    case 225: return "STQ_P1_W18_N60";
+    case 226: return "STQ_P1_W18_N62";
+    case 227: return "STQ_P1_W18_N64";
     default:
         return "?";
     }

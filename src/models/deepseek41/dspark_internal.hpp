@@ -199,6 +199,12 @@ struct DsparkDrafter::Impl {
             const cudaError_t ce = cudaStreamEndCapture(st, &g);
             const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
             if (g) cudaGraphDestroy(g);
+            if (ce == cudaSuccess && ci == cudaErrorMemoryAllocation) {   // only retry a successfully captured body
+                (void) cudaGetLastError();
+                exec = nullptr;
+                body();
+                return true;
+            }
             if (ci != cudaSuccess) {
                 err = std::string("dspark: graph capture: ") + cudaGetErrorString(ci);
                 return false;

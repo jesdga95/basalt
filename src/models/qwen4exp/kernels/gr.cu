@@ -132,6 +132,21 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
     }
 }
 
+namespace {
+__global__ void write_rows_kernel(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj, int n, int hc) {
+    const size_t t = blockIdx.x, c = blockIdx.y;
+    const float w = 2.0f * (1.0f / (1.0f + expf(-(inj[t * hc + c] / (float) hc))));
+    float* r = R + (t * hc + c) * n;
+    for (int d = threadIdx.x; d < n; d += blockDim.x) r[d] = fmaf(bo[t * n + d], w, r[d]);
+}
+}  // namespace
+
+void gr_write_rows(float* R, const float* block_out, const float* inject, int rows, const GrShapes& s, void* stream) {
+    if (rows < 1) return;
+    write_rows_kernel<<<dim3((unsigned) rows, (unsigned) s.hc), 256, 0, (cudaStream_t) stream>>>(R, block_out, inject, (int) s.n_embd, (int) s.hc);
+    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("gr_write_rows: launch failed");
+}
+
 void gr_write(const float* R, const float* block_out, const float* inject, const GrShapes& s, float* R_out,
               void* stream) {
     if (s.n_embd <= 0 || s.hc <= 0) return;

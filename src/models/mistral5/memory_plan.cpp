@@ -3,13 +3,16 @@
 // functions the start calls) and the tier's placement (model::plan_tier) from the tier's own reserve. With gpu-mode tensor,
 // each card's share of plan_tp2's split (model_tp2.cpp) and the expert store's slots (tp_split_slots).
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/routed_split.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/models/context_room.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -24,7 +27,7 @@ namespace {
 // free memory once the start is ready, against the plan's sums: the CUDA runtime's own memory, the prompt path's cuBLAS handle,
 // the kernel modules the first windows load, the page tables of the registered RAM. The same on a 16 GB and a 32 GB card, at
 // every context and for both KV formats.
-constexpr uint64_t kRuntimeBytes = 338ull << 20;
+constexpr uint64_t kRuntimeBytes = 274ull << 20;
 // Of those, what the engine's context takes before the tier opens, which the plan's own context does not show: the free
 // memory the tier is sized from is this much below the plan's reading minus the weights (the start's refusal at the least
 // placement moves with it).
@@ -35,7 +38,7 @@ constexpr uint64_t kPeerMainLess = 27ull << 20, kPeerCardBytes = 99ull << 20;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
-// The device bytes of plan()'s tensors, in plan()'s order: each one allocation. `missing` names the first tensor the pack lacks.
+// The 256-byte-aligned pieces of plan()'s single dense weight arena. `missing` names the first tensor the pack lacks.
 struct Dense {
     const Pack& pk;
     uint64_t bytes = 0;
@@ -46,7 +49,7 @@ struct Dense {
             if (missing.empty()) missing = name;
             return;
         }
-        bytes += core::cuda_malloc_bytes(t->bytes);
+        bytes += (t->bytes + 255) & ~uint64_t(255);
     }
     void ports(const std::string& b, const char* port) {
         for (const char* k : {"_read", "_write", "_retain"}) add(b + port + k);
@@ -123,8 +126,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     p.host.available = ask.host_available;
     if (req.sessions > 1) {
         p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
-    } else if (req.vision) {
-        p.why = "mistral5: --gpu-mode tensor does not support --vision";
+    } else if (req.vision && !g.vision) {
+        p.why = "mistral5: --vision: the pack has no image encoder";
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full is not supported with mistral5";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
@@ -191,8 +194,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.reason = "mistral5: " + d.missing + " is missing";
         return;
     }
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
-    const int vr = sz.verify_rows;
+    const int vr = verify_window_rows(req, drafts);
     // the head's 2-bit verify proxy, split as the head is
     const bool vhead = basalt::kernels::mx_vhead_supported((int) E, (int) (V / 2), vr);
     if (vhead) d.add(basalt::kernels::mx_vproxy_bytes((int) E, V / 2), basalt::kernels::mx_vproxy_bytes((int) E, V / 2));
@@ -251,7 +253,12 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
     p.host.pinned += TpPromptPath::host_bytes(vr);
     platform::HostMemory hm;
-    const uint64_t pin = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
+    const bool have_hm = platform::host_available_memory(hm);
+    const uint64_t pin = have_hm ? hm.pinnable : ask.host_available;
+    // plan_tp2 stages the encoder before opening the expert store. The dry run has not paid for it yet.
+    if (req.vision && g.vision)
+        p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, hm, platform::ram_reserve())
+                                 : ImageEncoder::staged_bytes_ring(g);
     const bool store_mtp = layers == g.n_moe + 1;
     TpSlotSplit sp, sp_full;
     std::string reason;
@@ -284,65 +291,9 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
 
 }  // namespace
 
-void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
-    const model::LoadRequest& req = ask.req;
-    const bool tensor = req.gpus.mode == program::GpuMode::Tensor;
-    if (req.gpus.mode != program::GpuMode::One && req.gpus.mode != program::GpuMode::Peer && !tensor) {
-        p.reason = "mistral5: the dry run covers one card, gpu-mode peer and gpu-mode tensor";
-        return;
-    }
-    if (tensor && ask.cards.size() != 2) {
-        p.reason = "mistral5: gpu-mode tensor takes exactly two cards";
-        return;
-    }
-    struct Read {
-        Pack pack;
-        std::string err;
-        bool ok = false;
-    };
-    const Read& read = ask.reads->get<Read>([&](Read& r) {
-        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
-        if (req.paths.empty()) r.err = "no model path";
-    });
-    if (!read.ok) {
-        p.reason = "mistral5: " + read.err;
-        return;
-    }
-    if (ask.kv != "fp8" && ask.kv != "int8") {
-        p.reason = "mistral5: unsupported --kv '" + ask.kv + "' (use fp8 or int8)";
-        return;
-    }
-    if (tensor) {
-        plan_tensor(ask, read.pack, p);
-        return;
-    }
-    const Geometry& g = read.pack.geo;
-    // the MTP block's experts are the pack's last layer: without the drafter nothing reads them (plan())
-    const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
-    const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
-    std::vector<ExpertLayer> experts = read.pack.experts;
-    if (!mtp) experts.resize((size_t) g.n_moe);
-    const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
-    const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
-    p.kv = ask.kv;
-    p.context = want;
-    p.longest = g.context_length;
-    const int layers = (int) experts.size();
-    p.experts_total = (int64_t) layers * g.n_expert;
-    for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
-    p.host.available = ask.host_available;
-
-    model::CardMemory c;
-    c.device = ask.cards[0].device;
-    c.role = "main";
-    c.free = ask.cards[0].free;
-    c.total = ask.cards[0].total;
-    const program::VramReserve reserve =
-        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
-    c.reserve = (uint64_t) reserve.mib << 20;
-
-    // plan(): the dense tensors to the card, one allocation each; the token embedding in mapped host memory
-    Dense d{read.pack, 0, {}};
+uint64_t dense_weight_bytes(const Pack& pack, bool mtp, std::string& missing) {
+    const Geometry& g = pack.geo;
+    Dense d{pack, 0, {}};
     d.add("output");
     d.add("output_norm");
     d.add("readout");
@@ -373,33 +324,114 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"}) d.add(std::string("mtp.") + k);
         d.sdsa("mtp.");
         d.moe("mtp.");
+    }
+    missing = d.missing;
+    return d.bytes;
+}
+
+void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+    const model::LoadRequest& req = ask.req;
+    const bool tensor = req.gpus.mode == program::GpuMode::Tensor;
+    if (req.gpus.mode != program::GpuMode::One && req.gpus.mode != program::GpuMode::Peer && !tensor) {
+        p.reason = "mistral5: the dry run covers one card, gpu-mode peer and gpu-mode tensor";
+        return;
+    }
+    if (tensor && ask.cards.size() != 2) {
+        p.reason = "mistral5: gpu-mode tensor takes exactly two cards";
+        return;
+    }
+    struct Read {
+        Pack pack;
+        std::string err;
+        bool ok = false;
+    };
+    const Read& read = ask.reads->get<Read>([&](Read& r) {
+        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
+        if (req.paths.empty()) r.err = "no model path";
+    });
+    if (!read.ok) {
+        p.reason = "mistral5: " + read.err;
+        return;
+    }
+    if (ask.kv != "fp8" && ask.kv != "int8") {
+        p.reason = "mistral5: unsupported --kv '" + ask.kv + "' (use fp8 or int8)";
+        return;
+    }
+    if (tensor) {
+        if (!req.adapters.empty()) {
+            p.why = kNoAdapters;
+            return;
+        }
+        plan_tensor(ask, read.pack, p);
+        return;
+    }
+    Geometry g = read.pack.geo;
+    adapter::Cost adapters;
+    if (std::string why; !req.adapters.empty()) {
+        if (!adapter::cost(adapter_places(g), req.adapters, adapters, why)) {
+            p.why = "--adapter: " + why;
+            return;
+        }
+        g.adapter_rank = std::max(1, adapters.rank);
+    }
+    // the MTP block's experts are the pack's last layer: without the drafter nothing reads them (plan())
+    const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
+    const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
+    std::vector<ExpertLayer> experts = read.pack.experts;
+    if (!mtp) experts.resize((size_t) g.n_moe);
+    const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
+    p.kv = ask.kv;
+    p.context = want;
+    p.longest = g.context_length;
+    const int layers = (int) experts.size();
+    p.experts_total = (int64_t) layers * g.n_expert;
+    for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
+    p.host.available = ask.host_available;
+
+    model::CardMemory c;
+    c.device = ask.cards[0].device;
+    c.role = "main";
+    c.free = ask.cards[0].free;
+    c.total = ask.cards[0].total;
+    const program::VramReserve reserve =
+        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
+    c.reserve = (uint64_t) reserve.mib << 20;
+
+    // plan(): the dense tensors packed into one 256-byte-aligned arena; the token embedding in mapped host memory
+    std::string missing;
+    const uint64_t dense_b = dense_weight_bytes(read.pack, mtp, missing);
+    if (!missing.empty()) {
+        p.reason = "mistral5: " + missing + " is missing";
+        return;
+    }
+    uint64_t w_bytes = core::cuda_malloc_bytes(dense_b);
+    if (mtp) {
         std::vector<int32_t> ids;
         std::string path, note;
         if (const std::string e = read_draft_ids(g.n_vocab, ids, path, note); !e.empty()) {
             p.why = "mistral5: " + e;
         } else {
-            d.bytes += draft_head_bytes(g, ids.size());
+            w_bytes += draft_head_bytes(g, ids.size());
         }
     }
     if (const TensorRef* t = read.pack.find("token_embd")) p.host.pinned += t->bytes;
-    if (!d.missing.empty()) {
-        p.reason = "mistral5: " + d.missing + " is missing";
-        return;
-    }
     if (req.vision) {
         if (!g.vision) {
             p.why = "mistral5: --vision: the pack has no image encoder";
         } else {
-            p.host.pinned += ImageEncoder::staged_bytes(g);
+            platform::HostMemory vis_hm;
+            const bool have_hm = platform::host_available_memory(vis_hm);
+            p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
+                                     : ImageEncoder::staged_bytes_ring(g);
         }
     }
-    c.weights = d.bytes;
+    c.weights = w_bytes + adapters.dense;
 
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
-    if (c.free > c.weights + kContextBytes)   // the start reads the free memory with its context made
-        c.weights += vhead_bytes(g, experts, sz, want, req.expert_cache, c.free - c.weights - kContextBytes, c.reserve);
-    const uint64_t slot = expert_slot(experts);
-    const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+    const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
+    const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
+    c.weights += vhead_bytes(g, experts, sz, req.expert_cache, free_b, c.reserve);
+    const uint64_t available = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor";
@@ -408,15 +440,15 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     } else if (c.weights > c.free) {
         p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
-    } else if (sz.need + c.reserve > free_b) {
-        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(free_b >> 20) +
-                " MiB available; lower --max-context or use --kv int8";
+    } else if (sz.need + c.reserve > available) {
+        p.why = models::context_room_refusal(want, sz.need + c.reserve, c.reserve, available);
     }
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.pool;
-    c.kv_per_token = cell_bytes(g, kv, mtp);
-    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
+    c.kv_per_token = sz.kv_per_token;
+    p.host.pinned += sz.kv_host_bytes;
+    const core::ExpertTier::Reserve r = tier_reserve(sz);
 
     model::TierAsk t;
     for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);
@@ -430,6 +462,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.caches = r.caches;
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
+    t.resident_budget = req.resident_budget;
+    if (req.mmap_experts) t.diag_tier_ram = 0;
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
         t.host_available = hm.shared_room(true);
@@ -451,8 +485,19 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     peers.reserve = (uint64_t) req.peer_reserve_mib << 20;
     for (size_t i = 0; i < req.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) std::max(req.peer_reserves_mib[i], 0) << 20);
     c.runtime = kContextBytes;
-    model::plan_tier_card(c, t, layers, "mistral5: not enough device memory for the expert tier", p,
-                          req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
+    const model::TierFit fit = model::plan_tier_card(c, t, layers, "mistral5: not enough device memory for the expert tier", p,
+                                                     req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
+    // the routed reads' host room, where the start opens it (PromptPath::routed_fits, routed_measure): from what the tier, its spare
+    // places and the buffers above leave of the RAM
+    if (p.why.empty() && p.cards.size() == 1 && !req.reproducible && !req.diag_tier_frozen && fit.file == 0 && fit.start < g.n_expert) {
+        const RoutedRoom room = routed_room(g.n_expert, g.n_used, g.n_latent);
+        const uint64_t spare = fit.main > 0 ? fit.one_each_ram : 0;
+        if (routed_room_opens(core::ram_tier_room(hm, t.ram_reserve, true, core::plan_reserve(t.ram_reserve) - t.ram_reserve),
+                              p.host.total() + spare, room)) {
+            p.host.pinned += room.pinned();
+            p.host.pageable += room.pageable;
+        }
+    }
     // the start's own bytes beside the tier, counted after it (the tier's reserve keeps them free)
     model::CardMemory& m = p.cards.front();
     m.workspace = scratch_bytes(g, sz.batch_rows, sz.verify_rows, want, mtp);

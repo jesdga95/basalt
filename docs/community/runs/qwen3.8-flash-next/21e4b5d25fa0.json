@@ -1,0 +1,38 @@
+{
+  "submitter": "Bycel",
+  "date": "2026-12-26",
+  "commit": "8139f6d835",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 51.0,
+      "sm_mhz": 2947,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 63.6,
+  "os": "Linux",
+  "quant": "IQ3_XXS",
+  "kv": "int8",
+  "prefill_16k_tps": 3441.9,
+  "prefill_64k_tps": 3706.7,
+  "decode_tps": 120.8,
+  "decode_conv_tps": 87.2,
+  "decode_struct_tps": 134.9,
+  "decode_prose_tps": 93.6,
+  "accept_conv_pct": 75.6,
+  "accept_struct_pct": 96.6,
+  "accept_prose_pct": 61.9,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.7,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

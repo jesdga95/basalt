@@ -107,7 +107,7 @@ class TestCommunityCalibrate(unittest.TestCase):
 
 
 class TestServeSoak(unittest.TestCase):
-    def _start_server(self, hang_chat=False):
+    def _start_server(self, hang_chat=False, truncated=False):
         unblock = threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
@@ -145,13 +145,16 @@ class TestServeSoak(unittest.TestCase):
                     payload = (
                         'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
                         'data: {"usage":{"completion_tokens":1},"choices":[]}\n\n'
-                        'data: [DONE]\n\n'
                     ).encode()
+                    ending = b"data: [DONE]\n\n"
                 else:
                     payload = (
                         'data: {"type":"content_block_delta","delta":{"text":"ok"}}\n\n'
                         'data: {"type":"message_delta","usage":{"output_tokens":1}}\n\n'
                     ).encode()
+                    ending = b'data: {"type":"message_stop"}\n\n'
+                if not truncated:
+                    payload += ending
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(payload)))
@@ -185,6 +188,27 @@ class TestServeSoak(unittest.TestCase):
         q400.err = "too long"
         q400.done = True
         self.assertFalse(soak.is_bad(q400))
+
+    def test_stream_requires_a_terminal_event_unless_cancelled(self):
+        for truncated in (False, True):
+            srv, _, base = self._start_server(truncated=truncated)
+            try:
+                for kind in ("openai", "anthropic"):
+                    with self.subTest(kind=kind, truncated=truncated):
+                        q = soak.Req(kind, "normal")
+                        soak.stream(base, q, "hello", 16)
+                        self.assertEqual(q.tokens, 1)
+                        self.assertEqual(soak.is_bad(q), truncated)
+                        cancelled = soak.Req(kind, "cancel")
+                        soak.stream(base, cancelled, "hello", 16, cancel_after=1)
+                        self.assertTrue(cancelled.cancelled)
+                        self.assertFalse(soak.is_bad(cancelled))
+                        self.assertEqual(cancelled.tokens, 1)
+                        self.assertEqual(soak.series([cancelled], cancelled.last, cancelled.last + 1, 1), [1.0])
+            finally:
+                soak._SERVED.pop(base, None)
+                srv.shutdown()
+                srv.server_close()
 
     def test_run_topics_returns_nonzero_on_hang_and_zero_on_ok(self):
         srv_ok, _, base_ok = self._start_server(hang_chat=False)
@@ -228,6 +252,19 @@ class TestServeSoak(unittest.TestCase):
 
 
 class TestBatchIdentity(unittest.TestCase):
+    def test_ram_count_is_not_inferred_from_rounded_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "engine.log"
+            placement = ("experts live in VRAM 23.2 GiB (37%), peer GPU 0.0 GiB (0%), "
+                         "RAM 40.1 GiB (63%), file (SSD) 0.0 GiB (0%)")
+            log.write_text(placement)
+            self.assertIsNone(bi.ram_experts(log))
+            for line, count in (("experts: 15576 of 24576 in RAM", 15576),
+                                ("experts: 0 of 24576 in RAM", 0),
+                                ("expert homes of 64 per layer: GPU 37 RAM 27", 27)):
+                log.write_text(placement + ", " + line)
+                self.assertEqual(bi.ram_experts(log), count)
+
     def test_failed_slot_cannot_match_a_successful_reference(self):
         # Both streams emit exactly the reference IDs. Only the final record distinguishes the failure.
         for terminal in ("BDONE 1 2 room 1.0", "BDONE 1 2 cancel 1.0", "BDONE 1 2 error 1.0",
@@ -238,6 +275,12 @@ class TestBatchIdentity(unittest.TestCase):
                                            "BDONE 0 2 length 1.0", terminal]
                 with self.assertRaisesRegex(RuntimeError, "BDONE 1"):
                     bi.run_slots(engine, [(0, "1"), (1, "2")], 2)
+
+    def test_multiline_fixture_keeps_the_body_and_suffix(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "struct.ids"
+            path.write_bytes(b"1, 2\r\n3,4,5,\r\n6\r\n")
+            self.assertEqual(bi.fixture_ids(path.parent, "struct"), "1,2,3,4,5,6")
 
     def test_cli_returns_engine_failure_and_closes_worker(self):
         engine = mock.Mock()
@@ -306,6 +349,40 @@ class TestBatchIdentity(unittest.TestCase):
 
 
 class TestGreedyIdentity(unittest.TestCase):
+    def test_solo_completion_requires_a_matching_count_and_a_real_finish(self):
+        for records in (["DONE 0 2 0 0 error"], ["DONE 0 2 0 0 stop"], ["T 42", "DONE 1 2 0 0 cancel"],
+                        ["T 42", "DONE 2 2 0 0 length"], ["T 42", "DONE 1 2 0 0 length"], ["T 42", "DONE"],
+                        ["T 42", "DONE bad 2 0 0 stop"], ["T foo", "DONE 1 2 0 0 stop"]):
+            with self.subTest(records=records), tempfile.TemporaryDirectory() as td, mock.patch.object(gi.subprocess, 'Popen') as popen:
+                proc = popen.return_value
+                proc.stdout = io.StringIO('READY\n' + '\n'.join(records) + '\n')
+                proc.wait.return_value = 0
+                self.assertIsNone(gi.run('ref', 'mock', [], ['1,2'], 2, Path(td)))
+                engine = mock.Mock()
+                engine.read.side_effect = records
+                with self.assertRaises(RuntimeError):
+                    gi.Engine.gen(engine, '1,2', 2)
+
+    def test_solo_accepts_eos_and_effective_limit(self):
+        for records in (["T 42", "DONE 1 2 0 0 stop"], ["RESUME 0 2 1", "T 42", "DONE 1 2 0 0 length"]):
+            engine = mock.Mock()
+            engine.read.side_effect = records
+            self.assertEqual(gi.Engine.gen(engine, '1,2', 2), [42])
+
+    def test_failed_completions_are_not_greedy_identity(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(gi.subprocess, 'Popen') as popen:
+            def start(*args, **kwargs):
+                proc = mock.Mock(stdout=io.StringIO('READY\n' + 'DONE 0 2 0 0 error\n' * len(gi.PROMPTS)))
+                proc.wait.return_value = 0
+                return proc
+            popen.side_effect = start
+            for name in gi.PROMPTS:
+                (Path(td) / (name + '.ids')).write_text('1,2')
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                result = gi.main(['a', 'b', '--model', 'mock', '--fixtures', td])
+            self.assertEqual(result, 2)
+            self.assertNotIn('GREEDY IDENTICAL', out.getvalue())
+
     def _make_pack(self, path: Path, arch: str) -> None:
         w = mf.ModelWriter(str(path))
         w.add_bytes("meta", json.dumps({"version": 2, "gguf_kv": {"general.architecture": arch}}).encode())
@@ -328,6 +405,13 @@ class TestGreedyIdentity(unittest.TestCase):
             other = gi.build_args(str(Path(d) / "missing.basalt"), ["--max-context", "4096"])
             self.assertNotIn("--adapt-swaps", other)
             self.assertEqual(other[other.index("--max-context") + 1], "4096")
+
+    def test_fixtures_folder_of_an_architecture(self):
+        bench = ROOT / "data" / "bench"
+        self.assertEqual(gi.arch_fixtures(bench, "glm5-next"), bench / "glm5next")
+        self.assertEqual(gi.arch_fixtures(bench, "gemma4"), bench / "gemma4")
+        for arch in ("qwen4exp", "no-such-arch", "", None):
+            self.assertEqual(gi.arch_fixtures(bench, arch), bench, arch)
 
     def test_slots_flags_follow_the_flag_table(self):
         """--short-read is Flash-Next's; a model the table does not list it for is never started with it."""

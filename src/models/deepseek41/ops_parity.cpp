@@ -4,6 +4,7 @@
 // microbench lines.
 #include "models/deepseek41/kernels/test_util.hpp"
 #include "models/deepseek41/ops.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -56,6 +57,48 @@ int main() {
         std::printf("copy_rows T=%d: to host %s, past the end %s, back %s\n", T, same ? "same" : "DIFFER",
                     tail ? "untouched" : "WRITTEN", same_back ? "same" : "DIFFER");
         v.expect(same && tail && same_back, "copy_rows moves the rows' bytes and nothing else");
+    }
+
+    // stage_rows_q8_1: single-pass host staging + Q8_1 quantization, bitwise identical to copy_rows + quantize_q8_1_rows
+    // across all decode window widths (1..8) and independent of window width / token position.
+    {
+        const size_t q8_row_bytes = (size_t) (kN / 32) * 36;
+        const std::vector<float> x_all = dstest::randn((size_t) kMaxT * kN, 17);
+        Dev<float> dx_all(x_all);
+        Dev<uint8_t> q8_ref_all((size_t) kMaxT * q8_row_bytes);
+        basalt::kernels::quantize_q8_1_rows(dx_all.p, kMaxT, kN, q8_ref_all.p, st);
+        check(cudaStreamSynchronize(st), "q8 ref sync");
+        const std::vector<uint8_t> q8_ref = q8_ref_all.down();
+
+        Dev<uint8_t> q8_got((size_t) kMaxT * q8_row_bytes);
+        for (int T : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            std::fill(xh, xh + (size_t) kMaxT * kN, -1.f);
+            check(cudaMemsetAsync(q8_got.p, 0x5a, q8_got.n, st), "q8 poison");
+            stage_rows_q8_1(dx_all.p, dxh, q8_got.p, T, kN, st);
+            check(cudaStreamSynchronize(st), "stage_rows_q8_1 sync");
+            const bool host_same = std::memcmp(xh, x_all.data(), (size_t) T * kN * sizeof(float)) == 0;
+            const bool host_tail =
+                std::all_of(xh + (size_t) T * kN, xh + (size_t) kMaxT * kN, [](float f) { return f == -1.f; });
+            const std::vector<uint8_t> qb = q8_got.down();
+            const size_t nbytes = (size_t) T * q8_row_bytes;
+            const bool q8_same = std::memcmp(qb.data(), q8_ref.data(), nbytes) == 0;
+            const bool q8_tail = std::all_of(qb.begin() + (ptrdiff_t) nbytes, qb.end(),
+                                             [](uint8_t b) { return b == 0x5a; });
+            std::printf("stage_rows_q8_1 T=%d: host %s, q8_1 %s, tail %s\n", T, host_same ? "bitwise" : "DIFFER",
+                        q8_same ? "bitwise" : "DIFFER", (host_tail && q8_tail) ? "untouched" : "WRITTEN");
+            v.expect(host_same && host_tail && q8_same && q8_tail,
+                     "stage_rows_q8_1 matches copy_rows + quantize_q8_1_rows bitwise");
+        }
+        // position independence: row 5 alone matches row 5 of T=8 bitwise
+        std::fill(xh, xh + (size_t) kN, -1.f);
+        check(cudaMemsetAsync(q8_got.p, 0x5a, q8_row_bytes, st), "q8 poison pos");
+        stage_rows_q8_1(dx_all.p + (size_t) 5 * kN, dxh, q8_got.p, 1, kN, st);
+        check(cudaStreamSynchronize(st), "stage_rows_q8_1 pos sync");
+        const std::vector<uint8_t> qp = q8_got.down();
+        const bool pos_ok = std::memcmp(xh, x_all.data() + (size_t) 5 * kN, (size_t) kN * sizeof(float)) == 0 &&
+                            std::memcmp(qp.data(), q8_ref.data() + (size_t) 5 * q8_row_bytes, q8_row_bytes) == 0;
+        std::printf("stage_rows_q8_1 position independence: %s\n", pos_ok ? "bitwise" : "DIFFER");
+        v.expect(pos_ok, "stage_rows_q8_1 independent of token position");
     }
 
     std::mt19937 g(11);
@@ -183,11 +226,27 @@ int main() {
     }
 
     Dev<float> dx((size_t) kMaxT * kN);
+    Dev<uint8_t> dq8((size_t) kMaxT * (kN / 32) * 36);
     for (int T : {1, 3}) {
         char name[64];
         std::snprintf(name, sizeof name, "copy_rows T=%d to host", T);
         dstest::bench_line(name, dstest::bench_stream_us([&](void* s) { copy_rows(dx.p, dxh, T * kN, s); }),
                            (double) T * kN * 4);
+    }
+    for (int T : {1, 4, 6, 8}) {
+        const double bytes = (double) T * kN * 8.0 + (double) T * (kN / 32) * 36.0;
+        char name[64];
+        std::snprintf(name, sizeof name, "stage_rows unfused T=%d", T);
+        dstest::bench_line(name, dstest::bench_stream_us([&](void* s) {
+                               copy_rows(dx.p, dxh, T * kN, s);
+                               basalt::kernels::quantize_q8_1_rows(dx.p, T, kN, dq8.p, s);
+                           }),
+                           bytes);
+        std::snprintf(name, sizeof name, "stage_rows_q8_1 T=%d", T);
+        dstest::bench_line(name, dstest::bench_stream_us([&](void* s) {
+                               stage_rows_q8_1(dx.p, dxh, dq8.p, T, kN, s);
+                           }),
+                           bytes);
     }
     Dev<int32_t> dw(kMaxWords);
     dstest::bench_line("copy_words 18 to host", dstest::bench_stream_us([&](void* s) { copy_words(dw.p, dwh, 18, s); }),
