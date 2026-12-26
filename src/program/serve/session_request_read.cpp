@@ -416,7 +416,7 @@ Flow SessionRequest::read_to(int64_t to) {
             const bool beside = gs.beside;
             pr.between = gs.between;
             pr.others = rt_.batch_running();
-            std::optional<ConvCheckpoint> root;   // kept once the read is in: a stopped one leaves no cells to resume on
+            std::optional<ConvCheckpoint> root;
             if (at < root_inside && root_inside < end && !runtime_.touch_check(root_inside, ConvCheckpoint::kRoot)) {
                 pr.checkpoint_at = root_inside;
                 pr.checkpoint = [&](int64_t pos, const basalt::core::RunningState& st, std::string& error) {
@@ -441,13 +441,14 @@ Flow SessionRequest::read_to(int64_t to) {
                 return park_prompt(give_way.chunk_rows);
             }
             if (beside && r.ok()) progress_line("PP", end);
+            if (r.ok() && root) {   // also of a read stopped past it: the cells before it are in
+                runtime_.ckd_finish();   // the save before this one lands first, as in checkpoint_at
+                runtime_.keep_check(std::move(*root));
+            }
             if (!runtime_.halted()) {
                 at = end;
                 resumed_chunk = 0;
-                if (r.ok() && root) {
-                    runtime_.ckd_finish();   // the save before this one lands first, as in checkpoint_at
-                    runtime_.keep_check(std::move(*root));
-                } else if (r.ok() && at == root_inside && !rt_.checkpoint_at(at, ConvCheckpoint::kRoot, ids)) {
+                if (r.ok() && at == root_inside && !rt_.checkpoint_at(at, ConvCheckpoint::kRoot, ids)) {
                     std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
                     return Flow::error;
                 }

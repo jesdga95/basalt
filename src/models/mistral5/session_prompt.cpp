@@ -217,7 +217,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
         done = t0;
-        if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
+        if (r.progress && (n > kRows || t0 / (64 * kRows) > (t0 - n) / (64 * kRows) || t0 == r.n_tokens)) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);
         }
