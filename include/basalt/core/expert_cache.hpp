@@ -97,12 +97,16 @@ inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pa
     return true;
 }
 
+/// Check both output names at load and again at each save, before opening the temporary file.
+bool check_profile_save_path(const std::string& path, const std::string& model, std::string& err);
+
 /// Writes `ranked` in the profile format: `1, n_layers, n_expert, n_ranked, n_ranked` (uint32), the pairs (uint16
 /// layer, uint16 expert), then the n_layers x n_expert int32 table of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete, so a reader (the
 /// next start) never sees half a file.  False with `err` when it could not be written.
-bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
+bool write_expert_profile(const std::string& path, const std::string& model, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
 
+class ExpertSource;
 class ExpertCache {
 public:
     static constexpr uint64_t kReadPast = 4096;   ///< bytes after the last slot of open_sized's arena (the kernels' last loads)
@@ -242,6 +246,9 @@ public:
     /// `fill_slot_blocking`'s copy on the same (legacy) stream, but queued: many slots are refilled with one
     /// `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
     bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+    /// `fill_slot_queued` for a list of (layer * n_expert + expert, slot): the blobs that left RAM are read side by side
+    /// first, so no copy waits for its pages one fault at a time.  `src` keeps its blobs in place during the call.
+    bool refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills, std::string& err);
     bool sync_queued(std::string& err);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS

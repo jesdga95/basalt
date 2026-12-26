@@ -24,7 +24,7 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
             integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? [0-9]{1,16})?
             root ::= "{" space and-kv ( "," space ( also-kv also-rest | additional-kv ( "," space additional-kv )* ) )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
@@ -159,7 +159,7 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
             alternative-1 ::= ref-definitions-bar
             decimal-part ::= [0-9]{1,16}
             integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? [0-9]{1,16})?
             ref-definitions-bar ::= "{" space  (ref-definitions-bar-b-kv )? space "}"
             ref-definitions-bar-b-kv ::= "\"b\"" space ":" space number
             ref-definitions-foo ::= "{" space  (ref-definitions-foo-a-kv )? space "}"
@@ -200,7 +200,7 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
             integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? [0-9]{1,16})?
             root ::= "{" space  (a-kv a-rest | b-kv )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
             string ::= "\"" char* "\""
@@ -248,7 +248,7 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
             d-rest ::= ( "," space c-kv )?
             decimal-part ::= [0-9]{1,16}
             integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? [0-9]{1,16})?
             root ::= "{" space  (a-kv a-rest | b-kv b-rest | d-kv d-rest | c-kv )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
@@ -336,7 +336,7 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
         R"""(
             decimal-part ::= [0-9]{1,16}
             integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? [0-9]{1,16})?
             number- ::= "{" space number-number-kv space "}"
             number-kv ::= "\"number\"" space ":" space number-
             number-number ::= "{" space number-number-root-kv space "}"
@@ -358,7 +358,7 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
             decimal-part ::= [0-9]{1,16}
             integral-part ::= [0] | [1-9] [0-9]{0,15}
             null ::= "null"
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? [0-9]{1,16})?
             object ::= "{" space ( string ":" space value ("," space string ":" space value)* )? space "}"
             root ::= value
             space ::= | " " | "\n"{1,2} [ \t]{0,20}

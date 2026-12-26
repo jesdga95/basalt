@@ -1,0 +1,47 @@
+{
+  "submitter": "MrTukTuk",
+  "date": "2026-12-23",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 55.8,
+      "sm_mhz": 2992,
+      "mem_mhz": 17800
+    },
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.1,
+      "sm_mhz": 2850,
+      "mem_mhz": 17800
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen Threadripper 7970X, 32 cores",
+  "ram_gbps": 169.6,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 38387.6,
+  "prefill_64k_tps": 35677.1,
+  "decode_tps": 1538.4,
+  "decode_conv_tps": 619.8,
+  "decode_struct_tps": 2766.5,
+  "decode_prose_tps": 593.5,
+  "accept_conv_pct": 45.1,
+  "accept_struct_pct": 97.2,
+  "accept_prose_pct": 43.5,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 17.1,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 59375 --kv int8"
+}

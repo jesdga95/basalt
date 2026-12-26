@@ -342,6 +342,25 @@ class BareZeroArgToolCall(unittest.TestCase):
         self.assertEqual([e.call.name for e in evs if e.kind == "tool_start"], ["clock"])
         self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"], [("clock", {})])
 
+    def test_cut_streamed_invoke_stays_open_and_uses_the_single_call_slot(self):
+        # An argument reached the client, but the model never wrote the invoke close.
+        reply = (" to=clock" + MESSAGE + CALLS + '<atem:invoke name="clock">'
+                 '<atem:parameter name="tz">UTC</atem:parameter>' + CALLS_END + EOM
+                 + START + "assistant to=get_trending" + MESSAGE + EOT)
+        for parallel in (False, True):
+            parser = GlimmerParser(True, self.OPTIONAL_ARG + self.ZERO_ARG, stream_tools=True)
+            MuseGlimmer().configure_tool_calls(parser, None, parallel=parallel)
+            events = []
+            for ch in _mg.written(reply):
+                events.extend(parser.feed(ch))
+            events.extend(parser.finish())
+            starts = [e.call.name for e in events if e.kind == "tool_start"]
+            self.assertEqual(starts, ["clock", "get_trending"] if parallel else ["clock"])
+            args = "".join(e.text for e in events if e.kind == "tool_args" and e.call.name == "clock")
+            self.assertEqual(args, '{"tz":"UTC"')
+            self.assertEqual([e.call.name for e in events if e.kind == "tool_call"],
+                             ["get_trending"] if parallel else [])
+
     def test_named_tool_choice_rejects_mismatched_bare_call_and_prevents_duplicates(self):
         tok = _mg.RequiredMultiTool.GlimmerByteTok()
         d = MuseGlimmer()

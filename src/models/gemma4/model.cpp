@@ -541,7 +541,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
 model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (tier_) {
         std::string err;
-        if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
+        if (!tier_->attach(err) || !(experts_ = TierExperts::make(geo(), stage_experts() > 0, *tier_, tier_rows_, err)))
             return {model::Status::Error, "gemma4: " + err};
     }
     {

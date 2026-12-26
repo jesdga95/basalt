@@ -314,11 +314,20 @@ std::string plan_field(const std::string& plan_answer, const std::string& name) 
     return e == std::string::npos ? std::string() : plan_answer.substr(b, e - b);
 }
 
-bool plan_takes_kv(const std::string& plan_answer, const std::string& format) {
-    const size_t at = plan_answer.find("\"supported\":[");
+// Whether the list `key` of the plan answer's "kv" object names `format`.
+static bool kv_list_has(const std::string& plan_answer, const std::string& key, const std::string& format) {
+    const size_t at = plan_answer.find("\"" + key + "\":[");
     if (at == std::string::npos) return false;
     const size_t end = plan_answer.find(']', at);
     return end != std::string::npos && plan_answer.find("\"" + format + "\"", at) < end;
+}
+
+bool plan_takes_kv(const std::string& plan_answer, const std::string& format) { return kv_list_has(plan_answer, "supported", format); }
+
+std::string plan_community_kv(const std::string& plan_answer) {
+    if (plan_takes_kv(plan_answer, "int8") && !kv_list_has(plan_answer, "experimental", "int8")) return "int8";
+    const std::string named = plan_field(plan_answer, "community_kv");
+    return !named.empty() && plan_takes_kv(plan_answer, named) ? named : std::string();
 }
 
 std::string fixtures_for(const std::string& dir, const std::string& plan_answer) {
@@ -435,8 +444,7 @@ std::string arg_value(const std::vector<std::string>& args, const std::string& f
 // every value the engine keeps (each `--exp` adds its settings) is appended each time.  A word that does not begin
 // with "--" after a flag is its value.
 void merge_args(std::vector<std::string>& args, const std::vector<std::string>& add) {
-    static const std::vector<std::string> kept = {"--exp", "--control-vector", "--control-vector-scaled", "--image",
-                                                  "--image-at"};
+    static const std::vector<std::string> kept = {"--exp", "--image", "--image-at", "--adapter"};
     for (size_t i = 0; i < add.size(); ++i) {
         const bool value = i + 1 < add.size() && add[i + 1].rfind("--", 0) != 0;
         if (add[i].rfind("--", 0) != 0) { args.push_back(add[i]); continue; }

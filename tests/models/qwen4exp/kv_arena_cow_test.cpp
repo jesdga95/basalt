@@ -1,5 +1,7 @@
 // tests/models/qwen4exp/kv_arena_cow_test.cpp - KvArena copy-on-write prefix sharing and non-page-aligned rewinds
 // (pos % page_cells != 0). Needs a CUDA device with VMM; skips (77) without one.
+#include "basalt/core/elastic_array.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -27,7 +29,49 @@ std::vector<uint8_t> read_bytes(const uint8_t* dev, uint64_t n) {
     if (cudaMemcpy(out.data(), dev, (size_t) n, cudaMemcpyDeviceToHost) != cudaSuccess) out.clear();
     return out;
 }
+
+#ifdef BASALT_TEST_VMM_FAULTS
+int g_fail_map_only_at = 0;
+int g_fail_set_access_at = 0;
+int g_fail_map_host_at = 0;
+int g_map_only_hits = 0;
+int g_set_access_hits = 0;
+int g_map_host_hits = 0;
+
+void reset_vmm_faults() {
+    g_fail_map_only_at = g_fail_set_access_at = g_fail_map_host_at = 0;
+    g_map_only_hits = g_set_access_hits = g_map_host_hits = 0;
+}
+#endif
 }  // namespace
+
+#ifdef BASALT_TEST_VMM_FAULTS
+extern "C" {
+bool __real__ZN6basalt4core3vmm8map_onlyEPhmy(uint8_t* va, uint64_t bytes, unsigned long long handle);
+bool __wrap__ZN6basalt4core3vmm8map_onlyEPhmy(uint8_t* va, uint64_t bytes, unsigned long long handle) {
+    if (g_fail_map_only_at > 0 && --g_fail_map_only_at == 0) { ++g_map_only_hits; return false; }
+    return __real__ZN6basalt4core3vmm8map_onlyEPhmy(va, bytes, handle);
+}
+bool __real__ZN6basalt4core3vmm10set_accessEPhmbPb(uint8_t* va, uint64_t bytes, bool read_only, bool* out_of_memory);
+bool __wrap__ZN6basalt4core3vmm10set_accessEPhmbPb(uint8_t* va, uint64_t bytes, bool read_only, bool* out_of_memory) {
+    if (g_fail_set_access_at > 0 && --g_fail_set_access_at == 0) {
+        ++g_set_access_hits;
+        if (out_of_memory) *out_of_memory = false;
+        return false;
+    }
+    return __real__ZN6basalt4core3vmm10set_accessEPhmbPb(va, bytes, read_only, out_of_memory);
+}
+unsigned long long __real__ZN6basalt4core3vmm8map_hostEPhmPb(uint8_t* va, uint64_t bytes, bool* out_of_memory);
+unsigned long long __wrap__ZN6basalt4core3vmm8map_hostEPhmPb(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+    if (g_fail_map_host_at > 0 && --g_fail_map_host_at == 0) {
+        ++g_map_host_hits;
+        if (out_of_memory) *out_of_memory = false;
+        return 0;
+    }
+    return __real__ZN6basalt4core3vmm8map_hostEPhmPb(va, bytes, out_of_memory);
+}
+}
+#endif
 
 int main() {
     int n = 0;
@@ -146,6 +190,223 @@ int main() {
         check(long_src.mapped_bytes() > 0 && long_src.shared_bytes() == 0,
               "long_src stays backed with zero shared bytes after reused_dst unmaps");
     }
+
+    // Usable/shareable classification and 131072-cell multi-granule preservation across COW reset, rewind, and shorter share.
+    {
+        KvArena rope_only;
+        check(rope_only.open({4096}, 1024, kPageCells, err), "open contents-only arena");
+        rope_only.set_contents(0, std::vector<uint8_t>(4096, 1));
+        check(rope_only.usable() && !rope_only.has_shareable(), "contents-only arena is usable and non-shareable");
+        check(src.usable() && src.has_shareable(), "KV cache arena is usable and shareable");
+
+        constexpr int64_t kLongPages = 32768;   // 131072 cells (4 cells/page)
+        KvArena s0, s1, s_short;
+        check(s0.open(page_bytes, kLongPages, kPageCells, err, tail_bytes) &&
+                  s1.open(page_bytes, kLongPages, kPageCells, err, tail_bytes) &&
+                  s_short.open(page_bytes, kLongPages, kPageCells, err, tail_bytes),
+              "open 131072-cell arenas");
+        s0.set_extent_cells(4096);
+        s1.set_extent_cells(4096);
+        s_short.set_extent_cells(4096);
+        check(s0.map(20000, err) && s_short.map(4000, err), "map 131072-cell sources");
+
+        const uint64_t seed_bytes = 4000ull * page_bytes[0];   // 16000 cells of codes
+        std::vector<uint8_t> s0_seed((size_t) seed_bytes);
+        for (uint64_t p = 0; p < 4000; ++p)
+            for (uint64_t off = 0; off < page_bytes[0]; ++off)
+                s0_seed[(size_t) (p * page_bytes[0] + off)] = byte_for(p + 11, off);
+        check(cudaMemcpy(s0.array(0), s0_seed.data(), s0_seed.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "seed 131072-cell source");
+
+        // 1. Admitted 32768 cells with 16000 COW-shared prefix -> drop to 0 -> preserve floor back to 32768 (zero_slot / restore).
+        check(s1.share_prefix_from(s0, 16000, err) > 0 && err.empty(), "share 16000 prefix into s1");
+        check(s1.map(32768, err) && s1.cells() >= 32768, "back 32768 admitted cells on s1");
+        const int64_t prev_cells = s1.cells();
+        check(s1.unmap(0, err) && s1.cells() == 0, "drop shared prefix to 0");
+        check(s1.map(prev_cells, err) && s1.cells() >= prev_cells, "restore full prev_cells floor after drop");
+        std::vector<uint8_t> marker(page_bytes[0], 0x5a);
+        const uint64_t far_off = (uint64_t) (32764 / kPageCells) * page_bytes[0];
+        check(cudaMemcpy(s1.array(0) + far_off, marker.data(), marker.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "write near end of preserved 32768-cell floor after zero/restore");
+        check(read_bytes(s0.array(0), seed_bytes) == s0_seed, "sibling s0 unchanged after drop+reback+write");
+
+        // 2. Admitted 32768 cells with 16000 shared prefix -> rewind at 4002 (trim stale RO past 4096) -> preserve 32768 floor.
+        check(s1.share_prefix_from(s0, 16000, err) > 0 && err.empty(), "re-share 16000 prefix into s1");
+        check(s1.map(32768, err) && s1.cells() >= 32768, "back 32768 cells before rewind");
+        const int64_t rewind_prev = s1.cells();
+        check(s1.unmap(4096, err) && s1.privatize_from(4002, err), "trim stale RO tail and privatize rewind point");
+        check(s1.map(rewind_prev, err) && s1.cells() >= rewind_prev, "restore full floor after rewind trim");
+        const uint64_t mid_off = (uint64_t) ((4002 + 749) / kPageCells) * page_bytes[0];
+        check(cudaMemcpy(s1.array(0) + mid_off, marker.data(), marker.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(s1.array(0) + far_off, marker.data(), marker.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "write +749 and tail cells after rewind without unmapped fault");
+        check(read_bytes(s0.array(0), seed_bytes) == s0_seed, "sibling s0 unchanged after rewind+tail writes");
+
+        // 3. Already-admitted 32768 cells with 16000 shared prefix -> shorter 4000-cell share trims stale RO -> restore 32768 floor.
+        check(s1.share_prefix_from(s0, 16000, err) > 0 && err.empty(), "re-share 16000 prefix before shorter share");
+        check(s1.map(32768, err) && s1.cells() >= 32768, "back 32768 cells before shorter share");
+        const int64_t copy_prev = s1.cells();
+        check(s1.share_prefix_from(s_short, 4000, err) > 0 && err.empty(), "shorter share trims stale RO tail");
+        check(s1.map(copy_prev, err) && s1.cells() >= copy_prev, "restore full floor after shorter share");
+        check(cudaMemcpy(s1.array(0) + mid_off, marker.data(), marker.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(s1.array(0) + far_off, marker.data(), marker.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "write +749 and tail cells after shorter share without unmapped fault");
+        check(s0.usable() && s1.usable() && s_short.usable(), "all 131072-cell arenas remain usable");
+    }
+
+#ifdef BASALT_TEST_VMM_FAULTS
+    // Injected partial VMM mapping/access failures: verify rollback leaves no usable partial arena, releases
+    // physical pages back to the reservoir/driver, and lets a fresh slot reuse those pages cleanly.
+    {
+        int dev = 0;
+        check(cudaGetDevice(&dev) == cudaSuccess, "get current device for fault-injection suite");
+        uint64_t created = 0, released = 0;
+        const basalt::core::PageSource pages{
+            [&](uint64_t bytes, bool* oom) {
+                const auto handle = basalt::core::vmm::create(bytes, oom);
+                if (handle) ++created;
+                return handle;
+            },
+            [&](unsigned long long handle) {
+                basalt::core::vmm::release(handle);
+                ++released;
+            },
+        };
+        // Hold a large enough floor so all slot mappings stay inside the reservoir and reuse is directly observable.
+        const uint64_t floor_bytes = 512ull << 20;
+        basalt::core::KvReservoir res;
+        check(res.hold(floor_bytes, gran, pages, err), "hold reservoir floor for fault-injection suite");
+        auto vram_free_mib = [] {
+            size_t fb = 0, tb = 0;
+            (void) basalt::core::gpu_mem_info(&fb, &tb);
+            return (double) fb / (1024.0 * 1024.0);
+        };
+        KvArena::set_card_reservoir(dev, &res);
+        KvArena f_src, f_map_bad, f_share_bad, f_priv_bad, f_fresh;
+        check(f_src.open(page_bytes, kPages, kPageCells, err, tail_bytes) &&
+                  f_map_bad.open(page_bytes, kPages, kPageCells, err, tail_bytes) &&
+                  f_share_bad.open(page_bytes, kPages, kPageCells, err, tail_bytes) &&
+                  f_priv_bad.open(page_bytes, kPages, kPageCells, err, tail_bytes) &&
+                  f_fresh.open(page_bytes, kPages, kPageCells, err, tail_bytes),
+              "open arenas for VMM fault-injection suite");
+        KvArena::set_card_reservoir(dev, nullptr);
+        for (KvArena* a : {&f_src, &f_map_bad, &f_share_bad, &f_priv_bad, &f_fresh}) a->set_extent_cells(4096);
+        check(f_src.map(16000, err), "map fault-injection source arena");
+        const uint64_t seed_bytes = prefix_pages * page_bytes[0];
+        std::vector<uint8_t> seed((size_t) seed_bytes);
+        for (uint64_t p = 0; p < prefix_pages; ++p)
+            for (uint64_t off = 0; off < page_bytes[0]; ++off)
+                seed[(size_t) (p * page_bytes[0] + off)] = byte_for(p + 37, off);
+        check(cudaMemcpy(f_src.array(0), seed.data(), seed.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "seed fault-injection source");
+
+        // 1. Partial mapping failure during KvArena::map() on array 1 (after array 0 mapped 80+ granules).
+        const uint64_t free_before_map = res.free_bytes();
+        const uint64_t created_before_map = created;
+        const double vram_before_map = vram_free_mib();
+        reset_vmm_faults();
+        g_fail_map_only_at = 82;   // inside array 1 after array 0 completed
+        check(!f_map_bad.map(16000, err) && g_map_only_hits == 1, "partial map_only failure aborts KvArena::map");
+        reset_vmm_faults();
+        check(!f_map_bad.usable() && f_map_bad.cells() == 0 && f_map_bad.mapped_bytes() == 0,
+              "partial map rollback leaves no usable partial arena");
+        check(!f_map_bad.map(4000, err), "poisoned arena refuses subsequent map");
+        const uint64_t free_after_map_fail = res.free_bytes();
+        const double vram_after_map_fail = vram_free_mib();
+        check(free_after_map_fail == free_before_map,
+              "partial map rollback returns all physical pages to reservoir");
+        check(f_fresh.map(16000, err) && f_fresh.usable() && f_fresh.cells() >= 16000,
+              "fresh slot maps cleanly after partial map failure");
+        const uint64_t created_after_map_retry = created;
+        const double vram_after_map_retry = vram_free_mib();
+        std::printf("fault[map_only]: res_free_mib before=%.1f after_rollback=%.1f after_retry=%.1f "
+                    "vram_free_mib before=%.1f after_rollback=%.1f after_retry=%.1f created_delta=%llu\n",
+                    free_before_map / 1048576.0, free_after_map_fail / 1048576.0, res.free_bytes() / 1048576.0,
+                    vram_before_map, vram_after_map_fail, vram_after_map_retry,
+                    (unsigned long long) (created_after_map_retry - created_before_map));
+        check(created_after_map_retry == created_before_map,
+              "fresh slot reuses released reservoir pages without extra allocations");
+        check(f_fresh.unmap(0, err) && res.free_bytes() == free_before_map, "fresh slot unmaps back to reservoir");
+
+        // 2. Partial access failure during KvArena::share_prefix_from() (array 0 succeeds, array 1 set_access fails).
+        reset_vmm_faults();
+        g_fail_set_access_at = 3;   // array 0 dst+src = calls 1..2; array 1 dst set_access = call 3
+        check(f_share_bad.share_prefix_from(f_src, 16000, err) == 0 && !err.empty() && g_set_access_hits == 1,
+              "set_access failure aborts KvArena::share_prefix_from");
+        reset_vmm_faults();
+        check(!f_share_bad.usable() && f_share_bad.cells() == 0 && f_share_bad.mapped_bytes() == 0 &&
+                  f_share_bad.shared_bytes() == 0,
+              "share_prefix_from access-failure rollback leaves no usable partial arena");
+        check(f_src.usable() && f_src.shared_bytes() == 0 && read_bytes(f_src.array(0), seed_bytes) == seed,
+              "source arena stays usable and byte-exact after destination share access failure");
+        check(res.free_bytes() == free_before_map, "failed share leaks zero reservoir pages");
+
+        // 3. Access failure during KvArena::privatize_from() remap: verify rollback releases both prior tail and
+        // newly allocated COW page, leaves no usable partial arena, and fresh slot reuses the released pages.
+        check(f_priv_bad.share_prefix_from(f_src, 16000, err) == expected_shared && err.empty(),
+              "share prefix into f_priv_bad");
+        check(f_priv_bad.map(16000, err), "map tail on f_priv_bad");
+        const uint64_t free_with_priv_bad = res.free_bytes();
+        const uint64_t created_before_priv = created;
+        const double vram_before_priv = vram_free_mib();
+        reset_vmm_faults();
+        g_fail_set_access_at = 2;   // call 1 = tmp_va RW, call 2 = remapped base_+off RW
+        check(!f_priv_bad.privatize_from(8003, err) && g_set_access_hits == 1,
+              "remap set_access failure aborts KvArena::privatize_from");
+        reset_vmm_faults();
+        check(!f_priv_bad.usable() && f_priv_bad.cells() == 0 && f_priv_bad.mapped_bytes() == 0 &&
+                  f_priv_bad.shared_bytes() == 0,
+              "privatize_from access-failure rollback leaves no usable partial arena");
+        const uint64_t free_after_priv_fail = res.free_bytes();
+        const double vram_after_priv_fail = vram_free_mib();
+        check(free_after_priv_fail == free_before_map && free_after_priv_fail > free_with_priv_bad,
+              "privatize_from failure releases all private tail and COW pages back to reservoir");
+        check(f_src.usable() && f_src.shared_bytes() == 0 && read_bytes(f_src.array(0), seed_bytes) == seed,
+              "source arena stays usable and byte-exact after privatize access failure");
+        check(f_fresh.share_prefix_from(f_src, 16000, err) == expected_shared && err.empty(),
+              "fresh slot shares prefix after privatize access failure");
+        check(f_fresh.map(16000, err) && f_fresh.privatize_from(8003, err) && f_fresh.usable(),
+              "fresh slot maps and privatizes cleanly after rollback");
+        const uint64_t created_after_priv_retry = created;
+        const double vram_after_priv_retry = vram_free_mib();
+        std::printf("fault[privatize_set_access]: res_free_mib held=%.1f after_rollback=%.1f after_retry=%.1f "
+                    "vram_free_mib before=%.1f after_rollback=%.1f after_retry=%.1f created_delta=%llu\n",
+                    free_with_priv_bad / 1048576.0, free_after_priv_fail / 1048576.0, res.free_bytes() / 1048576.0,
+                    vram_before_priv, vram_after_priv_fail, vram_after_priv_retry,
+                    (unsigned long long) (created_after_priv_retry - created_before_priv));
+        check(created_after_priv_retry == created_before_priv,
+              "fresh slot retry reuses released pages without extra driver allocations");
+        const uint64_t shared_code_bytes = seed_bytes / gran * gran;
+        check(read_bytes(f_fresh.array(0), shared_code_bytes) ==
+                  std::vector<uint8_t>(seed.begin(), seed.begin() + (ptrdiff_t) shared_code_bytes),
+              "fresh slot retry shared+privatized bytes match source");
+        check(f_fresh.unmap(0, err) && f_src.unmap(0, err), "unmap fault-injection arenas");
+        check(res.free_bytes() == res.owned_bytes(), "all reservoir pages accounted for after fault suite");
+
+        // 4. Host-VMM partial mapping failure on ElasticArray::ensure() (exercises host backing path when supported).
+        if (const uint64_t hgran = basalt::core::vmm::host_granularity(); hgran > 0) {
+            const uint64_t chunk_cap = std::max<uint64_t>(hgran, 8ull << 20);
+            const uint64_t total_bytes = chunk_cap * 2;
+            basalt::core::ElasticArray h_bad, h_fresh;
+            check(h_bad.open(total_bytes, err, 1, false, true) && h_bad.host_vmm(), "open host-VMM array");
+            reset_vmm_faults();
+            g_fail_map_host_at = 2;   // fail second chunk after first host chunk maps
+            check(!h_bad.ensure(total_bytes, 0, err) && g_map_host_hits == 1,
+                  "partial host-VMM map_host failure aborts ensure");
+            reset_vmm_faults();
+            check(!h_bad.usable() && h_bad.backed() == 0,
+                  "host-VMM partial map rollback leaves no usable partial array");
+            check(!h_bad.ensure(hgran, 0, err), "poisoned host-VMM array refuses subsequent ensure");
+            check(h_fresh.open(total_bytes, err, 1, false, true) && h_fresh.ensure(total_bytes, 0, err) &&
+                      h_fresh.usable() && h_fresh.backed() == total_bytes,
+                  "fresh host-VMM array maps cleanly after rollback");
+            std::printf("fault[host_vmm]: gran=%llu backed_after_rollback=%llu fresh_backed=%llu\n",
+                        (unsigned long long) hgran, (unsigned long long) h_bad.backed(),
+                        (unsigned long long) h_fresh.backed());
+        }
+        (void) released;
+    }
+#endif
 
     check(cudaGetLastError() == cudaSuccess, "no sticky CUDA error");
     std::printf(fails == 0 ? "kv_arena_cow_test: ok\n" : "kv_arena_cow_test: %d failures\n", fails);

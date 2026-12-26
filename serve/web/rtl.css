@@ -46,7 +46,6 @@ html[dir="rtl"] #chat.open { transform: none; }
 html[dir="rtl"] #chat .x, html[dir="rtl"] .bnp .xb { margin-right: 0; margin-left: -6px; }
 html[dir="rtl"] #chat .x.nw { margin-right: 0; margin-left: -8px; }
 html[dir="rtl"] #chat .pk .pp { left: auto; right: -12px; }
-html[dir="rtl"] #chat .buddy { right: auto; left: 12px; }
 html[dir="rtl"] #chat .bb ul, html[dir="rtl"] #chat .bb ol { padding-left: 0; padding-right: 20px; }
 html[dir="rtl"] #chat .bb th, html[dir="rtl"] #chat .bb td { text-align: right; }
 html[dir="rtl"] #chat .bb th[align=right], html[dir="rtl"] #chat .bb td[align=right] { text-align: left; }

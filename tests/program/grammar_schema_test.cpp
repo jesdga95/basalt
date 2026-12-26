@@ -20,6 +20,7 @@ static void test_scalars() {
     CHECK(i && ok(i, "-12") && ok(i, "0") && !pre(i, "1.") && !pre(i, "01"));
     auto f = build(R"({"type":"number"})");
     CHECK(f && ok(f, "1.5e-3") && ok(f, "-0.25") && !pre(f, "1,5"));
+    CHECK(f && ok(f, "1e-05") && ok(f, "2.5E+08") && !ok(f, "1e-") && !pre(f, "01"));
     auto s = build(R"({"type":"string"})");
     CHECK(s && ok(s, "\"a b\\n\\u00e9\"") && !pre(s, "\"a\nb") && !pre(s, "a"));
     auto sl = build(R"({"type":"string","minLength":2,"maxLength":3})");
@@ -78,8 +79,12 @@ static void test_ref() {
     // a recursive reference
     auto tree = build(R"({"$ref":"#/definitions/node","definitions":{"node":{"type":"object","properties":{"v":{"type":"integer"},"kids":{"type":"array","items":{"$ref":"#/definitions/node"}}},"required":["v"]}}})");
     CHECK(tree && ok(tree, R"({"v":1,"kids":[{"v":2},{"v":3,"kids":[{"v":4}]}]})") && !pre(tree, R"({"v":1,"kids":[{"kids")"));
+    // "#" is the document itself, "#name" an anchor
+    auto root = build(R"({"type":"object","properties":{"v":{"type":"integer"},"kids":{"type":"array","items":{"$ref":"#"}}},"required":["v"]})");
+    CHECK(root && ok(root, R"({"v":1,"kids":[{"v":2},{"v":3,"kids":[{"v":4}]}]})") && !pre(root, R"({"v":1,"kids":[{"kids")"));
     std::string err;
     CHECK(json_schema_to_gbnf(R"({"$ref":"#/nope"})", err).empty() && !err.empty());
+    CHECK(json_schema_to_gbnf(R"({"type":"object","properties":{"a":{"$ref":"#name"}}})", err).empty() && !err.empty());
     CHECK(json_schema_to_gbnf("{", err).empty());
 }
 
@@ -977,6 +982,7 @@ int run_grammar_schema_test() {
     test_boolean_schemas();
     test_schema_regressions();
     test_unordered_nested_objects();
+    test_required_key_order();
     test_mixed_union_and_param_close_exclusion();
     test_strict_keeps_required_enum();
     test_required_text_or_object();

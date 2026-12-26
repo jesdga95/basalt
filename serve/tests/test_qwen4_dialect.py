@@ -9,6 +9,7 @@ from serve import frontend
 from serve.models import dialect_for
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import MARK, TAG_OF, Qwen4, _as_text, is_qwen4_template
+from serve.models.qwen4_encoding import Qwen4ChatEncoder
 
 
 class TestQwen4ForcedOpening(unittest.TestCase):
@@ -151,6 +152,30 @@ class ParserTest(unittest.TestCase):
                     evs = events(text, thinking, tools, cuts)
                     self.assertTrue(all(e.kind in ("reasoning", "content") for e in evs), evs)
                     self.assertEqual(split(evs), (reasoning, content, []), cuts)
+
+    def test_a_value_that_quotes_a_call_end_streams_whole(self):
+        end = "\n</parameter>\n</function>\n</tool_call>"
+        tools = [{"name": "write", "parameters": {"type": "object", "properties": {
+            "text": {"type": "string"}, "note": {"type": ["string", "null"]}}}}]
+        for value in ("old" + end + "\nmore", "old" + end,
+                      "a" + end + "\n<tool_call>\n<function=f>\n<parameter=p>\nb" + end + "\nc"):
+            for name in ("text", "note"):                       # streamed as it arrives, and once it is whole
+                # the call's own tags are control tokens, the quoted ones ordinary text
+                text = (MARK["<tool_call>"] + f"\n<function=write>\n<parameter={name}>\n" + value +
+                        "\n</parameter>\n</function>\n" + MARK["</tool_call>"])
+                for step in (1, 3, len(text)):
+                    with self.subTest(value=value, name=name, step=step):
+                        parser = Qwen4().parser(False, tools)
+                        evs = [e for i in range(0, len(text), step) for e in parser.feed(text[i:i + step])]
+                        evs += parser.finish()
+                        self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"], [{name: value}])
+                        self.assertEqual(json.loads("".join(e.text for e in evs if e.kind == "tool_args")), {name: value})
+
+        # cut inside the value: no call that holds only its beginning
+        text = (MARK["<tool_call>"] + "\n<function=write>\n<parameter=text>\nold" + end + "\nmore")
+        parser = Qwen4().parser(False, tools)
+        evs = parser.feed(text) + parser.finish(capped=True)
+        self.assertEqual([e.call for e in evs if e.kind == "tool_call"], [])
 
     def test_a_call_straight_after_the_thinking(self):
         text = ("need the file</think><tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n"
@@ -339,6 +364,56 @@ class RealTemplateTest(unittest.TestCase):
                            {"role": "tool", "tool_call_id": "b", "content": "B"}, {"role": "tool", "tool_call_id": "a", "content": "A"}],
                           add_generation_prompt=False)
         self.assertLess(out.index("<|im_start|>tool\nA\n"), out.index("<|im_start|>tool\nB\n"))
+
+
+class TerseKwargTest(unittest.TestCase):
+    """chat_template_kwargs.terse reaches the Qwen4 encoder; a non-bool is a request error."""
+
+    def kwargs(self, **req):
+        return frontend.openai_to_messages({"messages": [{"role": "user", "content": "hi"}], **req})[2]
+
+    def test_terse_kwarg_passes_through(self):
+        self.assertEqual(self.kwargs(chat_template_kwargs={"terse": False}), {"terse": False})
+        self.assertEqual(self.kwargs(chat_template_kwargs={"terse": True}), {"terse": True})
+
+    def test_a_non_bool_terse_is_a_request_error(self):
+        with self.assertRaises(ValueError):
+            self.kwargs(chat_template_kwargs={"terse": "no"})
+
+
+class TerseServerDefaultTest(unittest.TestCase):
+    """The server's `terse` option (config "terse": true): the block is on for Qwen4 requests that set no
+    chat_template_kwargs.terse; a request's own value wins and other models ignore it."""
+
+    def service(self, dialect, terse):
+        from serve.engine.mock import MockEngine
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, dialect.template(""), model_name="m", dialect=dialect)
+        svc.terse = terse
+        return svc
+
+    def prompt(self, svc, **kwargs):
+        return svc.render_text([{"role": "user", "content": "hi"}], None, svc.thinking_kwargs(kwargs))[0]
+
+    def test_flag_is_on_unless_the_request_names_terse(self):
+        block = Qwen4ChatEncoder.TERSE_INSTRUCTIONS
+        svc = self.service(Qwen4(), True)
+        self.assertIn(block, self.prompt(svc))
+        self.assertNotIn(block, self.prompt(svc, terse=False))
+        self.assertNotIn(block, self.prompt(self.service(Qwen4(), False)))
+
+    def test_other_models_ignore_the_flag(self):
+        dialect = Qwen4()
+        dialect.terse_block = False
+        self.assertEqual(self.prompt(self.service(dialect, True)), self.prompt(self.service(Qwen4(), False)))
+
+    def test_server_flag_parses(self):
+        from serve.config import build_parser
+        ap = build_parser()
+        self.assertIs(ap.parse_args([]).terse, False)
+        self.assertIs(ap.parse_args(["--terse"]).terse, True)
 
 
 if __name__ == "__main__":

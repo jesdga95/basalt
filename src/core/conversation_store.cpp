@@ -53,9 +53,13 @@ ConversationStore::~ConversationStore() {
 bool ConversationStore::another_writes_locked() {
     if (writer_lock_.handle != -1) return false;
     basalt::platform::FileLock probe;
-    if (!basalt::platform::try_lock_file(dir_ + "/" + kWriterName, probe)) return true;
-    basalt::platform::unlock_file(probe);
-    return false;
+    if (basalt::platform::try_lock_file(dir_ + "/" + kWriterName, probe)) {
+        basalt::platform::unlock_file(probe);
+        return false;
+    }
+    // Only contention says another process writes: a lock file that cannot be opened (a missing .shared, a
+    // directory in its place) is a permanent failure, not a writer - gc proceeds instead of skipping forever.
+    return basalt::platform::lock_failed_on_contention();
 }
 
 bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error) {
@@ -67,12 +71,27 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
     dir_ = dir;
     identity_ = identity;
     budget_ = budget;
-    basalt::platform::make_dirs(dir_ + "/" + kShared);
+    if (!basalt::platform::make_dirs(dir_ + "/" + kShared)) {
+        error = "conversation store: cannot create " + dir_ + "/" + kShared;
+        return false;
+    }
+    DirLock dl(*this);   // before mu_: no conversation is placed while the directory is listed
+    if (!dl.held()) {    // another process owns the directory: a failed open deletes and indexes nothing
+        error = "conversation store: cannot lock " + dir_ + "/" + kLockName;
+        return false;
+    }
+    auto reset_index = [&] {   // a failed open leaves no partial index: a retry on this object starts clean
+        entries_.clear();
+        parts_.clear();
+        queue_.clear();
+        queue_bytes_ = 0;
+        writing_bytes_ = 0;
+    };
     std::lock_guard<std::mutex> lk(mu_);
-    DirLock dl(*this);   // no conversation is placed while the directory is listed: each one listed has its files listed
     std::vector<basalt::platform::DirFile> files;
     if (!basalt::platform::list_files(dir_, files)) {
         error = "conversation store: cannot list " + dir;
+        reset_index();
         return false;
     }
     std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.mtime < b.mtime; });
@@ -98,6 +117,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
         auto e = index_file(f, why, stopped);
         if (stopped) {   // no read buffer: the files stay, for an open that has one
             error = "conversation store: cannot index " + dir + " (" + why + ")";
+            reset_index();
             return false;
         }
         if (!e) {   // fail closed: a file of this identity that does not check out is removed
@@ -183,14 +203,16 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
                             return true; }};
             uint64_t read = 0;
             size_t bad = 0;
-            const Read end = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, read_bufs_);
+            // not read_bufs_: a load on another thread may be using them
+            std::vector<std::unique_ptr<ConversationStoreBuffer>> bufs;
+            const Read end = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, bufs);
             if (end == Read::kStopped) {
                 stopped = true;
                 return nullptr;
             }
             ok = end == Read::kDone;
         }
-        ok = ok && key_of(e->ids, e->imgs, e->head.cvec != 0) == e->head.key;
+        ok = ok && key_of(e->ids, e->imgs, (uint64_t) e->head.position) == e->head.key;
         for (int64_t c : e->checks) ok = ok && c > 0 && c <= e->head.n_ids;
     }
     if (!ok) {
@@ -198,7 +220,7 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
         return nullptr;
     }
     e->key = e->head.key;
-    e->cvec = e->head.cvec != 0;
+    e->adapter = (uint64_t) e->head.position;
     for (uint64_t k : e->blocks) e->refs.push_back(part_name(identity_, 'b', k));
     for (uint64_t k : e->check_keys) e->refs.push_back(part_name(identity_, 's', k));
     return e;
@@ -269,15 +291,16 @@ void ConversationStore::refresh_locked() {
 
 // ------------------------------------------------------------------------------------------------ matching
 
-void ConversationStore::each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const {
+void ConversationStore::each_live(uint64_t adapter, const std::function<void(const std::vector<int32_t>&,
+                                                                             const std::vector<ConversationImageKey>&)>& f) const {
     if (!open_) return;
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& e : entries_)
-        if (e->mine && e->cvec == cvec && e->imgs.empty() && !e->ids.empty()) f(e->ids);
+        if (e->mine && e->adapter == adapter && !e->ids.empty()) f(e->ids, e->imgs);
 }
 
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,
-                                                 const std::vector<ConversationImageKey>& images, bool cvec) {
+                                                 const std::vector<ConversationImageKey>& images, uint64_t adapter) {
     Match best;
     if (!open_ || n < 2) return best;
     std::lock_guard<std::mutex> lk(mu_);
@@ -285,7 +308,7 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
     uint64_t best_used = 0;
     for (size_t i = 0; i < entries_.size(); ++i) {
         const Entry& e = *entries_[i];
-        if (!e.mine || e.cvec != cvec || e.ids.empty()) continue;
+        if (!e.mine || e.adapter != adapter || e.ids.empty()) continue;
         // the common prefix, in bulk first
         const size_t lim = std::min(e.ids.size(), n - 1);
         size_t common = 0;
@@ -315,23 +338,23 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
 }
 
 bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                              bool cvec) const {
+                              uint64_t adapter) const {
     if (!open_) return false;
-    const uint64_t key = key_of(ids, images, cvec);
+    const uint64_t key = key_of(ids, images, adapter);
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& e : entries_)
-        if (e->mine && e->key == key && e->ids == ids && e->imgs == images && e->cvec == cvec) return true;
+        if (e->mine && e->key == key && e->ids == ids && e->imgs == images && e->adapter == adapter) return true;
     return false;
 }
 
-bool ConversationStore::holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec) const {
+bool ConversationStore::holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, uint64_t adapter) const {
     if (!open_) return false;
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& c : checks) {
         const int64_t len = (int64_t) c.ids.size();
         if (len <= 0) return false;
         const auto covers = [&](const auto& e) {
-            if (!e->mine || e->cvec != cvec || e->ids.size() < c.ids.size()) return false;
+            if (!e->mine || e->adapter != adapter || e->ids.size() < c.ids.size()) return false;
             if (e->ids.size() != c.ids.size() && std::find(e->checks.begin(), e->checks.end(), len) == e->checks.end())
                 return false;
             return std::equal(c.ids.begin(), c.ids.end(), e->ids.begin()) &&
@@ -450,6 +473,7 @@ void ConversationStore::gc_locked(int64_t min_age) {
     // the references are every process's: what the directory holds is indexed first, under the lock that keeps
     // another process from placing or removing files meanwhile
     DirLock dl(*this);
+    if (!dl.held()) return;   // unguarded removal is worse than a skipped pass
     refresh_locked();
     if (another_writes_locked()) return;   // the files it takes up again are not told apart: that process's next pass
     const int64_t now = basalt::platform::file_time_now();
@@ -469,6 +493,7 @@ void ConversationStore::evict_locked(uint64_t need) {
     if (need > budget_) return;
     if (counted_bytes_locked() <= budget_ - need) return;
     DirLock dl(*this);
+    if (!dl.held()) return;
     unlink_unread_locked();   // what nobody uses goes first
     gc_locked(0);
     // what of it has to wait for another process's write is not for an eviction to make up
@@ -497,8 +522,9 @@ void ConversationStore::evict_locked(uint64_t need) {
 ConversationStore::Cleared ConversationStore::clear() {
     Cleared out;
     if (!open_) return out;
-    std::lock_guard<std::mutex> lk(mu_);
     DirLock dl(*this);
+    if (!dl.held()) return out;   // nothing is dropped without the directory's lock
+    std::lock_guard<std::mutex> lk(mu_);
     const uint64_t before = counted_bytes_locked();
     for (size_t i = entries_.size(); i-- > 0;) {
         if (!entries_[i]->mine) continue;
