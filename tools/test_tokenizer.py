@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -138,6 +139,44 @@ class PieceMemo(unittest.TestCase):
         a = memo.encode("hello world")
         a.append(-1)
         self.assertEqual(memo.encode("hello world")[-1] == -1, False)
+
+
+class Threads(unittest.TestCase):
+    """The server encodes prompts on several threads at once."""
+
+    class Scan:
+        """A compiled pattern that notes whether each scan was told to hold the GIL."""
+
+        def __init__(self, pattern, seen):
+            self.pattern, self.seen = pattern, seen
+
+        def findall(self, text, concurrent=None):
+            self.seen.append(concurrent)
+            return self.pattern.findall(text, concurrent=concurrent)
+
+        def finditer(self, text, concurrent=None):
+            self.seen.append(concurrent)
+            return self.pattern.finditer(text, concurrent=concurrent)
+
+    def test_every_scan_holds_the_gil(self):
+        tokens, merges, types = synthetic(CORPUS)
+        for pre in ("qwen35", "mistral5"):                  # one pattern, and several one after the other
+            tk, seen = T.Tokenizer(tokens, merges, types, pre=pre), []
+            text = "".join(CORPUS)
+            want = tk.encode(text, parse_special=True), tk.encode(text)
+            tk._res = [self.Scan(rx, seen) for rx in tk._res]
+            tk._special_re, tk._always_re = self.Scan(tk._special_re, seen), self.Scan(tk._always_re, seen)
+            self.assertEqual((tk.encode(text, parse_special=True), tk.encode(text)), want)
+            self.assertGreater(len(seen), 2)
+            self.assertEqual(set(seen), {False}, pre)
+
+    def test_threads_get_the_ids_of_one(self):
+        data = synthetic(CORPUS * 2)
+        texts = ["".join(CORPUS) + str(i) for i in range(16)]
+        want = [make(*data).encode(t, parse_special=True) for t in texts]
+        shared = make(*data)                                # they also share one memo
+        with ThreadPoolExecutor(8) as pool:
+            self.assertEqual(list(pool.map(lambda t: shared.encode(t, parse_special=True), texts)), want)
 
 
 class Extract(unittest.TestCase):

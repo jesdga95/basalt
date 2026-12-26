@@ -3,6 +3,8 @@
 Tencent's Hy4-flash (`tencent/Hy4-flash`). Runs with the same command as any model: `basalt serve PACK`. What it supports next
 to the others: [models](index.md). Rounding and quality: [precision](../precision/hy4-flash.md).
 
+Hy4.1-flash runs on the same architecture: [guide](hy41-flash.md).
+
 ## Pack
 
 The pack is `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
@@ -33,6 +35,36 @@ drafter. Precision figures: [precision](../precision/hy4-flash.md#hybrid-k-quant
 | [25L-Q5_K / 16L-Q4_K-Q5_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q5_K-Q4_K-Basalt) | Q5_K / Q4_K gate+up, Q5_K down | 159.7 GiB | 91.0 GiB (98.2 tot.) | 128 to 192 GB |
 | Official [Hy4-flash-NVFP4](https://huggingface.co/jesdga/Hy4-flash-Basalt) | NVFP4 / NVFP4 | 147.8 GiB | 77.8 GiB (85.4 tot.) | 128 GB (96 GB tight) |
 | [25L-Q4_K / 16L-Q3_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt) | Q4_K / Q3_K | 139.7 GiB | 71.0 GiB (78.2 tot.) | 96 GB (64 GB with SSD spill or 2-GPU `--peer-exclusive`) |
+| [STQ-Trellis 4.000 bpw (`v2`)](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt) | STQ `PAIR1` v8 (per-expert) | 138.6 GiB | 69.6 GiB (79.6 tot.; `split`: 71.2 GiB RAM) | 96 to 128 GB (0 % spill) |
+
+### Community STQ packs
+
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each of the 41 × 512 routed experts individually —
+Hessian-calibrated trellis coding over Hadamard-rotated tiles with activation-error compensation — directly from
+Tencent's BF16 checkpoint. The dense trunk (Q8_0 / BF16), the Engram table (59.01 GiB E4M3, kept in the file and read
+by row), the SigLIP2 vision tower and the DFly2 drafter stay as the hybrid packs keep them. Published on
+[Hugging Face](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt)
+([precision](../precision/hy4-flash.md#stq-trellis-pair1-v8-pack)):
+
+| Pack | Routed experts avg bpw | Disk | Active RAM + VRAM | System RAM |
+|---|---:|---:|---|---|
+| `Hy4-Flash-STQ-4.000bpw-v2.basalt` | 4.000 (69.55 GiB experts) | 138.59 GiB | 79.6 GiB total (`split` 2× 16 GB: 5,945 VRAM slots, 71.2 GiB RAM; `peer`: compact slots) | 96 to 128 GB (0 % disk spill) |
+
+SHA-256: `f0ab6e8d9929df6c2cc9a32eea3d679359deb81abfd7ce0eeed274ddbfd53be8` *(previous `v1` pack archived under Git tag `v1`)*
+
+```sh
+hf download florian862-art/Hy4-flash-STQ-Basalt Hy4-Flash-STQ-4.000bpw-v2.basalt --local-dir models
+```
+
+Runs on one GPU, two GPUs in `split` mode, or multi-GPU `peer` mode — on `peer`, compact per-expert slots hold each
+expert at its own size, and prompt chunks of 64 rows or more run through `StqPeerPrefill` beside the main card
+([cards](#cards)):
+
+```sh
+bin/basalt serve models/Hy4-Flash-STQ-4.000bpw-v2.basalt
+bin/basalt serve models/Hy4-Flash-STQ-4.000bpw-v2.basalt --gpu 0,1 --gpu-mode split
+bin/basalt serve models/Hy4-Flash-STQ-4.000bpw-v2.basalt --gpu 0,1 --gpu-mode peer
+```
 
 ## Architecture
 
@@ -41,8 +73,10 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
 - **Attention:** MLA over one shared latent. A position's cache row is 576 values (the normed 512-value latent and 64 roped
   values); attention has a learnable sink and a sigmoid output gate. 12 sparse layers (0, 1, 5, 9, ..., 41; 32 heads) keep
   every position's row, and an indexer picks the 2,048 positions each row attends: it pools one key per 4 positions and keeps
-  the best 511 groups plus the current one. Up to 2,048 positions it keeps them all. 30 sliding-window layers (64 heads) attend
-  the last 512 positions.
+  the best 511 groups plus the current one. Up to 2,048 positions it keeps them all. Beyond that point, a small difference
+  in scores can change which four positions make the cutoff. Verification windows of up to eight rows score each row
+  in the same FP32 accumulation order as single-token decoding. The 30 sliding-window layers (64 heads) attend the last
+  512 positions.
 - **MoE:** layer 0 is a dense FFN; layers 1 to 41 have 512 routed experts (top 16) and one shared expert. The routed experts
   run in a 1,536-wide latent: the layer projects its input down to it and the experts' sum back up, so an expert's three
   matrices are 1,536 x 1,536.
@@ -60,6 +94,9 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
   pack. Decode reads the ones a token routes to into the RAM tier and the CPU computes them there; a prompt chunk reads its
   file experts through two pinned buffers of 16 blobs straight to the card, one buffer filling while the other's copies run.
   A long prompt rereads them every chunk, so it reads slower than with every expert in RAM.
+- **STQ `v8` packs:** each expert keeps its own size in a compact slot — peer cards included, with no widest-blob padding —
+  and a prompt whose layers are all STQ stays out of the uniform expert ring: its layers stage or fuse their experts per
+  chunk (file experts one blob at a time through two pinned slots), and the tier's copies are not copied into a ring.
 - **Copies give way by use:** an expert that earns a main card slot takes the one whose expert was looked up least lately (every
   lookup counts, up to 15; the counts halve every 256 tokens and start again with each prompt), the one used longest ago among
   equals. An expert that recurs every few tokens keeps its copy through runs of experts that come once, and the experts of an
@@ -75,14 +112,17 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Context:** `--max-context` from 1,024 up to 1,048,576, default 8,192. The 12 sparse layers keep a row of every position;
   the window layers' rings do not grow.
-- **Cache precision:** `--kv fp16` (default) keeps the rows in fp16; `--kv fp8` stores vLLM's 656-byte FP8 row
-  ([precision](../precision/hy4-flash.md#attention-caches)); `--kv f32` keeps the sparse layers' rows in fp32, twice `fp16`'s.
+- **Cache precision** defaults to `--kv fp16`. Choose `--kv fp8` or the experimental `--kv int8` and `--kv nvfp4`
+  to compress the sparse rows. The window rings and pooled keys stay in FP16. See the
+  [layouts](../precision/hy4-flash.md#attention-caches) and [Hy4.1 quality results](../precision/hy41-flash.md#cache-precision).
   With the pooled indexer keys, a position takes:
 
   | | Per position | 128K | 256K | 1M |
   | --- | ---: | ---: | ---: | ---: |
   | `--kv fp16` | 14.6 KB | 1.8 GiB | 3.6 GiB | 14.3 GiB |
   | `--kv fp8` | 8.6 KB | 1.1 GiB | 2.1 GiB | 8.4 GiB |
+  | `--kv int8` | 9.2 KB | 1.1 GiB | 2.3 GiB | 9.0 GiB |
+  | `--kv nvfp4` | 5.8 KB | 0.7 GiB | 1.4 GiB | 5.6 GiB |
 
 - **KV pool:** every conversation backs its caches, and its slot's rings and logits, from each card's KV pool as it grows
   ([continuous batching](../architecture/continuous.md)). The pool holds one conversation of the whole `--max-context`; the
@@ -99,14 +139,17 @@ refused with the modes it runs.
 - **Peer:** the shared expert tier as DeepSeek's: each peer holds the experts of one block of layers, sized to its free memory (or by
   `gpu-share`), computes them in every decode window and takes its share of each prompt chunk. A peer that would hold nothing is
   refused. An sm_89 peer is taken in a `-DPEER_ADA=ON` build, and an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for
-  asymmetric pairs (such as a 32 GB main card paired with a 16 GB peer) or three to four cards.
+  asymmetric pairs (such as a 32 GB main card paired with a 16 GB peer) or three to four cards. On STQ `v8` packs the peer holds its
+  experts in compact per-expert slots, and prompt chunks of 64 rows or more run `StqPeerPrefill`: the peer computes its own experts
+  plus a share of the RAM ones priced by the measured link and compute rates — taking the chunk's activations in FP16 when every
+  expert it runs is large enough — and returns their rows beside the main card's.
 - **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..41`
   with the output head, sampling, and the DFly2 drafter; each card runs its own expert tier over one shared CPU expert pool and
   its own KV pool, and the slots work across both cards. The automatic cut weights each routed layer by its share of both cards' leftover
   expert VRAM so both cards balance expert hit rates; a cut past layer 25 is refused while drafting (the drafter reads target layers
-  25..41 on the second card). Best for two symmetric smaller Blackwell cards (such as two 16 GB cards), where splitting dense weights,
-  caches, and expert slots raises per-layer VRAM residency over `peer`; on a single 32 GB card or strongly asymmetric dual-GPU setups,
-  single-GPU or `peer` remains faster.
+  25..41 on the second card). STQ `v8` packs run the same split, the cut weighting each layer by its own blob bytes. Best for two
+  symmetric smaller Blackwell cards (such as two 16 GB cards), where splitting dense weights, caches, and expert slots raises
+  per-layer VRAM residency over `peer`; on a single 32 GB card or strongly asymmetric dual-GPU setups, single-GPU or `peer` remains faster.
 
 ## Long prompts
 
@@ -117,6 +160,9 @@ refused with the modes it runs.
   shorter prompt keeps the card's slots and puts its buffers beside them; the CPU takes RAM experts of 8 rows or fewer.
 - With a peer, each chunk's experts split between the cards: the peer computes its own and the RAM experts its
   link prices lower.
+- An STQ `v8` layer runs its VRAM-resident experts of 24 rows or fewer in grouped launches, and stages the rest per
+  expert: fused over the compressed blob when small, or dequantized to FP16 for the gate/up product, the clamped SwiGLU
+  and the down product when large.
 - The indexer scores every pooled key for every row, so its cost grows with the context. At 1,015,207 tokens with `--kv fp8`
   the prompt read in 486 s (2,090 tok/s, both cards at their default power limits) and a needle at 50 % was found. Needles at
   10, 50 and 90 % of a 253,410-token prompt were found with either cache format.
@@ -126,15 +172,15 @@ refused with the modes it runs.
 On when the pack has the DFly2 drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance, and the
 draft policy picks the window by expected tokens per millisecond, as for DeepSeek
 (`include/basalt/spec/draft_policy.hpp`). The heads run one draft at a time, each draft's chance before its pass over the
-vocabulary's rows, and stop at the first draft no window could hold. `--spec N` caps the window (default 6: the last accepted
-token plus the whole block); `--spec 0` turns it off.
+vocabulary's rows, and stop at the first draft no window could hold. `--spec N` caps the window (default 8; 6, the last
+accepted token plus the whole block, with `--suffix-draft 0`); `--spec 0` turns it off.
 
 The drafter is five dense MLA layers that read target layers 25, 29, 33, 37 and 41: each attends the positions that target layer's
 indexer selected, in that layer's cache, so its cost does not grow with the context. It keeps no cache of its own, and
 the target checks every draft: output is plain decoding's ([precision](../precision/hy4-flash.md#drafting)). Its projections
 are rounded as they load, the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0. Its drafts pick from the
 target's own Q8_0 head through a 2-bit copy of every row (116 MB): the rows near the copy's best are scored exactly, as the
-target scores them. It works with either `--kv`. The start line:
+target scores them. DFly can read FP16, FP8, INT8 and NVFP4 sparse rows. The start line:
 
 ```
 basalt hy4flash: drafter: 5 layers reading target layers 25..41, 0.66 GiB on the GPU (Q8_0 and Q4_0 projections)
@@ -163,8 +209,9 @@ positions are masked.
 - **Template:** the pack's own Jinja template. Its special tokens carry a suffix (`:opensource` in Tencent's release, another in
   AngelSlim's), which the server reads from the template, so the stop token, thinking tags, tool tags and image tokens follow the
   pack. Token text inside a message stays text.
-- **Thinking:** `reasoning_effort` `none` renders `no_think` (an empty `<think></think>`); `low`, `medium` and `high` render
-  `high`; `max` renders `max`; a number is refused. `chat_template_kwargs.preserve_reasoning` is the template's
+- **Thinking** with `reasoning_effort` set to `none` renders `no_think` (an empty `<think></think>`). The levels
+  `low`, `medium` and `high` render `high`. `max` renders `max`, or `high` on [Hy4.1-flash](hy41-flash.md#chat), whose
+  template has no `max`. Both refuse numbers. `chat_template_kwargs.preserve_reasoning` is the template's
   `preserved_thinking`. A thinking budget closes the thinking with `</think>`.
 - **Tools:** the model writes
   `<tool_calls><tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call></tool_calls>`. Each value is read by the
@@ -194,3 +241,24 @@ Serve `bench.sh` (the second pass of a server), RTX 5090 at 400 W with an RTX 50
 | --- | --- |
 | Decode: conversation, struct, prose | 92.2, 171.5, 83.8 tok/s |
 | Prompt read | 3,454 tok/s |
+
+### STQ `4.000 bpw` pack
+
+Production `v2` (`Hy4-Flash-STQ-4.000bpw-v2.basalt`, SHA-256 `f0ab6e8d…`, 2× RTX 5070 Ti 16 GB `split`, `--kv fp16`, DFly2 on,
+5,945 VRAM slots, 71.2 GiB RAM, 0% disk spill): `pp8192` 1,441 tok/s, `pp16384` 1,801 tok/s, decode `conv` 52.0 / `struct`
+95.9 / `prose` 51.9 tok/s (DFly2 acceptance 73.5% / 98.2% / 59.8%); 100-chunk wikitext gate (`hy4flash-bf16-base.kld`, `--kv
+fp16`): mean KLD 0.1601 (median 0.0220), top-1 87.82%, PPL 19.83 (BF16 18.42).
+
+Archived `v1` (`Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt`, SHA-256 `661502de…`, Git tag `v1`) placement comparison across modes
+(`basalt-bench -p 8192 -t conv,struct,prose --seed 1 --kv fp8 --max-context 16384`, DFly2 on, 2× RTX 5070 Ti 16 GB at 300 W):
+
+| Mode | VRAM slots (GPU 0 + peer) | RAM tier | `pp8192` | `conv` | `struct` | `prose` |
+|---|---:|---:|---:|---:|---:|---:|
+| Single GPU | 1,476 | 71.2 GiB | 1,431.1 tok/s | 33.9 tok/s | 52.0 tok/s | 33.3 tok/s |
+| 2-GPU `split` | 5,945 | 71.2 GiB | 1,464.7 tok/s | **59.5 tok/s** | **115.3 tok/s** | **61.1 tok/s** |
+| 2-GPU `peer` | 5,740 (1,476 + 4,264) | 56.8 GiB | **1,518.0 tok/s** | 43.0 tok/s | 59.8 tok/s | 44.2 tok/s |
+
+Archived `v1` wikitext gate (`--kv fp8`): 100 chunks (`split`) mean KLD 0.1741 (median 0.0241), top-1 87.05%, PPL 19.66 (BF16
+18.42); 20 chunks (`peer`) mean KLD 0.1830 (median 0.0228), top-1 88.10%, PPL 19.38 (BF16 17.60); verified with `--vision
+dynamic`, continuous batching (`--max-running 2`), and a long-context needle pass
+([precision](../precision/hy4-flash.md#stq-trellis-pair1-v8-pack)).

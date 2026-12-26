@@ -16,6 +16,8 @@ size_t Session::running_bytes() const {
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
+    if (pos < 0 || pos > m_.context() || (save && pos > cells_valid_))
+        return {model::Status::Error, "gemma4: checkpoint past valid cells"};
     if (save && stale_) return stale();
     if (save && (int64_t) hist_.size() - pos > kChunk)
         return {model::Status::Error, "gemma4: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
@@ -55,8 +57,59 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+    if (pos < 0 || pos > cells_valid_) return {model::Status::Error, "gemma4: restored checkpoint past valid cells"};
+    cells_valid_ = pos;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
+    win_rows_ = 0;
+    ds_.pending = 0;
     stale_ = false;
+    return {};
+}
+
+bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const {
+    if (&from == this || &from.m_ != &m_ || positions < 0 || positions > m_.context() ||
+        positions > from.cells_valid_ || caches_.size() != from.caches_.size() || !pooled_.usable() || !from.pooled_.usable() ||
+        (!from.pooled_.empty() && positions > from.pooled_.backed())) return false;
+    plan.add_stream(m_.device(), stream_);
+    plan.add_stream(m_.device(), from.stream_);
+    for (int l = 0; l < g_.n_layers; ++l) {
+        const SegKv& a = caches_[(size_t) l];
+        const SegKv& b = from.caches_[(size_t) l];
+        if (a.cap != b.cap || a.cs != b.cs || a.vcs != b.vcs) return false;
+        if (g_.swa[(size_t) l]) continue;   // window cells are restored from the checkpoint's rings
+        if (positions > a.cap) return false;
+        plan.rows(a.k, b.k, cell_bytes(l), positions, a.cs, b.cs, m_.device(), stream_, from.stream_);
+        if (!g_.shape(l).one)
+            plan.rows(a.v, b.v, cell_bytes(l), positions, a.vcs, b.vcs, m_.device(), stream_, from.stream_);
+    }
+    std::string err;
+    return plan.valid(err);
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    return src != nullptr && cells_plan(*src, positions, plan);
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    if (src == nullptr || !cells_plan(*src, positions, plan))
+        return {model::Status::NotImplemented, "gemma4: incompatible positional caches"};
+    std::string err;
+    if (!plan.drain(err)) {
+        cells_valid_ = 0;
+        return {model::Status::Error, "gemma4: " + err};
+    }
+    const core::OnDevice on(m_.device());
+    if (model::Result r = kv_back(positions); !r.ok()) return r;
+    cells_valid_ = 0;
+    if (!plan.copy(err)) {
+        stale_ = true;
+        return {model::Status::Error, "gemma4: " + err};
+    }
+    cells_valid_ = positions;
     return {};
 }
 
@@ -76,8 +129,8 @@ size_t Session::cells_bytes(int64_t positions) const {
 // are its values).
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (stale_) return stale();
-    if (positions < 0 || positions > m_.context()) return {model::Status::Error, "gemma4: positions past the context"};
-    cudaStreamSynchronize(stream_);
+    if (positions < 0 || positions > cells_valid_) return {model::Status::Error, "gemma4: positions past valid cells"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
     kv.clear();
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
@@ -108,7 +161,8 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "gemma4: positions past the context"};
     if (model::Result b = kv_back(positions); !b.ok()) return b;
-    cudaStreamSynchronize(stream_);
+    cells_valid_ = 0;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
@@ -128,27 +182,94 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return {model::Status::Error, "gemma4: writing a cache back failed"};
         ++i;
     }
+    if (i != kv.size()) return {model::Status::Error, "gemma4: a parked conversation has other caches"};
+    cells_valid_ = positions;
     return {};
 }
 
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
     if (pooled_.empty()) return {};
-    bool refused = false;
-    std::string err;
-    if (pooled_.back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(), m_.clear_stream(), refused, err)) return {};
-    return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
+    const int64_t want = std::min<int64_t>(positions, m_.context());
+    core::ExpertTier* tier = m_.tier();
+    bool lent = false;
+    bool lent_all = false;
+    for (int attempt = 0;; ++attempt) {
+        bool refused = false;
+        std::string err;
+        if (pooled_.back(want, m_.kv_pool(), m_.clear_stream(), refused, err, m_.pool_spare())) {
+            if (lent_all && tier) {
+                std::string r;
+                if (!tier->reclaim(r))
+                    basalt::log::warn("basalt gemma4", "the KV caches took expert slots at %lld positions: %s", (long long) want, r.c_str());
+            }
+            return {};
+        }
+        if (!pooled_.usable() || pooled_.growth(want) > m_.kv_pool().pool.free() || !tier || tier->frozen() ||
+            tier->main_card_homes() > 0 || attempt == 3 || lent_all) {
+            if (lent && tier) {
+                std::string r;
+                tier->reclaim(r);
+            }
+            return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
+        }
+        core::window_sync::host_sync(stream_);
+        tier->settle();
+        if (attempt == 0) {
+            tier->shrink();
+        } else if (attempt == 1 && tier->partial_lend()) {
+            const uint64_t need_b = pooled_.growth(want);
+            if (tier->lend(need_b)) lent = true;
+            else {
+                tier->lend_all();
+                lent = lent_all = true;
+            }
+        } else {
+            tier->lend_all();
+            lent = lent_all = true;
+        }
+    }
+}
+
+uint64_t Session::kv_room_wanted(int64_t) {
+    core::ExpertTier* t = m_.tier();
+    if (!t || t->main_card_homes() > 0) return 0;
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return 0;
+    return t->closed_wanted(free_b);
+}
+
+void Session::kv_room_take() {
+    core::ExpertTier* t = m_.tier();
+    if (!t || t->main_card_homes() > 0) return;
+    const uint64_t need = t->closed_wanted(0);
+    const uint64_t closed = need > t->free_floor() ? need - t->free_floor() : 0;
+    if (closed == 0) return;
+    size_t free_b = 0, total_b = 0;
+    const uint64_t need_full = t->free_floor() + closed;
+    const uint64_t need_one = t->free_floor() + (256ull << 20);
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && t->partial_lend() &&
+        free_b < std::min(need_full, need_one))
+        return;
+    cudaDeviceSynchronize();
+    t->settle();
+    std::string e;
+    if (!t->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt gemma4", "the expert tier stays small: %s", e.c_str());
+    t->grow();
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
 void Session::kv_trim(int64_t positions) {
+    cells_valid_ = std::min(cells_valid_, std::max<int64_t>(positions, 0));
     if (pooled_.empty()) return;
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
         graphs_.clear();
         direct_.clear();
+        nocapture_.clear();
         ds_.graphs.clear();
         ds_.direct.clear();
+        ds_.nocapture.clear();
     }
     pooled_.trim(positions, m_.kv_pool());
 }

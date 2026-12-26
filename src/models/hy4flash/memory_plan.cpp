@@ -45,16 +45,15 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     m.gpus_ = req.gpus;
     m.tier_lo_ = {g.n_dense, g.n_dense};
     m.tier_n_ = {g.n_layers - g.n_dense, g.n_layers - g.n_dense};
-    const bool fp8 = ask.kv == "fp8";
-    m.fp8_ = fp8;
-    m.f32_ = ask.kv == "f32";
+    const auto row = kv_row_format(ask.kv);
+    m.kv_row_ = row;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length > 0 ? g.context_length : ctxp::kLegacyContext;
     const int n_moe = g.n_layers - g.n_dense;
     p.experts_total = (int64_t) n_moe * g.n_expert;
-    for (int l = g.n_dense; l < g.n_layers; ++l) p.experts_total_bytes += (uint64_t) g.n_expert * m.pack_.experts[(size_t) l].blob_bytes;
+    for (int l = g.n_dense; l < g.n_layers; ++l) p.experts_total_bytes += m.pack_.experts[(size_t) l].total_bytes(g.n_expert);
     p.host.available = ask.host_available;
     model::CardMemory c;
     c.device = ask.cards[0].device;
@@ -87,7 +86,7 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;
     int sparse = 0;
     for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
-    const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, sparse, fp8);
+    const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, sparse, row);
     if (c.weights > c.free) {
         p.why = "hy4flash: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
@@ -97,9 +96,9 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     m.ctx_ = want;
     // the caches are elastic: a session backs its first positions at start, the rest from the tier's copies as it grows
     const int64_t base = std::min<int64_t>(want, core::kElasticKvBase);
-    c.kv = ctxp::context_bytes(base, sparse, fp8);
-    c.kv_full = ctxp::context_bytes(want, sparse, fp8);
-    c.kv_per_token = (ctxp::context_bytes(want + 1024, sparse, fp8) - c.kv_full) / 1024;
+    c.kv = ctxp::context_bytes(base, sparse, row);
+    c.kv_full = ctxp::context_bytes(want, sparse, row);
+    c.kv_per_token = (ctxp::context_bytes(want + 1024, sparse, row) - c.kv_full) / 1024;
     const core::ExpertTierSpec spec = m.tier_spec(0);
     const core::ExpertTier::Reserve r = session_bufs_detail::expert_tier_reserve();
     model::TierAsk t;

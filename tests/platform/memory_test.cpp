@@ -486,10 +486,12 @@ int guard_reclaim_cases() {
         return -1.0;
 #endif
     };
-    // half a GiB under the reading: inside the guard's lead without reading as low; set again on every poll, so the
-    // machine's own drift does not carry the reading out of the lead
+    // half a GiB under the physical-RAM reading the guard compares against: inside the guard's lead without reading as
+    // low (even when Windows commit charge is lower than free physical RAM); set again on every poll so drift does not
+    // carry the reading out of the lead
     auto near_floor = [] {
-        const uint64_t a = available_memory();
+        HostMemory hm;
+        const uint64_t a = host_available_memory(hm) ? hm.physical().available : available_memory();
         return a > (512ull << 20) ? a - (512ull << 20) : 0;
     };
     auto report = [&](const char* what, double share, bool ok) {
@@ -871,6 +873,49 @@ int memlock_limit_cases() {
     return fail;
 }
 #endif
+// map_fresh: every page of the range is there afterwards, and no byte outside the range is written
+int map_fresh_cases() {
+    int fail = 0;
+    const uint64_t page = basalt::platform::system_page_size(), bytes = 512 * page;
+    {
+        std::vector<uint8_t> v(5 * page, 7);
+        const uint64_t from = page / 2 + 1, n = 3 * page;
+        basalt::platform::map_fresh(v.data() + from, n);
+        bool outside = true;
+        for (uint64_t i = 0; i < v.size(); ++i) outside = outside && ((i >= from && i < from + n) || v[i] == 7);
+        std::printf("map_fresh: the bytes around the range are kept%s\n", outside ? "" : "   <-- WRONG");
+        fail |= !outside;
+        basalt::platform::map_fresh(nullptr, page);
+        basalt::platform::map_fresh(v.data(), 0);
+    }
+#if !defined(_WIN32)
+    const auto faults_of_writing = [&](bool map) {   // a fresh region, written once
+        void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return -1L;
+        if (map) basalt::platform::map_fresh(p, bytes);
+        const auto faults = [] {
+            rusage u{};
+            getrusage(RUSAGE_SELF, &u);
+            return u.ru_minflt + u.ru_majflt;
+        };
+        const long before = faults();
+        for (uint64_t at = 0; at < bytes; at += page) ((volatile uint8_t*) p)[at] = 1;
+        const long n = faults() - before;
+        munmap(p, bytes);
+        return n;
+    };
+    long plain = 0, mapped = 1;
+    for (int k = 0; (plain <= 0 || mapped != 0) && k < 20; ++k) {   // again when something else in the process took a fault
+        plain = faults_of_writing(false);
+        mapped = faults_of_writing(true);
+    }
+    const bool ok = plain > 0 && mapped == 0;
+    std::printf("map_fresh: writing 512 fresh pages takes %ld faults, after map_fresh %ld%s\n", plain, mapped, ok ? "" : "   <-- WRONG");
+    fail |= !ok;
+#endif
+    return fail;
+}
+
 }  // namespace memory_test
 
 using namespace memory_test;
@@ -882,7 +927,7 @@ int main() {
 #if !defined(_WIN32)
                     memlock_limit_cases() |
 #endif
-                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases() | commit_cases();
+                    map_fresh_cases() | hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases() | commit_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {

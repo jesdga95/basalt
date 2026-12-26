@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -64,7 +65,8 @@ struct MemoryAsk {
     LoadRequest req;
     const core::ModelFile* file = nullptr;
     std::vector<CardRoom> cards;
-    uint64_t host_available = 0;   ///< RAM available now (platform::available_memory)
+    uint64_t host_available = 0;            ///< RAM available now (platform::available_memory)
+    std::optional<uint64_t> host_pinnable;  ///< page-locked RAM available now (platform::known_pinnable_memory); nullopt: unknown
     std::string kv;
     int64_t context = 0;
     /// The planner's reads of the pack, shared by this ask's copies (the driver's alternatives).
@@ -89,6 +91,8 @@ struct CardMemory {
     int64_t experts = 0;           ///< routed experts resident here at start
     int64_t experts_full = 0;      ///< resident once the whole context is in use (elastic KV takes their room)
     uint64_t expert_bytes = 0;
+    int sessions = 0;              ///< tensor mode: the slots planned here, each card holding a half of every expert
+    uint64_t tensor_keep = 0;      ///< tensor mode: what comes after the slot states, with the reserve and all halves
     uint64_t used() const { return weights + kv + workspace + runtime + vision + expert_bytes; }
 };
 
@@ -155,9 +159,11 @@ struct TierAsk {
     uint64_t kv_floor = 0, kv_floor_one_conv = 0;   ///< a KV floor held before the tier, and one whole-context conversation of it
     int peer_slots = 0;             ///< homes per layer on the second cards
     int64_t cap = -1;               ///< --expert-cache's per-layer cap (-1: none)
+    int diag_tier_ram = -1;         ///< RAM homes override (-1: auto, 0: no pinned RAM tier)
     uint64_t host_available = 0, host_total = 0, host_buffers = 0, ram_reserve = 0;
     uint64_t host_physical = 0;   ///< the RAM alone where host_available is bounded by the commit charge, else 0
     uint64_t cgroup_available = ~uint64_t{0}, cgroup_limit = ~uint64_t{0};
+    uint64_t resident_budget = 0;   ///< byte cap for resident experts across all layers (0: automatic)
 };
 
 /// What ExpertTier::open and plan_ext size from a TierAsk: homes per layer on each place (the main card's `main` 0 when its
@@ -184,8 +190,8 @@ struct TierPeers {
 /// (plan_tier) on the room they leave of `c.free`, with `peers` the second cards' blocks of layers (ExpertTier::peer_spec,
 /// plan_peers) first; its experts at start (beside a short prompt) and at the whole context (the KV's growth past `c.kv`,
 /// beyond what the reserve keeps for it, takes the tier's slots past its homes), and the experts the host computes. A tier
-/// that cannot open sets p.why to `refusal`.
-void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& refusal, MemoryPlan& p, const TierPeers* peers = nullptr);
+/// that cannot open sets p.why to `refusal`. Returns the placement (empty for a tier that cannot open).
+TierFit plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& refusal, MemoryPlan& p, const TierPeers* peers = nullptr);
 
 /// One card's KV floor (--kv-pool full|N) in a dry run: its shape, the family's own function the start holds it by
 /// (core::KvFloorShape), beside the plan's figures where the start holds it: `free` the card's free memory then, `budget`

@@ -2,6 +2,9 @@
 // This file: advice to the kernel (read-ahead, huge pages and their budget, dropping a mapped view), aligned
 // allocations, the page size.
 #include "memory_internal.hpp"
+#if defined(_WIN32)
+#include <psapi.h>   // K32QueryWorkingSetEx
+#endif
 
 namespace basalt::platform {
 
@@ -21,6 +24,21 @@ uintptr_t page_bytes() {
     return ps;
 }
 }  // namespace
+
+bool in_memory(const void* p, uint64_t bytes) {
+    if (p == nullptr) return false;
+    const uintptr_t pg = page_bytes(), end = (uintptr_t) p + bytes;
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages;
+    for (uintptr_t a = (uintptr_t) p & ~(pg - 1); a < end; a += pg) {
+        PSAPI_WORKING_SET_EX_INFORMATION page{};
+        page.VirtualAddress = (PVOID) a;
+        pages.push_back(page);
+    }
+    if (pages.empty()) return true;
+    if (!K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), (DWORD) (pages.size() * sizeof pages[0]))) return false;
+    return std::all_of(pages.begin(), pages.end(),
+                       [](const PSAPI_WORKING_SET_EX_INFORMATION& page) { return page.VirtualAttributes.Valid != 0; });
+}
 
 bool read_ahead_enabled() { return true; }
 
@@ -70,6 +88,15 @@ namespace {
 constexpr uint64_t kAdviseStep = 128ull << 10;
 }
 
+bool in_memory(const void* p, uint64_t bytes) {
+    if (p == nullptr) return false;
+    const uintptr_t pg = (uintptr_t) system_page_size(), at = (uintptr_t) p & ~(pg - 1), end = (uintptr_t) p + bytes;
+    std::vector<unsigned char> pages((end - at + pg - 1) / pg);
+    if (pages.empty()) return true;
+    if (mincore((void*) at, end - at, pages.data()) != 0) return false;
+    return std::all_of(pages.begin(), pages.end(), [](unsigned char page) { return (page & 1) != 0; });
+}
+
 bool read_ahead_enabled() { return true; }
 
 void advise_willneed(const void* p, uint64_t bytes) {
@@ -91,6 +118,42 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
         (void) posix_fadvise(fd, (off_t) (offset + at), (off_t) std::min(kAdviseStep, bytes - at), POSIX_FADV_WILLNEED);
 }
 #endif
+
+void bring_in(const std::vector<ViewRange>& ranges) {
+    constexpr uint64_t kStep = 128ull << 10;   // one piece of work: a range alone is faulted in side by side too
+    constexpr size_t kThreads = 16, kAhead = 1024;   // pieces asked for ahead of the one being touched: 128 MiB
+    std::vector<ViewRange> pieces;
+    for (const ViewRange& r : ranges) {
+        if (in_memory(r.p, r.bytes)) continue;
+        for (uint64_t at = 0; at < r.bytes; at += kStep)
+            pieces.push_back({(const uint8_t*) r.p + at, std::min(kStep, r.bytes - at)});
+    }
+    if (pieces.empty()) return;
+    const uint64_t page = system_page_size();
+    std::atomic<size_t> next{0};
+    const auto work = [&] {
+        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < pieces.size();) {
+            if (i + kAhead < pieces.size()) advise_willneed(pieces[i + kAhead].p, pieces[i + kAhead].bytes);
+            const volatile uint8_t* p = (const volatile uint8_t*) pieces[i].p;
+            for (uint64_t at = 0; at < pieces[i].bytes; at += page) (void) p[at];
+            (void) p[pieces[i].bytes - 1];
+        }
+    };
+    for (size_t i = 0; i < std::min(kAhead, pieces.size()); ++i) advise_willneed(pieces[i].p, pieces[i].bytes);
+    std::vector<std::jthread> threads;   // joined on every way out
+    try {
+        while (threads.size() + 1 < std::min(kThreads, pieces.size())) threads.emplace_back(work);
+    } catch (const std::exception&) {}   // fewer threads: the caller's own pass still brings every piece in
+    work();
+}
+
+void map_fresh(void* p, uint64_t bytes) {
+    if (p == nullptr || bytes == 0) return;
+    const uint64_t page = system_page_size();
+    volatile uint8_t* b = (volatile uint8_t*) p;
+    for (uint64_t at = 0; at < bytes; at += page) b[at] = 0;
+    b[bytes - 1] = 0;
+}
 
 void* alloc_aligned(size_t bytes, size_t alignment) {
     if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) return nullptr;

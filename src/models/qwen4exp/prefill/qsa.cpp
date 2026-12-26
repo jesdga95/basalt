@@ -131,6 +131,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           *wiqn = need(v, "indexer.q_norm.weight", err),
                           *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+    using basalt::models::qwen4exp::Proj;
+    const int64_t KVW = s.n_head_kv * s.head_dim;
     // the indexer's products read the int8 copies the first product's plane holds, or are BF16 matrices of their own
     const bool idx_i8 = wiq->i8 != nullptr && wik->i8 != nullptr;
     auto indexer_bf16 = [&]() {
@@ -147,6 +149,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                      : indexer_bf16()))
             return false;
+        adapt(v.layer(), {{Proj::Q, m.Qfb, 2 * ZV}, {Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
         norm_rope(m.Kb, s.n_head_kv * 256, 256, m.Kb, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
@@ -162,6 +165,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                             : indexer_bf16())) {
             return false;
         }
+        adapt(v.layer(), {{Proj::Q, m.Qf, 2 * ZV}, {Proj::K, m.Kc, KVW}, {Proj::V, m.Vc, KVW}}, m.mixed_h, true);
         norm_rope(m.Kc, s.n_head_kv * 256, 256, m.Kc, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
@@ -252,10 +256,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             // flush the blocks this chunk completed, [b0, b_complete), from the stage
             basalt::kernels::QsaAttnPools src = pools_of(m.stage, m.ident_table);
             const int64_t row_off = b0 * s.n_head_kv * s.page_size;
-            src.k_q += row_off * s.head_dim;
-            src.v_q += row_off * s.head_dim;
-            src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
-            src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+            if (st.kv_int8) {
+                src.k_q += row_off * s.head_dim;
+                src.v_q += row_off * s.head_dim;
+                src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+            } else {
+                // unquantized FP16 KV: the staging pools are raw fp16, no scales
+                src.k_pool += row_off * s.head_dim;
+                src.v_pool += row_off * s.head_dim;
+            }
             if (!st.kv_disk->flush_from_stage(st.kv_disk_layer, src, b0, b_complete - b0, m.cs, err)) return false;
         }
         if ((p0 + T) % s.page_size != 0) {
@@ -491,6 +501,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         !dense_proj(m.gemm, g.native_dense, v, from_plane ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, out_rows()}},
                     err, out_epi()))
         return false;
+    adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     ++qsa_index;
     return true;
 }

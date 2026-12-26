@@ -793,6 +793,71 @@ int main(int argc, char** argv) {
             cudaFree(q);
         if (worst_rm > 2e-6 || worst_cm > 2e-6) { std::printf("FAIL weighted scatter-add!\n"); return 1; }
     }
+    // UE8M0 0xFF sentinel blocks must contribute literal 0.0f across all four weight layouts even with
+    // non-zero weight codes and large activations (where clamping 0xFF to 0x00 = 2^-127 leaks ~1e-5).
+    {
+        namespace sectors = basalt::kernels::cpu::sectors;
+        constexpr int R = 768, C = 4096, rows = 16;
+        std::vector<float> hx((size_t) rows * C, 1.0e30f);
+        const int32_t hb[2] = {0, rows};
+        float *dx, *dout; void* da; int32_t *db, *dblk4, *dblk8;
+        ck(cudaMalloc(&dx, hx.size() * 4), "zb dx");
+        ck(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "zb dx cp");
+        ck(cudaMalloc(&da, mx::act_bytes(rows, C)), "zb da");
+        ck(cudaMalloc(&dout, (size_t) rows * R * 4), "zb out");
+        ck(cudaMalloc(&db, sizeof(hb)), "zb db");
+        ck(cudaMemcpy(db, hb, sizeof(hb), cudaMemcpyHostToDevice), "zb db cp");
+        ck(cudaMalloc(&dblk4, sizeof(hb)), "zb blk4");
+        ck(cudaMalloc(&dblk8, sizeof(hb)), "zb blk8");
+        mx::quantize_tokens(dx, rows, C, C, da, nullptr);
+        mx::plan_blocks_w4(db, 1, dblk4, nullptr);
+        mx::plan_blocks(db, 1, dblk8, nullptr);
+
+        auto run_zb = [&](const std::vector<uint8_t>& hw, bool w4, bool cm, bool sec) {
+            uint8_t* dw;
+            ck(cudaMalloc(&dw, hw.size()), "zb dw");
+            ck(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice), "zb dw cp");
+            ck(cudaMemset(dout, 0xff, (size_t) rows * R * 4), "zb clear");
+            mx::Product pr{};
+            pr.base = dw; pr.stride = hw.size(); pr.w_rows = R; pr.w_cols = C; pr.n = 1;
+            pr.act = da; pr.act_rows = rows; pr.bounds = db;
+            pr.blk_off = w4 ? dblk4 : dblk8;
+            pr.blocks = w4 ? mx::max_blocks_w4(rows, 1) : mx::max_blocks(rows, 1);
+            pr.dst = dout; pr.ld_dst = R; pr.w_mxfp4 = w4; pr.colmajor_w4 = cm; pr.down_sectors = sec;
+            mx::run(pr, nullptr);
+            std::vector<float> hy((size_t) rows * R);
+            ck(cudaMemcpy(hy.data(), dout, hy.size() * 4, cudaMemcpyDeviceToHost), "zb out cp");
+            cudaFree(dw);
+            float max_abs = 0.0f;
+            for (float v : hy) {
+                if (!std::isfinite(v)) return INFINITY;
+                max_abs = std::max(max_abs, std::abs(v));
+            }
+            return max_abs;
+        };
+
+        std::vector<uint8_t> w4_rm((size_t) R * (C / 32) * sizeof(block_mxfp4), 0x77);
+        for (size_t i = 0; i < (size_t) R * (C / 32); ++i)
+            reinterpret_cast<block_mxfp4*>(w4_rm.data())[i].e = 255;
+        const std::vector<uint8_t> w4_cm = to_colmajor(w4_rm.data(), R, C);
+        std::vector<uint8_t> w4_sec(sectors::kPlane, 0x77);
+        for (size_t off = 0; off < w4_sec.size(); off += sectors::kParity)
+            std::memset(w4_sec.data() + off, 0xff, 4096);
+        std::vector<uint8_t> w8((size_t) R * (C / 128) * sizeof(block_mxfp8), 0x7e);
+        for (size_t i = 0; i < (size_t) R * (C / 128); ++i)
+            std::memset(reinterpret_cast<block_mxfp8*>(w8.data())[i].d, 0xff, 4);
+
+        const float e_rm = run_zb(w4_rm, true, false, false);
+        const float e_cm = run_zb(w4_cm, true, true, false);
+        const float e_sec = run_zb(w4_sec, true, false, true);
+        const float e_mx8 = run_zb(w8, false, false, false);
+        for (void* q : {(void*) dx, da, (void*) dout, (void*) db, (void*) dblk4, (void*) dblk8}) cudaFree(q);
+        std::printf("moe_mxfp8 UE8M0 0xFF zero-block: w4=%.3e cm=%.3e sectors=%.3e mxfp8=%.3e\n", e_rm, e_cm, e_sec, e_mx8);
+        if (e_rm != 0.0f || e_cm != 0.0f || e_sec != 0.0f || e_mx8 != 0.0f) {
+            std::printf("FAIL UE8M0 0xFF zero-block!\n");
+            return 1;
+        }
+    }
     mxfp4_bench();
     colmajor_bench();
     std::printf("moe_mxfp8_test: PASS\n");

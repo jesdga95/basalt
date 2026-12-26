@@ -8,6 +8,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/route_report.hpp"
@@ -40,6 +41,11 @@ namespace basalt::core {
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
+    const core::OnDevice on(device_);
+    if (ram_backing_.joinable()) {   // a start that failed before land_ram()
+        ram_backing_stop_ = true;
+        ram_backing_.join();
+    }
     drain_direct_pending();
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
@@ -68,6 +74,7 @@ ExpertTier::~ExpertTier() {
         if (l < ram_pins_.size()) core::unpin_ram(ram_[l], ram_pins_[l]);
     }
     ram_allocations_.clear();
+    (void) core::vmm::release_range(ram_range_, ram_range_bytes_);
     platform::free_aligned(act_);
     if (held_ev_) {
         cudaEventSynchronize(held_ev_);
@@ -93,95 +100,121 @@ uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reser
     return reserve.copies + vram_floor + (uint64_t) std::max(spec.top_k, 1) * one_each;
 }
 
-bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
+int64_t ExpertTier::fit_ext_slots(int64_t cap) const {
+    uint64_t free_b = 0, total_b = 0;
+    std::string why;
+    if (!core::device_memory(-1, free_b, total_b, why)) return cap;
+    // A prompt can retain mapped direct-file slots even while ext_per_layer_ is zero.
+    const uint64_t open = (uint64_t) ext_.mapped_bytes();
+    const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+    return std::min(cap, any_per_expert()
+        ? fit_tiered_ext_slots(free_b + open, room, free_floor_, cap)
+        : core::policy::grow_slots(free_b + open, room, free_floor_, one_each_, per_layer_, n_expert_, per_layer_ + cap));
+}
+
+int ExpertTier::peer_compact_count(OpenProbe& p, const std::vector<int>& rank_offset) const {
+    if (!p.any_per_expert || peers_.empty()) return 0;
+    if (p.ranked_bytes.empty()) {
+        p.ranked_bytes.resize((size_t) n_layers_);
+        for (int l = 0; l < n_layers_; ++l) {
+            p.ranked_bytes[(size_t) l].resize((size_t) n_expert_);
+            for (int r = 0; r < n_expert_; ++r) p.ranked_bytes[(size_t) l][(size_t) r] = blob_bytes_at(l, ranked(l, r));
+        }
+    }
+    std::vector<uint64_t> eff_room = peer_init_room_;
+    if (!s_.gpus.given.empty() && eff_room.size() > 1) {
+        const std::vector<double> sh = model::peer_shares(s_.gpus, model::ShareUse::Experts);
+        if (sh.size() == eff_room.size()) {
+            uint64_t all = 0;
+            for (uint64_t r : eff_room) all += r;
+            for (size_t c = 0; c < eff_room.size(); ++c)
+                eff_room[c] = std::min<uint64_t>(eff_room[c], (uint64_t) (sh[c] * (double) all));
+        }
+    }
+    const uint64_t fetch_need = (uint64_t) core::policy::kPeerFetchSlots * p.max_blob;
+    std::vector<uint64_t> base_res(eff_room.size(), 0);
+    std::vector<uint64_t> fetch_res(eff_room.size(), 0);
+    for (size_t c = 0; c < eff_room.size(); ++c) {
+        base_res[c] = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + peer_prefill_keep(peer_init_room_[c]);
+        fetch_res[c] = base_res[c] + fetch_need;
+    }
+    int n = core::policy::compact_peer_slots(blocks_, p.ranked_bytes, rank_offset, eff_room, fetch_res, n_expert_);
+    if (n <= 0) n = core::policy::compact_peer_slots(blocks_, p.ranked_bytes, rank_offset, eff_room, base_res, n_expert_);
+    return n;
+}
+
+bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t planned_vram_on_dev, OpenProbe& p,
+                            std::string& err) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = s_.gpus.cards.empty() ? 0 : s_.gpus.cards[0].device;
     device_ = dev;
+    p.device = dev;
+    p.reserve = reserve;
     n_layers_ = s_.n_layers;
     n_expert_ = s_.n_expert;
-    uint64_t one_each = 0, one_each_ram = 0, max_blob = 0;   // bytes of one slot in every layer, of one RAM place in every layer
-    bool any_per_expert = false;
-    uint64_t compact_ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& e = s_.layers[(size_t) l];
         const uint64_t aligned = (e.blob_bytes + 255) / 256 * 256;
-        one_each += aligned;
-        one_each_ram += e.blob_bytes;
-        max_blob = std::max(max_blob, aligned);
-        any_per_expert = any_per_expert || has_per_expert(l);
-        compact_ram_total += layer_bytes(l);
+        p.one_each += aligned;
+        p.one_each_ram += e.blob_bytes;
+        p.max_blob = std::max(p.max_blob, aligned);
+        p.any_per_expert = p.any_per_expert || has_per_expert(l);
+        p.compact_ram_total += layer_bytes(l);
     }
-    fetch_scratch_max_blob_ = max_blob;
+    fetch_scratch_max_blob_ = p.max_blob;
     // On platforms with bounded host registration, hold a temporary VRAM guard matching fetch_scratch across
     // open_base()/load_ram() so large host VMM mappings do not starve peer/split device allocations, then release it
     // before attach()/open_fetch_scratch().
-    void* early_vram_guard = nullptr;
     if constexpr (platform::kBoundHostRegistration) {
-        if (s_.fetch_scratch > 0 && max_blob > 0) {
-            if (cudaMalloc(&early_vram_guard, (size_t) s_.fetch_scratch * (size_t) max_blob) != cudaSuccess) {
+        if (s_.fetch_scratch > 0 && p.max_blob > 0) {
+            if (cudaMalloc(&p.early_vram_guard, (size_t) s_.fetch_scratch * (size_t) p.max_blob) != cudaSuccess) {
                 (void) cudaGetLastError();
-                early_vram_guard = nullptr;
+                p.early_vram_guard = nullptr;
             }
         }
     }
-    struct EarlyGuardRelease {
-        void*& p;
-        ~EarlyGuardRelease() { if (p) { cudaFree(p); p = nullptr; } }
-    } early_guard_release{early_vram_guard};
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
-    one_each_ = one_each;
-    auto slots_in = [&](uint64_t room, uint64_t left_free) { return (int) core::policy::slots_beside(room, left_free, one_each, n_expert_); };
+    free_b = free_b > planned_vram_on_dev ? free_b - planned_vram_on_dev : 0;
+    p.free_b = free_b;
+    one_each_ = p.one_each;
     if (!load_rank(err)) return false;
-    const bool unified = core::current_device_unified_memory();
-    const uint64_t ram_reserve = platform::ram_reserve();
-    const uint64_t plan_extra = core::plan_reserve(ram_reserve) - ram_reserve;
-    uint64_t eff_ram_reserve = ram_reserve;
-    if (unified) {
+    p.unified = core::current_device_unified_memory();
+    p.ram_reserve = platform::ram_reserve();
+    p.eff_ram_reserve = p.ram_reserve;
+    if (p.unified) {
         platform::HostMemory hm0;
         if (platform::host_available_memory(hm0))
-            eff_ram_reserve = platform::effective_ram_reserve(hm0, ram_reserve, true);
+            p.eff_ram_reserve = platform::effective_ram_reserve(hm0, p.ram_reserve, true);
     }
     const uint64_t asked_free = (uint64_t) s_.vram_reserve_mib << 20;
-    const uint64_t vram_floor = unified ? std::max(asked_free, eff_ram_reserve) : asked_free;
-    auto copies_in = [&](uint64_t room) {
-        int n = slots_in(room, reserve.copies + vram_floor);
-        if (any_per_expert)
-            n = (int) std::max<int64_t>(n, fit_tiered_slots(room, reserve.copies, vram_floor, n_expert_));
-        return n;
-    };
-    // what the homes leave free: `reserve.homes` and the staging of each expert a layer leaves off the card
-    auto homes_room = [&](int homes) { return reserve.homes + (uint64_t) std::max(n_expert_ - homes, 0) * reserve.per_off; };
-    auto main_homes_in = [&](uint64_t room) {
-        int n = (int) core::policy::homes_beside(room, reserve.homes + vram_floor, one_each, reserve.per_off, n_expert_);
-        if (any_per_expert)   // (sized for the staging of every expert: a tiered home's bytes vary)
-            n = (int) std::max<int64_t>(
-                n, fit_tiered_slots(room, homes_room(0), vram_floor, n_expert_, /*allow_weighted=*/false));
-        return n;
-    };
-    auto main_homes_bytes = [&](int homes) -> uint64_t {
-        if (homes <= 0) return 0;
-        return any_per_expert ? tiered_base_bytes(homes, /*allow_weighted=*/false) : (uint64_t) homes * one_each;
-    };
-    // a held KV floor counts free up to the caches' room each arrangement leaves (kv_floor_bytes)
-    const auto floor_credit = [&](uint64_t beside) {
-        return core::policy::kv_floor_credit(s_.kv_floor_bytes, s_.kv_floor_one_conv, reserve.caches, beside, reserve.modules);
-    };
-    int copies = copies_in(free_b + floor_credit(reserve.copies));
-    int main_homes = main_homes_in(free_b + floor_credit(reserve.homes));
-    start_floor_ = free_floor_ = vram_floor;
+    p.vram_floor = p.unified ? std::max(asked_free, p.eff_ram_reserve) : asked_free;
+    const uint64_t plan_extra = core::plan_reserve(p.ram_reserve) - p.ram_reserve;
+    uint64_t pin_map_reserve = 0;
+    {
+        platform::HostMemory hm0;
+        if (s_.diag_tier_ram != 0 && platform::host_available_memory(hm0)) {
+            const uint64_t room = core::ram_tier_room(hm0, p.ram_reserve, true, plan_extra);
+            pin_map_reserve = core::pin_map_reserve_bytes(room, s_.resident_budget, p.compact_ram_total);
+        }
+    }
+    auto main_room = [&](uint64_t room) { return room > pin_map_reserve ? room - pin_map_reserve : 0; };
+    p.copies = copies_in(p, main_room(free_b + floor_credit(p, reserve.copies)));
+    p.main_homes = main_homes_in(p, main_room(free_b + floor_credit(p, reserve.homes)));
+    start_floor_ = free_floor_ = p.vram_floor;
     if (s_.expert_cache > 0) {
         cap_per_layer_ = s_.expert_cache / n_layers_;
         exact_per_layer_ = std::min<int64_t>(cap_per_layer_, n_expert_);   // honoured or refused (plan_ext), never trimmed
     }
-    if (s_.diag_tier_vram >= 0) cap_per_layer_ = cap_per_layer_ >= 0 ? std::min<int64_t>(cap_per_layer_, s_.diag_tier_vram) : s_.diag_tier_vram;
+    if (s_.diag_tier_vram >= 0)
+        cap_per_layer_ = cap_per_layer_ >= 0 ? std::min<int64_t>(cap_per_layer_, s_.diag_tier_vram) : s_.diag_tier_vram;
     if (cap_per_layer_ >= 0) {
-        copies = (int) std::min<int64_t>(copies, cap_per_layer_);
-        main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+        p.copies = (int) std::min<int64_t>(p.copies, cap_per_layer_);
+        p.main_homes = (int) std::min<int64_t>(p.main_homes, cap_per_layer_);
     }
 
     // The second cards (model::PeerHooks): each owns a block of layers and holds that block's second-card homes, so every
@@ -189,55 +222,46 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // buffers; a card that would hold nothing is refused there, not left idle.
     layer_card_.assign((size_t) n_layers_, 0);
     peer_rows_ = h_rows;
-    main_homes_ = main_homes;
+    main_homes_ = p.main_homes;
     peer_compact_ = false;
     peer_init_room_.clear();
-    if (!peer_open(s_.gpus, err)) return false;
-    for (const auto& p : peers_) peer_init_room_.push_back(p->room());
-    const int uniform_peer_slots = peers_.empty() ? 0 : split_.on() ? split_.total() : peer_placement().homes;
-    std::vector<std::vector<uint64_t>> ranked_bytes;
-    auto peer_compact_count = [&](const std::vector<int>& rank_offset) -> int {
-        if (!any_per_expert || peers_.empty()) return 0;
-        if (ranked_bytes.empty()) {
-            ranked_bytes.resize((size_t) n_layers_);
-            for (int l = 0; l < n_layers_; ++l) {
-                ranked_bytes[(size_t) l].resize((size_t) n_expert_);
-                for (int r = 0; r < n_expert_; ++r)
-                    ranked_bytes[(size_t) l][(size_t) r] = blob_bytes_at(l, ranked(l, r));
-            }
-        }
-        std::vector<uint64_t> eff_room = peer_init_room_;
-        if (!s_.gpus.given.empty() && eff_room.size() > 1) {
-            const std::vector<double> sh = model::peer_shares(s_.gpus, model::ShareUse::Experts);
-            if (sh.size() == eff_room.size()) {
-                uint64_t all = 0;
-                for (uint64_t r : eff_room) all += r;
-                for (size_t c = 0; c < eff_room.size(); ++c)
-                    eff_room[c] = std::min<uint64_t>(eff_room[c], (uint64_t) (sh[c] * (double) all));
-            }
-        }
-        const uint64_t fetch_need = (uint64_t) core::policy::kPeerFetchSlots * max_blob;
-        std::vector<uint64_t> base_res(eff_room.size(), 0);
-        std::vector<uint64_t> fetch_res(eff_room.size(), 0);
-        for (size_t c = 0; c < eff_room.size(); ++c) {
-            base_res[c] = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + peer_prefill_keep(peer_init_room_[c]);
-            fetch_res[c] = base_res[c] + fetch_need;
-        }
-        int n = core::policy::compact_peer_slots(blocks_, ranked_bytes, rank_offset, eff_room, fetch_res, n_expert_);
-        if (n <= 0) n = core::policy::compact_peer_slots(blocks_, ranked_bytes, rank_offset, eff_room, base_res, n_expert_);
-        return n;
-    };
-    int peer_slots = uniform_peer_slots;
-    if (any_per_expert && !peers_.empty()) {
-        const int est_off = std::min(n_expert_, s_.keep_homes ? main_homes : copies);
-        peer_slots = std::max(uniform_peer_slots, peer_compact_count(std::vector<int>((size_t) n_layers_, est_off)));
+    if (!peer_open(s_.gpus, err, pin_map_reserve)) return false;
+    for (const auto& peer : peers_)
+        peer_init_room_.push_back(peer->room() > pin_map_reserve ? peer->room() - pin_map_reserve : 0);
+    p.uniform_peer_slots = peers_.empty() ? 0 : split_.on() ? split_.total() : peer_placement().homes;
+    p.peer_slots = p.uniform_peer_slots;
+    if (p.any_per_expert && !peers_.empty()) {
+        const int est_off = std::min(n_expert_, s_.keep_homes ? p.main_homes : p.copies);
+        p.peer_slots = std::max(p.uniform_peer_slots, peer_compact_count(p, std::vector<int>((size_t) n_layers_, est_off)));
     }
+    // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
+    if (s_.host.open && !s_.host.open(err)) return false;
+    host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
+    if (p.unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
+        free_b = free_b > planned_vram_on_dev ? free_b - planned_vram_on_dev : 0;
+        p.free_b = free_b;
+        p.main_homes = std::min(p.main_homes, main_homes_in(p, free_b));
+        p.copies = std::min(p.copies, copies_in(p, free_b));
+        if (cap_per_layer_ >= 0) {
+            p.main_homes = (int) std::min<int64_t>(p.main_homes, cap_per_layer_);
+            p.copies = (int) std::min<int64_t>(p.copies, cap_per_layer_);
+        }
+    }
+    p.unified_gpu_reserve = reserve.homes +
+                             (p.unified && p.vram_floor > p.eff_ram_reserve ? p.vram_floor - p.eff_ram_reserve : 0);
+    const uint64_t copies_b = p.copies > 0
+        ? (p.any_per_expert ? tiered_base_bytes(p.copies, /*allow_weighted=*/true) : (uint64_t) p.copies * p.one_each)
+        : 0;
+    p.planned_vram_bytes = std::max(main_homes_bytes(p, p.main_homes), copies_b);
+    return true;
+}
 
-    // The prompt and image buffers first, so the free memory the tier reads already lacks them. The ring of file reads
-    // comes only when experts may stay in the file.
+bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
+    OpenProbe p;
+    if (!probe_open(reserve, h_rows, /*planned_vram_on_dev=*/0, p, err)) return false;
+
     platform::HostMemory hm;
-    uint64_t free_raw = 0, avail = 0;
-    uint64_t usable_phys = 0;   // the same usable RAM without the commit bound (the OS file cache takes no commit charge)
+    uint64_t free_raw = 0, avail = 0, usable_phys = 0;   // usable_phys drops the commit bound (file cache takes no commit)
     // A split tier's sibling plans before this one and its spans commit only when the load reads them, so the OS still
     // shows the RAM they will take: the free RAM a tier sizes itself against is less what the tiers before this one
     // planned (0 for the first tier, so a single tier's own reading is unchanged).
@@ -245,35 +269,20 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const bool ok = platform::host_available_memory(hm);
         free_raw = ok ? hm.pinnable : 0;
         avail = free_raw > reads.planned_ram_bytes ? free_raw - reads.planned_ram_bytes : 0;
-        const uint64_t usable_now = ok ? platform::ram_usable(hm, ram_reserve, true) : 0;
-        const uint64_t phys_now = ok ? platform::ram_usable(hm.physical(), ram_reserve, true) : 0;
+        const uint64_t usable_now = ok ? platform::ram_usable(hm, p.ram_reserve, true) : 0;
+        const uint64_t phys_now = ok ? platform::ram_usable(hm.physical(), p.ram_reserve, true) : 0;
         usable_phys = phys_now > reads.planned_ram_bytes ? phys_now - reads.planned_ram_bytes : 0;
         return usable_now > reads.planned_ram_bytes ? usable_now - reads.planned_ram_bytes : 0;
     };
     uint64_t tier_extra = 0;   // process-local file-cache keep once experts stay in the file
-    // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
-    if (s_.host.open && !s_.host.open(err)) return false;
-    host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
     uint64_t usable = read_usable();
-    if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
-        main_homes = std::min(main_homes, main_homes_in(free_b));
-        copies = std::min(copies, copies_in(free_b));
-        if (cap_per_layer_ >= 0) {
-            main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
-            copies = (int) std::min<int64_t>(copies, cap_per_layer_);
-        }
-    }
+    const uint64_t plan_extra = core::plan_reserve(p.ram_reserve) - p.ram_reserve;
     // On a unified-memory GPU, GPU allocations and host RAM can draw from one
     // physical pool: main_homes is not allocated yet, so subtract its planned bytes and full-context prompt reserve
     // before sizing the RAM tier, and keep homes on the GPU rather than duplicating every expert into copies-only.
     // Subtract only the excess of vram_floor over the effective RAM reserve here since `usable` already deducts it.
     // The homes' bytes count the staging of the experts they leave off the card, so a count that falls later (the file
     // ring, the carve) adds the staging it moves off.
-    auto homes_commit = [&](int homes) { return main_homes_bytes(homes) + homes_room(homes) - reserve.homes; };
-    const uint64_t unified_gpu_reserve =
-        reserve.homes + (unified && vram_floor > eff_ram_reserve ? vram_floor - eff_ram_reserve : 0);
-    // Only device homes may use the dedicated part of a shared pool. Keep the host tier inside its own
-    // usable budget, which already accounts for the effective RAM reserve and earlier split tiers.
     auto pool_room = [&]() -> uint64_t {
         size_t own_free = 0, own_total = 0;
         if (!core::nvml_device_memory(own_free, own_total)) return usable;
@@ -286,48 +295,30 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const uint64_t pool = core::unified_pool_available(std::min(shared, avail), std::min(own_free, own_total),
                                                           platform::available_commit());
         const uint64_t free = std::min<uint64_t>(pool, rt_free);
-        return free > eff_ram_reserve ? free - eff_ram_reserve : 0;
+        return free > p.eff_ram_reserve ? free - p.eff_ram_reserve : 0;
     };
     auto ram_avail_for = [&](uint64_t host_usable, int homes) -> uint64_t {
-        if (!unified) return host_usable;
-        return std::min(host_usable, core::policy::unified_ram_available_bytes(pool_room(), homes_commit(homes),
-                                                                              unified_gpu_reserve));
-    };
-    // places per layer above the reserve, less the spare each layer keeps, in `bytes` of usable RAM.
-    // For v8 per-expert layers:
-    //  - if ALL n_expert_ experts fit compactly (exact sizes, no swap spare needed), report n_expert_;
-    //  - otherwise, if GPU homes take the hottest `dev_homes` experts and the remaining cold experts fit
-    //    compactly in RAM, report `n_expert_ - dev_homes` so
-    //    plan_homes assigns zero file spill while keeping GPU homes pinned in place.
-    auto cold_ram_bytes = [&](int homed) -> uint64_t {
-        uint64_t sum = 0;
-        for (int l = 0; l < n_layers_; ++l) {
-            if (has_per_expert(l)) {
-                for (int r = homed; r < n_expert_; ++r) sum += blob_bytes_at(l, ranked(l, r));
-            } else {
-                sum += (uint64_t) std::max(0, n_expert_ - homed) * s_.layers[(size_t) l].blob_bytes;
-            }
-        }
-        return sum;
+        if (!p.unified) return host_usable;
+        return std::min(host_usable, core::policy::unified_ram_available_bytes(pool_room(), homes_commit(p, homes),
+                                                                              p.unified_gpu_reserve));
     };
     auto places_in = [&](uint64_t bytes, int dev_homes, uint64_t cold_ram_total) {
         const uint64_t room = core::ram_tier_room(bytes, plan_extra + tier_extra, true);
-        if (any_per_expert && room >= compact_ram_total) return (uint64_t) n_expert_;
-        if (any_per_expert && dev_homes > 0 && room >= cold_ram_total)
-            return (uint64_t) (n_expert_ - dev_homes);
-        const uint64_t places = room / one_each_ram;
+        if (p.any_per_expert && room >= p.compact_ram_total) return (uint64_t) n_expert_;
+        if (p.any_per_expert && dev_homes > 0 && room >= cold_ram_total) return (uint64_t) (n_expert_ - dev_homes);
+        const uint64_t places = room / p.one_each_ram;
         return places > 0 ? places - 1 : 0;
     };
     const bool ram_given = s_.resident_budget > 0 || s_.diag_tier_ram >= 0;
     auto ram_in = [&] {
-        const int dev_homes = std::min(n_expert_, main_homes + peer_slots);
-        const uint64_t cold_ram_total = (any_per_expert && dev_homes > 0) ? cold_ram_bytes(dev_homes) : 0;
-        const uint64_t ram_avail = ram_avail_for(usable, main_homes);
+        const int dev_homes = std::min(n_expert_, p.main_homes + p.peer_slots);
+        const uint64_t cold_ram_total = (p.any_per_expert && dev_homes > 0) ? cold_ram_bytes(dev_homes) : 0;
+        const uint64_t ram_avail = ram_avail_for(usable, p.main_homes);
         int slots = (int) std::min<uint64_t>(places_in(ram_avail, dev_homes, cold_ram_total), (uint64_t) n_expert_);
         if (s_.resident_budget > 0) {
-            uint64_t b_slots = s_.resident_budget / one_each_ram;
-            if (any_per_expert && s_.resident_budget >= compact_ram_total) b_slots = (uint64_t) n_expert_;
-            else if (any_per_expert && dev_homes > 0 && s_.resident_budget >= cold_ram_total)
+            uint64_t b_slots = s_.resident_budget / p.one_each_ram;
+            if (p.any_per_expert && s_.resident_budget >= p.compact_ram_total) b_slots = (uint64_t) n_expert_;
+            else if (p.any_per_expert && dev_homes > 0 && s_.resident_budget >= cold_ram_total)
                 b_slots = std::max(b_slots, (uint64_t) (n_expert_ - dev_homes));
             slots = std::min(slots, (int) std::min<uint64_t>(b_slots, (uint64_t) n_expert_));
         }
@@ -337,113 +328,133 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     int ram_slots = ram_in();
     // what the machine can give the tier whatever else runs: its RAM (or the container's) less the engine's own buffers.
     // The home-versus-copies choice reads this alone, so the cache state at start never moves it.
-    const uint64_t phys = platform::total_physical_memory();
-    const platform::HostMemory total_hm = hm.capacity(phys);
     // In --gpu-mode split each card's tier holds only n_layers_ of s_.profile_layers MoE layers, so one_each_ram is
     // that slice's size; share the machine's whole expert RAM room proportionally across the slices so split tiers do
     // not each claim the whole host RAM and falsely switch from VRAM homes to copies-only.
-    const uint64_t whole_room = core::ram_tier_room(total_hm, ram_reserve, true, host_bytes_ + plan_extra);
+    const uint64_t whole_room = core::ram_tier_room(hm.capacity(platform::total_physical_memory()), p.ram_reserve,
+                                                    true, host_bytes_ + plan_extra);
     const uint64_t slice_room = core::policy::split_ram_share(whole_room, n_layers_, s_.profile_layers);
-    const int eff_main = std::min(main_homes, std::max(0, n_expert_ - std::min(peer_slots, n_expert_)));
+    const int eff_main = std::min(p.main_homes, std::max(0, n_expert_ - std::min(p.peer_slots, n_expert_)));
     const uint64_t cap_places =
-        any_per_expert
-            ? core::policy::v8_cap_places(n_expert_, main_homes, peer_slots, slice_room, compact_ram_total,
-                                          one_each_ram, main_homes_bytes(eff_main))
-            : slice_room / one_each_ram;
+        p.any_per_expert
+            ? core::policy::v8_cap_places(n_expert_, p.main_homes, p.peer_slots, slice_room, p.compact_ram_total,
+                                          p.one_each_ram, main_homes_bytes(p, eff_main))
+            : slice_room / p.one_each_ram;
     // Keep GPU homes on unified memory unless a diagnostic requests a specific RAM tier.
     const int ram_cap = s_.keep_homes ? 0
                         : s_.diag_tier_ram >= 0 ? -1
-                        : unified ? 0
+                        : p.unified ? 0
                         : ram_given ? -1
                         : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
-    homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
-    if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
+    core::policy::Homes homes = core::policy::plan_homes(n_expert_, p.main_homes, p.peer_slots, ram_slots, ram_cap);
+    if (homes.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
         usable = read_usable();
-        if (unified && core::device_memory(-1, free_b, total_b, why)) {
-            main_homes = std::min(main_homes, main_homes_in(free_b));
-            if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+        uint64_t fb = 0, tb = 0;
+        std::string why;
+        if (p.unified && core::device_memory(-1, fb, tb, why)) {
+            p.free_b = fb;
+            p.main_homes = std::min(p.main_homes, main_homes_in(p, fb));
+            if (cap_per_layer_ >= 0) p.main_homes = (int) std::min<int64_t>(p.main_homes, cap_per_layer_);
         }
-        // and they read through the OS file cache, which keeps its floor beside the reserve (the ring holds a prompt's
-        // reads, so only the layers count)
         core::FileCache cache;
-        for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
-        if (!ram_given) {
-            const uint64_t ram_avail = ram_avail_for(usable, main_homes);
+        for (int l = 0; l < n_layers_; ++l) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, layer_bytes(l));
+        // A resident budget caps the RAM tier, but need not leave enough room for the cache.
+        if (s_.diag_tier_ram < 0 && (!p.unified || !ram_given)) {
+            const uint64_t ram_avail = ram_avail_for(usable, p.main_homes);
             const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, ram_avail_for(usable_phys, main_homes), plan_extra, true,
-                                      (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
+                core::file_cache_keep(ram_avail, ram_avail_for(usable_phys, p.main_homes), plan_extra, true,
+                                      (uint64_t) (homes.ram + homes.file + 1) * p.one_each_ram, cache),
                 hm.available - hm.pinnable);
             // On unified memory, what the homes leave free is already free in the same pool for prompts/page cache; only
             // keep any file-cache requirement beyond it.
-            const uint64_t beside = homes_room(main_homes);
-            tier_extra = unified ? (keep > beside ? keep - beside : 0) : keep;
+            const uint64_t beside = homes_room(p, p.main_homes);
+            tier_extra = p.unified ? (keep > beside ? keep - beside : 0) : keep;
         }
         // On unified memory, when experts spill to the file and the caller fetches misses through fetch()/await_fetch()
         // (!keep_homes) without an explicit RAM tier cap, stream file misses through a small shared device-accessible
         // host staging ring directly into permanent VRAM slots rather than carving a per-layer RAM LRU from main_homes.
-        const bool want_direct_ssd = unified && !s_.keep_homes && s_.diag_tier_ram <= 0 && max_blob > 0 &&
-                                     (homes_.ram == 0 || (cap_per_layer_ < 0 && s_.resident_budget == 0));
-        if (want_direct_ssd && open_direct_staging(max_blob)) {
+        const bool want_direct_ssd = p.unified && !s_.keep_homes && s_.diag_tier_ram <= 0 && p.max_blob > 0 &&
+                                     (homes.ram == 0 || (cap_per_layer_ < 0 && s_.resident_budget == 0));
+        if (want_direct_ssd && open_direct_staging(p.max_blob)) {
             direct_vram_ssd_ = true;
-            if (core::device_memory(-1, free_b, total_b, why)) {
-                main_homes = std::min(main_homes, main_homes_in(free_b));
-                if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+            uint64_t direct_free = 0, direct_total = 0;
+            std::string direct_why;
+            if (core::device_memory(-1, direct_free, direct_total, direct_why)) {
+                p.main_homes = std::min(p.main_homes, main_homes_in(p, direct_free));
+                if (cap_per_layer_ >= 0) p.main_homes = (int) std::min<int64_t>(p.main_homes, cap_per_layer_);
             }
             ram_slots = 0;
-            homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, /*ram_slots=*/0, ram_cap);
-            if (homes_.file == 0) {
+            homes = core::policy::plan_homes(n_expert_, p.main_homes, p.peer_slots, /*ram_slots=*/0, ram_cap);
+            if (homes.file == 0) {
                 direct_vram_ssd_ = false;
                 close_direct_staging();
             }
         } else {
             // Fall back to carving a small pinned RAM LRU cache from main_homes (e.g., keep_homes callers or explicit
             // --diag-tier-ram > 0) so async reads and VRAM promotion stay active.
-            if (unified && s_.diag_tier_ram != 0) {
-                const int left = n_expert_ - std::min(peer_slots, n_expert_);
+            if (p.unified && s_.diag_tier_ram != 0) {
+                const int left = n_expert_ - std::min(p.peer_slots, n_expert_);
                 const int min_main = std::max(s_.top_k, 1);
                 int want_ram = 0;
                 if (s_.diag_tier_ram > 0) {
                     want_ram = std::min(left, s_.diag_tier_ram);
                 } else {
-                    want_ram = core::policy::unified_file_cache_slots(n_expert_, main_homes, peer_slots, s_.top_k);
+                    want_ram = core::policy::unified_file_cache_slots(n_expert_, p.main_homes, p.peer_slots, s_.top_k);
                     if (s_.resident_budget > 0)
-                        want_ram = (int) std::min<uint64_t>((uint64_t) want_ram, s_.resident_budget / one_each_ram);
+                        want_ram = (int) std::min<uint64_t>((uint64_t) want_ram, s_.resident_budget / p.one_each_ram);
                 }
                 const uint64_t pool = pool_room();
                 if (pool > usable) {
                     const uint64_t room = core::ram_tier_room(usable, plan_extra + tier_extra, true);
-                    const int dev_homes = std::min(n_expert_, main_homes + peer_slots);
-                    if (!any_per_expert || room < cold_ram_bytes(dev_homes)) {
-                        const uint64_t places = room / one_each_ram;
+                    const int dev_homes = std::min(n_expert_, p.main_homes + p.peer_slots);
+                    if (!p.any_per_expert || room < cold_ram_bytes(dev_homes)) {
+                        const uint64_t places = room / p.one_each_ram;
                         want_ram = std::min(want_ram, places ? (int) std::min<uint64_t>(places - 1, left) : 0);
                     }
                 }
-                const int carve = any_per_expert || reserve.per_off > 0
-                    ? core::policy::unified_carve_homes_by_bytes(pool, main_homes, homes_commit, one_each_ram,
-                                                                 unified_gpu_reserve, plan_extra + tier_extra, want_ram, min_main)
-                    : core::policy::unified_carve_homes(pool, main_homes, one_each, one_each_ram, unified_gpu_reserve,
-                                                        plan_extra + tier_extra, want_ram, min_main);
-                main_homes -= carve;
+                const int carve = p.any_per_expert || reserve.per_off > 0
+                    ? core::policy::unified_carve_homes_by_bytes(
+                          pool, p.main_homes, [&](int h) { return homes_commit(p, h); }, p.one_each_ram,
+                          p.unified_gpu_reserve, plan_extra + tier_extra, want_ram, min_main)
+                    : core::policy::unified_carve_homes(pool, p.main_homes, p.one_each, p.one_each_ram,
+                                                        p.unified_gpu_reserve, plan_extra + tier_extra, want_ram, min_main);
+                p.main_homes -= carve;
             }
             ram_slots = ram_in();
-            homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+            homes = core::policy::plan_homes(n_expert_, p.main_homes, p.peer_slots, ram_slots, ram_cap);
         }
     }
-    // Compact v8 peer slots require pinned peer homes (no move_to_peer swaps), so fall back to max_blob capacity
-    // whenever experts spill to the file.
-    if (homes_.file > 0 && any_per_expert && !peers_.empty() && peer_slots > uniform_peer_slots) {
-        peer_slots = uniform_peer_slots;
-        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+    if (homes.file > 0 && p.any_per_expert && !peers_.empty() && p.peer_slots > p.uniform_peer_slots) {
+        p.peer_slots = p.uniform_peer_slots;
+        homes = core::policy::plan_homes(n_expert_, p.main_homes, p.peer_slots, ram_slots, ram_cap);
     }
-    const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
+    const bool use_compact_est = p.any_per_expert && homes.ram > 0 && homes.file == 0;
+    const uint64_t ram_extra = (homes.file == 0 && homes.main == 0 && homes.peer == 0) ? 0 : 1;
     uint64_t est_ram_bytes =
-        use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
-                        : (uint64_t) (homes_.ram + 1) * one_each_ram;
-    uint64_t ram_floor = platform::effective_ram_reserve(hm, ram_reserve, true) + plan_extra + tier_extra +
-                         (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
-    // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
-    // against the same RAM, and the load commits the sum, so a sum past the free RAM runs the guard down mid-load
+        homes.ram == 0 ? 0
+        : use_compact_est ? ((homes.main + homes.peer) > 0 ? cold_ram_bytes(homes.main + homes.peer) : p.compact_ram_total)
+                          : ((uint64_t) homes.ram + ram_extra) * p.one_each_ram;
+    homes_ = homes;
+    const bool may_swap_homes = use_compact_est && homes_.main > 0 && peers_.empty() && !split_stage() && !s_.diag_tier_frozen;
+    uint64_t swap_ram_bytes = est_ram_bytes, swap_ram_room = 0;
+    if (may_swap_homes) {
+        for (int l = 0; l < n_layers_; ++l)
+            if (has_per_expert(l))
+                for (const uint64_t b : swap_sizes(l)) swap_ram_bytes += b;
+        swap_ram_room = core::ram_tier_room(ram_avail_for(usable, p.main_homes), plan_extra + tier_extra, true);
+        if (s_.resident_budget > 0) swap_ram_room = std::min(swap_ram_room, s_.resident_budget);
+        home_swaps_ = swap_ram_bytes > est_ram_bytes && swap_ram_bytes <= swap_ram_room;
+        if (home_swaps_) est_ram_bytes = swap_ram_bytes;
+    }
+    if (home_swaps_)
+        basalt::log::info(s_.area.c_str(), "the main card's homes follow use");
+    else if (may_swap_homes && swap_ram_bytes == est_ram_bytes)
+        basalt::log::warn(s_.area.c_str(), "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: none has the size of an expert in RAM");
+    else if (may_swap_homes)
+        basalt::log::warn(s_.area.c_str(), "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: to follow use they need %.1f GiB of "
+                          "RAM for the other experts, %llu MiB more than there is", (double) swap_ram_bytes / 1073741824.0,
+                          (unsigned long long) ((swap_ram_bytes - swap_ram_room + 1048575) / 1048576));
     const uint64_t planned_before = reads.planned_ram_bytes;
     reads.planned_ram_bytes += est_ram_bytes;
     if (reads.planned_ram_bytes > free_raw)
@@ -452,11 +463,24 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                           "past the free RAM and the guard will stop it (%lld MiB planned before this tier)",
                           (long long) (reads.planned_ram_bytes >> 20), (long long) (free_raw >> 20),
                           (long long) (planned_before >> 20));
+    return finish_open(p, homes, ram_slots, ram_cap, avail, usable,
+                       platform::effective_ram_reserve(hm, p.ram_reserve, true), tier_extra, est_ram_bytes, ram_given,
+                       /*log_ram_floor=*/true, hm.commit_short(), reads, err);
+}
+
+bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_slots, int ram_cap, uint64_t avail,
+                             uint64_t usable, uint64_t eff_ram_reserve, uint64_t tier_extra, uint64_t est_ram_bytes,
+                             bool ram_given, bool log_ram_floor, bool commit_short, core::LoadPlan& reads,
+                             std::string& err) {
+    homes_ = homes;
+    const uint64_t plan_extra = core::plan_reserve(p.ram_reserve) - p.ram_reserve;
+    uint64_t ram_floor = eff_ram_reserve + plan_extra + tier_extra +
+                         (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
     // the base arena (homes, or copies a long prompt borrows) leaves its reserve free; plan_ext() sizes what fills it
     // beside a short prompt
-    reserve_ = reserve.beside_homes;
+    reserve_ = p.reserve.beside_homes;
     if (s_.kv_floor_bytes > 0) {
-        const uint64_t room = homes_.main > 0 ? floor_credit(homes_room(homes_.main)) : floor_credit(reserve.copies);
+        const uint64_t room = homes_.main > 0 ? floor_credit(p, homes_room(p, homes_.main)) : floor_credit(p, p.reserve.copies);
         if (s_.kv_floor_bytes > room)
             basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB: %.0f MiB (one conversation at most) in the caches' room beside the "
                               "expert slots, the base placement is sized from %.0f MiB less for the rest", (double) s_.kv_floor_bytes / 1048576.0, (double) room / 1048576.0,
@@ -465,12 +489,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB fit the caches' room beside the expert slots: the base placement is as without it",
                               (double) s_.kv_floor_bytes / 1048576.0);
     }
-    modules_ = reserve.modules;
-    per_layer_ = homes_.main > 0 ? homes_.main : copies;
+    modules_ = p.reserve.modules;
+    per_layer_ = homes_.main > 0 ? homes_.main : p.copies;
     if (homes_.main == 0 && per_layer_ < s_.top_k) {
-        // A card cap below one token's pick count is not tight memory, it is a configuration that cannot run: with
-        // nothing resident on the card, every picked expert lands in a card copy, so `top_k` copies per layer are the
-        // floor whatever the machine has.
         if (cap_per_layer_ >= 0 && cap_per_layer_ < s_.top_k)
             err = s_.name + ": asks for " + std::to_string(cap_per_layer_) + " expert(s) per layer on the card, but a"
                   " token routes to " + std::to_string(s_.top_k) + " and each needs a card copy of its own, so the"
@@ -480,7 +501,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         return false;
     }
     if (!open_base(per_layer_, err)) return false;
-    if (any_per_expert && !peers_.empty() && homes_.file == 0) {
+    if (p.any_per_expert && !peers_.empty() && homes_.file == 0) {
         // Refine compact peer homes against each layer's exact base_n(l) rank offset now that open_base() has settled it.
         int cur_peer = homes_.peer;
         int cur_ram = homes_.ram;
@@ -488,14 +509,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             std::vector<int> off((size_t) n_layers_, 0);
             for (int l = 0; l < n_layers_; ++l)
                 off[(size_t) l] = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), cur_ram);
-            const int exact_peer = std::min(peer_compact_count(off), n_expert_ - homes_.main);
+            const int exact_peer = std::min(peer_compact_count(p, off), n_expert_ - homes_.main);
             const int next_peer = std::max(0, exact_peer);
             const int next_ram = n_expert_ - homes_.main - next_peer;
             if (next_peer == cur_peer) break;
             cur_peer = next_peer;
             cur_ram = next_ram;
         }
-        const uint64_t new_cold = (homes_.main + cur_peer) > 0 ? cold_ram_bytes(homes_.main + cur_peer) : compact_ram_total;
+        const uint64_t new_cold = (homes_.main + cur_peer) > 0 ? cold_ram_bytes(homes_.main + cur_peer) : p.compact_ram_total;
         const bool ram_fits =
             cur_ram == 0 ||
             (s_.diag_tier_ram >= 0
@@ -508,7 +529,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             homes_.ram = cur_ram;
         } else {
             peer_compact_ = false;
-            homes_.peer = std::min(homes_.peer, uniform_peer_slots);
+            homes_.peer = std::min(homes_.peer, p.uniform_peer_slots);
             homes_.ram = std::min(ram_slots, n_expert_ - homes_.main - homes_.peer);
             homes_.file = n_expert_ - homes_.main - homes_.peer - homes_.ram;
         }
@@ -528,7 +549,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             for (int r = 0; r < n_expert_; ++r)
                 if (core::policy::place_of_rank(homes_, (int) base_n(l), r) == core::policy::Place::Ram)
                     own += blob_bytes_at(l, ranked(l, r));
-        const uint64_t room = core::ram_tier_room(ram_avail_for(usable, main_homes), plan_extra + tier_extra, true);
+        // ram_cap > homes_.ram implies a discrete (non-unified) tier, so ram_avail_for(usable, homes_.main) is usable.
+        const uint64_t room = core::ram_tier_room(usable, plan_extra + tier_extra, true);
         const int cap = std::min(ram_cap, n_expert_);
         int most_base = 0;
         for (int l = 0; l < n_layers_; ++l) most_base = std::max(most_base, (int) base_n(l));
@@ -549,8 +571,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             const uint64_t was = est_ram_bytes;
             est_ram_bytes = own + dup;
             reads.planned_ram_bytes = reads.planned_ram_bytes - std::min(reads.planned_ram_bytes, was) + est_ram_bytes;
-            ram_floor = platform::effective_ram_reserve(hm, ram_reserve, true) + plan_extra + tier_extra +
-                        core::pin_tracking_bytes(est_ram_bytes);
+            ram_floor = eff_ram_reserve + plan_extra + tier_extra + core::pin_tracking_bytes(est_ram_bytes);
         }
         if (fit < want)
             basalt::log::warn(s_.area.c_str(), "the free RAM holds %d of the %d places a layer the card's copy slots would take from RAM (%.1f GiB held beside the tier's own, %.1f GiB of room): the slots past them stay empty",
@@ -569,6 +590,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
     if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (s_.learn_profile) profile_looks_.assign((size_t) n_layers_ * n_expert_, 0);
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);
     int lo_prio = 0, hi_prio = 0;
@@ -605,7 +627,6 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         file_ = std::move(*mf);
         platform::ram_guard_reclaim_view(file_.data(), file_.size());
     }
-    // The adapters using this tier apply the NVFP4 scale tail to all three projections during prefill.
     auto uniform_scales = [&](int gu, int down) {
         if ((gu == GGML_TYPE_NVFP4) == (down == GGML_TYPE_NVFP4)) return true;
         err = "expert tier: prefill requires NVFP4 on all three projections or none";
@@ -613,9 +634,6 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     };
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
-        // A layer with no expert blob (a model's dense lead layers, which the model itself never looks up) has no
-        // expert to compute, so no format to build either: its types come from the pack as 0, and asking for a dot
-        // product for those would stop a start that has nothing wrong with it.
         if (!el.blob_bytes) {
             fmt_.push_back({});
             continue;
@@ -630,10 +648,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
         fmt_.push_back(f);
     }
-    // v8: a layer whose experts have types of their own gets one format per expert; a uniform model keeps this empty.
-    // Prefer per-expert specs passed on ExpertTierSpec::Layer (works in single-card and split mode), falling back to
-    // the global expert_layout() singleton when a caller loaded it instead.
-    if (any_per_expert) {
+    if (p.any_per_expert) {
         const auto& lay = kernels::cpu::expert_layout();
         fmt_at_.assign((size_t) n_layers_ * (size_t) n_expert_, {});
         for (int l = 0; l < n_layers_; ++l) {
@@ -656,52 +671,43 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             }
         }
     }
-    act_stride_ = kernels::cpu::native_act_stride();   // the layout is loaded before the tier (an EXL3 layer's floats are wider)
+    act_stride_ = kernels::cpu::native_act_stride();
     for (const kernels::cpu::NativeFmt& f : fmt_) act_stride_ = std::max(act_stride_, f.act_bytes);
     for (const kernels::cpu::NativeFmt& f : fmt_at_) act_stride_ = std::max(act_stride_, f.act_bytes);
     act_stride_ = (act_stride_ + 63) / 64 * 64;
     act_ = (uint8_t*) platform::alloc_aligned(act_stride_ * kMaxRows, 64);
     const kernels::cpu::PoolAffinity affinity = s_.pool_affinity_given ? s_.pool_affinity : kernels::cpu::PoolAffinity::All;
     if (s_.shared_pool)
-        pool_ = s_.shared_pool;   // the second card's tier joins the first's pool: the workers run once for both cards
+        pool_ = s_.shared_pool;
     else
         pool_ = std::make_shared<kernels::cpu::ExpertPool>(
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
-    // Host VMM spans physically commit RAM during load_ram(), so the OS already deducts them from subsequent
-    // free-RAM readings; leave only uncommitted bytes in planned_ram_bytes so later split tiers do not double-count.
-    uint64_t committed_vmm = 0;
-    for (const core::RamAllocation& a : ram_allocations_)
-        if (a.allocation_pinned()) committed_vmm += a.capacity();
-    const uint64_t deduct = std::min(est_ram_bytes, committed_vmm);
+    // Only spans committed synchronously are already deducted from free RAM when the next stage sizes its tier.
+    const uint64_t deduct = std::min(est_ram_bytes, committed_ram());
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
     if (homes_.file > 0 && (cover_ > 0 || direct_vram_ssd_)) {
-        // A layer split's stage or a tier with peer cards, sized by itself, takes the RAM the machine has left beside
-        // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and
-        // the RAM guard then holds or stops them), so they go around it. With an explicit budget the room left is the
-        // user's to choose, and the reads stay cached and concurrent.
+        // An automatically sized split stage or peer tier can use all the RAM above the reserve. Ask for refills
+        // that bypass the file cache so cache growth between requests does not trip the RAM guard.
+        // Explicit tiers keep the usual policy for a mapped pack. Whether those reads use the cache depends on
+        // the platform and file system.
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
-    // what the start picked by itself, on the server's auto line; secondary split tiers joining a shared pool omit a
-    // second stdout relay line (their own RAM/VRAM details still go to the engine log below)
     if (!s_.shared_pool) {
         uint64_t resident_bytes = 0;
-        for (int l = 0; l < n_layers_; ++l)
-            resident_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
-                                  ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
+        for (int l = 0; l < n_layers_; ++l) resident_bytes += held_bytes(l);
         std::printf("auto flags: resident %.1f GB, pool-workers %d\n",
-                    (double) resident_bytes / 1e9, pool_->workers());   // the server keeps the words after the name
+                    (double) resident_bytes / 1e9, pool_->workers());
         std::fflush(stdout);
     }
-    const bool commit = hm.commit_short();   // "free" is then the free commit charge, which bounds the reading
-    basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free%s%s", (double) ram_floor / 1073741824.0,
-                      (double) avail / 1073741824.0, commit ? " commit charge" : "",
-                      commit ? (platform::commit_headroom_note() + "; a larger page file raises it").c_str() : "");
+    if (log_ram_floor)   // "free" is then the free commit charge, which bounds the reading
+        basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free%s%s", (double) ram_floor / 1073741824.0,
+                          (double) avail / 1073741824.0, commit_short ? " commit charge" : "",
+                          commit_short ? (platform::commit_headroom_note() + "; a larger page file raises it").c_str() : "");
     for (size_t c = 0; c < peers_.size(); ++c) {   // one card: the single second card's line; several: each with its block of layers
         const int nl = blocks_.hi[c] - blocks_.lo[c];
         if (split_.on())
@@ -716,7 +722,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     basalt::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, file %d; main card copies %lld "
                  "(%.0f MiB free as the tier opened)",
                  n_expert_, homes_.main, homes_.peer, homes_.ram, homes_.file, (long long) (per_layer_ + ext_per_layer_ - homes_.main),
-                 (double) free_b / 1048576.0);
+                 (double) p.free_b / 1048576.0);
     program::warn_spill(spill(), peers_.empty() ? ", or --gpu 0,1 --gpu-mode peer" : "");
     basalt::log::info(s_.area.c_str(), "VRAM expert tier %.2f GiB, %lld of %d experts per layer (%.0f%%); CPU pool %d workers",
                  cache_.gib(), (long long) per_layer_, n_expert_, 100.0 * (double) per_layer_ / n_expert_, pool_->workers());
@@ -731,16 +737,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         for (int l = 0; l < n_layers_; ++l) by += (l ? " " : "") + std::to_string(base_n(l));
         basalt::log::info(s_.area.c_str(), "VRAM expert tier copies by layer (the model's weights): %s", by.c_str());
     }
-    // the RAM the tier took emptied the file cache; with no expert read from the file, it takes the token embedding back
     if (homes_.file == 0 && s_.host.ram_only) s_.host.ram_only();
     return true;
 }
 
 // Second card `card` (1 = the first): its plain slots, then its prompt share's buffers, before the slots are sized.
 bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
-    auto is_exl3_or_stq = [](int t) {
-        return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
-    };
+    auto is_exl3_or_stq = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
     std::string pe;
     auto p = std::make_unique<core::PeerExperts>();
     p->set_lead_quantizer(s_.lead_quantizer);
@@ -850,7 +853,7 @@ int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64
     const prefill::PeerShare* sh = share_for(layer);
     const double out_cap = (tokens > 0 && sh && sh->can_reduce(tokens)) ? (double) tokens * out_row : -1.0;
     const double blob = (double) s_.layers[(size_t) layer].blob_bytes;
-    const double cap_s = (sh && r.link1 > 0) ? (double) sh->stage_capacity() * blob / r.link1 : 0.0;
+    const double cap_s = (sh && r.link1 > 0) ? (double) sh->stage_capacity(tokens) * blob / r.link1 : 0.0;
     const double peer_lead = (lead > 0.0 && cap_s > 0.0) ? std::min(lead, cap_s) : 0.0;
     return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, -1.0,
                               act_bytes, out_cap, peer_lead);
@@ -867,9 +870,7 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     // prompt path reads them the way it reads the rest, so no staging goes on that card.
     if (!s_.share_max_tokens) return true;
     // EXL3/STQ packs use their own prompt path instead of MMQ PeerShare; skip staging so the peer keeps all VRAM for slots.
-    auto is_exl3_or_stq = [](int t) {
-        return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
-    };
+    auto is_exl3_or_stq = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
     const auto& lay = kernels::cpu::expert_layout();
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
@@ -893,6 +894,7 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     d.max_tokens = s_.share_max_tokens;
     d.max_rows = (int64_t) s_.share_max_tokens * s_.top_k;
     d.n_expert = n_expert_;
+    d.peer_reserve_bytes = (size_t) ((uint64_t) std::max(s_.peer_reserve_for(card), 0) << 20);
     int main_dev = 0;
     cudaGetDevice(&main_dev);
     // the share runs on the card that holds the block's homes: start_peer hands it device pointers into that card's slots
@@ -903,18 +905,38 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     return true;
 }
 
-// Each layer's prompt-share prices, from the main card and the card that holds the layer (blocks_ is set).
-void ExpertTier::fill_share_rates() {
-    int main_dev = 0;
-    cudaGetDevice(&main_dev);
-    const core::DeviceRates r0 = core::device_rates(main_dev);
-    rates_.assign((size_t) n_layers_, {});
-    for (size_t card = 0; card < blocks_.lo.size() && card < peers_.size(); ++card) {
-        const core::DeviceRates r1 = core::device_rates(peers_[card]->device());
-        for (int l = blocks_.lo[card]; l < blocks_.hi[card]; ++l) {
-            rates_[(size_t) l] = prefill::share_rates(r0.link_bytes, r0.sm_hz, r1.link_bytes, r1.sm_hz, s_.n_embd, s_.n_ff);
+std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
+    int dev = device_;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes()) - lent_bytes_}};
+    for (const auto& p : peers_)
+        if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
+    return out;
+}
+
+uint64_t ExpertTier::ram_bytes() const {
+    if (ram_.empty() || cover_ <= 0) return 0;
+    uint64_t n = 0;
+    for (int l = 0; l < n_layers_; ++l) n += ram_span(l);
+    return n;
+}
+
+int64_t ExpertTier::gpu_slots() const {
+    int64_t n = slots();
+    for (const auto& p : peers_)
+        if (p) n += p->cache().slots();
+    return n;
+}
+
+void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups) {
+    if (!map_.is_open()) map_.open(n_layers_, n_expert_);
+    pair_home.clear();
+    for (int l = 0; l < n_layers_; ++l)
+        for (int e = 0; e < n_expert_; ++e) {
+            const Source s = locate(l, e);
+            pair_home.push_back((uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File));
         }
-    }
+    map_.take(lookups);
 }
 
 program::ExpertSpill ExpertTier::spill() const {
@@ -962,13 +984,6 @@ uint64_t ExpertTier::blob_rel_off_at(int layer, int e) const {
 
 uint64_t ExpertTier::blob_off_at(int layer, int e) const {
     return s_.range.offset + s_.layers[(size_t) layer].offset + blob_rel_off_at(layer, e);
-}
-
-uint8_t* ExpertTier::ram_ptr(int layer, int e) const {
-    if (!ram_compact_.empty() && ram_compact_[(size_t) layer])
-        return ram_[(size_t) layer] + (size_t) ram_compact_off_[(size_t) layer * n_expert_ + (size_t) e];
-    const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
-    return ram_[(size_t) layer] + (size_t) r * (size_t) s_.layers[(size_t) layer].blob_bytes;
 }
 
 }  // namespace basalt::core

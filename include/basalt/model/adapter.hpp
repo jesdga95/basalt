@@ -5,12 +5,14 @@
 // never includes a model's headers, and models never include each other (tools/check_model_layering.sh).
 #pragma once
 
+#include "basalt/adapter/adapter.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/model/beside.hpp"
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
@@ -102,6 +104,8 @@ struct LoadRequest {
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
+    std::string expert_profile_save;  ///< nonempty: learn from the serving session's decode lookups
+    double expert_profile_save_min = 0;
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
@@ -119,6 +123,10 @@ struct LoadRequest {
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
+    std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name (none: nothing of them is allocated, launched or logged)
+    bool kv_host_vmm = false;         ///< --kv-resident host|auto: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
+    bool kv_host_vmm_auto = false;    ///< --kv-resident auto: keep as many global KV layers in VRAM as fit, spill overflow to host VMM
+    bool mmap_experts = false;        ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
     int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: fetched n-gram rows (0: off)
@@ -128,6 +136,8 @@ struct LoadRequest {
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
+    int64_t prompt_cache_every = 0;   ///< token interval for checkpoints inside a long prompt (0: off)
+    bool reproducible = false;        ///< avoid placement decisions based on transfer completion times
 };
 
 struct DecodeRequest {
@@ -148,6 +158,8 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// Upper bound on reply tokens left including this window, or zero if unknown. A scheduling hint only.
+    int64_t output_remaining = 0;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
@@ -155,6 +167,13 @@ struct DecodeRequest {
 struct ImageGrid {
     int nx = 0, ny = 0;
     int w = 0, h = 0;
+};
+
+struct ImageEncoding {
+    std::vector<float> rows;
+    int n_rows = 0;
+    ImageGrid grid{};
+    int encoder_ms = -1;  ///< For concurrent pictures, measure each one's preparation and encoding without its peer's wait.
 };
 
 /// One encoded picture or video block embedded inside a mixed text + image PrefillRequest.
@@ -191,6 +210,9 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
+    /// Optional, at a settled interior pass boundary. The absolute position and running state are valid for this
+    /// call only. A model may skip it and must keep its normal partition of the read.
+    std::function<bool(int64_t, const core::RunningState&, std::string&)> checkpoint;
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -213,18 +235,27 @@ public:
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
+    /// The prompt tokens such a read may take between two rounds of the running slots (beside.hpp). A model whose chunk holds the
+    /// card long for its tokens returns fewer than the default, so that the slots do not wait for it.
+    virtual int64_t beside_step_tokens() const { return kStepTokens; }
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
+    /// Whether the server may insert mid-prompt checkpoints at boundaries shared by concurrent prompts. Models whose
+    /// partial-residency prompt path changes expert dispatch or kernel precision on short tails return false.
+    virtual bool shares_prompt_prefixes() const { return true; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
     virtual bool prefill_mixed_images() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
     virtual int prefill_mixed_chunk_rows() const { return 0; }
+    /// True when prefill_chunk takes pictures wherever they lie among its tokens, also part of one: the server then cuts,
+    /// paces and resumes a read with pictures as it does a text's, and never calls prefill_embeddings.
+    virtual bool prefill_pictures_as_text() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between
@@ -310,16 +341,21 @@ public:
     virtual Result prepare() { return {}; }
     /// Called once on the first session when a request finishes with no slot still decoding.
     virtual void between_requests() {}
+    /// Once on clean serving shutdown, after any split work has drained.
+    virtual void end_serving() {}
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.
     virtual void admissions_follow(bool more) { (void) more; }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
-    /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
-    /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
-    virtual void set_control_vector(bool on) { (void) on; }
-    /// Extra model-owned identity words for the disk conversation store (e.g. loaded external vectors, or how the running state
+    /// The id of the adapter a request names (`name` empty: names none), 0 the base model; `known` false: there is no such one.
+    virtual uint64_t adapter_id(const std::string& name, bool& known) const { known = name.empty(); return 0; }
+    /// Whether adapter `id` applies only during decode (prompts run neutrally on the base model and caches key to base).
+    virtual bool adapter_decode_only(uint64_t id) const { (void) id; return false; }
+    /// The session's tokens from here run with this adapter.
+    virtual void set_adapter(uint64_t id) { (void) id; }
+    /// Extra model-owned identity words for the disk conversation store (e.g. how the running state
     /// lies over the cards, so a conversation saved over other cards is never taken for one of this start's).
     /// Returns false when a configured external input cannot be identified and disk caching must stay off.
     virtual bool disk_identity_extra(std::string& out) const { (void) out; return true; }
@@ -333,6 +369,8 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// Let only a series that fills the proposed window take priority over the ordinary lookup policy.
+    virtual bool full_series_only() const { return false; }
     /// The count of consecutive solo windows resets on a shared round. Other totals span the request.
     struct SeriesHistory { int64_t windows, solo_windows, offered, accepted; };
     /// A lone slot may borrow otherwise idle rows for a complete series proposal. Zero keeps the usual lookup limit.
@@ -549,6 +587,18 @@ public:
     /// when none. Without them the read borrows from the experts (and gives them back after it), so while it is above 0
     /// idle conversations leave VRAM before the read starts, as for kv_room_wanted.
     virtual uint64_t prompt_room_wanted(int64_t tokens) { (void) tokens; return 0; }
+    /// The device bytes a cold prompt of `prompt_tokens` tokens (backing up to `positions` positions; 0 when called
+    /// right before a read) needs to reclaim from unripe idle conversations (`idle[0..n_idle)`) before the prompt
+    /// starts, to avoid shrinking the prompt chunk, collapsing the expert cache, or falling back to decode windows;
+    /// 0 when the prompt runs cleanly beside them (preserving their idle grace).
+    virtual uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                           const ModelSession* const* idle = nullptr, int n_idle = 0) {
+        (void) positions;
+        (void) prompt_tokens;
+        (void) idle;
+        (void) n_idle;
+        return 0;
+    }
     /// Between windows, once caches gave room back: the experts take what is free.
     virtual void kv_room_take() {}
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
@@ -568,6 +618,15 @@ public:
         (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
+    /// Two independent pictures from one request. Implementations may encode them concurrently, but must leave `first`
+    /// and `second` in request order. NotImplemented means neither picture was started and the caller may encode serially.
+    virtual Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
+                                     size_t second_bytes, ImageEncoding& first, ImageEncoding& second) {
+        (void) first_data; (void) first_bytes; (void) second_data; (void) second_bytes; (void) first; (void) second;
+        return {Status::NotImplemented, "this model has no paired image encoder"};
+    }
+    /// Whether shared serving should read the next image before completing this one, to offer both to encode_image_pair.
+    virtual bool pairs_images() const { return false; }
     /// For a model whose encoder reads the shared preprocessor's patches (basalt/vision/preprocess.hpp and video.hpp):
     /// one picture's [n][768] or one two-frame video group's [n][1536] patch rows, in merge order, of a w x h canvas,
     /// to n / 4 embedding rows.  What lets the server send it video.
@@ -677,6 +736,9 @@ public:
     /// The KV cache formats --kv takes, default first, experimental ones marked: the one list the model's flag check, the
     /// plan answer and the bench read. Empty for a model that takes no --kv.
     virtual KvFormats kv_formats() const { return {}; }
+    /// Whether this model supports `--kv-resident host` (elastic host NUMA VMM KV backing).
+    virtual bool kv_resident_host() const { return false; }
+    virtual bool kv_resident_auto() const { return false; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.

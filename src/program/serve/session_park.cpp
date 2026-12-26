@@ -1,5 +1,6 @@
 // src/program/serve/session_park.cpp - the session server's idle conversations: which leave VRAM, and their way to the
 // disk tier.
+#include "park_checkpoints.hpp"
 #include "park_due.hpp"
 #include "session_runtime.hpp"
 
@@ -11,58 +12,76 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     if (at_exit)
         while (conversations->size() > 0) {
             basalt::core::SavedConversation s = conversations->take(conversations->size() - 1);
-            if (disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) continue;
+            if (disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) continue;
             disk.flush();   // each alone in the writer's queue, so none is lost to the ones ahead of it
             if (disk.put(std::move(s), disk_queue_cap())) ++written;
         }
     const auto floor = basalt::core::ConversationFloor::combine(
         basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20), disk_floor);
-    const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
+    const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, uint64_t adapter) {
         if (at_exit) disk.flush();   // one image in RAM at a time
         const int64_t positions = (int64_t) ids.size();
-        const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
-        // RAM does not admit the image: written from the session, with no image of it in RAM; the writer's queue
-        // holds none of it, so its cap does not apply (write_streamed asks the disk tier whether it takes it)
-        if (session().streams_cells() && !capture_admit(snapshot, floor)) {
+        const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions) +
+                                  ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey) +
+                                  park_checkpoint_bytes(cks, false).image;
+        const uint64_t cap = disk_queue_cap();
+        const auto write_from_session = [&](bool* refused_out) {
             const auto t0 = Clock::now();
             std::string se;
             bool refused_before = false;
-            const bool stored = write_streamed(ids, imgs, cks, cvec, guard_park_floor(),
+            const bool stored = write_streamed(ids, imgs, cks, adapter, guard_park_floor(),
                                                "disk write", se, true, nullptr, &refused_before);
-            if (!stored && !basalt::program::serve::park_asks_other_route(stored, refused_before)) return;
+            if (refused_out != nullptr) *refused_out = refused_before;
             if (stored) {
                 // between requests the caller goes on while one was written: only what it will not find to write again
-                if (at_exit || disk_has(ids, imgs, cks, cvec)) ++written;
+                if (at_exit || disk_has(ids, imgs, cks, adapter)) ++written;
                 if (!at_exit)
                     basalt::log::info("basalt serve", "conversation cache: %zu tokens to disk between requests "
                                       "(written from the session in %.0f ms)", ids.size(),
                                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-                return;
             }
+            return stored;
+        };
+        // Over the writer's queue cap, short on RAM, or --conversation-cache-park-mode stream: written from the
+        // session, with no image of it in RAM; the writer's queue holds none of it, so its cap does not apply
+        // (write_streamed asks the disk tier whether it takes it)
+        const bool stream_tried = chosen_park_route(session().streams_cells(), snapshot > cap,
+                                                    capture_admit(snapshot, floor)) ==
+                                  basalt::program::serve::ParkRoute::Stream;
+        if (stream_tried) {
+            bool refused_before = false;
+            const bool stored = write_from_session(&refused_before);
+            if (stored || !basalt::program::serve::park_asks_other_route(stored, refused_before)) return;
             // refused before it began: the image route below is the one the routes of auto would have offered
         }
-        if (!disk.fits(snapshot, disk_queue_cap())) return;   // no copy the writer drops
-        if (!disk.takes(snapshot, disk_queue_cap())) return;   // nor one its queue refuses now (the next idle spell asks again)
+        if (!disk.fits(snapshot, cap)) return;   // no copy the writer drops
+        if (!disk.takes(snapshot, cap)) return;   // nor one its queue refuses now (the next idle spell asks again)
         if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
         basalt::core::SavedConversation image;
         std::string se;
-        if (!capture(image, ids, imgs, cks, cvec, se)) {
+        if (!capture(image, ids, imgs, cks, adapter, se)) {
             basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
             return;
         }
-        if (disk.put(std::move(image), disk_queue_cap())) ++written;
+        if (basalt::program::serve::spill_streams_after_capture(
+                park_mode_route(), session().streams_cells(), stream_tried, image.bytes(), cap)) {
+            image = {};
+            write_from_session(nullptr);
+            return;
+        }
+        if (disk.put(std::move(image), cap)) ++written;
     };
     const int active = active_;
     const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
-    if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, cvec_cached)) {
+    if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, adapter_cached)) {
         set_active(0);
-        spill(live, live_imgs, checks, cvec_cached);
+        spill(live, live_imgs, checks, adapter_cached);
     }
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
-        if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
+        if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.adapter)) continue;
         set_active(b);
-        spill(sl.ids, sl.imgs, sl.checks, sl.cvec);
+        spill(sl.ids, sl.imgs, sl.checks, sl.adapter);
     }
     set_active(active);
     if (at_exit) disk.flush();
@@ -116,7 +135,7 @@ bool SessionRuntime::park_idle_slot(int b) {
     std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : solo_out != nullptr ? solo_out->live : live;
     std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : solo_out != nullptr ? solo_out->live_imgs : live_imgs;
     std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : solo_out != nullptr ? solo_out->checks : checks;
-    const bool cvec = b >= 0 ? bs[(size_t) b].cvec : solo_out != nullptr ? solo_out->cvec : cvec_cached;
+    const uint64_t adapter = b >= 0 ? bs[(size_t) b].adapter : solo_out != nullptr ? solo_out->adapter : adapter_cached;
     const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
     const auto t0 = Clock::now();
 
@@ -132,7 +151,7 @@ bool SessionRuntime::park_idle_slot(int b) {
     // RAM is asked for its image first. An idle slot's park is outside the RAM tier's byte budget, so only the mode
     // keeps it out of RAM here.
     const bool stream_park = basalt::program::serve::idle_slot_prefers_stream(park_mode_route(), disk_can_stream);
-    const bool merge_solo = b == 0 && slot0_solo() && solo_cvec() == cvec;
+    const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter;
     basalt::core::Admission ram_why;
     size_t bytes = 0;
     enum class RamPark { Refused, Stored, Abort };
@@ -151,7 +170,7 @@ bool SessionRuntime::park_idle_slot(int b) {
             basalt::core::SavedConversation image;
             const std::vector<ConvCheckpoint> none;
             std::string se;
-            if (!capture(image, ids, imgs, none, cvec, se)) {
+            if (!capture(image, ids, imgs, none, adapter, se)) {
                 basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
                 return RamPark::Abort;
             }
@@ -175,7 +194,7 @@ bool SessionRuntime::park_idle_slot(int b) {
             bytes = image.bytes();
             conversations->put_slot(std::move(image), std::max<size_t>(bs.size(), 1));
             for (auto& sc : conversations->take_spilled())
-                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
+                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
             // the park's evictions and sheds freed host memory the allocator holds; hand it to the OS once
             // for the round, so an idle engine's RSS follows the parked set down without waiting for the
             // RAM guard's shed to notice (#2568)
@@ -195,7 +214,7 @@ bool SessionRuntime::park_idle_slot(int b) {
     double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
     const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
     bool on_disk = keep && !to_ram && disk.enabled() && positions >= disk_min_floor() &&
-                   disk_has(ids, imgs, cks, cvec);
+                   disk_has(ids, imgs, cks, adapter);
     // RAM does not admit its image: the disk tier takes it from the session
     bool written = false;
     size_t written_bytes = 0;
@@ -212,7 +231,7 @@ bool SessionRuntime::park_idle_slot(int b) {
         std::string se;
         written_bytes = least_written(positions);
         bool refused_before = false;
-        written = write_streamed(ids, imgs, cks, cvec, guard_park_floor(), "disk write", se,
+        written = write_streamed(ids, imgs, cks, adapter, guard_park_floor(), "disk write", se,
                                  noted != since, nullptr, &refused_before);
         on_disk = written;
         if (!written && why_disk.empty()) why_disk = se.empty() ? "the disk tier would not take it" : se;

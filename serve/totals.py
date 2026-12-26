@@ -31,10 +31,13 @@ def totals_path_of(given: str, config: str | None) -> str | None:
 
 
 def totals_path_for_model(path: str, model: str) -> str:
-    """With several models each keeps its own file: the model's name lowercased, with only letters, digits and dots kept
-    ('Qwen 3.8 FN' -> '<config>.totals.qwen3.8fn.json')."""
+    """With several models each keeps its own file: the model's name lowercased, with only ASCII letters, digits and dots kept
+    ('Qwen 3.8 FN' -> '<config>.totals.qwen3.8fn.json'). A name with no ASCII letter or digit keeps the letters and digits
+    it has. ValueError for a name with none."""
     slug = "".join(c for c in model.lower() if c.isascii() and (c.isalnum() or c == "."))
     if not slug.strip("."):
+        slug = "".join(c for c in model.lower() if c.isalnum())
+    if not slug:
         raise ValueError(f"model name {model!r} has no letters or digits to name its totals file")
     return str(Path(path).with_suffix("")) + f".{slug}.json"
 
