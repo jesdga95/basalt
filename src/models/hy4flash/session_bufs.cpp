@@ -230,11 +230,13 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     b.steps = (R + A - 1) / A;
     b.meta_h = (int32_t*) pin((int64_t) g_.n_layers * b.steps * 4 * A);
     // gate/up products of the dense layer (A rows of n_ff), of the shared expert (R rows of the expert width) and of a prompt
-    // launch (up to kLaunchRows, never more than R * n_used pairs in this chunk); the SwiGLU outputs likewise
-    const int64_t launch_rows = std::min<int64_t>(kLaunchRows, (int64_t) R * g_.n_used);
+    // launch (up to kLaunchRows, never more than R * n_used pairs in this chunk); the SwiGLU outputs likewise.
+    // All-STQ cards use stq_gu_/xq2_ for routed experts and never enter MMQ or NVFP4 prompt paths, saving ~214 MiB.
+    const bool all_stq = m_.all_stq_layers() || all_card_layers_exl3();
+    const int64_t launch_rows = all_stq ? 0 : std::min<int64_t>(kLaunchRows, (int64_t) R * g_.n_used);
     int64_t gu_n = std::max<int64_t>({2 * (int64_t) A * g_.n_ff, 2 * (int64_t) R * g_.n_ff_exp, 2 * launch_rows * g_.n_ff_exp});
     const int64_t h_n = std::max<int64_t>({(int64_t) A * g_.n_ff, (int64_t) R * g_.n_ff_exp, launch_rows * g_.n_ff_exp});
-    const bool fp4_geom = R >= kFp4MinRows && g_.n_expert <= 512 &&
+    const bool fp4_geom = !all_stq && R >= kFp4MinRows && g_.n_expert <= 512 &&
                           (g_.n_latent == 1536 || g_.n_latent == 2048 || g_.n_latent == 2304 || g_.n_latent == 2816) &&
                           (g_.n_ff_exp == 512 || g_.n_ff_exp == 1152 || g_.n_ff_exp == 1536) &&
                           (g_.n_latent % 256) == 0 && ((2 * g_.n_ff_exp) % 256) == 0;
