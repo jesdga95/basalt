@@ -77,7 +77,6 @@ import signal
 import subprocess
 import threading
 import time
-from contextlib import contextmanager
 from functools import cached_property, partial
 from pathlib import Path
 
@@ -96,7 +95,7 @@ from serve.util.text import valid_think_close, valid_think_close_seq
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
 from serve.engine.process_lines import (conversation_config, engine_line, frame_pipes,
                                         info_facts, info_kv_floors, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
-                                        stamped_writer)
+                                        print_request, request_lines, stamped_writer)
 from serve.engine.process_lines import AUTO_FLAGS, PreemptClock, conversation_facts, request_err  # noqa: F401
 from serve.engine.process_control import slot_progress  # noqa: F401
 from serve.engine.process_control import EngineControl
@@ -778,21 +777,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
         if REQUEST_LINES and not getattr(self, "batch", 0):
             self._echo_request()
 
-    @contextmanager
     def request_lines(self):
-        """Group the engine passes of one service request, including a thinking-budget continuation."""
-        if not REQUEST_LINES:
-            yield
-            return
-        prev = getattr(self._tl, "request_passes", None)
-        self._tl.request_passes = []
-        try:
-            yield
-        finally:
-            passes = self._tl.request_passes     # None if a background slot drain took over
-            self._tl.request_passes = prev
-            if passes:
-                self._print_request(passes)
+        return request_lines(self._tl, REQUEST_LINES)
 
     def _echo_request(self, d: dict | None = None, *, prompt_read: int | None = None,
                       prior_passes: list | None = None) -> None:
@@ -805,27 +791,11 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
         if prompt_read is not None:
             record["prompt_read"] = prompt_read
         if prior_passes is not None:             # the slot drain owns the final line
-            self._print_request([*prior_passes, record])
+            print_request([*prior_passes, record])
         elif (passes := getattr(self._tl, "request_passes", None)) is not None:
             passes.append(record)
         else:                                    # a direct engine call is one request
-            self._print_request([record])
-
-    @staticmethod
-    def _print_request(passes: list) -> None:
-        d = passes[0]                            # later prompts include earlier generated tokens
-        read = sum(p.get("prompt_read", 0) for p in passes)
-        gen = sum(p["generated"] for p in passes)
-        prompt_ms = sum(p["prompt_ms"] for p in passes)
-        decode_ms = sum(p["decode_ms"] for p in passes)
-        try:
-            print("[server] request prompt %d cached %d output %d prompt_read %.0f ms total %.0f ms prefill %.1f tok/s "
-                  "decode %.1f tok/s" % (d["prompt_tokens"], d.get("reused", 0), gen, prompt_ms,
-                                         prompt_ms + decode_ms,
-                                         1000.0 * read / prompt_ms if prompt_ms > 0 else 0.0,
-                                         1000.0 * gen / decode_ms if decode_ms > 0 else 0.0), flush=True)
-        except OSError:
-            pass
+            print_request([record])
 
     @staticmethod
     def sampling_keys(sampling: dict) -> str:
