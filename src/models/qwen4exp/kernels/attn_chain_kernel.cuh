@@ -1,7 +1,7 @@
 namespace mkc {
 
 // the model's widths: MID_N the hidden size, MID_HV the GDN value heads (16 key heads of 128); MID_TUNED keeps the
-// full grid's tuned tile split (built for 2560 / 48), else every grid deals the tiles round-robin
+// tuned tile splits for 2560 / 48
 #ifndef MID_N
 #define MID_N 2560
 #define MID_HV 48
@@ -204,6 +204,17 @@ struct PSplit {
 };
 constexpr int Q3_0 = 80;   // prt -3: CTAs [Q3_0, Q3_0 + 40) take 3 qkv tiles and compute the rec heads' alpha/beta
 __device__ __forceinline__ PSplit p_split(int b, int G, int prt) {
+    if (MID_TUNED && G == 84) {
+        // Keep the round-robin qkv assignment. Of 384 z tiles, leave just one pair
+        // on each of the last 48 CTAs so they can start the recurrence earlier.
+        // The first 36 CTAs take eight each, for an exact split.
+        constexpr int other = 84 - R_HV, z = P_NT - P_NTQ;
+        constexpr int per = (z - 2 * R_HV) / other;
+        static_assert(!MID_TUNED || per * other + 2 * R_HV == z);
+        const int nq = (P_NTQ + G - 1 - b) / G;
+        const int z0 = b < other ? b * per : other * per + (b - other) * 2;
+        return {b, G, nq + (b < other ? per : 2), P_NTQ + z0, nq};
+    }
     if (prt == -3) {   // qkv on every CTA (CTAs < 40: 3 tiles, the rest 4 = 2 rounds); z on the non-rec CTAs after their qkv
         const bool three = b >= Q3_0 && b < Q3_0 + 40;
         const int nq = three ? 3 : 4, fq = 4 * b - (b < Q3_0 ? 0 : b < Q3_0 + 40 ? b - Q3_0 : 40);

@@ -179,7 +179,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     // the full-size grid keeps its tuned split. On a smaller grid an instance with the qkv-first split (-4) keeps it while
     // the grid has at least 2 x R_HV CTAs (as many other CTAs as rec ones): the rec CTAs take no z tiles, so they reach
     // the qkv wait as soon as their own qkv rows are out. Below that, and for every other instance, a smaller grid deals
-    // the tiles round-robin. Either way the rec heads go on the last min(heads, G) CTAs (a CTA takes several heads when
+    // the tiles round-robin except on the tuned 84-CTA grid, which shifts z tiles off the rec CTAs.
+    // The rec heads go on the last min(heads, G) CTAs (a CTA takes several heads when
     // there are fewer) and a CTA may take several out tiles
     const bool full = MID_TUNED && G == R_CTA0 + R_HV;
     const bool split = G == R_CTA0 + R_HV || (MID_SPLIT == -4 && G >= 2 * R_HV);
