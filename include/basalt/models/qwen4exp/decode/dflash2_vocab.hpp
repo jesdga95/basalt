@@ -7,6 +7,7 @@
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -178,22 +179,98 @@ inline std::string draft_list_check(const std::vector<uint8_t>& bytes, int64_t n
     return "";
 }
 
-/// Reads the draft vocabulary file `path` once and checks it (draft_list_check): `out` is a range over the bytes read,
-/// which every drafter then reads in place of the pack's section.  False with `err` otherwise.
+/// Whether `path` names a plain-text draft vocabulary (`.txt`, case-insensitive).
+inline bool draft_list_is_text(const std::string& path) {
+    if (path.size() < 4) return false;
+    const size_t n = path.size();
+    return path[n - 4] == '.' && std::tolower((unsigned char) path[n - 3]) == 't' &&
+           std::tolower((unsigned char) path[n - 2]) == 'x' && std::tolower((unsigned char) path[n - 1]) == 't';
+}
+
+/// Parses a plain-text draft vocabulary (whitespace-separated decimal token ids, `#` comment lines with an optional
+/// `n_vocab=N` header) into little-endian int32 bytes. Empty on success, else what is wrong.
+inline std::string draft_list_parse_text(const std::vector<uint8_t>& raw, int64_t n_vocab, std::vector<uint8_t>& out) {
+    out.clear();
+    const std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+    auto decimal = [](const std::string& w, int64_t& v) {
+        if (w.empty() || w.size() > 9) return false;
+        v = 0;
+        for (const char ch : w) {
+            if (ch < '0' || ch > '9') return false;
+            v = v * 10 + (ch - '0');
+        }
+        return true;
+    };
+    int64_t made_for = -1;
+    std::vector<int32_t> ids;
+    for (size_t at = 0; at < text.size();) {
+        const size_t eol = std::min(text.find('\n', at), text.size());
+        const std::string line = text.substr(at, eol - at);
+        at = eol + 1;
+        if (!line.empty() && line[0] == '#') {
+            for (size_t p = line.find("n_vocab="); p != std::string::npos; p = line.find("n_vocab=", p + 8)) {
+                size_t q = p + 8;
+                while (q < line.size() && line[q] >= '0' && line[q] <= '9') ++q;
+                int64_t v = -1;
+                const bool ended = q == line.size() || std::isspace((unsigned char) line[q]) || line[q] == ')';
+                if (!ended || !decimal(line.substr(p + 8, q - p - 8), v) || (made_for >= 0 && v != made_for))
+                    return "its n_vocab header is not one whole number";
+                made_for = v;
+            }
+            continue;
+        }
+        for (size_t i = 0; i < line.size();) {
+            if (std::isspace((unsigned char) line[i])) { ++i; continue; }
+            size_t j = i;
+            while (j < line.size() && !std::isspace((unsigned char) line[j])) ++j;
+            const std::string word = line.substr(i, j - i);
+            i = j;
+            int64_t id = -1;
+            if (!decimal(word, id)) return "'" + word + "' is not a token id";
+            ids.push_back((int32_t) id);
+        }
+    }
+    if (made_for >= 0 && made_for != n_vocab)
+        return "made for a vocabulary of " + std::to_string(made_for) + " tokens, this pack has " + std::to_string(n_vocab);
+    if (ids.empty()) return "not a file of int32 token ids";
+    out.resize(ids.size() * 4);
+    std::memcpy(out.data(), ids.data(), out.size());
+    return "";
+}
+
+/// Reads the draft vocabulary file `path` once and checks it (draft_list_check): accepts raw little-endian int32 ids
+/// or a `.txt` list of whitespace-separated decimal ids (`#` comments, optional `n_vocab=N`).  `out` is a range over the
+/// bytes read, which every drafter then reads in place of the pack's section.  False with `err` otherwise.
 inline bool draft_list_read(const std::string& path, int64_t n_vocab, FileRange& out, std::string& err) {
     FileRange file(path);
     uint64_t sz = 0;
     if (!platform::file_size(path, sz)) { err = "cannot open " + path; return false; }
-    const uint64_t most = (uint64_t) std::max<int64_t>(n_vocab - Dflash2CtxRows::kRows, 0) * 4;
-    if (sz == 0 || sz % 4 != 0) { err = "not a file of int32 token ids"; return false; }
-    if (sz > most) {
-        err = std::to_string(sz) + " bytes: more than the " + std::to_string(most) + " a list for a vocabulary of " +
-              std::to_string(n_vocab) + " can take";
-        return false;
-    }
-    file.bytes = sz;   // read the size checked, not what the file holds by then
     auto bytes = std::make_shared<std::vector<uint8_t>>();
-    if (!read_range(file, *bytes, err)) return false;
+    if (draft_list_is_text(path)) {
+        constexpr uint64_t kMaxTextBytes = 64ULL << 20;
+        if (sz == 0) { err = "not a file of int32 token ids"; return false; }
+        if (sz > kMaxTextBytes) {
+            err = std::to_string(sz) + " bytes: more than the " + std::to_string(kMaxTextBytes) +
+                  " a text draft vocabulary can take";
+            return false;
+        }
+        file.bytes = sz;
+        std::vector<uint8_t> raw;
+        if (!read_range(file, raw, err)) return false;
+        err = draft_list_parse_text(raw, n_vocab, *bytes);
+        if (!err.empty()) return false;
+        file.bytes = bytes->size();
+    } else {
+        const uint64_t most = (uint64_t) std::max<int64_t>(n_vocab - Dflash2CtxRows::kRows, 0) * 4;
+        if (sz == 0 || sz % 4 != 0) { err = "not a file of int32 token ids"; return false; }
+        if (sz > most) {
+            err = std::to_string(sz) + " bytes: more than the " + std::to_string(most) + " a list for a vocabulary of " +
+                  std::to_string(n_vocab) + " can take";
+            return false;
+        }
+        file.bytes = sz;   // read the size checked, not what the file holds by then
+        if (!read_range(file, *bytes, err)) return false;
+    }
     err = draft_list_check(*bytes, n_vocab);
     if (!err.empty()) return false;
     file.held = std::move(bytes);
