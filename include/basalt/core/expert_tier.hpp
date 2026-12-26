@@ -73,6 +73,7 @@ struct ExpertTierSpec {
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
+    int diag_tier_pin_layers = -1;               ///< pin only layers [0, N) in tests (-1: all layers)
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
     /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
@@ -505,9 +506,11 @@ private:
     bool plan_ext(std::string& err);
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.
+    /// `stage` >= 0: pinned host staging slot holding a copy of a pageable RAM source until the transfer lands.
     struct Pending {
         int layer, expert, slot, event;
         int out = -1, place = -1;
+        int stage = -1;
     };
     /// A promotion whose copies wait for an idle bus: the home's bytes out to `home_to` (on the out stream), then `src`
     /// into `dst` once they are out.
@@ -739,6 +742,9 @@ private:
     int fetch_scratch_bank_ = 0;            ///< active bank for current fetch() -> release_fetch()
     bool fetch_scratch_used_ = false;
     bool fetch_scratch_released_[2] = {false, false};
+    uint8_t* promo_stage_ = nullptr;        ///< pinned host staging ring for promotions from pageable RAM layers
+    uint64_t promo_stage_stride_ = 0;       ///< bytes per staging slot (256-byte aligned max pageable layer blob)
+    std::vector<int> free_stage_;           ///< available indices in promo_stage_
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;
@@ -809,6 +815,8 @@ private:
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
+    void open_promo_stage();
+    void close_promo_stage();
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
 
     // Unified-memory direct file->VRAM staging ring: bypasses the per-layer RAM LRU when file experts spill on a

@@ -240,7 +240,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         if (cover_ <= 0) continue;
         const uint64_t extra_slot = spare_[(size_t) l] >= 0 ? 1 : 0;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * ((uint64_t) cover_ + extra_slot);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope, card_slots)) {
+        const bool pin_layer = s_.diag_tier_pin_layers < 0 || l < s_.diag_tier_pin_layers;
+        if (!ram_allocations_[(size_t) l].allocate(span, pin_layer, huge, all_devices, scope, card_slots)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
@@ -371,6 +372,7 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
+    open_promo_stage();
     for (size_t c = 0; c < shares_.size(); ++c) tune_share(c);
     return true;
 }
@@ -465,84 +467,6 @@ bool ExpertTier::init_sparse_down(std::string& err) {
 }
 
 // Non-evicting flat byte-packed PCIe fetch scratch from headroom left after base/ext VRAM slots. Before the first
-// prompt loads prefill/cuBLAS modules keeps free_floor_ + 192 MiB untouched; after reclaim() keeps + 64 MiB.
-// Double-buffered (2 banks + 2 events) when each bank holds at least 4 max-size blobs; else 1 bank or off.
-void ExpertTier::open_fetch_scratch(bool after_reclaim) {
-    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr ||
-        direct_vram_ssd_ || s_.diag_tier_frozen || cover_ <= 0 || (reads_.is_open() && !s_.fetch_spill_hits))
-        return;
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return;
-    const uint64_t headroom = after_reclaim ? (64ull << 20) : (192ull << 20);
-    const uint64_t keep = free_floor_ + headroom;
-    if (free_b <= keep) return;
-    const uint64_t avail = free_b - keep;
-    const uint64_t max_blob = fetch_scratch_max_blob_;
-    const uint64_t want_bank = ((uint64_t) s_.fetch_scratch * max_blob) & ~uint64_t(255u);
-    if (want_bank < max_blob) return;
-    const uint64_t min_bank = std::min<uint64_t>(want_bank, uint64_t{4} * max_blob);
-    int banks = 0;
-    uint64_t bank_bytes = 0;
-    if (avail >= 2 * want_bank) {
-        banks = 2;
-        bank_bytes = want_bank;
-    } else if (s_.admit_uses == 0 && avail >= 2 * min_bank) {
-        banks = 2;
-        bank_bytes = (avail / 2) & ~uint64_t(255u);
-    } else if (avail >= want_bank) {
-        banks = 1;
-        bank_bytes = want_bank;
-    } else if (avail >= min_bank) {
-        banks = 1;
-        bank_bytes = avail & ~uint64_t(255u);
-    } else {
-        return;
-    }
-    const size_t total_alloc = (size_t) banks * (size_t) bank_bytes;
-    bool ev_ok = true;
-    for (int i = 0; i < banks; ++i)
-        if (cudaEventCreateWithFlags(&fetch_done_ev_[i], cudaEventDisableTiming) != cudaSuccess) ev_ok = false;
-    if (ev_ok && cudaMalloc(&fetch_scratch_, total_alloc) == cudaSuccess) {
-        fetch_scratch_banks_ = banks;
-        fetch_scratch_bank_bytes_ = bank_bytes;
-        fetch_scratch_bank_ = 0;
-        fetch_scratch_used_ = false;
-        fetch_scratch_released_[0] = fetch_scratch_released_[1] = false;
-    } else {
-        (void) cudaGetLastError();
-        for (int i = 0; i < 2; ++i) {
-            if (fetch_done_ev_[i]) {
-                cudaEventDestroy(fetch_done_ev_[i]);
-                fetch_done_ev_[i] = nullptr;
-            }
-        }
-        fetch_scratch_ = nullptr;
-        fetch_scratch_banks_ = 0;
-        fetch_scratch_bank_bytes_ = 0;
-    }
-}
-
-void ExpertTier::close_fetch_scratch() {
-    if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
-    for (int i = 0; i < 2; ++i) {
-        if (fetch_done_ev_[i]) {
-            if (fetch_scratch_released_[i]) cudaEventSynchronize(fetch_done_ev_[i]);
-            cudaEventDestroy(fetch_done_ev_[i]);
-            fetch_done_ev_[i] = nullptr;
-        }
-        fetch_scratch_released_[i] = false;
-    }
-    if (fetch_scratch_) {
-        cudaFree(fetch_scratch_);
-        fetch_scratch_ = nullptr;
-    }
-    fetch_scratch_banks_ = 0;
-    fetch_scratch_bank_bytes_ = 0;
-    fetch_scratch_bank_ = 0;
-    fetch_scratch_used_ = false;
-}
-
 bool ExpertTier::held(int layer, int e) const {
     return res_[(size_t) layer * n_expert_ + e] >= 0 || peer_blob(layer, e) != nullptr;
 }
@@ -615,7 +539,16 @@ bool ExpertTier::land_ram(std::string& err) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
-        if (ram_pins_.empty()) {
+        if (s_.diag_tier_pin_layers >= 0 && s_.diag_tier_pin_layers < n_layers_) {
+            ram_pins_.assign((size_t) n_layers_, {});
+            for (int l = 0; l < s_.diag_tier_pin_layers; ++l)
+                ram_pins_[(size_t) l] = core::pin_ram(ram_allocations_[(size_t) l], {}, /*mapped=*/false);
+            for (int l = s_.diag_tier_pin_layers; l < n_layers_; ++l) {
+                ram_pins_[(size_t) l].capped = true;
+                ram_pins_[(size_t) l].refused = "diag pin layer cap";
+                ram_pins_[(size_t) l].lock_note = "none (kept pageable)";
+            }
+        } else if (ram_pins_.empty()) {
             ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
         } else {
             for (size_t i = 0; i < ram_pins_.size(); ++i)
