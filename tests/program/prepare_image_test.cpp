@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -717,17 +718,19 @@ int main() {
 
     // Every encoder command closes its model-owned memory scope, including malformed input and an escaping exception.
     {
-        const auto image = dir / "scope-image.bin";
-        const auto output = dir / "scope-output.sve";
+        const auto image = dir / "scope image.bin";
+        const auto output = dir / "scope output.sve";
         std::ofstream(image, std::ios::binary).put('x');
         Harness h;
-        h.rt->enc_command("ENC \"" + image.string() + "\" \"" + output.string() + "\"");
+        std::ostringstream command;
+        command << "ENC " << image << ' ' << output;
+        h.rt->enc_command(command.str());
         CHECK(h.sess->image_begins == 1 && h.sess->image_dones == 1 && h.sess->image_encodes == 1);
         h.rt->enc_command("ENC");
         CHECK(h.sess->image_begins == 2 && h.sess->image_dones == 2 && h.sess->image_encodes == 1);
         h.sess->throw_image = true;
         bool threw = false;
-        try { h.rt->enc_command("ENC \"" + image.string() + "\" \"" + output.string() + "\""); }
+        try { h.rt->enc_command(command.str()); }
         catch (const ImageError&) { threw = true; }
         CHECK(threw && h.sess->image_begins == 3 && h.sess->image_dones == 3 && h.sess->image_encodes == 2);
         h.sess->throw_image = false;
