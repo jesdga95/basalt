@@ -16,7 +16,6 @@ namespace {
 template <class A>
 void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter, bool mx8, A&& a) {
     const int64_t E = g.n_embd;
-    const int64_t qd = (int64_t) g.n_head * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     auto i = [&](int64_t n) { return (int32_t*) a((size_t) n * 4); };
     // Chain 0 aliases main_sh.blog and main_sh.draft.dacc; chain 1 owns isolated copies.
@@ -26,8 +25,8 @@ void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter,
     sp.head_xn = f(R * E);
     sp.head_act = a(std::max<size_t>(wg::act_bytes(E), (size_t) R * E * 2));
     if (mx8) {
-        sp.head_mx_in = f(R * std::max<int64_t>(E, qd));
-        sp.head_mx_q = a(bk::native_q8_1_bytes((int) std::max<int64_t>({E, qd, (int64_t) g.n_ff}), (int) R));
+        sp.head_mx_in = f(R * E);
+        sp.head_mx_q = a(bk::native_q8_1_bytes((int) E, (int) R));
     }
     sp.head_hraw = f(R * g.vocab_rows());
     if (drafter && g.draft.layers > 0) {
@@ -111,7 +110,7 @@ bool SplitShared::sync() const {
 bool SplitShared::init(const MuseGlimmerModel& m, Shared& main_sh, int rows, std::string& err) {
     const int n = m.cut().cards();
     const size_t E = (size_t) m.geo().n_embd;
-    pipe_on = (n == 2 && m.sessions() > 1);
+    pipe_on = (n == 2 && m.sessions() > 1 && m.device_of(0) != m.device_of(1));
     const int chains = pipe_on ? 2 : 1;
     cards.resize((size_t) n);
     for (int c = 0; c < n; ++c) {
