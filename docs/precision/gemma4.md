@@ -40,7 +40,7 @@ Where Gemma 4 rounds and how its output compares. Method: the [quality suite](qu
 | --- | --- | --- |
 | Projections, MLP, head | FP8 E4M3 weights | decode: bf16 activations, fp32 sums; prompt chunks: activations rounded to E4M3 per row (scale amax / 448) on the FP8 tensor cores, fp32 accumulation |
 | MLP with `--mlp-nvfp4` | NVFP4 planes | decode: bf16 activations, fp32 sums; prompt chunks: activations rounded to FP4 per row (one term, an E4M3 scale per 16 values, an FP32 scale per row) on the FP4 block-scaled tensor cores, fp32 accumulation |
-| Routed experts | NVFP4 | decode: q8_1 activations, fp32 sums, the tail-scaled GELU gate in fp32; prompt chunks: two FP4 terms per activation row on the FP4 block-scaled tensor cores, the GELU gate in fp32, H rounded to two FP4 terms |
+| Routed experts | NVFP4 | decode: q8_1 activations, fp32 sums, the tail-scaled GELU gate in fp32; prompt chunks: two FP4 terms per activation row on the FP4 block-scaled tensor cores, the GELU gate in fp32, H rounded to two FP4 terms (below `sm_100`: per-row symmetric int8 `m16n8k32` with int32 accumulation, experts chunked within a 256 MiB weight scratch cap; not yet quality-scored on this model) |
 | Routed experts | MXFP8 | decode: q8_1 activations, fp32 sums, the GELU gate in fp32; prompt chunks: activations rounded to E4M3 per 32 values (a power-of-two scale) on the MXFP8 block-scaled tensor cores, the GELU gate in fp32, H rounded to fp16, then to E4M3 per 32 values |
 | Routed experts in RAM | NVFP4, MXFP8 | on the CPU: Q8_0 activations, fp32 sums, the GELU gate in fp32; against the card's q8_1 path within about 1e-7 relative (`native_expert_parity --gemma4`) |
 | Router | F32 | fp32 logits, softmax over the top 8 |

@@ -34,7 +34,7 @@ down on 19 layers).
 
 | Stage | Format | Arithmetic |
 | --- | --- | --- |
-| Routed experts | NVFP4 | q8_1 activations on the GPU, Q8_0 on the CPU; prompt chunks of 256+ rows with all layer experts on the GPU run two-term FP4 activations on FP4 block-scaled tensor cores (fp16 SwiGLU and down intermediates, clamped SwiGLU limit 10, fp32 accumulation); shorter chunks and partial-GPU layers fall back to MMQ (int8 mma) |
+| Routed experts | NVFP4 | q8_1 activations on the GPU, Q8_0 on the CPU; prompt chunks of 256+ rows with all layer experts on the GPU run two-term FP4 activations on FP4 block-scaled tensor cores (fp16 SwiGLU and down intermediates, clamped SwiGLU limit 10, fp32 accumulation), or below `sm_100` per-row symmetric int8 `m16n8k32` with int32 accumulation (experts chunked within a 256 MiB weight scratch cap; not yet quality-scored on this model); shorter chunks and partial-GPU layers fall back to MMQ (int8 mma) |
 | Q8_0 projections | Q8_0 (2D dense projections repacked in-place to `q8_planes`) | decode: `q8_1` activations (`native_q8_planes_mmvq` / paired `native_q8_planes_mmvq_segments`, one fp32 block-chain order across all window widths); prompt: `prefill::q8` int8 tensor cores (fp32 activation block scales, fp16 weight scales transposed into scratch, fp32 accumulation; fused `mul_sigmoid_q8_planes` / `swiglu_q8_planes`); 3D per-head `attn_k_b` / `attn_v_b` stay on Q8_0 MMQ (prompt) and `q8_0_heads_gemv` (decode) |
 | Output head | Q8_0 | q8_1 activations, fp32 logits |
 | Engram rows | E4M3 | decoded to fp32; the per-head norms and everything after in fp32, every norm with FP32's machine epsilon ([below](#the-engram-gates-epsilon)) |

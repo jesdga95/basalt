@@ -121,6 +121,35 @@ __device__ __forceinline__ float4 ada_load4(const uint16_t* p) {
     return make_float4(a.x, a.y, b.x, b.y);
 }
 
+__device__ __forceinline__ int8_t ada_q_i8(float v) {
+    if (!isfinite(v)) return 0;
+    int qi = __float2int_rn(v);
+    qi = max(-127, min(127, qi));
+    return (int8_t) qi;
+}
+
+// Compute per-row symmetric int8 scale and safe multiplier.
+// For tiny finite amax (< 1e-36, where 127 / amax overflows FP32), pre-scale inputs by 2^64 before multiplying by inv.
+// If amax is non-finite or s underflows to 0, both s and inv become 0 so quantized outputs stay finite.
+__device__ __forceinline__ void ada_row_quant_params(float amax, float& s, float& x_scale, float& inv) {
+    if (!isfinite(amax) || amax <= 0.0f) {
+        s = 0.0f;
+        x_scale = 1.0f;
+        inv = 0.0f;
+        return;
+    }
+    s = amax * (1.0f / 127.0f);
+    if (s <= 0.0f || !isfinite(s)) {
+        s = 0.0f;
+        x_scale = 1.0f;
+        inv = 0.0f;
+        return;
+    }
+    const bool tiny = amax < 1e-36f;
+    x_scale = tiny ? 1.8446744073709552e19f : 1.0f;  // 2^64
+    inv = 127.0f / (amax * x_scale);
+}
+
 template <class In>
 __global__ void ada_quantize_i8_kernel(const In* __restrict__ x, const int32_t* __restrict__ ids,
                                        int64_t rows, int cols, int64_t ld, int8_t* __restrict__ out,
@@ -157,22 +186,22 @@ __global__ void ada_quantize_i8_kernel(const In* __restrict__ x, const int32_t* 
     __syncthreads();
 
     const float row_amax = smax[0];
-    const float s = row_amax * (1.0f / 127.0f);
-    const float inv = row_amax > 0.0f ? (127.0f / row_amax) : 0.0f;
+    float s, x_scale, inv;
+    ada_row_quant_params(row_amax, s, x_scale, inv);
     if (tid == 0 && gs) gs[r] = s;
 
     int8_t* dst = out + r * (int64_t) cols;
     if (aligned) {
         for (int c4 = tid; c4 < n4; c4 += 256) {
             const float4 v = ada_load4(src + (c4 << 2));
-            const auto q = [&](float val) -> int8_t { return (int8_t) max(-127, min(127, __float2int_rn(val * inv))); };
+            const auto q = [&](float val) -> int8_t { return ada_q_i8((val * x_scale) * inv); };
             *reinterpret_cast<char4*>(dst + (c4 << 2)) = make_char4(q(v.x), q(v.y), q(v.z), q(v.w));
         }
     } else {
         for (int c4 = tid; c4 < n4; c4 += 256) {
             const int c = c4 << 2;
             const auto q = [&](int j) -> int8_t {
-                return (int8_t) max(-127, min(127, __float2int_rn(ada_load_elem(src + c + j) * inv)));
+                return ada_q_i8((ada_load_elem(src + c + j) * x_scale) * inv);
             };
             *reinterpret_cast<char4*>(dst + c) = make_char4(q(0), q(1), q(2), q(3));
         }
@@ -190,12 +219,6 @@ struct AdaDeqArgs {
     float* out_s;
     int w_rows, w_cols, n;
 };
-
-__device__ __forceinline__ int8_t ada_q_i8(float v) {
-    int qi = __float2int_rn(v);
-    qi = max(-127, min(127, qi));
-    return (int8_t) qi;
-}
 
 __device__ __forceinline__ uint32_t ada_pack4_i8(float v0, float v1, float v2, float v3) {
     return (uint32_t) (uint8_t) ada_q_i8(v0) |
@@ -248,8 +271,8 @@ __global__ void ada_dequant_nvfp4_to_i8_kernel(const AdaDeqArgs a) {
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float s = amax * (1.0f / 127.0f);
-        const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        float s, x_scale, inv;
+        ada_row_quant_params(amax, s, x_scale, inv);
         if (lane == 0) *dst_s = s;
         if (lane < nblk) {
             uint4* out16 = reinterpret_cast<uint4*>(dst_row + lane * 64);
@@ -258,17 +281,17 @@ __global__ void ada_dequant_nvfp4_to_i8_kernel(const AdaDeqArgs a) {
                 const float k = sc[sb] * inv;
                 const uint32_t w0 = c[2 * sb], w1 = c[2 * sb + 1];
                 const uint32_t p0 = ada_pack4_i8(
-                    ada_e2m1_f32(w0 & 15u) * k, ada_e2m1_f32((w0 >> 8) & 15u) * k,
-                    ada_e2m1_f32((w0 >> 16) & 15u) * k, ada_e2m1_f32((w0 >> 24) & 15u) * k);
+                    (ada_e2m1_f32(w0 & 15u) * x_scale) * k, (ada_e2m1_f32((w0 >> 8) & 15u) * x_scale) * k,
+                    (ada_e2m1_f32((w0 >> 16) & 15u) * x_scale) * k, (ada_e2m1_f32((w0 >> 24) & 15u) * x_scale) * k);
                 const uint32_t p1 = ada_pack4_i8(
-                    ada_e2m1_f32(w1 & 15u) * k, ada_e2m1_f32((w1 >> 8) & 15u) * k,
-                    ada_e2m1_f32((w1 >> 16) & 15u) * k, ada_e2m1_f32((w1 >> 24) & 15u) * k);
+                    (ada_e2m1_f32(w1 & 15u) * x_scale) * k, (ada_e2m1_f32((w1 >> 8) & 15u) * x_scale) * k,
+                    (ada_e2m1_f32((w1 >> 16) & 15u) * x_scale) * k, (ada_e2m1_f32((w1 >> 24) & 15u) * x_scale) * k);
                 const uint32_t p2 = ada_pack4_i8(
-                    ada_e2m1_f32((w0 >> 4) & 15u) * k, ada_e2m1_f32((w0 >> 12) & 15u) * k,
-                    ada_e2m1_f32((w0 >> 20) & 15u) * k, ada_e2m1_f32((w0 >> 28) & 15u) * k);
+                    (ada_e2m1_f32((w0 >> 4) & 15u) * x_scale) * k, (ada_e2m1_f32((w0 >> 12) & 15u) * x_scale) * k,
+                    (ada_e2m1_f32((w0 >> 20) & 15u) * x_scale) * k, (ada_e2m1_f32((w0 >> 28) & 15u) * x_scale) * k);
                 const uint32_t p3 = ada_pack4_i8(
-                    ada_e2m1_f32((w1 >> 4) & 15u) * k, ada_e2m1_f32((w1 >> 12) & 15u) * k,
-                    ada_e2m1_f32((w1 >> 20) & 15u) * k, ada_e2m1_f32((w1 >> 28) & 15u) * k);
+                    (ada_e2m1_f32((w1 >> 4) & 15u) * x_scale) * k, (ada_e2m1_f32((w1 >> 12) & 15u) * x_scale) * k,
+                    (ada_e2m1_f32((w1 >> 20) & 15u) * x_scale) * k, (ada_e2m1_f32((w1 >> 28) & 15u) * x_scale) * k);
                 out16[sb] = make_uint4(p0, p1, p2, p3);
             }
         }
@@ -294,8 +317,8 @@ __global__ void ada_dequant_nvfp4_to_i8_kernel(const AdaDeqArgs a) {
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float s = amax * (1.0f / 127.0f);
-        const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        float s, x_scale, inv;
+        ada_row_quant_params(amax, s, x_scale, inv);
         if (lane == 0) *dst_s = s;
         for (int blk = lane; blk < nblk; blk += 32) {
             const uint32_t* w = reinterpret_cast<const uint32_t*>(src_row + (size_t) blk * kAdaBlockBytes);
@@ -306,17 +329,17 @@ __global__ void ada_dequant_nvfp4_to_i8_kernel(const AdaDeqArgs a) {
                 const float k = ada_ue4m3_f32((sw >> (8 * sb)) & 0xFFu) * inv;
                 const uint32_t w0 = w[1 + 2 * sb], w1 = w[2 + 2 * sb];
                 const uint32_t p0 = ada_pack4_i8(
-                    ada_e2m1_f32(w0 & 15u) * k, ada_e2m1_f32((w0 >> 8) & 15u) * k,
-                    ada_e2m1_f32((w0 >> 16) & 15u) * k, ada_e2m1_f32((w0 >> 24) & 15u) * k);
+                    (ada_e2m1_f32(w0 & 15u) * x_scale) * k, (ada_e2m1_f32((w0 >> 8) & 15u) * x_scale) * k,
+                    (ada_e2m1_f32((w0 >> 16) & 15u) * x_scale) * k, (ada_e2m1_f32((w0 >> 24) & 15u) * x_scale) * k);
                 const uint32_t p1 = ada_pack4_i8(
-                    ada_e2m1_f32(w1 & 15u) * k, ada_e2m1_f32((w1 >> 8) & 15u) * k,
-                    ada_e2m1_f32((w1 >> 16) & 15u) * k, ada_e2m1_f32((w1 >> 24) & 15u) * k);
+                    (ada_e2m1_f32(w1 & 15u) * x_scale) * k, (ada_e2m1_f32((w1 >> 8) & 15u) * x_scale) * k,
+                    (ada_e2m1_f32((w1 >> 16) & 15u) * x_scale) * k, (ada_e2m1_f32((w1 >> 24) & 15u) * x_scale) * k);
                 const uint32_t p2 = ada_pack4_i8(
-                    ada_e2m1_f32((w0 >> 4) & 15u) * k, ada_e2m1_f32((w0 >> 12) & 15u) * k,
-                    ada_e2m1_f32((w0 >> 20) & 15u) * k, ada_e2m1_f32((w0 >> 28) & 15u) * k);
+                    (ada_e2m1_f32((w0 >> 4) & 15u) * x_scale) * k, (ada_e2m1_f32((w0 >> 12) & 15u) * x_scale) * k,
+                    (ada_e2m1_f32((w0 >> 20) & 15u) * x_scale) * k, (ada_e2m1_f32((w0 >> 28) & 15u) * x_scale) * k);
                 const uint32_t p3 = ada_pack4_i8(
-                    ada_e2m1_f32((w1 >> 4) & 15u) * k, ada_e2m1_f32((w1 >> 12) & 15u) * k,
-                    ada_e2m1_f32((w1 >> 20) & 15u) * k, ada_e2m1_f32((w1 >> 28) & 15u) * k);
+                    (ada_e2m1_f32((w1 >> 4) & 15u) * x_scale) * k, (ada_e2m1_f32((w1 >> 12) & 15u) * x_scale) * k,
+                    (ada_e2m1_f32((w1 >> 20) & 15u) * x_scale) * k, (ada_e2m1_f32((w1 >> 28) & 15u) * x_scale) * k);
                 out16[sb] = make_uint4(p0, p1, p2, p3);
             }
         }
@@ -338,7 +361,7 @@ struct AdaGemmArgs {
     float* dst;
     uint16_t* dst_f16;
     int64_t ld_dst;
-    int n, w_rows, w_cols, half;
+    int n, e0, e1, w_rows, w_cols, half;
     float cg, cu, swiglu_limit;
     bool gelu;
 };
@@ -406,9 +429,11 @@ __global__ __launch_bounds__(kAdaThreads) void ada_i8_gemm_kernel(const AdaGemmA
 
     int j, tp;
     if (a.blk_off) {
-        const int y = blockIdx.y;
-        if (y >= a.blk_off[a.n]) return;
-        int lo = 0, hi = a.n;
+        const int blk_lo = a.blk_off[a.e0];
+        const int blk_hi = a.blk_off[a.e1];
+        const int y = blk_lo + (int) blockIdx.y;
+        if (y >= blk_hi) return;
+        int lo = a.e0, hi = a.e1;
         while (hi - lo > 1) {
             const int mid = (lo + hi) >> 1;
             if (a.blk_off[mid] <= y) lo = mid; else hi = mid;
@@ -435,8 +460,9 @@ __global__ __launch_bounds__(kAdaThreads) void ada_i8_gemm_kernel(const AdaGemmA
         __syncthreads();
     }
 
-    const int8_t* w_base = a.w_i8 + (size_t) j * (size_t) a.w_rows * (size_t) a.w_cols;
-    const float* ws_base = a.w_s + (size_t) j * (size_t) a.w_rows;
+    const size_t w_idx = (size_t) (j - a.e0);
+    const int8_t* w_base = a.w_i8 + w_idx * (size_t) a.w_rows * (size_t) a.w_cols;
+    const float* ws_base = a.w_s + w_idx * (size_t) a.w_rows;
     const int k_tiles = a.w_cols / kAdaBK;
     const int row0 = SWIGLU ? rb * 64 : rb * kAdaBR;
 
@@ -584,10 +610,11 @@ struct AdaI8Scratch {
     size_t s_cap = 0;
 };
 
+constexpr size_t kAdaMaxScratchBytes = (size_t) (256u << 20);
+
 AdaI8Scratch& ada_i8_scratch(int dev, size_t w_need, size_t s_need) {
-    constexpr size_t kMaxScratchBytes = (size_t) (256u << 20);
-    if (w_need > kMaxScratchBytes) {
-        basalt::log::error("basalt", "prefill fp4: int8 expert scratch %zu B exceeds %zu B cap", w_need, kMaxScratchBytes);
+    if (w_need > kAdaMaxScratchBytes) {
+        basalt::log::error("basalt", "prefill fp4: int8 expert scratch %zu B exceeds %zu B cap", w_need, kAdaMaxScratchBytes);
         core::end_engine(1);
     }
     static std::mutex mu;
@@ -693,68 +720,83 @@ void run(const Product& p, void* stream) {
         basalt::log::error("basalt", "prefill fp4: device %d out of range", dev);
         std::exit(1);
     }
-    const size_t w_need = (size_t) p.n * (size_t) p.w_rows * (size_t) p.w_cols;
-    const size_t s_need = (size_t) p.n * (size_t) p.w_rows * sizeof(float);
+    const size_t one_w = (size_t) p.w_rows * (size_t) p.w_cols;
+    const size_t one_s = (size_t) p.w_rows * sizeof(float);
+    const int max_chunk = std::max(1, (int) std::min<size_t>((size_t) p.n, kAdaMaxScratchBytes / one_w));
+    const size_t w_need = (size_t) max_chunk * one_w;
+    const size_t s_need = (size_t) max_chunk * one_s;
     AdaI8Scratch& sc = ada_i8_scratch(dev, w_need, s_need);
 
     cudaStream_t s = (cudaStream_t) stream;
-    AdaDeqArgs da{};
-    if (!flat) {
-        for (int j = 0; j < p.n; ++j) da.blob[j] = p.blob[j];
-    }
-    da.base = p.base;
-    da.blobs = p.blobs;
-    da.stride = p.stride;
-    da.w_off = p.w_off;
-    da.out_w = sc.w;
-    da.out_s = sc.s;
-    da.w_rows = (int) p.w_rows;
-    da.w_cols = (int) p.w_cols;
-    da.n = p.n;
-    const dim3 dgrid((unsigned) ((p.w_rows + 3) / 4), (unsigned) p.n);
-    ada_dequant_nvfp4_to_i8_kernel<<<dgrid, 128, 0, s>>>(da);
-    ck(cudaGetLastError(), "ada dequant i8");
+    for (int e0 = 0; e0 < p.n; e0 += max_chunk) {
+        const int chunk_n = std::min(max_chunk, p.n - e0);
+        AdaDeqArgs da{};
+        if (!flat) {
+            for (int j = 0; j < chunk_n; ++j) da.blob[j] = p.blob[e0 + j];
+        }
+        da.base = p.base ? p.base + (size_t) e0 * p.stride : nullptr;
+        da.blobs = p.blobs ? p.blobs + e0 : nullptr;
+        da.stride = p.stride;
+        da.w_off = p.w_off;
+        da.out_w = sc.w;
+        da.out_s = sc.s;
+        da.w_rows = (int) p.w_rows;
+        da.w_cols = (int) p.w_cols;
+        da.n = chunk_n;
+        const dim3 dgrid((unsigned) ((p.w_rows + 3) / 4), (unsigned) chunk_n);
+        ada_dequant_nvfp4_to_i8_kernel<<<dgrid, 128, 0, s>>>(da);
+        ck(cudaGetLastError(), "ada dequant i8");
 
-    AdaGemmArgs a{};
-    if (!flat) {
-        for (int j = 0; j < p.n; ++j) a.blob[j] = p.blob[j];
+        AdaGemmArgs a{};
+        if (!flat) {
+            for (int j = 0; j < chunk_n; ++j) a.blob[j] = p.blob[e0 + j];
+        }
+        a.base = p.base;
+        a.blobs = p.blobs;
+        a.stride = p.stride;
+        a.tail_off = p.tail_off;
+        a.act = static_cast<const int8_t*>(p.a4);
+        a.gs = p.gs;
+        a.w_i8 = sc.w;
+        a.w_s = sc.s;
+        a.bounds = flat ? p.bounds : (p.bounds + e0);
+        a.blk_off = flat ? p.blk_off : nullptr;
+        a.ids = p.ids;
+        a.dst_ids = p.dst_ids;
+        a.dst = p.dst;
+        a.dst_f16 = p.dst_f16;
+        a.ld_dst = p.ld_dst;
+        a.n = flat ? p.n : chunk_n;
+        a.e0 = flat ? e0 : 0;
+        a.e1 = flat ? (e0 + chunk_n) : chunk_n;
+        a.w_rows = (int) p.w_rows;
+        a.w_cols = (int) p.w_cols;
+        a.half = (int) (p.w_rows / 2);
+        a.cg = p.gate_softcap;
+        a.cu = p.up_softcap;
+        a.swiglu_limit = p.swiglu_limit;
+        a.gelu = p.gelu;
+        const dim3 grid = flat ? dim3((unsigned) (p.w_rows / kAdaBR), (unsigned) p.blocks)
+                               : dim3((unsigned) (p.w_rows / kAdaBR), (unsigned) ((p.max_rows + kAdaBT - 1) / kAdaBT),
+                                      (unsigned) chunk_n);
+        if (p.ids && p.swiglu)       ada_i8_gemm_kernel<true, true><<<grid, kAdaThreads, 0, s>>>(a);
+        else if (!p.ids && p.swiglu) ada_i8_gemm_kernel<false, true><<<grid, kAdaThreads, 0, s>>>(a);
+        else if (p.ids && !p.swiglu) ada_i8_gemm_kernel<true, false><<<grid, kAdaThreads, 0, s>>>(a);
+        else                         ada_i8_gemm_kernel<false, false><<<grid, kAdaThreads, 0, s>>>(a);
+        ck(cudaGetLastError(), "ada i8 gemm");
     }
-    a.base = p.base;
-    a.blobs = p.blobs;
-    a.stride = p.stride;
-    a.tail_off = p.tail_off;
-    a.act = static_cast<const int8_t*>(p.a4);
-    a.gs = p.gs;
-    a.w_i8 = sc.w;
-    a.w_s = sc.s;
-    a.bounds = p.bounds;
-    a.blk_off = flat ? p.blk_off : nullptr;
-    a.ids = p.ids;
-    a.dst_ids = p.dst_ids;
-    a.dst = p.dst;
-    a.dst_f16 = p.dst_f16;
-    a.ld_dst = p.ld_dst;
-    a.n = p.n;
-    a.w_rows = (int) p.w_rows;
-    a.w_cols = (int) p.w_cols;
-    a.half = (int) (p.w_rows / 2);
-    a.cg = p.gate_softcap;
-    a.cu = p.up_softcap;
-    a.swiglu_limit = p.swiglu_limit;
-    a.gelu = p.gelu;
-    const dim3 grid = flat ? dim3((unsigned) (p.w_rows / kAdaBR), (unsigned) p.blocks)
-                           : dim3((unsigned) (p.w_rows / kAdaBR), (unsigned) ((p.max_rows + kAdaBT - 1) / kAdaBT),
-                                  (unsigned) p.n);
-    if (p.ids && p.swiglu)       ada_i8_gemm_kernel<true, true><<<grid, kAdaThreads, 0, s>>>(a);
-    else if (!p.ids && p.swiglu) ada_i8_gemm_kernel<false, true><<<grid, kAdaThreads, 0, s>>>(a);
-    else if (p.ids && !p.swiglu) ada_i8_gemm_kernel<true, false><<<grid, kAdaThreads, 0, s>>>(a);
-    else                         ada_i8_gemm_kernel<false, false><<<grid, kAdaThreads, 0, s>>>(a);
-    ck(cudaGetLastError(), "ada i8 gemm");
 }
 int run_length(const Group& g, int i0, int64_t row_cap) {
+    int max_n = kMaxExperts;
+    if (g.n_embd > 0 && g.ff > 0) {
+        const size_t one_gu = (size_t) (2 * g.ff) * (size_t) g.n_embd;
+        const size_t one_dn = (size_t) g.n_embd * (size_t) g.ff;
+        const size_t one_w = std::max(one_gu, one_dn);
+        if (one_w > 0) max_n = std::max(1, (int) std::min<size_t>((size_t) kMaxExperts, kAdaMaxScratchBytes / one_w));
+    }
     int n = 1;
     int64_t rows = g.bounds_host[i0 + 1] - g.bounds_host[i0];
-    while (i0 + n < g.n && rows + (g.bounds_host[i0 + n + 1] - g.bounds_host[i0 + n]) <= row_cap) {
+    while (i0 + n < g.n && n < max_n && rows + (g.bounds_host[i0 + n + 1] - g.bounds_host[i0 + n]) <= row_cap) {
         rows += g.bounds_host[i0 + n + 1] - g.bounds_host[i0 + n];
         ++n;
     }

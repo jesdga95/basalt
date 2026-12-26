@@ -105,11 +105,14 @@ int every_value() {
             const double step = row_step[(size_t) r];
             const double err = std::fabs((double) got[(size_t) (k * w.rows + r)] - ref);
             if (step == 0.0) {
-                bad += err != 0.0;
+                bad += !(err == 0.0);
             } else {
                 const double ratio = err / step;
-                max_step_err = std::max(max_step_err, ratio);
-                bad += ratio > 0.5005;
+                if (!std::isfinite(ratio) || ratio > 0.5005) {
+                    ++bad;
+                } else {
+                    max_step_err = std::max(max_step_err, ratio);
+                }
             }
         }
     std::printf("%s   256 scales x 16 codes x 16 places in 4 sub-blocks: %lld outside 0.5 int8 step (max %.4f step)\n",
@@ -137,7 +140,7 @@ int random_product(bool bench) {
     fp4::quantize_tokens(static_cast<const float*>(dx.p), T, w.cols, w.cols, qa.p, static_cast<float*>(qgs.p), nullptr);
 
     const std::vector<float> all = product(w, blob, qa, qgs, 0, TC);
-    double sum_err2 = 0, sum_ref2 = 0, max_rel = 0;
+    double sum_err2 = 0, sum_ref2 = 0, max_abs = 0, max_rel = 0, max_rel_all = 0;
     for (int64_t t = 0; t < TC; t += 17)
         for (int64_t r = 0; r < w.rows; r += 7) {
             double ref = 0;
@@ -145,22 +148,27 @@ int random_product(bool bench) {
             const double e = (double) all[(size_t) (t * w.rows + r)] - ref;
             sum_err2 += e * e;
             sum_ref2 += ref * ref;
+            max_abs = std::max(max_abs, std::fabs(e));
+            if (std::fabs(ref) > 0.0) max_rel_all = std::max(max_rel_all, std::fabs(e) / std::fabs(ref));
             if (std::fabs(ref) > 1.0) max_rel = std::max(max_rel, std::fabs(e) / std::fabs(ref));
         }
     const double nrmse = std::sqrt(sum_err2 / sum_ref2);
-    const bool ok_err = std::isfinite(nrmse) && nrmse < 0.05;
-    std::printf("%s   per-row int8 m16n8k32 vs FP64 ref: NRMSE %.4f, max rel (>1) %.4f\n",
-                ok_err ? "ok" : "FAIL", nrmse, max_rel);
+    const bool ok_err = std::isfinite(nrmse) && std::isfinite(max_abs) && nrmse < 0.05;
+    std::printf("%s   per-row int8 m16n8k32 vs FP64 ref: NRMSE %.4f, max|e| %.4f, max rel (>1) %.4f, max rel (>0) %.4f\n",
+                ok_err ? "ok" : "FAIL", nrmse, max_abs, max_rel, max_rel_all);
 
     int differ = 0;
     for (const int64_t n : {1, 63, 64, 65, 128, 129, 200})
         for (const int64_t t0 : {(int64_t) 0, (int64_t) 37, TC - n}) {
-            const std::vector<float> part = product(w, blob, qa, qgs, t0, n);
+            Dev wqa(fp4::token_bytes(n, w.cols)), wqgs((size_t) n * 4);
+            fp4::quantize_tokens(static_cast<const float*>(dx.p) + t0 * w.cols, n, w.cols, w.cols,
+                                 wqa.p, static_cast<float*>(wqgs.p), nullptr);
+            const std::vector<float> part = product(w, blob, wqa, wqgs, 0, n);
             if (std::memcmp(part.data(), all.data() + t0 * w.rows, part.size() * 4) == 0) continue;
             std::printf("FAIL   rows [%lld, %lld) alone differ from the %lld-row product\n", (long long) t0, (long long) (t0 + n), (long long) TC);
             ++differ;
         }
-    std::printf("%s   windows of 1 to 200 rows at 3 places: %s\n", differ ? "FAIL" : "ok", differ ? "differ" : "the whole product's bits");
+    std::printf("%s   windows of 1 to 200 rows (re-quantized per window) at 3 places: %s\n", differ ? "FAIL" : "ok", differ ? "differ" : "the whole product's bits");
 
     if (bench) {
         const int32_t bh[2] = {0, (int32_t) T};
@@ -201,6 +209,109 @@ int random_product(bool bench) {
     return (!ok_err) + differ;
 }
 
+int tiny_row_quant() {
+    constexpr int64_t R = 5, K = 64;
+    const float mags[R] = {0.0f, 1.0e-38f, 1.0e-40f, 1.0e-44f, 1.0f};
+    std::vector<float> fx((size_t) (R * K), 0.0f);
+    for (int64_t r = 0; r < R; ++r) {
+        fx[(size_t) (r * K + 0)] = mags[r];
+        fx[(size_t) (r * K + 1)] = -0.5f * mags[r];
+    }
+    Dev dx(fx.size() * 4), qa(fp4::token_bytes(R, K)), qgs((size_t) R * 4);
+    CK(cudaMemcpy(dx.p, fx.data(), fx.size() * 4, cudaMemcpyHostToDevice));
+    fp4::quantize_tokens(static_cast<const float*>(dx.p), R, K, K, qa.p, static_cast<float*>(qgs.p), nullptr);
+    std::vector<int8_t> hq((size_t) (R * K));
+    std::vector<float> hs((size_t) R);
+    CK(cudaMemcpy(hq.data(), qa.p, hq.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hs.data(), qgs.p, hs.size() * 4, cudaMemcpyDeviceToHost));
+    int bad = 0;
+    for (int64_t r = 0; r < R; ++r) {
+        if (!std::isfinite(hs[(size_t) r]) || hs[(size_t) r] < 0.0f) ++bad;
+        if (mags[r] == 0.0f || mags[r] == 1.0e-44f) {
+            if (hs[(size_t) r] != 0.0f) ++bad;
+            for (int64_t k = 0; k < K; ++k) bad += hq[(size_t) (r * K + k)] != 0;
+        } else {
+            if (hq[(size_t) (r * K + 0)] != 127 || hq[(size_t) (r * K + 1)] != -64) ++bad;
+            for (int64_t k = 2; k < K; ++k) bad += hq[(size_t) (r * K + k)] != 0;
+        }
+    }
+    std::printf("%s   tiny-row quantize (0, 1e-38, 1e-40, 1e-44, 1.0): %d bad\n", bad ? "FAIL" : "ok", bad);
+    return bad != 0;
+}
+
+int chunked_experts_flat() {
+    // 128 experts x 2304 x 2304 = 648 MiB int8 scratch (> 256 MiB cap), matching Inkling 2's flat call shape.
+    constexpr int NE = 128, DISTINCT = 4;
+    constexpr int64_t W_ROWS = 2304, W_COLS = 2304;
+    std::mt19937 rng(73);
+    std::vector<Nvfp4Weights> ws;
+    std::vector<Dev*> dblobs;
+    ws.reserve(DISTINCT);
+    dblobs.reserve(DISTINCT);
+    for (int d = 0; d < DISTINCT; ++d) {
+        ws.emplace_back(W_ROWS, W_COLS);
+        auto& w = ws.back();
+        for (int64_t r = 0; r < W_ROWS; ++r)
+            for (int64_t sub = 0; sub < W_COLS / 16; ++sub) {
+                int c[16];
+                for (int& v : c) v = (int) (rng() >> 28);
+                w.set_sub(r, sub, (int) (rng() % 64), c);
+            }
+        auto* db = new Dev(w.blob.size());
+        CK(cudaMemcpy(db->p, w.blob.data(), w.blob.size(), cudaMemcpyHostToDevice));
+        dblobs.push_back(db);
+    }
+    std::vector<unsigned long long> hptrs((size_t) NE);
+    std::vector<int32_t> hbounds((size_t) (NE + 1), 0);
+    for (int e = 0; e < NE; ++e) {
+        hptrs[(size_t) e] = (unsigned long long) (uintptr_t) dblobs[(size_t) (e % DISTINCT)]->p;
+        hbounds[(size_t) (e + 1)] = hbounds[(size_t) e] + 2;
+    }
+    const int64_t total_rows = hbounds[(size_t) NE];
+    std::vector<float> fx((size_t) (total_rows * W_COLS));
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    for (float& v : fx) v = dist(rng);
+
+    Dev dptrs(hptrs.size() * sizeof(unsigned long long)), dbounds(hbounds.size() * 4);
+    Dev dtile((size_t) (NE + 1) * 4), dblk((size_t) (NE + 1) * 4);
+    Dev dx(fx.size() * 4), qa(fp4::token_bytes(total_rows, W_COLS)), qgs((size_t) total_rows * 4);
+    Dev out_flat((size_t) (total_rows * W_ROWS) * 4);
+    CK(cudaMemcpy(dptrs.p, hptrs.data(), hptrs.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dbounds.p, hbounds.data(), hbounds.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dx.p, fx.data(), fx.size() * 4, cudaMemcpyHostToDevice));
+    fp4::quantize_tokens(static_cast<const float*>(dx.p), total_rows, W_COLS, W_COLS, qa.p, static_cast<float*>(qgs.p), nullptr);
+    fp4::plan_blocks(static_cast<const int32_t*>(dbounds.p), NE, static_cast<int32_t*>(dtile.p), static_cast<int32_t*>(dblk.p), nullptr);
+
+    fp4::Product pf;
+    pf.blobs = static_cast<const unsigned long long*>(dptrs.p);
+    pf.blk_off = static_cast<const int32_t*>(dblk.p);
+    pf.blocks = fp4::max_blocks(total_rows, NE);
+    pf.n = NE;
+    pf.w_rows = W_ROWS;
+    pf.w_cols = W_COLS;
+    pf.a4 = qa.p;
+    pf.gs = static_cast<const float*>(qgs.p);
+    pf.bounds = static_cast<const int32_t*>(dbounds.p);
+    pf.dst = static_cast<float*>(out_flat.p);
+    pf.ld_dst = W_ROWS;
+    fp4::run(pf, nullptr);
+
+    std::vector<float> got_flat((size_t) (total_rows * W_ROWS));
+    CK(cudaMemcpy(got_flat.data(), out_flat.p, got_flat.size() * 4, cudaMemcpyDeviceToHost));
+    int bad = 0;
+    for (int e : {0, 49, 50, 99, 100, 127}) {
+        const int64_t r0 = hbounds[(size_t) e], nr = hbounds[(size_t) (e + 1)] - r0;
+        const std::vector<float> ref = product(ws[(size_t) (e % DISTINCT)], *dblobs[(size_t) (e % DISTINCT)], qa, qgs, r0, nr);
+        if (std::memcmp(ref.data(), got_flat.data() + r0 * W_ROWS, ref.size() * 4) != 0) {
+            std::printf("FAIL   chunked flat expert %d differs from single-expert run\n", e);
+            ++bad;
+        }
+    }
+    for (Dev* db : dblobs) delete db;
+    std::printf("%s   chunked flat 128 x 2304 x 2304 (648 MiB > 256 MiB cap): %d chunk checks failed\n", bad ? "FAIL" : "ok", bad);
+    return bad != 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -215,7 +326,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
-    const int bad = every_value() + random_product(bench);
+    const int bad = every_value() + random_product(bench) + tiny_row_quant() + chunked_experts_flat();
     std::printf(bad ? "FAILED\n" : "all passed\n");
     return bad ? 1 : 0;
 #endif

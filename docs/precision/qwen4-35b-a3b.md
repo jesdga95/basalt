@@ -34,7 +34,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 
 | Stage | Format |
 | --- | --- |
-| Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
+| Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint. Below `sm_100` (`src/prefill/moe_fp4_ada.cuh`), prompt chunks of 1,024 or more tokens dequantize each expert and activation row to symmetric per-row int8 with an FP32 scale per row (`amax / 127`) and accumulate int32 on `m16n8k32` tensor cores (experts chunked within a 256 MiB weight scratch cap) |
 | Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
 | Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
 | Routed experts (GGUF packs) | The GPU grouped and device-planned decode kernels use `q8_1` activations and keep GGUF blocks as stored. At `2048 x 512`, the device-planned tail supports `IQ4_NL`, `IQ3_S`, `IQ2_S` or `IQ4_XS` gate/up with either `Q4_K` or `Q5_K` down. It also supports the per-layer mixes of ISTA's GSQ-RCO `Q4_K_S` file: `Q2_K`, `Q3_K`, `Q4_K` or `IQ4_XS` gate/up with `IQ4_XS` down, and `Q3_K` gate/up with `Q4_K` down. The prompt path uses fused int8 v2 kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ. The CPU tier uses `ggml` dot products. |
@@ -307,3 +307,16 @@ basalt-bench --model Qwen4-35B-A3B-UD-IQ3_XXS.basalt --quality ref_qwen4_35b_ass
 python tools/quality_suite/score.py ref_qwen4_35b_assistant.safetensors \
   --basalt main/conv_*.txt --basalt2 head/conv_*.txt --role assistant --boot 2000
 ```
+
+### NVFP4 MoE prefill below `sm_100` (per-row int8 `m16n8k32`)
+
+Below `sm_100` (`src/prefill/moe_fp4_ada.cuh`), NVFP4 MoE prompt chunks dequantize each expert's weights and each activation row to symmetric per-row int8 with one FP32 scale per row (`amax / 127`) and accumulate int32 on `m16n8k32` tensor cores, chunking experts within a 256 MiB weight scratch cap. Rows with tiny finite `amax < 1e-36` pre-scale by `2^64` before dividing so the reciprocal cannot overflow FP32; non-finite rows or underflowed scales flush to zero.
+
+Paired check over the 7 long conversations (`410..416`, `8,095–31,527` prompt tokens, `4,011` assistant rows — the only suite conversations reaching `FP4_MIN_TOKENS = 1024`) from [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) (`ref_qwen4_35b_assistant.safetensors`, `--kv int8`, `--expert-cache 3200`, `--max-context 32768`, comparing `7b1d1064f7` FP16 fallback against `moe-fp4-ada-int8-k32`):
+
+| Path | Scope | KLD mean | Top-1 | PPL |
+| --- | --- | ---: | ---: | ---: |
+| FP16 `m16n8k16` fallback (`7b1d1064f7`) | 7 long convs (4,011 rows) | 0.049419 | 94.59% | 1.1880 (ref 1.1515) |
+| Per-row int8 `m16n8k32` | 7 long convs (4,011 rows) | 0.048171 | 94.39% | 1.1855 (ref 1.1515) |
+
+Paired on the same rows: `dKLD = -0.001248` (naive SE `0.001571`), `dtop-1 = -0.199` percentage points. Conversation-bootstrap error bars from `tools/quality_suite/score.py` are not yet recorded for this slice. The 21-conversation `--smoke` slice (all prompts below `1,024` tokens) does not exercise `moe_fp4_ada.cuh` and stayed flat (`0.056410 ± 0.012559` vs `0.056998 ± 0.013139`).
