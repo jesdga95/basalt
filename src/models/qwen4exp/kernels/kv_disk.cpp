@@ -319,6 +319,7 @@ uint64_t KvDiskBacking::file_offset(int layer, int64_t block_id) const {
 }
 
 bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string& err) {
+    if (!wait_async_flush(err)) return false;
     if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_) {
         err = "kv_disk: invalid layer in flush_committed";
         return false;
@@ -376,6 +377,7 @@ bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string&
 }
 
 bool KvDiskBacking::flush_all_layers(int64_t upto_blocks, std::string& err, int64_t min_batch) {
+    if (!wait_async_flush(err)) return false;
     for (int l = 0; l < n_layers_; ++l) {
         if (!layers_[(size_t) l].registered) continue;
         if (upto_blocks - layers_[(size_t) l].flushed_blocks < min_batch) continue;
@@ -496,8 +498,11 @@ bool KvDiskBacking::begin_flush_from_stage(int layer, const QsaAttnPools& stage,
         latch_error(err);
         return false;
     }
+    int cuda_dev = -1;
+    (void) cudaGetDevice(&cuda_dev);
     async_flush_err_.clear();
-    async_flush_fut_ = std::async(std::launch::async, [this, layer, blk0, n, pev]() -> bool {
+    async_flush_fut_ = std::async(std::launch::async, [this, cuda_dev, layer, blk0, n, pev]() -> bool {
+        if (cuda_dev >= 0) (void) cudaSetDevice(cuda_dev);
         const cudaError_t se = cudaEventSynchronize(pev);
         if (se != cudaSuccess) {
             async_flush_err_ = std::string("kv_disk: async stage pack wait: ") + cudaGetErrorString(se);
@@ -679,6 +684,7 @@ bool KvDiskBacking::copy_tail_block_to_ring(int layer, const QsaAttnPools& stage
 
 bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rewound, std::string& err) {
     rewound = false;
+    if (!wait_async_flush(err)) return false;
     if (!initialized_.load(std::memory_order_acquire) || pos < 0 || page_size <= 0) return true;
     const int64_t blk = pos / page_size;
     const bool partial = (pos % page_size) != 0;

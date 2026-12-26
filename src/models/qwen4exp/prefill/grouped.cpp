@@ -662,9 +662,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 if (st.kv_disk != nullptr) {
                     if (!st.kv_disk->wait_async_flush(err)) return false;
                     const int64_t b_win0 = win_pos0 / s.page_size;
-                    if (b_win0 < st.kv_disk->flushed_blocks(st.kv_disk_layer))
-                        st.kv_disk->rewind_blocks(st.kv_disk_layer, b_win0);
-                    else if (b_win0 > st.kv_disk->flushed_blocks(st.kv_disk_layer)) {
+                    if (b_win0 > st.kv_disk->flushed_blocks(st.kv_disk_layer)) {
                         if (!st.kv_disk->flush_committed(st.kv_disk_layer, b_win0, err)) return false;
                     }
                     if (win_pos0 > 0) {
@@ -673,6 +671,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                                                          hist_blocks, m.cs, err, 0))
                             return false;
                     }
+                    if (b_win0 < st.kv_disk->flushed_blocks(st.kv_disk_layer))
+                        st.kv_disk->rewind_blocks(st.kv_disk_layer, b_win0);
                 } else {
                     if (m.history_busy && !m.sync_history_copy(err)) return false;
                     if (win_pos0 > 0) {
