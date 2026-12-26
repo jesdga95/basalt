@@ -611,9 +611,26 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // caches are small) the largest chunk the context allows
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
                                           prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::kMaxChunk, context())));
-    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + (card == 0 && pack_.vision.bytes ? kVisionRoom : 0);
+    // the projector's room rides on vision being on as well as the pack carrying one: with vision off the
+    // encoder holds no memory of its own at rest -- its image buffers open with the flag alone -- so the homes take
+    // the room back and a text-only start plans what it always planned minus the room.
+    const uint64_t vision_term = vision_room(card, pack_.vision.bytes, tiers_.vision);
+    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + vision_term;
     r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
     r.modules = mod_room;
+    // one-shot per card: tier_reserve runs several times per start, and the first call per card wins
+    static bool logged[2] = {false, false};
+    if (card >= 0 && card < 2 && !logged[card]) {
+        logged[card] = true;
+        basalt::log::info("basalt deepseek41",
+            "tier reserve(card %d): homes %.0f MiB = prompt %.0f + ahead %.0f + margin %.0f + mod %.0f + vision %.0f"
+            " (vision %s); beside_homes %.0f MiB, modules %.0f MiB",
+            card, static_cast<double>(r.homes) / 1048576.0, static_cast<double>(prompt_room) / 1048576.0,
+            static_cast<double>(prefillp::ahead_bytes(d)) / 1048576.0, static_cast<double>(prefillp::kMargin) / 1048576.0,
+            static_cast<double>(mod_room) / 1048576.0, static_cast<double>(vision_term) / 1048576.0,
+            tiers_.vision ? "on" : "off", static_cast<double>(r.beside_homes) / 1048576.0,
+            static_cast<double>(r.modules) / 1048576.0);
+    }
     return r;
 }
 
