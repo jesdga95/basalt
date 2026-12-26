@@ -230,6 +230,9 @@ prompt-cache-every.doc = {type = "tokens", default = "`0` (off)", text = "On one
 late-edit-checkpoint.flag = {models = ["mistral5", "museglimmer"]}
 late-edit-checkpoint.help = "--serve: keep one extra checkpoint near the end of a long text read\n(one running slot and a spare checkpoint, off by default)"
 late-edit-checkpoint.doc = {type = "switch", default = "off", text = "Save one earlier boundary for edits near the end of a long text read. Requires one slot, a spare checkpoint and no RAM or disk conversation tier. [Mistral 5 Nano](../models/mistral5.md#memory) uses a completed prompt pass with `prompt-cache-root` from 1 to 256. [Muse Glimmer](../models/museglimmer.md#memory) uses the last complete chunk before the turn on one card with `kv-resident` set to `host` and `prompt-cache-every` off."}
+keep-parked-document.flag = {models = ["mistral5"]}
+keep-parked-document.help = "--serve: keep a long document in the single RAM slot across short\nquestions, at the cost of rereading them on return (default off)"
+keep-parked-document.doc = {type = "switch", default = "off", text = "Mistral 5 Nano only. Keep a long document parked across up to three switches between short questions. Returning to a skipped question can require a reread. Requires one slot, `prompt-cache` of at least 6, `prompt-cache-root` of 256 and no RAM or disk conversation tier. See [returning to a long document](../models/mistral5.md#memory)."}
 turn-token.flag = {value = "ID", type = "i64", default = -1}
 turn-token.help = "--serve: the token that opens a chat turn (default the pack's)"
 turn-token.doc = {type = "token id", default = "the pack's", text = "The token that opens a chat turn; checkpoints go at the last one."}

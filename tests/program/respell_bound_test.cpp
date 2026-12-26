@@ -23,6 +23,8 @@ int g_fail = 0;
 
 struct FakeSession final : basalt::model::ModelSession {
     int trim_zero_calls = 0;
+    mutable int document_checks = 0;
+    bool document_checkpoints() const override { ++document_checks; return true; }
     void kv_trim(int64_t pos) override { if (pos == 0) ++trim_zero_calls; }
     basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
@@ -41,7 +43,10 @@ struct TestRuntime final : Runtime {
     bool vram_command(const std::string&, std::string&, bool, std::string*) override { return false; }
     void sleep_command(bool, std::string&, std::string&) override {}
     Flow run_request() override { return Flow::quit; }
-    bool park_current(size_t, int64_t) override { return true; }
+    // Count parking decisions independently of the runtime's memory accounting.
+    template<class Held> static Held held_type(bool (Runtime::*)(Held, int64_t));
+    int park_calls = 0;
+    bool park_current(decltype(held_type(&Runtime::park_current)), int64_t) override { ++park_calls; return true; }
     int64_t slot_ctx = 4096;
     std::function<bool(int, const ConvCheckpoint*, std::string&)> on_copy;
     bool copy_from_slot(int s, const ConvCheckpoint* ck, std::string& e) override { return on_copy ? on_copy(s, ck, e) : false; }
@@ -68,6 +73,7 @@ struct TestRequest final : Request {
     using Request::ids32;
     using Request::n;
     using Request::req_reply;
+    using Request::req_score;
     using Request::reply_drawn;
     using Request::max_new;
     using Request::resume;
@@ -334,6 +340,35 @@ int main() {
         CHECK(h.req.resumed_chunk == 2);
         CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}}));
         CHECK(h.req.shift_calls == 1 && h.req.shift_delta == 1);
+    }
+    // A document is parked, the first short question is live and an unrelated one arrives.
+    // Only an explicit opt-in can skip parking the first question. RAM admission still wins.
+    for (bool enabled : {false, true}) {
+        Harness h({10, 4, 2, 5}, 8);
+        CHECK(!h.opts.keep_parked_document);
+        h.opts.keep_parked_document = enabled;
+        h.opts.max_context = 131072;
+        h.opts.batch = 1;
+        h.opts.prompt_cache = 6;
+        h.opts.prompt_cache_root = 256;
+        h.opts.turn_token = 4;
+        h.rt.check_pool = 4;
+        h.rt.bs.resize(1);
+        h.rt.live = {10, 4, 1, 5};
+        h.rt.conversations.emplace(0, 1);
+        basalt::core::SavedConversation doc;
+        doc.live.ids = {10, 4};
+        doc.live.ids.resize(65536, 6);
+        doc.checkpoints.emplace_back().ids = doc.live.ids;
+        doc.live.ids.push_back(5);
+        h.rt.conversations->put_slot(std::move(doc), 1);
+        h.req.req_score = -1;
+        const bool keep = enabled && h.rt.capture_admit(0, h.rt.untiered_park_floor());
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.resume == 0);
+        CHECK(h.rt.sess.document_checks == (enabled ? 1 : 0));
+        CHECK(h.rt.park_calls == (keep ? 0 : 1));
+        CHECK(h.rt.conversations->take(0).park_deferrals == (keep ? 1 : 0));
     }
     auto make_parked = [](std::vector<int32_t> toks) {
         basalt::core::SavedConversation s;

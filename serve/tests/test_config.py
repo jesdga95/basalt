@@ -499,6 +499,12 @@ class Precedence(unittest.TestCase):
         self.assertEqual([file_words for _, _, file_words, _ in settings],
                          [["--kv-resident", "host", "--late-edit-checkpoint"], ["--kv-resident", "host"]])
 
+    def test_keep_parked_document_per_model(self):
+        path = conf({"engine": {"keep-parked-document": True},
+                     "models": [{"model": "a.basalt"}, {"model": "b.basalt", "keep-parked-document": False}]})
+        settings = model_settings(build_parser(), ["--config", path])
+        self.assertEqual([file_words for _, _, file_words, _ in settings], [["--keep-parked-document"], []])
+
     def test_route_tail_skip_config_words(self):
         # the optional-value flag: a number is its value, true is the bare flag, false leaves it off
         for value, words in ((7, ["--route-tail-skip", "7"]), (True, ["--route-tail-skip"]), (False, [])):
