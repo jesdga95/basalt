@@ -138,20 +138,21 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   copy of the running state to host memory even if the document is never edited. The server also keeps the
   prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
   reused for another question. With the option off, ordinary document checkpoints work as before.
-- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
-  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
-  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card,
-  beside a peer, or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
-  the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
-  engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
-  Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
-- **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
-  RAM mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
-  `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
-  (e.g., `133` -> `185` experts/layer on a 32 GiB card). Tradeoff: reads over PCIe add latency during long-context prefill
-  and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need
-  more VRAM for experts or longer contexts rather than peak single-slot speed.
+- **Context:** DeltaProduct state is fixed. Each attention layer stores a 528-byte FP8 row and a 132-byte indexer
+  row per position. `--kv int8` uses the same space; the MTP block uses BF16 attention rows. With MTP the cells
+  take about 1.6 GiB at 262,144 positions and 6.4 GiB at 1,048,576, besides the slot's state.
+  With one slot and no floor, automatic expert copies can borrow space beyond 32,768 positions on one card, in
+  peer mode with lazy VMM backing, or in tensor mode. Reclaiming it can delay the first token. Startup still checks
+  that the full context fits; fixed placements and expert homes reserve it all.
+- **KV pool:** on one card or in peer mode each slot can reach `--max-context`. `--kv-pool on` checks room for one
+  conversation at startup and lets the pool grow as memory permits. `--kv-pool N` holds pages for N tokens up to the
+  pool cap, counting whole conversations and the remainder in one more slot. Spreading tokens over more slots can take
+  extra state and pages. `--kv-pool full` holds every slot's full context. Both floors require driver VMM and hold
+  device pages and any pinned host KV before placing experts. A refusal reports the limit for the requested placement.
+- **Host KV (`--kv-resident host`):** keeps indexer keys in VRAM and maps SDSA rows in pinned RAM via NVIDIA host NUMA
+  VMM, staging them incrementally during prefill. At 1,048,576 positions without MTP this saves 4.12 GiB of VRAM per
+  conversation for more expert homes or longer contexts. PCIe reads can slow prefill by about 10% and decode by
+  14–31%, depending on placement and context length.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -238,7 +239,7 @@ draft head is split the same way, its spare context rows on the second card. Eac
 the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
-no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
+no `--vision` and no `--kv-pool N|full`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
 `mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
@@ -266,6 +267,8 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
   grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv-pool on|N|full`: elastic by default (`on`). `N` reserves whole conversations and any remainder in one more slot,
+  up to `full` (`--max-running` times `--max-context`). The pool can grow above `N`. Each active slot also needs its state.
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 

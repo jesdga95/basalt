@@ -8,6 +8,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/mistral5/decode_copies_state.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/kv_ensure.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -172,7 +173,12 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
         cudaGetLastError();
         return 0;
     }
-    return m_.tier()->closed_wanted(decode_copies_available_vram(free_b, m_.experts()->copy_bytes(), m_.idle_kept_bytes(this)));
+    const auto& reservoir = m_.kv_pool().reservoir;
+    const uint64_t floor = reservoir.floor_bytes();
+    const auto room = kv_device_room(0, m_.idle_kept_bytes(this, nullptr, true), 0,
+                                     floor ? reservoir.owned_bytes() : 0, floor);
+    if (!room.can_yield) return 0;
+    return m_.tier()->closed_wanted(decode_copies_available_vram(free_b, m_.experts()->copy_bytes(), room.released));
 }
 
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in

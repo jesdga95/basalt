@@ -45,7 +45,9 @@ int main() {
     check(!idle_kv_vram_satisfied(1 * kMiB, 600 * kMiB, 599 * kMiB, 0, false),
           "keep_free above free_bytes does not underflow");
     check(idle_kv_vram_satisfied(10 * kMiB, 20 * kMiB, kMax - 5, 100, true),
-          "free_bytes + reservoir_free saturates instead of wrapping");
+          "free_bytes near UINT64_MAX does not wrap");
+    check(idle_kv_vram_satisfied(10, 600, 1, 10, true), "a wholly held map needs no free VRAM");
+    check(!idle_kv_vram_satisfied(11, 600, 600, 10, true), "one fresh byte must leave the raw reserve intact");
     check(idle_kv_vram_satisfied(0, 0, 0, 0, false), "zero need and floor always satisfied");
 
     // Stop draining idle slots into a full KV reservoir floor when raw VRAM is requested.

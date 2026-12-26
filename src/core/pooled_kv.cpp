@@ -42,6 +42,15 @@ bool SharedKvPool::hold_floor(uint64_t bytes, std::string& err) {
     return open_reservoir(err) && reservoir.hold(bytes, reservoir.granule(), vmm_page_source(), err);
 }
 
+bool SharedKvPool::hold_host_floor(uint64_t bytes, std::string& err) {
+    const uint64_t gran = vmm::host_granularity();
+    if (!gran) {
+        err = "the host KV floor needs host NUMA virtual memory management";
+        return false;
+    }
+    return host_reservoir.hold(bytes, gran, vmm_page_source(true), err);
+}
+
 bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorShape& shape, uint64_t budget, std::string& err, bool defer) {
     const KvFloorPlan& plan = shape.plan;
     const std::string& label = shape.label;
@@ -135,13 +144,11 @@ uint64_t want_bytes(uint64_t per_cell, uint64_t fixed, int64_t positions, uint64
 
 bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free) {
     refused = false;
+    oom_ = Oom::none;
     if (arrays_.empty() || positions <= backed_) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
-    uint64_t grow = backed_ == 0 ? unmapped_ : 0;
-    const uint64_t extra = grow;
-    for (size_t i = 0; i < arrays_.size(); ++i)
-        if (!arrays_[i]->host_vmm())
-            grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    const uint64_t extra = backed_ == 0 ? unmapped_ : 0;
+    const uint64_t grow = growth(positions);
     if (!shared.pool.take(grow)) {
         refused = true;
         err = "the KV pool has no room for " + std::to_string((long long) positions) + " positions (" +
@@ -152,10 +159,15 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     bool ok = true;
     size_t done = 0;   // the caches this call grew whole
     for (; done < arrays_.size(); ++done) {
-        const uint64_t before = arrays_[done]->backed();
-        ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free, err, stream, &shared.reservoir);
-        if (!arrays_[done]->host_vmm()) got += arrays_[done]->backed() - before;
-        if (!ok) break;
+        ElasticArray& a = *arrays_[done];
+        const uint64_t before = a.backed();
+        KvReservoir& pages = a.host_vmm() ? shared.host_reservoir : shared.reservoir;
+        ok = a.ensure(want_bytes(cell_[done], fixed_[done], positions, a.capacity()), keep_free, err, stream, &pages);
+        if (!a.host_vmm()) got += a.backed() - before;
+        if (!ok) {
+            if (a.out_of_memory()) oom_ = a.host_vmm() ? Oom::host : Oom::device;
+            break;
+        }
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
     if (!ok) {
@@ -164,7 +176,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
         uint64_t undone = 0;
         for (size_t i = 0; i < done; ++i) {
             const uint64_t had = arrays_[i]->backed();
-            arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity()), &shared.reservoir);
+            arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity()));
             if (!arrays_[i]->host_vmm()) undone += had - arrays_[i]->backed();
         }
         shared.pool.give(undone);
@@ -184,7 +196,7 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
     uint64_t freed = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
         const uint64_t before = arrays_[i]->backed();
-        arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), &shared.reservoir);
+        arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
         if (!arrays_[i]->host_vmm()) freed += before - arrays_[i]->backed();
     }
     shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
@@ -248,6 +260,14 @@ uint64_t PooledKv::growth(int64_t positions) const {
     return n;
 }
 
+uint64_t PooledKv::host_growth(int64_t positions) const {
+    uint64_t n = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (arrays_[i]->host_vmm())
+            n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    return n;
+}
+
 uint64_t PooledKv::pages_growth(int64_t positions) const {
     uint64_t n = 0;
     for (size_t i = 0; i < arrays_.size(); ++i)
@@ -260,12 +280,6 @@ bool PooledKv::usable() const {
     for (const auto& a : arrays_)
         if (!a->usable()) return false;
     return true;
-}
-
-bool PooledKv::out_of_memory() const {
-    for (const auto& a : arrays_)
-        if (a->out_of_memory()) return true;
-    return false;
 }
 
 uint64_t PooledKv::position_bytes() const {

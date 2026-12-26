@@ -33,6 +33,7 @@ constexpr float kVheadDepth = 7.0f;
 static_assert(kSoloRows <= 32);
 
 constexpr int64_t kDefaultContext = 32768;
+constexpr uint64_t kSlotGraphs = 64ull << 20;   // window graphs live outside the session's mapped pages
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
@@ -179,8 +180,7 @@ public:
     TpPromptPath& tp_prompt() const { return *tp_prompt_; }
     BatchScratch& batch(int rank = 0) const { return *batch_[rank]; }
     bool shared_init(std::string& err);
-    /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md). In
-    /// --gpu-mode tensor each card of the pair has its own, of the same cells.
+    /// A shared budget for every slot at full context. In tensor mode each card has its own pool for the same cells.
     core::SharedKvPool& kv_pool(int rank = 0) const { return kv_pool_[rank]; }
     int reserve_mib() const { return reserve_mib_; }
     // Unified memory can raise the initial floor above the configured VRAM reserve without a loan.
@@ -193,9 +193,10 @@ public:
     void unregister_session(Session* s);
     std::mutex& sessions_mu() const { return sessions_mu_; }
     bool claim_idle_kv(Session* s);
+    bool host_kv_room(Session* except, uint64_t growth);
     bool reclaim_idle_kv(Session* except, uint64_t need_pool, uint64_t need_vram, uint64_t keep_free,
                          bool count_reservoir = false);
-    uint64_t idle_kept_bytes(const Session* except = nullptr, const Session* except2 = nullptr) const;
+    uint64_t idle_kept_bytes(const Session* except = nullptr, const Session* except2 = nullptr, bool pages_only = false) const;
 
     // --gpu-mode tensor: the pair's link, the second card's thread, the launch gate and the exchanges' sync pairs (decode
     // window, the routed latent beside it, the drafter, the prompt).
@@ -355,25 +356,34 @@ uint64_t tp_slot_bytes(const Geometry& local, bool mtp, int rows);
 /// The device bytes batch_init takes (the sessions' shared scratch) for `rows` batch rows.
 uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp);
 
-/// What the start sizes beside the experts' tier for a context: the slots, the rows of a batch window, the KV pool's cells
-/// and budget, and `need`, the bytes the tier keeps free beside its copies (cells, the slots' state room, the shared scratch
-/// and the kernel modules' room). One function sizes the start and its dry run.
+/// The memory left by the dense weights. The loader observes prior allocations; the dry run charges them here.
+struct StartMemory {
+    platform::HostMemory host;
+    uint64_t pinned = 0, total = 0, pin_limit = UINT64_MAX;
+    uint64_t gran = 0, host_gran = 0;
+    bool unified = false, known = false;
+    void charge(uint64_t bytes);
+};
+void device_limits(const model::LoadRequest& req, StartMemory& mem);
+StartMemory start_memory(const model::LoadRequest& req, const model::MemoryAsk* ask = nullptr);
+
+/// The pool's cap is separate from its physically held pages and the room reserved for later allocations.
 struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
-    uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
-    uint64_t kv_per_token = 0, kv_host_bytes = 0;
-    uint64_t slot = 0, prompt_room = 0;
+    uint64_t cells = 0, one_conv = 0, pool = 0, need = 0, lendable = 0;
+    uint64_t kv_per_token = 0, kv_host_bytes = 0, host_held = 0, pin_map = 0;
+    uint64_t slot = 0, prompt_room = 0, vhead = 0;
+    model::TierAsk tier;
+    core::KvFloorShape floor;
+    std::string why;
+    uint64_t page_budget() const { return pool - (uint64_t) slots * kSlotGraphs; }
 };
+bool automatic_copies(const model::LoadRequest& req);
 int verify_window_rows(const model::LoadRequest& req, int drafts);
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
-                  const std::vector<ExpertLayer>& layers, uint64_t free_b);
+                  const std::vector<ExpertLayer>& layers, uint64_t free_b, int reserve_mib, const StartMemory& mem);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve).
 core::ExpertTier::Reserve tier_reserve(const Sizing& sizing);
-/// Card bytes of the verify head's 2-bit copy and scratch on one card, 0 when the start skips them: the head's shape has no
-/// such kernel, or beside them the `free` bytes the weights leave would not hold the reserve, the context and the fewest
-/// expert slots the tier opens with (or the `expert_cache` the user gave).
-uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing,
-                     int expert_cache, uint64_t free, uint64_t reserve);
 /// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
 /// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.
 std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& path, std::string& note);

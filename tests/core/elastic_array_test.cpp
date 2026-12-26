@@ -34,6 +34,79 @@ std::vector<uint8_t> read(const basalt::core::ElasticArray& a, uint64_t from, ui
 }
 
 uint8_t pattern(uint64_t i) { return (uint8_t) (i * 131u + 7u); }
+
+void host_pages(uint64_t gran) {
+    using namespace basalt::core;
+    const uint64_t h = vmm::host_granularity();
+    if (!h) {
+        std::puts("no host NUMA VMM: host KV cases skipped");
+        return;
+    }
+    std::string err;
+    bool refused = false;
+    {
+        SharedKvPool shared;
+        KvReservoir& pages = shared.host_reservoir;
+        check(shared.hold_floor(gran, err) && shared.hold_host_floor(h + 1, err), "hold separate device and host floors");
+        check(pages.floor_bytes() == 2 * h && pages.free_bytes() == 2 * h && pages.owned_bytes() == 2 * h,
+              "the host floor holds physical pages rounded to the host granule");
+        PooledKv first, second;
+        auto* p = static_cast<uint8_t*>(first.add(h, 4, err, true));
+        auto* q = static_cast<uint8_t*>(second.add(h, 4, err, true));
+        check(p && q && first.host_growth(2) == 2 * h && first.growth(2) == 0, "host growth before floor credit");
+        check(first.back(2, shared, nullptr, refused, err, UINT64_MAX) && pages.free_pages() == 0 && pages.owned_pages() == 2,
+              "host cache uses the held pages without device budget or fresh VRAM");
+        if (p && first.backing() == 2 * h) p[0] = p[h] = 42;
+        first.trim(0, shared);
+        check(pages.free_pages() == 2 && pages.owned_pages() == 2, "trim keeps the host floor");
+        check(second.back(2, shared, nullptr, refused, err) && pages.free_pages() == 0 && pages.owned_pages() == 2,
+              "another slot can use the same host pages");
+        check(q && second.backing() == 2 * h && q[0] == 0 && q[h] == 0, "GPU cleared the remapped host pages for CPU access");
+        check(first.back(1, shared, nullptr, refused, err) && pages.owned_pages() == 3, "concurrent slots grow above the host floor");
+        second.trim(0, shared);
+        check(pages.owned_pages() == 2 && pages.free_pages() == 1, "release only host pages above the floor");
+        first.trim(0, shared);
+        check(pages.free_pages() == 2 && shared.reservoir.free_bytes() == gran && !shared.pool.taken(), "device floor is untouched");
+    }
+    {
+        SharedKvPool shared;
+        PooledKv pk;
+        for (int i = 0; i < 8; ++i) check(pk.add(528, 12288, err, true) != nullptr, "reserve a host layer");
+        const uint64_t full = 8 * ((12288 * 528 + h - 1) / h) * h;
+        check(pk.back(12288, shared, nullptr, refused, err) && pk.backing() == full, "grow eight host layers without a floor");
+        pk.trim(2048, shared);
+        check(pk.backing() == full && !pk.host_growth(4096), "a trim inside the retained host extents needs no new RAM to regrow");
+        check(pk.back(4096, shared, nullptr, refused, err) && pk.backing() == full, "regrowth uses the retained extents");
+        pk.trim(0, shared);
+        check(!pk.backing() && pk.host_growth(12288) == full, "an empty slot needs the whole host allocation again");
+    }
+    {
+        SharedKvPool shared;
+        shared.pool.set_budget(gran);
+        int left = 1;
+        PageSource scarce = vmm_page_source(true);
+        scarce.create = [&left](uint64_t bytes, bool* oom) -> unsigned long long {
+            if (left > 0) {
+                --left;
+                return vmm::create_host(bytes, oom);
+            }
+            if (oom) *oom = true;
+            return 0;
+        };
+        check(shared.host_reservoir.hold(h, h, scarce, err), "hold one host page before simulated exhaustion");
+        PooledKv pk;
+        check(pk.add_fixed(gran, err) && pk.add(h, 2, err, true), "reserve device state and host cells");
+        check(!pk.back(2, shared, nullptr, refused, err) && pk.host_out_of_memory() && pk.usable(), "report recoverable host OOM");
+        check(!pk.backing() && !shared.pool.taken() && shared.host_reservoir.free_pages() == 1,
+              "failed host grow rolls back device state and returns the floor page");
+        shared.pool.set_budget(0);
+        check(!pk.back(2, shared, nullptr, refused, err) && refused && !pk.host_out_of_memory(), "budget refusal clears stale host OOM");
+        shared.pool.set_budget(gran);
+        left = 1;
+        check(pk.back(2, shared, nullptr, refused, err) && !pk.out_of_memory(), "host mapping succeeds on retry");
+        pk.trim(0, shared);
+    }
+}
 }  // namespace
 
 int main() {
@@ -45,6 +118,7 @@ int main() {
     }
     using basalt::core::ElasticArray;
     const uint64_t gran = basalt::core::vmm::granularity();
+    host_pages(gran);
     const uint64_t step = gran * 4;
     ElasticArray a;
     std::string err;
@@ -305,7 +379,8 @@ int main() {
         check(pk.add(gran, 64, err) != nullptr && pk.add(gran, 64, err) != nullptr, "two caches of a granule a position");
         left = 4;
         bool refused = false;
-        check(!pk.back(4, shared, nullptr, refused, err) && refused, "the second cache cannot be mapped");
+        check(!pk.back(4, shared, nullptr, refused, err) && refused && pk.out_of_memory() && !pk.host_out_of_memory(),
+              "the second cache cannot be mapped for lack of device memory");
         check(pk.backed() == 0 && pk.backing() == 0, "the first cache gave its pages back");
         check(shared.pool.free() == kBudget && shared.reservoir.owned_pages() == 0, "the pool and the reservoir count nothing");
         left = 1 << 20;

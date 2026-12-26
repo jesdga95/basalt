@@ -7,7 +7,6 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
-#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -127,7 +126,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     } else if (req.vision) {
         p.why = "mistral5: --gpu-mode tensor does not support --vision";
     } else if (req.kv_floor != 0) {
-        p.why = "mistral5: --kv-pool N|full is not supported with mistral5";
+        p.why = "mistral5: --kv-pool N|full is not supported with --gpu-mode tensor";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if ((g.gdp.heads % 2) != 0 || (g.n_head % 2) != 0 || (g.n_ff % 256) != 0 || (V % 256) != 0 ||
@@ -335,12 +334,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     struct Read {
         Pack pack;
+        StartMemory mem;
         std::string err;
         bool ok = false;
     };
     const Read& read = ask.reads->get<Read>([&](Read& r) {
         r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
         if (req.paths.empty()) r.err = "no model path";
+        if (r.ok && !tensor) r.mem = start_memory(req, &ask);
     });
     if (!read.ok) {
         p.reason = "mistral5: " + read.err;
@@ -377,6 +378,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
+    if (req.kv_floor > 0 && req.sessions > 1) p.packed_floor = req.kv_floor;
     const int layers = (int) experts.size();
     p.experts_total = (int64_t) layers * g.n_expert;
     for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
@@ -389,7 +391,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
-    c.reserve = (uint64_t) reserve.mib << 20;
 
     // plan(): the dense tensors packed into one 256-byte-aligned arena; the token embedding in mapped host memory
     std::string missing;
@@ -408,79 +409,60 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             w_bytes += draft_head_bytes(g, ids.size());
         }
     }
-    if (const TensorRef* t = read.pack.find("token_embd")) p.host.pinned += t->bytes;
+    StartMemory mem = read.mem;
+    if (const TensorRef* t = read.pack.find("token_embd")) mem.charge(t->bytes);
     if (req.vision) {
         if (!g.vision) {
             p.why = "mistral5: --vision: the pack has no image encoder";
         } else {
-            platform::HostMemory vis_hm;
-            const bool have_hm = platform::host_available_memory(vis_hm);
-            p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
-                                     : ImageEncoder::staged_bytes_ring(g);
+            mem.charge(mem.known ? ImageEncoder::staged_bytes(g, mem.host, platform::ram_reserve())
+                                 : ImageEncoder::staged_bytes_ring(g));
         }
     }
     c.weights = w_bytes + adapters.dense;
 
-    const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
-    c.weights += vhead_bytes(g, experts, sz, req.expert_cache, free_b, c.reserve);
-    const uint64_t available = c.free > c.weights ? c.free - c.weights : 0;
-    if (!p.why.empty()) {
-    } else if (req.kv_floor != 0) {
-        p.why = "mistral5: --kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor";
-    } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
+    // The loader reads free VRAM after mapping the embedding and the encoder's pinned buffers. Their page
+    // tables are already part of the measured runtime total, but also reduce the room available at tier open.
+    const uint64_t before_tier = kContextBytes + core::cuda_malloc_bytes(core::pin_mapping_bytes(mem.pinned));
+    const uint64_t free_b = c.free > c.weights + before_tier ? c.free - c.weights - before_tier : 0;
+    if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
+        return;
+    }
+    Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b, reserve.mib, mem);
+    c.reserve = sz.tier.vram_floor;
+    if (p.packed_floor && sz.kv_per_token) {
+        // Both supported formats have the same row width. Even a single conversation must fit on this card.
+        const uint64_t bound = free_b / sz.kv_per_token;
+        p.longest = (int64_t) std::min<uint64_t>(p.longest, bound);
+    }
+    c.weights += sz.vhead;
+    if (!p.why.empty()) {
+    } else if (!sz.why.empty()) {
+        p.why = "mistral5: " + sz.why;
     } else if (c.weights > c.free) {
         p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
-    } else if (sz.need + c.reserve > available) {
-        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(available >> 20) +
+    } else if (sz.need + c.reserve > free_b) {
+        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(free_b >> 20) +
                 " MiB available; lower --max-context or use --kv int8";
     }
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.pool;
     c.kv_per_token = sz.kv_per_token;
-    p.host.pinned += sz.kv_host_bytes;
-    const core::ExpertTier::Reserve r = tier_reserve(sz);
-
-    model::TierAsk t;
-    for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);
-    t.n_expert = g.n_expert;
-    t.top_k = g.n_used;
-    t.copies = r.copies;
-    t.homes = r.homes;
-    t.per_off = r.per_off;
-    t.beside_homes = r.beside_homes;
-    t.modules = r.modules;
-    t.caches = r.caches;
-    t.vram_floor = c.reserve;
-    t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
-    t.resident_budget = req.resident_budget;
-    if (req.mmap_experts) t.diag_tier_ram = 0;
-    platform::HostMemory hm;
-    if (platform::host_available_memory(hm)) {
-        t.host_available = hm.shared_room(true);
-        t.host_physical = hm.physical().shared_room(true);
-        t.cgroup_available = hm.cgroup_available;
-        t.cgroup_limit = hm.cgroup_limit;
-    } else {
-        t.host_available = ask.host_available;
-    }
-    const uint64_t phys = platform::total_physical_memory();
-    t.host_total = hm.capacity(phys).shared_room(true);
-    t.host_buffers = p.host.pinned;
-    t.ram_reserve = platform::ram_reserve();
+    p.host.pinned = mem.pinned + sz.kv_host_bytes;
+    if (p.why.empty()) c.kv = sz.tier.kv_floor;
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
     peers.rooms = ask.cards;
     core::PeerExperts::set_capacity((sz.batch_rows ? sz.batch_rows : sz.verify_rows) * g.n_used);   // a second card takes a whole window's pairs in one launch
-    peers.keep = core::PeerExperts::device_overhead_bytes(g.n_latent, g.n_ff_exp) + kContextBytes;
+    peers.keep = core::PeerExperts::device_overhead_bytes(g.n_latent, g.n_ff_exp) + before_tier + sz.pin_map;
     peers.reserve = (uint64_t) req.peer_reserve_mib << 20;
     for (size_t i = 0; i < req.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) std::max(req.peer_reserves_mib[i], 0) << 20);
-    c.runtime = kContextBytes;
-    model::plan_tier_card(c, t, layers, "mistral5: not enough device memory for the expert tier", p,
-                          req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
+    c.runtime = before_tier + sz.pin_map;
+    model::plan_tier_card(c, std::move(sz.tier), layers, "mistral5: not enough device memory for the expert tier", p,
+                          p.why.empty() && req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
     // the start's own bytes beside the tier, counted after it (the tier's reserve keeps them free)
     model::CardMemory& m = p.cards.front();
     m.workspace = scratch_bytes(g, sz.batch_rows, sz.verify_rows, want, mtp);

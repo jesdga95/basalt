@@ -12,6 +12,7 @@
 #include <vector>
 
 using namespace basalt::program::serve;
+using basalt::model::KvPressure;
 
 namespace {
 
@@ -27,6 +28,9 @@ struct Shared {
     int room_take_calls = 0;
     int parks_needed = 0;
     int small_limit = 0;   // >0: kv_back fits only up to this many positions
+    bool host_short = false;
+    bool partial_host_pages = false;
+    int swap_attempts = 0;
     std::vector<int> restore_calls;
 };
 
@@ -39,6 +43,7 @@ struct FakeSession final : basalt::model::ModelSession {
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
     basalt::model::Result kv_back(int64_t positions) override {
         ++sh->kv_back_calls;
+        if (sh->host_short) return {basalt::model::Status::Refused, "no room", KvPressure::Host};
         if (sh->small_limit > 0)
             return positions <= sh->small_limit ? basalt::model::Result{}
                                                 : basalt::model::Result{basalt::model::Status::Refused, "no room"};
@@ -47,6 +52,15 @@ struct FakeSession final : basalt::model::ModelSession {
     }
     void kv_trim(int64_t positions) override {
         if (positions == 0) ++sh->parks;
+    }
+    bool kv_trim_released(int64_t positions) override {
+        if (!sh->partial_host_pages || !positions) return ModelSession::kv_trim_released(positions);
+        sh->partial_host_pages = sh->host_short = false;   // unchanged device figures
+        return true;
+    }
+    basalt::model::Result running_state(int64_t, bool save, basalt::core::RunningState&) override {
+        if (save) ++sh->swap_attempts;
+        return {basalt::model::Status::NotImplemented, "stop before saving a swap image"};
     }
     void kv_room_take() override { ++sh->room_take_calls; }
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>&, int64_t) override {
@@ -160,6 +174,39 @@ void test_normal_back_does_not_force_idle_when_experts_want_no_room() {
     CHECK(h.rt->bs[1].cached && h.rt->bs[2].cached);
 }
 
+void test_host_shortage_waits_without_swaps() {
+    Harness h(3);
+    h.swapped(0, 100);
+    h.swapped(1, 50);
+    h.rt->bs[0].swapped = h.rt->bs[1].swapped = false;
+    h.sh->host_short = true;
+    // Longer than either running slot: a device shortage would preempt both.
+    const auto refused = h.rt->pool_admit(2, 1000);
+    CHECK(refused.status == basalt::model::Status::Refused && refused.kv_pressure == KvPressure::Host);
+    CHECK(h.sh->swap_attempts == 0);
+    CHECK(h.rt->next_batch_window());
+    CHECK(h.rt->bs[0].active && !h.rt->slot_ready(0));
+    CHECK(!h.rt->bs[1].active);   // none could run: end the newest request
+    CHECK(h.sh->swap_attempts == 0);
+    CHECK(h.rt->pool_admit(2, 1000).kv_pressure == KvPressure::Host);
+    CHECK(h.sh->swap_attempts == 0);
+}
+
+void test_host_trim_retries_without_parking() {
+    for (const bool resume : {false, true}) {
+        Harness h(3);
+        h.idle(1);
+        h.idle(2);
+        h.rt->bs[2].partial = true;
+        h.sh->host_short = h.sh->partial_host_pages = true;
+        CHECK(h.rt->pool_back(0, 100, true, resume).ok());
+        CHECK(h.sh->kv_back_calls == 2 && h.sh->parks == 0);
+        h.sh->host_short = true;
+        CHECK(h.rt->pool_back(0, 100, true, resume).kv_pressure == KvPressure::Host);
+        CHECK(h.rt->bs[1].cached && h.sh->parks == 0);
+    }
+}
+
 void test_younger_swapped_slot_is_offered_after_an_older_one_cannot_fit() {
     Harness h(2);
     h.swapped(0, 1000);   // cannot fit
@@ -187,7 +234,7 @@ void test_swapped_slot_that_cannot_resume_ends_instead_of_spinning() {
     CHECK(h.rt->next_batch_window());
     CHECK(!h.rt->bs[0].active);
     CHECK(!h.rt->bs[0].swapped);
-    CHECK(h.rt->pool_waiting() == 0);
+    CHECK(h.rt->pool_waiting() == KvPressure::None);
 }
 
 void test_new_batch_gets_a_fresh_grace_after_the_previous_batch_drains() {
@@ -254,6 +301,8 @@ int main() {
     test_force_yield_parks_one_when_one_is_enough();
     test_force_yield_parks_two_when_two_are_needed();
     test_normal_back_does_not_force_idle_when_experts_want_no_room();
+    test_host_shortage_waits_without_swaps();
+    test_host_trim_retries_without_parking();
     test_younger_swapped_slot_is_offered_after_an_older_one_cannot_fit();
     test_swapped_slot_that_cannot_resume_ends_instead_of_spinning();
     test_new_batch_gets_a_fresh_grace_after_the_previous_batch_drains();

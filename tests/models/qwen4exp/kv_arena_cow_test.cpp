@@ -33,24 +33,26 @@ std::vector<uint8_t> read_bytes(const uint8_t* dev, uint64_t n) {
 #ifdef BASALT_TEST_VMM_FAULTS
 int g_fail_map_only_at = 0;
 int g_fail_set_access_at = 0;
-int g_fail_map_host_at = 0;
 int g_map_only_hits = 0;
 int g_set_access_hits = 0;
-int g_map_host_hits = 0;
 
 void reset_vmm_faults() {
-    g_fail_map_only_at = g_fail_set_access_at = g_fail_map_host_at = 0;
-    g_map_only_hits = g_set_access_hits = g_map_host_hits = 0;
+    g_fail_map_only_at = g_fail_set_access_at = 0;
+    g_map_only_hits = g_set_access_hits = 0;
 }
 #endif
 }  // namespace
 
 #ifdef BASALT_TEST_VMM_FAULTS
 extern "C" {
-bool __real__ZN6basalt4core3vmm8map_onlyEPhmy(uint8_t* va, uint64_t bytes, unsigned long long handle);
-bool __wrap__ZN6basalt4core3vmm8map_onlyEPhmy(uint8_t* va, uint64_t bytes, unsigned long long handle) {
-    if (g_fail_map_only_at > 0 && --g_fail_map_only_at == 0) { ++g_map_only_hits; return false; }
-    return __real__ZN6basalt4core3vmm8map_onlyEPhmy(va, bytes, handle);
+bool __real__ZN6basalt4core3vmm8map_onlyEPhmyPb(uint8_t* va, uint64_t bytes, unsigned long long handle, bool* out_of_memory);
+bool __wrap__ZN6basalt4core3vmm8map_onlyEPhmyPb(uint8_t* va, uint64_t bytes, unsigned long long handle, bool* out_of_memory) {
+    if (g_fail_map_only_at > 0 && --g_fail_map_only_at == 0) {
+        ++g_map_only_hits;
+        if (out_of_memory) *out_of_memory = false;
+        return false;
+    }
+    return __real__ZN6basalt4core3vmm8map_onlyEPhmyPb(va, bytes, handle, out_of_memory);
 }
 bool __real__ZN6basalt4core3vmm10set_accessEPhmbPb(uint8_t* va, uint64_t bytes, bool read_only, bool* out_of_memory);
 bool __wrap__ZN6basalt4core3vmm10set_accessEPhmbPb(uint8_t* va, uint64_t bytes, bool read_only, bool* out_of_memory) {
@@ -60,15 +62,6 @@ bool __wrap__ZN6basalt4core3vmm10set_accessEPhmbPb(uint8_t* va, uint64_t bytes, 
         return false;
     }
     return __real__ZN6basalt4core3vmm10set_accessEPhmbPb(va, bytes, read_only, out_of_memory);
-}
-unsigned long long __real__ZN6basalt4core3vmm8map_hostEPhmPb(uint8_t* va, uint64_t bytes, bool* out_of_memory);
-unsigned long long __wrap__ZN6basalt4core3vmm8map_hostEPhmPb(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
-    if (g_fail_map_host_at > 0 && --g_fail_map_host_at == 0) {
-        ++g_map_host_hits;
-        if (out_of_memory) *out_of_memory = false;
-        return 0;
-    }
-    return __real__ZN6basalt4core3vmm8map_hostEPhmPb(va, bytes, out_of_memory);
 }
 }
 #endif
@@ -390,9 +383,9 @@ int main() {
             basalt::core::ElasticArray h_bad, h_fresh;
             check(h_bad.open(total_bytes, err, 1, false, true) && h_bad.host_vmm(), "open host-VMM array");
             reset_vmm_faults();
-            g_fail_map_host_at = 2;   // fail second chunk after first host chunk maps
-            check(!h_bad.ensure(total_bytes, 0, err) && g_map_host_hits == 1,
-                  "partial host-VMM map_host failure aborts ensure");
+            g_fail_map_only_at = 2;   // fail the second host chunk after the first maps
+            check(!h_bad.ensure(total_bytes, 0, err) && g_map_only_hits == 1,
+                  "partial host-VMM map_only failure aborts ensure");
             reset_vmm_faults();
             check(!h_bad.usable() && h_bad.backed() == 0,
                   "host-VMM partial map rollback leaves no usable partial array");

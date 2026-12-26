@@ -87,10 +87,12 @@ struct TokenizerSpec {
 /// held before it; the engine serves on: a batch admission beside running slots waits for room (BWAIT), any other request
 /// ends with ERR. Error: the session cannot go on.
 enum class Status { Ok, NotImplemented, Error, Refused };
+enum class KvPressure : uint8_t { None, Device, Host };
 
 struct Result {
     Status status = Status::Ok;
     std::string message;
+    KvPressure kv_pressure = KvPressure::None;   ///< Host: swapping another slot to RAM cannot resolve this refusal.
     bool ok() const { return status == Status::Ok; }
 };
 
@@ -561,6 +563,12 @@ public:
     virtual Result kv_back(int64_t positions) { (void) positions; return {}; }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
+    /// Trim a paused read and report whether a retry can use released pages, including any outside the device pool.
+    virtual bool kv_trim_released(int64_t positions) {
+        const std::string held = kv_pool_line();
+        kv_trim(positions);
+        return held != kv_pool_line();
+    }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
     virtual std::string kv_pool_line() const { return {}; }
     /// Whether this session could back `positions` positions from its shared KV pool once `freed` (another session of the

@@ -106,9 +106,10 @@ TierFit plan_tier(const TierAsk& a) {
     total_hm.available = total_hm.pinnable = std::min(a.host_total, a.cgroup_limit);
     const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers + plan_extra);
     const uint64_t cap_places = whole / f.one_each_ram;
-    const int ram_cap = a.diag_tier_ram >= 0 ? a.diag_tier_ram
-                        : ram_given          ? -1
-                                             : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
+    const int ram_cap = a.keep_homes         ? 0
+                        : a.diag_tier_ram >= 0 ? -1
+                        : ram_given            ? -1
+                                               : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
     core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
     if (h.file > 0 && a.diag_tier_ram < 0) {   // size beside the file cache before applying the resident cap
         core::FileCache cache;
@@ -125,7 +126,7 @@ TierFit plan_tier(const TierAsk& a) {
     if (h.main == 0 && f.base < a.top_k) return f;   // the tier refuses: not enough device memory
     // plan_ext: the slots beside the base arena and a short prompt's reserve, while experts are left to cache
     const uint64_t taken = (uint64_t) f.base * f.one_each;
-    const bool ext_source = h.main == 0 || h.peer + h.ram + h.file > 0;
+    const bool ext_source = h.main == 0 || h.peer + h.ram + h.file > 0 || a.exact > 0;
     const int64_t ext = f.base < a.n_expert && ext_source
                             ? core::policy::grow_slots(a.free > taken ? a.free - taken : 0, a.beside_homes + a.modules, a.vram_floor,
                                                        f.one_each, f.base, a.n_expert, a.cap)
@@ -151,14 +152,14 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
         t.peer_slots = d.homes;
     }
     TierFit f = plan_tier(t);
-    if (p.why.empty() && f.main == 0 && f.base < t.top_k) p.why = refusal;
+    if (p.why.empty() && !f.satisfies(t)) p.why = refusal;
     if (!p.why.empty()) f = {};
     c.experts = f.start * n_layers;
     c.expert_bytes = (uint64_t) f.start * f.one_each;
     // the caches' growth to the whole context, past what the tier's reserve keeps for them, takes the slots past the homes
     const uint64_t grown = c.kv_full > c.kv ? c.kv_full - c.kv : 0;
-    const uint64_t grow = grown > t.caches ? grown - t.caches : 0;
-    const int64_t give = f.one_each ? (int64_t) ((grow + f.one_each - 1) / f.one_each) : 0;
+    const uint64_t grow = t.kv_growth.value_or(grown > t.caches ? grown - t.caches : 0);
+    const int64_t give = f.one_each && grow ? (int64_t) (1 + (grow - 1) / f.one_each) : 0;
     c.experts_full = std::max<int64_t>(std::max<int64_t>(f.start - give, f.main), 0) * n_layers;
     p.cards[at] = c;
     const int64_t held = std::min<int64_t>(f.start + f.peer, t.n_expert);
@@ -170,7 +171,7 @@ int64_t largest_context(int64_t lo, int64_t hi, int64_t step, const std::functio
     lo = (lo + step - 1) / step * step;
     hi = hi / step * step;
     if (hi < lo || !ok(lo)) return 0;
-    if (ok(hi)) return hi;
+    if (lo == hi || ok(hi)) return hi;
     // ok(lo) holds, ok(hi) does not
     while (hi - lo > step) {
         const int64_t mid = (lo + (hi - lo) / 2) / step * step;
@@ -228,6 +229,56 @@ std::string plan_json(const MemoryPlan& p) {
 // the step the largest contexts are counted in
 constexpr int64_t kContextStep = 1024;
 
+struct ContextLimits {
+    int64_t starts = 0, fits = 0;
+};
+
+// Search in units of kContextStep so that even the endpoints just beyond the model's limit are representable.
+ContextLimits context_limits(const ModelAdapter& adapter, MemoryAsk& a, const MemoryAsk& asked, const MemoryPlan& plan) {
+    const auto at = [&](int64_t n) {
+        a.context = n * kContextStep;
+        if (a.context == asked.context && a.kv == asked.kv) return plan.verdict;
+        MemoryPlan p;
+        adapter.plan_memory(a, p);
+        if (p.reason.empty()) settle(p);
+        else p.verdict = "no";
+        return p.verdict;
+    };
+    int64_t starts = 0, fits = 0;
+    const auto monotone = [&](int64_t lo, int64_t hi) {
+        if (lo > hi || fits) return;
+        // Each start probe also bounds the all-experts search. Only probe the gap it left undecided.
+        int64_t last = hi;
+        if (!starts) {
+            starts = largest_context(lo, hi, 1, [&](int64_t n) {
+                const auto verdict = at(n);
+                if (verdict == "fits") fits = std::max(fits, n);
+                else last = std::min(last, n - 1);
+                return verdict != "no";
+            });
+        }
+        fits = std::max(fits, largest_context(std::max(lo, fits + 1), last, 1, [&](int64_t n) { return at(n) == "fits"; }));
+    };
+    const int64_t floor = plan.packed_floor;
+    if (floor > 0 && plan.longest > 0 && plan.longest < kContextStep) return {};
+    const int64_t hi = std::max<int64_t>(1, plan.longest / kContextStep);
+    if (floor <= 0 || a.req.sessions <= 1) {
+        monotone(1, hi);
+    } else {
+        // A floor in one conversation, or clipped to all full slots, is monotone. In between, even with a fixed
+        // slot count, the last conversation shrinks while the others grow and each layer rounds independently.
+        const int64_t clipped = std::min(hi, floor / a.req.sessions / kContextStep);
+        const int64_t mixed = std::min(hi, (floor - 1) / kContextStep);
+        monotone(mixed + 1, hi);
+        for (int64_t n = mixed; n > clipped && !fits; --n) {
+            const auto verdict = at(n);
+            if (!starts && verdict != "no") starts = n;
+            if (verdict == "fits") fits = n;
+        }
+        monotone(1, clipped);
+    }
+    return {starts * kContextStep, fits * kContextStep};
+}
 }  // namespace
 
 SplitCut plan_split(const GpuCards& c, const std::vector<CardRoom>& rooms, const SplitSpec& s, const SplitKv& kv, MemoryPlan& p) {
@@ -309,20 +360,10 @@ std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {
     std::vector<std::string> names;
     for (const KvFormat& f : formats) names.emplace_back(f.name);
     if (names.empty()) names.push_back(ask.kv);
+    MemoryAsk a = ask;
     for (const std::string& kv : names) {
-        auto at = [&](int64_t ctx, bool full) {
-            MemoryAsk a = ask;
-            a.kv = kv;
-            a.context = ctx;
-            MemoryPlan p;
-            adapter.plan_memory(a, p);
-            if (!p.reason.empty()) return false;
-            settle(p);
-            return full ? p.verdict == "fits" : p.verdict != "no";
-        };
-        const int64_t hi = std::max<int64_t>(plan.longest, kContextStep);
-        const int64_t starts = largest_context(kContextStep, hi, kContextStep, [&](int64_t c) { return at(c, false); });
-        const int64_t fits = starts > 0 ? largest_context(kContextStep, starts, kContextStep, [&](int64_t c) { return at(c, true); }) : 0;
+        a.kv = kv;
+        const auto [starts, fits] = context_limits(adapter, a, ask, plan);
         largest += (largest.empty() ? "" : ",") + quote(kv) + ":{\"starts\":" + inum(starts) + ",\"fits\":" + inum(fits) + "}";
     }
     return "{" + plan_json(plan) + ",\"largest_context\":{" + largest + "}}";

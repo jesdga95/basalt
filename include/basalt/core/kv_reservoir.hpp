@@ -1,4 +1,4 @@
-// include/basalt/core/kv_reservoir.hpp - the physical pages a KV pool's growth takes from: a floor of device memory held for
+// include/basalt/core/kv_reservoir.hpp - the physical pages a KV pool's growth takes from: a floor of device or host memory held for
 // the process's life (--kv-pool full|N), and whatever is created on demand above it.
 //
 // The elastic KV maps a physical allocation under a session's address range as the conversation grows and releases it when
@@ -27,12 +27,12 @@ namespace basalt::core {
 
 /// Where a reservoir's pages come from: the driver's physical allocations (vmm_page_source), or a fake in a test.
 struct PageSource {
-    /// A page of `bytes` on the current device (0: failed; `out_of_memory` is set when the device lacked the memory).
+    /// A page of `bytes` (0: failed; `out_of_memory` is set when the source lacked the memory).
     std::function<unsigned long long(uint64_t bytes, bool* out_of_memory)> create;
     std::function<void(unsigned long long)> release;
 };
 /// The current device's virtual memory management as a page source (kv_reservoir.cpp).
-PageSource vmm_page_source();
+PageSource vmm_page_source(bool host = false);
 
 class KvReservoir {
 public:
@@ -71,8 +71,8 @@ public:
         for (uint64_t i = 0; i < lack; ++i) {
             const unsigned long long h = src_.create(granule, nullptr);
             if (h == 0) {
-                err = "the card gave " + std::to_string(((owned_ + i) * granule) >> 20) + " of the " + std::to_string((pages * granule) >> 20) +
-                      " MiB of the KV floor";
+                err = "only " + std::to_string(((owned_ + i) * granule) >> 20) + " of the " + std::to_string((pages * granule) >> 20) +
+                      " MiB of the KV floor could be allocated";
                 while (free_.size() > had) {
                     src_.release(free_.back());
                     free_.pop_back();
@@ -130,7 +130,7 @@ public:
         return owned_;
     }
     uint64_t floor_bytes() const { return floor_pages() * gran_; }
-    /// The device bytes of the free pages (what a grow takes without new device memory) and of every page.
+    /// The bytes of the free pages (what a grow takes without new memory) and of every page.
     uint64_t free_bytes() const { return free_pages() * gran_; }
     uint64_t owned_bytes() const { return owned_pages() * gran_; }
 

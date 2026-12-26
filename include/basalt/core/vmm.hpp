@@ -55,23 +55,24 @@ bool release_range(uint8_t* va, uint64_t bytes);
 /// Returns the handle (0 on failure). `out_of_memory`, when given, is set when the failure was the device lacking the
 /// memory and nothing was allocated or mapped; any other failure may leave the range in an unknown state.
 unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr);
-/// Backs `[va, va + bytes)` with a new physical host NUMA allocation readable and writable by CPU and current GPU.
-/// Returns the handle (0 on failure).
-unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr);
-/// Unmaps what `map` or `map_host` mapped there and frees its physical memory.  The caller has made sure no work reads it.
+/// Unmaps what `map` mapped there and frees its physical memory.  The caller has made sure no work reads it.
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle);
 /// A physical allocation of `bytes` on the current device, mapped nowhere yet (0 on failure): one backing that
 /// `map_handle` can put under several ranges at once, so they share its bytes.  `release` drops the caller's reference;
 /// the memory is freed once every mapping of it is gone too.
 unsigned long long create(uint64_t bytes, bool* out_of_memory = nullptr);
-/// Maps the first `bytes` of `handle` at `va` without setting device access; caller must follow with `set_access`.
-bool map_only(uint8_t* va, uint64_t bytes, unsigned long long handle);
+/// An unmapped, pinned host allocation on the current device's NUMA node (0 on failure).
+unsigned long long create_host(uint64_t bytes, bool* out_of_memory = nullptr);
+/// Maps the first `bytes` of `handle` at `va` without access; follow with set_access or set_host_access.
+bool map_only(uint8_t* va, uint64_t bytes, unsigned long long handle, bool* out_of_memory = nullptr);
 /// Maps the first `bytes` of `handle` at `va`, readable and writable (or read-only when `read_only` is true) by the current device.
 bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle, bool read_only = false);
 /// Changes the current device's access on the already-mapped range `[va, va + bytes)` between read-only and read-write.
 /// `out_of_memory`, when given, is set when the device lacks the memory: a driver may give a new allocation its memory
 /// only here, not in `create`. The range is still mapped then, and the caller unmaps it.
 bool set_access(uint8_t* va, uint64_t bytes, bool read_only, bool* out_of_memory = nullptr);
+/// Grants the CPU and current device read-write access to a mapped range of host NUMA pages.
+bool set_host_access(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr);
 /// Unmaps `[va, va + bytes)` without releasing any handle (the mapping's reference goes with it).
 bool unmap_only(uint8_t* va, uint64_t bytes);
 bool release(unsigned long long handle);

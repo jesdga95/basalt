@@ -2,11 +2,19 @@
 // slot's end or preempts the newest running slots.
 #pragma once
 
+#include "basalt/model/adapter.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <vector>
 
 namespace basalt::program::serve {
+
+// A RAM swap cannot relieve pinned RAM pressure. Untyped refusals retain the device-pool policy.
+inline model::KvPressure pool_pressure(const model::Result& r) {
+    if (r.status != model::Status::Refused) return model::KvPressure::None;
+    return r.kv_pressure == model::KvPressure::Host ? model::KvPressure::Host : model::KvPressure::Device;
+}
 
 struct RunningSlotCandidate {
     int slot = -1;

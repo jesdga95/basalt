@@ -722,6 +722,7 @@ int main() {
                     const int64_t slots_before = tier2.slots();
                     tier2.lend_all();
                     CHECK(tier2.slots() == 0);
+                    CHECK(tier2.restore_wanted() >= tier2.closed_wanted(0) + (4ull << 20));
                     CHECK(tier2.reclaim(err, /*restore_lent=*/true));
                     tier2.settle();
                     CHECK(tier2.slots() == slots_before);

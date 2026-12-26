@@ -101,7 +101,7 @@ int64_t ExpertTier::fit_ext_slots(int64_t cap) const {
     if (!core::device_memory(-1, free_b, total_b, why)) return cap;
     // A prompt can retain mapped direct-file slots even while ext_per_layer_ is zero.
     const uint64_t open = (uint64_t) ext_.mapped_bytes();
-    const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+    const uint64_t room = extension_room();
     return std::min(cap, any_per_expert()
         ? fit_tiered_ext_slots(free_b + open, room, free_floor_, cap)
         : core::policy::grow_slots(free_b + open, room, free_floor_, one_each_, per_layer_, n_expert_, per_layer_ + cap));

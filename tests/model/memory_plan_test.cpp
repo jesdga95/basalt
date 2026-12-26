@@ -28,7 +28,7 @@ constexpr uint64_t kMiB = 1ull << 20;
 
 // one card of 16 GiB free: 8 GiB of weights, 64 KiB of KV a token in fp16 and half that in fp8, 64 experts of 32 MiB
 // that take what the context leaves, 1 GiB kept free
-class Planner final : public ModelAdapter {
+class Planner : public ModelAdapter {
 public:
     const char* arch() const override { return "made-up"; }
     std::string validate(const basalt::GgufFile&) const override { return {}; }
@@ -68,6 +68,26 @@ public:
         p.host.experts = 64 - c.experts;
         p.host.expert_bytes = (uint64_t) p.host.experts * 32 * kMiB;
         p.cards.push_back(c);
+    }
+};
+
+// Each conversation needs eight fixed pages and a page per 4096 positions. The workspace has separate limits
+// with and without experts on the card. In between full slots and one slot, rounding can leave isolated fits.
+class PackedPlanner final : public Planner {
+public:
+    int64_t longest = 65536, start_limit = 32768, fit_limit = 32768;
+    mutable int probes = 0;
+    KvFormats kv_formats() const override { return {{"fp16"}}; }
+    void plan_memory(const MemoryAsk& a, MemoryPlan& p) const override {
+        ++probes;
+        p.kv = a.kv;
+        p.context = a.context;
+        p.longest = longest;
+        p.packed_floor = a.req.kv_floor;
+        const auto pages = [](int64_t n) { return 8 + (uint64_t) (n - 1) / 4096 + 1; };
+        const uint64_t held = basalt::core::kv_floor_size(p.packed_floor, a.req.sessions, a.context, pages);
+        if (held > 24 || a.context > start_limit) p.why = "short";
+        if (a.context > fit_limit) p.host.experts = 1;
     }
 };
 
@@ -314,6 +334,34 @@ int main() {
         // fp16: it starts while weights, KV and reserve fit (7 GiB of KV: 114688 tokens), every expert stays while 2 GiB
         // more fit too (81920 tokens); fp8 halves the KV
         CHECK(has(j, "\"largest_context\":{\"fp16\":{\"starts\":114688,\"fits\":81920},\"fp8\":{\"starts\":229376,\"fits\":163840}}"));
+    }
+    // A 32K floor costs 72 pages at 1K, but only 16 at 32K. Below 32K it costs exactly 24 pages at
+    // 16K, 20K, 24K and 28K, and 25 in the gaps even though the same two conversations hold it.
+    {
+        PackedPlanner m;
+        MemoryAsk a = ask("fp16", 1024);
+        a.req.sessions = 8;
+        a.req.kv_floor = 32768;
+        const std::string j = memory_json(m, a);
+        CHECK(has(j, "\"verdict\":\"no\""));
+        CHECK(has(j, "\"fp16\":{\"starts\":32768,\"fits\":32768}"));
+        m.longest = 32767;
+        m.fit_limit = 25 * 1024;
+        CHECK(has(memory_json(m, a), "\"fp16\":{\"starts\":28672,\"fits\":24576}"));
+        m.longest = 65536;
+        m.start_limit = 49 * 1024;
+        CHECK(has(memory_json(m, a), "\"fp16\":{\"starts\":50176,\"fits\":24576}"));
+        m.longest = 1023;
+        a.req.kv_floor = 1024;
+        CHECK(has(memory_json(m, a), "\"fp16\":{\"starts\":0,\"fits\":0}"));
+        // A huge floor clipped to both slots throughout: two 12-page conversations at 16K, not a linear scan.
+        m.longest = 1ll << 40;
+        a.req.kv_floor = 1ll << 45;
+        a.req.sessions = 2;
+        m.fit_limit = 13 * 1024;
+        m.probes = 0;
+        CHECK(has(memory_json(m, a), "\"fp16\":{\"starts\":16384,\"fits\":13312}"));
+        CHECK(m.probes < 100);
     }
     // a context whose KV leaves room for some experts only: it starts with the rest in RAM
     {
@@ -635,6 +683,62 @@ int main() {
         MemoryPlan p;
         plan_tier_card(c, t, 10, "made-up: not enough device memory for the expert tier", p);
         CHECK(p.why == "made-up: not enough device memory for the expert tier" && p.cards.size() == 1 && p.cards[0].experts == 0);
+    }
+    // Startup credits a held floor against caches. The remaining growth can already be net of a different reserve:
+    // a partial floor still costs two copies, while a fully backed conversation costs none.
+    {
+        TierAsk t;
+        t.blob = {kMiB};
+        t.n_expert = t.diag_tier_ram = 8;
+        t.homes = 32 * kMiB;   // copies only
+        t.copies = t.caches = t.beside_homes = 4 * kMiB;
+        t.kv_floor_one_conv = 6 * kMiB;
+        t.kv_floor = 2 * kMiB;
+        CardMemory c;
+        c.free = 12 * kMiB;
+        c.kv = t.kv_floor;
+        c.kv_full = t.kv_floor_one_conv;
+        const auto plan = [&] {
+            MemoryPlan p;
+            p.experts_total = t.n_expert;
+            plan_tier_card(c, t, 1, "short", p);
+            settle(p);
+            return p.verdict;
+        };
+        CHECK(plan() == "fits" && c.experts_full == 8);   // default: caches cover the difference
+        t.kv_growth = kMiB + 1;
+        CHECK(plan() == "ram" && c.experts == 8 && c.experts_full == 6);
+        t.kv_growth = 0;
+        t.caches = 2 * kMiB;   // the remaining reserve covers more than the startup credit
+        CHECK(plan() == "fits" && c.experts_full == 8);
+        t.caches = 4 * kMiB;
+        c.kv = t.kv_floor = c.kv_full;
+        c.free = 14 * kMiB;
+        CHECK(plan() == "fits" && c.experts == 8 && c.experts_full == 8);
+    }
+    // A roomy host normally turns homes into copies. Keeping homes protects them at full context; an exact
+    // count that cannot be opened beside the short prompt must refuse rather than silently start smaller.
+    {
+        TierAsk t;
+        t.blob = {kMiB};
+        t.n_expert = 8;
+        t.free = 8 * kMiB;
+        t.host_total = t.host_available = 16 * kGiB;
+        t.homes = 4 * kMiB;
+        t.beside_homes = 2 * kMiB;
+        CHECK(plan_tier(t).main == 0);
+        t.keep_homes = true;
+        t.exact = t.cap = 6;
+        CardMemory c;
+        c.free = t.free;
+        c.kv_full = 4 * kMiB;
+        MemoryPlan p;
+        plan_tier_card(c, t, 1, "short cache", p);
+        CHECK(p.why.empty() && c.experts == 6 && c.experts_full == 4);
+        t.exact = t.cap = 7;
+        MemoryPlan q;
+        plan_tier_card(c, t, 1, "short cache", q);
+        CHECK(q.why == "short cache" && c.experts == 0);
     }
     // homes beside a prompt's staging of the experts they leave off the card (TierAsk::per_off, ExpertTier::Reserve::per_off):
     // h x 40 MiB and 8 MiB for each of the other 64 - h, beside the homes' 1000 MiB: room for 15 homes in 2000 MiB

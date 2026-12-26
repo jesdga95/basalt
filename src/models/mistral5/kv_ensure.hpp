@@ -11,6 +11,39 @@ constexpr int kv_pair_fits_after(int a, int b) {
     return a == 1 || b == 1 ? 1 : -1;
 }
 
+// The first back charges the slot's graphs to the pool, but only pages come from the reservoir or the driver.
+constexpr uint64_t kv_page_growth(uint64_t pool_growth, uint64_t unmapped, bool already_backed) {
+    return already_backed ? pool_growth : pool_growth - unmapped;
+}
+
+constexpr uint64_t kv_fresh_bytes(uint64_t pages, uint64_t held) {
+    return pages > held ? pages - held : 0;
+}
+
+// Only pages not already paid for need a fresh reading of the pinned RAM budget.
+inline bool kv_host_satisfied(uint64_t growth, uint64_t held, uint64_t (*budget)(bool*, bool)) {
+    const uint64_t fresh = kv_fresh_bytes(growth, held);
+    if (!fresh) return true;
+    bool known = false;
+    return fresh <= budget(&known, true) || !known;
+}
+
+struct KvDeviceRoom {
+    uint64_t grow;
+    uint64_t released;
+    bool can_yield;
+};
+
+// Trimming idle slots releases pages above the floor to the driver. The rest can serve KV, never experts.
+constexpr KvDeviceRoom kv_device_room(uint64_t pages, uint64_t idle_pages,
+                                      uint64_t held_free, uint64_t owned, uint64_t floor) {
+    const uint64_t excess = owned > floor ? owned - floor : 0;
+    const uint64_t released = floor == 0 || idle_pages < excess ? idle_pages : excess;
+    const uint64_t grow = kv_fresh_bytes(pages, held_free + (idle_pages - released));
+    // Once idle slots cover all the excess, parking a conversation can only help new KV growth.
+    return {grow, released, grow > 0 || floor == 0 || excess > released};
+}
+
 enum class KvEnsureStep {
     Shrink,
     PartialLend,
