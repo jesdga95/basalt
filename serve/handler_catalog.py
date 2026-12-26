@@ -6,6 +6,7 @@ the routes. handler_pages mixes it into page_routes.
 from __future__ import annotations
 
 import copy
+import os
 from pathlib import Path
 
 from serve.security import may_save
@@ -235,6 +236,23 @@ def catalog_routes(router, shared):
                 except OSError as e:
                     return 500, f"the config file can't be written: {e.strerror or e}"
 
+        def _pack_served(self, path, entries, base):
+            """(state, runtime name) of a model the server serves now — loaded or loading — whose pack file is path,
+            checked under every name the config and the started models know it by; None when none serves it."""
+            from serve import model_catalog
+            want = os.path.abspath(str(path))
+            names = model_catalog.pack_aliases(self._named_entries(entries), base, path)
+            editor = getattr(shared, "config_editor", None)
+            if editor is not None and callable(getattr(editor, "served", None)):
+                names += [name for name, file in editor.served() or []
+                          if file and os.path.abspath(str(file)) == want and name not in names]
+            rows = {row.get("id"): row for row in router.models() if isinstance(row, dict)}
+            for name in names:
+                state = ((rows.get(name) or {}).get("status") or {}).get("value")
+                if state in ("loaded", "loading"):
+                    return state, name
+            return None
+
         def _catalog_delete(self, req) -> None:
             """POST /api/model-catalog/delete {"file": NAME}: delete a pack on disk, and the --config file's entries that
             name it (through the config editor, so its comments stay and the start's own checks run). A pack the server
@@ -247,11 +265,11 @@ def catalog_routes(router, shared):
             path = model_catalog.pack_path(entries, base, getattr(shared, "model_dir", None), name)
             if path is None:
                 return self._json(404, {"error": {"message": f"no pack {name} is in the folders this page scans"}})
-            out = self._catalog_body()
-            row = next((p for m in out["models"] for p in m.get("packs") or [] if p.get("file") == name), None) or \
-                next((p for p in out.get("local") or [] if p.get("file") == name), None)
-            if row and row.get("serve") and (row["serve"]["loaded"] or row["serve"]["loading"]):
-                return self._json(409, {"error": {"message": f"{row.get('alias') or name} is loaded: unload it first"}})
+            served = self._pack_served(path, entries, base)
+            if served:
+                state, alias = served
+                why = "is loaded: unload it first" if state == "loaded" else "is loading: try again in a moment"
+                return self._json(409, {"error": {"message": f"{alias} {why}"}})
             refused = self._unname_pack(path, entries, base)
             if refused:
                 status, message = refused

@@ -142,6 +142,21 @@ def naming_entries(entries, base, path) -> list[int]:
     return out
 
 
+def pack_aliases(entries, base, path) -> list[str]:
+    """The names the config's entries that name the pack file at path load it under: their alias, or the file's own
+    name for an entry without one."""
+    want = os.path.abspath(str(path))
+    out: list[str] = []
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            named = _path(entry, base)
+            if named is not None and os.path.abspath(str(named)) == want:
+                name = str(entry.get("alias") or path.name)
+                if name not in out:
+                    out.append(name)
+    return out
+
+
 def names_pack(entries, base, path) -> bool:
     """Whether a model entry of the config names the pack file at path."""
     return bool(naming_entries(entries, base, path))
