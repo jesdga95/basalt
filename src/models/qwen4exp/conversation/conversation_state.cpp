@@ -182,6 +182,7 @@ ConversationBytes region_bytes(std::vector<DeviceRegion> regions) {
     ConversationBytes b;
     for (const DeviceRegion& r : regions) b.size += r.bytes;
     b.read = [regions = std::move(regions)](uint64_t o, uint8_t* d, uint64_t c) {
+        map_copy_target(d, c);
         for (const DeviceRegion& r : regions) {
             if (c == 0) break;
             if (o >= r.bytes) { o -= r.bytes; continue; }
@@ -363,7 +364,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
     captured.live.ids = view.ids; captured.live.imgs = view.images;
-    captured.cvec = view.cvec; captured.checkpoints = view.checkpoints;
+    captured.adapter = view.adapter; captured.checkpoints = view.checkpoints;
     const int64_t unchanged = reuse.kv.empty() ? 0 : reuse.unchanged_tokens;
     captured.kv = std::move(reuse.kv);
     const size_t layers = owned_qsa(ss);
@@ -390,7 +391,7 @@ bool conversation_snapshot_source(ConversationSource& out, const ConversationVie
     s.geometry = geometry_key(g);
     s.layer_lo = ss.layer_lo;
     s.layer_hi = ss.layer_hi;
-    s.cvec = view.cvec;
+    s.adapter = view.adapter;
     s.ids = &view.ids;
     s.imgs = &view.images;
     for (const auto& c : view.checkpoints) s.checkpoints.push_back(&c);
@@ -415,7 +416,7 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     // an image holds exactly one carve's running state and K/V: same layer range or nothing
     if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
         return fail(error, "snapshot from another session layer range");
-    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
+    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.adapter};
     if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
     const size_t layers = owned_qsa(ss);
     if (image.kv.size() != layers + (draft ? 1 : 0)) return fail(error, "invalid K/V layer count");

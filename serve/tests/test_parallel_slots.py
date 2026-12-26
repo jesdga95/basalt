@@ -8,6 +8,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from serve.engine.process import ProcessEngine
+from serve.prompt import ADAPTER_KEY
 from serve.tests import test_parallel
 
 
@@ -117,7 +118,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         # the slot holds the prompt and every token fed: all of the reply but its last token. The engine says which
         # slot covers the next turn's prompt, and the pick follows it
         nxt = a + first[:-1] + [10, 11]
-        handle, n = self.engine._hold_prompt(nxt, None)
+        handle, n, _ = self.engine._hold_prompt(nxt, None)
         with self.engine.ctl:
             meet, _ = self.engine._meet(handle, self.engine.gen)
         self.engine._send(f"PFREE {handle}")
@@ -126,6 +127,35 @@ class ParallelSlots(test_parallel.ParallelCase):
         self.assertEqual(len(covered), 1, meet)
         self.assertEqual(meet[covered[0]], len(a) + len(first) - 1)
         self.assertEqual(self.engine.pick_slot(meet, n), covered[0])
+
+    def test_a_match_names_the_adapter_its_run_names(self):
+        """LEFT and PMATCH ask for the same adapter as GEN, including after a yield."""
+        self.start(3, left=True)
+        sent, send = [], self.engine._send
+        self.engine._send = lambda line, **kw: (sent.append(line), send(line, **kw))[1]
+        cancel = threading.Event()
+
+        def run(text, sampling):
+            return list(self.engine.generate(list(text), 64, sampling, cancel))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            bg = pool.submit(run, b"background LONGREPLY", {})
+            self._wait_log(lambda p: p[0] == "GEN", "background generation")
+            long = pool.submit(run, b"long " * 600, {ADAPTER_KEY: "Qwen4%20pi"})
+            self._wait_log(lambda p: p[0] == "BGEN" and int(p[2]) > 1000 and int(p[3]) > 0, "long admission")
+            run(b"short", {})
+            long.result()
+            bg.result()
+        self.assertTrue(any(x.startswith("YIELD ") for x in self.log.read_text().splitlines()))
+        runs = {}                                       # a prompt's handle -> whether its GEN lines name the adapter
+        for line in sent:
+            if "GEN " in line.split("#")[0] and "#" in line:
+                runs.setdefault(int(line.rsplit("#", 1)[1].split("+")[0]), set()).add(" adapter=Qwen4%20pi " in line)
+        matches = [line.split() for line in sent if line.startswith("PMATCH ")]
+        named = [m for m in matches if runs.get(int(m[1])) == {True}]
+        self.assertTrue(named, sent)
+        self.assertIn(f"LEFT {named[0][1]} adapter=Qwen4%20pi", sent)
+        for m in matches:
+            self.assertEqual(m[2:], ["adapter=Qwen4%20pi"] if runs.get(int(m[1])) == {True} else [], (m, sent))
 
     def test_a_failed_window_names_its_error(self):
         # a batch window fails while every request reads its own slot's lines, so no request reads the engine's ERR
@@ -161,7 +191,7 @@ class ParallelSlots(test_parallel.ParallelCase):
             reply.close()
         slot = next(b for b, owner in e.slot_owner.items() if owner == "a")
         host = e.slot_held[slot]  # PMATCH also refreshes the host's idle-slot counts.
-        handle, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
+        handle, _, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
         try:
             with e.ctl:
                 match, _ = e._meet(handle, e.gen)
@@ -925,3 +955,23 @@ class SlotHint(unittest.TestCase):
         meet = [0, 90, 0]                           # the unrelated prompt shares 90 tokens with slot 1's conversation
         self.assertEqual(e.pick_slot(meet, 110, prefer=e.slot_hint(second)), 2)   # still the least recently used
         self.assertEqual(e.pick_slot(meet, 110, prefer=e.slot_hint(first)), 1)
+
+    def test_another_sessions_empty_slot_before_displacing_an_idle_conversation(self):
+        e = self.engine(4)
+        for b, owner in enumerate(("old", "old", "live", "live")):
+            e.claim_slot(b, owner)
+        e.slot_busy[3] = True
+        e.slot_held = [0, 0, 200000, 150000]
+        e.slot_used = [2, 1, 3, 4]
+        meet = [0, 0, 7000, 7000]
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 1)
+        self.assertEqual(e.slot_owner[1], "old")
+        self.assertEqual(e.pick_slot(meet, 30000, "live", prefer=2), 2)
+        self.assertEqual(e.pick_slot([0, 0, 200000, 0], 200100, "live"), 2)
+        e.slot_busy[1] = True
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 0)
+        e.slot_held[0] = 16000
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+        e.slot_busy[3] = False
+        e.slot_held[0] = e.slot_held[3] = 0
+        self.assertEqual(e.pick_slot([0, 0, 7000, 0], 30000, "live"), 3)

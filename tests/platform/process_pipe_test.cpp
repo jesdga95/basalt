@@ -7,6 +7,7 @@
 #include "basalt/platform/system.hpp"
 
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +28,8 @@ void check(bool ok, const std::string& what) {
     std::printf("process_pipe %-54s -> %s\n", what.c_str(), ok ? "ok" : "FAILED   <-- WRONG");
     failures |= !ok;
 }
+
+constexpr int kNotStarted = 3;   // `--exec` ends with this when exec_replacing returns with ENOENT
 
 int child_echo() {
     // the protocol is newline-framed bytes: no text-mode translation may touch it
@@ -50,8 +53,12 @@ std::string read_line(int fd) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc > 2 && std::strcmp(argv[1], "--exec") == 0)
-        return basalt::platform::exec_replacing(std::vector<std::string>(argv + 2, argv + argc));
+    if (argc > 2 && std::strcmp(argv[1], "--exec") == 0) {
+        const int rc = basalt::platform::exec_replacing(std::vector<std::string>(argv + 2, argv + argc));
+        return rc == -1 && errno == ENOENT ? kNotStarted : 1;
+    }
+    if (argc > 2 && std::strcmp(argv[1], "--exit") == 0)
+        basalt::platform::hard_exit((int) std::strtoul(argv[2], nullptr, 0));
     if (argc > 1 && std::strcmp(argv[1], "--echo") == 0) return child_echo();
     if (argc > 1 && std::strcmp(argv[1], "--both") == 0) {
         std::fputs("to stdout\n", stdout);
@@ -87,6 +94,12 @@ int main(int argc, char** argv) {
         bool ready = false;
         std::thread sleeper([&] {
             std::lock_guard<std::mutex> lk(held);
+            // A protocol writer stuck in a write to a full pipe holds this lock.
+#if defined(_WIN32)
+            _lock_file(stdout);
+#else
+            flockfile(stdout);
+#endif
             {
                 std::lock_guard<std::mutex> rk(ready_mu);
                 ready = true;
@@ -102,6 +115,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         std::fputs("before-hard-exit\n", stderr);
+        basalt::core::release_gpu_fn().store([](std::FILE* f) { std::fputs("released-waits\n", f); });
         basalt::core::end_engine(basalt::core::kStallExit);
     }
     using namespace basalt::platform;
@@ -187,6 +201,13 @@ int main(int argc, char** argv) {
     const auto missing = capture_output({temp_dir() + "/basalt_no_such_program_xyz"}, false);
     check(!missing.has_value(), "capture_output returns nullopt for missing program");
 
+    // The launcher ends as the child does, also for a code that is negative as an int: a crash on Windows, or -1 itself.
+    for (const char* code : {"7", "0xC0000005", "0xFFFFFFFF"})
+        check(spawn_and_wait({self, "--exec", self, "--exit", code}) == spawn_and_wait({self, "--exit", code}),
+              std::string("exec_replacing ends with the child's code ") + code);
+    check(spawn_and_wait({self, "--exec", temp_dir() + "/basalt_no_such_program"}) == kNotStarted,
+          "exec_replacing returns for a missing program");
+
     const std::string crash_log = temp_dir() + "/basalt_process_crash_test.err";
     PipedChild crashed;
     std::string crash_err;
@@ -229,6 +250,10 @@ int main(int argc, char** argv) {
     check(spawn_piped({self, "--hard-exit"}, hard_log, hard, hard_err), "hard-exit child starts: " + hard_err);
     if (hard.in_fd >= 0) {
         const int rc = child_wait(hard.child, 10000);
+        if (rc == -1) {
+            child_terminate(hard.child);
+            child_wait(hard.child, -1);
+        }
         check(rc == basalt::core::kStallExit, "end_engine hard-exits promptly with kStallExit (70)");
         close_fd(hard.in_fd);
         close_fd(hard.out_fd);
@@ -236,6 +261,7 @@ int main(int argc, char** argv) {
         std::ifstream hf(hard_log);
         std::string all((std::istreambuf_iterator<char>(hf)), std::istreambuf_iterator<char>());
         check(all.find("before-hard-exit") != std::string::npos, "end_engine flushes stderr before terminating");
+        check(all.find("released-waits") != std::string::npos, "stall exit releases GPU waits with stdout locked");
         check(all.find("atexit-ran") == std::string::npos, "end_engine bypasses atexit and DLL teardown");
     }
     std::remove(hard_log.c_str());

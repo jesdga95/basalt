@@ -7,6 +7,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -160,19 +162,58 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     }
 }
 
+// the gates with an adapter's sums added, against the sums in double; added zeros change no bit
+void check_added(int E, int HV) {
+    constexpr int T = 5;
+    const auto num = [](uint16_t b) { const uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return (double) f; };
+    const std::vector<float> x = randn((size_t) T * E, 1.f), dt = randn(HV, 0.5f), sa = randn(HV, 0.5f), add = randn((size_t) T * 2 * HV, 1.f);
+    const std::vector<uint16_t> wa = randbf((size_t) HV * E, 0.02f), wb = randbf((size_t) HV * E, 0.02f);
+    DecRecArgs a;
+    a.x = up(x); a.w_alpha = up(wa); a.w_beta = up(wb); a.dt = up(dt); a.ssm_a = up(sa);
+    a.n_embd = E; a.h_v = HV;
+    const size_t bytes = (size_t) 2 * T * HV * 4;
+    float *plain = (float*) zeros(bytes), *zero = (float*) zeros(bytes), *sum = (float*) zeros(bytes), *none = up(std::vector<float>((size_t) 2 * T * HV, 0.f));
+    float* some = up(add);
+    cudaDeviceSynchronize();   // the null stream's fills
+    dec_gdn_gates(a, T, plain, S0);
+    a.ab_add = none;
+    dec_gdn_gates(a, T, zero, S0);
+    a.ab_add = some;
+    dec_gdn_gates(a, T, sum, S0);
+    std::vector<float> got((size_t) 2 * T * HV);
+    bool ok = cudaStreamSynchronize(S0) == cudaSuccess && same("gates with zeros added", plain, zero, bytes) &&
+              cudaMemcpy(got.data(), sum, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    double worst = 0;
+    for (int t = 0; t < T; ++t)
+        for (int h = 0; h < HV; ++h) {
+            double u = add[(size_t) t * 2 * HV + h], v = add[(size_t) (t * 2 + 1) * HV + h];
+            for (int i = 0; i < E; ++i) { u += num(wa[(size_t) h * E + i]) * x[(size_t) t * E + i]; v += num(wb[(size_t) h * E + i]) * x[(size_t) t * E + i]; }
+            const double al = std::log1p(std::exp(u + dt[h])) * sa[h], be = 1.0 / (1.0 + std::exp(-v));
+            worst = std::max({worst, std::fabs((double) got[(size_t) t * HV + h] / al - 1.0), std::fabs((double) got[(size_t) (T + t) * HV + h] / be - 1.0)});
+        }
+    ok = ok && worst < 1e-4;
+    std::printf("n_embd %d gates with an adapter's sums: %s (worst rel %.1e)\n", E, ok ? "ok" : "FAIL", worst);
+    if (!ok) ++fails;
+    for (const void* p : {(const void*) a.x, (const void*) a.w_alpha, (const void*) a.w_beta, (const void*) a.dt, (const void*) a.ssm_a,
+                          (const void*) a.ab_add, (const void*) plain, (const void*) zero, (const void*) sum, (const void*) none})
+        cudaFree(const_cast<void*>(p));
+}
+
 }  // namespace
 
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S0);
-    const Geo big{5120, 16, 48}, small{2560, 16, 32};
+    const Geo big{5120, 16, 48}, mid{3072, 16, 64}, small{2560, 16, 32};
     const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};
-    for (const Geo& g : {big, small})
+    for (const Geo& g : {big, mid, small, Geo{2048, 16, 32}}) check_added(g.n_embd, g.h_v);
+    for (const Geo& g : {big, mid, small})
         for (const auto& m : mixes) run(g, m, false, GdnGate::Sigmoid, false);
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true, true);
+    for (const auto& m : mixes) run(mid, m, true, GdnGate::Silu, true, true);
     run(small, {8, 5, 3}, false, GdnGate::Sigmoid, false, true);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

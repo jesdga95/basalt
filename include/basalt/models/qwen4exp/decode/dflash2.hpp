@@ -2,7 +2,8 @@
 // meta.dflash2; tools/convert/dflash2_attach.py).
 //
 // Its context is the target: for a few target layers (the taps), the next layer's block input (the hyper-connection
-// read's mixed rows, before attention), per position, projected (fc over the taps side by side), normed (hidden_norm)
+// read's mixed rows, before attention) or, for a drafter with mean_layers, the mean of the completed layer's hyper-connection
+// streams, per position, projected (fc over the taps side by side), normed (hidden_norm)
 // and, per drafter layer, keyed (k_proj, k_norm, RoPE) and valued (v_proj) into that layer's ring of `window`
 // positions.  A draft is one block of `block` rows at the positions pos .. pos + block - 1: the target's embedding of
 // the anchor (the token at pos), then of the mask token.  Each sliding-window layer wraps its attention and its SwiGLU
@@ -38,6 +39,7 @@
 #include <algorithm>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -64,10 +66,50 @@ struct Dflash2Config {
     int rank = 0, top_k = 0;
     bool causal = false;
     float theta = 0.0f, eps = 1e-6f;
-    std::vector<int> targets;   ///< zero-based ids of the target layers it taps (each through the next layer's block input), in the fc's order
+    std::vector<int> targets;   ///< zero-based ids of the target layers it taps, in the fc's order
+    bool hc_mean = false;       ///< a tap is the mean of the layer's streams, not the next layer's block input
     /// meta.dflash2 of a pack, checked against the target's widths; false with `err` when it cannot run.
     static bool from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& out,
                           std::string& err);
+};
+
+// Host decisions for the draft graphs. Looking up a solo window never reserves a batch entry.
+struct Dflash2GraphCache {
+    struct Batch {
+        std::vector<int> key;   // [out0, block, sess[0..count-1]]
+        cudaGraphExec_t exec = nullptr;
+        bool tried = false;
+    };
+    static constexpr size_t kMaxBatch = 16;
+    std::vector<Batch> batches;
+
+    Batch* find(int out0, int block, const int* sess, int count) {
+        for (Batch& g : batches)
+            if (g.key.size() == (size_t) count + 2 && g.key[0] == out0 && g.key[1] == block &&
+                std::equal(sess, sess + count, g.key.begin() + 2))
+                return &g;
+        return nullptr;
+    }
+
+    Batch* admit(int out0, int block, const int* sess, int count) {
+        if (Batch* g = find(out0, block, sess, count)) return g;
+        if (batches.size() >= kMaxBatch) return nullptr;
+        Batch& g = batches.emplace_back();
+        g.key.reserve((size_t) count + 2);
+        g.key.push_back(out0);
+        g.key.push_back(block);
+        g.key.insert(g.key.end(), sess, sess + count);
+        return &g;
+    }
+
+    bool solo_ready(int sess, int block) {
+        const Batch* g = find(0, block, &sess, 1);
+        return g ? g->exec != nullptr || !g->tried : batches.size() < kMaxBatch;
+    }
+
+    static bool position_ok(int64_t pos, int block, int window, int64_t from) {
+        return pos >= 0 && pos <= INT_MAX - block && (from <= 0 || pos - window >= from);
+    }
 };
 
 class Dflash2Drafter {
@@ -76,6 +118,8 @@ public:
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
+    /// Before bind, return the optional selector pins if the verifier needs them.
+    bool release_selector_pins();
 
     /// The bytes `load` and `bind` place on the device for `sessions` sessions and windows of up to `window_rows` rows
     /// (weights, session 0's ring set, the lanes, the scratch of `sessions` batch slots, the head's top-k scratch for an
@@ -154,6 +198,8 @@ public:
     /// exact top-k proposal distribution and tokens into the dedicated solo bank.
     bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
                const kernels::CandidateDraw* draw = nullptr);
+    /// A solo window can use the batch drafter if its graph can run or still be captured.
+    bool solo_batch_ready(int sess, int64_t pos);
     static constexpr int kBatchSlots = 64;
     static size_t bank_offset(int bank, int drafts, int top_k) { return (size_t) bank * drafts * top_k; }
     const int32_t* slot_q_ids_dev(int sess, int out_bank = 0) const {
@@ -202,6 +248,7 @@ public:
     int64_t rounds = 0;
 
 private:
+    friend struct VerifierDiskTestAccess;
     /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its FP32 multiplier).
     struct Mat {
         const uint8_t* w = nullptr;
@@ -235,7 +282,7 @@ private:
     uint8_t* w_ = nullptr;   // the section's bytes on the device
     Mat fc_, sel_h_;
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
-    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables in mapped host memory)
+    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables)
     const int32_t* col_of_ = nullptr;
     const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
@@ -319,12 +366,8 @@ private:
     // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
     bool df_batch_graph_on_ = true;
     bool batch_warmed_ = false;
-    struct BatchGraph {
-        std::vector<int> key;   // [out0, sess[0..count-1]]
-        cudaGraphExec_t exec = nullptr;
-        bool tried = false;
-    };
-    std::vector<BatchGraph> batch_graphs_;
+    bool graph_position_ok(int sess, int64_t pos, int block);
+    Dflash2GraphCache graph_cache_;
     std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
     bool graphs_ = true;
 };

@@ -35,6 +35,7 @@ public:
         return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
     }
     int64_t prompt_checkpoint_rows() const override;
+    bool shares_prompt_prefixes() const override;
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;
@@ -70,14 +71,9 @@ public:
     basalt::model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     basalt::model::Result set_logit_bias(const float* bias) override;
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
-    void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
-    bool disk_identity_extra(std::string& out) const override {
-        if (e_.o.cvec_files.empty()) return true;
-        const auto& cv = basalt::kernels::cvec();
-        if (!cv.loaded() || cv.identity.empty()) return false;
-        out = "cvec " + cv.identity;
-        return true;
-    }
+    uint64_t adapter_id(const std::string& name, bool& known) const override;
+    bool adapter_decode_only(uint64_t id) const override;
+    void set_adapter(uint64_t id) override;
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return true; }
     bool split_pipeline_overlap_check() const override;
@@ -91,6 +87,10 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
+    uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                   const ModelSession* const* idle = nullptr, int n_idle = 0) override {
+        return e_.slot_preempt_room_wanted(b_, positions, prompt_tokens, idle, n_idle);
+    }
     void kv_room_take() override;
     int64_t kv_ceiling() override;
     std::string take_vram_line() override;
@@ -122,9 +122,15 @@ public:
 
     // pictures
     bool reads_patches() const override;
-    void images_begin(const std::vector<ImageKvHold>& holds) override { e_.vis_kv_holds = holds; }
+    void images_begin(const std::vector<ImageKvHold>& holds) override;
     basalt::model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                        basalt::model::ImageGrid& grid) override;
+    basalt::model::Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
+                                            size_t second_bytes, basalt::model::ImageEncoding& first,
+                                            basalt::model::ImageEncoding& second) override;
+    bool pairs_images() const override {
+        return e_.o.vision_in_engine && e_.tp.active && e_.aux_vis_enc != nullptr && e_.aux_vis_command;
+    }
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     void images_done() override;
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,

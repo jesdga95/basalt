@@ -303,6 +303,13 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
 
 void gemm_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream) {
     if (n_tokens < 1 || in % kGemmK) throw std::invalid_argument("gemm_bf16: bad shape");
+    if (out == kIdxHeads) {
+        static_assert(kIdxHeads == 32);
+        // Flatten both column tiles into grid.x so a million rows cannot overflow grid.y.
+        index_weights_kernel<<<2 * (1 + (n_tokens - 1) / 16), 32, 0, as_stream(stream)>>>(w, x, n_tokens, in, y);
+        check_launch("index_weights");
+        return;
+    }
     gemm_bf16_kernel<<<dim3((out + kGemmN - 1) / kGemmN, (n_tokens + kGemmM - 1) / kGemmM), 128, 0, as_stream(stream)>>>(
         w, x, n_tokens, in, out, y);
     check_launch("gemm_bf16");

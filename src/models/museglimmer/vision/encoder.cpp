@@ -1,6 +1,7 @@
 // src/models/museglimmer/vision/encoder.cpp - see encoder.hpp.
 #include "models/museglimmer/vision/encoder.hpp"
 
+#include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/vision/preprocess.hpp"
@@ -68,8 +69,11 @@ struct ImageEncoder::Impl {
     float inv_freq[24] = {};
 
     basalt::vision::RegionLender lender;
+    std::span<uint8_t> scratch;
     bool lent = false;
+    bool reuse_logged = false;
     uint8_t* base = nullptr;       // the open region
+    uint8_t* owned = nullptr;      // only a separate allocation goes back to the driver
     int region_patches = 0;
     cudaStream_t s = nullptr, cs = nullptr;
     cudaEvent_t ready[2] = {}, freed[2] = {};
@@ -146,7 +150,8 @@ struct ImageEncoder::Impl {
         if (!base) return;
         if (s) cudaStreamSynchronize(s);
         if (cs) cudaStreamSynchronize(cs);
-        cudaFree(base);
+        if (owned) cudaFree(owned);
+        owned = nullptr;
         base = nullptr;
         region_patches = 0;
     }
@@ -154,15 +159,27 @@ struct ImageEncoder::Impl {
         if (base && region_patches >= n) return true;
         drop();
         const uint64_t bytes = carve(nullptr, n).bytes;
-        if (lender.room) {
+        if (bytes <= scratch.size()) {
             lent = true;
-            if (!lender.room(bytes, err)) return false;
-        }
-        if (cudaMalloc((void**) &base, bytes) != cudaSuccess) {
-            cudaGetLastError();
-            base = nullptr;
-            err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
-            return false;
+            base = scratch.data();
+            if (!reuse_logged) {
+                basalt::log::info("basalt museglimmer", "image encoder reuses %llu MiB of %llu MiB of prompt scratch",
+                                  (unsigned long long) (bytes >> 20), (unsigned long long) (scratch.size() >> 20));
+                reuse_logged = true;
+            }
+        } else {
+            scratch = {};   // making room can free the prompt allocation
+            if (lender.room) {
+                lent = true;
+                if (!lender.room(bytes, err)) return false;
+            }
+            if (cudaMalloc((void**) &owned, bytes) != cudaSuccess) {
+                cudaGetLastError();
+                owned = nullptr;
+                err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
+                return false;
+            }
+            base = owned;
         }
         region_patches = n;
         const Region r = carve(base, n);
@@ -176,8 +193,10 @@ ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
 
 const Geometry& ImageEncoder::geometry() const { return impl_->g; }
-void ImageEncoder::set_lender(basalt::vision::RegionLender lender) {
-    if (impl_) impl_->lender = std::move(lender);
+void ImageEncoder::set_lender(basalt::vision::RegionLender lender, std::span<uint8_t> scratch) {
+    if (!impl_) return;
+    impl_->lender = std::move(lender);
+    impl_->scratch = scratch;
 }
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 uint64_t ImageEncoder::region_bytes(int cells) const { return impl_ ? vision::region_bytes(impl_->g, cells) : 0; }
@@ -185,6 +204,7 @@ uint64_t ImageEncoder::region_bytes(int cells) const { return impl_ ? vision::re
 void ImageEncoder::release() {
     if (!impl_) return;
     impl_->drop();
+    impl_->scratch = {};
     if (impl_->lent) {
         impl_->lent = false;
         if (impl_->lender.give_back) impl_->lender.give_back();
@@ -359,7 +379,7 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
     src.px = std::move(img.rgb);
     composite_white(src, alpha);
     const ImagePlan p = plan_image(src.w, src.h, impl_->g.max_image_tokens);
-    const Rgb pic = resize_lanczos(src, p.w(), p.h());
+    const Rgb pic = resize_lanczos(std::move(src), p.w(), p.h());
     if (!run(pic, nullptr, 1, rows, err)) return false;
     w = p.w();
     h = p.h();
@@ -379,14 +399,13 @@ bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int 
         return false;
     }
     const Geometry& g = impl_->g;
-    const ImagePlan p = plan_video(w, h, g);
-    per_group = p.cells();
+    per_group = (w / g.video_cell()) * (h / g.video_cell());
     auto frame = [&](int i) {
         Rgb f;
         f.w = w;
         f.h = h;
         f.px.assign(frames.begin() + (ptrdiff_t) (bytes * i), frames.begin() + (ptrdiff_t) (bytes * (i + 1)));
-        return resize_lanczos(f, p.w(g.video_cell()), p.h(g.video_cell()), Lanczos::Pillow);
+        return f;
     };
     std::vector<float> rows;
     for (int i = 0; i < n; i += 2) {

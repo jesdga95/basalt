@@ -207,14 +207,14 @@ int main(int argc, char** argv) {
         v.expect(same_ws, "the tok kernel's partial sums differ from hc_partial_kernel's");
 
         bool dec_same = true, dec_same_ws = true;
-        for (int Td : {2, 6, 12, 13, 20, 40, 63}) {
+        for (int Td : {2, 3, 4, 5, 6, 7, 8, 12, 13, 20, 40, 63}) {
             std::vector<float> xd(x_h.begin(), x_h.begin() + (size_t) Td * FLAT);
             const auto cd = run_coef(dw, xd, Td, a);
             const auto wd = run_ws(dw, xd, Td, a);
             dec_same = dec_same && !std::memcmp(cd.data(), coef.data(), (size_t) Td * 24 * 4);
             dec_same_ws = dec_same_ws && !std::memcmp(wd.data(), ws_all.data(), (size_t) Td * kPartStride * 4);
         }
-        std::printf("hc_mixes decode widths (T=2,6,12,13,20,40,63) vs T=1: coef %s, partials %s\n",
+        std::printf("hc_mixes decode widths (T=2..8,12,13,20,40,63) vs T=1: coef %s, partials %s\n",
                     dec_same ? "bitwise identical" : "DIFFERS", dec_same_ws ? "bitwise identical" : "DIFFER");
         v.expect(dec_same, "decode hc_mixes coef differs from T=1");
         v.expect(dec_same_ws, "decode hc_mixes partials differ from T=1");
@@ -269,7 +269,7 @@ int main(int argc, char** argv) {
     }
 
     // ---- microbench (68 crosses the width where the token-blocked partials start, 64)
-    for (int T : {1, 4, 6, 20, 40, 48, 68, 71}) {
+    for (int T : {1, 4, 6, 8, 20, 40, 48, 68, 71}) {
         std::vector<float> xs(x_h.begin(), x_h.begin() + (size_t) T * FLAT), fs(f_h.begin(), f_h.begin() + (size_t) T * D);
         Dev<float> dx(xs), df(fs), ws(hc_mixes_workspace_floats(T)), dc((size_t) T * 24), o1((size_t) T * D), o2((size_t) T * FLAT);
         char name[64];

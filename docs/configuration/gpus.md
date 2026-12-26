@@ -77,7 +77,7 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
 | `weights` | Dense weights and the copies the start makes of them: int8 and FP8 forms, the head, the drafter, the decode windows' copies. |
 | `kv.bytes`, `kv.per_token`, `kv.full` | The KV and recurrent state the start backs, what one more position adds, and the whole context's. A KV pool backs nothing at start and grows as a conversation does; an elastic KV backs its first cells and takes the rest from the expert cache's last slots. With `--kv-pool full` or a count of tokens (and `--max-running` slots) the start holds the floor up front, so `kv.bytes` is that floor on each card, laid out as the start lays it out: `full` is every slot at the whole context (`kv.full` for one slot), a count is whole conversations of the context and the rest in one. The experts, the verdict and `largest_context` are counted after it, and a floor the card cannot hold is verdict `no` with the start's own refusal and the count of tokens that does fit. |
-| `workspace` | The prompt and decode-window buffers held beside the caches. |
+| `workspace` | The prompt and decode-window buffers held beside the caches. With Muse Glimmer and `--kv-resident host`, each of the two alternating decode buffers on a single GPU holds one window per slot. If they do not fit, one buffer holds one window and excess segments read host memory directly. |
 | `runtime` | What the start allocates after it sizes the expert cache: graphs, the CUDA runtime's own memory, the mapping of page-locked RAM, what the first requests add. |
 | `vision` | The image encoder on the card. |
 | `experts.count`, `experts.full`, `experts.share` | Routed experts on the card at start, once the whole context is in use, and the share of all of them. |
@@ -93,7 +93,13 @@ The dry run covers:
 
 - Qwen4 and Flash-Next (`qwen4exp`): one card; peer with any number of peers, the experts the main card's cache leaves out and copies
   of its coldest dealt over the peers by their free memory, as the start deals them; split over any number of cards, at the cut the
-  start picks, each card's layers, weights, KV and expert cache of its own layers.
+  start picks, each card's layers, weights, KV and expert cache of its own layers. On one card or in peer mode, the plan
+  sizes the main card's expert cache in profile order, using each expert's padded size from `experts.layout`.
+  With `--expert-cache N`, the plan stops at N or the end of the ranking, whichever comes first. If those
+  experts exceed the estimated room, the verdict is `no`. The plan sizes peer slots in the order the peers load them,
+  starting with the ranked experts left off the main card, then any copies from its coldest slots.
+  The full-context check counts the packed experts that fit beside the KV cache, even when fewer
+  slots of the largest size would fit.
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
 - Gemma 4: one card.
@@ -147,7 +153,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a share of every layer each; an sm_86 peer with `-DPEER_AMPERE=ON` | refused | 2 cards |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
 
-A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
+A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: GLM-5.3-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
 
 ## Request pooling
@@ -203,8 +209,8 @@ main card that holds every expert a peer holds copies only.
   expert sits does not change them. Flash-Next and Inkling deal the experts one by one, hottest first; DeepSeek, Hy4-flash, ERNIE-5.5 and
   GLM-5.3-Flash give each peer a contiguous block of layers, sized to its room - for one GLM peer that is the whole model, holding as
   many experts of every layer as its VRAM pays for (`expert homes of 288 per layer: main card 0, second card 49, RAM 239`).
-- **Prompt rows.** A peer also computes its experts' share of each prompt chunk: any chunk on a peer as fast as the main card,
-  chunks up to 2,559 rows on a slower one (a slower card costs a longer chunk more than the experts it saves the main card's link).
+- **Prompt rows.** A peer also computes its experts' share of each prompt chunk: Flash-Next balances each routed-only layer
+  (below `kStreamAllMinPeer`) between the peer and main card from hardware throughput rates and host links (driver-only under `--reproducible`).
   A model whose session reads no prompt stages has no share to take, and its peer computes expert rows only - GLM-5.3-Flash is that
   model, and it asks for no prompt-staging buffers at all. Inkling prices each layer's take with the shared `peer_take` price. At
   load, an estimated row distribution decides which layers the peer prefill arena holds host copies of (filled at load); at prompt
@@ -226,7 +232,6 @@ main card that holds every expert a peer holds copies only.
     chunk short enough to be read routed-only on a slower peer, and a prompt that arrives while other slots decode stay on the main
     card.
   - A peer's weights, prompt state and buffers go into its tier's last slots for the read, so outside a prompt decode does not change.
-  - A loaded control vector is copied to every stage card.
 - **Per-operation splits (Flash-Next).** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
   head ([the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)). The head share prices its two crossings
   at the peer card measured host link rate and the solo window width, so a peer on a narrow link takes no head share.
@@ -306,20 +311,23 @@ expert's rows on each, summed across the cards after each half layer. Every expe
   the other's memory; without it (most consumer boards) they go through pinned host memory. The start line says which
   (`link over P2P` or `link over host memory`). `--diag-tensor-link host|p2p` picks one. In every mode the start copies test
   data over each pair's direct link first; a pair that returns wrong data is named in a warning and uses host memory.
-- **Room:** the first card must hold its half of every expert. When it cannot, the start is refused with the count it fits and
-  the settings to lower (`vram-reserve-mib`, `max-context`, `max-running`).
+- **Room:** both cards must hold their half of every expert. With several slots the start estimates both cards before
+  it reads the weights, takes the largest count estimated to fit and says which card was short. Reserving the memory can
+  lower that count again. One slot is tried as it is: when its experts do not fit, the start is refused. Lower
+  `vram-reserve-mib` or `max-context` then. The prompt buffers are sized after the load from the memory left, so a start whose halves all fit can still
+  stop there; a shorter `max-context` leaves them more room.
 - **Drafting:** DFlash 2 and `--drafter mtp` draft on the first card, whole, from the first card's rows; greedy output is the
   same with drafting on or off. `--drafter dmtp` is refused.
-- **Prompts:** each card reads every prompt token through its half of the weights. After each half layer each card sends
-  the other the FP32 half of its partial the other sums and gets back the BF16 sums of that half, in row slices that
-  overlap the next work: three bytes an element each way. The copy engines move both on either link, so the link
+- **Prompts:** each card reads every prompt token through its half of the weights. After each half layer each card packs
+  its partial's rows (12-bit codes, a BF16 scale per 32 values), sends them to the other and sums both, in row slices that
+  overlap the next work: 25/16 bytes an element each way. The copy engines move them on either link, so the link
   does not hold the cards' SMs.
 - **A failed sum:** a sum that waits more than 1 s for the other card fails its window or prompt read (its requests
   get an error), and the link is reset before the next one. The engine ends only when a card does not finish its work
   within 5 s of the failure or reports a CUDA error.
 - **Rounding:** each card's half of a product stays FP32 until the sum, which adds card 0's partial first and rounds to
   BF16 once, as one card rounds the whole product. The output is not bitwise one card's: the partials split each
-  product's sum in a different order ([precision](../precision/qwen4-35b-a3b.md#tensor-mode)).
+  product's sum in a different order ([precision](../precision/qwen4-35b-a3b-tensor.md)).
 
 Mistral 5 Nano with `--gpu 0,1 --gpu-mode tensor` splits every layer the same way (half the heads and rows on each card,
 the head in 128-row stripes), but each routed expert lives whole on one card or the other, with every expert in pinned RAM
@@ -350,13 +358,13 @@ What such a peer does:
 - It holds experts and computes their rows with the standard-CUDA kernels (Q8_1/Q2_0, NVFP4 and the GGUF i-quant rows, dp4a
   arithmetic), in a decode window and in a prompt's expert blocks alike. Its rows reach the main card over the host: no
   consumer card can read another card's memory, and the tier scatters them into the pinned block the main card already
-  reads. A model that stages its prompts lets the peer read its experts' share of a prompt chunk too, under the
-  slower-card rule (chunks up to 2,559 rows); a model that states no prompt chunk gives its peer no staging buffers.
+  reads. A model that stages its prompts lets the peer read a share of its experts' rows in each routed-only prompt chunk; a model
+  that states no prompt chunk gives its peer no staging buffers.
 - It does not run the main card's work: the dense weights, the KV cache, the drafter, TMA and the FP4 tensor-core expert kernels stay
   on the Blackwell card. Flash-Next's and Hy4-flash's NVFP4 experts run on the peer through the integer NVFP4 rows (the per-16-scale
   dot of `mmq_nvfp4`); another model's NVFP4 experts are main-card only. From 1,024 rows Flash-Next's main card reads its NVFP4
-  experts on the FP4 tensor cores, so beside it the peer's share binds a chunk sooner: Flash-Next's peer takes NVFP4 chunks up to
-  767 rows (RTX 5090 with an RTX 4080 peer: x1.36 at 512 rows; with 2,559 rows the share was x0.85 at 1,000 rows and x0.69 at 2,048).
+  experts on the FP4 tensor cores, so Flash-Next's per-layer balancer automatically keeps light-row experts on the peer while
+  spilling heavy-row experts to the main card instead of dropping the peer at a fixed token cutoff.
 - Flash-Next's two-stage verify head gives the peer its share of the vocabulary (`q80p_vhead`), as on an sm_120 peer.
 - Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_89 or sm_86 peer (DeepSeek and Hy4-flash stage their prompt-share
   activation there too); the 27B and Inkling refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).

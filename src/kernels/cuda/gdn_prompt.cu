@@ -37,14 +37,13 @@ struct alignas(256) QkChunk {
 };
 // With G_i = sum_{t<=i} g_t and L_ij = beta_i exp(G_i - G_j) k_i.k_j (j < i):
 // solve = (I + L)^-1 diag(beta), mqk_ij = exp(G_i - G_j) q_i.k_j (j <= i).
-struct alignas(256) Control {
+struct alignas(128) Control {
     float solve[CK * CK];
     float mqk[CK * CK];
     float prefix[CK];   // exp(G_i)
     float suffix[CK];   // exp(G_last - G_i)
-    uint32_t pad[32];
 };
-static_assert(sizeof(QkChunk) == 8192 && sizeof(Control) == 2304, "packet sizes");
+static_assert(sizeof(QkChunk) == 8192 && sizeof(Control) == 2176, "packet sizes");
 
 __host__ __device__ constexpr int vector_index(int row, int col) { return row * S + (col ^ (row * 8)); }
 // a 16 x 16 matrix in TF32 MMA A-fragment order: lane (row % 8, col % 8 / 2) holds, per 8 columns, (row, even col),
@@ -122,13 +121,14 @@ template <class In, int HK, int HV>
 __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __restrict__ hist, const In* __restrict__ qkv,
                                                              const float* __restrict__ conv_w,
                                                              const float* __restrict__ gate,
-                                                             const float* __restrict__ beta, float eps, int T,
+                                                             const float* __restrict__ beta, float eps, int t0, int slice_T,
                                                              QkChunk* __restrict__ qk_out, Control* __restrict__ ctl_out) {
     constexpr int C = conv_channels<HK, HV>(), G = HV / HK;
+    static_assert(CK * G <= 64, "gdn_prepare_kernel warp phases assume at most 64 decay lanes");
     __shared__ PrepareShared<G> sm;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int qh = blockIdx.x % HK, chunk = blockIdx.x / HK;
-    const int start = chunk * CK, length = min(CK, T - start);
+    const int start = t0 + chunk * CK, length = min(CK, t0 + slice_T - start);
     // the conv: thread = channel (q for warps 0 .. 3, k for 4 .. 7), sliding down the chunk's rows
     const int col = tid & (S - 1), ch = (tid < S ? 0 : HK * S) + qh * S + col;
     const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
@@ -161,29 +161,12 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
             dst[vector_index(r, col)] = __float2bfloat16_rn(v[r] * inv);
         }
     }
-    if (tid < 32)
-#pragma unroll
-        for (int j = 0; j < G; ++j) sm.control[j].pad[tid] = 0;
-    // the decays of value head qh + 16 j, lanes 16 j .. 16 j + 15
-    if (tid < CK * G) {
-        const int j = tid / CK, i = tid % CK, head = qh + j * HK;
-        const int live = min(32, CK * G - 32 * warp);
-        const unsigned mask = live == 32 ? 0xffffffffu : (1u << live) - 1u;
-        const int64_t off = (int64_t) (start + i) * HV + head;
-        float g = i < length ? gate[off] : 0.0f;
-        sm.beta[j][i] = i < length ? beta[off] : 0.0f;
-#pragma unroll
-        for (int o = 1; o < CK; o <<= 1) {
-            const float prev = __shfl_up_sync(mask, g, o, CK);
-            if (i >= o) g += prev;
-        }
-        sm.prefix[j][i] = g;
-        sm.control[j].prefix[i] = ex2(g * kLog2E);
-        const float last = __shfl_sync(mask, g, CK - 1, CK);
-        sm.control[j].suffix[i] = ex2((last - g) * kLog2E);
-    }
     __syncthreads();
-    // K K^T (warp 0) and Q K^T (warp 1) from the BF16 q/k the recurrence reads
+    // Run three independent phases concurrently after sm.qk is ready:
+    //   warps 0..1: K K^T and Q K^T into sm.gram
+    //   warps 2..3 (first CK*G lanes): gate/beta loads and cumulative decays
+    //   warps 4..7: stream sm.qk to qk_out
+    const int chunks = (slice_T + CK - 1) / CK;
     if (tid < 64) {
         const __nv_bfloat16* a = tid < 32 ? sm.qk.k : sm.qk.q;
         float acc[2][4] = {};
@@ -206,6 +189,28 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
                 const int r = lane / 4 + (i / 2) * 8, c = n * 8 + (lane & 3) * 2 + (i & 1);
                 sm.gram[warp][r * CK + c] = acc[n][i];
             }
+    } else if (tid < 64 + CK * G) {
+        const int dtid = tid - 64, dwarp = dtid >> 5;
+        const int j = dtid / CK, i = dtid % CK, head = qh + j * HK;
+        const int live = min(32, CK * G - 32 * dwarp);
+        const unsigned mask = live == 32 ? 0xffffffffu : (1u << live) - 1u;
+        const int64_t off = (int64_t) (start + i) * HV + head;
+        float g = i < length ? gate[off] : 0.0f;
+        sm.beta[j][i] = i < length ? beta[off] : 0.0f;
+#pragma unroll
+        for (int o = 1; o < CK; o <<= 1) {
+            const float prev = __shfl_up_sync(mask, g, o, CK);
+            if (i >= o) g += prev;
+        }
+        sm.prefix[j][i] = g;
+        sm.control[j].prefix[i] = ex2(g * kLog2E);
+        const float last = __shfl_sync(mask, g, CK - 1, CK);
+        sm.control[j].suffix[i] = ex2((last - g) * kLog2E);
+    } else if (tid >= 128) {
+        uint4* qd = reinterpret_cast<uint4*>(qk_out + (int64_t) qh * chunks + chunk);
+        const uint4* qs4 = reinterpret_cast<const uint4*>(&sm.qk);
+#pragma unroll
+        for (int i = tid - 128; i < (int) (sizeof(QkChunk) / 16); i += 128) qd[i] = qs4[i];
     }
     __syncthreads();
     for (int e = tid; e < G * CK * CK; e += NTH) {
@@ -217,8 +222,11 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
         sm.control[j].mqk[fragment_index(r, c)] = r >= c ? sm.gram[1][r * CK + c] * decay : 0.0f;
     }
     __syncthreads();
-    // Each column of (I + L)^-1 depends only on its own earlier rows. Keep them in the lane
-    // and scale only the copy written to the recurrence's fragment layout.
+    // Each column of (I + L)^-1 depends only on its own earlier rows; warps 2..7 stream the already-finished
+    // mqk/prefix/suffix tail of Control while warps 0..1 run the triangular solve.
+    constexpr int CW = (int) (sizeof(Control) / 16);
+    constexpr int SW = (int) (sizeof(sm.control[0].solve) / 16);
+    constexpr int TW = CW - SW;
     if (tid < G * CK) {
         const int head = tid / CK, c = tid % CK;
         const float* lower = sm.lower[head];
@@ -232,19 +240,19 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
             column[r] = v;
             sm.control[head].solve[fragment_index(r, c)] = v * scale;
         }
+    } else if (tid >= 64) {
+        for (int e = tid - 64; e < G * TW; e += NTH - 64) {
+            const int j = e / TW, w = SW + (e % TW);
+            reinterpret_cast<uint4*>(ctl_out + (int64_t) (qh + j * HK) * chunks + chunk)[w] =
+                reinterpret_cast<const uint4*>(&sm.control[j])[w];
+        }
     }
     __syncthreads();
-    const int chunks = (T + CK - 1) / CK;
-    constexpr int CW = (int) (sizeof(Control) / 16);
-    for (int e = tid; e < G * CW; e += NTH) {
-        const int j = e / CW;
-        reinterpret_cast<uint4*>(ctl_out + (int64_t) (qh + j * HK) * chunks + chunk)[e % CW] =
-            reinterpret_cast<const uint4*>(&sm.control[j])[e % CW];
+    for (int e = tid; e < G * SW; e += NTH) {
+        const int j = e / SW, w = e % SW;
+        reinterpret_cast<uint4*>(ctl_out + (int64_t) (qh + j * HK) * chunks + chunk)[w] =
+            reinterpret_cast<const uint4*>(&sm.control[j])[w];
     }
-    uint4* qd = reinterpret_cast<uint4*>(qk_out + (int64_t) qh * chunks + chunk);
-    const uint4* qs4 = reinterpret_cast<const uint4*>(&sm.qk);
-#pragma unroll
-    for (int i = tid; i < (int) (sizeof(QkChunk) / 16); i += NTH) qd[i] = qs4[i];
 }
 
 // ---------------------------------------------------------------- the recurrence
@@ -338,12 +346,14 @@ __device__ __forceinline__ void matrix_x(float (&acc)[4], const float* m, const 
 // The producer only copies: the q/k and control packets and the stripe's raw value rows (zero past T).
 template <class In, int HK, int HV, int DV>
 __device__ __forceinline__ void produce(ChunkShared<In, DV>& sm, const In* __restrict__ qkv, const QkChunk* __restrict__ qk,
-                                        const Control* __restrict__ ctl, int head, int vstart, int chunks, int T, int lane) {
+                                        const Control* __restrict__ ctl, int head, int vstart, int chunks, int t0, int slice_T,
+                                        int lane) {
     constexpr int C = conv_channels<HK, HV>();
     constexpr int PER_ROW = DV * (int) sizeof(In) / 16, EL = 16 / (int) sizeof(In);   // 16-byte pieces a row, values a piece
     const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
     const Control* csrc = ctl + (int64_t) head * chunks;
     const In* vsrc = qkv + 2 * HK * S + head * S + vstart;
+    const int t_end = t0 + slice_T;
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int slot = chunk % ST;
         if (chunk >= ST) mbar_wait(&sm.empty[slot], ((chunk / ST) - 1) & 1);
@@ -358,8 +368,8 @@ __device__ __forceinline__ void produce(ChunkShared<In, DV>& sm, const In* __res
         for (int i = lane; i < (int) (sizeof(ControlTile) / 16); i += 32) cp16(cd + i, cs + i, 16);
 #pragma unroll
         for (int i = lane; i < CK * PER_ROW; i += 32) {
-            const int row = i / PER_ROW, col = (i % PER_ROW) * EL, t = chunk * CK + row;
-            cp16(st.value + value_index<DV>(row, col), vsrc + (int64_t) (t < T ? t : 0) * C + col, t < T ? 16 : 0);
+            const int row = i / PER_ROW, col = (i % PER_ROW) * EL, t = t0 + chunk * CK + row;
+            cp16(st.value + value_index<DV>(row, col), vsrc + (int64_t) (t < t_end ? t : 0) * C + col, t < t_end ? 16 : 0);
         }
         mbar_arrive_cp_async(&sm.full[slot]);
     }
@@ -373,8 +383,10 @@ __device__ __forceinline__ float2 ld2(const __nv_bfloat16* p) { return __bfloat1
 // their row g + 8), or the history before the first.
 template <class In, int HK, int HV, int DV>
 __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restrict__ state, const float* __restrict__ hist,
-                                        const float* __restrict__ conv_w, __nv_bfloat16* __restrict__ y, int head, int vstart,
-                                        int chunks, int T, int warp, int lane) {
+                                        const In* __restrict__ qkv, const float* __restrict__ conv_w,
+                                        __nv_bfloat16* __restrict__ y, int head, int vstart, int chunks, int t0,
+                                        int slice_T, int warp, int lane) {
+    constexpr int C = conv_channels<HK, HV>();
     constexpr int MT = S / 16;   // key tiles
     const int g = lane / 4, t = lane & 3;
     const size_t rs = (size_t) HV * S;   // state row stride: state[key][value head][value]
@@ -392,7 +404,11 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
     float w0[4], w1[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) { w0[i] = conv_w[ch * 4 + i]; w1[i] = conv_w[(ch + 1) * 4 + i]; }
-    float2 last = g >= 5 ? make_float2(hist[ch * 3 + g - 5], hist[(ch + 1) * 3 + g - 5]) : make_float2(0.0f, 0.0f);
+    float2 last = make_float2(0.0f, 0.0f);
+    if (g >= 5) {
+        if (t0 > 0) last = ld2(qkv + (int64_t) (t0 + g - 8) * C + ch);
+        else last = make_float2(hist[ch * 3 + g - 5], hist[(ch + 1) * 3 + g - 5]);
+    }
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int slot = chunk % ST;
         float2 prev[3];
@@ -423,7 +439,7 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
             x[4 + i] = ld2(sg.value + value_index<DV>(g + 5 + i, col));
         }
         last = x[7];
-        const bool live0 = chunk * CK + g < T, live1 = chunk * CK + g + 8 < T;
+        const bool live0 = chunk * CK + g < slice_T, live1 = chunk * CK + g + 8 < slice_T;
         const float v00 = live0 ? conv_silu<In>(x[0].x, x[1].x, x[2].x, x[3].x, w0) : 0.0f;
         const float v01 = live0 ? conv_silu<In>(x[0].y, x[1].y, x[2].y, x[3].y, w1) : 0.0f;
         const float v10 = live1 ? conv_silu<In>(x[4].x, x[5].x, x[6].x, x[7].x, w0) : 0.0f;
@@ -439,10 +455,10 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
         hist_acc[2] *= p.prefix[g + 8]; hist_acc[3] *= p.prefix[g + 8];
         matrix_x(hist_acc, p.mqk, d, lane);
         {
-            const int t0 = chunk * CK + g;
-            __nv_bfloat16* o = y + ((int64_t) t0 * HV + head) * S + vstart + col;
-            if (t0 < T) *reinterpret_cast<__nv_bfloat162*>(o) = __floats2bfloat162_rn(hist_acc[0] * scale, hist_acc[1] * scale);
-            if (t0 + 8 < T)
+            const int t_rel = chunk * CK + g;
+            __nv_bfloat16* o = y + ((int64_t) t_rel * HV + head) * S + vstart + col;
+            if (live0) *reinterpret_cast<__nv_bfloat162*>(o) = __floats2bfloat162_rn(hist_acc[0] * scale, hist_acc[1] * scale);
+            if (live1)
                 *reinterpret_cast<__nv_bfloat162*>(o + (int64_t) 8 * HV * S) = __floats2bfloat162_rn(hist_acc[2] * scale, hist_acc[3] * scale);
         }
         // S = decay S + K^T diag(suffix) Delta; the state stays FP32, Delta goes to BF16 for this product only
@@ -473,13 +489,13 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
                                                                      const float* __restrict__ conv_w,
                                                                      const QkChunk* __restrict__ qk,
                                                                      const Control* __restrict__ ctl,
-                                                                     __nv_bfloat16* __restrict__ y, int T) {
+                                                                     __nv_bfloat16* __restrict__ y, int t0, int slice_T) {
     constexpr int NC = DV / 8;   // consumer warps
     extern __shared__ __align__(16) unsigned char backing[];
     auto& sm = *reinterpret_cast<ChunkShared<In, DV>*>(backing);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int head = blockIdx.x / (S / DV), vstart = (blockIdx.x % (S / DV)) * DV;
-    const int chunks = (T + CK - 1) / CK;
+    const int chunks = (slice_T + CK - 1) / CK;
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int i = 0; i < ST; ++i) {
@@ -489,8 +505,8 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
-    if (warp == NC) produce<In, HK, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);
-    else consume<In, HK, HV, DV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
+    if (warp == NC) produce<In, HK, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, t0, slice_T, lane);
+    else consume<In, HK, HV, DV>(sm, state, hist, qkv, conv_w, y, head, vstart, chunks, t0, slice_T, warp, lane);
 }
 
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
@@ -671,8 +687,8 @@ int pick_stripe(int v_heads, int sms, bool bf16) {
 
 // the shared-memory opt-in is per device (a layer split runs this on several, from different threads)
 template <class In, int HK, int HV, int DV> void launch_chunk(float* state, const float* hist, const In* qkv, const float* conv_w,
-                                                              const QkChunk* qk, const Control* ctl, __nv_bfloat16* y, int T, int dev,
-                                                              cudaStream_t s) {
+                                                              const QkChunk* qk, const Control* ctl, __nv_bfloat16* y, int t0,
+                                                              int slice_T, int dev, cudaStream_t s) {
     static std::atomic<bool> attr[64];
     if (!attr[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(gdn_chunk_kernel<In, HK, HV, DV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -682,14 +698,15 @@ template <class In, int HK, int HV, int DV> void launch_chunk(float* state, cons
         }
         attr[dev].store(true, std::memory_order_release);
     }
-    gdn_chunk_kernel<In, HK, HV, DV><<<HV * (S / DV), (DV / 8 + 1) * 32, sizeof(ChunkShared<In, DV>), s>>>(state, hist, qkv, conv_w,
-                                                                                                    qk, ctl, y, T);
+    gdn_chunk_kernel<In, HK, HV, DV><<<HV * (S / DV), (DV / 8 + 1) * 32, sizeof(ChunkShared<In, DV>), s>>>(
+        state, hist, qkv, conv_w, qk, ctl, y, t0, slice_T);
 }
 
 }  // namespace
 
 bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps) {
-    return state == S && ((k_heads == 16 && (v_heads == 48 || v_heads == 32)) || (k_heads == 8 && v_heads == 16)) && conv_taps == 4;
+    return state == S && ((k_heads == 16 && (v_heads == 48 || v_heads == 32 || v_heads == 64)) || (k_heads == 8 && v_heads == 16)) &&
+           conv_taps == 4;
 }
 
 template <int HV> void gates_impl(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
@@ -699,11 +716,15 @@ template <int HV> void gates_impl(const float* ab, const float* dt, const float*
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream, int v_heads) {
     if (v_heads == 16) gates_impl<16>(ab, dt, ssm_a, gate, beta, T, stream);
     else if (v_heads == 32) gates_impl<32>(ab, dt, ssm_a, gate, beta, T, stream);
+    else if (v_heads == 64) gates_impl<64>(ab, dt, ssm_a, gate, beta, T, stream);
     else gates_impl<48>(ab, dt, ssm_a, gate, beta, T, stream);
 }
 
+constexpr int64_t kMaxSliceChunks = 128;
+
 uint64_t gdn_work_bytes(int64_t T, int v_heads) {
-    const int64_t chunks = (T + CK - 1) / CK;
+    int64_t chunks = (T + CK - 1) / CK;
+    if (chunks > kMaxSliceChunks) chunks = kMaxSliceChunks;
     const uint64_t kh = (v_heads == 16) ? 8u : 16u;
     return (uint64_t) chunks * (kh * sizeof(QkChunk) + (uint64_t) v_heads * sizeof(Control));
 }
@@ -719,31 +740,84 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
                      uint16_t* yn16 = nullptr, float* rowmax = nullptr, int8_t* yq = nullptr, float* yq_scale = nullptr) {
     if (T > 0) {
         constexpr int C = conv_channels<HK, HV>();
+        constexpr unsigned NT = kNormWarps * 32;
         const cudaStream_t s = (cudaStream_t) stream;
-        const int chunks = (int) ((T + CK - 1) / CK);
-        QkChunk* qk = static_cast<QkChunk*>(work);
-        Control* ctl = reinterpret_cast<Control*>(qk + (int64_t) HK * chunks);
-        gdn_prepare_kernel<In, HK, HV><<<(unsigned) (HK * chunks), NTH, 0, s>>>(history, qkv, conv_w, gate, beta, eps, (int) T,
-                                                                                qk, ctl);
         static std::atomic<int> sms[64];
+        static std::atomic<int> l2_bytes[64];
         int dev = 0;
         cudaGetDevice(&dev);
         if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "gdn_recurrence: device %d out of range", dev); std::abort(); }
         int n = sms[dev].load(std::memory_order_relaxed);
+        int l2 = l2_bytes[dev].load(std::memory_order_relaxed);
         if (!n) {
             cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
             sms[dev].store(n, std::memory_order_relaxed);
+            l2_bytes[dev].store(l2, std::memory_order_relaxed);
         }
-        switch (pick_stripe(HV, n, sizeof(In) == 2)) {
-        case 8: launch_chunk<In, HK, HV, 8>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;
-        case 16: launch_chunk<In, HK, HV, 16>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;
-        case 32: launch_chunk<In, HK, HV, 32>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;
-        default: launch_chunk<In, HK, HV, 64>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;
+        // Slice T into L2-sized super-chunks (multiple of CK) so qk, ctl, and y stay resident in L2 between
+        // prepare -> chunk -> out_norm instead of round-tripping through DRAM.  Snap down to a full wave of
+        // gdn_prepare_kernel (4 blocks/SM) when within range so no partial tail wave stalls prepare.
+        const int64_t bytes_per_chunk =
+            (int64_t) HK * sizeof(QkChunk) + (int64_t) HV * sizeof(Control) + (int64_t) CK * HV * S * sizeof(__nv_bfloat16);
+        int64_t slice_chunks = l2 > 0 ? ((int64_t) l2 * 3 / 10) / bytes_per_chunk : 24;
+        const int64_t prep_wave = (int64_t) 4 * n / HK;
+        if (prep_wave > 0 && slice_chunks >= prep_wave)
+            slice_chunks = (slice_chunks / prep_wave) * prep_wave;
+        if (slice_chunks < 8) slice_chunks = 8;
+        if (slice_chunks > kMaxSliceChunks) slice_chunks = kMaxSliceChunks;
+        const int64_t slice_step = slice_chunks * CK;
+        const int stripe = pick_stripe(HV, n, sizeof(In) == 2);
+        const bool tp_norm = yq && g_amax_hook != nullptr;
+        // On the BF16 entry point without a TP hook, callers consume only the closing norm output (y8/yq/yn16/yh), not
+        // raw y; reusing y[0..slice_T) across slices keeps the intermediate y tile in L2 and avoids DRAM writebacks.
+        const bool reuse_y = std::is_same_v<In, __nv_bfloat16> && !tp_norm && (yq || y8 || yn16 || y16);
+        for (int64_t t0 = 0; t0 < T;) {
+            int64_t slice_T_64 = T - t0 < slice_step ? T - t0 : slice_step;
+            const int64_t rem = T - (t0 + slice_T_64);
+            if (rem > 0 && rem <= slice_step / 4 && (slice_T_64 + rem + CK - 1) / CK <= kMaxSliceChunks)
+                slice_T_64 += rem;
+            const int slice_T = (int) slice_T_64;
+            const int chunks = (slice_T + CK - 1) / CK;
+            const int64_t tok_off = t0 * HV * S;
+            __nv_bfloat16* y_slice = reuse_y ? y : y + tok_off;
+            QkChunk* qk = static_cast<QkChunk*>(work);
+            Control* ctl = reinterpret_cast<Control*>(qk + (int64_t) HK * chunks);
+            gdn_prepare_kernel<In, HK, HV><<<(unsigned) (HK * chunks), NTH, 0, s>>>(
+                history, qkv, conv_w, gate, beta, eps, (int) t0, slice_T, qk, ctl);
+            switch (stripe) {
+            case 8: launch_chunk<In, HK, HV, 8>(state, history, qkv, conv_w, qk, ctl, y_slice, (int) t0, slice_T, dev, s); break;
+            case 16: launch_chunk<In, HK, HV, 16>(state, history, qkv, conv_w, qk, ctl, y_slice, (int) t0, slice_T, dev, s); break;
+            case 32: launch_chunk<In, HK, HV, 32>(state, history, qkv, conv_w, qk, ctl, y_slice, (int) t0, slice_T, dev, s); break;
+            default: launch_chunk<In, HK, HV, 64>(state, history, qkv, conv_w, qk, ctl, y_slice, (int) t0, slice_T, dev, s); break;
+            }
+            if (!tp_norm) {
+                if (yq)
+                    gdn_out_norm_token_kernel<In, NormOut::I8, HV><<<(unsigned) slice_T, NT, 0, s>>>(
+                        z + tok_off, gamma, eps, y_slice, reinterpret_cast<uint8_t*>(yq + tok_off), yq_scale + t0,
+                        nullptr, nullptr, nullptr, nullptr, act);
+                else if (y8)
+                    gdn_out_norm_token_kernel<In, NormOut::E4M3, HV><<<(unsigned) slice_T, NT, 0, s>>>(
+                        z + tok_off, gamma, eps, y_slice, y8 + tok_off, y8_scale + t0, nullptr, nullptr, nullptr,
+                        nullptr, act);
+                else if (yn16)
+                    gdn_out_norm_token_kernel<In, NormOut::Bf16, HV><<<(unsigned) slice_T, NT, 0, s>>>(
+                        z + tok_off, gamma, eps, y_slice, nullptr, nullptr,
+                        reinterpret_cast<__nv_bfloat16*>(yn16 + tok_off), rowmax ? rowmax + t0 : nullptr, nullptr,
+                        nullptr, act);
+                else if (y16 || yn)
+                    gdn_out_norm_token_kernel<In, NormOut::Half, HV><<<(unsigned) slice_T, NT, 0, s>>>(
+                        z + tok_off, gamma, eps, y_slice, nullptr, nullptr, nullptr, nullptr,
+                        y16 ? y16 + tok_off : nullptr, yn ? yn + tok_off : nullptr, act);
+                if (yq && y16)   // the plane's rows in FP16 too, before the next slice reuses y
+                    gdn_out_norm_token_kernel<In, NormOut::Half, HV><<<(unsigned) slice_T, NT, 0, s>>>(
+                        z + tok_off, gamma, eps, y_slice, nullptr, nullptr, nullptr, nullptr, y16 + tok_off, nullptr, act);
+            }
+            t0 += slice_T;
         }
-        // the history after the chunk, once both kernels have read the one before it
+        // the history after the chunk, once all slices have read the one before it
         gdn_conv_hist_kernel<In, HK, HV><<<C / 128, 128, 0, s>>>(history, qkv, T);
-        constexpr unsigned NT = kNormWarps * 32;
-        if (yq && g_amax_hook != nullptr) {
+        if (tp_norm) {
             const GdnRowAmaxHook& h = *g_amax_hook;
             cudaMemsetAsync(h.buf, 0, (size_t) 2 * T * sizeof(float), s);
             gdn_out_norm_token_kernel<In, NormOut::I8, HV><<<(unsigned) T, NT, 0, s>>>(
@@ -753,18 +827,7 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
             gdn_out_norm_token_kernel<In, NormOut::I8, HV><<<(unsigned) T, NT, 0, s>>>(
                 z, gamma, eps, y, reinterpret_cast<uint8_t*>(yq), yq_scale, nullptr, nullptr, nullptr, nullptr, act,
                 nullptr, h.buf);
-        } else if (yq)
-            gdn_out_norm_token_kernel<In, NormOut::I8, HV><<<(unsigned) T, NT, 0, s>>>(
-                z, gamma, eps, y, reinterpret_cast<uint8_t*>(yq), yq_scale, nullptr, nullptr, nullptr, nullptr, act);
-        else if (y8)
-            gdn_out_norm_token_kernel<In, NormOut::E4M3, HV><<<(unsigned) T, NT, 0, s>>>(z, gamma, eps, y, y8, y8_scale, nullptr,
-                                                                                    nullptr, nullptr, nullptr, act);
-        else if (yn16)
-            gdn_out_norm_token_kernel<In, NormOut::Bf16, HV><<<(unsigned) T, NT, 0, s>>>(
-                z, gamma, eps, y, nullptr, nullptr, reinterpret_cast<__nv_bfloat16*>(yn16), rowmax, nullptr, nullptr, act);
-        else if (y16 || yn)
-            gdn_out_norm_token_kernel<In, NormOut::Half, HV><<<(unsigned) T, NT, 0, s>>>(z, gamma, eps, y, nullptr, nullptr,
-                                                                                    nullptr, nullptr, y16, yn, act);
+        }
     }
     check("gdn_recurrence");
 }
@@ -781,6 +844,9 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
     else if (v_heads == 32)
         recurrence_impl<float, 16, 32>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8,
                                        y8_scale, nullptr, nullptr, yq, yq_scale);
+    else if (v_heads == 64)
+        recurrence_impl<float, 16, 64>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8,
+                                       y8_scale, nullptr, nullptr, yq, yq_scale);
     else
         recurrence_impl<float, 16, 48>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8,
                                        y8_scale, nullptr, nullptr, yq, yq_scale);
@@ -796,6 +862,9 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
                                               nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
     else if (v_heads == 32)
         recurrence_impl<__nv_bfloat16, 16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
+                                               nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+    else if (v_heads == 64)
+        recurrence_impl<__nv_bfloat16, 16, 64>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
                                                nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
     else
         recurrence_impl<__nv_bfloat16, 16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,

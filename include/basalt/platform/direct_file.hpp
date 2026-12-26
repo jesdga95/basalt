@@ -86,6 +86,7 @@ public:
 
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits
     /// forever; 0 polls. A `wake()` shows up as one completion with tag `WAKE_TAG`.
+    /// Any thread may call it, whatever the threads that waited before do now. Calls that overlap share the completions.
     int wait(Completion* out, int max, int timeout_ms);
 
     /// Make a thread blocked in `wait` return (thread-safe). Hands it newly queued work.

@@ -50,6 +50,9 @@ public:
     bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain,
                 const std::vector<size_t>& cuts, std::vector<int32_t>& out, std::string& err);
 
+    /// Encode a short ordinary proposal from immutable byte BPE tables, even while another thread calls encode().
+    bool encode_proposal(std::string_view text, std::vector<int32_t>& out) const;
+
     /// A plain token for this entire piece, without running merges or touching the encode cache.
     int32_t whole_id(std::string_view bytes) const {
         if (ignore_merges_) return bytes.empty() ? -1 : whole_.find(bytes, raw_);

@@ -36,11 +36,7 @@ int main() {
     }
 
     // CPU-first split: the CPU keeps half (rounded up), the file-backed misses stay with it
-    CHECK(bus_count(0, 0) == 0);
-    CHECK(bus_count(1, 0) == 0);
-    CHECK(bus_count(2, 0) == 1);
-    CHECK(bus_count(3, 0) == 1);
-    CHECK(bus_count(4, 0) == 2);
+    for (int p = 0; p <= 16; ++p) CHECK(bus_count(p, 0) == p / 2);
     CHECK(bus_count(2, 1) == 1);
     CHECK(bus_count(1, 2) == 1);
     CHECK(bus_count(3, 3) == 3);
@@ -52,15 +48,7 @@ int main() {
         }
 
     // the second card's link: half the bus's misses, rounded down, whenever the bus takes at least two misses
-    CHECK(peer_bus_count(1, 0) == 0);
-    CHECK(peer_bus_count(2, 0) == 0);
-    CHECK(peer_bus_count(3, 0) == 0);
-    CHECK(peer_bus_count(4, 0) == 1);
-    CHECK(peer_bus_count(5, 0) == 1);
-    CHECK(peer_bus_count(6, 0) == 1);
-    CHECK(peer_bus_count(7, 0) == 1);
-    CHECK(peer_bus_count(8, 0) == 2);
-    CHECK(peer_bus_count(15, 0) == 3);
+    for (int p = 0; p <= 16; ++p) CHECK(peer_bus_count(p, 0) == p / 4);
     CHECK(peer_bus_count(3, 1) == 1);   // the file-backed miss and a pinned one on the CPU, two pinned on the bus
     CHECK(peer_bus_count(1, 3) == 0);
     for (int b = 0; b <= 24; ++b) {
@@ -143,6 +131,22 @@ int main() {
         for (uint32_t i = 0; i < kBusShareFastObs; ++i) down = update_bus_share(down, true, i);
         CHECK(down == kBusShareMin);
     }
+
+    // The warm pool only prices the cold reads. Admission-limited and unpaired splits do not train the share.
+    CHECK(cold_bus_split(1, 1, 0.4f, false).copies == 0);
+    CHECK(cold_bus_split(1, 1, 0.4f, true).copies == 1);
+    CHECK(cold_bus_split(1, 1, 0.4f, true).observe);
+    CHECK(!cold_bus_split(1, 5, 0.4f, true).observe);
+    CHECK(cold_bus_split(1, 5, 0.4f, true).copies == 1);
+    CHECK(cold_bus_split(3, 0, kBusShareMax, true).copies == 2);
+    for (int p = 0; p <= 16; ++p)
+        for (int f = 0; f <= 16; ++f)
+            for (float share : {kBusShareMin, kBusShareInit, kBusShareMax})
+                for (bool probe : {false, true}) {
+                    const auto split = cold_bus_split(p, f, share, probe);
+                    CHECK(split.copies >= 0 && split.copies <= p);
+                    CHECK(!split.observe || (probe && split.copies > 0 && split.copies < p + f));
+                }
 
     // the decode-window regimes: the small windows of at most kBusSmallMaxTokens, and the longer ones
     CHECK(bus_regime(1) == 0);
@@ -272,6 +276,15 @@ int main() {
     {
         constexpr uint64_t one = 3000, per_off = 200, keep = 5000;
         constexpr int64_t n = 128;
+        CHECK(!staging_possible(n * per_off - 1, one, per_off, n));
+        CHECK(staging_possible(n * per_off, one, per_off, n));
+        CHECK(staging_possible(n * per_off, per_off, one, n));
+        CHECK(staging_possible(0, one, 0, n));
+        // With no room even for staging, the decode budget still holds ten homes per layer.
+        const auto h_decode = homes_beside(2199, 1200, 92, 0, 512);
+        CHECK(!staging_possible(2199, 92, 6, 512) && h_decode == 10);
+        CHECK(plan_homes(512, (int) h_decode, 0, 66, -1).file == 436);
+        CHECK(plan_homes(512, (int) h_decode, 0, 512, -1).main == 0);
         CHECK(homes_beside(100000, keep, one, 0, n) == slots_beside(100000, keep, one, n));
         CHECK(homes_beside(1000000, keep, one, one, n) == 0);
         CHECK(homes_beside(1000000, keep, one, per_off, 0) == 0);
@@ -335,6 +348,11 @@ int main() {
         uint16_t looks = 0;
         for (int i = 0; i < 3 * kLookCap; ++i) count_look(looks);
         CHECK(looks == kLookCap);
+        CHECK(look_score(0, 0, 5, 8) == 0);
+        CHECK(look_score(4, 9, 10, 0) == 4);
+        CHECK(look_score(4, 1, 10, 8) == 4);
+        CHECK(look_score(4, 2, 10, 8) == 6);
+        CHECK(look_score(kLookCap, 9, 10, 8) == kLookCap + 2);
         int halvings = 0;
         for (uint64_t t = 0; t < 10 * 256; t += 3) halvings += crosses(t, 3, 256);
         CHECK(halvings == 10);
@@ -927,6 +945,26 @@ int main() {
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return st[(size_t) a] > st[(size_t) b]; });
         for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == (int) i);   // newest first is rank order
         CHECK(seed_stamp(3, 5) >= 1);   // never 0, which bulk_place reads as no stamp
+    }
+    // prompt-share tuning budget preserves per-card asymmetric reserves before growing above base_peer
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        const uint64_t base_peer = 400 * MiB, acc_keep = 400 * MiB;
+        // Two peers with identical 2,600 MiB free VRAM and asymmetric reserves {450 MiB, 2,600 MiB}:
+        // peer 0 can grow above base_peer while leaving 450 + 400 MiB free; peer 1 is capped at base_peer.
+        const uint64_t b0 = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 0);
+        const uint64_t b1 = peer_share_tune_budget(2600 * MiB, base_peer, 2600 * MiB, acc_keep, 0);
+        CHECK(b0 == 2150 * MiB);
+        CHECK(b1 == base_peer);
+        // When post-pin free VRAM is already below the pre-pin reserve, candidates <= base_peer still fit (freeing VRAM)
+        // while keeping acc_keep intact, and growth above base_peer stays blocked.
+        const uint64_t b_tight = peer_share_tune_budget(359 * MiB, 404 * MiB, 600 * MiB, acc_keep, 0);
+        CHECK(b_tight == 363 * MiB && b_tight < 404 * MiB);
+        // Prefill keep adds to both acc_keep and grow_keep without double counting.
+        const uint64_t b_pf = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 200 * MiB);
+        CHECK(b_pf == 1950 * MiB);
+        // Extreme shortage yields 0.
+        CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
     }
 
     if (g_fail) return 1;
