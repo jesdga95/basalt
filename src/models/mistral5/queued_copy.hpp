@@ -8,13 +8,17 @@
 
 namespace basalt::models::mistral5 {
 
+/// Throws when a copy was refused with `e`. `what` names the copy in the error.
+inline void require_queued(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string("mistral5 prompt: cannot copy ") + what + ": " + cudaGetErrorString(e));
+}
+
 /// Queues a copy on `st`, or throws. A refused copy leaves the bytes that were there before, and waiting for the stream
 /// does not tell. `what` names the copy in the error.
 inline void queue_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t st, const char* what) {
     const cudaError_t e = cudaMemcpyAsync(dst, src, bytes, kind, st);
-    if (e == cudaSuccess) return;
-    (void) cudaGetLastError();
-    throw std::runtime_error(std::string("mistral5 prompt: cannot copy ") + what + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) (void) cudaGetLastError();
+    require_queued(e, what);
 }
 
 }  // namespace basalt::models::mistral5
