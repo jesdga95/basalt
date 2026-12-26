@@ -428,6 +428,36 @@ int main() {
         check(sum_ok, "summed 16-bit dense steps widen to F32 with signed scales");
     }
 
+    // Both readers preserve high-rank factors and their alpha/rank scaling, including the limit.
+    for (int rank : {257, 280, 304, ad::kMaxRank}) {
+        const Mat ha = random(rank, H), hb = random(V, rank);
+        const double alpha = 2.0 * rank;
+        const std::string stem = "high_" + std::to_string(rank);
+        const auto gg = dir() / (stem + ".gguf");
+        write(gg, gguf({{"output.weight.lora_a", {H, (uint64_t) rank}, ha, BF16},
+                       {"output.weight.lora_b", {(uint64_t) rank, V}, hb, BF16}}, kLora, alpha));
+        const auto pf = peft(stem, {{"base_model.model.lm_head.lora_A.weight", {(uint64_t) rank, H}, ha, BF16},
+                                    {"base_model.model.lm_head.lora_B.weight", {V, (uint64_t) rank}, hb, BF16}},
+                             "{\"peft_type\":\"LORA\",\"r\":" + std::to_string(rank) +
+                             ",\"lora_alpha\":" + std::to_string(alpha) + "}");
+        for (const auto& path : {gg, pf}) {
+            ad::Adapter a;
+            ad::Cost measured;
+            const bool ok = ad::read(files(path.string()), places, 1 << 24, a, err) && a.at.size() == 1;
+            check(ok && a.at[0].rank == rank && a.at[0].type == ad::Num::BF16 &&
+                  close_to(product(a.at[0], places.list[kHead]), times(hb, ha, V, rank, H, 2.0)),
+                  stem + " " + path.extension().string() + ": exact product and scale");
+            check(ok && ad::measure(files(path.string()), places, measured, err) && measured.dense == a.bytes(),
+                  stem + ": measure matches payload");
+        }
+        if (rank == 280) {
+            ad::Adapter sum;
+            check(!ad::read(joined({files(gg.string()), files(gg.string())}), places, 1 << 24, sum, err) &&
+                  err.find("at most " + std::to_string(ad::kMaxRank)) != std::string::npos,
+                  "stacked high ranks still respect the combined limit");
+        }
+    }
+
     // ---- 2. sums, scales, layers, vectors
     {
         ad::Adapter none;
@@ -517,7 +547,9 @@ int main() {
     bad("a target without a place", {{"blk.1.hc_attn_up.weight.lora_a", {H, R}, ah}, {"blk.1.hc_attn_up.weight.lora_b", {R, V}, bh}}, "blk.1.hc_attn_up.weight is not supported");
     bad("another width", {{"output.weight.lora_a", {Q, R}, bq}, lb}, "made for another model (16 wide, this model's is 24)");
     bad("ranks that differ", {la, {"output.weight.lora_b", {1, V}, random(1, V)}}, "do not fit each other");
-    bad("rank 300", {{"output.weight.lora_a", {H, 300}, random(300, H)}, {"output.weight.lora_b", {300, V}, random(300, V)}}, "rank 300, at most 256");
+    bad("rank above the limit", {{"output.weight.lora_a", {H, ad::kMaxRank + 1}, random(ad::kMaxRank + 1, H)},
+        {"output.weight.lora_b", {ad::kMaxRank + 1, V}, random(ad::kMaxRank + 1, V)}},
+        "rank " + std::to_string(ad::kMaxRank + 1) + ", at most " + std::to_string(ad::kMaxRank));
     bad("a tensor that is no factor", {la, lb, {"output.bias", {V}, random(1, V)}}, "output.bias is not supported");
     bad("a name with control characters", {{"a\nb\x1b.lora_a", {H, R}, ah}, {"a\nb\x1b.lora_b", {R, V}, bh}}, "a?b? is not supported");
     {

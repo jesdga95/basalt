@@ -67,7 +67,7 @@ struct Factors {
     std::vector<float> bias;       ///< [out], scaled; empty: none
 };
 
-inline constexpr int kMaxRank = 256;   ///< at one place, stacked files together
+inline constexpr int kMaxRank = 512;   ///< at one place, stacked files together
 
 struct Adapter {
     /// A plain hash of the factors, their scales and places; never 0, which is the base model. The conversation caches keep
