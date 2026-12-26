@@ -4,6 +4,7 @@
 # working-set lock of a host region (CPU only).
 add_executable(platform_memory_test
   tests/platform/memory_test.cpp
+  tests/platform/memory_cgroup_test.cpp
   tests/platform/memory_commit_test.cpp
   tests/platform/memory_thp_test.cpp)
 target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
@@ -258,6 +259,14 @@ target_link_libraries(expert_tier_split_test PRIVATE expert_tier ${_gpu_runtime_
 basalt_embed_manifest(expert_tier_split_test)
 basalt_gpu_test(NAME expert_tier_split_test COMMAND expert_tier_split_test)
 set_tests_properties(expert_tier_split_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# pinned host staging ring for VRAM promotions from pageable RAM layers (needs a GPU)
+add_executable(expert_tier_pageable_test tests/core/expert_tier_pageable_test.cpp)
+target_include_directories(expert_tier_pageable_test PRIVATE include ${_gpu_include_directories})
+target_compile_definitions(expert_tier_pageable_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(expert_tier_pageable_test PRIVATE expert_tier ${_gpu_runtime_target})
+basalt_embed_manifest(expert_tier_pageable_test)
+basalt_gpu_test(NAME expert_tier_pageable_test COMMAND expert_tier_pageable_test)
+set_tests_properties(expert_tier_pageable_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(exact_slots_test tests/core/exact_slots_test.cpp)
 target_include_directories(exact_slots_test PRIVATE include)
 target_link_libraries(exact_slots_test PRIVATE warnings)

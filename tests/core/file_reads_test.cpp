@@ -4,6 +4,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -84,6 +85,44 @@ int main() {
     CHECK(bad_state.load() == FileReads::State::Ready);
     CHECK(reads.wait(err));
     CHECK(std::memcmp(again.data(), data.data() + 10, again.size()) == 0);
+
+    // next_landed: the entries of the blobs that landed, each once, and those that share a blob; never one still out
+    {
+        using State = FileReads::State;
+        FileReads::ReadState states[3]{State::Ready, State::Pending, State::Ready};
+        const int index[] = {2, 0, 1, 2};
+        bool reading[] = {true, false, true, true}, landed[4];
+        CHECK(reads.next_landed(states, index, reading, landed, 4) == 2);
+        CHECK(landed[0] && !landed[1] && !landed[2] && landed[3]);
+        CHECK(!reading[0] && !reading[1] && reading[2] && !reading[3]);
+        states[1] = State::Failed;
+        CHECK(reads.next_landed(states, index, reading, landed, 4) == -1);
+        reading[2] = false;
+        CHECK(reads.next_landed(states, index, reading, landed, 4) == 0);
+
+        for (const bool fails : {false, true}) {
+            std::vector<uint8_t> dst[3];
+            std::vector<FileReads::Blob> blobs;
+            for (int b = 0; b < 3; ++b) {
+                const uint64_t bytes = 1000 + ((uint64_t) b << 20), off = fails && b == 2 ? kBytes - bytes / 2 : 77;
+                dst[b].resize(bytes);
+                blobs.push_back({off, bytes, dst[b].data(), &states[b]});
+            }
+            bool out[] = {true, true, true, true};
+            int seen[4] = {}, n;
+            reads.start(blobs);
+            while ((n = reads.next_landed(states, index, out, landed, 4)) > 0) {
+                CHECK(std::count(landed, landed + 4, true) == n);
+                for (int i = 0; i < 4; ++i) {
+                    if (!landed[i]) continue;
+                    ++seen[i];
+                    CHECK(std::memcmp(dst[index[i]].data(), data.data() + 77, dst[index[i]].size()) == 0);
+                }
+            }
+            CHECK(n == (fails ? -1 : 0) && reads.wait(err) == !fails);
+            CHECK(seen[0] == !fails && seen[3] == !fails && (fails || (seen[1] == 1 && seen[2] == 1)));
+        }
+    }
 
     // the same blobs read around the file cache, as a split stage or a peer tier sized by itself refills them (on
     // Windows too): the misaligned pieces go through the staging buffer and the last one is a short read at the end of

@@ -1,6 +1,6 @@
 // include/basalt/core/file_reads.hpp - expert blobs read from the pack into RAM places, off the caller's thread.
 //
-// A lookup that routes to experts only the file holds reads each one whole into a place of the RAM tier. The reads go
+// A lookup or visit to experts only the file holds reads each one whole into a place of the RAM tier. The reads go
 // through platform::DirectFile: an aligned piece lands straight in its slot, a misaligned one through a staging buffer,
 // so the CPU never faults the file in a page at a time. Read around the OS file cache, the cache does not compete with
 // the RAM tier for memory; on Windows, where the pack is also mapped, that is the tier's choice (see open). A file
@@ -54,6 +54,10 @@ public:
     bool wait(std::string& err);
     /// Wait until this blob has landed; false if any of its pieces could not be read. Still call `wait` to drain the batch.
     bool wait_one(const ReadState& state, std::string& err);
+    /// Waits until more of the entries marked in `reading` have landed, and moves their marks to `landed`, which holds no
+    /// others. Entry i of `n` is the blob of `states[index[i]]`; entries may share one. Returns how many landed, 0 when none
+    /// was left, -1 when a blob could not be read (the marks mean nothing then). Still call `wait` to drain the batch.
+    int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n);
 
 private:
     struct Piece {
