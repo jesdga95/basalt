@@ -1,4 +1,4 @@
-// tests/models/qwen4exp/kernels/qsa_dec_q8_parity.cpp - bitwise parity and microbench of the exact two-pass INT7-g32
+// tests/models/qwen4exp/kernels/qsa_dec_q8_parity.cpp - bitwise parity and microbench of the exact two-pass INT8-g16
 // decode QSA block selector (qsa_dec_q8.hpp) against qsa_block_scores(_seg) + qsa_block_topk.
 //   qsa_dec_q8_parity [--selftest | --bench [iters]]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -246,7 +246,7 @@ void run_seg_parity(cudaStream_t st, std::mt19937& rng) {
         sl_h[s].pooled = d_p[s];
         sl_h[s].dead = d_dd[s];
         sl_h[s].pooled_stride = (int32_t) ps;
-        // Slot 1 intentionally leaves idx_q8 null to test mixed FP32 + INT7-g32 batch windows.
+        // Slot 1 intentionally leaves idx_q8 null to test mixed FP32 + INT8-g16 batch windows.
         sl_h[s].idx_q8 = (s == 1) ? nullptr : d_q8[s];
         sl_h[s].idx_q8_synced = (s == 1) ? nullptr : d_sync[s];
         sl_h[s].idx_q8_stride = (int32_t) qs;

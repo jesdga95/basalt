@@ -1,21 +1,23 @@
-// include/basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp - exact two-pass INT7-g32 decode QSA block selection.
+// include/basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp - exact two-pass INT8-g16 decode QSA block selection.
 //
 // In decode (solo windows and multi-slot segmented batch windows), qsa_block_scores reads raw FP32 idx_pooled
 // (512 B per 4-cell block) on every verify step, followed by a 4-pass radix select over all n_bid + 1 blocks.
-// Here each committed block b < synced keeps a compact 128-byte (exact 1 cache-line) quantized companion:
-// 112 B packed signed 7-bit codes [-63, 63] across four 32-element groups (28 uint32 words) + 16 B metadata
-// (8 B four fp16 scales, 4 B residual L2 norm upper bound rnorm, 4 B quantized key L2 norm upper bound knorm):
+// Here each committed block b < synced keeps a compact 160-byte (5 exact 32-byte sectors) quantized companion:
+// 128 B signed INT8 codes [-127, 127] across eight 16-element groups + 16 B eight fp16 scales + 4 B precomputed
+// effective error bound rn_eff (plus 12 B zero padding for 32-byte sector alignment across interleaved layers):
 //
-//   1. Quantize:  k_hat[32g + j] = clamp(round(k / s_g), -63, 63) * s_g,
-//                 rnorm >= ||k - k_hat||_2, knorm >= ||k_hat||_2 (double, rounded up).
-//   2. Pass 1:    Multi-CTA strided sample over 2048 blocks chooses lower-bound floor F (4.5-sigma binomial
-//                 margin). All SMs then stream the 128 B quantized rows (4.0x bandwidth cut, 4-deep cp.async)
+//   1. Quantize:  k_hat[16g + j] = clamp(round(k / s_g), -127, 127) * s_g,
+//                 rnorm >= ||k - k_hat||_2, knorm >= ||k_hat||_2 (double, rounded up),
+//                 rn_eff = fmaf_ru(kAccFactor, knorm, rnorm).
+//   2. Pass 1:    Shared-query strided sample over 4096 blocks chooses lower-bound floor F (~4-sigma binomial
+//                 margin). All SMs then stream the 160 B quantized rows (3.2x bandwidth cut, 8-deep cp.async)
 //                 with exact IEEE-754 directed-rounding enclosure L_b <= S_ref(b) <= U_b, emitting only
 //                 candidates with U_b >= F via per-warp shared-memory coalescing. Uncommitted tail blocks
 //                 b >= min(synced, pos / 4) (plus dead) are scored in exact FP32 inline.
-//   3. Pass 2:    Computes exact weighted thresholds [L_k, U_k] over the candidates in L2, rescores ONLY
-//                 uncertain blocks (U_b >= L_k && L_b <= U_k) in exact bit-for-bit FP32 across all SMs, and
-//                 emits the exact same ascending cell IDs as qsa_block_scores + qsa_block_topk (including ties).
+//   3. Pass 2:    1024-thread register-cached per-warp radix select computes exact weighted thresholds [L_k, U_k]
+//                 over the candidates in L2, rescores ONLY uncertain blocks (U_b >= L_k && L_b <= U_k) in exact
+//                 bit-for-bit FP32 across all SMs, and emits the exact same ascending cell IDs as
+//                 qsa_block_scores + qsa_block_topk (including ties) via warp-shuffle bitonic sort.
 //
 // Any query below the device L2-aware activation threshold or hitting a non-finite norm/score, candidate overflow,
 // or > 1024 tied blocks at the threshold falls back seamlessly to exact multi-CTA FP32 scoring + block_topk.
@@ -28,15 +30,15 @@
 
 namespace basalt::kernels {
 
-constexpr int64_t kQsaDecQ8RowBytes = 128;            ///< 112 B packed INT7-g32 codes + 8 B 4x fp16 scales + 8 B norms
-constexpr int64_t kQsaDecQ8MinPages = 4096;           ///< allocate idx_q8 when max context >= 16,384 cells
+constexpr int64_t kQsaDecQ8RowBytes = 160;            ///< 128 B INT8-g16 + 16 B 8x fp16 scales + 4 B rn_eff + 12 B pad
+constexpr int64_t kQsaDecQ8MinPages = 16384;          ///< allocate idx_q8 when max context >= 65,536 cells
 constexpr int64_t kQsaDecQ8MinActiveBlocks = 8192;    ///< floor activation & sync threshold (>= 32,768 committed cells)
-constexpr int kQsaDecQ8SampleM = 2048;                ///< strided blocks sampled per query to choose floor F
+constexpr int kQsaDecQ8SampleM = 4096;                ///< strided blocks sampled per query to choose floor F
 constexpr int kQsaDecQ8CandCap = 16384;               ///< per-query candidate list capacity (fallback on overflow)
 constexpr int64_t kQsaDecQ8SyncStride = 64;           ///< batch incremental decode sync every 64 committed blocks (256 toks)
 
 /// Per-query scratch size (4 KiB aligned): 128 B header + CandCap * (int32 blk + float L + float U + uint16 unc_idx).
-/// The 2048-word sample buffer aliases `cand_blk[0..2048)` during Stage 1 before Stage 2 populates candidates.
+/// The 4096-word sample buffer aliases `cand_blk[0..4096)` during Stage 1 before Stage 2 populates candidates.
 constexpr uint64_t kQsaDecQ8QueryBytes = ((128u + (uint64_t) kQsaDecQ8CandCap * 14u) + 4095u) & ~uint64_t(4095u);
 constexpr uint64_t qsa_dec_q8_query_bytes() { return kQsaDecQ8QueryBytes; }
 
@@ -53,8 +55,8 @@ constexpr bool qsa_dec_q8_supported(const QsaShapes& s, int64_t pages) {
     return pages >= kQsaDecQ8MinPages && s.idx_dim == 128 && s.idx_n_head == 4 && s.idx_block == 4 && s.page_size == 4;
 }
 
-/// Quantize FP32 pooled blocks [b0, b1) into compact 128-byte INT7-g32 rows and publish `new_synced` to `*synced_dev`
-/// (if non-null). `pooled_stride` is in floats; `q8_stride` is in bytes (128 contiguous, or 128 * layers interleaved).
+/// Quantize FP32 pooled blocks [b0, b1) into compact 160-byte INT8-g16 rows and publish `new_synced` to `*synced_dev`
+/// (if non-null). `pooled_stride` is in floats; `q8_stride` is in bytes (160 contiguous, or 160 * layers interleaved).
 void qsa_idx_q8_quantize_range(const float* pooled, int64_t pooled_stride, uint8_t* q8, int64_t q8_stride,
                                int64_t b0, int64_t b1, int32_t* synced_dev, int32_t new_synced, void* stream);
 

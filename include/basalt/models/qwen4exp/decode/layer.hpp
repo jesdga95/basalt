@@ -253,8 +253,8 @@ struct QsaState {
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim, `idx_pooled_stride` floats apart
     int64_t idx_pooled_stride = 0;   ///< idx_dim: the state's own rows; layers x idx_dim: a session's layers interleaved
     KvArena* idx_pooled_arena = nullptr;   ///< elastic arena backing `idx_pooled` (non-owning: `kv_group` or `kv_arena`), or null
-    uint8_t* idx_q8 = nullptr;       ///< INT8-g32 decode indexer companion (144 B/block), or null
-    int64_t idx_q8_stride = 0;       ///< 144: contiguous; 144 * layers: a session's layers interleaved
+    uint8_t* idx_q8 = nullptr;       ///< INT8-g16 decode indexer companion (160 B/block), or null
+    int64_t idx_q8_stride = 0;       ///< 160: contiguous; 160 * layers: a session's layers interleaved
     KvArena* idx_q8_arena = nullptr; ///< elastic arena backing `idx_q8` (non-owning: `kv_group` or `kv_arena`), or null
     int32_t* idx_q8_synced = nullptr;///< device watermark: committed blocks [0, *idx_q8_synced) quantized in `idx_q8`
     mutable int64_t idx_q8_synced_h = 0;   ///< host mirror of `*idx_q8_synced` (derived cache state)
