@@ -67,7 +67,9 @@ int main() {
     Mistral5Model model;
     std::string words;
     check(Session(model).disk_identity_extra(words) && words == std::string("kv ") + kv_name(model.kv_fmt()) &&
-              kv_row_bytes(KvFmt::Fp8) == kv_row_bytes(KvFmt::Int8) && std::string(kv_name(KvFmt::Fp8)) != kv_name(KvFmt::Int8),
+              kv_row_bytes(KvFmt::Fp8) == kv_row_bytes(KvFmt::Int8) && kv_row_bytes(KvFmt::Nvfp4) == 288 &&
+              std::string(kv_name(KvFmt::Fp8)) != kv_name(KvFmt::Int8) &&
+              std::string(kv_name(KvFmt::Nvfp4)) == "nvfp4",
           "a conversation on disk names its K/V format");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

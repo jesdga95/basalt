@@ -24,7 +24,8 @@
 namespace basalt::models::mistral5 {
 
 namespace {
-constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
+// Keep existing FP8/INT8 parked images on 0x4d35 (distinguished on disk by disk_identity_extra) and tag NVFP4 separately.
+constexpr int cell_format(KvFmt kv) { return kv == KvFmt::Nvfp4 ? 0x4d43 : 0x4d35; }
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
@@ -448,9 +449,10 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
+    const int fmt = cell_format(m_.kv_fmt());
     auto save_one = [&](uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
         core::ConversationKv k;
-        k.format = kCellFormat;
+        k.format = fmt;
         k.page_size = 1;
         k.cells = positions;
         k.head_dim = stride;
@@ -474,10 +476,11 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
+    const int fmt = cell_format(m_.kv_fmt());
     const size_t want_n = !kv_layers_.empty() ? kv_layers_.size() + (idx_cells_ ? 1 : 0) : 1;
     if (kv.size() != want_n) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     auto check_one = [&](size_t idx, int64_t stride) {
-        return kv[idx].format == kCellFormat && kv[idx].cells == positions && kv[idx].head_dim == stride &&
+        return kv[idx].format == fmt && kv[idx].cells == positions && kv[idx].head_dim == stride &&
                kv[idx].k.size() >= (size_t) positions * (size_t) stride;
     };
     if (!kv_layers_.empty()) {
