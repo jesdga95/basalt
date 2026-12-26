@@ -182,10 +182,11 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
 // streams (h_emb4_; row 0's may have been made while the drafter ran) and their Engram reads.
 bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only) {
     const size_t n = (size_t) g_.n_embd;
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
+    if (!may_go(pos)) return fail(kSkippedRows);
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
     const int c_end = card0_only ? 1 : nc_;
+    set_replay_floor(prefillp::replay_floor(replay_floor_, pos, 0));   // 0 at the start of a conversation
     if (pos == 0) {
         whole_from_ = 0;
         for (int c = 0; c < c_end; ++c) op_[(size_t) c]->reset();

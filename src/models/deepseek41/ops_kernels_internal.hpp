@@ -241,6 +241,11 @@ public:
     bool compress_batch(int il, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) override {
         return ensure_positions(pos0 + n_tokens, err) && batch_open(err) && batch_->compress_only(il, pos0, n_tokens, x, stream, err);
     }
+    void window_floor(int64_t floor, int layer) override {
+        floor_ = floor;
+        floor_layer_ = layer;
+        if (batch_) batch_->window_floor(floor, layer);
+    }
     bool stage_token(int64_t pos, int T, void* stream, std::string& err) override;
     void commit_window(int64_t next_pos, void* stream) override;
     bool attention_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
@@ -327,6 +332,8 @@ private:
     const int tier_lo_;         // the global layer its tier's layer 0 covers: a call's tier index is il - tier_lo_
     const Geometry& g_;
     std::shared_ptr<AttnBatch> batch_;
+    int64_t floor_ = 0;       ///< window_floor()
+    int floor_layer_ = 0;
     std::vector<void*> allocs_;
     std::vector<uint8_t*> ring_, comp_kv_, comp_ik_;
     std::vector<core::PooledKv> pk_;   // [layer] a kv-source layer's comp_kv_ and comp_ik_, counted in rows

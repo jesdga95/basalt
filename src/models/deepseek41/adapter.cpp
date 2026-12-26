@@ -114,6 +114,13 @@ public:
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
             return 2;
         }
+        if (o.prompt_replay && o.no_prompt_skip) {
+            basalt::log::error("basalt deepseek41", "--prompt-replay runs fewer rows than the prompt skip: not with --no-prompt-skip");
+            return 2;
+        }
+        if (o.prompt_replay)
+            o.lossy.push_back({"--prompt-replay", "--prompt-replay: a prompt read runs layers 20 and up on its last rows only, "
+                                                  "not the model's full read"});
         core::ModelFile file;
         std::string err;
         const bool opened = !o.model.empty() && file.open(o.model, err, true);

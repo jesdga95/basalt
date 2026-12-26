@@ -55,8 +55,27 @@ inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window)
 /// resumed only at a read's stop, and one window back from it at most.
 inline int64_t whole_from(int64_t stop, int window) { return stop > window ? stop - window : 0; }
 inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
-/// `held`: the positions read. Forward and the start need nothing behind them.
-inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos == 0 || pos >= held || pos >= whole; }
+/// --prompt-replay: the layers from the skip layer on run only a read's last `rows` rows, and the `rewind` positions their
+/// window rings can step back, with their windows clipped there. The first position they run; 0 = off, or where the exact cut
+/// (`exact`, far_below) already starts as late.
+inline int64_t replay_from(int64_t stop, int64_t rows, int64_t rewind, int64_t exact) {
+    if (rows <= 0) return 0;
+    const int64_t from = stop - rows - rewind;
+    return from > std::max<int64_t>(exact, 0) ? from : 0;
+}
+/// The floor of those layers' windows after a piece at `pos0` that skips up to `from` (0 or not past pos0: it skips nothing).
+/// The rows behind a floor were never written, so no window may reach back over it.
+inline int64_t replay_floor(int64_t floor, int64_t pos0, int64_t from) { return from > pos0 ? from : std::min(floor, pos0); }
+/// whole_from() of a read with a floor: a state is saved only a full window past it (a restore drops the floor), and the
+/// `rewind` positions its rings may step back.
+inline int64_t whole_from(int64_t stop, int window, int64_t floor, int64_t rewind) {
+    return std::max(whole_from(stop, window), floor > 0 ? floor + window - 1 + rewind : 0);
+}
+/// `held`: the furthest position written. Forward and the start need nothing behind them. Under a floor a step back in place
+/// goes no further than the floor and `deepest`: before that the unclipped layers' rings hold later rows.
+inline bool may_resume(int64_t pos, int64_t held, int64_t whole, int64_t floor = 0, int64_t deepest = 0) {
+    return pos == 0 || pos >= held || pos >= (floor > 0 ? std::max(floor, deepest) : whole);
+}
 
 // A direct read can land in a pinned slot if both ends round out inside the expert
 // section. Otherwise FileReads handles the unaligned ends in its own scratch.

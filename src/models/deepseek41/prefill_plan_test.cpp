@@ -148,6 +148,25 @@ int main() {
         CHECK(!may_resume(whole - 1, kStop, whole) && !may_resume(cut, kStop, whole) && !may_resume(1, kStop, whole));
         // forward through the part, and a new sequence, need nothing behind them
         CHECK(may_resume(cut, cut, whole) && may_resume(0, kStop, whole));
+        // --prompt-replay: off, then the last N rows and 8 the rings step back, and no later than the exact cut
+        CHECK(replay_from(kStop, 0, 8, cut) == 0 && replay_from(kStop, 128, 8, cut) == kStop - 136);
+        CHECK(replay_from(kStop, 2660, 8, cut) == 0 && replay_from(kStop, 2659, 8, cut) == cut + 1);
+        CHECK(replay_from(100, 128, 8, -2568) == 0);   // a read shorter than the replay runs every row
+        const int64_t from = kStop - 136;
+        CHECK(replay_floor(0, 0, from) == from);                 // a piece that skips sets the floor
+        CHECK(replay_floor(from, from + 40, from) == from);      // a later piece of the read keeps it
+        CHECK(replay_floor(from, from - 40, 0) == from - 40);    // rows run from before the floor lower it: nothing behind them
+        CHECK(replay_floor(0, 500, 0) == 0 && replay_floor(from, 0, 0) == 0);
+        CHECK(whole_from(kStop, kWin, from, 8) == kStop - 1);    // a full window and the rewind past the floor
+        CHECK(may_resume(kStop - 2, kStop, kStop - 1, from, kStop - 8) && may_resume(kStop - 8, kStop, kStop - 1, from, kStop - 8));   // in place
+        CHECK(!may_resume(kStop - 9, kStop, kStop - 1, from, kStop - 8) && !may_resume(from, kStop, kStop - 1, from, kStop - 8));
+        // a second step back is bounded by the furthest row written, not by what is left after the first
+        CHECK(!may_resume(kStop - 15, kStop - 7, kStop - 1, from, kStop - 8));
+        // decoding has moved on 10 rows: the read's stop is out of the rings' reach too
+        CHECK(!may_resume(kStop - 1, kStop + 10, kStop - 1, from, kStop + 2) && may_resume(kStop + 2, kStop + 10, kStop - 1, from, kStop + 2));
+        CHECK(!may_resume(from - 1, from + 2, kStop - 1, from) && !may_resume(kStop - 2, kStop, kStop - 1, 0));
+        CHECK(whole_from(0, kWin, from - 40, 8) == from - 40 + kWin + 7);   // where a lowered floor lets a state be saved
+        CHECK(whole_from(kStop, kWin, 0, 8) == whole && whole_from(kStop, kWin, cut, 8) == whole);
     }
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;

@@ -208,6 +208,9 @@ public:
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
         cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
+        cut_ = std::max(cut_, replay_from_);
+        replayed_ = replay_from_ > 0;
+        replay_from_ = 0;
         left_rows_ = cut_ > pos0;
         return run_rows(tokens, nullptr, n, pos0, hist, err, callbacks, next_tokens, next_n);
     }
@@ -215,6 +218,7 @@ public:
                         const model::PrefillCallbacks& callbacks) override {
         cancel_ahead();
         cut_ = 0;
+        replayed_ = false;
         left_rows_ = false;
         return run_rows(nullptr, rows, n, pos0, hist, err, callbacks);
     }
@@ -432,9 +436,10 @@ public:
     }
 
     bool left_rows() const override { return left_rows_; }
+    void set_replay_from(int64_t from) override { replay_from_ = from; }
 
     // The first ratio-1 layer when it is the last to own compressed rows and no Engram sits past it, else -1.
-    int skip_layer() const {
+    int skip_layer() const override {
         if (!m_.tiers().prompt_skip) return -1;
         int yl = -1;
         for (int il = 0; il < g_.n_layers && yl < 0; ++il)
@@ -593,6 +598,8 @@ private:
     EngramReads ahead_;
     PromptHost* host_ = nullptr;   ///< the tier's: embedding and Engram pieces, the two Engram read sets
     int64_t cut_ = 0;   ///< positions before this one stop at skip_layer()'s compressor
+    int64_t replay_from_ = 0;
+    bool replayed_ = false;   ///< the last run() cut its rows at a replay start
     bool left_rows_ = false;
     static constexpr size_t kEngramThreads = 8;
 
@@ -823,7 +830,8 @@ private:
             const int r1 = yl > 0 && il >= yl ? cut : 0;
             const int Ta = T - r0, Tf = T - r1;
             if (cd.ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
-            if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
+            // a replay start can fall among a chunk's last rows: every tapped layer then takes the same, computed rows
+            if (const int t0 = replayed_ ? cut : r0; layer_tap) layer_tap(il, cd.x + (size_t) t0 * 4 * n, T - t0, st);
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
                             wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);

@@ -168,6 +168,9 @@ vision-external.doc = {binary = "serve", default = "off", text = "The server tak
 no-prompt-skip.flag = {models = ["deepseek41"]}
 no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
 no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
+prompt-replay.flag = {models = ["deepseek41"]}
+prompt-replay.help = "a prompt read runs its later layers on its last window of tokens only, their\nwindows clipped there: faster, but NOT the model's full read.  Default off,\nthe exact prompt skip"
+prompt-replay.doc = {type = "switch", default = "off", text = "DeepSeek only. **Changes output.** A prompt read runs layers 20 to 39 on its last 128 tokens only (and 8 more, which the window rings can step back), with windows clipped there. [precision](../precision/deepseek41.md#prompt-replay)"}
 prompt-cache.flag = {value = "N", type = "int", min = 0, default = 6}
 prompt-cache.help = "--serve: keep N conversation checkpoints between requests (default {default}, ~118 MB\nof RAM each; 0 = read every prompt from the start)"
 prompt-cache.doc = {type = "integer", default = "6", text = "Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start."}

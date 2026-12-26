@@ -38,6 +38,8 @@ public:
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
     /// The scratch of an adapter's step over up to kAttnBatchRows rows, free between its calls.
     virtual float* adapter_scratch() const = 0;
+    /// Windows of `layer` and the ones after it start at `floor` at the earliest (--prompt-replay; 0 = whole windows).
+    virtual void window_floor(int64_t floor, int layer) = 0;
     /// Rebinds to another session's caches without reallocating the scratch workspaces.
     virtual void rebind(const AttnCaches& caches) = 0;
     /// Drains pending position copies and clears session cache pointers while idle.
