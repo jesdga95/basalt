@@ -50,8 +50,8 @@ def _schemas() -> dict:
          "required": ["type", "image_url"]}]}}
     return {
         "Error": {"type": "object", "properties": {"error": {"type": "object", "properties": {
-            "message": {"type": "string"}, "type": {"type": "string"}, "param": {"type": "string"},
-            "code": {"type": "string"}}}}},
+            "message": {"type": "string"}, "type": {"type": "string"}, "param": {"type": ["string", "null"]},
+            "code": {"type": ["string", "null"]}}}}},
         "Usage": {"type": "object", "properties": {
             "prompt_tokens": {"type": "integer"}, "completion_tokens": {"type": "integer"},
             "total_tokens": {"type": "integer"},
@@ -296,9 +296,25 @@ def _schemas() -> dict:
             "usage": {"type": "object", "properties": {"input_tokens": {"type": "integer"},
                                                        "output_tokens": {"type": "integer"},
                                                        "reasoning_wrap_up": _WRAP_UP}}}},
-        "Model": {"type": "object", "properties": {
+        "Model": {"type": "object", "required": ["id", "object", "created", "owned_by", "status", "meta"], "properties": {
             "id": {"type": "string"}, "object": {"const": "model"}, "created": {"type": "integer"},
-            "owned_by": {"type": "string"}, "context_length": {"type": "integer"},
+            "owned_by": {"type": "string"}, "source": {"type": "string"},
+            "status": {"type": "object", "required": ["value"], "properties": {
+                "value": {"type": "string", "enum": ["starting", "loading", "loaded", "unloaded", "failed"],
+                          "description": "starting while the server checks the model; loading while it loads or wakes"},
+                "error": {"type": "string", "description": "why the check or load failed"}}},
+            "asleep": {"type": "boolean"},
+            "parked_mib": {"type": ["integer", "null"], "description": "RAM held for a parked model, null if not parked"},
+            "context_length": {"type": "integer", "description": "omitted when the context is not yet known"},
+            "meta": {"type": "object", "required": ["n_ctx"], "properties": {
+                "n_ctx": {"type": "integer", "description": "context length, or 0 if unknown"}}},
+            "architecture": {"type": "object", "required": ["input_modalities", "output_modalities"], "properties": {
+                "input_modalities": {"type": "array", "items": {"type": "string", "enum": ["text", "image", "video"]}},
+                "output_modalities": {"type": "array", "items": {"type": "string", "enum": ["text"]}}}},
+            "kv": {"type": "object", "properties": {
+                "supported": {"type": "array", "items": {"type": "string"}},
+                "default": {"type": "string"},
+                "experimental": {"type": "array", "items": {"type": "string"}}}},
             "parent": {"type": "string", "description": "an adapter entry: the id of the model whose engine it runs on"},
             "reasoning": {"type": "object", "properties": {
                 "supported_efforts": {"type": "array", "items": {"type": "string"}},
@@ -398,11 +414,12 @@ def _paths() -> dict:
                                                               "content": {"application/json": {"schema": _ref("ResponseObject")},
                                                                           "text/event-stream": {"schema": {"type": "string"}}}},
                                                       "400": _err(), "401": _err()}})},
-        "/v1/models": {"get": {"tags": ["Models"], "summary": "the loaded models", "operationId": "listModels",
+        "/v1/models": {"get": {"tags": ["Models"], "summary": "the configured models and their status", "operationId": "listModels",
+                               "description": "Includes models still starting and those whose checks failed. Their capabilities are not yet known.",
                                "responses": {"200": {"description": "the list",
                                                      "content": {"application/json": {"schema": _ref("ModelList")}}},
                                              "401": _err()}}},
-        "/v1/models/{model}": {"get": {"tags": ["Models"], "summary": "one loaded model", "operationId": "getModel",
+        "/v1/models/{model}": {"get": {"tags": ["Models"], "summary": "one configured model by id and its status", "operationId": "getModel",
                                        "parameters": [{"name": "model", "in": "path", "required": True,
                                                        "schema": {"type": "string"}}],
                                        "responses": {"200": {"description": "the model",
