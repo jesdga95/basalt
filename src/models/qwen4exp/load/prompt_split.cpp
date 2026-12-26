@@ -173,11 +173,12 @@ int prompt_split(Context& context) {
         const int64_t n_tok = b0 - a0;
         // two chunks or more, the draft layer's window within the last two the main card hands on (their final rows
         // come back for it in the hand-off buffers)
-        const auto [chunk, head] = serve_loans::one_card_chunks(n_tok, read_cap(), true, o.prefill_auto_fit);
+        const auto head_policy = o.prefill_auto_fit ? serve_loans::PromptHead::LongOnly : serve_loans::PromptHead::None;
+        const auto [chunk, head] = serve_loans::one_card_chunks(n_tok, read_cap(), head_policy);
         if (n_tok <= std::max(chunk, head)) return sp0;   // one chunk: read on the main card
         // the stages read chunks of at most what their lent slots hold
         const auto [schunk, shead] = split_chunk_cap > 0 && split_chunk_cap < chunk
-                                         ? serve_loans::one_card_chunks(n_tok, split_chunk_cap, true, o.prefill_auto_fit)
+                                         ? serve_loans::one_card_chunks(n_tok, split_chunk_cap, head_policy)
                                          : std::make_pair(chunk, head);
         char why[160];
         // the routed-only chunks of a CUDA0 read have the tier card compute its experts' rows: those stay on CUDA0

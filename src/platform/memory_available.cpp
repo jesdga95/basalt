@@ -12,6 +12,38 @@ uint64_t less_cma(uint64_t avail, uint64_t cma_free, uint64_t cma_total) {
 }
 }  // namespace
 
+uint64_t arc_evictable_bytes(const std::string& arcstats) {
+    uint64_t size = 0, minimum = 0, clean = 0;
+    int found = 0;
+    std::istringstream in(arcstats);
+    for (std::string line; std::getline(in, line);) {
+        std::istringstream fields(line);   // "<name> <type> <value>"
+        std::string name;
+        uint64_t type = 0, value = 0;
+        if (!(fields >> name >> type >> value)) continue;
+        if (name == "size") size = value;
+        else if (name == "c_min") minimum = value;
+        else if (name == "mru_evictable_data" || name == "mru_evictable_metadata" || name == "mfu_evictable_data" ||
+                 name == "mfu_evictable_metadata") clean += std::min(value, std::numeric_limits<uint64_t>::max() - clean);
+        else continue;
+        ++found;
+    }
+    if (found != 6) return 0;
+    // The counters are read one by one, so their sum may pass the size.
+    clean = std::min(clean, size);
+    return size - clean >= minimum ? clean : size - std::min(size, minimum);
+}
+
+uint64_t arc_evictable_memory(const std::string& path_arg) {
+    const std::string path = path_arg.empty() ? arcstats_path() : path_arg;
+    if (path.empty()) return 0;
+    std::ifstream in(path);
+    if (!in) return 0;
+    std::ostringstream text;
+    text << in.rdbuf();
+    return arc_evictable_bytes(text.str());
+}
+
 #if defined(_WIN32)
 namespace {
 // The OS's own reading, before a container limit lowers it (available_memory). A failed query returns zeros.
@@ -37,7 +69,10 @@ uint64_t meminfo_bytes(const char* key) {
 }
 
 // The OS's own reading, before a container limit lowers it (available_memory).
-uint64_t os_available_memory() { return meminfo_bytes("MemAvailable"); }
+uint64_t os_available_memory() {
+    const uint64_t avail = meminfo_bytes("MemAvailable");
+    return avail > 0 ? avail + arc_evictable_memory() : 0;
+}
 uint64_t os_pinnable_memory() {
     return less_cma(os_available_memory(), meminfo_bytes("CmaFree"), meminfo_bytes("CmaTotal"));
 }
@@ -152,7 +187,8 @@ struct LoadMemorySample {
 };
 
 bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
-                                const std::string& cgroup_root_arg, LoadMemorySample* sample = nullptr) {
+                                const std::string& cgroup_root_arg, const std::string& arcstats_arg,
+                                LoadMemorySample* sample = nullptr) {
     m = HostMemory{};
     const std::string meminfo = meminfo_arg.empty() ? basalt::platform::meminfo_path() : meminfo_arg;
     const std::string self_cgroup = self_cgroup_arg.empty() ? basalt::platform::self_cgroup_path() : self_cgroup_arg;
@@ -181,8 +217,10 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
         }
     }
     if (bytes == 0) return false;
+    const uint64_t arc = meminfo_arg.empty() || !arcstats_arg.empty() ? arc_evictable_memory(arcstats_arg) : 0;
+    bytes += std::min(arc, std::numeric_limits<uint64_t>::max() - bytes);
     if (sample) {
-        sample->source = "MemAvailable";
+        sample->source = arc > 0 ? "MemAvailable and ZFS cache" : "MemAvailable";
         sample->host_available = bytes;
     }
     // A long-term pin moves its pages out of CMA pageblocks, so neither their free pages nor the cache MemAvailable
@@ -285,7 +323,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
 
 HostMemory sample_memory(LoadMemorySample* sample = nullptr) {
     HostMemory m;
-    if (read_host_available_memory(m, "", "", "", sample)) return m;
+    if (read_host_available_memory(m, "", "", "", "", sample)) return m;
     m = os_memory();
     if (sample) *sample = {sample->floor, m.physical().available, "OS fallback", {}};
     return m;
@@ -294,7 +332,11 @@ HostMemory sample_memory(LoadMemorySample* sample = nullptr) {
 
 bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
                            const std::string& cgroup_root_arg) {
-    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg);
+    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg, "");
+}
+bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
+                           const std::string& cgroup_root_arg, const std::string& arcstats_arg) {
+    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg, arcstats_arg);
 }
 
 uint64_t available_memory() { return sample_memory().available; }
@@ -650,7 +692,7 @@ void start_ram_guard(uint64_t floor_bytes) {
                 continue;
             }
             HostMemory hm;
-            bool have_hm = read_host_available_memory(hm, "", "", "");
+            bool have_hm = read_host_available_memory(hm, "", "", "", "");
             uint64_t fallback_avail = have_hm ? 0 : os_available_memory();
 #if defined(_WIN32)
             const uint64_t configured = g_guard_floor.load();
@@ -674,7 +716,7 @@ void start_ram_guard(uint64_t floor_bytes) {
                         logged_reclaim = true;
                     }
                     reclaim_view_now();
-                    have_hm = read_host_available_memory(hm, "", "", "");
+                    have_hm = read_host_available_memory(hm, "", "", "", "");
                     fallback_avail = have_hm ? 0 : os_available_memory();
                     avail_after = have_hm ? ram_guard_reading(hm.physical(), configured).available : fallback_avail;
                     last_reclaim = std::chrono::steady_clock::now();
@@ -716,7 +758,7 @@ void ram_guard_pause(bool paused) {
         // Publish the fresh judgement before a new polling period begins.
         if (g_guard_on.load()) {
             HostMemory hm;
-            const bool have_hm = read_host_available_memory(hm, "", "", "");
+            const bool have_hm = read_host_available_memory(hm, "", "", "", "");
             guard_judge(hm, have_hm, have_hm ? 0 : os_available_memory());
         }
     }

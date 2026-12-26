@@ -771,6 +771,7 @@ private:
     void trims_due_apply();
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
+    PromptHead prompt_head(bool beside) const;
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
     uint64_t slot_preempt_room_wanted(int b, int64_t positions, int64_t prompt_tokens,
                                       const basalt::model::ModelSession* const* idle, int n_idle);
