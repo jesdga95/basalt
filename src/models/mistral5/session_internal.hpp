@@ -24,6 +24,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <functional>
 #include <limits>
 #include <map>
@@ -191,6 +192,8 @@ public:
 
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
+    void between_requests() override;
+    void end_serving() override;
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
@@ -331,6 +334,7 @@ private:
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
     void running_view(core::RunningState& st) const;
+    void save_profile(const char* why);
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);
@@ -490,6 +494,8 @@ private:
     int64_t backed_ = 0;                      // the positions backed
     bool idle_kept_ = false;                  // kv_trim(0) kept fixed state and first cell granule mapped for reuse
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
+    std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
+    int64_t saved_lookups_ = 0;
     int64_t cs_ = 0;                          // the KV cell stride (single-array path)
     uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
     int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved in cells_)
