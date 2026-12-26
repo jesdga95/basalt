@@ -52,6 +52,7 @@ struct TierExperts::Impl {
     // addresses, which change only where slots are lent or taken back, and the code that does that rebuilds (prompt_begin)
     std::vector<int32_t> seen_res, seen_ram;
     std::vector<std::vector<int32_t>> seen_peer;
+    uint64_t seen_epoch = 0;
     bool seen_failed = false;
     std::unique_ptr<PeerDirect> pd;      // the second cards' pairs card to card (null: through the host)
     bool direct_on = false;              // the window being built runs card to card
@@ -162,6 +163,19 @@ struct TierExperts::Impl {
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
         if (nj > 0) {
+            // Heavy multi-row jobs first so worker straggler tails stay bounded on mixed-nt visits.
+            if (rows > 1 && rows <= kRows && ps.empty() && nj > 1) {
+                for (int i = 1; i < nj; ++i) {
+                    if (jobs[(size_t) i - 1].nt >= jobs[(size_t) i].nt) continue;
+                    const cpu::ExpertJobMulti job = jobs[(size_t) i];
+                    int j = i;
+                    do {
+                        jobs[(size_t) j] = jobs[(size_t) j - 1];
+                        --j;
+                    } while (j > 0 && jobs[(size_t) j - 1].nt < job.nt);
+                    jobs[(size_t) j] = job;
+                }
+            }
             tier->pool()->start_split_multi_native(f, jobs.data(), nj);
             tier->pool()->finish_split_multi_native();
         }
@@ -203,16 +217,25 @@ struct TierExperts::Impl {
 
     // The tier's placement into the tables; false when an expert has no place at all.
     bool place(cudaStream_t stream, std::string& err, bool window = false) {
+        if (tier->tier_failed()) {
+            tables = false;
+            residency.fail();
+            err = "mistral5: expert tier failed before placement";
+            return false;
+        }
         const auto& res = tier->residency_table();
-        const bool incremental = window && tables && same_backing();
-        if (incremental && res == seen_res) return true;
+        const auto& ram = tier->ram_table();
+        const bool incremental = window && tables && same_backing() &&
+                                 res.size() == tab_n() && seen_res.size() == res.size() &&
+                                 ram.size() == tab_n() && seen_ram.size() == ram.size();
+        if (incremental && res == seen_res && ram == seen_ram) return true;
         bool changed = !tables;
         size_t next_on_card = residency.begin_refresh(incremental);
         tables = false;   // a failed rebuild or upload must force a full write on retry
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
             for (int e = 0; e < n_expert; ++e) {
-                if (incremental && res[base + e] == seen_res[base + e]) continue;
+                if (incremental && res[base + e] == seen_res[base + e] && ram[base + e] == seen_ram[base + e]) continue;
                 const core::ExpertTier::Source s = tier->locate(l, e);
                 unsigned long long t = 0;
                 const uint8_t* hb = nullptr;
@@ -252,8 +275,12 @@ struct TierExperts::Impl {
                 return false;
             }
         }
-        if (incremental) seen_res = res;
-        else remember();
+        if (incremental) {
+            seen_res = res;
+            seen_ram = ram;
+        } else {
+            remember();
+        }
         residency.commit(tab_n(), next_on_card);
         off = !residency.all_on_card;
         mtp_on_card = 0;
@@ -278,18 +305,20 @@ struct TierExperts::Impl {
     void remember() {
         seen_res = tier->residency_table();
         seen_ram = tier->ram_table();
+        seen_epoch = tier->backing_epoch();
         seen_failed = tier->tier_failed();
         const auto& ps = tier->peers();
         seen_peer.resize(ps.size());
         for (size_t i = 0; i < ps.size(); ++i) seen_peer[i] = ps[i]->residency();
     }
 
-    // Between windows, when RAM and the peer cards have stayed put, only a changed primary slot index
-    // needs a new lookup. Lending, reclaiming or resizing slots can change their addresses at the same
-    // index, so those paths call prompt_begin for a full rebuild.
+    // Between windows, when VMM backing and peer cards have stayed put, only changed primary/RAM
+    // slot indices need a new lookup. Lending, reclaiming or resizing slots bumps backing_epoch()
+    // so those paths force a full rebuild.
     bool same_backing() const {
-        if (tier->tier_failed() != seen_failed || tier->ram_table() != seen_ram) return false;
+        if (tier->tier_failed() != seen_failed || tier->backing_epoch() != seen_epoch) return false;
         const auto& ps = tier->peers();
+        if (!ps.empty() && tier->ram_table() != seen_ram) return false;
         if (ps.size() != seen_peer.size()) return false;
         for (size_t i = 0; i < ps.size(); ++i)
             if (ps[i]->residency() != seen_peer[i]) return false;
@@ -489,8 +518,11 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
     if (draft && p.tables && p.tier->peers().empty() && !p.tier->tier_failed() && p.same_backing() &&
         p.n_layers == p.learn_layers + 1) {
         const auto& res = p.tier->residency_table();
+        const auto& ram = p.tier->ram_table();
         if (res.size() == p.seen_res.size() && res.size() == p.tab_n() &&
-            std::equal(res.end() - p.n_expert, res.end(), p.seen_res.end() - p.n_expert))
+            ram.size() == p.seen_ram.size() && ram.size() == p.tab_n() &&
+            std::equal(res.end() - p.n_expert, res.end(), p.seen_res.end() - p.n_expert) &&
+            std::equal(ram.end() - p.n_expert, ram.end(), p.seen_ram.end() - p.n_expert))
             return true;
     }
     return p.ready(stream, err, true);
@@ -511,6 +543,7 @@ void TierExperts::peer_send(int l, int rows, const float* x, const int32_t* ids,
 
 void TierExperts::ring(int l, int rows, const float* x, cudaStream_t stream) {
     Impl& p = *impl_;
+    if (l < p.learn_layers && p.residency.all_on_card && p.tier->peers().empty()) return;
     moe_ring(choices(l, rows), rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream, false,
              p.direct_on && l < p.pd->layers() ? p.pd->link(l).has : nullptr);
 }
@@ -531,8 +564,9 @@ void TierExperts::merge_peer(int l, int rows, const int32_t* ids, float* out, cu
 void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm,
                         size_t warm_bytes) {
     Impl& p = *impl_;
-    moe_merge(choices(l, rows), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
-              p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
+    if (l >= p.learn_layers || !p.residency.all_on_card || !p.tier->peers().empty())
+        moe_merge(choices(l, rows), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
+                  p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
     if (l >= p.learn_layers) return;   // draft experts do not participate in promotions
     if ((l + 1) % p.layers_per_event && l + 1 < p.learn_layers) return;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
@@ -551,8 +585,14 @@ void TierExperts::issue_copies() {
     learn_and_issue_ordered(
         p.learn_layers, p.layers_per_event,
         [&](std::string& err) { return p.learn(err, /*wait_merge=*/true) && p.copies.submit(err); },
-        [&](int l, int group) { p.tier->issue_after(l, p.done_ev[(size_t) group]); },
+        [&](int l, int group) {
+            const int lo = group * p.layers_per_event;
+            if (l != lo) return;
+            const int hi = std::min(lo + p.layers_per_event, p.learn_layers);
+            p.tier->issue_after_layers(lo, hi, p.done_ev[(size_t) group]);
+        },
         [&](const std::string& err) { p.fail(err); });
+    if (p.tier->tier_failed()) p.fail("VRAM expert tier copy submission failed");
 }
 
 void TierExperts::end_window(int rows, cudaStream_t stream) {

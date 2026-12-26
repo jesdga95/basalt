@@ -67,7 +67,11 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     for (;;) {
         bool short_pool = false;
         std::string e;
-        const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
+        const uint64_t raw_prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
+        // Elastic ext_ copy slots sit inside the prompt room during decode and are shrunk on demand by
+        // PromptPath::begin(), so they already count toward prompt headroom alongside optional decode copies.
+        const uint64_t ext_b = has_homes && !tier->frozen() ? tier->ext_mapped_bytes() : 0;
+        const uint64_t prompt_room = raw_prompt_room > ext_b ? raw_prompt_room - ext_b : 0;
         const uint64_t keep_free = kv_ensure_keep_free(tier->free_floor(), prompt_room, st, m_.experts()->copy_bytes());
         if (pk_.back(positions, pool, stream_, short_pool, e, keep_free)) break;
         bool pool_short = false;
@@ -87,6 +91,12 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             continue;
         }
         if (m_.reclaim_idle_kv(this, 0, pk_.growth(positions), keep_free, true)) continue;
+        // When elastic ext_ holds the prompt reserve, try dropping only the leftover soft prompt slack before
+        // shrinking and reloading the whole ext_ arena (still shrinking if free_floor itself is short).
+        if (has_homes && ext_b > 0 && st.keep_prompt && prompt_room > 0) {
+            st.keep_prompt = false;
+            continue;
+        }
         const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
         if (step == KvEnsureStep::DropPromptRoom) {
             st.keep_prompt = false;

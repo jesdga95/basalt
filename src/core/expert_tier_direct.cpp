@@ -164,13 +164,13 @@ void ExpertTier::seed_direct_ext() {
     };
     const int64_t nb = base_slots();
     std::vector<Item> items;
-    items.reserve((size_t) n_layers_ * (size_t) ext_per_layer_);
+    items.reserve((size_t) ext_slots());
     for (int l = 0; l < n_layers_; ++l) {
         const size_t base = (size_t) l * (size_t) n_expert_;
-        const int64_t xlo = nb + (int64_t) l * ext_per_layer_;
-        std::vector<uint8_t> claimed((size_t) ext_per_layer_, 0);
+        const int64_t xlo = nb + ext_lo(l), xn = ext_n(l);
+        std::vector<uint8_t> claimed((size_t) xn, 0);
         int64_t free_slots = 0;
-        for (int64_t s = 0; s < ext_per_layer_; ++s) {
+        for (int64_t s = 0; s < xn; ++s) {
             if (owner_[(size_t) (xlo + s)] >= 0) claimed[(size_t) s] = 1;
             else ++free_slots;
         }
@@ -184,7 +184,7 @@ void ExpertTier::seed_direct_ext() {
             // Tightest-fit empty ext_ slot matching capacity (respects multi-class ext_cap_ on v8 packs).
             int64_t best_s = -1;
             uint64_t best_cap = ~0ull;
-            for (int64_t s = 0; s < ext_per_layer_; ++s) {
+            for (int64_t s = 0; s < xn; ++s) {
                 if (claimed[(size_t) s]) continue;
                 const uint64_t cap = slot_cap(l, (int32_t) (xlo + s));
                 if (cap >= bytes && cap < best_cap) {

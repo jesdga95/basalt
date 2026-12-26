@@ -22,7 +22,8 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
 
 - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
   scale per 32 values), quantized from the FP32 rows once a product. CPU experts use 8-bit inputs for the up projection.
-  With all experts backed by RAM on one card and AVX2 + FMA or AVX-512 available, the column-major sparse `W_down` kernel
+  With all experts backed by RAM on one card (including mixed-home single-GPU tiers where GPU homes and RAM together
+  hold the layer with no file tier) and AVX2 + FMA or AVX-512 available, the column-major sparse `W_down` kernel
   reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
   A second card quantizes an expert's input with the main card's own instruction sequence, so an expert gives the same rows on
   either card. A greedy reply can depend on expert placement because the CPU and GPU products round differently.
@@ -39,10 +40,12 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   synthetic rows the copy put one 9.3 further below the best than it is, its own error and the best row's together. Five seeded requests of 600
   tokens gave the whole head's tokens.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
-  values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
-  fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
-  a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
-  FP32 bits; both are within 1e-6 of an FP64 reference.
+  values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. The fused
+  squared-ReLU MXFP8 epilogue uses `tanh.approx.f32` (matching the SwiGLU softcap epilogue, within 1 E4M3 ulp of FP32
+  `tanhf` followed by `quantize_tokens`). A read of 32 rows or fewer runs as decode windows. Prompt chunks of 64 rows
+  or more scan the DeltaProduct state in BF16 on the tensor cores, 16 rows at a time (about 3e-3 relative state error
+  against FP64), reusing idle workspace scratch with zero extra VRAM; smaller chunks and runs without scratch fall back
+  to the FP32 scalar scan (within 1e-6 of FP64).
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows. Above 262,144 visible keys, eligible groups of 128 prompt
   queries estimate a cutoff per row from a sample. Above 524,288 keys a single 32-query panel also qualifies.
@@ -151,6 +154,40 @@ kernel reduces 16-element half-blocks in lane-interleaved order), this is not bi
 diverge on mixed homes (4 of 6 prompts diverged at `150/362`; copies-only `512` RAM / `150` copies matched all 747
 tokens). Pinned ABBA decode latency at 475 W (ms/window): conversation `7.343 → 5.778`, structured `9.908 → 7.340`,
 prose `5.813 → 4.362`.
+
+### Single-GPU TC WY prompt scan, `relu2` `tanh.approx`, and weighted elastic copy slots
+
+Scored across all 417 conversations (`493,592` raw rows, `491,059` scored assistant rows, zero target exclusions for
+PPL, `--max-context 36864 --prompt-cache 0 --spec 0 --kv fp8`, `score_top=256`, `ppl_t=16`, `2,000` paired conversation
+bootstrap resamples against `ref_mistral5_nano_assistant.safetensors` SHA-256
+`d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76` on `Mistral-5-Nano-Preview-MXFP4.basalt` SHA-256
+`a4112e8130f4ac34979a4e3b41ef93327786e5cb85a8ccc64d8a25a653fcc200`, RTX 5090 32 GB, Linux `sm_120`):
+
+- **Active mixed-home placement** (`3ee1e4fb6` vs `0e9bbfa64`, CUDA 13.4; both arms `233` VRAM homes + `279` RAM
+  experts per layer; baseline `532` uniform copy slots (`252/layer`, `86.80%` decode hit rate) → candidate `1,484`
+  weighted copy slots (`286/layer [241..397 weighted]`, `27` prompt `ext_` loans of `1.80 GiB`, `94.00%` decode hit
+  rate); missing reference IDs bounded by row minimum `2,735,457` / `2,737,586`; prompt `2,529.8 → 3,342.5 tok/s`,
+  decode `457.2 → 553.9 tok/s`):
+
+| Metric (mixed-home, 491,059 assistant rows, 417 convs) | Baseline (`3ee1e4fb6`) | Candidate (`0e9bbfa64`) | Paired delta (`B − A`) |
+| --- | ---: | ---: | ---: |
+| Mean KLD | `0.006007 ± 0.000161` | `0.006026 ± 0.000159` | `+0.000019 ± 0.000022` (`+0.86σ`) |
+| Top-1 agreement | `97.3013% ± 0.0600%` | `97.3030% ± 0.0598%` | `+0.0016 ± 0.0203 pp` (`+0.08σ`) |
+| PPL / BF16 | `1.005422 ± 0.000200` | `1.005322 ± 0.000197` | `PPL(B)/PPL(A) = 0.999900 ± 0.000095` |
+
+- **Copies-only placement** (`381f15bc4` vs `0e9bbfa64`, CUDA 13.3, 475 W; both arms `512` RAM homes + `285` GPU copies
+  per layer; missing reference IDs bounded by row minimum `2,738,150` / `2,739,599`):
+
+| Metric (copies-only, 491,059 assistant rows, 417 convs) | Baseline (`381f15bc4`) | Candidate (`0e9bbfa64`) | Paired delta (`B − A`) |
+| --- | ---: | ---: | ---: |
+| Mean KLD | `0.006033` | `0.006027` | `−0.000006 ± 0.000014` |
+| Top-1 agreement | `97.2889%` | `97.3066%` | `+0.0177 ± 0.0112 pp` |
+| PPL / BF16 | `1.005416 ± 0.000205` | `1.005387 ± 0.000203` | `PPL(B)/PPL(A) = 0.999971 ± 0.000055` |
+
+All paired deltas are within noise on both active mixed-home and copies-only placements. On a pinned fixed-placement
+control (`--diag-tier-frozen --expert-cache 6272`, `224` VRAM + `288` RAM, 21 smoke conversations / `26,133` assistant
+rows), decode scoring is bit-exact (`Δ KLD = 0.000000`, `Δ top-1 = 0.0000 pp`, `PPL(B)/PPL(A) = 1.000000`,
+`max|Δlogp| = 0`).
 
 ## Reproduce
 

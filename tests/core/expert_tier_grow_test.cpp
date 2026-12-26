@@ -6,7 +6,6 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -843,6 +842,108 @@ int main() {
                 CHECK(resident == tier.slots());
             }
             platform::close_fd(mfd);
+        }
+    }
+
+    // 9. Mixed-home weighted elastic ext_, explicit cap uniformity, backing_epoch monotonicity, and cold-tie copy preference.
+    {
+        auto count_layer = [&](core::ExpertTier& tier, int l) {
+            int c = 0;
+            for (int e = 0; e < kExperts; ++e) c += (tier.locate(l, e).dev != nullptr);
+            return c;
+        };
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        CHECK(core::device_memory(-1, free_b, total_b, why));
+        const uint64_t home_room = 8 * one_each + one_each / 2;
+        const uint64_t total_room = 24 * one_each + one_each / 2;
+        if (free_b > total_room + (64ull << 20)) {
+            // 9a. Weighted ext_ under automatic single-card mixed-home sizing + shrink/grow(live_fit).
+            {
+                uint64_t fb = 0, tb = 0;
+                CHECK(core::device_memory(-1, fb, tb, why));
+                auto sp = make_spec(0, /*keep_homes=*/true, "weighted-ext-homes");
+                sp.diag_tier_ram = -1;
+                sp.diag_tier_vram = -1;
+                sp.weight_home_copies = true;
+                sp.layer_weights = {1.8f, 1.4f, 0.5f, 0.3f};
+                core::ExpertTier::Reserve res;
+                res.homes = fb - home_room;
+                res.beside_homes = fb - total_room;
+                res.modules = 0;
+                auto tier_p = std::make_unique<core::ExpertTier>(sp);
+                auto& tier = *tier_p;
+                core::LoadPlan plan;
+                core::Loader loader;
+                const bool ok = tier.open(res, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+                CHECK(ok);
+                if (ok) {
+                    const uint64_t ep0 = tier.backing_epoch();
+                    const int64_t nh = tier.main_card_homes();
+                    const int64_t full_slots = tier.slots();
+                    CHECK(ep0 > 0 && nh > 0 && full_slots > kLayers * nh && full_slots < kLayers * kExperts);
+                    const int c0 = count_layer(tier, 0), c3 = count_layer(tier, kLayers - 1);
+                    CHECK(c0 > c3);
+                    int n_res = 0;
+                    CHECK(verify_all_resident(tier, 0, data, blob, n_res) && n_res == full_slots);
+                    tier.shrink();
+                    const uint64_t ep1 = tier.backing_epoch();
+                    CHECK(ep1 > ep0 && tier.ext_mapped_bytes() == 0 && tier.slots() == kLayers * nh);
+                    // Constrained live_fit: raise free_floor so only a partial ext_ fits, verify 0 < trimmed < full.
+                    uint64_t fb_shrunk = 0, tb_shrunk = 0;
+                    CHECK(core::device_memory(-1, fb_shrunk, tb_shrunk, why));
+                    const int64_t partial_budget = (int64_t) ((fb_shrunk - (6 * one_each + (2ull << 20))) >> 20);
+                    if (partial_budget > 0) {
+                        tier.set_free_floor(partial_budget);
+                        CHECK(tier.grow(/*live_fit=*/true));
+                        const int64_t trimmed = tier.slots();
+                        CHECK(trimmed > kLayers * nh && trimmed < full_slots);
+                        CHECK(verify_all_resident(tier, 0, data, blob, n_res) && n_res == trimmed);
+                        // Zero-capacity live_fit fallback: leave less than 1 slot above free_floor.
+                        tier.shrink();
+                        tier.set_free_floor((int64_t) ((fb_shrunk >> 20) + 8));
+                        CHECK(tier.grow(/*live_fit=*/true));
+                        CHECK(tier.ext_mapped_bytes() == 0 && tier.slots() == kLayers * nh && !tier.tier_failed());
+                        // Restore original floor and verify full ext_ re-opens cleanly.
+                        tier.set_free_floor(-1);
+                    }
+                    CHECK(tier.grow(/*live_fit=*/true));
+                    const uint64_t ep2 = tier.backing_epoch();
+                    CHECK(ep2 > ep1 && tier.slots() == full_slots);
+                    CHECK(verify_all_resident(tier, 0, data, blob, n_res) && n_res == full_slots);
+                }
+            }
+
+            // 9b. Explicit expert_cache cap stays uniform per layer even when weight_home_copies is enabled.
+            {
+                uint64_t fb = 0, tb = 0;
+                CHECK(core::device_memory(-1, fb, tb, why));
+                auto sp = make_spec(0, /*keep_homes=*/true, "weighted-ext-capped");
+                sp.diag_tier_ram = -1;
+                sp.diag_tier_vram = -1;
+                sp.weight_home_copies = true;
+                sp.layer_weights = {1.8f, 1.4f, 0.5f, 0.3f};
+                sp.expert_cache = kLayers * 20;
+                core::ExpertTier::Reserve res;
+                res.homes = fb - home_room;
+                res.beside_homes = fb - (total_room + (4ull << 20));
+                res.modules = 0;
+                auto tier_p = std::make_unique<core::ExpertTier>(sp);
+                auto& tier = *tier_p;
+                core::LoadPlan plan;
+                core::Loader loader;
+                const bool ok = tier.open(res, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+                CHECK(ok);
+                if (ok) {
+                    const int c0 = count_layer(tier, 0);
+                    CHECK(c0 == 20);
+                    for (int l = 1; l < kLayers; ++l) CHECK(count_layer(tier, l) == c0);
+                }
+            }
+
+#include "expert_tier_grow_test_ext.inc"
+        } else {
+            std::printf("expert_tier_grow_test: skipped case 9 (insufficient free VRAM)\n");
         }
     }
 

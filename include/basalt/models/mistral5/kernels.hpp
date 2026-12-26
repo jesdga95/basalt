@@ -45,7 +45,8 @@ struct StreamRead {
     float* out = nullptr;
     void* out_q = nullptr;
     void* out_mx = nullptr;   ///< prompt read into MXFP8 planes in place of out and out_q
-    uint16_t* out_bf16 = nullptr;   ///< with out_mx on the last read, also round the same float to BF16 for GDP
+    uint16_t* out_bf16 = nullptr;   ///< round the normed float to BF16 (with out_mx for GDP, or out_bf16_lo for router split)
+    uint16_t* out_bf16_lo = nullptr;   ///< with out_bf16 (no out_mx): also store bf16(y - f32(out_bf16))
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -480,5 +481,13 @@ void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const fl
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,
                      size_t scratch_bytes = 0);
+
+/// Strided chunk-16 BF16 tensor-core WY DeltaProduct prompt scan (`ld >= s.conv_cols()`, `ld_ab >= s.heads * (1 + s.n +
+/// s.rec_n())`, supporting either packed `ab` records or raw prepared `ab` without `gdp_gram`; `ab` must still have room
+/// for packed records in case of fallback). Falls back to `gdp_gram` + `gdp_scan_prompt` when `rows < 64`, `n != 3`,
+/// unaligned, or `scratch` is null / too small. `force_vtile` (0 = auto, 16 or 32) is for tests.
+void gdp_scan_tc(const float* conv, int64_t ld, float* ab, int64_t ld_ab, const float* state, float* state_out,
+                 int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,
+                 size_t scratch_bytes = 0, bool ab_packed_rec = false, int force_vtile = 0);
 
 }  // namespace basalt::models::mistral5
