@@ -370,6 +370,9 @@ int main() {
         k::gdn_recurrence_bf16(ss, hs, q2, dcw, dg, db, z2, gm, 1e-6f, work, y, T, nullptr, k::GdnGate::Silu,
                                nullptr, nullptr, nullptr, nullptr, HV);
         const auto full = host(y, T * VD * 2);
+        const auto full_state = host(ss, st0.size() * 4), full_hist = host(hs, C * 12);
+        ok &= report("gdn_recurrence_bf16 raw against norm output, state and history",
+                     full_state == host(s4, st0.size() * 4) && full_hist == host(h4, C * 12));
         ok &= gdn_reference(qb, hist, cw, gate, beta, st0, full, HV);
         ck(cudaMemcpy(ss, st0.data(), st0.size() * sizeof(float), cudaMemcpyHostToDevice), "reset state");
         ck(cudaMemcpy(hs, hist.data(), hist.size() * sizeof(float), cudaMemcpyHostToDevice), "reset history");
@@ -381,8 +384,8 @@ int main() {
                                    nullptr, nullptr, nullptr, nullptr, HV);
         }
         ok &= report("gdn_recurrence_bf16 split rows, state and history",
-                     host(y, T * VD * 2) == full && host(ss, st0.size() * 4) == host(s4, st0.size() * 4) &&
-                         host(hs, C * 12) == host(h4, C * 12));
+                     host(y, T * VD * 2) == full && host(ss, st0.size() * 4) == full_state &&
+                         host(hs, C * 12) == full_hist);
         cudaFree(ss);
         cudaFree(hs);
     }
