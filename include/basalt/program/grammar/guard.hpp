@@ -131,6 +131,7 @@ private:
     // 1: fed, 0: not allowed
     bool feed(int32_t token) { return feed_state(state_, token); }
     bool feed_state(State& s, int32_t token) const;
+    bool guard_call_tokens(const State& s) const;
     // A form with call_start: what a token does before the grammar's own trigger sees it, and the text it leaves behind.
     Hold hold_call(State& s, int32_t token, const std::string& b) const;
     void note_said(State& s, int32_t token, const std::string& b) const;
