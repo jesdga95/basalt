@@ -854,8 +854,12 @@ int main() {
         check(fits(s_lone, 0, lone_edge) && !fits(s_lone, 0, lone_edge - 1) && !fits(s_lone, 0, 0),
               "auto stays all-VRAM down to the last byte of one conversation and its window graphs");
         check(!fits(s_lone, 0, scratch + keep_free + conv_raw), "auto counts the window graphs that attach asks for");
-        check(fits(s_dev, 0, lone_edge), "auto's slots share the pool: one whole conversation is enough");
-        const uint64_t full_edge = scratch + keep_free + kSessionOwn + (uint64_t) sessions * (dev_c + kSessionGraphs);
+        const auto two_slots = kv_floor_shape(mp, kv, ctx, 2, true, rows, gran);
+        const uint64_t shared_edge = lone_edge + kAutoUncounted;
+        check(!fits(two_slots, 0, lone_edge) && !fits(two_slots, 0, shared_edge - 1) && fits(two_slots, 0, shared_edge),
+              "two slots keep the attach margin beside one full conversation, spilling one byte below");
+        check(fits(s_dev, 0, shared_edge), "many slots share one pool and one attach margin");
+        const uint64_t full_edge = shared_edge + (uint64_t) (sessions - 1) * (dev_c + kSessionGraphs);
         check(fits(s_dev, -1, full_edge) && !fits(s_dev, -1, full_edge - 1), "auto spills when --kv-pool full does not fit in VRAM");
 
         // Once it spills, a lone slot keeps the layers that fit past the margin and puts only the rest in host memory.

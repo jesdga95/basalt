@@ -249,16 +249,18 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         embd_pinnable);
 }
 
+static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounted : 0; }
+
 // `--kv-resident auto` on one card is placed as `--kv-resident 0` is, every cell in VRAM: token_embd leaves the card before
 // any global layer does. What the check after it counts past that placement (the window graphs, the pool's page rounding,
 // an image encoder's modules past their estimate) comes off the free bytes, or a card short of it alone would keep the
 // embedding and spill layers.
 SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
                                         bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes) {
-    constexpr uint64_t kPast = kSessionGraphs + 80 * kMiB;
+    const uint64_t past = kSessionGraphs + auto_attach_margin(req.sessions) + 80 * kMiB;
     model::LoadRequest device = req;
     device.kv_host_vmm = device.kv_host_vmm_auto = false;
-    return plan_single_card_placement(pack, device, want, kv, free_vram > kPast ? free_vram - kPast : 0, vram_known, host_pinnable,
+    return plan_single_card_placement(pack, device, want, kv, free_vram > past ? free_vram - past : 0, vram_known, host_pinnable,
                                       adapter_bytes);
 }
 
@@ -294,6 +296,9 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
 bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t workspace, uint64_t reserve, uint64_t conv,
                     uint64_t free_b) {
     // plan()'s sum, then the pool attach() budgets: what a session keeps beside it comes off first
+    const uint64_t margin = auto_attach_margin(dev.plan.slots);
+    if (free_b < margin) return false;
+    free_b -= margin;
     const uint64_t need = workspace + reserve + conv, held = workspace + reserve + kSessionOwn;
     const uint64_t one = dev.plan.conv(dev.plan.context);
     if (need > free_b || held + one + kSessionGraphs > free_b) return false;
