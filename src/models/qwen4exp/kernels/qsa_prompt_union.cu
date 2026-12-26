@@ -322,8 +322,6 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
 
 }  // namespace
 
-bool qsa_prompt_union_integer_qk() { return kIntegerQk; }
-
 bool qsa_prompt_union_nvfp4_ready() {
     return split_d_nvfp4_ready<true, true>();
 }

@@ -1,10 +1,11 @@
 // src/models/qwen4exp/kernels/qsa_prompt_union_ada.cuh - union_attn_kernel (qsa_prompt_union_tile.cuh) over an int8
 // pool below compute capability 9.0, where an FP32 accumulator halves the FP16 tensor cores' rate.  The same tiles,
 // softmax and outputs; what differs:
-//   - QK runs on the pool's int8 codes, exact: a query row is 15-bit integers under one scale, split into two int8
-//     halves (128 hi + lo), and a key's four per-64 scales multiply the integer sums;
-//   - PV sums a stage in FP16 and joins the FP32 state a stage at a time.  The probabilities (at most 1, kKeys of them)
-//     go in over kProbUnit, so a sum stays inside FP16's range for values up to 65504 kProbUnit / kKeys = 16,376;
+//   - QK sums the pool's int8 codes as integers: a query row is rounded to 15-bit integers under one scale, split into
+//     two int8 halves (128 hi + lo), and a key's four per-64 scales multiply the integer sums;
+//   - PV sums a stage in FP16 and joins the FP32 state a stage at a time.  The probabilities go in over a power of two
+//     set by the stage's largest V scale (prob_unit), so a sum stays inside FP16's range whatever the pool holds and a
+//     small V does not fall under it;
 //   - K and V of a stage arrive together, a stage ahead, so a stage waits for memory once.
 #pragma once
 
@@ -58,7 +59,6 @@ __global__ void __launch_bounds__(256, 1)
                          uint16_t* __restrict__ o16, RowQ rq) {
     using S = UnionI8Smem;
     constexpr int N = S::kKeys;
-    constexpr float kProbUnit = 16.0f;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     S& s = *reinterpret_cast<S*>(smem_raw);
     const int group = (int) gridDim.x - 1 - (int) blockIdx.x, head = blockIdx.y;
@@ -194,6 +194,22 @@ __global__ void __launch_bounds__(256, 1)
         }
     };
 
+    // The unit a stage's probabilities go in over.  A scale under 2^(e - 14), e its FP16 exponent field, times 127 codes,
+    // 64 keys and probabilities of at most 2^(17 - e) sums to under 65,024.  Below e = 2 a probability would leave the range.
+    auto prob_unit = [&](const S::Stage& d) {
+        const uint4 w = *reinterpret_cast<const uint4*>(d.vs + lane * 8);
+        const unsigned word[4] = {w.x, w.y, w.z, w.w};
+        unsigned e = 2u;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned x = (word[j / 2] >> (16 * (j & 1) + 10)) & 0x1fu;
+            if (x < 0x1fu) e = max(e, x);   // inf and NaN read as 0 (finite_scale)
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) e = max(e, __shfl_xor_sync(0xffffffffu, e, o));
+        return __uint_as_float((e + 110u) << 23);   // 2^(e - 17)
+    };
+
     float acc[16][4];
 #pragma unroll
     for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
@@ -287,6 +303,7 @@ __global__ void __launch_bounds__(256, 1)
             smx[h] = mx[h] == -INFINITY ? 0.0f : mx[h] * scale;
             alpha[h] = ex2(__fmaf_rn(prev, scale, -smx[h]));
         }
+        const float unit = prob_unit(now), per_unit = __uint_as_float(0x7f000000u - __float_as_uint(unit));   // 1 / unit
         unsigned pf[N / 16][2];
         float ts[2] = {0.0f, 0.0f};
 #pragma unroll
@@ -297,8 +314,7 @@ __global__ void __launch_bounds__(256, 1)
                 pr[j] = ex2(__fmaf_rn(score[n][j], scale, -smx[j % 2]));
                 ts[j % 2] += pr[j];
             }
-            const unsigned packed[2] = {pack_h2(pr[0] * (1.0f / kProbUnit), pr[1] * (1.0f / kProbUnit)),
-                                        pack_h2(pr[2] * (1.0f / kProbUnit), pr[3] * (1.0f / kProbUnit))};
+            const unsigned packed[2] = {pack_h2(pr[0] * per_unit, pr[1] * per_unit), pack_h2(pr[2] * per_unit, pr[3] * per_unit)};
             const int src = lid * 8 + gid / 2;
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
@@ -322,8 +338,8 @@ __global__ void __launch_bounds__(256, 1)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&part[h]));
-                acc[n][2 * h] = __fmaf_rn(acc[n][2 * h], alpha[0], v.x * kProbUnit);
-                acc[n][2 * h + 1] = __fmaf_rn(acc[n][2 * h + 1], alpha[1], v.y * kProbUnit);
+                acc[n][2 * h] = __fmaf_rn(acc[n][2 * h], alpha[0], v.x * unit);
+                acc[n][2 * h + 1] = __fmaf_rn(acc[n][2 * h + 1], alpha[1], v.y * unit);
             }
         }
     }
