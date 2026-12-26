@@ -8,7 +8,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     core::OnDevice here(device_);
     for (auto& p : stq_peers_)
         if (p) p->close();
-    stop_prefetch();
+    (void) stop_prefetch();
     if (copy_) cudaStreamSynchronize(copy_);
     for (auto ev : file_free_) if (ev) cudaEventDestroy(ev);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
@@ -38,6 +38,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventDestroy(h_done_[i]);
     if (cpu_hrows_done_ev_) cudaEventDestroy(cpu_hrows_done_ev_);
+    if (ring_free_) cudaEventDestroy(ring_free_);
     if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
     if (ids_ev_out_) cudaEventDestroy(ids_ev_out_);
     if (x_f16_ev_) cudaEventDestroy(x_f16_ev_);
@@ -138,7 +139,9 @@ bool PrefillFfnImpl::init(std::string& err) {
          cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&x_f16_ev_, cudaEventDisableTiming) == cudaSuccess &&
-         cudaEventCreateWithFlags(&cpu_hrows_done_ev_, cudaEventDisableTiming) == cudaSuccess;
+         cudaEventCreateWithFlags(&cpu_hrows_done_ev_, cudaEventDisableTiming) == cudaSuccess &&
+         cudaEventCreateWithFlags(&ring_free_, cudaEventDisableTiming) == cudaSuccess;
+    file_ready_ = std::vector<core::FileReads::ReadState>((size_t) g_.n_expert);
     if (!ok) {
         err = "out of memory for the prefill expert buffers";
         return false;
@@ -255,7 +258,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         ids_x_f16_ready_ = true;
     }
     if (il == tier_lo_) {
-        stop_prefetch();
+        if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
         ahead_primed_ = true;
         if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
@@ -341,7 +344,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         return false;
     }
     if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
-        stop_prefetch();
+        if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
         if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
     }
@@ -360,13 +363,24 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     std::vector<int> used;
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
+    const int tl = il - tier_lo_;
+    // The reads of all the layer's file experts start now, in launch order: the drive works while the launches run.
+    files_ = {};
+    std::copy_if(used.begin(), used.end(), std::back_inserter(files_.experts), [&](int e) { return in_file(tl, e); });
+    struct Drain {   // no read outlives the layer
+        core::FileReads& reads;
+        ~Drain() {
+            std::string ignored;
+            (void) reads.wait(ignored);
+        }
+    } const drain{blob_reads_};
+    if (!files_.experts.empty() && !start_files(tl, err)) return false;
     Share share;
     if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
 
     const bool zero_copy = direct_weights(el, g_);
     const bool early = il == early_layer_;
     early_layer_ = -1;
-    const int tl = il - tier_lo_;
     if ((size_t) tl < recent_.size())
         recent_[(size_t) tl].assign(used.begin(),
                                     used.begin() + std::min<size_t>(used.size(), prefillp::EarlyExperts::kSlots));
@@ -425,18 +439,9 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             B.h_w_gu[q] = dst;
             B.h_w_dn[q] = dst + L.down_off;
         }
-        if (!from_file.empty()) {
-            std::vector<core::FileReads::Blob> blobs;
-            blobs.reserve(from_file.size());
-            for (int q : from_file) {
-                const uint64_t e = (uint64_t) used[b0 + (size_t) q];
-                blobs.push_back({m_.pack().experts_range.offset + el.offset + e * el.blob_bytes, (uint64_t) L.bytes,
-                                 B.host + slot_ * (size_t) q});
-            }
-            if (!read_blobs(blobs, err)) return false;
-            for (int q : from_file)
-                if (!stage_ok(cudaMemcpyAsync(destination(q), B.host + slot_ * (size_t) q, L.bytes, cudaMemcpyHostToDevice,
-                                              copy_), err)) return false;
+        for (int q : from_file) {
+            const uint8_t* const src = take_file(tl, used[b0 + (size_t) q], err);
+            if (!src || !stage_ok(cudaMemcpyAsync(destination(q), src, L.bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
         }
         if (zero_copy) {
             const size_t bytes = (size_t) nb * sizeof(void*);
@@ -506,6 +511,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         b0 += (size_t) nb;
         pos += rows;
     }
+    if (!files_.experts.empty() && !stage_ok(cudaEventRecord(ring_free_, copy_), err)) return false;
     // The other card reuses the pinned staging once these copies finish.
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1 && !stage_ok(cudaStreamSynchronize(copy_), err)) return false;
     if (!finish_share(share, stream, err)) return false;
