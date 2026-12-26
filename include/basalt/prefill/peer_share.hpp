@@ -148,14 +148,17 @@ struct ShareRates {
 /// One layer's rates from two cards' links and clocks and the geometry: `link0`/`link1` and the main card's
 /// `sm_hz0` pass through; each card's products run `sm_hz * kMmqMacsPerSmCycle / (3.0 * n_embd * n_ff)` rows (a row of a
 /// layer's products is three matrices of `n_embd x n_ff` multiply-adds).
-inline ShareRates share_rates(double link0, double sm_hz0, double link1, double sm_hz1, int64_t n_embd, int64_t n_ff) {
+inline ShareRates share_rates(double link0, double sm_hz0, double link1, double sm_hz1, int64_t n_embd, int64_t n_ff,
+                              double rows0_cal = 0.0, double rows1_cal = 0.0) {
     ShareRates r;
     r.link0 = link0;
     r.link1 = link1;
     r.sm_hz0 = sm_hz0;
     const double macs = 3.0 * (double) n_embd * (double) n_ff;
-    r.rows0 = sm_hz0 * kMmqMacsPerSmCycle / macs;
-    r.rows1 = sm_hz1 * kMmqMacsPerSmCycle / macs;
+    // Calibrated (measured on the card) rows/sec win over the SM x clock
+    // model when available; the model stays the fallback.
+    r.rows0 = rows0_cal > 0.0 ? rows0_cal : sm_hz0 * kMmqMacsPerSmCycle / macs;
+    r.rows1 = rows1_cal > 0.0 ? rows1_cal : sm_hz1 * kMmqMacsPerSmCycle / macs;
     return r;
 }
 /// `ram_rows[i]`: the rows of the i-th expert from pinned host memory that the second card may take, in the order it

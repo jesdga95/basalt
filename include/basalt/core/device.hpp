@@ -58,6 +58,28 @@ struct DeviceRates {
 };
 DeviceRates device_rates(int ordinal);
 
+// Measured expert-row throughput of `ordinal` for one layer's expert products
+// (gate/up + down, FP16 tensor cores) at the given geometry, in rows per
+// second. A small timing microbench on the card itself, cached per
+// (ordinal, n_embd, n_ff); 0 when the geometry is not benchable or the
+// bench fails, in which case callers keep the SM x clock model pricing.
+double calibrate_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff);
+
+// Measured decode-shape expert service rate of `ordinal` in weight bytes
+// per second: one gate/up + down expert product at M=16 rows (a decode
+// window of <=4 rows padded to one warp tile), median of 5. Decode reads
+// each expert's weights once, so this streaming rate -- not the M=2048
+// prefill rows/s above -- prices how many experts a card should hold.
+// 0 on failure; cached per (device, geometry).
+double calibrate_decode_expert_rate(int ordinal, int64_t n_embd, int64_t n_ff);
+
+// Measured one-direction host<->device copy rate of `ordinal` in bytes per
+// second (pinned 64 MiB buffer, median of 5). Used when the driver reports
+// no PCIe link for the card (integrated GPUs), where device_rates() leaves
+// link_bytes 0 and the prompt-share planner would otherwise never run.
+// 0 on failure.
+double calibrate_link_bytes(int ordinal);
+
 // The free and total memory of `ordinal`'s card (negative: the current one). On failure `why` names the call, the error
 // and the card: "cudaMemGetInfo: out of memory (code 2), device 0 of 2".
 bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std::string& why);

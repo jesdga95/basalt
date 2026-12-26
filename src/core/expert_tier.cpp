@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
@@ -182,6 +183,38 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (cap_per_layer_ >= 0) {
         copies = (int) std::min<int64_t>(copies, cap_per_layer_);
         main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+    }
+    // Decode-rate guard: main homes above are sized by VRAM room alone, which
+    // on unified memory leaves the split to chance. Measure each card's
+    // decode-shape expert streaming rate (M=16, weight-bound) and, only when
+    // a peer streams faster than the main card, cap main homes to its rate
+    // share of the experts. A slower peer (Thor's iGPU vs the RTX) leaves
+    // main homes at the VRAM maximum, as measured tg A/Bs require.
+    if (s_.n_embd > 0 && s_.n_ff > 0 && s_.gpus.cards.size() > 1) {
+        int main_dev = 0;
+        if (cudaGetDevice(&main_dev) == cudaSuccess) {
+            decode_rate_main_ = core::calibrate_decode_expert_rate(main_dev, s_.n_embd, s_.n_ff);
+            decode_rate_peer_.clear();
+            double peer_rate = 0.0;
+            for (size_t c = 1; c < s_.gpus.cards.size(); ++c) {
+                const double r = core::calibrate_decode_expert_rate(s_.gpus.cards[c].device, s_.n_embd, s_.n_ff);
+                decode_rate_peer_.push_back(r);
+                peer_rate = std::max(peer_rate, r);
+            }
+            basalt::log::info(s_.area.c_str(),
+                              "decode calibration: main %.0f GB/s, fastest peer %.0f GB/s (main homes %d)",
+                              decode_rate_main_ / 1e9, peer_rate / 1e9, main_homes);
+            if (decode_rate_main_ > 0.0 && peer_rate > decode_rate_main_) {
+                const double share = decode_rate_main_ / (decode_rate_main_ + peer_rate);
+                const int target = (int) std::max<int64_t>(s_.top_k, std::llround(share * (double) n_expert_));
+                if (target < main_homes) {
+                    basalt::log::info(s_.area.c_str(),
+                                      "decode calibration: peer streams faster (%.0f vs %.0f GB/s); main homes %d -> %d",
+                                      peer_rate / 1e9, decode_rate_main_ / 1e9, main_homes, target);
+                    main_homes = target;
+                }
+            }
+        }
     }
 
     // The second cards (model::PeerHooks): each owns a block of layers and holds that block's second-card homes, so every
@@ -913,10 +946,32 @@ void ExpertTier::fill_share_rates() {
     cudaGetDevice(&main_dev);
     const core::DeviceRates r0 = core::device_rates(main_dev);
     rates_.assign((size_t) n_layers_, {});
+    const double rows0_cal = core::calibrate_rows_per_sec(main_dev, s_.n_embd, s_.n_ff);
     for (size_t card = 0; card < blocks_.lo.size() && card < peers_.size(); ++card) {
-        const core::DeviceRates r1 = core::device_rates(peers_[card]->device());
+        const int peer_dev = peers_[card]->device();
+        core::DeviceRates r1 = core::device_rates(peer_dev);
+        const double rows1_cal = core::calibrate_rows_per_sec(peer_dev, s_.n_embd, s_.n_ff);
+        // No driver-reported link (integrated GPUs): device_rates leaves
+        // link_bytes 0 and plan_stq_peer_split early-returns (no re-pricing
+        // ever). Measure the card's host<->device copy rate instead so the
+        // planner can decide.
+        if (r1.link_bytes <= 0.0) {
+            const double measured = core::calibrate_link_bytes(peer_dev);
+            if (measured > 0.0) {
+                basalt::log::info("basalt", "peer %d: no driver link rate; measured host<->device %.1f GB/s",
+                                  peer_dev, measured / 1e9);
+                r1.link_bytes = measured;
+            }
+        }
+        const double macs = 3.0 * (double) s_.n_embd * (double) s_.n_ff;
+        basalt::log::info("basalt", "rate calibration: main rows/s measured %.0f (model %.0f), "
+                                    "peer %d rows/s measured %.0f (model %.0f)%s",
+                          rows0_cal, r0.sm_hz * prefill::kMmqMacsPerSmCycle / macs, peer_dev,
+                          rows1_cal, r1.sm_hz * prefill::kMmqMacsPerSmCycle / macs,
+                          (rows0_cal > 0.0 && rows1_cal > 0.0) ? "" : " (fallback: model pricing)");
         for (int l = blocks_.lo[card]; l < blocks_.hi[card]; ++l) {
-            rates_[(size_t) l] = prefill::share_rates(r0.link_bytes, r0.sm_hz, r1.link_bytes, r1.sm_hz, s_.n_embd, s_.n_ff);
+            rates_[(size_t) l] = prefill::share_rates(r0.link_bytes, r0.sm_hz, r1.link_bytes, r1.sm_hz,
+                                                      s_.n_embd, s_.n_ff, rows0_cal, rows1_cal);
         }
     }
 }

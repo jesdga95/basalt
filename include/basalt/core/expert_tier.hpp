@@ -792,6 +792,8 @@ private:
     }
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
+    double decode_rate_main_ = 0;              ///< measured decode expert GB/s, main card
+    std::vector<double> decode_rate_peer_;     ///< measured decode expert GB/s, per peer
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_at_;   ///< v8: [layer * n_expert + expert], empty for a uniform model
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
