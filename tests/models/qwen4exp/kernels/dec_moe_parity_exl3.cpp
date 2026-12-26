@@ -225,7 +225,7 @@ bool run_direct_window(int dev, int H, int FF, int n_expert, const K::NativeExpe
         std::memcpy(h_xf + (size_t) st * ring.n_tok * H, x_host, (size_t) ring.n_tok * H * 4);
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
-    const int pblocks = K::dec_moe_peer_blocks(false, false, false, true);
+    const int pblocks = K::dec_moe_peer_blocks(false, false, true);
     if (pblocks <= 0) { std::printf("  EXL3 peer: the peer kernel cannot run on device %d\n", dev); return false; }
     if (bench) std::printf("  (peer device %d, %d blocks)\n", dev, pblocks);
     ck(cudaMemsetAsync(parr, 0, 64, s), "arrive");
@@ -237,7 +237,7 @@ bool run_direct_window(int dev, int H, int FF, int n_expert, const K::NativeExpe
     pa.n_embd = H; pa.n_ff = FF; pa.steps = steps; pa.scratch = pscr; pa.arrive = parr; pa.diag_m = h_diag;
     pa.stage_stamps_m = steps > 1 ? h_stage : nullptr;
     if (warm) { pa.rq = d_rq; pa.rs = d_rs; }
-    if (!K::dec_moe_peer_launch(pa, pblocks, s, false, false, true)) { std::printf("  EXL3 peer launch failed\n"); return false; }
+    if (!K::dec_moe_peer_launch(pa, pblocks, s, false, true)) { std::printf("  EXL3 peer launch failed\n"); return false; }
 
     double ring_us = 0;
     if (steps == 1) {
@@ -582,7 +582,7 @@ void exl3_peer_checks(bool bench) {
         std::memset(h_words, 0, 256);
         std::memset(h_diag, 0, K::kDmDiagWords * 4);
         ck(cudaSetDevice(1), "dev1");
-        const int pblocks = K::dec_moe_peer_blocks(false, false, false, true);
+        const int pblocks = K::dec_moe_peer_blocks(false, false, true);
         ck(cudaMemsetAsync(parr, 0, 64, s1), "arrive");
         K::DmPeerArgs pa;
         pa.rings_m = h_rings; pa.xq_m = h_xq; pa.xq_stride = xq_stride;
@@ -590,7 +590,7 @@ void exl3_peer_checks(bool bench) {
         pa.seq_m = h_words + 16; pa.done_m = h_words + 32; pa.rows_m = h_peer;
         pa.ptr = ptab1; pa.lay = d_lay1; pa.n_expert = NE; pa.k = K; pa.n_embd = H; pa.n_ff = FF;
         pa.steps = 1; pa.scratch = pscr; pa.arrive = parr; pa.diag_m = h_diag;
-        if (!K::dec_moe_peer_launch(pa, pblocks, s1, false, false, true)) ++g_fail;
+        if (!K::dec_moe_peer_launch(pa, pblocks, s1, false, true)) ++g_fail;
         ck(cudaSetDevice(0), "dev0");
         K::DmRouteArgs ra;
         ra.ids = d_ids; ra.x = d_x; ra.n_tok = T; ra.k = K; ra.n_embd = H; ra.n_expert = NE; ra.layer = 0;

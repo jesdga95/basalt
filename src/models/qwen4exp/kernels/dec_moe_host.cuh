@@ -296,11 +296,8 @@ bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
     return f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
 }
 
-static const void* dm_peer_fn(bool q2, bool mix = false, bool tile = false, bool exl = false) {
-    if (exl) return mix ? dm_peer_fn_x_m1() : dm_peer_fn_x_m0();
-    if (tile) return mix ? dm_peer_fn_t_m1() : dm_peer_fn_t_m0();
-    if (mix) return q2 ? dm_peer_fn_q1_m1() : dm_peer_fn_q0_m1();
-    return q2 ? dm_peer_fn_q1_m0() : dm_peer_fn_q0_m0();
+static const void* dm_peer_kernel_for(bool mix, bool tile, bool exl) {
+    return exl ? dm_peer_fn_exl3(mix) : tile ? dm_peer_fn_tile(mix) : dm_peer_fn(mix);
 }
 
 // the tile kernels' dynamic shared memory, set on the current device before an occupancy query or a launch
@@ -310,16 +307,16 @@ static bool dm_peer_tile_prepare(const void* fn) {
 
 bool dec_moe_peer_tile_ok() {
     cudaFuncAttributes at;
-    const bool ok = cudaFuncGetAttributes(&at, dm_peer_fn_t_m0()) == cudaSuccess;
+    const bool ok = cudaFuncGetAttributes(&at, dm_peer_fn_tile(false)) == cudaSuccess;
     cudaGetLastError();
     return ok;
 }
 
 size_t dec_moe_xh_bytes(int n_embd) { return (size_t) kVerifyDmMaxRows * n_embd * 2; }
 
-int dec_moe_peer_blocks(bool q2, bool tile, bool mix, bool exl) {
+int dec_moe_peer_blocks(bool tile, bool mix, bool exl) {
     int dev = 0, sms = 0, coop = 0, per = 0;
-    const void* fn = dm_peer_fn(q2, mix, tile, exl);   // the mixer split's kernel takes fewer blocks a multiprocessor
+    const void* fn = dm_peer_kernel_for(mix, tile, exl);   // the mixer split's kernel takes fewer blocks a multiprocessor
     if (tile && !dm_peer_tile_prepare(fn)) {
         cudaGetLastError();
         return 0;
@@ -334,13 +331,13 @@ int dec_moe_peer_blocks(bool q2, bool tile, bool mix, bool exl) {
     return sms * per;
 }
 
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2, bool tile, bool exl) {
+bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool tile, bool exl) {
     DmPeerArgs args = a;
     args.gu2 = 1;
     void* params[] = {&args};
-    const void* fn = dm_peer_fn(q2, a.mixl != nullptr, tile, exl);
+    const void* fn = dm_peer_kernel_for(a.mixl != nullptr, tile, exl);
     if (a.mixl != nullptr) {   // the mixer split's kernel holds fewer blocks a multiprocessor than the rings' one
-        const int cap = dec_moe_peer_blocks(q2, tile, true, exl);
+        const int cap = dec_moe_peer_blocks(tile, true, exl);
         if (cap > 0) blocks = std::min(blocks, cap);
     }
     if (tile && !dm_peer_tile_prepare(fn)) {

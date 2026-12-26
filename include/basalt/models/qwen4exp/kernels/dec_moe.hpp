@@ -198,9 +198,8 @@ size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff, bool exl = false);
 size_t dec_moe_xh_bytes(int n_embd);
 /// Whether the peer window's tensor-core kernel (DmPeerArgs::xh_m) runs on the current device.
 bool dec_moe_peer_tile_ok();
-/// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.  q2: the
-/// kernel for a model with Q2_0 gate/up layers.
-int dec_moe_peer_blocks(bool q2 = false, bool tile = false, bool mix = false, bool exl = false);
+/// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.
+int dec_moe_peer_blocks(bool tile = false, bool mix = false, bool exl = false);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
 /// `peer`: the peer card's kernel too (experts up to 640 wide, in 32-value steps); without it CUDA0's grouped kernels
 /// take any width they support.
@@ -211,8 +210,7 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 /// needs whole 256-value rows.
 bool dec_moe_layer_ok(const basalt::kernels::cpu::NativeFmt& f, bool has_peer);
 /// Launches the peer window (cooperative) on `stream` of the current device; false on a launch error.
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2 = false, bool tile = false,
-                         bool exl = false);
+bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool tile = false, bool exl = false);
 /// Entries one dec_moe_table_put launch carries in its arguments.
 constexpr int kDmTablePutMax = 320;
 /// Changes to a device table of blob addresses: tab[idx[i]] = val[i] for i < n.

@@ -4,12 +4,8 @@
 add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/ngram.cpp
   src/models/qwen4exp/kernels/dec_moe.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_x_m0.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_x_m1.cu
+  src/models/qwen4exp/kernels/dec_moe_peer.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_exl3.cu
   src/models/qwen4exp/kernels/dec_moe_vram.cu
   src/models/qwen4exp/kernels/pk_moe.cu
   src/models/qwen4exp/kernels/s_gemv.cu
@@ -77,8 +73,7 @@ set_target_properties(model_qwen4exp_prompt_attn PROPERTIES CUDA_ARCHITECTURES $
 target_include_directories(model_qwen4exp_prompt_attn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_qwen4exp_prompt_attn PUBLIC kernels kernels_cpu prefill_i8)
 # the peer window kernel on the tensor-core experts: the a-variant architecture, its E2M1 codes convert with cvt.rn.f16x2.e2m1x2
-add_library(model_qwen4exp_peer_tiles STATIC src/models/qwen4exp/kernels/dec_moe_peer_t_m0.cu
-            src/models/qwen4exp/kernels/dec_moe_peer_t_m1.cu)
+add_library(model_qwen4exp_peer_tiles STATIC src/models/qwen4exp/kernels/dec_moe_peer_tile.cu)
 set_target_properties(model_qwen4exp_peer_tiles PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(model_qwen4exp_peer_tiles PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_qwen4exp_peer_tiles PUBLIC kernels kernels_cpu)

@@ -261,10 +261,22 @@ __device__ __forceinline__ bool dm_formats_built(const NativeExpertLayout& L) {
     }
 }
 
+// The phases as functions a kernel calls, once a ring each: the kernels of a file that serve every format
+// (dm_experts_any) share one compiled body a format.  Q2_0 rows run two a warp as well (gu2.cuh's kGu2Q2).
+template<int TG, int TU = TG>
+__device__ __noinline__ DmGuItems dm_experts_gu_fn(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate,
+                                                   float* up, unsigned int* done, int b, int nb, bool gu2) {
+    return dm_experts_gu<TG, true, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
+}
+template<int TD>
+__device__ __noinline__ void dm_experts_down_fn(DmShared& sm, const NativeExpertLayout& L, float* gate, float* up, float* out,
+                                                unsigned int* done, int b, int nb, DmGuItems gu, const DmWatch* watch) {
+    dm_experts_down<TD>(sm, L, gate, up, out, done, b, nb, gu, watch);
+}
+
 // dm_experts for the layer's formats, whichever built combination they are: the gate/up phase of its gate/up formats,
 // then the down phase of its down format.
-template<bool Q2 = false>
-__device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
+__device__ __forceinline__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
                                float* out, unsigned int* done, int b, int nb, bool gu2 = false,
                                const DmWatch* watch = nullptr) {
     if (!dm_formats_built(L)) return;
@@ -272,21 +284,21 @@ __device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeE
     if (L.up_type != L.gu_type) {
         switch (L.gu_type * 100 + L.up_type) {
 #define DM_MIX_GU(TG, TU, TD) \
-            case TG * 100 + TU: gu = dm_experts_gu<TG, Q2, TU>(sm, xq, L, gate, up, done, b, nb, gu2); break;
+            case TG * 100 + TU: gu = dm_experts_gu_fn<TG, TU>(sm, xq, L, gate, up, done, b, nb, gu2); break;
             DM_MIX(DM_MIX_GU)
 #undef DM_MIX_GU
             default: break;
         }
     } else {
         switch (L.gu_type) {
-#define DM_GU_CASE(TG) case TG: gu = dm_experts_gu<TG, Q2>(sm, xq, L, gate, up, done, b, nb, gu2); break;
+#define DM_GU_CASE(TG) case TG: gu = dm_experts_gu_fn<TG>(sm, xq, L, gate, up, done, b, nb, gu2); break;
             DM_GU_FMTS(DM_GU_CASE)
 #undef DM_GU_CASE
             default: break;
         }
     }
     switch (L.d_type) {
-#define DM_D_CASE(TD) case TD: dm_experts_down<TD>(sm, L, gate, up, out, done, b, nb, gu, watch); break;
+#define DM_D_CASE(TD) case TD: dm_experts_down_fn<TD>(sm, L, gate, up, out, done, b, nb, gu, watch); break;
         DM_D_FMTS(DM_D_CASE)
 #undef DM_D_CASE
         default: break;

@@ -210,11 +210,10 @@ bool Verifier::dm_init(std::string& err) {
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const auto& f = lay.fmt[(size_t) l];
             ls[(size_t) l] = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-            d->pq2 |= f.gu_type == 42;
         }
         // the tensor-core experts: every layer NVFP4 2048 x 512 on the tiles (the main card's tile format), on every peer card
         // that holds their kernel; the rows are then f16 for all of them
-        bool tile_all = !d->pq2 && dec_moe_peer_tile_ok();
+        bool tile_all = dec_moe_peer_tile_ok();
         for (int64_t l = 0; tile_all && l < g.n_layers; ++l) tile_all = tile_format(l) == 40;
         for (PeerExperts* xpe : xpeers_) {
             if (!tile_all || xpe == nullptr || !xpe->valid()) continue;
@@ -222,7 +221,7 @@ bool Verifier::dm_init(std::string& err) {
             tile_all = dec_moe_peer_tile_ok();
         }
         d->ptile = tile_all;
-        d->pblocks = dec_moe_peer_blocks(d->pq2, d->ptile, false, d->pexl);
+        d->pblocks = dec_moe_peer_blocks(d->ptile, false, d->pexl);
         if (d->ptile && !mapped((size_t) d->rings * d->xh_stride, (void**) &d->h_xh, (void**) &d->m_xh)) {
             err = "verify: device-planned MoE f16 rows";
             return false;
@@ -269,7 +268,7 @@ bool Verifier::dm_init(std::string& err) {
             }
             {
                 const OnDevice onx(x.dev);
-                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2, d->ptile, false, d->pexl) / sharing(x.dev));
+                x.pblocks = std::max(1, dec_moe_peer_blocks(d->ptile, false, d->pexl) / sharing(x.dev));
                 ok = ok && cudaStreamCreateWithFlags(&x.ps, cudaStreamNonBlocking) == cudaSuccess &&
                      basalt::kernels::dec_moe_table_load(x.ps) &&
                      cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&

@@ -1,7 +1,7 @@
 // src/models/qwen4exp/kernels/dec_moe_peer_exl3.cuh - the peer window's EXL3 and STQ-PAIR1 experts: the grouped
 // entries of a ring run the same multi-stage products as native_expert_grouped, on the peer's persistent grid
 // (the in, gate/up rows, mid, down rows and out stages, separated by the peer's grid barriers).  Device code only,
-// included by the EXL3 peer kernel's translation units (dec_moe_peer_x_*.cu).
+// included by the EXL3 peer kernel's translation unit (dec_moe_peer_exl3.cu).
 #pragma once
 
 #include "../../../kernels/cuda/exl3_act.cuh"
@@ -58,73 +58,48 @@ __device__ __forceinline__ void dm_exl3_band_mul1(const uint32_t* __restrict__ t
     band_rows<K2, 0, NARROW>(tiles, b0, b1, x, row0, nc, n_in, part, nullptr, lane, false);
 }
 
+// The input blocks [b0, b1) of one band for nc entries, into the calling warp's partials.  A function of its own: the
+// gate/up and down stages and both band layouts run the same body for every rate.
+__device__ __noinline__ void dm_peer_band_part(const uint32_t* __restrict__ tiles, bool pair, int rate, int window, int b0, int b1,
+                                               ActRef x, size_t row0, int nc, int n_in, float (*part)[16],
+                                               uint32_t (*wsmem)[4][32], int lane) {
+    const bool narrow = nc <= 4;
+    if (!pair) {
+        switch (rate) {
+#define DM_EXL3_RATE(K2)                                                                                       \
+            case K2:                                                                                           \
+                if (narrow) dm_exl3_band_mul1<K2, true>(tiles, b0, b1, x, row0, nc, n_in, part, lane);         \
+                else dm_exl3_band_mul1<K2, false>(tiles, b0, b1, x, row0, nc, n_in, part, lane);               \
+                break;
+            DM_EXL3_RATE(2) DM_EXL3_RATE(3) DM_EXL3_RATE(4) DM_EXL3_RATE(5) DM_EXL3_RATE(6) DM_EXL3_RATE(7)
+            DM_EXL3_RATE(8) DM_EXL3_RATE(10) DM_EXL3_RATE(12) DM_EXL3_RATE(14) DM_EXL3_RATE(16)
+#undef DM_EXL3_RATE
+            default: break;
+        }
+        return;
+    }
+    const PairRow p = pair_row_dyn(rate);
+    const uint32_t m1 = pair_mask1_rot3(p);
+    if (rate <= 42) {
+        if (narrow) band_rows_pair_dyn<1, true, 16>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in, part, wsmem, lane, false);
+        else band_rows_pair_dyn<1, false, 16>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in, part, wsmem, lane, false);
+    } else if (window == cpu::kStqPairW18Window) {
+        if (narrow) band_rows_pair_dyn<2, true, 18>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in, part, wsmem, lane, false);
+        else band_rows_pair_dyn<2, false, 18>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in, part, wsmem, lane, false);
+    } else {
+        if (narrow) band_rows_pair_dyn<2, true, 16>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in, part, wsmem, lane, false);
+        else band_rows_pair_dyn<2, false, 16>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in, part, wsmem, lane, false);
+    }
+}
+
 __device__ __forceinline__ void dm_peer_band_entries(const uint32_t* __restrict__ tiles, bool pair, int rate,
                                                      int window, const ActRef& x, size_t row0, int nc, int n_in,
                                                      float* __restrict__ out, int n_out, int band, float (*part)[8][16],
                                                      uint32_t (*wsmem)[2][4][32], int warp, int lane, int nwarp) {
     const int nb = n_in / kHad;
-    if (warp < nwarp) {
-        const int b0 = warp * nb / nwarp, b1 = (warp + 1) * nb / nwarp;
-        const bool narrow = nc <= 4;
-        if (!pair) {
-            if (narrow) {
-                switch (rate) {
-                    case 2: dm_exl3_band_mul1<2, true>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 3: dm_exl3_band_mul1<3, true>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 4: dm_exl3_band_mul1<4, true>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 5: dm_exl3_band_mul1<5, true>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 6: dm_exl3_band_mul1<6, true>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 7: dm_exl3_band_mul1<7, true>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 8: dm_exl3_band_mul1<8, true>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 10: dm_exl3_band_mul1<10, true>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 12: dm_exl3_band_mul1<12, true>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 14: dm_exl3_band_mul1<14, true>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 16: dm_exl3_band_mul1<16, true>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    default: break;
-                }
-            } else {
-                switch (rate) {
-                    case 2: dm_exl3_band_mul1<2, false>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 3: dm_exl3_band_mul1<3, false>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 4: dm_exl3_band_mul1<4, false>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 5: dm_exl3_band_mul1<5, false>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 6: dm_exl3_band_mul1<6, false>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 7: dm_exl3_band_mul1<7, false>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 8: dm_exl3_band_mul1<8, false>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 10: dm_exl3_band_mul1<10, false>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 12: dm_exl3_band_mul1<12, false>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 14: dm_exl3_band_mul1<14, false>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    case 16: dm_exl3_band_mul1<16, false>(tiles, b0, b1, x, row0, nc, n_in, part[warp], lane); break;
-                    default: break;
-                }
-            }
-        } else {
-            const PairRow p = pair_row_dyn(rate);
-            const uint32_t m1 = pair_mask1_rot3(p);
-            if (rate <= 42) {
-                if (narrow)
-                    band_rows_pair_dyn<1, true, 16>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in,
-                                                    part[warp], wsmem[warp], lane, false);
-                else
-                    band_rows_pair_dyn<1, false, 16>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in,
-                                                     part[warp], wsmem[warp], lane, false);
-            } else if (window == cpu::kStqPairW18Window) {
-                if (narrow)
-                    band_rows_pair_dyn<2, true, 18>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in,
-                                                    part[warp], wsmem[warp], lane, false);
-                else
-                    band_rows_pair_dyn<2, false, 18>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in,
-                                                     part[warp], wsmem[warp], lane, false);
-            } else {
-                if (narrow)
-                    band_rows_pair_dyn<2, true, 16>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in,
-                                                    part[warp], wsmem[warp], lane, false);
-                else
-                    band_rows_pair_dyn<2, false, 16>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in,
-                                                     part[warp], wsmem[warp], lane, false);
-            }
-        }
-    }
+    if (warp < nwarp)
+        dm_peer_band_part(tiles, pair, rate, window, warp * nb / nwarp, (warp + 1) * nb / nwarp, x, row0, nc, n_in, part[warp],
+                          wsmem[warp], lane);
     __syncthreads();
     if ((int) threadIdx.x < 16 * nc) {
         const int c = (int) threadIdx.x >> 4, o = (int) threadIdx.x & 15;
@@ -146,69 +121,8 @@ __device__ __forceinline__ void dm_peer_band_entries_x2(const uint32_t* __restri
     const int tid = (int) threadIdx.x, half = tid >> 7, wn = (tid >> 5) & 3, lane = tid & 31;
     const int nb = n_in / kHad;
     if (wn < nwarp) {
-        const int b0 = wn * nb / nwarp, b1 = (wn + 1) * nb / nwarp;
-        const uint32_t* tiles = half ? tiles1 : tiles0;
-        float (*pp)[16] = part[half * 4 + wn];
-        const bool narrow = nc <= 4;
-        if (!pair) {
-            if (narrow) {
-                switch (rate) {
-                    case 2: dm_exl3_band_mul1<2, true>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 3: dm_exl3_band_mul1<3, true>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 4: dm_exl3_band_mul1<4, true>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 5: dm_exl3_band_mul1<5, true>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 6: dm_exl3_band_mul1<6, true>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 7: dm_exl3_band_mul1<7, true>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 8: dm_exl3_band_mul1<8, true>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 10: dm_exl3_band_mul1<10, true>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 12: dm_exl3_band_mul1<12, true>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 14: dm_exl3_band_mul1<14, true>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 16: dm_exl3_band_mul1<16, true>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    default: break;
-                }
-            } else {
-                switch (rate) {
-                    case 2: dm_exl3_band_mul1<2, false>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 3: dm_exl3_band_mul1<3, false>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 4: dm_exl3_band_mul1<4, false>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 5: dm_exl3_band_mul1<5, false>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 6: dm_exl3_band_mul1<6, false>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 7: dm_exl3_band_mul1<7, false>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 8: dm_exl3_band_mul1<8, false>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 10: dm_exl3_band_mul1<10, false>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 12: dm_exl3_band_mul1<12, false>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 14: dm_exl3_band_mul1<14, false>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    case 16: dm_exl3_band_mul1<16, false>(tiles, b0, b1, x, row0, nc, n_in, pp, lane); break;
-                    default: break;
-                }
-            }
-        } else {
-            const PairRow pr = pair_row_dyn(rate);
-            const uint32_t m1 = pair_mask1_rot3(pr);
-            uint32_t (*const ws)[4][32] = wsmem[half * 4 + wn];
-            if (rate <= 42) {
-                if (narrow)
-                    band_rows_pair_dyn<1, true, 16>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in,
-                                                    pp, ws, lane, false);
-                else
-                    band_rows_pair_dyn<1, false, 16>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in,
-                                                     pp, ws, lane, false);
-            } else if (window == cpu::kStqPairW18Window) {
-                if (narrow)
-                    band_rows_pair_dyn<2, true, 18>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in,
-                                                    pp, ws, lane, false);
-                else
-                    band_rows_pair_dyn<2, false, 18>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in,
-                                                     pp, ws, lane, false);
-            } else {
-                if (narrow)
-                    band_rows_pair_dyn<2, true, 16>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in,
-                                                    pp, ws, lane, false);
-                else
-                    band_rows_pair_dyn<2, false, 16>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in,
-                                                     pp, ws, lane, false);
-            }
-        }
+        dm_peer_band_part(half ? tiles1 : tiles0, pair, rate, window, wn * nb / nwarp, (wn + 1) * nb / nwarp, x, row0, nc, n_in,
+                          part[half * 4 + wn], wsmem[half * 4 + wn], lane);
     }
     __syncthreads();
     const int t128 = tid & 127;

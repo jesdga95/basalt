@@ -60,7 +60,6 @@ struct DecMoe {
     int pblocks = 0;
     int8_t* rq = nullptr;   ///< the warm-up's predictor: every layer's router in int8, one scale per 32 values (rs)
     float* rs = nullptr;
-    bool pq2 = false;   // a layer's gate/up is Q2_0: the peer kernel's Q2_0 build
     bool ptile = false; // every layer is NVFP4 on the tiles and every peer card runs them: the peers' rows are f16 and their kernel the tile build
     bool pexl = false;  // a layer is EXL3/STQ: the peers run the EXL3 product over float rows and its scratch
     bool peer_live = false;                  ///< a peer window was launched and not yet waited for

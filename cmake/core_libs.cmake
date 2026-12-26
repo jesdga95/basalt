@@ -55,12 +55,8 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/core/card_link_probe.cu
     src/prefill/mmq/quantize_swiglu.cu
     src/models/qwen4exp/kernels/dec_moe.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_x_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_x_m1.cu
+    src/models/qwen4exp/kernels/dec_moe_peer.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_exl3.cu
     src/models/qwen4exp/kernels/dec_moe_vram.cu
     src/models/qwen4exp/kernels/pk_moe.cu
     src/prefill/moe_mmq.cu

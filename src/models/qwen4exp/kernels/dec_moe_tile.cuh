@@ -1,6 +1,6 @@
 // src/models/qwen4exp/kernels/dec_moe_tile.cuh - the peer window's experts on tensor cores: the A16 tile kernels of kernels/cuda/expert_tile.cuh
 // as work items of the persistent grid, the same products the main card's tiles run (an entry's bits are its own at any
-// window size, tile shape or company). Only the tile TUs include it (dec_moe_peer_t_*.cu: the a-variant architecture).
+// window size, tile shape or company). Only the tile TU includes it (dec_moe_peer_tile.cu: the a-variant architecture).
 #pragma once
 #include "../../../kernels/cuda/expert_tile.cuh"
 
