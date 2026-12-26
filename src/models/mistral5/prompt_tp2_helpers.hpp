@@ -135,7 +135,8 @@ void lay_tp_pf_work(Work& w, const Geometry& g, int R, int64_t context, bool nee
 }
 
 template <class A>
-void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xln, A&& a, bool sp = false) {
+void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xln, A&& a, bool sp = false,
+                     bool include_kv_stage = true) {
     const Geometry& g = m.local_geo();
     const int64_t R = rows, E = g.n_embd, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * E);
@@ -191,7 +192,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     const int64_t xb_sl_cap = sp ? sl_cap : std::min<int64_t>(R, 4096);
     p.xb_slice = (uint16_t*) a((size_t) xb_sl_cap * E * 2);
     p.blas_ws = a(kBlasWorkspace);
-    if (m.tail_bytes()) p.w.kv_stage = (uint8_t*) a(m.tail_bytes());
+    if (include_kv_stage && m.tail_bytes()) p.w.kv_stage = (uint8_t*) a(m.tail_bytes());
     if (sp) {
         p.sp_plane[0] = a(sp_plane_bytes(R, E));
         p.sp_plane[1] = a(sp_plane_bytes(R, E));
@@ -217,27 +218,28 @@ inline int64_t tp_pf_sync_elems(int rows, int E, bool sp) {
     return sp ? tp_sp_sync_elems(rows, E) : (int64_t) rows * (int64_t) E;
 }
 
-inline uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool need_xln, bool sp = false) {
+inline uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool need_xln, bool sp = false,
+                                bool include_kv_stage = true) {
     TpRankPf tmp;
     uint64_t off = 0;
     alignas(256) static uint8_t mark[256];
     lay_tp_pf_arena(m, tmp, rows, need_xln, [&](size_t b) -> void* {
         off += align256(b);
         return mark;
-    }, sp);
+    }, sp, include_kv_stage);
     const uint64_t arena = core::cuda_malloc_bytes(off);
     const uint64_t sl_elems = (uint64_t) tp_pf_sync_elems(rows, m.local_geo().n_embd, sp);
     return arena + (sl_elems / 2) * 8 + 8 * kMiB;
 }
 
 inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, int stage_n, bool need_xln,
-                                 bool sp = false) {
+                                 bool sp = false, bool include_kv_stage = true) {
     uint64_t off = 0;
     alignas(256) static uint8_t mark[256];
     lay_tp_pf_arena(m, p, rows, need_xln, [&](size_t b) -> void* {
         off += align256(b);
         return mark;
-    }, sp);
+    }, sp, include_kv_stage);
     uint8_t* arena = nullptr;
     if (const cudaError_t e = cudaMalloc((void**) &arena, off); e != cudaSuccess) return e;
     p.bufs.push_back(arena);
@@ -550,7 +552,7 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
     const int E = g.n_embd, W = 256;
     TpRankPf tmp;
     tmp.blas = rk.blas;
-    if (alloc_rank_pf(m, tmp, W, 0, false) != cudaSuccess) {
+    if (alloc_rank_pf(m, tmp, W, 0, false, false, /*include_kv_stage=*/false) != cudaSuccess) {
         (void) cudaGetLastError();
         return;
     }
