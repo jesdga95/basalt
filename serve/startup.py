@@ -61,25 +61,40 @@ class Registry:
     def __init__(self, entries: list[tuple]):
         """`entries`: (alias or None, model file name[, configured max_context[, names of its adapter entries]]) of each configured
         model, in order."""
-        self.slots = [Slot(e[0], e[1], max_context=int(e[2]) if len(e) > 2 else 0, adapted=list(e[3]) if len(e) > 3 else [])
+        self.slots = [Slot(e[0] or None, e[1], max_context=int(e[2]) if len(e) > 2 else 0, adapted=list(e[3]) if len(e) > 3 else [])
                       for e in entries]
+        self.by_id: dict[str, Slot] = {}
+        for slot in self.slots:
+            for name in (slot.model, *slot.adapted):
+                if name:
+                    self.by_id.setdefault(name, slot)
         self.cv = threading.Condition()
         self.done = False                       # every slot has left `starting`
         self.fatal: str | None = None           # a failure of the whole start, not of one model: the server ends
 
-    def slot_for(self, name) -> Slot | None:
-        """A model or adapter id takes precedence over any file name, even while starting or after a failure."""
-        fallback = None
-        if isinstance(name, str):
-            for slot in self.slots:
-                if name == slot.model or name in slot.adapted:
-                    return slot
-                if fallback is None and (name == slot.file or name in slot.names):
-                    fallback = slot
-        return fallback
+    def check_name(self, index: int, model: str) -> None:
+        """An id read from a pack must not claim another entry's configured alias."""
+        slot = self.slots[index]
+        if not slot.model and model in self.by_id:
+            raise ValueError(f"{slot.file}: {model!r} names two entries: give this model its own alias")
+
+    def listed(self) -> list[Slot]:
+        """A placeholder filename is not a second row for an id already in the list."""
+        with self.cv:
+            return [s for s in self.slots if s.model or s.file not in self.by_id]
+
+    def slot_for(self, name, *, ready_files=False) -> Slot | None:
+        """An id always wins. A non-waiting lookup can use the first ready profile of a shared file."""
+        if not isinstance(name, str):
+            return None
+        with self.cv:
+            if name in self.by_id:
+                return self.by_id[name]
+            return next((s for s in self.slots if (not ready_files or s.state == READY)
+                         and (name == s.file or name in s.names)), None)
 
     def service_for(self, name: str):
-        slot = self.slot_for(name)
+        slot = self.slot_for(name, ready_files=True)
         if slot is None or slot.state != READY:
             return None
         for view in slot.views:
@@ -92,6 +107,7 @@ class Registry:
             slot = self.slots[index]
             slot.views = list(views)
             slot.svc, slot.names, slot.model = svc, svc.served_names(), svc.model
+            self.by_id.setdefault(svc.model, slot)
             slot.state = READY
             self.cv.notify_all()
 

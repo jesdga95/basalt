@@ -776,6 +776,7 @@ def main() -> int:
                 pool = replicas if len(replicas) > 1 else []
                 check_models([*router.services, s], {**router.pools, s: replicas})
                 try:
+                    registry.check_name(i, s.model)
                     adapted = adapted_services(s, m, cfgs[i])
                 except ValueError as e:
                     raise ModelError(str(e)) from None
