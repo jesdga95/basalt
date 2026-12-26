@@ -29,6 +29,13 @@ model::SplitKv add_split_sessions(model::SplitSpec& spec, const model::GpuCards&
 
 class LayerSplit final : public basalt::model::SplitHooks {
 public:
+    /// The dense weights are the same for every KV format and context in one dry run.
+    struct DenseBytes {
+        std::vector<uint64_t> layer;
+        uint64_t shared = 0, first = 0;
+        bool read(const basalt::core::PackFiles& pack, const std::vector<std::string>& shards, int64_t layers,
+                  const DenseI8& i8, const std::set<std::string>* skip);
+    };
     /// What the bytes are counted over, once the geometry is known.
     struct Open {
         const basalt::core::PackFiles* pack = nullptr;
@@ -46,12 +53,14 @@ public:
     /// Each card's part beside its layers, once its expert cache is filled.
     std::function<std::string(size_t card)> part;
     /// The bytes the cut divides (split_spec), for the dry run.
-    model::SplitSpec bytes(const model::GpuCards& c, model::SplitKv& kv) const;
+    model::SplitSpec bytes(const model::GpuCards& c, model::SplitKv& kv, const DenseBytes& dense) const;
 
 protected:
     model::SplitSpec split_spec(const model::GpuCards& c) const override {
         model::SplitKv kv;
-        return bytes(c, kv);
+        DenseBytes dense;
+        if (!dense.read(*in_.pack, *in_.native_shards, in_.g->n_layers, *in_.dense_i8, in_.skip)) return {};
+        return bytes(c, kv, dense);
     }
     bool split_place(const basalt::model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override { return part ? part(card) : std::string(); }
