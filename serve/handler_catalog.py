@@ -146,14 +146,15 @@ def catalog_routes(router, shared):
                 return self._json(409, {"error": {"message": f"no download for {model_id} is running"}})
             self._json(202, {"status": "cancelling", "model": model_id})
 
-        def _pack_param(self, req) -> str:
-            """The file name of the pack an add-to-config or delete route acts on: a bare .basalt name, so a file the
-            pack folders hold for other reasons (the config beside them, a note) is out of reach."""
-            name = req.get("file")
-            if (not isinstance(name, str) or not name.strip() or Path(name.strip()).name != name.strip()
-                    or not name.strip().endswith(".basalt")):
-                raise ValueError("file: a pack's file name")
-            return name.strip()
+        def _pack_param(self, req) -> Path:
+            """The pack file an add-to-config or delete route acts on, from the row's `path`: an absolute .basalt file
+            path, so a row reaches the very file it drew — of two folders holding a pack of the same name, its own —
+            and a file the page never listed (the config beside the packs, a note) is out of reach."""
+            value = req.get("path")
+            path = Path(value.strip()) if isinstance(value, str) and value.strip() else None
+            if path is None or not path.is_absolute() or not path.name.endswith(".basalt"):
+                raise ValueError("path: a pack's file path")
+            return path
 
         def _named_entries(self, entries) -> list:
             """The config's model entries for the pack guards: the file on disk where the server has one, so an edit the
@@ -168,23 +169,23 @@ def catalog_routes(router, shared):
             return entries or []
 
         def _catalog_config(self, req) -> None:
-            """POST /api/model-catalog/config {"file": NAME}: add the pack on disk to the --config file as a model entry,
+            """POST /api/model-catalog/config {"path": ABS}: add the pack on disk to the --config file as a model entry,
             aliased by its file name's stem. The file is read at start only, so the next start loads the pack: the page
             shows it configured from now on."""
             from serve import model_catalog
             from serve.config import read_config
             from serve.config_edit import NEW, Conflict
-            name = self._pack_param(req)
+            pack = self._pack_param(req)
             editor = getattr(shared, "config_editor", None)
             if editor is None:
                 return self._json(409, {"error": {"message": "this server's settings are not known"}})
             entries = getattr(shared, "config_entries", None) or []
             base = getattr(shared, "config_dir", "") or None
-            path = model_catalog.pack_path(entries, base, getattr(shared, "model_dir", None), name)
+            path = model_catalog.pack_file(entries, base, getattr(shared, "model_dir", None), pack)
             if path is None:
-                return self._json(404, {"error": {"message": f"no pack {name} is in the folders this page scans"}})
+                return self._json(404, {"error": {"message": f"no pack {pack.name} is in the folders this page scans"}})
             if model_catalog.names_pack(self._named_entries(entries), base, path):
-                return self._json(409, {"error": {"message": f"the config names {name} already"}})
+                return self._json(409, {"error": {"message": f"the config names {pack.name} already"}})
             if router.registering:
                 return self._json(503, {"error": {"message": "the server is still starting: try again in a moment"}})
             changes = {"model": str(path), "alias": path.stem}
@@ -204,7 +205,7 @@ def catalog_routes(router, shared):
                 shared.config_entries = copy.deepcopy(read_config(editor.path)["models"])
             except (OSError, ValueError):
                 pass
-            print(f"[server] {done['file']}: {name} added to the config from the models page, the file before is "
+            print(f"[server] {done['file']}: {pack.name} added to the config from the models page, the file before is "
                   f"{done['backup']} (used at the next start)", flush=True)
             self._json(200, self._catalog_body())
 
@@ -254,17 +255,17 @@ def catalog_routes(router, shared):
             return None
 
         def _catalog_delete(self, req) -> None:
-            """POST /api/model-catalog/delete {"file": NAME}: delete a pack on disk, and the --config file's entries that
+            """POST /api/model-catalog/delete {"path": ABS}: delete a pack on disk, and the --config file's entries that
             name it (through the config editor, so its comments stay and the start's own checks run). A pack the server
             serves now is refused: it is unloaded first."""
             from serve import model_catalog
             from serve.config import read_config
-            name = self._pack_param(req)
+            pack = self._pack_param(req)
             entries = getattr(shared, "config_entries", None) or []
             base = getattr(shared, "config_dir", "") or None
-            path = model_catalog.pack_path(entries, base, getattr(shared, "model_dir", None), name)
+            path = model_catalog.pack_file(entries, base, getattr(shared, "model_dir", None), pack)
             if path is None:
-                return self._json(404, {"error": {"message": f"no pack {name} is in the folders this page scans"}})
+                return self._json(404, {"error": {"message": f"no pack {pack.name} is in the folders this page scans"}})
             served = self._pack_served(path, entries, base)
             if served:
                 state, alias = served
@@ -284,8 +285,8 @@ def catalog_routes(router, shared):
                 for part in model_catalog.pack_files(path):          # a pack in parts goes part by part
                     part.unlink()
             except OSError as e:
-                return self._json(500, {"error": {"message": f"{name} could not be deleted: {e.strerror or e}"}})
-            print(f"[server] {name} deleted from the models page ({path.parent})", flush=True)
+                return self._json(500, {"error": {"message": f"{pack.name} could not be deleted: {e.strerror or e}"}})
+            print(f"[server] {pack.name} deleted from the models page ({path.parent})", flush=True)
             self._json(200, self._catalog_body())
 
         def _catalog_post(self, path: str, req: dict) -> bool:

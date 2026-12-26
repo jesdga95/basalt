@@ -30,12 +30,13 @@ def _squash(text) -> str:
 
 
 def belongs(model_id: str, file_name: str) -> bool:
-    """Whether file_name is a pack of model_id: one squashed name starts with the other's, or a known alias does."""
+    """Whether file_name is a pack of model_id: the pack's squashed name starts with the model's, or with a known alias
+    of it. Only that way: a pack named after no model ("Qwen.basalt") is nobody's."""
     want = _squash(model_id)
     have = _squash(Path(str(file_name)).stem)
     if not want or not have:
         return False
-    if have.startswith(want) or want.startswith(have):
+    if have.startswith(want):
         return True
     return any(have.startswith(_squash(alias)) for alias in ALIASES.get(str(model_id).lower(), ()))
 
@@ -101,7 +102,7 @@ def _packs(entries, base, model_dir=None) -> list[dict]:
         # The server's runtime name for an unaliased entry is the file name (server.py Registry); an unregistered
         # file is only shown until it has a config entry, so it keeps the shorter stem the page displays.
         rows.append({"alias": alias or (path.name if registered else path.stem), "file": path.name,
-                     "size": pack_size(path), "registered": registered})
+                     "path": str(path), "size": pack_size(path), "registered": registered})
 
     for entry in entries or []:
         if isinstance(entry, dict):
@@ -119,14 +120,17 @@ def _packs(entries, base, model_dir=None) -> list[dict]:
     return rows
 
 
-def pack_path(entries, base, model_dir, name) -> Path | None:
-    """The pack file a pack's file name alone names among the files the catalog scans, or None."""
-    if not isinstance(name, str) or not name.endswith(".basalt") or Path(name).name != name:
+def pack_file(entries, base, model_dir, value) -> Path | None:
+    """The pack file the catalog row's `path` names, when it is one the catalog scans: a .basalt file directly in one
+    of the folders it looks in. None for any other path — a pack of the same name in another folder, a file the page
+    was not given."""
+    path = Path(str(value or ""))
+    if not path.is_absolute() or not path.name.endswith(".basalt") or not path.is_file():
         return None
+    want = os.path.abspath(str(path))
     for directory in scan_dirs(entries, base, model_dir):
-        path = directory / name
-        if path.is_file():
-            return path
+        if os.path.abspath(str(directory / path.name)) == want:
+            return directory / path.name
     return None
 
 

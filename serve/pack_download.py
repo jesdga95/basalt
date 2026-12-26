@@ -398,15 +398,20 @@ class Manager:
         not there, so the page never lists a part as a pack."""
         total = _parts_total(parts)
         done = 0
+        promote: list[str] = []
         try:
             for name, size in parts:
                 target = folder / name
-                if target.is_file():                  # a part already in place: nothing to fetch for it
+                if target.is_file():
+                    # a part already in place (promoted before a stop): nothing to fetch, and a .part or sidecar an
+                    # interrupted promotion left beside it belongs to nobody
+                    _drop_part(target.with_name(target.name + ".part"))
                     done += size or target.stat().st_size
                     continue
                 done += self._fetch_part(model_id, repo, name, target, size, done, total, len(parts) == 1)
+                promote.append(name)
             self._check_stop(model_id)
-            for name, _ in parts:
+            for name in promote:
                 part = (folder / name).with_name(name + ".part")
                 os.replace(part, folder / name)
                 _drop_meta(part)

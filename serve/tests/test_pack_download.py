@@ -292,6 +292,30 @@ class FakeOrigin(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()),
                              ["Parts-Model-01.basalt", "Parts-Model-02.basalt"], "no .part or sidecar stays")
 
+    def test_a_pack_in_parts_with_its_first_part_in_place_finishes_the_rest(self):
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "Parts-Model-01.basalt").write_bytes(b"1" * 64)
+            mgr.start("Parts-Model", "z/Parts-Basalt", tmp)
+            rec = wait_state(mgr, "Parts-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "done", rec)
+            self.assertEqual((rec["done"], rec["total"]), (96, 96))
+            self.assertEqual((Path(tmp) / "Parts-Model-01.basalt").read_bytes(), b"1" * 64)
+            self.assertEqual((Path(tmp) / "Parts-Model-02.basalt").read_bytes(), b"2" * 32)
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()),
+                             ["Parts-Model-01.basalt", "Parts-Model-02.basalt"])
+
+    def test_a_part_in_place_drops_a_partial_file_beside_it(self):
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "Parts-Model-01.basalt").write_bytes(b"1" * 64)
+            stale = self._seed_part(tmp, "Parts-Model-01.basalt", "z/Parts-Basalt", b"s" * 10)
+            mgr.start("Parts-Model", "z/Parts-Basalt", tmp)
+            rec = wait_state(mgr, "Parts-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "done", rec)
+            self.assertFalse(stale.exists())
+            self.assertFalse(stale.with_name(stale.name + ".json").exists())
+
     def test_a_paused_pack_in_parts_promotes_no_part_until_all_are_whole(self):
         mgr = Manager()
         with tempfile.TemporaryDirectory() as tmp:

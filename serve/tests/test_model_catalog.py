@@ -38,6 +38,12 @@ class Belongs(unittest.TestCase):
             self.assertFalse(belongs(model, pack + ".basalt"), f"{pack} is not a pack of {model}")
 
 
+    def test_a_pack_named_after_no_model_is_nobodys(self):
+        for model in ("Qwen4-35B-A3B", "Qwen3.8-27B", "Gemma-4-12B", "Gemma-4-31B"):
+            for pack in ("Qwen.basalt", "Gemma-4.basalt", "Qwen3.8.basalt"):
+                self.assertFalse(belongs(model, pack), f"{pack} is no pack of {model}")
+
+
 class Catalog(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -69,7 +75,8 @@ class Catalog(unittest.TestCase):
         self.assertTrue(rows["Qwen4-35B-A3B"]["downloaded"])
         self.assertTrue(rows["Qwen4-35B-A3B"]["configured"])
         self.assertEqual(rows["Qwen4-35B-A3B"]["packs"], [
-            {"alias": "Q4", "file": "Qwen4-35B-A3B-NVFP4.basalt", "size": 10, "registered": True}])
+            {"alias": "Q4", "file": "Qwen4-35B-A3B-NVFP4.basalt", "path": str(self.packs / "Qwen4-35B-A3B-NVFP4.basalt"),
+             "size": 10, "registered": True}])
         self.assertTrue(rows["Qwen3.8-Flash-Next"]["downloaded"])
         self.assertFalse(rows["Qwen3.8-Flash-Next"]["configured"])
         self.assertFalse(rows["Gemma-4-12B"]["downloaded"])
@@ -83,6 +90,7 @@ class Catalog(unittest.TestCase):
         rows = {m["id"]: m for m in out["models"]}
         self.assertEqual(rows["Qwen4-35B-A3B"]["packs"], [
             {"alias": "Qwen4-35B-A3B-NVFP4.basalt", "file": "Qwen4-35B-A3B-NVFP4.basalt",
+             "path": str(self.packs / "Qwen4-35B-A3B-NVFP4.basalt"),
              "size": 10, "registered": True}])
         local = {item["file"]: item for item in out["local"]}
         self.assertEqual(local["Other-7B-NVFP4.basalt"]["alias"], "Other-7B-NVFP4")
@@ -103,7 +111,8 @@ class Catalog(unittest.TestCase):
             (self.packs / f"Gemma-4-12B-it-{n:02d}.basalt").write_bytes(b"p" * size)
         out = catalog([{"alias": "G", "model": "packs/Gemma-4-12B-it-01.basalt"}], self.dir, docs=self.docs)
         row = next(m for m in out["models"] if m["id"] == "Gemma-4-12B")
-        self.assertEqual(row["packs"], [{"alias": "G", "file": "Gemma-4-12B-it-01.basalt", "size": 30,
+        self.assertEqual(row["packs"], [{"alias": "G", "file": "Gemma-4-12B-it-01.basalt",
+                                         "path": str(self.packs / "Gemma-4-12B-it-01.basalt"), "size": 30,
                                          "registered": True}])
         self.assertTrue(row["downloaded"] and row["configured"])
         self.assertEqual([p["file"] for p in out["local"] if p["file"].startswith("Gemma-4-12B")], [],
@@ -246,7 +255,7 @@ class Api(unittest.TestCase):
                                origin="http://elsewhere.example")
         self.assertEqual(status, 403)
         for path in ("/api/model-catalog/config", "/api/model-catalog/delete"):
-            status, _ = self._post(path, {"file": "x.basalt"}, origin="")
+            status, _ = self._post(path, {"path": "/tmp/x.basalt"}, origin="")
             self.assertEqual(status, 403, path)
 
     def test_the_config_route_adds_a_pack_on_disk_to_the_config_file(self):
@@ -257,26 +266,26 @@ class Api(unittest.TestCase):
         pack.write_bytes(b"x" * 10)
         config, shared, old = self._with_config([{"model": str(keep), "alias": "keep"}])
         try:
-            status, body = self._post("/api/model-catalog/config", {"file": pack.name})
+            status, body = self._post("/api/model-catalog/config", {"path": str(pack)})
             self.assertEqual(status, 200, body)
             saved = json.loads(config.read_text(encoding="utf-8"))["models"]
             self.assertIn({"model": str(pack), "alias": "Added-Pack"}, saved)
             row = next(p for p in body["local"] if p["file"] == pack.name)
             self.assertTrue(row["registered"])
             self.assertIsNone(row["serve"], "the next start loads it, so nothing is served yet")
-            status, again = self._post("/api/model-catalog/config", {"file": pack.name})
+            status, again = self._post("/api/model-catalog/config", {"path": str(pack)})
             self.assertEqual(status, 409, again)
             self.assertIn("names", again["error"]["message"])
-            status, body = self._post("/api/model-catalog/config", {"file": "No-Such-Pack.basalt"})
+            status, body = self._post("/api/model-catalog/config", {"path": str(Path(self.tmp.name) / "No-Such-Pack.basalt")})
             self.assertEqual(status, 404, body)
-            status, body = self._post("/api/model-catalog/config", {"file": "../Escape.basalt"})
+            status, body = self._post("/api/model-catalog/config", {"path": "../Escape.basalt"})
             self.assertEqual(status, 400, body)
-            self.assertIn("a pack's file name", body["error"]["message"])
+            self.assertIn("a pack's file path", body["error"]["message"])
         finally:
             self._restore_config(shared, old)
 
     def test_the_config_route_refuses_a_server_whose_settings_are_not_known(self):
-        status, body = self._post("/api/model-catalog/config", {"file": "Added-Pack.basalt"})
+        status, body = self._post("/api/model-catalog/config", {"path": str(Path(self.tmp.name) / "Added-Pack.basalt")})
         self.assertEqual(status, 409, body)
         self.assertIn("settings are not known", body["error"]["message"])
 
@@ -288,15 +297,44 @@ class Api(unittest.TestCase):
         shared.model_dir = Path(self.tmp.name)
         try:
             for path in ("/api/model-catalog/config", "/api/model-catalog/delete"):
-                status, body = self._post(path, {"file": other.name})
+                status, body = self._post(path, {"path": str(other)})
                 self.assertEqual(status, 400, body)
-                self.assertIn("a pack's file name", body["error"]["message"])
+                self.assertIn("a pack's file path", body["error"]["message"])
             self.assertTrue(other.exists(), "a file beside the packs is out of reach")
         finally:
             if old_dir is None:
                 shared.__dict__.pop("model_dir", None)
             else:
                 shared.model_dir = old_dir
+
+    def test_a_pack_in_two_folders_is_deleted_from_its_own_folder(self):
+        shared = self.httpd.router.shared
+        elsewhere = Path(self.tmp.name) / "other-folder"
+        elsewhere.mkdir()
+        kept, other = Path(self.tmp.name) / "Same-Name.basalt", elsewhere / "Same-Name.basalt"
+        kept.write_bytes(b"k" * 10)
+        other.write_bytes(b"o" * 10)
+        old = (getattr(shared, "config_entries", None), getattr(shared, "config_dir", None),
+               getattr(shared, "model_dir", None))
+        shared.config_entries = [{"alias": "same", "model": str(kept)}]
+        shared.config_dir = self.tmp.name
+        shared.model_dir = elsewhere
+        try:
+            with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
+                listed = json.loads(r.read())
+            rows = [p for m in listed["models"] for p in m["packs"] if p["file"] == kept.name] + \
+                [p for p in listed["local"] if p["file"] == kept.name]
+            self.assertEqual(sorted(p["path"] for p in rows), sorted([str(kept), str(other)]))
+            status, body = self._post("/api/model-catalog/delete", {"path": str(other)})
+            self.assertEqual(status, 200, body)
+            self.assertFalse(other.exists())
+            self.assertTrue(kept.exists(), "the pack of the same name in the other folder stays")
+        finally:
+            shared.config_entries, shared.config_dir = old[0], old[1]
+            if old[2] is None:
+                shared.__dict__.pop("model_dir", None)
+            else:
+                shared.model_dir = old[2]
 
     def test_the_delete_route_removes_a_pack_on_disk(self):
         shared = self.httpd.router.shared
@@ -305,7 +343,7 @@ class Api(unittest.TestCase):
         old_dir = getattr(shared, "model_dir", None)
         shared.model_dir = Path(self.tmp.name)
         try:
-            status, body = self._post("/api/model-catalog/delete", {"file": pack.name})
+            status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
             self.assertEqual(status, 200, body)
             self.assertFalse(pack.exists())
             self.assertNotIn(pack.name, [p["file"] for p in body["local"]])
@@ -343,7 +381,7 @@ class Api(unittest.TestCase):
         config, shared, old = self._with_config([{"model": str(keep), "alias": "keep"},
                                                  {"model": str(pack), "alias": "named-delete"}])
         try:
-            status, body = self._post("/api/model-catalog/delete", {"file": pack.name})
+            status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
             self.assertEqual(status, 200, body)
             self.assertFalse(pack.exists())
             saved = json.loads(config.read_text(encoding="utf-8"))["models"]
@@ -362,7 +400,7 @@ class Api(unittest.TestCase):
         old_dir = getattr(shared, "model_dir", None)
         shared.model_dir = Path(self.tmp.name)
         try:
-            status, body = self._post("/api/model-catalog/delete", {"file": first.name})
+            status, body = self._post("/api/model-catalog/delete", {"path": str(first)})
             self.assertEqual(status, 200, body)
             self.assertFalse(first.exists())
             self.assertFalse(second.exists(), "the pack's other parts go with it")
@@ -384,7 +422,7 @@ class Api(unittest.TestCase):
         shared.config_entries = [{"alias": "first", "model": str(pack)}, {"alias": "second", "model": str(pack)}]
         shared.config_dir = self.tmp.name
         try:
-            status, body = self._post("/api/model-catalog/delete", {"file": pack.name})
+            status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
             self.assertEqual(status, 409, body)
             self.assertIn("second is loaded: unload it first", body["error"]["message"])
             self.assertTrue(pack.exists())
@@ -398,7 +436,7 @@ class Api(unittest.TestCase):
         config, shared, old = self._with_config([{"model": str(pack), "alias": "only"}])
         try:
             before = config.read_text(encoding="utf-8")
-            status, body = self._post("/api/model-catalog/delete", {"file": pack.name})
+            status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
             self.assertEqual(status, 400, body)
             self.assertIn("only model", body["error"]["message"])
             self.assertTrue(pack.exists())
@@ -417,14 +455,14 @@ class Api(unittest.TestCase):
         shared.config_entries = [{"alias": "loaded-delete", "model": str(pack)}]
         shared.config_dir = self.tmp.name
         try:
-            status, body = self._post("/api/model-catalog/delete", {"file": pack.name})
+            status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
             self.assertEqual(status, 409, body)
             self.assertIn("is loaded: unload it first", body["error"]["message"])
             self.assertTrue(pack.exists())
         finally:
             front.model = old_model
             shared.config_entries, shared.config_dir = old
-        status, body = self._post("/api/model-catalog/delete", {"file": "No-Such-Pack.basalt"})
+        status, body = self._post("/api/model-catalog/delete", {"path": str(Path(self.tmp.name) / "No-Such-Pack.basalt")})
         self.assertEqual(status, 404, body)
 
     def test_the_folder_route_changes_the_folder_and_scans_it(self):

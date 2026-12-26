@@ -7,6 +7,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const web = f => fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8");
+const M = "/root/basalt-src/model/";     // the folder the fixture's packs sit in: a row is addressed by its path
 
 const EN = {
   "models.badgeDownloaded": "Downloaded", "models.badgeNotDownloaded": "Not downloaded",
@@ -41,22 +42,22 @@ function catalog() {
     models: [
       { id: "Alpha-Model", name: "Alpha Model", type: "moe", maxContext: 262144, drafter: "DFlash 2", input: ["text", "image", "video"],
         pack: "https://huggingface.co/x/Alpha-Model", precision: "precision/alpha.md", downloaded: true, configured: true,
-        packs: [{ alias: "Alpha-NVFP4", file: "Alpha-NVFP4.basalt", size: 34 * 1024 ** 3, registered: true,
+        packs: [{ alias: "Alpha-NVFP4", file: "Alpha-NVFP4.basalt", path: M + "Alpha-NVFP4.basalt", size: 34 * 1024 ** 3, registered: true,
                   serve: { loaded: true, loading: false, asleep: false } }] },
       { id: "Beta-27B", name: "Beta 27B", type: "dense", maxContext: 524288, drafter: "MTP", input: ["text"],
         pack: "https://huggingface.co/x/Beta-27B", precision: "models/beta.md#against-the-bf16-reference", downloaded: false, configured: false, packs: [] },
       { id: "Gamma", name: "Gamma", type: "moe", maxContext: 131072, input: ["text"],
         pack: null, downloaded: false, configured: false,
-        packs: [{ alias: null, file: "Gamma-OLD.basalt", size: 2 * 1024 ** 3, registered: false }] },
+        packs: [{ alias: null, file: "Gamma-OLD.basalt", path: M + "Gamma-OLD.basalt", size: 2 * 1024 ** 3, registered: false }] },
       { id: "Delta-7B", name: "Delta 7B", type: "dense", maxContext: 32768, input: ["text"],
         pack: null, downloaded: true, configured: true,
-        packs: [{ alias: "Delta-NVFP4", file: "Delta-NVFP4.basalt", size: 4 * 1024 ** 3, registered: true,
+        packs: [{ alias: "Delta-NVFP4", file: "Delta-NVFP4.basalt", path: M + "Delta-NVFP4.basalt", size: 4 * 1024 ** 3, registered: true,
                   serve: { loaded: false, loading: false, asleep: false } }] },
     ],
     local: [
-      { alias: "Swift-Qwen4-35B-A3B-MXFP8", file: "Swift-Qwen4-35B-A3B-MXFP8.basalt", size: 57 * 1024 ** 3, registered: true,
+      { alias: "Swift-Qwen4-35B-A3B-MXFP8", file: "Swift-Qwen4-35B-A3B-MXFP8.basalt", path: M + "Swift-Qwen4-35B-A3B-MXFP8.basalt", size: 57 * 1024 ** 3, registered: true,
         serve: { loaded: false, loading: false, asleep: false } },
-      { alias: null, file: "Orphan-Pack.basalt", size: 2 * 1024 ** 3, registered: false, serve: null },
+      { alias: null, file: "Orphan-Pack.basalt", path: M + "Orphan-Pack.basalt", size: 2 * 1024 ** 3, registered: false, serve: null },
     ],
   };
 }
@@ -137,12 +138,12 @@ async function main() {
     assert.ok(html.includes('data-act="load"') && html.includes(">Load<"), "an unloaded configured pack offers load");
     assert.equal((html.match(/class="mserve"/g) || []).length, 3,
       "a pack the config names has its load button, a pack on disk the add and delete buttons");
-    assert.ok(html.includes('data-act="config" data-file="Gamma-OLD.basalt"') && html.includes(">Add to config<"),
+    assert.ok(html.includes('data-act="config" data-path="' + M + 'Gamma-OLD.basalt"') && html.includes(">Add to config<"),
       "a pack on disk offers to join the config");
-    assert.ok(html.includes('data-act="delete" data-file="Gamma-OLD.basalt" aria-label="Delete"'),
+    assert.ok(html.includes('data-act="delete" data-path="' + M + 'Gamma-OLD.basalt" aria-label="Delete"'),
       "a pack on disk offers to be deleted");
-    assert.ok(html.includes('data-act="delete" data-file="Alpha-NVFP4.basalt" aria-label="Delete"')
-      && html.includes('data-act="delete" data-file="Delta-NVFP4.basalt" aria-label="Delete"'),
+    assert.ok(html.includes('data-act="delete" data-path="' + M + 'Alpha-NVFP4.basalt" aria-label="Delete"')
+      && html.includes('data-act="delete" data-path="' + M + 'Delta-NVFP4.basalt" aria-label="Delete"'),
       "a pack the config names offers to be deleted too, its config entries going with it");
     assert.equal(els.sum.textContent, "4 supported \u00b7 2 downloaded \u00b7 2 configured");
     assert.equal(els.foot.textContent, "The server loads the packs its config names");
@@ -164,9 +165,9 @@ async function main() {
     assert.ok(local.includes("Orphan-Pack.basalt") && local.includes('aria-label="On disk"'), local);
     assert.ok(local.includes('class="mstate sm cfg" role="img" aria-label="Configured"'), "a configured local pack carries the gear badge");
     assert.ok(!local.includes('data-serve="Orphan-Pack"'), "an unregistered local pack has no load button");
-    assert.ok(local.includes('data-act="config" data-file="Orphan-Pack.basalt"')
-      && local.includes('data-act="delete" data-file="Orphan-Pack.basalt"'), "a pack only on disk joins the config or goes");
-    assert.ok(local.includes('data-act="delete" data-file="Swift-Qwen4-35B-A3B-MXFP8.basalt"'),
+    assert.ok(local.includes('data-act="config" data-path="' + M + 'Orphan-Pack.basalt"')
+      && local.includes('data-act="delete" data-path="' + M + 'Orphan-Pack.basalt"'), "a pack only on disk joins the config or goes");
+    assert.ok(local.includes('data-act="delete" data-path="' + M + 'Swift-Qwen4-35B-A3B-MXFP8.basalt"'),
       "a local pack the config names is deleted from its row too");
 
     // an opened card stays open across the redraws the poll makes, and folds again
@@ -210,7 +211,7 @@ async function main() {
     view.start(); await tick();
     assert.ok(!els.grid.innerHTML.includes('data-act="config"'), "no config file, no add to config");
     assert.ok(!els.local.innerHTML.includes('data-act="config"'), "nor on a local pack");
-    assert.ok(els.grid.innerHTML.includes('data-act="delete" data-file="Gamma-OLD.basalt"'), "delete stays");
+    assert.ok(els.grid.innerHTML.includes('data-act="delete" data-path="' + M + 'Gamma-OLD.basalt"'), "delete stays");
     assert.ok(els.foot.textContent === "This server was not started from a config file");
     view.stop();
     console.log("models view: a server without a config file offers no add to config");
@@ -379,17 +380,18 @@ async function main() {
   {
     const { els, state, view } = boot();
     view.start(); await tick();
-    const clickPack = (act, file) => els.grid.click({ target: { closest: () => ({ getAttribute: n =>
-      ({ "data-act": act, "data-file": file })[n] }) } });
+    const clickPack = (act, p) => els.grid.click({ target: { closest: () => ({ getAttribute: n =>
+      ({ "data-act": act, "data-path": p })[n] }) } });
     const added = catalog();
-    added.models[2].packs[0] = { alias: "Gamma-OLD", file: "Gamma-OLD.basalt", size: 2 * 1024 ** 3, registered: true, serve: null };
+    added.models[2].packs[0] = { alias: "Gamma-OLD", file: "Gamma-OLD.basalt", path: M + "Gamma-OLD.basalt",
+      size: 2 * 1024 ** 3, registered: true, serve: null };
     state.configAnswer = { status: 200, body: added };
-    clickPack("config", "Gamma-OLD.basalt");
+    clickPack("config", M + "Gamma-OLD.basalt");
     assert.ok(els.grid.innerHTML.includes('class="btn q sm" disabled'), "the button waits while the file is written");
     assert.ok(!els.grid.innerHTML.includes('data-act="config"'), "the button cannot be pressed again while it runs");
     await tick(); await tick();
     assert.ok(state.urls.includes("api/model-catalog/config"), state.urls.join(","));
-    assert.ok(state.posted.some(b => b && b.file === "Gamma-OLD.basalt"), JSON.stringify(state.posted));
+    assert.ok(state.posted.some(b => b && b.path === M + "Gamma-OLD.basalt"), JSON.stringify(state.posted));
     const html = els.grid.innerHTML;
     assert.ok(!html.includes('data-act="config"'), "the added pack offers nothing more to add");
     assert.ok(html.includes("Restart the server to load this pack"), "the row says the restart loads it");
@@ -402,27 +404,27 @@ async function main() {
   {
     const { els, state, view } = boot();
     view.start(); await tick();
-    const clickPack = (act, file) => els.grid.click({ target: { closest: () => ({ getAttribute: n =>
-      ({ "data-act": act, "data-file": file })[n] }) } });
+    const clickPack = (act, p) => els.grid.click({ target: { closest: () => ({ getAttribute: n =>
+      ({ "data-act": act, "data-path": p })[n] }) } });
     state.confirmYes = false;
-    clickPack("delete", "Gamma-OLD.basalt");
+    clickPack("delete", M + "Gamma-OLD.basalt");
     await tick(); await tick();
     assert.equal(state.asked, 1, "deleting asks first");
     assert.equal(state.ask.title, "models.deleteAsk", "a pack on disk asks to delete the file");
     assert.ok(!state.urls.includes("api/model-catalog/delete"), "declining the dialog deletes nothing");
-    clickPack("delete", "Alpha-NVFP4.basalt");
+    clickPack("delete", M + "Alpha-NVFP4.basalt");
     await tick(); await tick();
     assert.equal(state.ask.title, "models.deleteAskConfig", "a pack the config names asks for its config entry too");
     assert.ok(!state.urls.includes("api/model-catalog/delete"), "declining that dialog deletes nothing either");
     state.confirmYes = true;
     state.deleteAnswer = { status: 409, body: { error: { message: "Gamma is loaded: unload it first" } } };
-    clickPack("delete", "Gamma-OLD.basalt");
+    clickPack("delete", M + "Gamma-OLD.basalt");
     await tick(); await tick();
     assert.ok(state.urls.includes("api/model-catalog/delete"), state.urls.join(","));
     assert.ok(els.grid.innerHTML.includes("Could not change the pack: Gamma is loaded: unload it first"), els.grid.innerHTML);
     const gone = catalog(); gone.models[2].packs = [];
     state.deleteAnswer = { status: 200, body: gone };
-    clickPack("delete", "Gamma-OLD.basalt");
+    clickPack("delete", M + "Gamma-OLD.basalt");
     await tick(); await tick();
     assert.ok(!els.grid.innerHTML.includes("Gamma-OLD.basalt"), "the deleted pack leaves the card");
     view.stop();
