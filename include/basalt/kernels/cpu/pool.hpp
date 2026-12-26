@@ -261,6 +261,7 @@ private:
     void help_until_ready(int e, uint32_t epoch, const uint8_t* down, size_t down_bytes);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
     uint32_t begin_batch(int n);
+    void host_idle();
     /// The host's waits, bounded by `kStall`.
     void wait_parked(const char* what);
     void wait_done(int n);

@@ -48,7 +48,8 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   RoPE tables grow and shrink in pages with the context; the full K/V backing remains in pinned RAM. Extra slots draw
   their GPU state, including the fixed K/V window, on first use (counted in any `--kv-pool` floor) and return it when
   their conversation leaves VRAM. A slot can keep an idle conversation for reuse. After 15 seconds of work in other
-  slots, it can move to RAM or disk to free space for experts. A KV shortage can reclaim it earlier.
+  slots, it can move to RAM or disk to free space for experts. A KV shortage or a cold prompt that would otherwise narrow
+  its chunk or collapse the expert cache can reclaim it earlier.
   The startup line `elastic KV: ...` shows the figures, and
   `elastic KV: about N cells fit in the S sessions ...` gives the ceiling: the cells all sessions can hold before the expert
   cache reaches the slots a prompt chunk needs, past which a request is refused. The cells come from the VRAM free above the

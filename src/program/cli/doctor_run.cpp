@@ -90,6 +90,11 @@ MachineReport machine_report() {
         r.findings.push_back(check_video(f != nullptr ? f->version : "", f != nullptr ? f->path : "", why));
     }
     add_ram(r);
+    if (const auto commit = basalt::platform::available_commit(); commit.has_value()) {
+        unsigned long long vram_mib = 0;
+        for (const DoctorCard& c : r.cards) vram_mib = std::max(vram_mib, c.vram_mib);
+        r.findings.push_back(check_commit((unsigned long long) (*commit >> 20), vram_mib));
+    }
     if (Finding w = check_wsl(basalt::platform::host_os_name()); !w.text.empty()) r.findings.push_back(w);
     return r;
 }

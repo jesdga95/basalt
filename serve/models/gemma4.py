@@ -214,15 +214,9 @@ class Gemma4Parser:
                    json.dumps(value, ensure_ascii=False, separators=(",", ":")))
         self.first = False
 
-    def _close(self, out: list) -> None:
-        """The call's arguments closed into valid JSON; no "tool_call" follows."""
-        if self.sub == "string":
-            self.args[self.key] = "".join(self._str_chunks)
-            self._str_chunks.clear()
-        if self.call is not None:
-            self._args(out, "}")
-            self.call = None
-        self.sub = "skip"
+    def _drop(self) -> None:
+        """The call made no sense: its streamed arguments stay open and no "tool_call" follows."""
+        self.call, self.sub = None, "skip"
 
     # ------------------------------------------------------------------ text outside a call
     @staticmethod
@@ -350,7 +344,7 @@ class Gemma4Parser:
             try:
                 r = _key(self.buf, 0)
             except ValueError:
-                self._close(out)
+                self._drop()
                 return True
             if r is None:
                 return False
@@ -373,7 +367,7 @@ class Gemma4Parser:
             try:
                 r = self.value.read(self.buf)
             except ValueError:
-                self._close(out)
+                self._drop()
                 return True
             if r is None:
                 return False
@@ -409,7 +403,7 @@ class Gemma4Parser:
                 self.buf = self.buf[1:]
                 self._end(out)
             else:
-                self._close(out)
+                self._drop()
             return True
         if sub == "tail":               # the call's own end follows its closing brace
             if self.buf.startswith(CALL_END):
@@ -442,21 +436,11 @@ class Gemma4Parser:
                 return out
 
     def finish(self) -> list[Event]:
-        """End of generation: flush what is held. A call cut off mid-way is closed into valid JSON without a "tool_call"
-        (a string value keeps the text it has; a key or a nested value not yet whole is left out); text that was only
-        the start of a marker is text."""
+        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call" and its arguments stay
+        open; text that was only the start of a marker is text."""
         out: list[Event] = []
         if self.state == "call":
-            if self.call is not None:
-                if self.sub == "string":
-                    if self.buf:
-                        self._str_chunks.append(self.buf)
-                    self.args[self.key] = "".join(self._str_chunks)
-                    self._str_chunks.clear()
-                    self._args(out, _encode_json_str(self.buf)[1:-1] + '"')
-                self._args(out, "}")
-                self.call = None
-            elif self.sub == "name" and self.buf.strip():
+            if self.call is None and self.sub == "name" and self.buf.strip():
                 out.append(Event("content", CALL + self.buf))
         elif self.buf:
             out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))

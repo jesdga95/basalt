@@ -93,6 +93,8 @@ class ServiceRaw:
                                    "prompt_tokens": len(ids)}
                     return
             with turn:
+                if hasattr(self.engine, "request_lines"):
+                    turn.enter_context(self.engine.request_lines())
                 try:
                     with self.status_lock:
                         self.status["queued"] -= 1

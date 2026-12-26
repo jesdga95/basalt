@@ -342,10 +342,12 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
         }
         const bool all = (!hm || p.mtp_cache[r].mapped_bytes() >= fm) && (!hc || p.cache[r].mapped_bytes() >= fc);
         p.shrunk[r] = !all;
+        // A grow that succeeds stops short only where the room ends (the KV cache keeps the rest): expected, not a warning.
         if (!ok || (gained[r] > 0 && !all))
-            basalt::log::warn("basalt mistral5", "GPU %d expert tier takes back %.2f of %.2f GiB lent (%lld MiB free)%s%s",
-                              p.dev[r], (double) gained[r] / 1073741824.0, (double) lent / 1073741824.0,
-                              (long long) (fr[r] >> 20), ok ? "" : ": ", e.c_str());
+            (ok ? basalt::log::info : basalt::log::warn)(
+                "basalt mistral5", "GPU %d expert tier takes back %.2f of %.2f GiB lent (%lld MiB free)%s%s", p.dev[r],
+                (double) gained[r] / 1073741824.0, (double) lent / 1073741824.0, (long long) (fr[r] >> 20),
+                ok ? "" : ": ", e.c_str());
     };
     worker.run_pair([&] { const core::OnDevice on(p.dev[0]); grow_r(0); }, [&] { grow_r(1); });
     bool has_empty = false;

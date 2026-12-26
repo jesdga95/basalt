@@ -53,7 +53,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
         cd.sh = std::make_unique<Shared>();
-        if (!cd.sh->init(m, rows, false, err, false) || !cd.sh->prompt.init(m, err)) {
+        if (!cd.sh->init(m, rows, Shared::Role::Later, err) || !cd.sh->prompt.init(m, err)) {
             err = "CUDA" + std::to_string(cd.dev) + ": " + err;
             return false;
         }

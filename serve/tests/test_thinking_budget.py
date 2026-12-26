@@ -146,6 +146,46 @@ class ThinkingBudget(unittest.TestCase):
         self.assertAlmostEqual(t["prompt_per_second"], t["prompt_n"] / (TimedThinkingEngine.READ / 1000), places=1)
         self.assertEqual(self.svc.history[-1]["prompt_ms"], TimedThinkingEngine.READ)
 
+    def test_one_request_line_for_both_budget_passes(self):
+        from unittest import mock
+        from serve.engine import process
+        from serve.prompt import PromptText
+        from serve.tests.test_protocol_facts import RequestLines
+
+        engine = RequestLines._mem_batch_engine(continuous=True)
+        counts = []
+
+        def generate(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            if isinstance(ids, PromptText):
+                ids, max_new = ids.resolve(max_new, engine.max_context)
+            tokens = list(self.engine.generate(ids, max_new, sampling, cancel))
+            counts.append(len(tokens))
+
+            def send(cmd, **kw):
+                if cmd.startswith("BGEN "):
+                    slot = int(cmd.split()[1])
+                    engine.lines.put(f"DONE 0 {len(ids)} 10.0 0.0 length 0 0 0 0 0 0 0 0.0 {len(ids)} 0 0")
+                    engine.lines.put(f"BADM {slot} 2")
+                    engine.slot_q[slot].put(f"BT {slot} " + " ".join(map(str, tokens)))
+                    reason = "length" if len(tokens) == max_new else "stop"
+                    engine.slot_q[slot].put(f"BDONE {slot} {len(tokens)} {reason} 50.0 0 0 1")
+
+            engine._send = send
+            yield from engine._generate_batched(ids, {"handle": 1, "gen": 1}, len(ids), max_new, {}, cancel,
+                                                 None, None, None)
+
+        engine.generate = generate
+        self.svc.engine = engine
+        out = io.StringIO()
+        with mock.patch.object(process, "REQUEST_LINES", True), contextlib.redirect_stdout(out):
+            code, body = self.openai(reasoning_budget_tokens=20)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(len(counts), 2)
+        lines = [line for line in out.getvalue().splitlines() if line.startswith("[server] request ")]
+        self.assertEqual(len(lines), 1)
+        self.assertIn(f"prompt {body['usage']['prompt_tokens']} cached 0 output {sum(counts)} "
+                      "prompt_read 20 ms total 120 ms", lines[0])
+
     def test_the_budget_wraps_up_the_thinking(self):
         from serve.service_core import REASONING_WRAP_UP
         code, b = self.openai(reasoning_budget_tokens=20)
