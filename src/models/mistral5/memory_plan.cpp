@@ -56,7 +56,8 @@ struct Dense {
         for (const char* n : {"attn_qkv", "attn_out", "idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"}) add(b + n);
     }
     void moe(const std::string& b) {
-        for (const char* n : {"moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"})
+        if (b != "mtp." || pk.find(b + "moe_norm")) add(b + "moe_norm");   // a drafter routing after its mixer has none
+        for (const char* n : {"moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"})
             add(b + n);
     }
 };
@@ -96,14 +97,19 @@ struct TensorDense {
         for (const char* n : {"idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"}) rep(b + n);
     }
     void moe(const std::string& b) {
-        for (const char* n : {"moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down"}) rep(b + n);
+        if (b != "mtp." || pk.find(b + "moe_norm")) rep(b + "moe_norm");   // a drafter routing after its mixer has none
+        for (const char* n : {"moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down"}) rep(b + n);
         for (const char* n : {"moe_lat_up", "shexp_up", "shexp_down"}) half(b + n);
     }
 };
 
-// The link's inboxes on each card over P2P (the decode pair's 2 MiB and rank 0's head top-k inbox, the latent pair's,
-// the drafter's): host memory over the host link, so this is the larger of the two.
-constexpr uint64_t kTensorLinkBytes = 4ull << 20;
+// The link's inboxes on each card over P2P (the decode pair's, rank 0's head top-k inbox, the latent pair's, the
+// drafter's), at least 4 MiB: host memory over the host link, so this is the larger of the two.
+uint64_t tensor_link_bytes(const Geometry& g) {
+    const TpInboxes b = tp_inboxes(g);
+    const uint64_t sum = (uint64_t) b.dec + b.lat + b.mtp;
+    return std::max<uint64_t>(4ull << 20, (uint64_t) basalt::kernels::TpSync::kSlots * 4 * sum);
+}
 
 void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
@@ -113,6 +119,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const int64_t E = g.n_embd, V = g.n_vocab;
+    const uint64_t link_bytes = tensor_link_bytes(g);
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
@@ -173,7 +180,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         // the subset draft head split as draft_vocab_tp2 splits it: the spare rows and their ids on the second card
         std::vector<int32_t> ids;
         std::string path, note;
-        if (const std::string e = read_draft_ids((int) V, ids, path, note); !e.empty()) {
+        if (const std::string e = read_draft_ids(g, ids, path, note); !e.empty()) {
             if (p.why.empty()) p.why = "mistral5: " + e;
         } else if (ids.empty()) {
             if (p.why.empty()) p.why = "mistral5: --gpu-mode tensor with MTP requires a subset draft vocabulary (omit --draft-vocab none)";
@@ -232,12 +239,13 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.kv_full = cells + slot_fixed;
         c.kv_per_token = cell_bytes(lg, kv, mtp);
         c.workspace = logits[r] + scratch[r] + vhead_scr;
-        c.runtime = kContextBytes + kTensorLinkBytes + (side - floor);
-        const uint64_t at_open = c.free > c.weights + kContextBytes + kTensorLinkBytes ? c.free - c.weights - kContextBytes - kTensorLinkBytes : 0;
+        c.runtime = kContextBytes + link_bytes + (side - floor);
+        const uint64_t at_open =
+            c.free > c.weights + kContextBytes + link_bytes ? c.free - c.weights - kContextBytes - link_bytes : 0;
         const uint64_t need_full = c.kv_full + c.workspace;
         const uint64_t need_start = c.kv + c.workspace;
         if (!p.why.empty()) {
-        } else if (c.weights + kContextBytes + kTensorLinkBytes > c.free) {
+        } else if (c.weights + kContextBytes + link_bytes > c.free) {
             p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights on GPU " +
                     std::to_string(c.device) + ", " + std::to_string(c.free >> 20) + " MiB are free";
         } else if (need_full + floor > at_open) {
@@ -402,7 +410,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (mtp) {
         std::vector<int32_t> ids;
         std::string path, note;
-        if (const std::string e = read_draft_ids(g.n_vocab, ids, path, note); !e.empty()) {
+        if (const std::string e = read_draft_ids(g, ids, path, note); !e.empty()) {
             p.why = "mistral5: " + e;
         } else {
             w_bytes += draft_head_bytes(g, ids.size());

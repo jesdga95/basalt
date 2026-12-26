@@ -4,7 +4,8 @@
 //   2) Frozen-tier 1 GPU vs tensor mode distribution and logit parity across conv, struct, prose and pp16384 using
 //      matched GPU/CPU expert residency (top_k experts/layer by default, isolating tensor-mode math from tier-size
 //      differences), plus exact greedy identity for --spec 4 against --spec 0 (full and split 32-row windows).
-//   3) Live tier (dynamic promotion) tensor-mode stability at --max-context 65536 --kv int8 --spec 4, including the
+//   3) One card's live tier against its frozen one (printed as the noise floor, not gated), and the live tier
+//      (dynamic promotion) tensor-mode stability at --max-context 65536 --kv int8 --spec 4, including the
 //      lazy full-logit re-gather (copy_logits / row_logprobs after a greedy step) and CUDA graph replay.
 // Usage: mistral5_tp2_parity <model.basalt> [--quick] [--link auto|p2p|host] [--tier-vram N].
 // Exits 77 (skip) without two GPUs or a model path.
@@ -39,17 +40,37 @@ namespace m5 = basalt::models::mistral5;
 
 constexpr int kSkipCode = 77;
 
-std::vector<int32_t> read_ids(const std::string& path) {
+// A fixture's lines, each a comma-separated token-id list (blank lines skipped).
+std::vector<std::vector<int32_t>> read_id_lines(const std::string& path) {
     std::ifstream f(path);
-    if (!f) return {};
+    std::vector<std::vector<int32_t>> lines;
     std::string line;
-    std::getline(f, line);
-    std::vector<int32_t> out;
-    std::stringstream ss(line);
-    std::string tok;
-    while (std::getline(ss, tok, ',')) {
-        if (!tok.empty()) out.push_back(std::stoi(tok));
+    while (std::getline(f, line)) {
+        std::vector<int32_t> ids;
+        std::stringstream ss(line);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            if (!tok.empty()) ids.push_back(std::stoi(tok));
+        }
+        if (!ids.empty()) lines.push_back(std::move(ids));
     }
+    return lines;
+}
+
+// A decode fixture: its lines one after the other, as basalt-bench reads them.
+std::vector<int32_t> read_ids(const std::string& path) {
+    std::vector<int32_t> out;
+    for (const auto& l : read_id_lines(path)) out.insert(out.end(), l.begin(), l.end());
+    return out;
+}
+
+// basalt-bench's pp16384 prompt from prefill.ids (before, body, after) without its nonce: at the base depth the body
+// goes in once, between the two short lines.
+std::vector<int32_t> bench_prompt(const std::vector<std::vector<int32_t>>& parts) {
+    if (parts.size() != 3 || parts[1].empty()) return {};
+    std::vector<int32_t> out(parts[0]);
+    out.insert(out.end(), parts[1].begin(), parts[1].end());
+    out.insert(out.end(), parts[2].begin(), parts[2].end());
     return out;
 }
 
@@ -488,35 +509,33 @@ int main(int argc, char** argv) {
         std::printf("mistral5_tp2_parity: SKIP (model not found at %s)\n", model_path.c_str());
         return kSkipCode;
     }
-    if (!tier_vram_given) {
-        // Default Pass 1 and Pass 2 to top_k experts/layer: both 1-GPU ExpertTier (floor == per_layer == top_k) and
-        // TpExpertStore (fixed split across both ranks) then place the exact same top_k ranked experts per layer on
-        // GPU and the rest on CPU, isolating tensor-mode math from tier-size differences across VRAM sizes and CPUs.
-        m5::Pack meta;
-        std::string perr;
-        if (m5::open_pack(model_path, meta, perr) && meta.geo.n_used > 0) tier_vram = meta.geo.n_used;
+    m5::Pack meta;
+    std::string perr;
+    if (!m5::open_pack(model_path, meta, perr)) {
+        std::printf("mistral5_tp2_parity: %s\n", perr.c_str());
+        return 1;
     }
+    // Default Pass 1 and Pass 2 to top_k experts/layer: both 1-GPU ExpertTier (floor == per_layer == top_k) and
+    // TpExpertStore (fixed split across both ranks) then place the exact same top_k ranked experts per layer on
+    // GPU and the rest on CPU, isolating tensor-mode math from tier-size differences across VRAM sizes and CPUs.
+    if (!tier_vram_given && meta.geo.n_used > 0) tier_vram = meta.geo.n_used;
 
     std::string root = basalt::platform::install_root();
     if (root.empty()) root = ".";
     const std::string bench_dir = root + "/data/bench/mistral5";
-    std::string profile_path = root + "/data/profiles/mistral5-72x512.prof";
+    // the release's shipped routing profile (its sublayers by its experts)
+    std::string profile_path = root + "/data/profiles/mistral5-" + std::to_string(meta.geo.blocks.size()) + "x" +
+                               std::to_string(meta.geo.n_expert) + ".prof";
     uint64_t psize = 0;
     if (!basalt::platform::file_size(profile_path, psize)) profile_path.clear();
 
     const std::vector<int32_t> conv_ids = read_ids(bench_dir + "/conv.ids");
     const std::vector<int32_t> struct_ids = read_ids(bench_dir + "/struct.ids");
     const std::vector<int32_t> prose_ids = read_ids(bench_dir + "/prose.ids");
-    std::vector<int32_t> pf_src = read_ids(bench_dir + "/prefill.ids");
-    if (conv_ids.empty() || struct_ids.empty() || prose_ids.empty() || pf_src.empty()) {
+    const std::vector<int32_t> pp16k = bench_prompt(read_id_lines(bench_dir + "/prefill.ids"));
+    if (conv_ids.empty() || struct_ids.empty() || prose_ids.empty() || pp16k.empty()) {
         std::printf("mistral5_tp2_parity: missing fixtures in %s\n", bench_dir.c_str());
         return 1;
-    }
-    std::vector<int32_t> pp16k;
-    pp16k.reserve(16384);
-    while (pp16k.size() < 16384) {
-        const size_t take = std::min(pf_src.size(), 16384 - pp16k.size());
-        pp16k.insert(pp16k.end(), pf_src.begin(), pf_src.begin() + (std::ptrdiff_t) take);
     }
 
     const int n_gen_short = quick ? 16 : 32;
@@ -530,6 +549,7 @@ int main(int argc, char** argv) {
     std::vector<FixtureResult> tp_frozen(4);
     std::vector<int32_t> spec_conv, spec_struct, spec_prose, spec32_full, spec32_part;
     std::vector<FixtureResult> tp_live(4);
+    std::vector<FixtureResult> one_live(4);
     std::vector<int32_t> live_spec_conv;
     std::vector<float> live_spec_logits1;
 
@@ -549,6 +569,24 @@ int main(int argc, char** argv) {
             !run_fixture_plain(sess, n_vocab, "struct", struct_ids, n_gen_short, false, ref_res[1]) ||
             !run_fixture_plain(sess, n_vocab, "prose", prose_ids, n_gen_short, false, ref_res[2]) ||
             !run_fixture_plain(sess, n_vocab, "pp16384", pp16k, n_gen_pp, false, ref_res[3])) {
+            return 1;
+        }
+    }
+
+    // ---- Pass 1b: 1-GPU live tier, the noise floor the live tensor pass is read against ----
+    std::printf("=== mistral5_tp2_parity: Pass 1b (1-GPU live tier) ===\n");
+    {
+        bm::Started st;
+        bm::Result r = adapter->start(make_req(model_path, profile_path, false, 4, false), st);
+        if (!r.ok()) {
+            std::printf("1-GPU live start failed: %s\n", r.message.c_str());
+            return 1;
+        }
+        bm::ModelSession& sess = *st.sessions.front();
+        if (!run_fixture_plain(sess, n_vocab, "one:conv", conv_ids, n_gen_short, false, one_live[0]) ||
+            !run_fixture_plain(sess, n_vocab, "one:struct", struct_ids, n_gen_short, false, one_live[1]) ||
+            !run_fixture_plain(sess, n_vocab, "one:prose", prose_ids, n_gen_short, false, one_live[2]) ||
+            !run_fixture_plain(sess, n_vocab, "one:pp16384", pp16k, n_gen_pp, false, one_live[3])) {
             return 1;
         }
     }
@@ -671,6 +709,15 @@ int main(int argc, char** argv) {
         std::printf("  spec4  live:cv: cosine=%.7f max_abs=%.5f top1=%d len=%zu/%d -> %s\n",
                     s.cosine, s.max_abs, s.top1_match, live_spec_conv.size(), n_gen_short, pass ? "PASS" : "FAIL");
         if (!pass) all_ok = false;
+    }
+
+    // One card's own live tier against its frozen one: the spread a promoting tier gives without tensor mode, printed
+    // beside the live tensor rows below (not gated).
+    for (int i = 0; i < 4; ++i) {
+        const ParityStats s = compare_fixture(ref_res[(size_t) i], one_live[(size_t) i]);
+        std::printf("  noise  %-7s: cosine=%.7f kl=%.5f top8=%d/8 max_abs=%.5f top1=%d (ref %d/%d +%.4f, one %d/%d +%.4f) greedy=%d/%d\n",
+                    names[i], s.cosine, s.kl_div, s.top8_overlap, s.max_abs, s.top1_match,
+                    s.r_top1, s.r_top2, s.r_margin, s.g_top1, s.g_top2, s.g_margin, s.tok_matches, s.tok_total);
     }
 
     for (int i = 0; i < 4; ++i) {

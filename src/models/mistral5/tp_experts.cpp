@@ -9,9 +9,13 @@
 namespace basalt::models::mistral5 {
 
 std::vector<float> tp_layer_slot_weights(int n_layers) {
-    const int n = (int) std::size(kLayerSlotWeights);
-    if (n_layers != n && n_layers != n - 1) return {};
-    return std::vector<float>(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + n_layers);
+    // the release's table whose routed layers (and drafter's block, when the pack has it) the count matches
+    const int n = (int) std::size(kLayerSlotWeights), nf = (int) std::size(kLayerSlotWeightsFlash);
+    if (n_layers == n || n_layers == n - 1)
+        return std::vector<float>(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + n_layers);
+    if (n_layers == nf || n_layers == nf - 1)
+        return std::vector<float>(std::begin(kLayerSlotWeightsFlash), std::begin(kLayerSlotWeightsFlash) + n_layers);
+    return {};
 }
 
 uint64_t tp_cache_side_bytes(uint64_t floor, uint64_t ram_total, int n_layers, int n_expert, int pairs) {
@@ -206,7 +210,7 @@ void TpExpertStore::mark_done(int rank, int l, cudaStream_t side) {
 
 TpExpertStore::DoorbellR0 TpExpertStore::doorbell_r0() const { return {impl_->out_dev, impl_->bell_dev, impl_->seq}; }
 
-void TpExpertStore::issue_copies(TpWorker& worker) { impl_->learn(); impl_->issue(worker); }
+void TpExpertStore::issue_copies(TpWorker& worker) { impl_->learn(); impl_->feed_drafter(worker, false); impl_->issue(worker); }
 
 bool TpExpertStore::prepare_behind_draft(TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
@@ -252,6 +256,7 @@ bool TpExpertStore::prompt_begin(cudaStream_t st0, cudaStream_t st1, TpWorker& w
 bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, bool allow_mtp) {
     Impl& p = *impl_;
     p.settle(worker);
+    p.feed_drafter(worker, true);
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return false;
     const uint64_t need[2] = {need_r0, need_r1};
@@ -297,6 +302,7 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
 void TpExpertStore::lend_all(TpWorker& worker) {
     Impl& p = *impl_;
     p.settle(worker);
+    p.feed_drafter(worker, true);
     for (size_t idx = 0; idx < p.tab_n(); ++idx) {
         if (const uint8_t o = p.owner[idx]; o != kCpu) {
             p.evicted[o].emplace_back((int) (idx / p.NE), (int) (idx % p.NE));
@@ -311,9 +317,10 @@ void TpExpertStore::lend_all(TpWorker& worker) {
     ++p.gen;
 }
 
-bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
+bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore, bool later) {
     Impl& p = *impl_;
     p.settle(worker);
+    p.feed_drafter(worker, true);
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return refuse(err, "cannot query free device memory for reclaim");
     int64_t gained[2] = {0, 0};
@@ -362,7 +369,7 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
     }
     p.dirty_mask = p.all_layers_mask();
     ++p.gen;
-    if (restore) return p.refill(worker, err);
+    if (restore) return p.refill(worker, err, later && !p.cfg.diag_tier_frozen);
     p.evicted[0].clear();
     p.evicted[1].clear();
     return true;
@@ -370,9 +377,9 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
 
 void TpExpertStore::shrink(TpWorker& worker) { lend_all(worker); }
 
-void TpExpertStore::grow(TpWorker& worker) {
+void TpExpertStore::grow(TpWorker& worker, bool later) {
     if (closed_wanted(0, 0) > 0) {
-        if (std::string e; !reclaim(worker, e, true))
+        if (std::string e; !reclaim(worker, e, true, later))
             basalt::log::error("basalt mistral5", "tensor-mode experts: %s", e.c_str());
     }
 }

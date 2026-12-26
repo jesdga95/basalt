@@ -290,7 +290,8 @@ gdp_scan_prompt_tp2_kernel(const float* __restrict__ conv, const float* __restri
 // ---- stream_step_fp8_halves -----------------------------------------------------------------------------------------
 constexpr int kSplit = 8;
 constexpr int kStepThreads = 128;
-constexpr int kPer = 4;
+constexpr int kPer = 4;       // values a thread for rows of up to kSplit * kStepThreads * kPer = 4,096
+constexpr int kPerWide = 6;   // and for rows of up to 6,144
 
 struct Fp8StepArgs {
     float* streams;
@@ -301,6 +302,8 @@ struct Fp8StepArgs {
     StreamRead read[2];
 };
 
+// PER values a thread at most.
+template <int PER>
 __global__ void __launch_bounds__(kSplit * kStepThreads) step_fp8_rows_kernel(const Fp8StepArgs a) {
     __shared__ float2 part[kSplit][kStepThreads / 32];
     __shared__ float2 slice_sum[kSplit];
@@ -309,7 +312,7 @@ __global__ void __launch_bounds__(kSplit * kStepThreads) step_fp8_rows_kernel(co
     const int sl = threadIdx.x / kStepThreads, tt = threadIdx.x % kStepThreads;
     const int base = sl * n, h = W >> 1, hs = h >> 5;
     float* x = a.streams + (size_t) r * kStreams * W;
-    float v[kStreams][kPer];
+    float v[kStreams][PER];
     float wr[kStreams], ret[kStreams];
     if (a.write) {
 #pragma unroll
@@ -319,7 +322,7 @@ __global__ void __launch_bounds__(kSplit * kStepThreads) step_fp8_rows_kernel(co
         }
     }
 #pragma unroll
-    for (int k = 0; k < kPer; ++k) {
+    for (int k = 0; k < PER; ++k) {
         const int i = base + tt + k * kStepThreads;
         if (tt + k * kStepThreads >= n) break;
         float u = 0.f;
@@ -347,9 +350,9 @@ __global__ void __launch_bounds__(kSplit * kStepThreads) step_fp8_rows_kernel(co
     for (int j = 0; j < 2; ++j)
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
-    float o[2][kPer], ss[2] = {0.f, 0.f};
+    float o[2][PER], ss[2] = {0.f, 0.f};
 #pragma unroll
-    for (int k = 0; k < kPer; ++k) {
+    for (int k = 0; k < PER; ++k) {
         const bool in = tt + k * kStepThreads < n;
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -382,7 +385,7 @@ __global__ void __launch_bounds__(kSplit * kStepThreads) step_fp8_rows_kernel(co
         if (j >= a.reads) break;
         const StreamRead& rd = a.read[j];
 #pragma unroll
-        for (int k = 0; k < kPer; ++k) {
+        for (int k = 0; k < PER; ++k) {
             if (tt + k * kStepThreads >= n) break;
             const int i = base + tt + k * kStepThreads;
             const float y = o[j][k] * inv[j] * rd.norm[i];
@@ -509,7 +512,7 @@ void stream_step_fp8_halves(float* streams, const uint8_t* lo_codes, const uint8
                             const uint8_t* hi_scales, const float* write, const float* retain, float max_forget,
                             const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    if (width % (kSplit * 32) != 0 || width > kSplit * kStepThreads * kPer || n_reads < 0 || n_reads > 2 || !write ||
+    if (width % (kSplit * 32) != 0 || width > kSplit * kStepThreads * kPerWide || n_reads < 0 || n_reads > 2 || !write ||
         !lo_codes || !lo_scales || !hi_codes || !hi_scales) {
         throw std::runtime_error("mistral5 stream_step_fp8_halves: width, reads or update");
     }
@@ -527,8 +530,9 @@ void stream_step_fp8_halves(float* streams, const uint8_t* lo_codes, const uint8
     Fp8StepArgs a{streams, lo_codes, lo_scales, hi_codes, hi_scales, write, retain, max_forget, eps, width, n_reads,
                   {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    bk::launch_pdl(step_fp8_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kStepThreads), 0, (cudaStream_t) stream,
-                   a);
+    const bool narrow = width <= kSplit * kStepThreads * kPer;
+    bk::launch_pdl(narrow ? step_fp8_rows_kernel<kPer> : step_fp8_rows_kernel<kPerWide>, dim3((unsigned) rows),
+                   dim3(kSplit * kStepThreads), 0, (cudaStream_t) stream, a);
     check("stream_step_fp8_halves");
 }
 
@@ -557,7 +561,8 @@ __global__ void __launch_bounds__(kGdpK)
 gdp_conv_prep_gram_prompt_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
                                  const float* __restrict__ state, int cols, int rows, int heads,
                                  float* __restrict__ out, float* __restrict__ in_copy, float* __restrict__ ab,
-                                 int64_t ld_ab, const float* __restrict__ a_log, const float* __restrict__ dt_bias) {
+                                 int64_t ld_ab, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+                                 float decay_lb) {
     __shared__ __align__(16) float qk_s[2][4][kGdpK];
     bk::pdl_wait();
     const int tid = threadIdx.x;
@@ -701,7 +706,7 @@ gdp_conv_prep_gram_prompt_kernel(const float* __restrict__ proj, int64_t ld, con
             if (lane < 4) {
                 const int idx = (lane == 0) ? h : (heads + h * 3 + lane - 1);
                 const float raw = abr[idx];
-                val = (lane == 0) ? expf(-al_exp * softplusf(raw + db)) : (1.0f / (1.0f + expf(-raw)));
+                val = (lane == 0) ? expf(fmaxf(-al_exp * softplusf(raw + db), decay_lb)) : (1.0f / (1.0f + expf(-raw)));
                 abr[idx] = val;
             }
             if (lane < 16) {
@@ -803,12 +808,17 @@ __device__ __forceinline__ float idx_from_e4m3(uint8_t c) {
     return (float) v;
 }
 
+// A packed row: the key codes and scale (132 B, padded to 144), qw[kSlots] at 144, qf codes [kSlots][128] after it.
+static_assert(sp_idx_pack_bytes(4) == kIdxDim + 16 + 4 * (4 + kIdxDim) &&
+              sp_idx_pack_bytes(8) == kIdxDim + 16 + 8 * (4 + kIdxDim), "packed indexer row");
+template <int kSlots>
 __global__ void idx_prepare_pack_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
                                         const float* __restrict__ kn, const float* __restrict__ kb, float eps,
                                         int heads, float head_scale, uint8_t* __restrict__ packed) {
+    constexpr int kQw = kIdxDim + 16, kQf = kQw + 4 * kSlots, kRow = kQf + kSlots * kIdxDim;
     bk::pdl_wait();
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    uint8_t* dst = packed + (size_t) r * (size_t) kSpIdxPackBytes;
+    uint8_t* dst = packed + (size_t) r * (size_t) kRow;
     if (w == 0) {
         const float* x = kw + (size_t) r * ld_kw;
         float v[4], s = 0.f;
@@ -834,9 +844,9 @@ __global__ void idx_prepare_pack_kernel(const float* __restrict__ q, const float
         for (int i = 0; i < 4; ++i) dst[lane + 32 * i] = idx_to_e4m3(v[i] * qinv);
         if (lane == 0) *reinterpret_cast<float*>(dst + kIdxDim) = sc;
         if (lane < 3) reinterpret_cast<uint32_t*>(dst + 132)[lane] = 0u;
-        if (lane >= heads && lane < 4) reinterpret_cast<float*>(dst + 144)[lane] = 0.0f;
-        for (int uh = heads; uh < 4; ++uh)
-            reinterpret_cast<uint32_t*>(dst + 160 + (size_t) uh * kIdxDim)[lane] = 0u;
+        if (lane >= heads && lane < kSlots) reinterpret_cast<float*>(dst + kQw)[lane] = 0.0f;
+        for (int uh = heads; uh < kSlots; ++uh)
+            reinterpret_cast<uint32_t*>(dst + kQf + (size_t) uh * kIdxDim)[lane] = 0u;
         return;
     }
     const int h = w - 1;
@@ -850,18 +860,20 @@ __global__ void idx_prepare_pack_kernel(const float* __restrict__ q, const float
     }
     const float s = idx_pow2_scale(idx_warp_max(a));
     const float inv = s == 0.0f ? 0.0f : 1.0f / s;
-    uint8_t* qd = dst + 160 + (size_t) h * kIdxDim;
+    uint8_t* qd = dst + kQf + (size_t) h * kIdxDim;
 #pragma unroll
     for (int i = 0; i < 4; ++i) qd[lane + 32 * i] = idx_to_e4m3(v[i] * inv);
-    if (lane == 0) reinterpret_cast<float*>(dst + 144)[h] = kw[(size_t) r * ld_kw + kIdxDim + h] * s * head_scale;
+    if (lane == 0) reinterpret_cast<float*>(dst + kQw)[h] = kw[(size_t) r * ld_kw + kIdxDim + h] * s * head_scale;
 }
 
+template <int kSlots>
 __global__ void idx_prepare_unpack_kernel(const uint8_t* __restrict__ packed, const int32_t* __restrict__ pos,
                                           int heads, uint8_t* __restrict__ idx, int64_t cs,
                                           float* __restrict__ qf, float* __restrict__ qw) {
+    constexpr int kQw = kIdxDim + 16, kQf = kQw + 4 * kSlots, kRow = kQf + kSlots * kIdxDim;
     bk::pdl_wait();
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const uint8_t* src = packed + (size_t) r * (size_t) kSpIdxPackBytes;
+    const uint8_t* src = packed + (size_t) r * (size_t) kRow;
     if (w == 0) {
         uint8_t* row = idx + (size_t) pos[r] * cs;
         reinterpret_cast<uint32_t*>(row)[lane] = reinterpret_cast<const uint32_t*>(src)[lane];
@@ -870,11 +882,11 @@ __global__ void idx_prepare_unpack_kernel(const uint8_t* __restrict__ packed, co
     }
     const int h = w - 1;
     if (h >= heads) return;
-    const uint8_t* qs = src + 160 + (size_t) h * kIdxDim;
+    const uint8_t* qs = src + kQf + (size_t) h * kIdxDim;
     float* o = qf + ((size_t) r * heads + h) * kIdxDim;
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[lane + 32 * i] = idx_from_e4m3(qs[lane + 32 * i]);
-    if (lane == 0) qw[(size_t) r * heads + h] = reinterpret_cast<const float*>(src + 144)[h];
+    if (lane == 0) qw[(size_t) r * heads + h] = reinterpret_cast<const float*>(src + kQw)[h];
 }
 
 }  // namespace
@@ -882,19 +894,21 @@ __global__ void idx_prepare_unpack_kernel(const uint8_t* __restrict__ packed, co
 void idx_prepare_pack(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
                       float eps, int rows, int heads, float head_scale, uint8_t* packed, void* stream) {
     if (rows <= 0) return;
-    if (heads < 0 || heads > 4) throw std::runtime_error("mistral5 idx_prepare_pack: heads must be 0..4");
-    bk::launch_pdl(idx_prepare_pack_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw,
-                   k_norm, k_bias, eps, heads, head_scale, packed);
+    if (heads < 0 || heads > kIdxMaxHeads) throw std::runtime_error("mistral5 idx_prepare_pack: too many heads");
+    const auto kernel = heads <= 4 ? idx_prepare_pack_kernel<4> : idx_prepare_pack_kernel<8>;
+    bk::launch_pdl(kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw, k_norm, k_bias,
+                   eps, heads, head_scale, packed);
     check("idx_prepare_pack");
 }
 
 void idx_prepare_unpack(const uint8_t* packed, const int32_t* pos, int rows, int heads, const SdsaCache& c,
                         float* qf, float* qw, void* stream) {
     if (rows <= 0) return;
-    if (heads < 0 || heads > 4) throw std::runtime_error("mistral5 idx_prepare_unpack: heads must be 0..4");
+    if (heads < 0 || heads > kIdxMaxHeads) throw std::runtime_error("mistral5 idx_prepare_unpack: too many heads");
     const int64_t cs = c.cs ? c.cs : (int64_t) kIdxRowBytes;
-    bk::launch_pdl(idx_prepare_unpack_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, packed, pos,
-                   heads, c.idx, cs, qf, qw);
+    const auto kernel = heads <= 4 ? idx_prepare_unpack_kernel<4> : idx_prepare_unpack_kernel<8>;
+    bk::launch_pdl(kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, packed, pos, heads, c.idx, cs,
+                   qf, qw);
     check("idx_prepare_unpack");
 }
 
@@ -918,10 +932,10 @@ void gdp_conv_prep_gram_prompt(const float* proj, int64_t ld, const float* w, co
     const dim3 grid((unsigned) (s.heads + v_ctas), (unsigned) ((rows + kConvGramRows - 1) / kConvGramRows));
     if (aligned) {
         bk::launch_pdl(gdp_conv_prep_gram_prompt_kernel<true>, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld, w,
-                       state, cols, rows, s.heads, out, in_copy, ab, ld_ab, a_log, dt_bias);
+                       state, cols, rows, s.heads, out, in_copy, ab, ld_ab, a_log, dt_bias, s.decay_lower_bound);
     } else {
         bk::launch_pdl(gdp_conv_prep_gram_prompt_kernel<false>, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld,
-                       w, state, cols, rows, s.heads, out, in_copy, ab, ld_ab, a_log, dt_bias);
+                       w, state, cols, rows, s.heads, out, in_copy, ab, ld_ab, a_log, dt_bias, s.decay_lower_bound);
     }
     check("gdp_conv_prep_gram_prompt");
 }

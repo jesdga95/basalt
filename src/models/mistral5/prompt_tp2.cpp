@@ -176,7 +176,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     // Include extra pass_streams in the borrow target when rows > rows_ so multi-chunk prompts (16K..64K) amortize
     // cold-expert H2D staging across 2..4 chunks per pass; gracefully step want_p down (4->3->2->1) before shrinking chunk.
     // Sequence-parallel residual (own-row streams, every pass's chunks) on P2P: credit it in the working set it shrinks.
-    const bool sp = m_.tp_link() == bk::TpLink::P2P && g.idx_heads <= 4;
+    const bool sp = m_.tp_link() == bk::TpLink::P2P;
     const uint64_t rbytes = (uint64_t) kStreams * g.n_embd * 4u;
     auto st_rows = [&](int nr) -> uint64_t { return (uint64_t) (sp ? sp_stream_rows(nr) : nr); };
     auto init_want_p = [&](int r_chunk) -> int {
@@ -403,8 +403,9 @@ bool TpPromptPath::end(std::string& err) {
     tp_->pass_rows.clear();
     TpExpertStore* ex = m_.tp_experts();
     if (!ex) return true;
-    if (!ex->reclaim(worker, err, true)) return false;
-    ex->grow(worker);
+    // The drafter layer's lent copies fill behind the first decode windows, which do not wait for them.
+    if (!ex->reclaim(worker, err, true, true)) return false;
+    ex->grow(worker, true);
     if (!ex->prompt_begin(m_.stream(0), m_.stream(1), worker, err)) return false;
     bool s0 = false, s1 = false;
     worker.run_pair([&] { s0 = cudaStreamSynchronize(m_.stream(0)) == cudaSuccess; },
@@ -561,9 +562,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     }
                     if (can_preroute_next) {
                         const BlockWeights& nb = blocks[(size_t) next_bi];
-                        bk::RouterArgs ra;
-                        ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = g.routed_scale,
-                        ra.gate = bk::RouterGate::Sigmoid;
+                        const bk::RouterArgs ra = router_args(g);
                         route_pf(g, p, w.xr + (size_t) r0 * E, sn, nb.moe.router.w, nb.moe.bias, ra, nb.moe.lat_down.w,
                                  w.rlog + (size_t) r0 * NE, w.ids + (size_t) r0 * k, w.rw + (size_t) r0 * k,
                                  w.lat + (size_t) r0 * LT, st, p.xb + (size_t) r0 * E);
@@ -623,9 +622,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     if (!routed_already) {
                         const bool did_rd = read_only({{b.moe.read, b.moe.norm, w.xr, nullptr, nullptr, p.xb}, nullptr},
                                                       {{b.attn.read, b.attn_norm, w.xa, nullptr, nullptr, nullptr}, nullptr}, 2);
-                        bk::RouterArgs ra;
-                        ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = g.routed_scale,
-                        ra.gate = bk::RouterGate::Sigmoid;
+                        const bk::RouterArgs ra = router_args(g);
                         route_pf(g, p, w.xr, nr, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw,
                                  w.lat, st, did_rd ? p.xb : nullptr);
                         split_peer_ids(w.ids, p.pf_mask + (size_t) l * NE, p.ids_skip, p.ids_mine, nr * k, st);

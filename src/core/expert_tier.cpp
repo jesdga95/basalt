@@ -199,7 +199,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // The second cards (model::PeerHooks): each owns a block of layers and holds that block's second-card homes, so every
     // layer has one. They open here, before the prompt buffers and the RAM reading below, so the RAM tier sees their host
     // buffers; a card that would hold nothing is refused there, not left idle.
-    layer_card_.assign((size_t) n_layers_, 0);
+    layer_card_.assign((size_t) n_layers_, -1);
     peer_rows_ = h_rows;
     main_homes_ = main_homes;
     peer_compact_ = false;
@@ -449,11 +449,19 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         peer_slots = uniform_peer_slots;
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
+    // a layer no second card takes (ExpertTierSpec::peer_layers) holds the second card's share in RAM too, as load_ram does
+    const auto homes_at = [&](int l) {
+        core::policy::Homes h = homes_;
+        if (h.peer > 0 && l >= peer_layer_end()) h.peer = 0, h.ram = std::max(0, n_expert_ - h.main - h.file);
+        return h;
+    };
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
     const uint64_t ram_extra = (homes_.file == 0 && homes_.main == 0 && homes_.peer == 0) ? 0 : 1;
     uint64_t est_ram_bytes =
         use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
                         : ((uint64_t) homes_.ram + ram_extra) * one_each_ram;
+    for (int l = peer_layer_end(); l < n_layers_ && !use_compact_est; ++l)
+        est_ram_bytes += (uint64_t) (homes_at(l).ram - homes_.ram) * s_.layers[(size_t) l].blob_bytes;
     uint64_t ram_floor = platform::effective_ram_reserve(hm, ram_reserve, true) + plan_extra + tier_extra +
                          (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
     // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
@@ -540,7 +548,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         uint64_t own = 0;
         for (int l = 0; l < n_layers_; ++l)
             for (int r = 0; r < n_expert_; ++r)
-                if (core::policy::place_of_rank(homes_, (int) base_n(l), r) == core::policy::Place::Ram)
+                if (core::policy::place_of_rank(homes_at(l), (int) base_n(l), r) == core::policy::Place::Ram)
                     own += blob_bytes_at(l, ranked(l, r));
         const uint64_t room = core::ram_tier_room(ram_avail_for(usable, main_homes), plan_extra + tier_extra, true);
         const int cap = std::min(ram_cap, n_expert_);
@@ -577,7 +585,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         ram_home_.assign((size_t) n_layers_ * n_expert_, 0);
         for (int l = 0; l < n_layers_; ++l)
             for (int r = 0; r < n_expert_; ++r)
-                if (core::policy::place_of_rank(homes_, (int) base_n(l), r) == core::policy::Place::Ram)
+                if (core::policy::place_of_rank(homes_at(l), (int) base_n(l), r) == core::policy::Place::Ram)
                     ram_home_[(size_t) l * n_expert_ + (size_t) ranked(l, r)] = 1;
     }
     res_.assign((size_t) n_layers_ * n_expert_, -1);
@@ -691,7 +699,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         if (a.allocation_pinned()) committed_vmm += a.capacity();
     const uint64_t deduct = std::min(est_ram_bytes, committed_vmm);
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
-    if (homes_.file > 0 && (cover_ > 0 || direct_vram_ssd_)) {
+    if (homes_.file > 0 && (ram_held_ || direct_vram_ssd_)) {
         // An automatically sized split stage or peer tier can use all the RAM above the reserve. Ask for refills
         // that bypass the file cache so cache growth between requests does not trip the RAM guard.
         // Explicit tiers keep the usual policy for a mapped pack. Whether those reads use the cache depends on
@@ -800,7 +808,7 @@ uint64_t ExpertTier::peer_room(size_t card) const { return peers_[card - 1]->roo
 model::PeerSpec ExpertTier::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Blocks;
-    for (int l = 0; l < n_layers_; ++l) s.unit.push_back((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
+    for (int l = 0; l < peer_layer_end(); ++l) s.unit.push_back((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
     s.block_most = n_expert_;
     uint64_t prefill_keep = 0;
     if (s_.peer_prefill_reserve_bytes > 0 && !peers_.empty()) {

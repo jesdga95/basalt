@@ -181,21 +181,18 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
     } else {
         const SdsaWeights& sw = nb.sdsa;
         const int64_t kwr = sw.idx_kw.rows, iqr = sw.idx_q.rows;
-        if (g.idx_heads > 4) throw std::runtime_error("mistral5 tensor-mode SP: idx_heads > 4");
         if (iqr > (int64_t) g.idx_heads * g.idx_dim) throw std::runtime_error("mistral5 tensor-mode SP: idx_q rows");
         bf16_pf(p, sw.idx_kw.w, kwr, E, nullptr, sn, w.kw, kwr, st, 0, p.xb_slice);
         bk::layernorm_rows(w.xa, sw.q_norm, sw.q_norm_b, sn, E, g.idx_eps, w.xln, st);
         mx8_pf(p, sw.idx_q, w.xln, sn, p.sp_iq, st);
         const float hs = 1.0f / (std::sqrt((float) g.idx_dim) * std::sqrt((float) g.idx_heads));
-        const size_t p_off = (size_t) r0 * (size_t) kSpIdxPackBytes;
+        const size_t pack_b = (size_t) sp_idx_pack_bytes(g.idx_heads), p_off = (size_t) r0 * pack_b;
         idx_prepare_pack(p.sp_iq, w.kw, kwr, sw.k_norm, sw.k_norm_b, g.idx_eps, sn, g.idx_heads, hs,
                          p.sp_idx_pack + p_off, st);
-        add(q.sp_idx_pack + p_off, p.sp_idx_pack + p_off, (size_t) sn * (size_t) kSpIdxPackBytes);
+        add(q.sp_idx_pack + p_off, p.sp_idx_pack + p_off, (size_t) sn * pack_b);
     }
     if (nb.moe.layer >= 0) {
-        bk::RouterArgs ra;
-        ra.n_expert = (int) NE, ra.n_embd = (int) E, ra.k = (int) k, ra.weight_scale = g.routed_scale,
-        ra.gate = bk::RouterGate::Sigmoid;
+        const bk::RouterArgs ra = router_args(g);
         route_pf(g, p, w.xr, sn, nb.moe.router.w, nb.moe.bias, ra, nb.moe.lat_down.w, w.rlog + r0 * NE,
                  w.ids + r0 * k, w.rw + r0 * k, w.lat + r0 * LT, st, p.xb);
         // The latent's MXFP8 rows go to their place in the full [nr] planes (codes, then scales at scale_off(nr)).
@@ -238,7 +235,7 @@ inline void sp_pre_next(SpCtx& c, const SpNext& nx) {
             const int64_t cc = g.gdp.conv_cols(), oc = g.gdp.out_cols();
             gdp_in_pf_act(p, nx.nb->gdp.in, cc, oc, act, c.plan.nr[s], w.proj + r0 * cc, w.routed + r0 * oc, c.st);
         } else {
-            // SDSA qkv (2560 <= E = 3072) lands in w.routed so w.proj stays free for routed experts' xq_h at block start.
+            // SDSA qkv (no wider than E) lands in w.routed so w.proj stays free for routed experts' xq_h at block start.
             const Mx8& qkv = nx.nb->sdsa.qkv;
             float* qkv_dst = qkv.rows <= E ? w.routed : w.proj;
             mx8_pf_act(p, qkv, act, c.plan.nr[s], qkv_dst + r0 * qkv.rows, c.st);
@@ -473,8 +470,8 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         idx_prepare_unpack(p.sp_idx_pack, pos, nr, H, sc, w.qf, w.qw, st);
         uint32_t* k_panels = nullptr;
         float* q_panels = nullptr;
-        prepare_tp_idx_panels(g, w, sc, c.pos_end, w.qf, nr, H, p.sp_idx_pack, (size_t) w.R * (size_t) kSpIdxPackBytes,
-                              k_panels, q_panels, st);
+        prepare_tp_idx_panels(g, w, sc, c.pos_end, w.qf, nr, H, p.sp_idx_pack,
+                              (size_t) w.R * (size_t) sp_idx_pack_bytes(H), k_panels, q_panels, st);
         const float scale = 1.0f / std::sqrt((float) g.head_dim);
         const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(c.kb, 1)));

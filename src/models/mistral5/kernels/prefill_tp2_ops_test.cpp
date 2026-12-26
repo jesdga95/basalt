@@ -411,11 +411,14 @@ void test_gdp_conv_prep_gram_prompt() {
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
     Rng rng{0xabcdef0123456789ull};
-    for (int heads : {8, 12}) {
+    // 20 heads: a card's half of the 40-head release, which floors the log decay (wider gates so the floor is reached)
+    for (int heads : {8, 12, 20}) {
         m5::GdpShape s{};
         s.heads = heads;
         s.n = 3;
         s.conv = 4;
+        const bool floored = heads == 20;
+        if (floored) s.decay_lower_bound = -20.0f;
         const int cols = s.conv_cols();
         const int64_t ld = cols + 768; // ld > conv_cols, 16B aligned
         const int64_t ld_ab = (int64_t) heads * (1 + s.n + s.rec_n());
@@ -423,8 +426,8 @@ void test_gdp_conv_prep_gram_prompt() {
         for (float& v : h_w) v = rng.uni(-0.5f, 0.5f);
         for (float& v : h_st) v = rng.uni(-0.5f, 0.5f);
         for (int h = 0; h < heads; ++h) {
-            h_alog[h] = rng.uni(-2.0f, 0.3f);
-            h_dt[h] = rng.uni(-0.5f, 0.5f);
+            h_alog[h] = rng.uni(-2.0f, floored ? 3.0f : 0.3f);
+            h_dt[h] = rng.uni(-0.5f, floored ? 2.0f : 0.5f);
         }
         DBuf<float> d_w(0, h_w.size()), d_st(0, h_st.size()), d_alog(0, heads), d_dt(0, heads);
         d_w.up(h_w);
@@ -435,7 +438,7 @@ void test_gdp_conv_prep_gram_prompt() {
             std::vector<float> h_proj((size_t) rows * ld), h_ab((size_t) rows * ld_ab, 0.f);
             for (float& v : h_proj) v = rng.uni(-0.8f, 0.8f);
             for (int r = 0; r < rows; ++r) {
-                for (int h = 0; h < heads; ++h) h_ab[(size_t) r * ld_ab + h] = rng.uni(-1.5f, 1.5f);
+                for (int h = 0; h < heads; ++h) h_ab[(size_t) r * ld_ab + h] = rng.uni(-1.5f, floored ? 6.0f : 1.5f);
                 for (int j = 0; j < heads * 3; ++j) h_ab[(size_t) r * ld_ab + heads + j] = rng.uni(-1.0f, 1.0f);
             }
             DBuf<float> d_proj(0, h_proj.size()), d_out_r(0, (size_t) rows * cols), d_out_f(0, (size_t) rows * cols);
@@ -457,9 +460,9 @@ void test_gdp_conv_prep_gram_prompt() {
                 const double da = max_abs_diff(d_ab_r.down(), d_ab_f.down());
                 const double di = use_inc ? max_abs_diff(d_inc_r.down(), d_inc_f.down()) : 0.0;
                 const bool ok = do_ < 1e-5 && da < 1e-5 && di < 1e-5;
-                if (!ok || (heads == 12 && (rows == 16 || rows == 4096) && use_inc == 1))
-                    expect(ok, "gdp_conv_prep_gram_prompt H=%d R=%d inc=%d (out=%.2e ab=%.2e inc=%.2e)", heads, rows,
-                           use_inc, do_, da, di);
+                if (!ok || (heads != 8 && (rows == 16 || rows == 4096) && use_inc == 1))
+                    expect(ok, "gdp_conv_prep_gram_prompt H=%d floor %g R=%d inc=%d (out=%.2e ab=%.2e inc=%.2e)", heads,
+                           (double) s.decay_lower_bound, rows, use_inc, do_, da, di);
                 else
                     ++g_pass;
             }
@@ -627,12 +630,12 @@ void test_gdp_scan_tc_tp2() {
         }
         for (float& v : h_st) v = rng.uni(-0.1f, 0.1f);
     };
-    for (int heads : {8, 12}) {
+    for (int heads : {8, 12, 20}) {   // 20: a card's half of the 40-head release
         m5::GdpShape s{heads, 3, 4};
         const int64_t ld_ab = (int64_t) heads * (1 + 3 + s.rec_n());
         const size_t st_sz = (size_t) heads * m5::kGdpV * m5::kGdpK;
         for (int rows : {1, 15, 16, 17, 64, 100, 1024, 4096, 16384}) {
-            if (heads == 8 && rows == 16384) continue;
+            if (heads != 12 && rows == 16384) continue;
             std::vector<float> h_conv, h_ab, h_st;
             make_inputs(heads, rows, 0.85f, 0.999f, h_conv, h_ab, h_st, ld_ab);
             const size_t out_sz = (size_t) rows * s.out_cols();
@@ -659,11 +662,14 @@ void test_gdp_scan_tc_tp2() {
             double scos = 0, srel = 0, ocos = 0, orel = 0;
             check_rel(sr, stc, scos, srel);
             check_rel(oor, oot, ocos, orel);
+            // the scan keeps the state in BF16: at 20 heads its largest error reaches about 1.5 BF16 units (2^-8) of the
+            // largest value; the narrower head counts keep the 5e-3 bound they always met
+            const double bound = heads == 20 ? 6e-3 : 5e-3;
             const bool ok = !any_nonfinite(stc) && !any_nonfinite(oot) && scos >= 0.9999 && ocos >= 0.9999 &&
-                            srel <= 5e-3 && orel <= 5e-3;
+                            srel <= bound && orel <= bound;
             expect(ok, "gdp_scan_tc_tp2 H=%d R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)", heads, rows, ocos,
                    orel, scos, srel);
-            if (heads == 12 && rows == 100) {   // direct CPU FP64 reference check
+            if ((heads == 12 && rows == 100) || (heads == 20 && rows == 4096)) {   // direct CPU FP64 reference check
                 std::vector<double> cs(h_st.begin(), h_st.end()), co(out_sz, 0.0);
                 const int qc = s.q_cols(), kc = s.k_cols(), cols = s.conv_cols(), K = m5::kGdpK, V = m5::kGdpV;
                 const double qsc = 1.0 / std::sqrt((double) K);
@@ -692,9 +698,9 @@ void test_gdp_scan_tc_tp2() {
                 std::vector<float> fcs(cs.begin(), cs.end()), fco(co.begin(), co.end());
                 double c_sc = 0, c_sr = 0, c_oc = 0, c_or = 0;
                 check_rel(fcs, stc, c_sc, c_sr); check_rel(fco, oot, c_oc, c_or);
-                expect(c_sc >= 0.9999 && c_oc >= 0.9999 && c_sr <= 5e-3 && c_or <= 5e-3,
-                       "gdp_scan_tc_tp2 vs CPU FP64 H=12 R=100 (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)",
-                       c_oc, c_or, c_sc, c_sr);
+                expect(c_sc >= 0.9999 && c_oc >= 0.9999 && c_sr <= bound && c_or <= bound,
+                       "gdp_scan_tc_tp2 vs CPU FP64 H=%d R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)", heads,
+                       rows, c_oc, c_or, c_sc, c_sr);
             }
         }
         // In-place state_out == state, out == nullptr, and extreme small-decay stability (g_t = 0.01)
@@ -798,186 +804,7 @@ void test_gdp_scan_tc_tp2() {
     CK(cudaStreamDestroy(st));
 }
 
-// ---- Test 6: fused out_mxfp8, BF16 streams (1-step + 40-step), & moe_sort parity/microbench -------------------------
-void test_pf_turbo_and_moe_sort() {
-    CK(cudaSetDevice(0));
-    cudaStream_t st = nullptr;
-    CK(cudaStreamCreate(&st));
-    Rng rng{0x2468ace013579bdfull};
-    auto bench = [&](auto fn, int iters) {
-        for (int i = 0; i < 5; ++i) fn();
-        CK(cudaStreamSynchronize(st));
-        cudaEvent_t e0, e1;
-        CK(cudaEventCreate(&e0));
-        CK(cudaEventCreate(&e1));
-        CK(cudaEventRecord(e0, st));
-        for (int i = 0; i < iters; ++i) fn();
-        CK(cudaEventRecord(e1, st));
-        CK(cudaEventSynchronize(e1));
-        float ms = 0.f;
-        CK(cudaEventElapsedTime(&ms, e0, e1));
-        CK(cudaEventDestroy(e0));
-        CK(cudaEventDestroy(e1));
-        return ms / iters;
-    };
-    auto make_fp8_halves = [&](int rows, int W, std::vector<uint8_t>& lc, std::vector<uint8_t>& ls,
-                               std::vector<uint8_t>& hc, std::vector<uint8_t>& hs) {
-        const int h = W / 2, hs_n = h / 32;
-        lc.resize((size_t) rows * h);
-        hc.resize((size_t) rows * h);
-        ls.resize((size_t) rows * hs_n * 2);
-        hs.resize((size_t) rows * hs_n * 2);
-        for (auto& v : lc) v = (uint8_t) ((int8_t) ((int) (rng.next() % 255u) - 127));
-        for (auto& v : hc) v = (uint8_t) ((int8_t) ((int) (rng.next() % 255u) - 127));
-        auto* ls16 = reinterpret_cast<uint16_t*>(ls.data());
-        auto* hs16 = reinterpret_cast<uint16_t*>(hs.data());
-        for (size_t i = 0; i < (size_t) rows * hs_n; ++i) {
-            ls16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(rng.uni(0.002f, 0.02f)));
-            hs16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(rng.uni(0.002f, 0.02f)));
-        }
-    };
-    constexpr int W = 3072;
-    constexpr float kEps = 1e-5f, kMaxForget = 0.25f;
-    std::vector<float> h_w(m5::kStreams), h_ret(m5::kStreams), h_log(m5::kStreams), h_norm(W);
-    for (int s = 0; s < m5::kStreams; ++s) {
-        h_w[s] = rng.uni(-0.5f, 0.5f);
-        h_ret[s] = rng.uni(-1.0f, 1.0f);
-        h_log[s] = rng.uni(-0.5f, 0.5f);
-    }
-    for (float& v : h_norm) v = rng.uni(0.5f, 1.5f);
-    DBuf<float> d_w(0, m5::kStreams), d_ret(0, m5::kStreams), d_log(0, m5::kStreams), d_norm(0, W);
-    d_w.up(h_w); d_ret.up(h_ret); d_log.up(h_log); d_norm.up(h_norm);
-
-    // 6A: FP32 step_fp8_rows_v4 with out_mxfp8 vs stream_step_fp8_halves + quantize_tokens (0 byte diffs)
-    for (int rows : {1, 17, 2048, 4096}) {
-        const size_t st_n = (size_t) rows * m5::kStreams * W;
-        const size_t act_b = basalt::prefill::mxfp8::act_bytes(rows, W);
-        const size_t sc_off = mxfp8_scale_off(rows, W);
-        std::vector<float> h_s(st_n);
-        for (float& v : h_s) v = rng.uni(-1.0f, 1.0f);
-        std::vector<uint8_t> lc, ls, hc, hs;
-        make_fp8_halves(rows, W, lc, ls, hc, hs);
-        DBuf<float> ds_ref(0, st_n), ds_fus(0, st_n), dy_ref(0, (size_t) rows * W);
-        DBuf<uint8_t> dlc(0, lc.size()), dls(0, ls.size()), dhc(0, hc.size()), dhs(0, hs.size());
-        DBuf<uint8_t> d_ar(0, act_b), d_af(0, act_b);
-        ds_ref.up(h_s); ds_fus.up(h_s); dlc.up(lc); dls.up(ls); dhc.up(hc); dhs.up(hs);
-        m5::StreamRead rd{d_log.p, d_norm.p, dy_ref.p, nullptr, nullptr, nullptr};
-        m5::stream_step_fp8_halves(ds_ref.p, dlc.p, dls.p, dhc.p, dhs.p, d_w.p, d_ret.p, kMaxForget, &rd, 1, kEps,
-                                   rows, W, st);
-        basalt::prefill::mxfp8::quantize_tokens(dy_ref.p, rows, W, W, d_ar.p, st);
-        DBuf<float> dy_pf(0, (size_t) rows * W);
-        m5::PfStreamRead prd{{d_log.p, d_norm.p, dy_pf.p, nullptr, nullptr, nullptr}, d_af.p};
-        m5::stream_step_fp8_halves_pf(ds_fus.p, dlc.p, dls.p, dhc.p, dhs.p, d_w.p, d_ret.p, kMaxForget, &prd, 1, kEps,
-                                      rows, W, st);
-        CK(cudaStreamSynchronize(st));
-        const auto ar = d_ar.down(), af = d_af.down();
-        const size_t cd = byte_diffs(ar.data(), af.data(), (size_t) rows * W);
-        const size_t sd = byte_diffs(ar.data() + sc_off, af.data() + sc_off, (size_t) rows * (W / 32));
-        if (cd != 0 || sd != 0) {
-            const auto yr = dy_ref.down(), yp = dy_pf.down();
-            const size_t yd = byte_diffs(yr.data(), yp.data(), yr.size() * 4);
-            std::printf("  DIAG R=%d: y_byte_diffs=%zu\n", rows, yd);
-            for (size_t idx = 0; idx < yr.size(); ++idx) {
-                if (std::memcmp(&yr[idx], &yp[idx], 4) != 0) {
-                    std::printf("  DIAG y[%zu] ref=%.9g pf=%.9g diff=%.3e\n", idx, yr[idx], yp[idx], yr[idx] - yp[idx]);
-                    break;
-                }
-            }
-            for (size_t idx = 0; idx < (size_t) rows * W; ++idx) {
-                if (ar[idx] != af[idx]) {
-                    std::printf("  DIAG code[%zu] ref=%02x pf=%02x yr=%.9g yp=%.9g\n", idx, ar[idx], af[idx], yr[idx], yp[idx]);
-                    break;
-                }
-            }
-        }
-        expect(cd == 0 && sd == 0, "step_fp8_rows_v4 out_mxfp8 R=%d W=%d (code_diff=%zu scale_diff=%zu)", rows, W, cd,
-               sd);
-    }
-
-    // 6B: Microbench FP32 step + quantize_tokens vs fused out_mxfp8
-    for (int rows : {2048, 16384}) {
-        const size_t st_n = (size_t) rows * m5::kStreams * W;
-        const size_t act_b = basalt::prefill::mxfp8::act_bytes(rows, W);
-        const int h = W / 2, hs_n = h / 32;
-        DBuf<float> ds_f32(0, st_n), dy(0, (size_t) rows * W);
-        DBuf<uint8_t> dlc(0, (size_t) rows * h), dls(0, (size_t) rows * hs_n * 2);
-        DBuf<uint8_t> dhc(0, (size_t) rows * h), dhs(0, (size_t) rows * hs_n * 2), d_act(0, act_b);
-        m5::StreamRead r_f32{d_log.p, d_norm.p, dy.p, nullptr, nullptr, nullptr};
-        m5::PfStreamRead r_pf{{d_log.p, d_norm.p, nullptr, nullptr, nullptr, nullptr}, d_act.p};
-        const float ms_ref = bench([&] {
-            m5::stream_step_fp8_halves(ds_f32.p, dlc.p, dls.p, dhc.p, dhs.p, d_w.p, d_ret.p, kMaxForget, &r_f32, 1,
-                                       kEps, rows, W, st);
-            basalt::prefill::mxfp8::quantize_tokens(dy.p, rows, W, W, d_act.p, st);
-        }, 20);
-        const float ms_pf = bench([&] {
-            m5::stream_step_fp8_halves_pf(ds_f32.p, dlc.p, dls.p, dhc.p, dhs.p, d_w.p, d_ret.p, kMaxForget,
-                                          &r_pf, 1, kEps, rows, W, st);
-        }, 20);
-        std::printf("BENCH step_fp8+mxfp8 (R=%d W=%d): f32+q=%.3f ms f32_fused=%.3f ms (%.2fx)\n", rows, W, ms_ref,
-                    ms_pf, ms_ref / ms_pf);
-    }
-
-    // 6D: moe_sort exact stable parity + microbench at R=16384, k=10, n_expert=512
-    {
-        constexpr int R = 16384, K = 10, NE = 512, P = R * K;
-        std::vector<int32_t> h_ids(P), ref_bounds(NE + 1, 0), ref_tok, ref_dst, ref_exp;
-        for (int i = 0; i < P; ++i) h_ids[i] = (i % 5 == 0) ? -1 : (int32_t) (rng.next() % NE);
-        std::vector<int> cnt(NE, 0);
-        for (int id : h_ids) if (id >= 0) ++cnt[id];
-        for (int e = 0; e < NE; ++e) ref_bounds[e + 1] = ref_bounds[e] + cnt[e];
-        const int valid = ref_bounds[NE];
-        ref_tok.resize(valid); ref_dst.resize(valid); ref_exp.resize(valid);
-        std::vector<int> cur(ref_bounds.begin(), ref_bounds.begin() + NE);
-        for (int i = 0; i < P; ++i) if (h_ids[i] >= 0) { const int at = cur[h_ids[i]]++; ref_tok[at] = i / K; ref_dst[at] = i; ref_exp[at] = h_ids[i]; }
-        DBuf<int32_t> d_ids(0, P), d_bounds(0, NE + 1), d_tok(0, P), d_dst(0, P), d_exp(0, P);
-        DBuf<uint8_t> d_scr(0, bk::moe_sort_scratch(P, NE));
-        d_ids.up(h_ids);
-        bk::moe_sort(d_ids.p, R, K, NE, d_scr.p, d_bounds.p, d_tok.p, d_dst.p, d_exp.p, st);
-        CK(cudaStreamSynchronize(st));
-        const auto gb = d_bounds.down(), gt = d_tok.down(valid), gd = d_dst.down(valid), ge = d_exp.down(valid);
-        expect(gb == ref_bounds && gt == ref_tok && gd == ref_dst && ge == ref_exp,
-               "moe_sort exact stable R=%d K=%d NE=%d (valid=%d)", R, K, NE, valid);
-        const float ms = bench([&] { bk::moe_sort(d_ids.p, R, K, NE, d_scr.p, d_bounds.p, d_tok.p, d_dst.p, d_exp.p, st); }, 50);
-        std::printf("BENCH moe_sort (R=%d K=%d NE=%d): %.3f ms (%.1f us)\n", R, K, NE, ms, ms * 1000.f);
-    }
-    // 6E: sdsa_pass_rows split-pass bit-exactness (both H=16 coupled and H=8 decoupled wave trimming)
-    {
-        constexpr int kLimit = 2048, kR = kLimit + 1, kKeys = 4096, kTop = 2048;
-        const float scale = 1.0f / std::sqrt((float) m5::kSdsaHeadDim);
-        std::vector<float> hkv((size_t) kKeys * m5::kSdsaHeadDim);
-        for (float& v : hkv) v = rng.uni(-2.f, 2.f);
-        std::vector<int32_t> hpos_all(kKeys), hpos_q(kR, kKeys - 1), hsel((size_t) kR * kTop);
-        for (int i = 0; i < kKeys; ++i) hpos_all[i] = i;
-        for (int r = 0; r < kR; ++r)
-            for (int j = 0; j < kTop; ++j) hsel[(size_t) r * kTop + j] = 2 * j + ((r + j) & 1);
-        DBuf<float> dkv_in(0, hkv.size()); dkv_in.up(hkv);
-        DBuf<int32_t> dpos_all(0, kKeys), dpos_q(0, kR), dsel(0, hsel.size());
-        dpos_all.up(hpos_all); dpos_q.up(hpos_q); dsel.up(hsel);
-        DBuf<uint8_t> dcache(0, (size_t) kKeys * m5::kv_row_bytes(m5::KvFmt::Int8));
-        m5::SdsaCache sc{dcache.p, nullptr, m5::KvFmt::Int8, 0};
-        m5::kv_store(dkv_in.p, dkv_in.p, m5::kSdsaHeadDim, dpos_all.p, kKeys, sc, st);
-        for (int H : {8, 16}) {
-            const int pass = m5::sdsa_pass_rows(kLimit, st, H, m5::KvFmt::Int8, H == 8);
-            expect(pass > 0 && pass <= kLimit, "sdsa_pass_rows(H=%d) in (0, %d] (got %d)", H, kLimit, pass);
-            const int64_t width = (int64_t) H * m5::kSdsaHeadDim, ld_q = width + 2 * m5::kSdsaHeadDim;
-            std::vector<float> hq((size_t) kR * ld_q);
-            for (float& v : hq) v = rng.uni(-1.5f, 1.5f);
-            DBuf<float> dq(0, hq.size()), dst(0, (size_t) kR * width); dq.up(hq);
-            auto run = [&](int step) {
-                CK(cudaMemsetAsync(dst.p, 0, (size_t) kR * width * 4, st));
-                for (int r = 0; r < kR; r += step)
-                    m5::sdsa_attend_rows(dq.p + r * ld_q, ld_q, dpos_q.p + r, dsel.p + (size_t) r * kTop,
-                                         std::min(step, kR - r), H, kTop, scale, sc, dst.p + (size_t) r * width, st);
-                CK(cudaStreamSynchronize(st));
-                return dst.down();
-            };
-            const auto ref = run(kLimit), got = run(pass);
-            expect(std::memcmp(got.data(), ref.data(), ref.size() * 4) == 0, "sdsa_pass_rows split bit-exact (H=%d)", H);
-        }
-    }
-    CK(cudaStreamDestroy(st));
-}
-
+#include "prefill_tp2_ops_test_turbo.inc"
 #include "prefill_tp2_ops_test_sp.inc"
 
 int main() {

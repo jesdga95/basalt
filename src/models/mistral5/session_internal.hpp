@@ -431,6 +431,8 @@ private:
     model::Result draft_begin_tp2(int32_t anchor, int64_t pos, int n);
     model::Result draft_end_tp2(int32_t* ids, float* conf, int max_n, int& n);
     void draft_chain_tp2(int rank, int n, int64_t keys);
+    void mtp_after_mixer_tp2(int rank, Work& w, const float* x, float* res, int rows, const int32_t* pos, int64_t keys,
+                             const basalt::kernels::TpSync& sync, void* out_q);
     // session_tp2_draft.cpp: draft-in-verify, the verify window's MTP rows in one batched step after its head
     void div_rows_tp2(int rank, Work& w, int rows, int64_t keys);
     bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
