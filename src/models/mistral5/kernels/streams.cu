@@ -302,9 +302,7 @@ __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArg
     const int base_v = sl * kSliceVecs;
     float* x = a.streams + (size_t) r * kStreams * W;
     float4 o[MX ? 1 : 2][Per];
-    float4 ss[MX ? 1 : 2];
-    ss[0] = make_float4(0.f, 0.f, 0.f, 0.f);
-    if constexpr (!MX) ss[1] = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 ss = make_float4(0.f, 0.f, 0.f, 0.f);
     const bool has_w = a.write != nullptr;
     const bool has_u2 = has_w && a.update2 != nullptr;
     const bool r0_live = a.reads > 0;
@@ -356,19 +354,13 @@ __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArg
         }
         if (r0_live) {
             o[0][k] = t0;
-            ss[0].x += t0.x * t0.x;
-            ss[0].y += t0.y * t0.y;
-            ss[0].z += t0.z * t0.z;
-            ss[0].w += t0.w * t0.w;
+            ss.x += t0.x * t0.x;
+            ss.y += t0.y * t0.y;
+            ss.z += t0.z * t0.z;
+            ss.w += t0.w * t0.w;
         }
         if constexpr (!MX) {
-            if (r1_live) {
-                o[1][k] = t1;
-                ss[1].x += t1.x * t1.x;
-                ss[1].y += t1.y * t1.y;
-                ss[1].z += t1.z * t1.z;
-                ss[1].w += t1.w * t1.w;
-            }
+            if (r1_live) o[1][k] = t1;
         }
     }
     bk::pdl_launch_dependents();
@@ -393,11 +385,23 @@ __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArg
         t += p3;
         return t;
     };
-    const float st0 = reduce_slice(ss[0]);
-    const float st1 = [&] {
-        if constexpr (!MX) return r1_live ? reduce_slice(ss[1]) : 0.f;
-        else return 0.f;
-    }();
+    const float st0 = reduce_slice(ss);
+    float st1 = 0.f;
+    if constexpr (!MX) {
+        // Defer the second norm until the update temporaries are dead, keeping the same k order.
+        if (r1_live) {
+            float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+            for (int k = 0; k < Per; ++k) {
+                const float4 t1 = o[1][k];
+                s.x += t1.x * t1.x;
+                s.y += t1.y * t1.y;
+                s.z += t1.z * t1.z;
+                s.w += t1.w * t1.w;
+            }
+            st1 = reduce_slice(s);
+        }
+    }
     if (lane == 0) slice_sum[sl] = make_float2(st0, st1);
     __syncthreads();
     float2 tot = make_float2(0.f, 0.f);
