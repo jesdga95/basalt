@@ -388,6 +388,12 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// A lone ready decoder may borrow idle verifier rows. Without a position, report the ceiling for policy pricing;
+    /// with one, return only rows the session can verify without growing its caches.
+    virtual int lone_lookup_window(std::optional<int64_t>) const { return max_lookup_window(); }
+    int round_lookup_window(bool lone_round, int64_t pos) const {
+        return lone_round ? lone_lookup_window(pos) : max_lookup_window();
+    }
     /// Let only a series that fills the proposed window take priority over the ordinary lookup policy.
     virtual bool full_series_only() const { return false; }
     /// The count of consecutive solo windows resets on a shared round. Other totals span the request.

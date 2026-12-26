@@ -6,6 +6,7 @@
 // commit pending and differs from it. Only the control pass shows that mode, so the check must count it.
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_check.hpp"
+#include "program/serve/batch_plan.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -175,6 +176,27 @@ bool contains(const std::string& s, const char* what) { return s.find(what) != s
 }  // namespace
 
 int main() {
+    {
+        class Borrowing final : public Fake {
+        public:
+            using Fake::Fake;
+            int max_window() const override { return 4; }
+            int lone_lookup_window(std::optional<int64_t> pos) const override { return pos && *pos > 48 ? 8 : 16; }
+        };
+        Engine e;
+        Borrowing s(e, 0);
+        using basalt::program::serve::batch_groups;
+        using basalt::program::serve::drafts_ahead;
+        const int first = s.round_lookup_window(true, 32);
+        check(first == 16 && drafts_ahead(first, s.max_window()) == 3, "a borrowed verifier still asks for three drafts");
+        const std::vector<int> ready{4, 4};
+        const auto groups = batch_groups(ready, 4);
+        check(groups.size() == 2 && groups.front().size() == 1 && s.round_lookup_window(ready.size() == 1, 48) == 4,
+              "a second ready slot stops borrowing even when each group runs alone");
+        check(s.round_lookup_window(true, 52) == 8, "after cancellation the next round checks its new position");
+        Fake ordinary(e, 1);
+        check(ordinary.round_lookup_window(true, 32) == ordinary.max_lookup_window(), "other sessions retain their lookup cap");
+    }
     {
         BatchCheck out;
         const Result r = run(Mode::Sound, out);

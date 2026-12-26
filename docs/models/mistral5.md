@@ -292,7 +292,10 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
   agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
   copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
-  grammars keep the ordinary window.
+  grammars keep the ordinary window in this configuration. With multiple slots, three drafts and all experts on
+  the card, a lone ready decoder can verify a reliable suffix or repeating sequence in 8 then 16 rows on already
+  mapped device KV pages. Sampling and grammar constraints use the same per-request backoff. A second ready slot
+  restores the ordinary shared windows; the MTP drafter never makes more than three drafts.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

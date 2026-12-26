@@ -5,6 +5,14 @@
 
 namespace basalt::models::mistral5 {
 
+/// The normal reservation owns page crossings. Probe only the full copy widths that fit the existing verifier.
+template<class Growth>
+int mapped_lookup_rows(int neural, int verifier, int64_t pos, const Growth& growth) {
+    for (int rows = verifier; rows > neural; rows /= 2)
+        if (growth(pos + rows) == 0) return rows;
+    return neural;
+}
+
 /// Combine two populated pools' kv_pool_fits_after results. A pool already fitting (-1) needs no release.
 constexpr int kv_pair_fits_after(int a, int b) {
     if (a == 0 || b == 0) return 0;

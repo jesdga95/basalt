@@ -343,6 +343,51 @@ int run_wide_copy_test() {
     };
     const auto copied = [&](WideCopy& w, int match, int t, int accepted) { w.observe(kNeural, kLookup, true, match, t, accepted); };
     const auto plain = [&](WideCopy& w) { w.observe(kNeural, kLookup, false, 0, kNeural, 1); };
+    {   // A copied span of code: a long exact match earns a trial; only its verified continuation earns the full width.
+        SuffixDrafter index(3, 64, 256);
+        for (int i = 0; i < 64; ++i) index.append(i);
+        for (int i = 0; i < 24; ++i) index.append(i);
+        WideCopy w;
+        DraftPolicy policy(16, 0.03, false, 0.0);
+        const float chance[] = {0.98f, 0.98f, 0.98f};
+        int32_t proposal[15];
+        for (int expected : {8, 16}) {
+            const int k = index.propose(15, proposal);
+            const int match = index.last_match();
+            const int width = w.borrowed_rows(4, 16, k + 1, match);
+            const auto pick = policy.choose_window(chance, 3, width - 1, match, true, true, 4);
+            check(pick.lookup && pick.t == expected, "resident lookup grows through eight to sixteen rows against MTP");
+            w.observe(4, 16, true, match, width, width - 1, true);
+            policy.observe(true, width, width - 1, match, 0.0, true);
+            for (int j = 0; j < width; ++j) index.append((int32_t) index.size() - 64);
+        }
+        check(w.borrowed_rows(4, 16, 16, kShort) == 4 && w.borrowed_rows(4, 16, 7, kStrong) == 4 &&
+              w.borrowed_rows(4, 16, 15, kStrong) == 8, "a short match or output tail cannot borrow a partial width");
+        w.observe(4, 16, true, kStrong, 16, 1, true);
+        check(w.borrowed_rows(4, 16, 16, kStrong) == 4 && w.borrowed_rows(4, 16, 16, 0) == 4,
+              "an early mismatch cools both borrowed sources");
+    }
+    {
+        WideCopy w;
+        for (int t : {4, 4, 7}) w.observe(4, 16, true, kStrong, t, t - 1, true);
+        check(w.borrowed_rows(4, 16, 16, kStrong) == 8, "shorter successes cannot skip the eight-row trial");
+        check(w.borrowed_rows(4, 16, 16, 0) == 8, "a periodic copy tests eight rows before borrowing sixteen");
+        w.observe(4, 16, true, 0, 8, 6, true);
+        check(w.borrowed_rows(4, 16, 16, 0) == 16 && w.borrowed_rows(4, 8, 16, 0) == 8,
+              "a late series mismatch earns the next width only if already mapped");
+    }
+    {
+        DraftPolicy p(16, 0.03, false, 0.0);
+        p.observe(true, 4, 2, 12, 0.0);   // q = (4 * 0.93 + 2) / 7: six rows win, four and eight lose
+        const float chance[] = {0.83f, 0.83f, 0.83f};
+        const auto solo = p.choose_window(chance, 3, 7, 12);
+        const auto shared = p.choose_window(chance, 3, 7, 12, false, false, 4);
+        check(solo.lookup && solo.t == 6 && !shared.lookup && shared.t == 4,
+              "only a dense verifier can beat the stated chances with six lookup rows");
+        const auto fixed = p.choose(4, 7, 12, false, false, 4);
+        check(p.choose(4, 7, 12).t == 6 && !fixed.lookup && fixed.t == 4,
+              "the fixed MTP comparison also rejects an unavailable six-row winner");
+    }
     for (const bool grammar : {false, true}) {   // sampled alone, sampled under a grammar
         WideCopy w;
         check(rows(w, kShort, false, grammar) == kNeural, "a request starts at the neural width");
