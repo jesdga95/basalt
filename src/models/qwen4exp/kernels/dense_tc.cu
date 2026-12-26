@@ -163,13 +163,13 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
 template<int TYPE>
 DenseTcLayout layout_of(const void* w, int n_in, int n_out) {
     if (one_ok<TYPE>(w, n_in, n_out)) return DenseTcLayout::one;
-    if (((uintptr_t) w & 15) == 0 && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024) return DenseTcLayout::tile;
+    if (((uintptr_t) w & 15) == 0 && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= kTileWeightBytes) return DenseTcLayout::tile;
     return n_in % 1024 == 0 && (n_out + 15) / 16 < sm_count() ? DenseTcLayout::split2 : DenseTcLayout::split1;
 }
 
 template<int TYPE>
 void launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
-    static_assert(tile_smem_bytes<TYPE>(90 * 1024 / 32) <= 99 * 1024, "two tiles (and the codebook) fit the opt-in");
+    static_assert(tile_smem_bytes<TYPE>(kTileWeightBytes / 32) <= 99 * 1024, "two tiles (and the codebook) fit the opt-in");
     const DenseTcLayout l = layout_of<TYPE>(w, n_in, n_out);
     if (l == DenseTcLayout::one) launch_one<TYPE, 24>(w, x, y, n_in, n_out, ncols, s);
     else if (l == DenseTcLayout::tile) launch_tile<TYPE>(w, x, y, n_in, n_out, ncols, s);
