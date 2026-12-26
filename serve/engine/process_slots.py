@@ -32,21 +32,22 @@ class EngineSlots:
             raise EngineError(f"slot {slot} cancelled without BSTOP after {received} tokens")
 
     def _release_slot_when_done(self, slot: int, prompt_size: int | None = None, wait_s: float = 0.0, cancel=None,
-                                born: int | None = None, received: int | None = None, owner=None, on_done=None):
+                                born: int | None = None, received: int | None = None, owner=None, on_incomplete=None):
         """BSTOP a slot whose consumer left and free it at BDONE. Waits up to `wait_s` (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
-        background). When supplied, received includes the entire BT window where the consumer stopped."""
+        background). When supplied, received includes the entire BT window where the consumer stopped.
+        If no BDONE came, on_incomplete settles the known counts on the caller's thread and can return a
+        callback for the background drain."""
         with self.slot_cv:
-            if owner is not None and self._run is not owner:
-                if on_done is not None:
-                    on_done(None)
-                return None
-            if getattr(self, "starting", False) or (born is not None and self.gen != born) or slot >= len(self.slot_q):
-                if on_done is not None:
-                    on_done(None)
-                return None
-            slots = self.slot_q
-            target = (self.proc, self._wlock())
+            gone = ((owner is not None and self._run is not owner) or getattr(self, "starting", False)
+                    or (born is not None and self.gen != born) or slot >= len(self.slot_q))
+            if not gone:
+                slots = self.slot_q
+                target = (self.proc, self._wlock())
+        if gone:
+            if on_incomplete is not None:
+                on_incomplete(received, False)
+            return None
         try:
             self._send(f"BSTOP {slot}", target=target)
         except EngineDied:
@@ -110,15 +111,17 @@ class EngineSlots:
             state, fields = drain(time.monotonic() + wait_s) if wait_s > 0 else ("wait", None)
         if state != "wait":
             res = free(fields)
-            if res is None and on_done is not None:
-                on_done(None)
+            if res is None and on_incomplete is not None:
+                on_incomplete(received, False)
             return res
+
+        on_done = on_incomplete(received, True) if on_incomplete is not None else None
 
         def wait():
             _, fields = drain(float("inf"))
             res = free(fields)
             if on_done is not None:
-                on_done(res)
+                on_done(res, received)
         threading.Thread(target=wait, daemon=True).start()
         return None
 
@@ -133,14 +136,20 @@ class EngineSlots:
         else:
             self.slot_drafts[slot] = counts
 
+    @staticmethod
+    def _slot_result(admission: dict, generated: int, finish: str) -> dict:
+        """Keep prompt and timing data. Only BDONE can supply the slot's counters."""
+        result = {k: v for k, v in admission.items()
+                  if k not in ("drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded", "file_reads")}
+        result.update(generated=generated, finish=finish)
+        return result
+
     def _bdone_last(self, f: list[str], *, base: dict | None = None):
         """Merge a BDONE line into `base` (default: this thread's `last`), adding the slot's decode time to the
         admission's and keeping only the slot's own draft counts, windows and expert lookups."""
         cur = self.last if base is None else base
         if len(f) < 5 or not isinstance(cur, dict):
             return cur
-        prev = {k: v for k, v in cur.items()
-                if k not in ("drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded", "file_reads")}
         counts = {"drafts_accepted": int(f[5]), "drafts_offered": int(f[6])} \
             if len(f) >= 7 and f[5].isdigit() and f[6].isdigit() else {}
         if len(f) >= 8 and f[7].isdigit():
@@ -151,9 +160,8 @@ class EngineSlots:
                 counts.update(file_reads=int(f[11]))
         # BDONE times only the slot after admission (slot_window.cpp adds sl.sum_ms to it); f[2] already includes
         # the admission token when BADM 1 sent one.
-        admit_ms = float(prev.get("decode_ms") or 0.0)
-        merged = {**prev, **counts, "finish": f[3], "decode_ms": admit_ms + float(f[4]),
-                  "generated": int(f[2]) if f[2].isdigit() else cur.get("generated")}
+        merged = self._slot_result(cur, int(f[2]) if f[2].isdigit() else cur.get("generated"), f[3])
+        merged.update(counts, decode_ms=float(cur.get("decode_ms") or 0.0) + float(f[4]))
         if base is None:
             self.last = merged
         return merged
@@ -211,11 +219,14 @@ class EngineSlots:
     def _merge_final(self, last: dict, first: list, totals: dict | None, read_ms: float, net_read,
                      *, already_carried: bool = False):
         """Apply request-level first-run reuse, read timing and multi-pass output totals onto `last`."""
+        if totals is not None and totals.get("prompt_tokens") is not None:
+            last["prompt_tokens"] = totals["prompt_tokens"]
         if first:
             cached, reached = first
             last["reused"] = cached
             if last.get("finish") == "cancel" and last.get("prompt_read") is not None:
-                last["prompt_read"] = reached - cached
+                # A continuation can read back generated tokens beyond the original prompt.
+                last["prompt_read"] = max(0, min(reached, last.get("prompt_tokens", reached)) - cached)
         if read_ms > 0:
             # the read count of the whole request belongs beside the read time of all its runs, else a later run
             # that re-reads almost nothing reports a stamp-sized prompt_ms for the whole prompt
@@ -223,8 +234,6 @@ class EngineSlots:
         if net_read is not None:
             last["read_ms"], last["read_n"] = net_read
         if totals is not None:
-            if totals.get("prompt_tokens") is not None:
-                last["prompt_tokens"] = totals["prompt_tokens"]
             if already_carried:
                 last["generated"] = totals["generated"]
                 last["decode_ms"] = totals["decode_ms"]

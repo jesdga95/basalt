@@ -77,6 +77,7 @@ import signal
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from functools import cached_property, partial
 from pathlib import Path
 
@@ -777,16 +778,46 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
         if REQUEST_LINES and not getattr(self, "batch", 0):
             self._echo_request()
 
-    def _echo_request(self, d: dict | None = None, *, prompt_read: int | None = None) -> None:
-        """--request-lines: one stdout line for the request the last DONE ended."""
+    @contextmanager
+    def request_lines(self):
+        """Group the engine passes of one service request, including a thinking-budget continuation."""
+        if not REQUEST_LINES:
+            yield
+            return
+        prev = getattr(self._tl, "request_passes", None)
+        self._tl.request_passes = []
+        try:
+            yield
+        finally:
+            passes = self._tl.request_passes     # None if a background slot drain took over
+            self._tl.request_passes = prev
+            if passes:
+                self._print_request(passes)
+
+    def _echo_request(self, d: dict | None = None, *, prompt_read: int | None = None,
+                      prior_passes: list | None = None) -> None:
         if not REQUEST_LINES:
             return
         d = self.last if d is None else d
         if not isinstance(d, dict) or "prompt_tokens" not in d or "generated" not in d:
             return
-        read = d.get("prompt_read", 0) if prompt_read is None else prompt_read
-        gen = d["generated"]
-        prompt_ms, decode_ms = d["prompt_ms"], d["decode_ms"]
+        record = dict(d)
+        if prompt_read is not None:
+            record["prompt_read"] = prompt_read
+        if prior_passes is not None:             # the slot drain owns the final line
+            self._print_request([*prior_passes, record])
+        elif (passes := getattr(self._tl, "request_passes", None)) is not None:
+            passes.append(record)
+        else:                                    # a direct engine call is one request
+            self._print_request([record])
+
+    @staticmethod
+    def _print_request(passes: list) -> None:
+        d = passes[0]                            # later prompts include earlier generated tokens
+        read = sum(p.get("prompt_read", 0) for p in passes)
+        gen = sum(p["generated"] for p in passes)
+        prompt_ms = sum(p["prompt_ms"] for p in passes)
+        decode_ms = sum(p["decode_ms"] for p in passes)
         try:
             print("[server] request prompt %d cached %d output %d prompt_read %.0f ms total %.0f ms prefill %.1f tok/s "
                   "decode %.1f tok/s" % (d["prompt_tokens"], d.get("reused", 0), gen, prompt_ms,
