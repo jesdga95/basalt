@@ -52,6 +52,45 @@ struct Dev {
     template <typename T> T* as() const { return (T*) p; }
 };
 
+// The expert order repeats each token K times at unrelated destinations.
+// Compare every row, including padded columns and scale words. The extra
+// allocation after the rows is reserved scratch and must remain untouched.
+void expert_order(cudaStream_t s) {
+    constexpr int tokens = 37, rows = tokens * K;
+    std::mt19937 rng(319);
+    std::vector<int32_t> src(rows), slots(rows);
+    for (int i = 0; i < rows; ++i) slots[i] = i;
+    std::shuffle(slots.begin(), slots.end(), rng);
+    for (int i = 0; i < rows; ++i) src[slots[i]] = i / K;
+    Dev ds(rows * 4);
+    ck(cudaMemcpy(ds.p, src.data(), rows * 4, cudaMemcpyHostToDevice), "source ids");
+    for (int cols : {640, N}) {
+        const int ld = cols + 16;
+        std::vector<float> x(tokens * ld);
+        for (float& v : x) v = (int(rng() % 65536) - 32768) * 0.0003f;
+        std::fill_n(x.data(), cols, 0.f);
+        const size_t bytes = mmq::q8_bytes(rows, cols);
+        Dev dx(x.size() * sizeof(float)), a(bytes), b(bytes), h(mmq::q8_bytes(rows, FF));
+        ck(cudaMemcpy(dx.p, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "activations");
+        std::vector<uint8_t> ref(bytes), got(bytes);
+        for (int type : {GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K}) {
+            ck(cudaMemsetAsync(a.p, 0x44, bytes, s), "fill A");
+            ck(cudaMemsetAsync(b.p, 0x55, bytes, s), "fill B");
+            mmq::quantize(dx.as<float>(), ds.as<int32_t>(), a.p, type, cols, ld, rows, s);
+            mmq::quantize(dx.as<float>(), nullptr, h.p, type, cols, ld, tokens, s);
+            mmq::gather_q8(h.p, tokens, ds.as<int32_t>(), b.p, rows, cols, s);
+            ck(cudaStreamSynchronize(s), "quantize experts");
+            ck(cudaMemcpy(ref.data(), a.p, bytes, cudaMemcpyDeviceToHost), "A");
+            ck(cudaMemcpy(got.data(), b.p, bytes, cudaMemcpyDeviceToHost), "B");
+            const size_t end = bytes - mmq::q8_bytes(0, cols);
+            if (!std::all_of(ref.begin() + end, ref.end(), [](uint8_t v) { return v == 0x44; }) ||
+                !std::all_of(got.begin() + end, got.end(), [](uint8_t v) { return v == 0x55; }))
+                throw std::runtime_error("quantization wrote past the last row");
+            if (!std::equal(ref.begin(), ref.begin() + end, got.begin())) throw std::runtime_error("expert activation order differs from gathered quantization");
+        }
+    }
+}
+
 struct Pair {
     ggml_type gu, d;
     const char* name;
@@ -573,6 +612,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(std::string(p.name) + ": MMQ does not take this pair");
         cudaStream_t s = nullptr;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+        expert_order(s);
         if (ref)
             for (const Pair& p : pairs)
                 for (bool outliers : {false, true}) run_pair(p, outliers, s);

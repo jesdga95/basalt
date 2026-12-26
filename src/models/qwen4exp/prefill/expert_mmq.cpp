@@ -21,7 +21,15 @@ bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
             const Mx8Ptrs xp = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T);
             mxfp8::quantize_tokens(m.mixed32(T, m.cs), T, N, N, xp.xa, m.cs);
         } else if (!fp4_l) {
-            mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
+            // Quantize once per token. The down activations in Hq are
+            // not live until the gate/up product has consumed Xq.
+            const float* x = m.mixed32(T, m.cs);
+            if (K > 1 && mmq::q8_bytes(T, N) <= mmq::q8_bytes(T * K, FF)) {
+                mmq::quantize(x, nullptr, m.Hq, mmq_gt, N, N, T, m.cs);
+                mmq::gather_q8(m.Hq, T, m.src_dev, m.Xq, T * K, N, m.cs);
+            } else {
+                mmq::quantize(x, m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
+            }
         }
         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
         // reads the group's own quantized H)
