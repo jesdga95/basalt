@@ -419,11 +419,12 @@ class ServiceLoad:
         except WakeBlocked as e:                        # nothing was touched: it stays asleep until the memory is free
             print(f"[server] error: the model cannot wake: {e}", flush=True)
             raise GpuBusy(f"the model cannot wake: {e}") from None
-        except (ValueError, EngineDied) as e:
-            log = getattr(self.engine, "log_path", None)
-            print(f"[server] warning: waking the model failed ({e}); loading it again now{', log ' + log if log else ''}",
-                  flush=True)
-            return False
+        except EngineDied as e:
+            if self.stopping.is_set():                  # the wait ended at the shutdown: there is nothing to restart
+                raise
+            return self._wake_failed(e)
+        except ValueError as e:                         # a wake the engine could not do: its state is gone
+            return self._wake_failed(e)
         print(f"[server] model awake in {time.time() - t:.1f} s (driver restore {self.engine.restore_s:.1f} s)",
               flush=True)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # a POST /v1/vram that came while it slept
@@ -432,6 +433,13 @@ class ServiceLoad:
             except (ValueError, EngineDied) as e:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
         return True
+
+    def _wake_failed(self, e: Exception) -> bool:
+        """The wake failed and the engine is ended: the caller loads the model again at once."""
+        log = getattr(self.engine, "log_path", None)
+        print(f"[server] warning: waking the model failed ({e}); loading it again now{', log ' + log if log else ''}",
+              flush=True)
+        return False
 
     def _wake_vram_check(self, parked: dict[int, int] | None) -> str | None:
         """Whether the VRAM a sleeping engine's state needs is free again on each card; None if so (or unknown), else who
@@ -448,7 +456,9 @@ class ServiceLoad:
                     short[g] = (need, free)
             if not short:
                 return None
-            if (deadline is not None and time.time() >= deadline) or self.stopping.is_set():
+            if self.stopping.is_set():                  # the shutdown ends the wait: say so, not "the memory is short"
+                raise EngineDied("the server is stopping")
+            if deadline is not None and time.time() >= deadline:
                 held = vram.holders(list(short))
                 what = "; ".join(f"GPU {g} needs {n} MiB and has {f} MiB free" for g, (n, f) in short.items())
                 return what + (f"; held by {held}" if held else "") + " - the model stays asleep until that is free"
