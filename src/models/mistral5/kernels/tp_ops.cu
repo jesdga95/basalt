@@ -17,6 +17,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/tp_sync.cuh"
+#include "basalt/log.hpp"
 #include "q8_1_put.cuh"
 
 #include <cuda_bf16.h>
@@ -203,34 +204,7 @@ __device__ __forceinline__ uint64_t next_epoch(uint64_t* my_epoch) {
     }
 }
 
-struct SyncArgs {
-    float* my_recv;
-    float* peer_recv;
-    int stride;
-    int rank;
-    uint64_t* my_epoch;
-    uint64_t* my_sig;
-    uint64_t* peer_sig;
-    uint32_t* arrive_cnt;
-    uint64_t* local_ready;
-    const uint32_t* abort_flag;
-    uint32_t* timeout_flag;
-    uint64_t* my_words;
-    uint64_t* peer_words;
-    unsigned long long* tpseg = nullptr;
-    unsigned long long* tpseg_n = nullptr;
-};
-
-static unsigned long long* g_tpseg_mapped = nullptr;
-static unsigned long long* g_tpseg_n_mapped = nullptr;
-static void tpseg_ensure();
-SyncArgs sync_args(const TpSync& s) {
-    SyncArgs sa{s.my_recv_f32, s.peer_recv_f32, s.max_f32_elems, s.rank, s.my_epoch, s.my_sig, s.peer_sig,
-                s.arrive_cnt, s.local_ready, s.d_abort, s.d_timeout, s.my_words, s.peer_words};
-    static const bool tpseg_on = std::getenv("BASALT_TP_TIMING") != nullptr;
-    if (tpseg_on) { sa.tpseg = g_tpseg_mapped; sa.tpseg_n = g_tpseg_n_mapped; }
-    return sa;
-}
+#include "tp_sync_args.cuh"
 
 // ---- gather_rows_tp2 ------------------------------------------------------------------------------------------------
 
@@ -279,64 +253,7 @@ latent_masked_sum_kernel(const float* e, const float* w, const int32_t* ids, con
 
 // A block per row (width <= 4096, so a thread holds at most 4 float4 of it).
 // Wait on host doorbell while also exiting early on a TP pair abort.
-// BASALT_TP_TIMING (§7.2-lite for TP): block-0 clock64 segment sums (cycles), buckets by rows<=4 / 5..31 / >=32.
-// Segments: 0 entry->bell done, 1 merge read, 2 exchange wait, 3 pairsum+norm.
-static void tpseg_ensure() {
-    if (g_tpseg_mapped) return;
-    if (cudaHostAlloc((void**) &g_tpseg_mapped, 3 * 4 * sizeof(unsigned long long), cudaHostAllocMapped) != cudaSuccess) return;
-    if (cudaHostAlloc((void**) &g_tpseg_n_mapped, 3 * sizeof(unsigned long long), cudaHostAllocMapped) != cudaSuccess) return;
-    memset(g_tpseg_mapped, 0, 3 * 4 * sizeof(unsigned long long));
-    memset(g_tpseg_n_mapped, 0, 3 * sizeof(unsigned long long));
-}
-struct TpSegPrinter {
-    TpSegPrinter() { if (std::getenv("BASALT_TP_TIMING")) tpseg_ensure(); }
-    ~TpSegPrinter() { print(); }
-    static void print() {
-        if (!g_tpseg_mapped) return;
-        int khz = 0, cur = 0;
-        cudaGetDevice(&cur);
-        cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, cur);
-        const double ghz = khz / 1e6;
-        for (int b = 0; b < 3; ++b) {
-            const uint64_t n = g_tpseg_n_mapped[b];
-            if (!n) continue;
-            double us[4];
-            uint64_t cyc[4];
-            for (int i = 0; i < 4; ++i) {
-                cyc[i] = g_tpseg_mapped[b * 4 + i] / n;
-                us[i] = g_tpseg_mapped[b * 4 + i] / (double) n / (ghz * 1e3);
-            }
-            fprintf(stderr,
-                    "basalt mistral5: TPSEG bucket%d: %llu launches, bell %.2f us, merge %.2f, exchange %.2f, sum+norm %.2f (cycles/launch bell=%llu merge=%llu exch=%llu sum=%llu)\n",
-                    b, (unsigned long long) n, us[0], us[1], us[2], us[3],
-                    (unsigned long long) cyc[0], (unsigned long long) cyc[1],
-                    (unsigned long long) cyc[2], (unsigned long long) cyc[3]);
-        }
-    }
-    static bool g_tp_timing_on_host;
-};
-bool TpSegPrinter::g_tp_timing_on_host = false;
-static TpSegPrinter g_tpseg_printer;
-
-__device__ __forceinline__ bool doorbell_spin_tp(const uint32_t* flag, uint32_t want, const uint32_t* bell_abort,
-                                                 const uint32_t* tp_abort, uint32_t* timeout_flag, int abort_every) {
-    int until_abort = abort_every;
-    for (;;) {
-        if (--until_abort == 0) {
-            if (bell_abort && bk::doorbell_load_relaxed(bell_abort)) {
-                if (tp_abort && timeout_flag) give_up(tp_abort, timeout_flag);
-                return false;
-            }
-            if (tp_abort && bk::doorbell_load_relaxed(tp_abort)) return false;
-            until_abort = abort_every;
-        }
-        if (bk::doorbell_load_relaxed(flag) == want) {
-            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
-            return true;
-        }
-        spin_pause();
-    }
-}
+#include "tp_latent_ar_norm_helpers.cuh"
 
 template <bool kMulti, bool kP2P, bool kMerge>
 __global__ void __launch_bounds__(kRowThreads)
@@ -410,15 +327,8 @@ tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, con
             o[v] = make_float4(reg[i].x * inv * g.x, reg[i].y * inv * g.y, reg[i].z * inv * g.z, reg[i].w * inv * g.w);
         }
     }
-    if (sa.tpseg != nullptr && blockIdx.x == 0 && tid == 0) {
-        const uint64_t t4 = clock64();
-        const int b = gridDim.x <= 4 ? 0 : gridDim.x < 32 ? 1 : 2;
-        atomicAdd(&sa.tpseg[b * 4 + 0], s_tp1 - tp_t0);
-        atomicAdd(&sa.tpseg[b * 4 + 1], s_tp2 - s_tp1);
-        atomicAdd(&sa.tpseg[b * 4 + 2], s_tp3 - s_tp2);
-        atomicAdd(&sa.tpseg[b * 4 + 3], t4 - s_tp3);
-        atomicAdd(&sa.tpseg_n[b], 1ULL);
-    }
+    if (sa.tpseg != nullptr && blockIdx.x == 0 && tid == 0)
+        tpseg_accumulate(sa.tpseg, sa.tpseg_n, tp_t0, s_tp1, s_tp2, s_tp3);
 }
 
 // One warp: lane l carries val[4 l .. 4 l + 3] (n <= 128).
@@ -806,23 +716,12 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
     cudaStream_t cs = (cudaStream_t) stream;
     if (!norm || !aligned16(e) || !aligned16(out) || !aligned16(norm) || (bell != nullptr && !aligned16(host_rows)))
         throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: non-null norm and 16-byte alignment required");
-    {
-        static const bool tp_timing_env = std::getenv("BASALT_TP_TIMING") != nullptr;
-        if (tp_timing_env) {
-            static bool tp_timing_set = false;
-            if (!tp_timing_set) {
-                TpSegPrinter::g_tp_timing_on_host = true;
-                tp_timing_set = true;
-            }
-            static unsigned long long tp_launches = 0;
-            if ((++tp_launches % 5000) == 0) TpSegPrinter::print();
-        }
-    }
+    tpseg_note_launch();
     const bool fast = k >= 1 && (width & 3) == 0 && width <= 4096 && rows <= kBatchCap &&
                       (int64_t) rows * width <= sync.max_f32_elems;
     if (!fast) {
         static bool tp_slow_reported = false;
-        if (!tp_slow_reported) { tp_slow_reported = true; fprintf(stderr, "basalt mistral5: TPSEG slow-path first hit rows=%d width=%d k=%d cap=%d maxelems=%lld\n", rows, width, k, (int) kBatchCap, (long long) sync.max_f32_elems); }
+        if (!tp_slow_reported) { tp_slow_reported = true; basalt::log::info("basalt mistral5", "TPSEG slow-path first hit rows=%d width=%d k=%d cap=%d maxelems=%lld", rows, width, k, (int) kBatchCap, (long long) sync.max_f32_elems); }
         if (bell != nullptr) moe_merge(ids, rows, k, ring_tab, host_rows, const_cast<float*>(e), width, bell, seq, stream);
         latent_masked_sum(e, w, ids, own_mask, rows, k, width, out, stream);
         bk::tp_allreduce_f32(out, out, rows * width, sync, stream);
