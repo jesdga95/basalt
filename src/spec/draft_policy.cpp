@@ -137,9 +137,9 @@ double DraftPolicy::mtp_tokens(int t) const {
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
 }
 
-DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, bool sampled) const {
+DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, bool sampled, bool parts) const {
     const int t = std::clamp(t_mtp, 1, max_t_);
-    if (lookup_k <= 0) {
+    if (lookup_k <= 0 || (parts && held_)) {
         Pick p;
         p.t = t;
         return p;
@@ -289,6 +289,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         n.bad[b] = kDecay * n.bad[b] + (accepted < t - 1 ? 1.0 : 0.0);
     } else {
         const double got = accepted + 1.0;
+        held_ = t > 1 && accepted == t - 1;
         mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
         mtp_n_[t] += 1.0;
     }
