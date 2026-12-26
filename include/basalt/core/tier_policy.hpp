@@ -138,25 +138,18 @@ inline std::vector<uint64_t> split_ram_budgets(const std::vector<SplitRamStage>&
     const size_t n = stages.size();
     std::vector<uint64_t> out(n, 0);
     if (n == 0 || total_ram_bytes == 0) return out;
-    uint64_t total_demand = 0;
-    for (const SplitRamStage& st : stages)
-        total_demand = st.demand_bytes > UINT64_MAX - total_demand ? UINT64_MAX : total_demand + st.demand_bytes;
-    if (total_demand == 0) return out;
-    if (total_demand <= total_ram_bytes) {
-        for (size_t i = 0; i < n; ++i) out[i] = stages[i].demand_bytes;
-        return out;
-    }
     std::vector<uint64_t> floor_b(n, 0);
     uint64_t floor_sum = 0;
     for (size_t i = 0; i < n; ++i) {
         if (stages[i].demand_bytes == 0 || stages[i].one_each_ram == 0) continue;
         const uint64_t two = stages[i].one_each_ram <= UINT64_MAX / 2 ? 2 * stages[i].one_each_ram : UINT64_MAX;
         floor_b[i] = std::min(stages[i].demand_bytes, two);
-        floor_sum = floor_b[i] > UINT64_MAX - floor_sum ? UINT64_MAX : floor_sum + floor_b[i];
-    }
-    if (floor_sum > total_ram_bytes) {
-        std::fill(floor_b.begin(), floor_b.end(), 0);
-        floor_sum = 0;
+        if (floor_b[i] > total_ram_bytes - floor_sum) {
+            std::fill(floor_b.begin(), floor_b.end(), 0);
+            floor_sum = 0;
+            break;
+        }
+        floor_sum += floor_b[i];
     }
     const uint64_t rem_budget = total_ram_bytes - floor_sum;
     std::vector<uint64_t> rem_need(n, 0);
@@ -170,6 +163,7 @@ inline std::vector<uint64_t> split_ram_budgets(const std::vector<SplitRamStage>&
         }
     }
     uint64_t left = rem_budget;
+    // When every stage fits, the per-stage cap below returns its exact demand.
     for (size_t i = 0; i < n; ++i) {
         out[i] = floor_b[i];
         if (rem_need[i] == 0) continue;

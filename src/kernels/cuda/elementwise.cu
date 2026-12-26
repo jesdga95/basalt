@@ -1,4 +1,5 @@
 // src/kernels/cuda/elementwise.cu - the glue kernels.  See the header for why each exists.
+#include "basalt/kernels/host_wait.cuh"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/doorbell.cuh"
@@ -215,13 +216,14 @@ void wait_word(const uint32_t* word, uint32_t value, void* stream) {
     check_launch("wait_word");
 }
 
-__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
-    while (*flag < value) spin_pause();
+__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value, unsigned long long* abort) {
+    if (abort != nullptr) host_wait([&] { return *flag >= value; }, abort, 1u);
+    else while (*flag < value) spin_pause();
     __threadfence_system();
 }
 
-void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
-    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, unsigned long long* abort) {
+    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, abort);
     check_launch("wait_flag_ge");
 }
 

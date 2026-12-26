@@ -16,6 +16,73 @@
 
 namespace basalt::core {
 
+ExpertTier::OpenProbe::OpenProbe(OpenProbe&& o) noexcept
+    : reserve(o.reserve), device(o.device), one_each(o.one_each), one_each_ram(o.one_each_ram), max_blob(o.max_blob),
+      compact_ram_total(o.compact_ram_total), free_b(o.free_b), ram_reserve(o.ram_reserve),
+      eff_ram_reserve(o.eff_ram_reserve), vram_floor(o.vram_floor),
+      unified_gpu_reserve(o.unified_gpu_reserve), planned_vram_bytes(o.planned_vram_bytes), unified(o.unified),
+      any_per_expert(o.any_per_expert), copies(o.copies), main_homes(o.main_homes),
+      uniform_peer_slots(o.uniform_peer_slots), peer_slots(o.peer_slots), early_vram_guard(o.early_vram_guard),
+      ranked_bytes(std::move(o.ranked_bytes)) {
+    o.early_vram_guard = nullptr;
+}
+
+ExpertTier::OpenProbe::~OpenProbe() {
+    if (early_vram_guard) {
+        const core::OnDevice on(device);
+        cudaFree(early_vram_guard);
+        early_vram_guard = nullptr;
+    }
+}
+
+uint64_t ExpertTier::homes_room(const OpenProbe& p, int homes) const {
+    return p.reserve.homes + (uint64_t) std::max(n_expert_ - homes, 0) * p.reserve.per_off;
+}
+
+uint64_t ExpertTier::main_homes_bytes(const OpenProbe& p, int homes) const {
+    if (homes <= 0) return 0;
+    return p.any_per_expert ? tiered_base_bytes(homes, /*allow_weighted=*/false) : (uint64_t) homes * p.one_each;
+}
+
+uint64_t ExpertTier::homes_commit(const OpenProbe& p, int homes) const {
+    return main_homes_bytes(p, homes) + homes_room(p, homes) - p.reserve.homes;
+}
+
+uint64_t ExpertTier::floor_credit(const OpenProbe& p, uint64_t beside) const {
+    return core::policy::kv_floor_credit(s_.kv_floor_bytes, s_.kv_floor_one_conv, p.reserve.caches, beside,
+                                         p.reserve.modules);
+}
+
+int ExpertTier::copies_in(const OpenProbe& p, uint64_t room) const {
+    int n = (int) core::policy::slots_beside(room, p.reserve.copies + p.vram_floor, p.one_each, n_expert_);
+    if (p.any_per_expert)
+        n = (int) std::max<int64_t>(n, fit_tiered_slots(room, p.reserve.copies, p.vram_floor, n_expert_));
+    return n;
+}
+
+int ExpertTier::main_homes_in(const OpenProbe& p, uint64_t room) const {
+    int n = (int) core::policy::homes_beside(room, p.reserve.homes + p.vram_floor, p.one_each, p.reserve.per_off,
+                                             n_expert_);
+    if (p.any_per_expert)
+        n = (int) std::max<int64_t>(
+            n, fit_tiered_slots(room, homes_room(p, 0), p.vram_floor, n_expert_, /*allow_weighted=*/false));
+    return n;
+}
+
+uint64_t ExpertTier::cold_ram_bytes(int homed) const {
+    uint64_t sum = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        if (has_per_expert(l)) {
+            for (int r = homed; r < n_expert_; ++r) sum += blob_bytes_at(l, ranked(l, r));
+        } else {
+            // A uniform layer keeps a free place when experts move between RAM and device homes.
+            const int cold = std::max(0, n_expert_ - homed);
+            sum += (uint64_t) (cold + (cold > 0 && homed > 0)) * s_.layers[(size_t) l].blob_bytes;
+        }
+    }
+    return sum;
+}
+
 bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPlan& reads, std::string& err) {
     if (stages.empty()) return true;
     for (const SplitStage& st : stages) {
@@ -330,83 +397,6 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             return false;
     }
     return true;
-}
-
-uint64_t ExpertTier::homes_room(const OpenProbe& p, int homes) const {
-    return p.reserve.homes + (uint64_t) std::max(n_expert_ - homes, 0) * p.reserve.per_off;
-}
-
-uint64_t ExpertTier::main_homes_bytes(const OpenProbe& p, int homes) const {
-    if (homes <= 0) return 0;
-    return p.any_per_expert ? tiered_base_bytes(homes, /*allow_weighted=*/false) : (uint64_t) homes * p.one_each;
-}
-
-uint64_t ExpertTier::homes_commit(const OpenProbe& p, int homes) const {
-    return main_homes_bytes(p, homes) + homes_room(p, homes) - p.reserve.homes;
-}
-
-uint64_t ExpertTier::floor_credit(const OpenProbe& p, uint64_t beside) const {
-    return core::policy::kv_floor_credit(s_.kv_floor_bytes, s_.kv_floor_one_conv, p.reserve.caches, beside,
-                                         p.reserve.modules);
-}
-
-int ExpertTier::copies_in(const OpenProbe& p, uint64_t room) const {
-    int n = (int) core::policy::slots_beside(room, p.reserve.copies + p.vram_floor, p.one_each, n_expert_);
-    if (p.any_per_expert)
-        n = (int) std::max<int64_t>(n, fit_tiered_slots(room, p.reserve.copies, p.vram_floor, n_expert_));
-    return n;
-}
-
-int ExpertTier::main_homes_in(const OpenProbe& p, uint64_t room) const {
-    int n = (int) core::policy::homes_beside(room, p.reserve.homes + p.vram_floor, p.one_each, p.reserve.per_off,
-                                             n_expert_);
-    if (p.any_per_expert)
-        n = (int) std::max<int64_t>(
-            n, fit_tiered_slots(room, homes_room(p, 0), p.vram_floor, n_expert_, /*allow_weighted=*/false));
-    return n;
-}
-
-uint64_t ExpertTier::cold_ram_bytes(int homed) const {
-    uint64_t sum = 0;
-    for (int l = 0; l < n_layers_; ++l) {
-        if (has_per_expert(l)) {
-            for (int r = homed; r < n_expert_; ++r) sum += blob_bytes_at(l, ranked(l, r));
-        } else {
-            sum += (uint64_t) std::max(0, n_expert_ - homed) * s_.layers[(size_t) l].blob_bytes;
-        }
-    }
-    return sum;
-}
-
-int ExpertTier::peer_compact_count(OpenProbe& p, const std::vector<int>& rank_offset) const {
-    if (!p.any_per_expert || peers_.empty()) return 0;
-    if (p.ranked_bytes.empty()) {
-        p.ranked_bytes.resize((size_t) n_layers_);
-        for (int l = 0; l < n_layers_; ++l) {
-            p.ranked_bytes[(size_t) l].resize((size_t) n_expert_);
-            for (int r = 0; r < n_expert_; ++r) p.ranked_bytes[(size_t) l][(size_t) r] = blob_bytes_at(l, ranked(l, r));
-        }
-    }
-    std::vector<uint64_t> eff_room = peer_init_room_;
-    if (!s_.gpus.given.empty() && eff_room.size() > 1) {
-        const std::vector<double> sh = model::peer_shares(s_.gpus, model::ShareUse::Experts);
-        if (sh.size() == eff_room.size()) {
-            uint64_t all = 0;
-            for (uint64_t r : eff_room) all += r;
-            for (size_t c = 0; c < eff_room.size(); ++c)
-                eff_room[c] = std::min<uint64_t>(eff_room[c], (uint64_t) (sh[c] * (double) all));
-        }
-    }
-    const uint64_t fetch_need = (uint64_t) core::policy::kPeerFetchSlots * p.max_blob;
-    std::vector<uint64_t> base_res(eff_room.size(), 0);
-    std::vector<uint64_t> fetch_res(eff_room.size(), 0);
-    for (size_t c = 0; c < eff_room.size(); ++c) {
-        base_res[c] = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + peer_prefill_keep(peer_init_room_[c]);
-        fetch_res[c] = base_res[c] + fetch_need;
-    }
-    int n = core::policy::compact_peer_slots(blocks_, p.ranked_bytes, rank_offset, eff_room, fetch_res, n_expert_);
-    if (n <= 0) n = core::policy::compact_peer_slots(blocks_, p.ranked_bytes, rank_offset, eff_room, base_res, n_expert_);
-    return n;
 }
 
 }  // namespace basalt::core

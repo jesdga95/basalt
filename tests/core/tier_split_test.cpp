@@ -182,6 +182,11 @@ int main() {
         CHECK(b_empty[0] == 0 && b_empty[1] == 0);
         const auto b_tiny = split_ram_budgets({{10 * GiB, 200 * MiB}, {10 * GiB, 200 * MiB}}, 300 * MiB);
         CHECK(b_tiny[0] == 150 * MiB && b_tiny[1] == 150 * MiB);
+        // Saturating either sum to UINT64_MAX must not make a budget of UINT64_MAX appear sufficient.
+        for (uint64_t place : {uint64_t{0}, uint64_t{UINT64_MAX}}) {
+            const auto b = split_ram_budgets({{UINT64_MAX, place}, {UINT64_MAX, place}}, UINT64_MAX);
+            CHECK(b[1] == UINT64_MAX - b[0]);
+        }
         // 3 and 4 stages: exact total conservation and per-stage bounds, including tight tail demand
         for (const std::vector<SplitRamStage>& stages : {
                  std::vector<SplitRamStage>{{40 * GiB, 100 * MiB}, {20 * GiB, 100 * MiB}, {60 * GiB, 100 * MiB}},
