@@ -464,7 +464,31 @@ int main() {
         CHECK(h.sess->embeds.size() == 2 && h.sess->decode_calls == 2);
     }
 
-    // 12. A head that does not fit its records or the prompt is refused.
+    // 12. The reply after a picture comes back in the tokenizer's pieces: the conversation still holds the picture, so its
+    // name is enough, and only the new picture is read, where the held ids put it.
+    {
+        const auto file = dir / "respelled.sve";
+        Harness h(/*mixed=*/false, -1, /*prompt_cache=*/4);
+        std::string terr;
+        CHECK(h.rt->text_tokenizer.load(R"({"a":1,"b":2,"ab":3,"\n":5,"c":6,"<sys>":7,"hi":8})", "", "[1,1,1,1,1,1,1,1,1]", terr));
+        h.rt->live = {7, kImagePad, kImagePad, kImagePad, 1, 2, 5};
+        h.rt->live_ok = true;
+        const std::vector<int64_t> ids = {7, kImagePad, kImagePad, kImagePad, 3, 5, kImagePad, kImagePad, 8, 6};
+        write_media(file, {{0xA1, 1, 3, 1.0f, false}});
+        {   // the key the engine gives that picture
+            Harness first;
+            CHECK(first.run_geni(file, {7, kImagePad, kImagePad, kImagePad, 6}) == Flow::next);
+            h.rt->live_imgs = first.rt->req_imgs;
+        }
+        write_media(file, {{0xA1, 1, 3, 0.0f, true}, {0xC3, 1, 2, 2.0f, false}});
+        CHECK(h.run_geni(file, ids) == Flow::next);
+        CHECK(h.sess->decode_calls == 1 && h.sess->embeds.size() == 1);
+        if (h.sess->embeds.size() == 1)
+            CHECK(h.sess->embeds[0].pos == 7 && h.sess->embeds[0].n_rows == 2 && h.sess->embeds[0].first == 2.0f);
+        CHECK(h.rt->req_imgs.size() == 2 && h.rt->req_imgs[0].start == 1 && h.rt->req_imgs[1].start == 7);
+    }
+
+    // 13. A head that does not fit its records or the prompt is refused.
     for (const std::vector<Media>& media : {std::vector<Media>{{0xA1, 2, 3, 1.0f, false}}, std::vector<Media>{{0xA1, 1, 4, 1.0f, true}},
                                             std::vector<Media>{{0xA1, 1, 3, 1.0f, false}, {0xB2, 1, 3, 1.0f, true}}}) {
         const auto file = dir / "bad_head.sve";
@@ -474,7 +498,7 @@ int main() {
         CHECK(h.sess->prefill_calls == 0 && h.sess->decode_calls == 0);
     }
 
-    // 13. Respell growth and shrink before the first image shift SessionRequest blocks_.at and req_imgs consistently,
+    // 14. Respell growth and shrink before the first image shift SessionRequest blocks_.at and req_imgs consistently,
     // preserving media hashes.
     {
         const auto man = dir / "respell_grow.svm";

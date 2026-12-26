@@ -54,7 +54,6 @@ namespace basalt::models::deepseek41 {
 namespace prefill_ffn_detail {
 
 using prefillp::kStageExperts;
-constexpr int kReadThreads = 8;     // concurrent blob reads
 constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
@@ -346,8 +345,7 @@ private:
     // Only the STQ path uses these banks. A bank is writable after the last H2D
     // from it, independently of the two device stages consumed by the kernels.
     core::FileReads stq_reads_;
-    // Every other pack's experts from the file: read around the file cache, so a prompt neither copies them through it
-    // nor empties it, and the CPU stays free for the experts in RAM.
+    // The other packs' experts that neither a card nor the RAM tier holds.
     core::FileReads blob_reads_;
     bool read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
     // lab: LAB_NEXT=N: a layer's experts from the file go into the ring one after the other, as fast as its places are free again, so the drive

@@ -949,6 +949,14 @@ void PrefillFfnImpl::stop_prefetch() {
     pf_on_ = false;
 }
 
+// Blobs of the pack's file, around the file cache; all have landed on return. The read-ahead's thread and the plain path
+// never read at the same time: stop_prefetch() comes between them.
+bool PrefillFfnImpl::read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err) {
+    if (!blob_reads_.is_open() && !blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
+    blob_reads_.start(blobs);
+    return blob_reads_.wait(err);
+}
+
 void PrefillFfnImpl::prefetch_loop(int nl) {
     for (int l = 0; l < nl; ++l) {
         const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
@@ -965,11 +973,12 @@ void PrefillFfnImpl::prefetch_loop(int nl) {
             const size_t i1 = std::min(list.size(), i0 + (size_t) room);
             auto at = [&](size_t i) { return ring_ + (size_t) ((pf_base_[(size_t) l] + (int64_t) i) % ring_pieces_) * slot_; };
             std::vector<core::FileReads::Blob> blobs;
+            blobs.reserve(i1 - i0);
             for (size_t i = i0; i < i1; ++i)
                 blobs.push_back({m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes, el.blob_bytes, at(i)});
             std::string why;
             const bool ok = read_blobs(blobs, why);
-            if (!ok) basalt::log::error("basalt", "deepseek41: a prompt's experts: %s", why.c_str());
+            if (!ok) basalt::log::error("basalt deepseek41", "a prompt's experts from the file: %s", why.c_str());
             std::lock_guard<std::mutex> lk(pf_mu_);
             if (!ok) pf_failed_ = true;
             pf_ready_ = pf_base_[(size_t) l] + (int64_t) i1;

@@ -291,24 +291,4 @@ double PrefillFfnImpl::link_rate() const {
     return link;
 }
 
-bool PrefillFfnImpl::read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err) {
-    static const bool cached = std::getenv("LAB_CACHED_READS") != nullptr;   // lab: as before, for comparisons
-    if (cached) {
-        std::atomic<bool> ok{true};
-        std::atomic<size_t> next{0};
-        auto worker = [&] {
-            for (size_t i; (i = next.fetch_add(1)) < blobs.size();)
-                if (!platform::pread_all(m_.experts_fd(), blobs[i].dst, blobs[i].bytes, blobs[i].off)) ok = false;
-        };
-        std::vector<std::thread> th;
-        for (int i = 1; i < std::min<int>(kReadThreads, (int) blobs.size()); ++i) th.emplace_back(worker);
-        worker();
-        for (std::thread& t : th) t.join();
-        return ok;
-    }
-    if (!blob_reads_.is_open() && !blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
-    blob_reads_.start(blobs);
-    return blob_reads_.wait(err);
-}
-
 }  // namespace basalt::models::deepseek41
