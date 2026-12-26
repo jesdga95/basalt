@@ -1,0 +1,37 @@
+{
+  "submitter": "soka",
+  "date": "2026-12-19",
+  "commit": "e2c1fa7a2a",
+  "engine_version": "0.9.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX Spark N1X (6144-core Blackwell RTX GPU)",
+      "vram_gib": 126,
+      "power_w": 140,
+      "h2d_gbps": 125.2,
+      "sm_mhz": 2242
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "NVIDIA RTX Spark N1X (6144-core GPU, 20-core CPU), 20 cores",
+  "ram_gbps": 90.9,
+  "os": "Windows",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2348.0,
+  "prefill_64k_tps": 2712.5,
+  "decode_tps": 77.6,
+  "decode_conv_tps": 59.1,
+  "decode_struct_tps": 87.6,
+  "decode_prose_tps": 55.7,
+  "accept_conv_pct": 45.4,
+  "accept_struct_pct": 83.9,
+  "accept_prose_pct": 50.8,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 2.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8",
+  "notes": "Surface Laptop Ultra RTX Spark N1X, 128 GiB UMA; integrated GPU exposes no NVML limit, 140 W AC adapter rating via --power-label 140 (SoC TDP 45-80 W); all experts resident."
+}

@@ -45,10 +45,14 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     if (tid == 0) trigger_dependents();
     wait_for_dependencies();
     combine8<M>(o, t, row, tid * 8, v, sum, M != Mode::None || o.R_out != o.R ? o.R_out : nullptr);
-    __shared__ float sums[8], inverse, warp_maxima[8], warp_dots[4][8], segment_scales[LocalParts];
-    sum = block_reduce_sum<256>(sum, sums);
-    if (tid == 0) inverse = rsqrtf(sum * (1.F / H) + o.epsilon);
+    __shared__ float sums[8], warp_maxima[8], warp_dots[4][8];
+    // Every warp repeats the final eight-lane fold in the same order.
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) sums[warp] = sum;
     __syncthreads();
+    sum = warp_reduce_sum<8>(sums[lane & 7]);
+    sum = __shfl_sync(0xffffffffu, sum, 0);
+    const float inverse = rsqrtf(sum * (1.F / H) + o.epsilon);
     const Bf16x8Pack xn = normalize8(v, gain, inverse);
     store_vec(normalized + start, load_vec<uint4>(&xn));
     float2 x[4];
@@ -77,13 +81,15 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     if (lane == 0) warp_maxima[warp] = maximum;
     __syncthreads();
     const int part = warp / WarpsPerPart, idx = t * Parts + s * LocalParts + part;
-    if (warp % WarpsPerPart == 0) {
-        if (lane == 0) {
-            maximum = warp_maxima[warp];
+    // Both warps read the same segment maxima after the preceding
+    // barrier. Only its first lane needs to publish the control word.
+    maximum = warp_maxima[part * WarpsPerPart];
 #pragma unroll
-            for (int i = 1; i < WarpsPerPart; ++i) maximum = fmaxf(maximum, warp_maxima[warp + i]);
-            controls[idx] = segment_scales[part] = maximum / 448.F;
-        }
+    for (int i = 1; i < WarpsPerPart; ++i)
+        maximum = fmaxf(maximum, warp_maxima[part * WarpsPerPart + i]);
+    const float scale = maximum / 448.F;
+    if (warp % WarpsPerPart == 0) {
+        if (lane == 0) controls[idx] = scale;
         if constexpr (Inject)
             if (lane < 4) {
                 float a = warp_dots[lane][warp];
@@ -92,8 +98,7 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
                 controls[o.columns * Parts + idx * 4 + lane] = a;
             }
     }
-    __syncthreads();
-    const float inv = segment_scales[part] > 0 ? 1.F / segment_scales[part] : 0;
+    const float inv = scale > 0 ? 1.F / scale : 0;
     alignas(8) std::uint16_t bits[4];
 #pragma unroll
     for (int p = 0; p < 4; ++p)
@@ -211,7 +216,12 @@ __global__ __launch_bounds__(Sg::kUpGroup) void finish_small_down(const float* p
         sum = fmaf(partial[index], control[token * Sg::kSegmentPartitions + part], sum);
     }
     const float value = silu(sum * __bfloat162float(weights[row]) * .25F);
-    const float maximum = block_max_broadcast<Sg::kUpGroup>(fabsf(value));
+    constexpr int warps = Sg::kUpGroup / 32;
+    __shared__ float maxima[warps];
+    const float local = warp_max(fabsf(value));
+    if (tid % 32 == 0) maxima[tid / 32] = local;
+    __syncthreads();
+    const float maximum = warp_max<warps>(maxima[tid % warps]);
     const float scale = maximum > 0 ? maximum / 448.F : 0.F;
     const float inverse = scale > 0 ? 1.F / scale : 0.F;
     codes[token * Sg::kRank + row] = __nv_cvt_float_to_fp8(value * inverse, __NV_SATFINITE, __NV_E4M3);

@@ -1,0 +1,39 @@
+{
+  "submitter": "L3Digital",
+  "date": "2026-12-18",
+  "commit": "e013a79b3a",
+  "engine_version": "0.9.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 54.8,
+      "sm_mhz": 2820,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 125,
+  "cpu": "Intel Core Ultra 7 270K Plus, 24 cores",
+  "ram_gbps": 81.6,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 17498.2,
+  "prefill_64k_tps": 17073.7,
+  "decode_tps": 440.4,
+  "decode_conv_tps": 321.3,
+  "decode_struct_tps": 502.7,
+  "decode_prose_tps": 313.5,
+  "accept_conv_pct": 44.2,
+  "accept_struct_pct": 85.0,
+  "accept_prose_pct": 47.4,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 2.8,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8",
+  "notes": "Heretic fine-tune of Mistral 5 Nano by synthetic0x, own MXFP4 pack built from the full weights"
+}

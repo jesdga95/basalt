@@ -344,8 +344,8 @@ void test_format(int type) {
     }
 
     // bits: 64 conversations of 5 rows in one batch window (the wide tile shape) and 8 of them (the middle one) against
-    // each alone (the small shape)
-    for (const int S : {64, 8}) {
+    // each alone. Three segments stay below 128 pairs and finish inside the down kernel.
+    for (const int S : {64, 8, 3}) {
         const int T = 5, R = S * T;
         Call c = make_call(R, bf, 0);
         for (int sg = 0; sg < S; ++sg)
@@ -367,6 +367,18 @@ void test_format(int type) {
         cudaStreamSynchronize(st);
         const std::vector<float> batch = host(c.out, (size_t) R * E);
         bool same = true;
+        if (S == 3) {
+            for (int rep = 0; rep < 8; ++rep) {
+                for (int sg = 0; sg < S; ++sg)
+                    cudaMemcpyAsync(d_rings[sg], rings[sg].data(), kConvRing * E * sizeof(float), cudaMemcpyHostToDevice, st);
+                cudaMemsetAsync(c.out, 0xff, (size_t) R * E * sizeof(float), st);
+                run(X, c, f, X.dtable, st);
+            }
+            same = cudaStreamSynchronize(st) == cudaSuccess &&
+                   !std::memcmp(host(c.out, batch.size()).data(), batch.data(), batch.size() * sizeof(float));
+            const auto tickets = host(c.tickets, expert_tickets());
+            same = same && std::all_of(tickets.begin(), tickets.end(), [](int v) { return v == 0; });
+        }
         for (int sg = 0; sg < S && same; ++sg) {
             Call one = make_call(T, bf, 0);
             std::copy(c.ids.begin() + (size_t) sg * T * K, c.ids.begin() + (size_t) (sg + 1) * T * K, one.ids.begin());

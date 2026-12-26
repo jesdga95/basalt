@@ -28,6 +28,12 @@ struct Dims {
 inline Dims g_dims{basalt::models::qwen4exp::kFlash};
 inline void sync_dims(const core::ModelGeometry& g) {
     g_dims = Dims(basalt::models::qwen4exp::active_shape());
+    if (g.ssm_v_heads > 0) {
+        g_dims.HV = g.ssm_v_heads;
+        g_dims.C = g.ssm_conv_channels;
+        g_dims.ZV = g.ssm_value_dim;
+    }
+    if (g.n_head > 0) g_dims.NH = g.n_head;
     g_dims.FF = g.n_ff;               // the experts' width (a dense model's gated MLP is read from SFF)
     g_dims.SFF = g.ffn_width();
     g_dims.K = g.n_expert_used;       // experts the router picks per token (0: a dense model)

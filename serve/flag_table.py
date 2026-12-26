@@ -6,6 +6,7 @@ reference tables of the docs are written from it (tools/flags/gen.py) or read fr
 from __future__ import annotations
 
 import functools
+import re
 import tomllib
 from pathlib import Path
 
@@ -30,6 +31,21 @@ def spelling(key: str) -> str:
 def facts(entry: dict) -> dict:
     """An entry's `flag` table; one without it is a switch every model takes."""
     return entry.get("flag", {})
+
+
+PATH_OR_ACCESS = re.compile(r"FILE|PATH|DIR|HOST|ORIGIN|URL|^P$")
+RISKY_NAME = re.compile(r"(^|-)(exe|bin|dir|file|host|port|fd|key|origin|remote|debug|diag|dump|trace|mock|log)(-|$)")
+
+
+def risky(key: str, entry: dict) -> bool:
+    """Whether a flag takes a path or an address, or by its name says who may use the server or is a diagnostic."""
+    flag = facts(entry)
+    return bool(flag.get("path") or PATH_OR_ACCESS.search(flag.get("value", "")) or RISKY_NAME.search(key))
+
+
+def by_hand(key: str, entry: dict) -> bool:
+    """Whether only a person editing the file may change the flag; a risky one the table does not mark is."""
+    return facts(entry).get("by_hand", risky(key, entry))
 
 
 def takes_value(entry: dict) -> bool:

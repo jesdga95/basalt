@@ -13,6 +13,8 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ESC[c]);
 const drawn = new WeakMap();
 const html = (el, h) => { if (drawn.get(el) !== h) { el.innerHTML = h; drawn.set(el, h); } };   // skip unchanged redraws
 const text = (el, v) => { if (el.textContent !== v) el.textContent = v; };
+// a tooltip re-written with the same words still fires an attribute mutation every tick: only write what changed
+const title = (el, v) => { if (el.title !== v) el.title = v; };
 const HIST = 60;
 const kt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 100000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);   // 41.2k, 262k, 1M
 const lim = n => n >= 10000 ? kt(n) : fmt(n);   // token limit: 8,192, 41.2k, 262k
@@ -104,5 +106,5 @@ function heatAt(t) {
   return `rgb(${a[1].map((c, k) => Math.round(c + (b[1][k] - c) * f)).join(",")})`;
 }
 const heatTop = (best, v) => Math.max(400, Math.ceil((Math.max(best || 0, v || 0) * 1.1) / 100) * 100);
-return { $, clamp, num, fmt, p2, clock, gib, esc, html, text, kt, lim, tick, API, storeGet, storeSet, tail, stats, busyStats, nice, lines, poly, area, baseLine, spark, miniChart, hoverChart, big, dur, cached, usd, heatAt, heatTop };
+return { $, clamp, num, fmt, p2, clock, gib, esc, html, text, title, kt, lim, tick, API, storeGet, storeSet, tail, stats, busyStats, nice, lines, poly, area, baseLine, spark, miniChart, hoverChart, big, dur, cached, usd, heatAt, heatTop };
 })();

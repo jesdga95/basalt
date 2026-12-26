@@ -145,7 +145,10 @@ class QuietPromptCancel(unittest.TestCase):
                 self.assertEqual(reply[0]['choices'][0]['message']['content'], 'Z')
                 self.assertTrue(engine.alive(), 'cancellation must preserve the resident engine')
                 self.assertEqual(reply[0]['usage']['completion_tokens'], 1)
-                self.assertEqual(service.history[-1]['output_tokens'], 1,
+                # Batch slots take no fifo, so the cancelled request can settle after the follower: the follower's
+                # entry is the later admitted one, not necessarily the last one appended.
+                entry = max(service.history, key=lambda e: e['time'])
+                self.assertEqual(entry['output_tokens'], 1,
                                  'the next request must record its own tokens, not the cancelled request')
                 if batch:
                     self.assertFalse(any(engine.slot_busy), 'the cancelled admission must release its slot')

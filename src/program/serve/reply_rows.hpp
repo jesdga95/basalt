@@ -17,7 +17,11 @@ namespace basalt::program::serve {
 struct ReplyRows {
     int emit = 0;        ///< picks the window sends
     bool ends = false;   ///< the reply ends in this window (max_new reached or an end token sent)
+    bool eos = false;    ///< the last emitted token ends the reply
     int keep = 0;        ///< rows the session keeps: commit `keep`, then the next token is picks[keep - 1] at p + keep
+
+    /// Admission emits one token. The slot needs room for the anchor's pick and at least one more.
+    bool can_seed_slot(int64_t limit) const { return emit == 1 && !eos && limit >= 3; }
 };
 
 /// `picks`: the window's picks; rows before `e0` are prompt rows (their picks are not sent); `a`: the last accepted
@@ -26,12 +30,11 @@ struct ReplyRows {
 inline ReplyRows reply_rows(const int32_t* picks, int e0, int a, int64_t produced, int64_t max_new,
                             const std::vector<int64_t>& eos_ids, bool scored) {
     ReplyRows r;
-    bool eos = false;
-    for (int i = e0; i <= a && produced + r.emit < max_new && !eos; ++i) {
+    for (int i = e0; i <= a && produced + r.emit < max_new && !r.eos; ++i) {
         ++r.emit;
-        eos = !scored && std::find(eos_ids.begin(), eos_ids.end(), (int64_t) picks[i]) != eos_ids.end();
+        r.eos = !scored && std::find(eos_ids.begin(), eos_ids.end(), (int64_t) picks[i]) != eos_ids.end();
     }
-    r.ends = !scored && r.emit > 0 && (eos || produced + r.emit >= max_new);
+    r.ends = !scored && r.emit > 0 && (r.eos || produced + r.emit >= max_new);
     r.keep = r.ends ? e0 + r.emit : a + 1;
     return r;
 }

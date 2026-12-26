@@ -196,10 +196,7 @@ namespace {
 // a cell of one attention layer, K and V: fp16 (format 0), int8 codes with their fp16 scales (1), NVFP4 codes with their
 // E4M3 scales (2), or K8V5's rotated Q8_0 K and Q5_1 V blocks (3)
 uint64_t cell_bytes(const Geometry& g, int kv) {
-    const uint64_t hd = (uint64_t) g.head_dim;
-    if (kv == 3) return (uint64_t) g.n_kv * (kernels::kv8_key_bytes(hd) + kernels::kv8_value_bytes(hd));
-    return kv == 0 ? (uint64_t) g.n_kv * hd * 2 * 2
-                   : (uint64_t) g.n_kv * (kernels::kv_code_bytes(hd, kv == 2) + kernels::kv_scale_bytes(hd, kv == 2)) * 2;
+    return kv_cell_bytes(g, kv);
 }
 }  // namespace
 
@@ -319,7 +316,7 @@ bool Model::ready_products(std::string& err) {
     mmq_chunk = std::make_unique<prefill::mmq::Context>();
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
+    if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, lo) != cudaSuccess ||
         cudaStreamCreateWithPriority(&clear_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
         cudaEventCreateWithFlags(&pre_in, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pre_out, cudaEventDisableTiming) != cudaSuccess) {
@@ -357,7 +354,7 @@ bool Model::ready_products(std::string& err) {
     return true;
 }
 
-bool Model::ensure_chunk(std::string& err) {
+bool Model::ensure_chunk(std::string& err, bool is_stage) {
     if (chunk_ready) return true;
     const Geometry& gg = g;
     // The full chunk, or on one card short of memory a smaller one, halved while its workspaces do not fit or leave less
@@ -365,11 +362,12 @@ bool Model::ensure_chunk(std::string& err) {
     int rows = kChunk;
     for (;;) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
-        const bool fixed = split || prompt_split || rows <= kMinChunk;
+        const bool fixed = is_stage || split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
         if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
         if (fixed) {
             err = o.arch + ": out of device memory for the prompt workspaces";
+            if (is_stage) err += " on the receiving card (try a smaller share with --gpu-share)";
             return false;
         }
         pre_arena.reserve(0);
@@ -661,8 +659,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             return nullptr;
         }
         m->mmproj->release();
-        basalt::log::info("basalt dense", "image encoder: %.2f GiB staged in page-locked RAM, on the card per request",
-                          (double) m->encoder->weights_bytes() / 1073741824.0);
+        basalt::log::info("basalt dense", "image encoder: %.2f GiB staged in %s RAM, on the card per request",
+                          (double) m->encoder->weights_bytes() / 1073741824.0,
+                          m->encoder->weights_pinned() ? "page-locked" : "pageable");
     }
     if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
                               !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false))) {
@@ -714,6 +713,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         b.bh = a.take<float>(W * H);
         b.blp = a.take<float>(W * kernels::kLogprobStride);
         b.bsel = a.take<float>(W * bd.rank);
+        b.bpairs = a.take<float>(kernels::candidate_path_pair_floats((int) W, bd.top_k));
         b.bpos = a.take<int32_t>(W * 3);
         b.battn = a.take<float>(kernels::gqa_decode_scratch_floats(bd.window + 256, m->rows, bd.n_head, bd.head_dim));
     }
@@ -760,8 +760,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         // the prompt chunks' VRAM copy of one layer's far cells, laid out as a session's far buffers
         const size_t cells = (size_t) (o.max_context - kept) * g.n_kv * g.head_dim;
         void* p = nullptr;
+        int lo = 0, hi = 0;
+        cudaDeviceGetStreamPriorityRange(&lo, &hi);
         if (cudaMalloc(&p, (size_t) (o.max_context - kept) * cell_bytes(g, o.kv_format())) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&m->stage_side, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&m->stage_side, cudaStreamNonBlocking, lo) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->stage_free, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->stage_ready, cudaEventDisableTiming) != cudaSuccess) {
             if (p) cudaFree(p);

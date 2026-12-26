@@ -10,6 +10,7 @@
 // fused-plan and token-index staging (host writes, streams read) - no in-flight staging is ever overwritten.
 #include "models/deepseek41/stq_peer_prefill.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -197,31 +198,10 @@ struct StqPeerPrefill::Impl {
         fp16_x_only_ = cfg.fp16_x;
         const bool with_acc = cfg.with_acc;
 
-        // Peer access is opportunistic: where the cards reach each other's memory the copies cross the link directly,
-        // elsewhere the runtime stages them through host memory. Track enabled pairs per process so repeated opens do
-        // not emit cudaErrorPeerAccessAlreadyEnabled under compute-sanitizer.
-        auto p2p = [&](int from, int to) {
-            static std::mutex p2p_mu;
-            static std::vector<std::pair<int, int>> enabled;
-            {
-                std::lock_guard<std::mutex> lk(p2p_mu);
-                for (const auto& pr : enabled)
-                    if (pr.first == from && pr.second == to) return;
-            }
-            int can = 0;
-            OnDevice od(from);
-            if (cudaDeviceCanAccessPeer(&can, from, to) == cudaSuccess && can) {
-                const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
-                if (e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled) {
-                    std::lock_guard<std::mutex> lk(p2p_mu);
-                    enabled.emplace_back(from, to);
-                }
-                if (e != cudaSuccess) cudaGetLastError();
-            }
-            cudaGetLastError();   // clear any stale error state
-        };
-        p2p(peer_device, main_device);
-        p2p(main_device, peer_device);
+        // Peer access is opportunistic: where the cards reach each other's memory with verified P2P the copies cross
+        // the link directly, elsewhere the runtime stages them through host memory.
+        (void) core::enable_peer_access_pair(peer_device, main_device);
+        (void) core::enable_peer_access_pair(main_device, peer_device);
 
         OnDevice od(peer_device);
         const int64_t n = d.n_embd, ff = d.n_ff, cr = chunk_rows_;

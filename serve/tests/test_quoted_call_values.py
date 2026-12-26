@@ -6,6 +6,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, PARAM_EN
                             hold_back, parse_tool_call)
 
 SCHEMA = {"name": "write", "parameters": {"properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+UNTYPED = {"name": "write"}         # offered without a schema: its parameters are not declared
 QUOTED = (f"{CALL_START}\n{FUNC_START}write>\n{PARAM_START}path>\nx.txt\n{PARAM_END}\n{FUNC_END}\n{CALL_END}")
 VALUES = {
     "quoted call": f"example transcript:\n{QUOTED}\nafter block",
@@ -93,7 +94,7 @@ class QuotedCallValues(unittest.TestCase):
         first, second = call_text(value), call_text("two")
         for tail in ("\nafter the call", "\nnow the second:\n" + second):
             text = first + tail
-            for stream, tools in ((False, [SCHEMA]), (True, [SCHEMA]), (True, None)):
+            for stream, tools in ((False, [SCHEMA]), (True, [SCHEMA]), (True, [UNTYPED])):
                 for size in (1, 7, len(text)):
                     with self.subTest(tail=tail, stream=stream, tools=tools, size=size):
                         parser = OutputParser(thinking=False, tools=tools, stream_tools=stream)
@@ -370,10 +371,10 @@ class QuotedCallValues(unittest.TestCase):
         ]
         for idx, text in enumerate(samples):
             thinking = "</think>" in text
-            for tools in ([raw_schema], None):
+            for tools in ([raw_schema], [UNTYPED]):
                 for stream in (False, True):
                     for step in (1, 3, 7, 19, len(text)):
-                        with self.subTest(idx=idx, tools=bool(tools), stream=stream, step=step):
+                        with self.subTest(idx=idx, tools=tools, stream=stream, step=step):
                             fast = OutputParser(thinking=thinking, tools=tools, stream_tools=stream)
                             ref = ReferenceOutputParser(thinking=thinking, tools=tools, stream_tools=stream)
                             for pos in range(0, len(text), step):

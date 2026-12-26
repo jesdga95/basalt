@@ -21,15 +21,17 @@
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
-#include "basalt/core/decode_host_timing.hpp"
 #include <functional>
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
+#include "basalt/models/qwen4exp/decode/slot_draws.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/decode/verify_types.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
@@ -37,7 +39,6 @@
 
 #include <cuda_runtime.h>
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -46,77 +47,15 @@
 #include <vector>
 
 namespace basalt::kernels::cpu { class ExpertPool; }
-namespace basalt::kernels { struct DmMixLayer; }
+namespace basalt::kernels { struct DmMixLayer; struct TpSync; }
 
 namespace basalt::core {
 class LoadPlan;
 
 class NativeHead;
+class Dflash2Drafter;
 class PeerExperts;
 struct DecMoe;
-
-/// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
-using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                             int64_t layer);
-
-struct VerifyHits {
-    const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
-    const int32_t* h_res = nullptr;      ///< host [n_layers * n_expert] slot or -1 (when all >= 0 in stage: zero-doorbell)
-    const uint8_t* cache_base = nullptr; ///< slot 0 of the VRAM expert arena
-    const uint64_t* slot_off = nullptr;   // host per-slot offsets when slots differ in size (null: slot * blob)
-    int64_t n_slots = 0;   // how many (for the device copy)
-    int64_t blob = 0;
-};
-
-/// --profile: the GPU's idle time between a verify window and the draft round after it, and back (from globaltimer
-/// stamps of the window's first and last kernels and the drafter's), summed for profile_report.
-struct DecodeGaps {
-    unsigned long long verify_end = 0, draft_end = 0, verify_prev_end = 0;
-    double v2d = 0, d2v = 0, draft_gpu = 0;
-    long long n_v2d = 0, n_d2v = 0;
-    // host time between marks on the decode loop's path (mark(i) adds the time since the last mark to hms[i])
-    bool host_on = false;
-    double hms[32] = {};
-    std::chrono::steady_clock::time_point hlast{};
-    void mark(int i) {
-        DecodeHostTiming::mark(i);
-        if (!host_on) return;
-        const auto n = std::chrono::steady_clock::now();
-        if (i >= 0) hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
-        hlast = n;
-    }
-};
-DecodeGaps& decode_gaps();
-
-/// --exp host_ev=1: stream events at the decode loop's graph launches (verify, commit, draft), resolved into GPU-side
-/// spans and idle gaps per window at the end of a request.
-struct DecodeEvents {
-    enum Kind { kVerifyPre, kVerifyPost, kCommitPre, kCommitPost, kDraftPre, kDraftPost, kRunEntry, kKinds };
-    bool on = false;
-    std::vector<cudaEvent_t> ev;     // [window * kKinds + kind]
-    std::vector<char> set;
-    size_t window = 0;
-    cudaEvent_t cal = nullptr;       // clock alignment: the host time of GPU time zero (ms)
-    double cal_host = 0;
-    std::vector<unsigned> tags;      // per window: what the host did around it (bit per kind of work)
-    void tag(unsigned bits) { if (on && window < tags.size()) tags[window] |= bits; }
-    std::vector<std::array<double, 10>> hs;   // per window: host times (ms) of the loop's stations
-    void stamp(int i) {
-        if (!on || window >= hs.size()) return;
-        hs[window][(size_t) i] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    }
-    void enable(size_t max_windows);
-    void next_window() { if (on) ++window; }
-    void record(Kind k, cudaStream_t s, size_t ahead = 0);
-    /// per-window medians and means (ms) of the spans and gaps; clears the trace
-    std::string report();
-};
-DecodeEvents& decode_events();
-
-/// The routed-expert counts of every verifier's zero-doorbell windows, summed into `out` ([n] counts, n = n_layers *
-/// n_expert; they only grow, wrapping at 2^32: a reader takes differences). False when no verifier keeps them. Copied
-/// on a stream of its own, beside any window in flight.
-bool route_tally_read(int64_t n, std::vector<uint32_t>& out);
 
 class Verifier {
 public:
@@ -124,48 +63,23 @@ public:
     static constexpr int kBatchGraphDense = 32;                 ///< exact batch graphs for R = 1..32
     static constexpr int kBatchGraphMid = 64, kBatchGraphMidStep = 8;   ///< step 8 for R = 33..64 (40..64)
     static constexpr int kBatchGraphStep = 16;                  ///< step 16 for R > 64 (80..max_t)
-    /// Bucketed graph row count for an R-row zero-doorbell batch window: exact up to 32, step 8 up to 64, step 16 past 64.
-    static constexpr int batch_graph_bucket(int R, int max_t) {
-        if (R <= kBatchGraphDense) return R;
-        const int step = R <= kBatchGraphMid ? kBatchGraphMidStep : kBatchGraphStep;
-        const int rounded = ((R + step - 1) / step) * step;
-        return rounded < max_t ? rounded : max_t;
-    }
-    /// Number of distinct bucketed batch graph row counts in [1, max_t].
-    static constexpr int batch_graph_count(int max_t) {
-        if (max_t <= 0) return 0;
-        int n = 0, prev = 0;
-        for (int r = 1; r <= max_t; ++r) {
-            const int b = batch_graph_bucket(r, max_t);
-            if (b != prev) { ++n; prev = b; }
-        }
-        return n;
-    }
-    /// Graph row count for an R-row batch window: zero-doorbell windows round up to a bucketed count (padded with masked
-    /// rows) so un-trimmed counts reuse the warmed graphs; doorbell windows stay exact so CPU experts never run on padding.
-    int batch_graph_rows(int R) const {
-        return ar_on() ? batch_graph_bucket(R, max_t_) : R;
-    }
+    static constexpr int batch_graph_bucket(int R, int max_t);
+    static constexpr int batch_graph_count(int max_t);
+    int batch_graph_rows(int R) const;
     uint64_t batch_graph_charge() const;
-    /// Called before a batch window's graphs are captured (they take device memory): the engine makes `bytes` of room above
-    /// its reserve, as the elastic KV does, or says why not. Null: no room is made.
+    /// Optional callback to free bytes above the VRAM reserve before on-demand graph capture.
     std::function<bool(uint64_t bytes, std::string& err)> graph_room;
     Verifier() = default;
     ~Verifier();
-    /// Frees the window's device graphs and arenas, so the card's room is back. The window cannot run again after it.
-    /// Each card's memory is freed on that card.
+    /// Free graphs and arenas on their owning cards. The verifier cannot run again.
     void give_back();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
-    /// The peer expert tier the window drives itself (persistent kernel, mapped rings) instead of the pool launching it
-    /// per layer.  Before init.
-    void set_peer(PeerExperts* peer) { peer_ = peer; }
-    /// A further peer card's expert tier, served like the first by a persistent kernel of its own (its own ring,
-    /// doorbell and done word); only with the device-planned MoE tail.  Before init, after set_peer.
+    void set_peer(PeerExperts* peer, bool kv_loan_expected = false);
+    /// After set_peer and before init, add a peer with its own ring and kernel for the device-planned MoE tail.
     void add_peer(PeerExperts* peer) { xpeers_.push_back(peer); }
-    /// The CPU pool and the expert source the window's CPU tier runs on: between doorbells the parked workers predict
-    /// the next layer's CPU experts (its router on this layer's FFN input) and read the likeliest into their caches.
-    /// Before init; only with the device-planned MoE tail.
+    /// Before init, enable CPU expert prefetch for the device-planned tail. Between doorbells, parked workers use
+    /// the current FFN input to predict which experts the next layer will need.
     void set_cpu_warm(basalt::kernels::cpu::ExpertPool* pool, ExpertSource* src) { warm_pool_ = pool; warm_src_ = src; }
     /// Stops the warm-up batch if one is live.
     void stop_cpu_warm() { if (warm_pool_ != nullptr) warm_pool_->idle_stop(); }
@@ -192,48 +106,34 @@ public:
 
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
-              const NativeHead* head, int max_t, std::string& err);
-    /// The device arena init carves for windows of up to max_t rows over a session of `max_cells` cells and `k` routed
-    /// experts a token, with a head of this form (null: none) and `n_vocab` rows: what a start sizes its expert cache
-    /// beside, and what --gpu-plan counts, from the pack and the flags alone.
+              const NativeHead* head, int max_t, std::string& err, int max_seg = basalt::kernels::kSegMaxT,
+              int max_solo = basalt::kernels::kVerifySegMaxT, Dflash2Drafter* drafter = nullptr);
+    /// Device bytes for one session with max_cells cells, max_t rows and k experts per token. Both startup cache
+    /// sizing and --gpu-plan use this estimate from the model geometry, head format and flags.
     static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
                                 int64_t max_cells, int max_t);
-    /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
-    /// rows with `k` routed experts a token.
+    /// Device bytes for the additional sessions in init_slots, with max_t rows and k experts per token.
     static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
-    /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
-    /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
+    /// Load kernel modules and tables before measuring free memory for the expert cache.
     static void prepare_device();
-    /// The window capacity in rows given to init.  A batch planner must never build a window with more rows than this;
-    /// kVerifyMaxT only bounds the graphs, not this verifier.
+    /// The planner must respect this verifier's capacity even when kVerifyMaxT is larger.
     int max_t() const { return max_t_; }
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
-    /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
-    int solo_max_t() const { return max_t_ < basalt::kernels::kVerifySegMaxT ? max_t_ : basalt::kernels::kVerifySegMaxT; }
-    /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
-    /// experts on the host).
+    /// Additional complete series width, captured on first use in a lone slot.
+    void enable_series() { allow_series_ = true; }
+    int series_rows() const { return series_rows_; }
+    /// Startup widths 1 through solo_max_t size the split vocabulary head. The series graph is separate.
+    int solo_max_t() const { return max_t_ < solo_max_t_ ? max_t_ : solo_max_t_; }
+    /// Maximum rows planned on the device. The host plans larger windows, or all windows if zero.
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
-    // Without a peer, this path sends nonresident experts to the CPU. Residency-dependent routing is excluded.
-    // Solo uses the device MoE at every valid width; segmented windows also have a device row limit.
-    bool loan_cpu_misses(int segmented_rows = 0) const {
-        return tail_on() && route_prior_ <= 0 && route_tail_skip_ <= 0 &&
-               (segmented_rows == 0 || (batch_dm_ && segmented_rows <= dm_rows_));
-    }
+    bool loan_cpu_misses(int segmented_rows = 0) const;
     bool zero_doorbell() const { return ar_on(); }   // every window plans its experts on the device (no host-planned rows)
-    /// The R-row batch window's graphs (this doorbell variant) and its commit's are captured: such a window captures nothing.
-    bool batch_rows_held(int R) const {
-        const int rb = batch_graph_rows(R);
-        const auto x = exec_bm_.find(bkey(rb));
-        const auto c = commit_bm_.find(rb);
-        return x != exec_bm_.end() && x->second != nullptr && c != commit_bm_.end() && c->second != nullptr;
-    }
+    bool batch_rows_held(int R) const;
     /// A slot's QSA K/V is streamed from RAM (batch windows resolve it before they attend).
     bool batch_streamed() const { return batch_stream_; }
     /// The batch window's and its commit's graphs for R rows captured now (a start's warm-up), as its first window would.
-    bool capture_batch_rows(int R, std::string& err) {
-        return refresh_ar(err) && capture_batch(R, err) && capture_commit_batch(R, err);
-    }
+    bool capture_batch_rows(int R, std::string& err);
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 
@@ -248,14 +148,7 @@ public:
     /// the log-sum-exp reads a little high: for an estimate, such as the draft rule's confidence of the target.
     bool row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded = false);
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
-    /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
-    /// request; greedy by default.  The sampling itself runs OUTSIDE the captured graph - its
-    /// parameters would otherwise be baked forever - so this can change between requests freely.
-    void set_sampling(const basalt::kernels::SamplerParams& sp) {
-        sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
-        phase_.reset(sp.think_temperature, sp.think_close_id, sp.think_close_seq, sp.think_close_seq_n);
-        if (next_) next_->set_sampling(sp);
-    }
+    void set_sampling(const basalt::kernels::SamplerParams& sp);
     /// The sampler's buffers for a list longer than its top_k kernels keep (top_k 0, or above 64), on the stream the
     /// head samples on (the last stage's); false with `err` when the memory cannot be had.
     bool reserve_wide_sampler(std::string& err);
@@ -271,16 +164,7 @@ public:
     bool resample_row(int t, int64_t pos0, const uint32_t* allow_mask, size_t n_words, const float* bias, int32_t& token,
                       std::string& err);
 
-    /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len` int32
-    /// slots at that stride (`basalt::kernels::penalty_rows` builds them), most recent token LAST, unused front slots
-    /// -1 (the kernel reads only the tail window).  Row t follows the window's drafts 1..t.  Null disables the
-    /// penalties entirely - the neutral run's sampling call is byte-for-byte the plain one.  The engine re-uploads the
-    /// rows before every window; the buffer must hold kVerifyMaxT rows and stay alive across the request.
-    void set_history(const int32_t* history, int history_len) {
-        hist_d_ = history;
-        hist_len_ = history_len;
-        if (next_) next_->set_history(history, history_len);
-    }
+    void set_history(const int32_t* history, int history_len);
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose picks are
     /// discarded - a prompt read through windows commits every token - so they cost no sampler launch or sync and
     /// never read a history staged for another position.
@@ -297,19 +181,18 @@ public:
     static constexpr int kTopIds = 8;
     const int32_t* top_ids() const { return next_ ? next_->top_ids() : (top_valid_ ? h_top_ : nullptr); }
 
-    /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
-    /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
-    /// does not end at the last layer writes its residual to `handoff_out` and has no head.  The hand-off holds,
-    /// per token, the residual R (hc x n_embd), the last layer's pending write bo (n_embd) and inject (hc): the next
-    /// stage folds that write into its first read exactly as the unsplit window does, so the split is bit-exact.
-    /// Both pointers must be device-visible (mapped pinned memory, portable when the stages are on two devices).
-    /// Set before `init`.  Default: the whole model, no hand-off.
-    void set_stage(int64_t layer_begin, int64_t layer_end, const float* handoff_in, float* handoff_out) {
-        lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
-    }
+    void set_stage(int64_t layer_begin, int64_t layer_end, const float* handoff_in, float* handoff_out);
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R_all` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
+    void set_tp_rank0(Verifier* peer, const basalt::kernels::TpSync* sync, int r0, int r1);
+    void set_tp_rank1(const basalt::kernels::TpSync* sync, const void* head_w, float* head_logits, int r0, int r1);
+    /// Rank 1: where its logits rows land for rank 0, row t at peer_logits[t * ld] (rank 0's head_logits_ + r0 with
+    /// ld n_vocab over P2P; mapped host rows with ld r1 over host memory).  Rank 0: `r1_rows`, those host rows (null
+    /// over P2P, the rows are already in place).
+    void set_tp_peer_logits(float* peer_logits, int ld) { tp_peer_logits_ = peer_logits; tp_peer_ld_ = ld; }
+    void set_tp_r1_rows(const float* r1_rows) { tp_r1_rows_ = r1_rows; }
+    float* head_logits_ptr() const { return head_logits_; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
     /// The 8-bit copies of every layer's hyper-connection matrices (and the head's) on the current device, from the
@@ -360,12 +243,7 @@ public:
     bool landed_need(uint32_t round, std::string& err);
     /// `f` runs on the calling thread of the next `run`, right after the window's graph is launched.
     void set_post_launch(std::function<void()> f) { post_launch_ = std::move(f); }
-    /// hands it over (empty if none) to run elsewhere: the next `run` no longer sees it
-    std::function<void()> take_post_launch() {
-        std::function<void()> f = std::move(post_launch_);
-        post_launch_ = nullptr;
-        return f;
-    }
+    std::function<void()> take_post_launch();
     /// runs it now if no window has since (a request ending)
     void flush_post_launch() { if (auto f = take_post_launch()) f(); }
     /// `f` runs on the calling thread of the next `run`, once the host has served the last layer's ring (every routed
@@ -406,36 +284,11 @@ public:
     /// does not read the committed state (the draft layer from the window's rows) can run between them.
     bool commit_slots_begin(const int* n_keep, std::string& err);
     bool commit_slots_end(std::string& err);
-    /// A slot's sampling (temperature / top_p / top_k / min_p / seed / penalties, the histories by set_batch_history):
-    /// its row is drawn again on the last stage with Philox(seed, position), as a solo window draws it.  Greedy by
-    /// default.  Set on the first stage, it reaches the last.
-    /// A slot's rows of the image position table (mrope.hpp): its rows' rotary positions are staged as table rows
-    /// `offset + cell`, so slots with different image layouts rotate by their own table rows (0: the identity rows).
-    void set_slot_rope_offset(int slot, int32_t offset) {
-        if (slot >= 0) {
-            if ((size_t) slot >= slot_rope_off_.size()) slot_rope_off_.resize((size_t) slot + 1, 0);
-            slot_rope_off_[(size_t) slot] = offset;
-        }
-        if (next_) next_->set_slot_rope_offset(slot, offset);
-    }
-    /// The solo windows' offset into the same table (the bound slot's): their rows rotate by table rows `offset + cell`.
-    void set_solo_rope_offset(int32_t offset) {
-        solo_rope_off_ = offset;
-        if (next_) next_->set_solo_rope_offset(offset);
-    }
-    void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
-        if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
-        // a phased request runs one slot (the loop adapter does too): the last request's split is the active one
-        phase_.reset(sp.think_temperature, sp.think_close_id, sp.think_close_seq, sp.think_close_seq_n);
-        if (next_) next_->set_slot_sampling(slot, sp);
-    }
-    /// The next batch window's penalty histories: one row of `len` int32 per window row (penalty_rows), on the last
-    /// stage's device; a row of a slot with a penalty window is drawn with its tail.  Null: the window has no penalties.
-    void set_batch_history(const int32_t* rows, int len) {
-        bh_d_ = rows;
-        bh_len_ = len;
-        if (next_) next_->set_batch_history(rows, len);
-    }
+    void set_slot_rope_offset(int slot, int32_t offset);
+    void set_solo_rope_offset(int32_t offset);
+    void set_slot_adapter(int slot, int adapter);
+    void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp);
+    void set_batch_history(const int32_t* rows, int len);
     bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
     /// the same stream and the drafter reads nothing it writes, so it overlaps the draft. Whoever reads or writes
@@ -454,12 +307,11 @@ public:
     /// Captures every solo window width's graph and the commit for session `s` now (a new set when `fresh`, else another
     /// session's, pointed at `s`); free when `s` holds a set of its own already.
     bool warm_session(SessionState* s, std::string& err, bool fresh = false);
-    /// Whether session `s` holds a set of solo graphs (bound now, or kept for it).
-    bool has_solo_set(SessionState* s) const {
-        return s == ss_ ? exec_[1] != nullptr || commit_exec_[0] != nullptr || commit_exec_[1] != nullptr : solo_sets_.count(s) > 0;
-    }
-    /// The sets of solo graphs held for sessions other than init's.
-    int solo_set_count() const;
+    bool has_solo_set(SessionState* s) const;
+    /// The sets of solo graphs held for sessions other than init's; with `like`, those it could take over.
+    int solo_set_count(const SessionState* like = nullptr) const;
+    /// The rows a solo window of session `s` may hold: a segment's for an adapter's.
+    int solo_max_t(const SessionState& s) const { return s.adapter >= 0 ? std::min(solo_max_t(), basalt::kernels::kSegMaxT) : solo_max_t(); }
     /// The last batch window's staged-copy stamps (ns, two a layer: start, end; 0: no copy that layer); false before any.
     bool link_stamps(std::vector<unsigned long long>& out);
 
@@ -467,16 +319,7 @@ public:
     /// The next window's graph on this verifier waits for `e` (then it forgets it): work on the same card it must not
     /// overlap, such as the drafter's chain.
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
-    /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
-    /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
-    /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
-    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
-        df_taps_ = taps;
-        df_ld_ = ld;
-        df_layers_ = std::move(layers);
-        if (lb_ == 0 && next_ == nullptr && df_taps_ev_ == nullptr)
-            (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
-    }
+    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool hc_mean = false);
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
     /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may
     /// start there, beside the window's head.
@@ -519,9 +362,13 @@ private:
     void size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t);
     // lays the arena out from `base` (null: counts only) for the head of form `head_form_`; its bytes
     uint64_t carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t);
-    /// The windows run the tail now: always when the stage started with experts out of VRAM, and on a stage that started
-    /// with every expert resident only while some are out (ar_off_); its zero-doorbell windows use nothing of the tail.
-    bool tail_on() const { return dm_ != nullptr && !ar_on(); }
+    bool kv_loan_expected_ = false;   // the configured KV would take memory from the expert cache
+    /// Plan a peer-only tail on the host while any expert has no copy on either card.
+    bool peer_only_tail_ = false;
+    bool tail_on() const { return dm_ != nullptr && !ar_on() && !(peer_only_tail_ && ar_off_); }
+    /// An R-row batch window plans its experts on the device. The peers' persistent kernels take no adapter: with one that
+    /// has factors for routed experts the host plans the window, and the peer computes its share by plain launches.
+    bool batch_tail(int R) const;
     bool dm_init(std::string& err);
     // the head split by vocabulary with the peer card, when the peer streams its rows faster than CUDA0 does
     void hs_init();
@@ -549,11 +396,15 @@ private:
     /// a sampled request (64 at most), 1 for a greedy pick; 0 (every row exact) for a request whose sampling reads more
     /// than that list: a longer list, a logit bias, non-neutral penalties.
     int head_keep() const;
+    bool head_adapted() const;   ///< the last window's head has an adapter's step: its logits are never made again
+    /// Batch-window analogue of head_keep() for TP=2 distributed LM head push/finish (0 = full logits).
+    int batch_head_keep(int S) const;
     /// The list length for the next launched window (stream-ordered, written only when it changes).
     void set_head_keep(int keep);
     /// After a two-stage window: the head again over its columns, every row exact (the plain kernel's bits).
     bool head_exact_again() const;
-    bool window_intact(std::string& err);   // after a window's sync: false when a bounded device wait of it timed out
+    bool window_intact(std::string& err);   // after a window's sync: false on kv_disk error or device wait timeout
+    friend struct VerifierDiskTestAccess;
     void ar_handoff();                      // the zero-doorbell window's one hand-off (its rows are staged)
     bool ar_plan_intact(std::string& err);  // after a zero-doorbell window: false when its plan met an expert out of VRAM
     /// One step of the host's service of the window's rings: 1 = every ring served, 0 = the GPU has not reached the next
@@ -572,6 +423,7 @@ private:
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
+    bool df_hc_mean_ = false;
     cudaEvent_t wait_ev_ = nullptr;
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit
     bool pdl_rec_ = false;   // record_window may use programmatic dependent launch
@@ -596,7 +448,15 @@ private:
     int last_nseg_ = 0, last_seg_slot_[basalt::kernels::kVerifyMaxT] = {}, last_seg_len_[basalt::kernels::kVerifyMaxT] = {};   ///< its segments
     std::chrono::steady_clock::time_point commit_t0_;   ///< commit_slots_begin
     std::vector<int> commit_next_keep_;                 ///< its counts, for the next stage
-    uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? (1ull << 63) : 0ull); }
+    uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? 1ull << 63 : 0ull) | (adapted_ ? 1ull : 0ull); }
+    // an adapted window's own graphs and buffers (with a bank only)
+    bool adapted_ = false;                 ///< the window being staged, captured or run has an adapter's rows
+    std::vector<int> slot_ad_;             ///< set_slot_adapter
+    int32_t* h_ad_ = nullptr; int32_t* m_ad_ = nullptr;   ///< each row's adapter, staged; ad_ on the device
+    int32_t* ad_ = nullptr;
+    float *ad_y_ = nullptr, *ad_ab_ = nullptr;            ///< the out projection's FP32 input; what alpha and beta gain
+    enum AdRegion { kAdMain, kAdV, kAdK, kAdShared, kAdRegions };
+    float* ad_z_[kAdRegions] = {};         ///< the adapter kernels' scratch, one for each stream they run on at a time
     /// Instantiates a finished batch capture as the executable of a new key.
     bool instantiate_batch(cudaGraphExec_t& ex, cudaGraph_t graph, std::string& err, bool priority = false);
     std::vector<basalt::kernels::SamplerParams> slot_sp_;
@@ -687,7 +547,8 @@ private:
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
-    bool capture_commit(std::string& err);
+    bool capture_commit(int T, std::string& err);
+    bool capture_commit_bucket(int b, std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
     double prof_graph0_ = 0;                        // the graph's start to layer 0's first stamp (ns, summed)
     static constexpr int kProfPer = 33;              // stamps per layer (32 left the hc-read second
@@ -708,6 +569,10 @@ private:
     NativeHead::Form head_form_;   // head_'s form, which the arena's layout reads (no head: none of its buffers)
     bool head_on_ = false;
     int max_t_ = 0;
+    int batch_seg_max_ = basalt::kernels::kSegMaxT;   // the widest segment a batch window commits (its slot window, at most kSegMaxT)
+    bool allow_series_ = false;
+    int series_rows_ = 0;
+    int solo_max_t_ = basalt::kernels::kVerifySegMaxT;   // the widest solo window (the session's spec, at most kVerifySegMaxT)
     int last_t_ = 0;
     int last_cap_ = 0;   // captured row count of the last batch window (may round up from last_t_)
     int64_t last_pos0_ = 0;
@@ -727,13 +592,19 @@ private:
     cudaStream_t ple_s_ = nullptr;   // layer 1's PLE projections, from the window's start
     cudaStream_t ple_s2_ = nullptr;  // the value projection's, beside the key's
     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr, ev_ple_val_ = nullptr;
-    bool ple_side_[2] = {};          // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_)
-    cudaGraphExec_t exec_[9] = {};
-    cudaGraphExec_t exec_nr_[9] = {};   // the doorbell variant of a stage that is all-resident otherwise
-    cudaGraphExec_t commit_exec_[2] = {};   // the commit by its form: every GDN layer, or the first with the later ones lazy (lazy_on)
+    bool ple_side_[2][basalt::kernels::kVerifySegMaxT + 1] = {};   // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_) and row count
+    cudaGraphExec_t exec_[basalt::kernels::kVerifySegMaxT + 1] = {};
+    cudaGraphExec_t exec_nr_[basalt::kernels::kVerifySegMaxT + 1] = {};   // the doorbell variant of a stage that is all-resident otherwise
+    // the commit by its form (every GDN layer, or the first with the later ones lazy) and its row bucket: the commit's
+    // kept rows are claimed one at a time, and a bucket's graph holds only that many rows of k/v/g/b per thread
+    static constexpr int kCommitBuckets = 3;
+    static int commit_bucket(int n) { return n <= 8 ? 0 : (n <= basalt::kernels::kSegMaxT ? 1 : 2); }
+    cudaGraphExec_t commit_exec_[2][kCommitBuckets] = {};
+    int last_keep_ = 0;   ///< the last commit's kept rows: the bound of an epoch's commit and its lazy layers
     struct SoloGraphs {
-        cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit[2] = {};
-        bool stale[9] = {}, stale_nr[9] = {}, stale_commit[2] = {};   // still pointed at an earlier session
+        cudaGraphExec_t exec[basalt::kernels::kVerifySegMaxT + 1] = {}, exec_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, commit[2][kCommitBuckets] = {};
+        bool stale[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit[2][kCommitBuckets] = {};   // still pointed at an earlier session
+        std::vector<uint8_t> in_place[2];   // in_place_
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
     uint64_t bind_tick_ = 0;
@@ -742,7 +613,7 @@ private:
     // captured); a session bound without one and not given a new one takes the least recently bound slot's set, and each
     // graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
     SessionState* home_ss_ = nullptr;
-    bool stale_[9] = {}, stale_nr_[9] = {}, stale_commit_[2] = {};
+    bool stale_[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr_[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit_[2][kCommitBuckets] = {};
     /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 
@@ -878,7 +749,6 @@ private:
     // and lists its scored entries; CUDA0 screens the rest and writes the list into its columns.  The cards meet in
     // host memory (the link, the input and the list blocks), the peer's part queued behind its persistent window.
     bool hs_two_ = false;
-    uint32_t hs_seq_ = 0;             // the last window number written to the link
     int* hs_k_ = nullptr;             // peer: the list length fetched with the input
     void* hs_scr_ = nullptr;          // peer: its two-stage scratch
     void* hs_link_ = nullptr;         // pinned, both cards: the window number and each card's words
@@ -923,14 +793,25 @@ private:
     float* ple_win_ = nullptr;   // 2 * T * hc_dim
     float *ple_key_ = nullptr, *ple_val_ = nullptr;   // the PLE key / value projections: T * HC * N, T * N
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
+    struct PleAsync;
+    PleAsync* ple_async_ = nullptr;
+    void ple_async_start(basalt::kernels::PleTable* table, const uint32_t* rows, size_t T);
+    bool ple_async_join(std::string& err);
+    void ple_async_stop();
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    // 2-GPU Tensor Parallelism state
+    Verifier* tp_peer_ = nullptr;
+    const basalt::kernels::TpSync* tp_sync_ = nullptr;
+    int tp_rank_ = -1;
+    const void* tp_head_w_ = nullptr;
+    float* tp_head_logits_ = nullptr;
+    float* tp_peer_logits_ = nullptr;
+    int tp_peer_ld_ = 0;
+    const float* tp_r1_rows_ = nullptr;
+    int tp_r0_ = 0, tp_r1_ = 0;
 };
 
-static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(32, 256) == 32);
-static_assert(Verifier::batch_graph_bucket(33, 256) == 40 && Verifier::batch_graph_bucket(64, 256) == 64);
-static_assert(Verifier::batch_graph_bucket(65, 256) == 80 && Verifier::batch_graph_bucket(255, 256) == 256);
-static_assert(Verifier::batch_graph_bucket(65, 70) == 70 && Verifier::batch_graph_count(16) == 16);
-static_assert(Verifier::batch_graph_count(64) == 36 && Verifier::batch_graph_count(128) == 40 && Verifier::batch_graph_count(256) == 48);
+#include "verify_inline.hpp"
 
 /// Registers the table's copy of `name` on the current device, keyed by the bf16 matrix `w` or, with w == nullptr, by
 /// the copy itself (the key is returned); its bytes are copied from the table in `reads`' pass.  nullptr: no such

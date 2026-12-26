@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <thread>
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
@@ -23,11 +24,32 @@
 #include <unordered_set>
 #else
 #include <fcntl.h>    // O_RDONLY, posix_fadvise
+#include <sys/file.h>  // ::flock
 #include <sys/stat.h>  // ::stat
 #include <unistd.h>   // ::open, ::close, ::pread, ::access, ::chdir, ::readlink, fileno
 #endif
 
 namespace basalt::platform {
+
+namespace {
+thread_local int g_lock_err = 0;        // the reason of this thread's last failed lock attempt
+thread_local int64_t g_lock_waited_ms = 0;  // how long this thread's last lock_file_within waited
+}  // namespace
+
+int lock_errno() { return g_lock_err; }
+int64_t lock_waited_ms() { return g_lock_waited_ms; }
+
+namespace {
+// Whether a failed lock attempt means another holder has the lock, as against a permanent failure (the file
+// cannot be opened) that no wait will cure: only contention is retried.
+#if defined(_WIN32)
+bool lock_contended(int err) { return err == ERROR_LOCK_VIOLATION; }
+#else
+bool lock_contended(int err) { return err == EWOULDBLOCK || err == EAGAIN; }
+#endif
+}  // namespace
+
+bool lock_failed_on_contention() { return lock_contended(g_lock_err); }
 
 #if defined(_WIN32)
 // --------------------------------------------------------------------------------------------- Windows
@@ -221,13 +243,13 @@ int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
 }
 
 bool file_size(const std::string& path, uint64_t& out) {
-    WIN32_FILE_ATTRIBUTE_DATA d{};
-    if (!GetFileAttributesExW(to_wide_path(path).c_str(), GetFileExInfoStandard, &d)) return false;
-    if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;   // stat's S_ISREG, in the form Windows gives
-    ULARGE_INTEGER sz;
-    sz.HighPart = d.nFileSizeHigh;
-    sz.LowPart = d.nFileSizeLow;
-    out = sz.QuadPart;
+    // Both calls follow a symbolic link, as the opens do; file attributes describe the link itself.
+    const std::filesystem::path p(to_wide_path(path));
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec)) return false;   // file_size alone also answers for a directory
+    const uint64_t bytes = std::filesystem::file_size(p, ec);
+    if (ec) return false;
+    out = bytes;
     return true;
 }
 
@@ -300,6 +322,65 @@ namespace {
 std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem::path(to_wide_path(utf8)); }
 std::string fs_name(const std::filesystem::path& p) { return to_utf8(p.filename().wstring().c_str()); }
 }  // namespace
+
+namespace {
+bool lock_file_with(const std::string& path, FileLock& out, DWORD flags) {
+    const HANDLE h = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { g_lock_err = (int) GetLastError(); return false; }
+    OVERLAPPED ov{};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | flags, 0, MAXDWORD, MAXDWORD, &ov)) {
+        g_lock_err = (int) GetLastError();
+        CloseHandle(h);
+        return false;
+    }
+    out.handle = (intptr_t) h;
+    return true;
+}
+}  // namespace
+
+bool lock_file(const std::string& path, FileLock& out) {
+    return lock_file_with(path, out, 0);
+}
+
+bool try_lock_file(const std::string& path, FileLock& out) {
+    return lock_file_with(path, out, LOCKFILE_FAIL_IMMEDIATELY);
+}
+
+bool lock_file_within(const std::string& path, int64_t wait_ms, FileLock& out,
+                      const std::function<void()>& progress) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto finish = [&](bool ok) {
+        g_lock_waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - start).count();
+        return ok;
+    };
+    if (try_lock_file(path, out)) return finish(true);
+    if (!lock_contended(g_lock_err)) return finish(false);  // permanent: no wait will open it
+    const auto until = start + std::chrono::milliseconds(wait_ms);
+    int64_t poll_ms = 20;
+    while (std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+        if (progress) progress();
+        if (try_lock_file(path, out)) return finish(true);
+        if (!lock_contended(g_lock_err)) return finish(false);
+        // jitter the next poll (15-25 ms, from the elapsed time): holders that let go on a timer do not
+        // find every waiter arriving together
+        poll_ms = 15 + std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start).count() % 11;
+    }
+    return finish(false);
+}
+
+void unlock_file(FileLock& lock) {
+    if (lock.handle == -1) return;
+    const HANDLE h = (HANDLE) lock.handle;
+    OVERLAPPED ov{};
+    UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+    CloseHandle(h);
+    lock.handle = -1;
+}
 
 bool make_dirs(const std::string& path) {
     // the new directories take the parent's inherited access list
@@ -432,6 +513,64 @@ namespace {
 std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem::path(utf8); }
 std::string fs_name(const std::filesystem::path& p) { return p.filename().string(); }
 }  // namespace
+
+namespace {
+bool lock_file_with(const std::string& path, FileLock& out, int flags) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) { g_lock_err = errno; return false; }
+    // flock locks the open file description: a second open in the same process waits like another process does
+    int r;
+    do r = ::flock(fd, LOCK_EX | flags);
+    while (r != 0 && errno == EINTR);
+    if (r != 0) {
+        g_lock_err = errno;
+        ::close(fd);
+        return false;
+    }
+    out.handle = fd;
+    return true;
+}
+}  // namespace
+
+bool lock_file(const std::string& path, FileLock& out) {
+    return lock_file_with(path, out, 0);
+}
+
+bool try_lock_file(const std::string& path, FileLock& out) {
+    return lock_file_with(path, out, LOCK_NB);
+}
+
+bool lock_file_within(const std::string& path, int64_t wait_ms, FileLock& out,
+                      const std::function<void()>& progress) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto finish = [&](bool ok) {
+        g_lock_waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - start).count();
+        return ok;
+    };
+    if (try_lock_file(path, out)) return finish(true);
+    if (!lock_contended(g_lock_err)) return finish(false);  // permanent: no wait will open it
+    const auto until = start + std::chrono::milliseconds(wait_ms);
+    int64_t poll_ms = 20;
+    while (std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+        if (progress) progress();
+        if (try_lock_file(path, out)) return finish(true);
+        if (!lock_contended(g_lock_err)) return finish(false);
+        // jitter the next poll (15-25 ms, from the elapsed time): holders that let go on a timer do not
+        // find every waiter arriving together
+        poll_ms = 15 + std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start).count() % 11;
+    }
+    return finish(false);
+}
+
+void unlock_file(FileLock& lock) {
+    if (lock.handle == -1) return;
+    const int fd = (int) lock.handle;
+    ::close(fd);
+    lock.handle = -1;
+}
 
 bool make_dirs(const std::string& path) {
     // each missing directory is made owner-only; existing ones keep their mode

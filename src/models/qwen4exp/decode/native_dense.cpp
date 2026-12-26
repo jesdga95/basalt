@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/start_refusal.hpp"
 #include <cstdlib>
 #include "basalt/core/weights.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -150,7 +151,7 @@ uint64_t NativeDense::slab_bytes(uint64_t plan_total) { return plan_total + kSla
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key, int64_t layer_lo, int64_t layer_hi, void* slab_at, uint64_t slab_cap,
-                       LoadPlan* into) {
+                       LoadPlan* into, LoadRole role) {
     auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
         if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
@@ -222,23 +223,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // an ignored tensor must not overlap the native matrix that follows it.
             const uint64_t payload = gguf.file_size() - gguf.data_start();
             for (const auto& tensor : gguf.tensors()) {
-                int block_elements = 0, block_bytes = 0;
-                uint64_t elements = 1;
-                if (tensor.shape.empty() || !basalt::block_geometry(tensor.type, block_elements, block_bytes) ||
-                    tensor.shape[0] % (uint64_t) block_elements != 0) {
-                    err = "native dense: invalid block geometry " + tensor.name; return false;
+                const uint64_t bytes = basalt::tensor_payload_bytes(tensor);
+                if (bytes == 0) {
+                    err = "native dense: invalid shape or block geometry " + tensor.name; return false;
                 }
-                for (uint64_t dimension : tensor.shape) {
-                    if (!dimension || elements > (std::numeric_limits<uint64_t>::max)() / dimension) {
-                        err = "native dense: invalid tensor extent " + tensor.name; return false;
-                    }
-                    elements *= dimension;
-                }
-                const uint64_t blocks = elements / (uint64_t) block_elements;
-                if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) block_bytes) {
-                    err = "native dense: tensor byte count overflow " + tensor.name; return false;
-                }
-                const uint64_t bytes = blocks * (uint64_t) block_bytes;
                 if (tensor.offset > payload || bytes > payload - tensor.offset) {
                     err = "native dense: truncated payload " + tensor.name; return false;
                 }
@@ -265,7 +253,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!ref.quantized() || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
-                    err = "native dense: incompatible matrix " + tensor.name; return false;
+                    err = "native dense: incompatible matrix " + tensor.name;
+                    // A retry cannot change the pack. An optional prompt split can still fall back.
+                    if (role == LoadRole::Required) err = refuse_settings(err);
+                    return false;
                 }
                 const auto bytes = basalt::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);

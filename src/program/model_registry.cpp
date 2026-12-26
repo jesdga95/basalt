@@ -65,10 +65,22 @@ std::string ud_tag(const core::Json& meta) {
     return tag;
 }
 
+// The label of a mix the converter chose by layer: the main expert type the meta records, then the other stored types
+// (Q6_K-Q5_K). Empty when the meta records none of the pack's types.
+std::string recorded_mix(const core::Json& meta, const std::map<std::string, uint64_t>& bytes) {
+    const core::Json* from = meta.get("quantized_from");
+    const core::Json* chosen = from != nullptr ? from->get("expert_variant") : nullptr;
+    if (chosen == nullptr || !chosen->is_string() || bytes.count(chosen->s) == 0) return {};
+    std::string label = chosen->s;
+    for (const auto& [type, n] : bytes)
+        if (type != chosen->s) label += "-" + type;
+    return label;
+}
+
 // The routed experts' format, from experts.layout ("layer gate_up_type down_type offset bytes" per line). A plain pack
 // stores its experts in one type and that type names it. A UD pack quantizes its blocks by difficulty, so several
-// types share the experts and no one type names the pack: its quant is the UD tag in its name, and a mix whose name
-// carries no tag falls back to the majority type, or stays unnamed when no type holds the majority.
+// types share the experts and no one type names the pack: its quant is the UD tag in its name. Any other mix takes the
+// label its meta records, else the majority type, and stays unnamed when no type holds the majority.
 std::string experts_quant(const std::string& layout, const core::Json& meta) {
     std::map<std::string, uint64_t> bytes;
     std::istringstream in(layout);
@@ -89,6 +101,8 @@ std::string experts_quant(const std::string& layout, const core::Json& meta) {
     if (bytes.size() > 1) {
         const std::string tag = ud_tag(meta);
         if (!tag.empty()) return tag;
+        const std::string mix = recorded_mix(meta, bytes);
+        if (!mix.empty()) return mix;
     }
     uint64_t total = 0, most = 0;
     for (const auto& [type, n] : bytes) total += n, most = std::max(most, n);
@@ -136,6 +150,10 @@ PackIdentity identify_pack_meta(const core::Json& meta, const std::string& exper
         if (!shape_matches(e.layers, *kv, p + "block_count") || !shape_matches(e.width, *kv, p + "embedding_length") ||
             !shape_matches(e.experts, *kv, p + "expert_count"))
             continue;
+        if (e.config_key) {
+            const core::Json* config = meta.get("hf_config");
+            if (!config || kv_int(*config, e.config_key) != e.config_value) continue;
+        }
         id.known = true;
         id.model = e.model;
         id.community_kv = e.community_kv;

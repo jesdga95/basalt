@@ -253,6 +253,32 @@ class KoboldGenerate(RawApi):
         self.assertAlmostEqual(sampling["dynatemp_min"], 0.7 - 0.3)
         self.assertAlmostEqual(sampling["dynatemp_max"], 0.7 + 0.3)
 
+    def test_dynatemp_range_keeps_zero_temperature_and_rejects_bad_temperature(self):
+        status, _ = self.kobold(temperature=0, dynatemp_range=0.2)
+        self.assertEqual(status, 200)
+        sampling = self.asked()[1]
+        self.assertAlmostEqual(sampling["dynatemp_min"], 0.0)
+        self.assertAlmostEqual(sampling["dynatemp_max"], 0.2)
+        for bad_temp in ("hot", {}, [1], True):
+            with self.subTest(temperature=bad_temp):
+                status, _ = self.post("/api/v1/generate", {"prompt": "x", "temperature": bad_temp,
+                                                           "dynatemp_range": 0.2})
+                self.assertEqual(status, 400)
+        status, _ = self.post("/api/v1/generate", {"prompt": "x", "rep_pen": 1.1, "rep_pen_range": False})
+        self.assertEqual(status, 400)
+
+    def test_bad_max_length_or_stop_sequence_is_a_400_streamed_or_not(self):
+        bad = ({"max_length": {}}, {"max_length": [1]}, {"max_length": True}, {"max_length": 1.5},
+               {"max_length": "3"}, {"max_length": -5}, {"stop_sequence": ["a", 1]},
+               {"stop_sequence": ["a", "b", "c", "d", "e"]})
+        for body in bad:
+            for path in ("/api/v1/generate", "/api/extra/generate/stream"):
+                with self.subTest(path=path, body=body):
+                    del self.engine.reply.requests[:]
+                    status, _ = self.post(path, {"prompt": "x", **body})
+                    self.assertEqual(status, 400)
+                    self.assertEqual(self.engine.reply.requests, [])
+
     def test_sampler_order_as_koboldcpp_enums_or_as_names(self):
         for field in ("sampler_order", "samplers_order"):
             for order in (KCPP_DEFAULT_ORDER, NAMES_DEFAULT_ORDER):
@@ -382,6 +408,42 @@ class RequestGrammar(RawApi):
         self.assertEqual(status, 400)
         self.assertIn("both tools and a grammar", text)
 
+    def test_tools_with_response_format_and_a_grammar_are_refused(self):
+        tools = [{"type": "function", "function": {"name": "look", "description": "d",
+                                                     "parameters": {"type": "object", "properties": {}}}}]
+        for field in ({"grammar": self.GBNF}, {"grammar_schema": self.SCHEMA}):
+            with self.subTest(field=list(field)[0]):
+                status, text = self.post("/v1/chat/completions", {
+                    **self.CHAT, "tools": tools, "response_format": {"type": "json_object"}, **field})
+                self.assertEqual(status, 400, text)
+                self.assertIn("both tools and a grammar", text)
+
+    def test_tools_and_a_grammar_are_refused_with_no_grammar(self):
+        openai_tools = [{"type": "function", "function": {"name": "look", "description": "d",
+                                                          "parameters": {"type": "object", "properties": {}}}}]
+        responses_tools = [{"type": "function", "name": "look", "description": "d",
+                            "parameters": {"type": "object", "properties": {}}}]
+        anthropic_tools = [{"name": "look", "description": "d",
+                            "input_schema": {"type": "object", "properties": {}}}]
+        cases = (
+            ("/v1/chat/completions", {**self.CHAT, "tools": openai_tools}),
+            ("/v1/responses", {"input": "Hi", "max_output_tokens": 8, "tools": responses_tools}),
+            ("/v1/messages", {**self.CHAT, "tools": anthropic_tools}),
+        )
+        self.svc.grammar = False
+        for path, body in cases:
+            with self.subTest(endpoint=path):
+                status, text = self.post(path, {**body, "grammar": self.GBNF})
+                self.assertEqual(status, 400, text)
+                self.assertIn("both tools and a grammar", text)
+
+    def test_tool_choice_none_allows_an_explicit_grammar(self):
+        tools = [{"type": "function", "function": {"name": "look", "description": "d",
+                                                     "parameters": {"type": "object", "properties": {}}}}]
+        status, grammar, text = self.engine_grammar("/v1/chat/completions", {
+            **self.CHAT, "tools": tools, "tool_choice": "none", "grammar": self.GBNF})
+        self.assertEqual((status, grammar["kind"]), (200, "gbnf"), text)
+
     def test_without_tools_the_grammar_of_a_chat_request_needs_no_response_format(self):
         status, grammar, _ = self.engine_grammar("/v1/chat/completions", {**self.CHAT})
         self.assertEqual((status, grammar), (200, None))
@@ -412,6 +474,102 @@ class RequestGrammarNoEngineGrammar(RawApi):
                 status, text = self.post(path, {**body, "grammar": self.GBNF})
                 self.assertEqual(status, 400)
                 self.assertIn("--gbnf-grammar on", text)
+
+
+class RawStreamPriming(RawApi):
+    """Streaming raw routes prime PromptText before sending SSE headers and cancel/close on socket write errors."""
+
+    def _post_with_headers(self, path, body):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.status, r.headers.get("Content-Type", ""), r.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.headers.get("Content-Type", ""), e.read().decode("utf-8")
+
+    def test_streaming_raw_routes_return_400_json_on_context_overflow_and_kv_room(self):
+        from serve.engine.errors import KvRoomRefused
+        from serve.prompt import PromptText
+
+        def overflow_gen(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            self.assertIsInstance(ids, PromptText)
+            ids.settle(self.engine.max_context, int(max_new), self.engine.max_context)
+            yield None
+
+        def kv_refused_gen(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            self.assertIsInstance(ids, PromptText)
+            raise KvRoomRefused("kv room refused for prompt")
+            yield None  # pragma: no cover
+
+        endpoints = (
+            ("/v1/completions", {"prompt": "hello", "max_tokens": 10, "stream": True}),
+            ("/api/extra/generate/stream", {"prompt": "hello", "max_length": 10}),
+        )
+        for label, gen_fn in (("overflow", overflow_gen), ("kv_room", kv_refused_gen)):
+            self.engine.reply.generate = gen_fn
+            for path, body in endpoints:
+                with self.subTest(case=label, path=path):
+                    status, ctype, text = self._post_with_headers(path, body)
+                    self.assertEqual(status, 400, text)
+                    self.assertIn("application/json", ctype)
+                    payload = json.loads(text)
+                    self.assertIn("error", payload)
+
+    def test_streaming_raw_routes_cancel_and_close_on_broken_pipe(self):
+        import io
+        import threading
+        from unittest import mock
+        from serve.prompt import PromptText
+
+        class _BrokenWriter(io.BytesIO):
+            def write(self, b):
+                if b.startswith(b"data: "):
+                    raise BrokenPipeError("client gone")
+                return super().write(b)
+
+        endpoints = (
+            ("/v1/completions", {"prompt": "hello", "max_tokens": 10, "stream": True}, "_completions"),
+            ("/api/extra/generate/stream", {"prompt": "hello", "max_length": 10}, "_kobold_generate"),
+        )
+        for path, body, method_name in endpoints:
+            with self.subTest(path=path):
+                closed = threading.Event()
+                seen_cancel = []
+
+                def slow_gen(ids, max_new, sampling, cancel, embeddings=None, session=None):
+                    if isinstance(ids, PromptText):
+                        ids.n = len(ids.ids())
+                    yield None
+                    try:
+                        for tid in self.tok.encode("abcdef"):
+                            yield tid
+                    finally:
+                        seen_cancel.append(cancel.is_set())
+                        closed.set()
+
+                self.engine.reply.generate = slow_gen
+                h = object.__new__(self.httpd.RequestHandlerClass)
+                h.svc = self.svc
+                h.path = path
+                h.headers = {}
+                h.request_version = "HTTP/1.1"
+                h.client_address = ("127.0.0.1", 0)
+                h.wfile = _BrokenWriter()
+                h.send_response = mock.Mock()
+                h.send_header = mock.Mock()
+                h.end_headers = mock.Mock()
+                h.live = None
+                h._open_live = lambda rid, req: setattr(h, "live", mock.Mock(id=rid, state=""))
+                h._take_turn = lambda *a, **k: None
+                h._client_cancel = threading.Event
+                h._session_id = lambda req: None
+                h._pin_session = lambda: False
+
+                getattr(h, method_name)(body)
+                self.assertTrue(closed.is_set(), "generator was not closed on BrokenPipeError")
+                self.assertEqual(seen_cancel, [True])
 
 
 if __name__ == "__main__":

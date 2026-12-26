@@ -1,0 +1,38 @@
+{
+  "submitter": "deane",
+  "date": "2026-12-19",
+  "commit": "e013a79b3a",
+  "engine_version": "0.9.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 53.2,
+      "sm_mhz": 2835,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 59,
+  "cpu": "AMD Ryzen 9 9950X, 16 cores",
+  "ram_gbps": 62.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 17854.4,
+  "prefill_64k_tps": 19826.5,
+  "decode_tps": 648.5,
+  "decode_conv_tps": 392.9,
+  "decode_struct_tps": 850.4,
+  "decode_prose_tps": 324.6,
+  "accept_conv_pct": 59.3,
+  "accept_struct_pct": 92.5,
+  "accept_prose_pct": 50.4,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

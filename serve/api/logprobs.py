@@ -77,7 +77,9 @@ _BETWEEN_TOKENS = frozenset((
     "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
     "<|content_tool_error|>", "<|content_invoke_tool_text|>",
     "<|end_message|>", "<|content_model_end_sampling|>",
+    "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
 ))
+_FRAMING_STATES = frozenset(("between", "header"))
 
 
 class Channels:
@@ -89,7 +91,7 @@ class Channels:
     def __init__(self, thinking: bool):
         self.thinking, self.pending, self.frame, self.calls, self.answered, self.last = thinking, [], [], 0, False, None
 
-    def _drop_tag(self, entry: dict | None) -> None:
+    def _drop_tag(self, entry: dict | None, *, keep_text: bool = False) -> None:
         """Drop held pieces of a split closing tag from pending; keep any earlier real text (e.g. whitespace)."""
         if entry is not None and entry["token"].startswith("<"):
             return
@@ -97,25 +99,55 @@ class Channels:
             if "<" in self.pending[i]["token"]:
                 del self.pending[i:]
                 return
-        self.pending.clear()
+        if not keep_text:
+            self.pending.clear()
 
-    def token(self, entry: dict | None, state0: str, state1: str, evs) -> list[tuple]:
+    def drop_tail(self, tail_chars: int) -> list[dict]:
+        """Pop and return trailing pending entries covering `tail_chars` characters (held back by ToolMarkupHold)."""
+        if tail_chars <= 0 or not self.pending:
+            return []
+        acc, cut_at = 0, len(self.pending)
+        while cut_at > 0 and acc < tail_chars:
+            cut_at -= 1
+            entry = self.pending[cut_at]
+            # A split UTF-8 character counts once, at its leading byte, even if each token shows a replacement.
+            if "\ufffd" in entry["token"]:
+                acc += sum(b & 0xc0 != 0x80 for b in entry["bytes"])
+            else:
+                acc += len(entry["token"])
+        tail = self.pending[cut_at:]
+        del self.pending[cut_at:]
+        return tail
+
+    def token(self, entry: dict | None, state0: str, state1: str, evs, held_chars: int = 0) -> list[tuple]:
         """A token fed to the parser (`entry` None: one the server wrote itself), the parser's state before and after
         it and its events: the entries whose channel is now known, as (channel, entry, call index or None)."""
         shows = [ev for ev in evs if ev.text or ev.kind in ("tool_start", "tool_call")]
         if state0 == "reasoning" and state1 != "reasoning":
-            entry = None                                 # the thinking's close: in neither text
             if not any(ev.kind == "reasoning" and ev.text for ev in evs):
-                self.pending.clear()                     # (held pieces of the tag)
-        elif state0 != "between" and state1 == "between":
+                self.pending.clear()
+            elif entry is not None:
+                # A token can end one tag and start another. Ignore any '<' after the first '>'
+                # when deciding whether the closing tag began in an earlier token.
+                prefix, end, _ = entry["token"].partition(">")
+                if end and "<" not in prefix:
+                    self._drop_tag(entry, keep_text=True)
+            entry = None                                 # the thinking's close: in neither text
+        elif state0 not in _FRAMING_STATES and state1 in _FRAMING_STATES:
             if state0 in ("content", "literal_call") and not any(ev.kind == "content" and ev.text for ev in evs):
                 self._drop_tag(entry)
+            elif state0 == "call" and entry is not None:
+                self._drop_tag(entry)
             entry = None                                 # a block's close (or an unclosed block's next header)
-        elif state0 == "between":
-            if state1 != "between":
-                self.frame.clear()                       # header/opener tokens before the block's body
-                if not shows and state1 in ("reasoning", "content"):
-                    entry = None                         # block opener tag (<|content_thinking|>, <|content_text|>, ...)
+        elif state0 in _FRAMING_STATES:
+            if state1 not in _FRAMING_STATES:
+                if shows and self.frame:
+                    self.pending.extend(self.frame)      # malformed/overlong header fell back to body text
+                    self.frame.clear()
+                else:
+                    self.frame.clear()                   # header/opener tokens before the block's body
+                    if not shows and (state1 in ("reasoning", "content") or state0 == "header"):
+                        entry = None                     # block/message opener tag (<|content_thinking|>, <|content_text|>, <|message|>)
             elif not shows:
                 if entry is not None and entry["token"] not in _BETWEEN_TOKENS:
                     self.frame.append(entry)
@@ -123,18 +155,22 @@ class Channels:
             elif self.frame:
                 self.pending.extend(self.frame)
                 self.frame.clear()
-        if entry is not None and (state0 == "between" or state1 == "between") and entry["token"] in _BETWEEN_TOKENS:
+        if entry is not None and (state0 in _FRAMING_STATES or state1 in _FRAMING_STATES) and entry["token"] in _BETWEEN_TOKENS:
             entry = None
         if entry is not None:
             self.pending.append(entry)
         if not shows:
             return []
+        held = self.drop_tail(held_chars) if held_chars else []
         out = self._flush(shows[0].kind)
+        self.pending = held
         self.calls += sum(ev.kind == "tool_call" for ev in evs)
         return out
 
-    def finish(self, evs) -> list[tuple]:
-        """The parser's last events: the entries still waiting go with them, else with the last call or the answer."""
+    def finish(self, evs, *, dropped_call: bool = False) -> list[tuple]:
+        """The parser's last events: the entries still waiting go with them, else with the last call or the answer.
+        `dropped_call`: the parser ended inside a tool call and dropped it rather than reporting a call or text, so
+        its buffered tokens do not belong to `content` or to an earlier completed call."""
         shows = [ev for ev in evs if ev.text or ev.kind in ("tool_start", "tool_call")]
         if shows:
             if self.frame:
@@ -142,6 +178,9 @@ class Channels:
                 self.frame.clear()
             return self._flush(shows[0].kind)
         self.frame.clear()
+        if dropped_call and self.last != ("tool", self.calls):
+            self.pending.clear()
+            return []
         if self.pending and self.last is not None and self.last[0] == "tool":
             return self._flush("tool_call", self.last[1])  # a call's closing markup after its event
         return self._flush("content") if self.pending else []

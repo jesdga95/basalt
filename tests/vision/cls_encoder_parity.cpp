@@ -1,6 +1,6 @@
 // tests/vision/cls_encoder_parity.cpp - the class-token tower on the shared encoder, on random weights (no model file).
 //
-//   cls_encoder_parity
+//   cls_encoder_parity [--pair]   (--pair also tests concurrent uploads on two compatible devices)
 //
 // Writes a projector GGUF of the class-token layout (two layers at the real widths, a 32 x 32 position table, llama.cpp's
 // tensor names and types: the patch embedding as an F32 convolution, BF16 products, no merge biases) and checks: the
@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <map>
 #include <random>
 #include <string>
@@ -22,7 +23,9 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "vision_kernels.cuh"
@@ -356,6 +359,180 @@ void check_encoder(const basalt::core::FileRange& fr, int w, int h) {
     verdict("merge + projection against double" + tag, worst, 2e-2);
 }
 
+// The pinned fallback: with the driver's page-locked memory refused, staging falls back to pageable host memory and the
+// tower's output is the pinned run's.
+void check_pinned_fallback(const basalt::core::FileRange& fr, bool pair) {
+    const int w = 57, h = 23;
+    Mmproj mp;
+    std::string err;
+    if (!mp.open(fr, err, "class_token_test")) { std::printf("open: %s\n", err.c_str()); g_fail++; return; }
+    const int cols = (w + 2 * P - 1) / (2 * P), rows = (h + 2 * P - 1) / (2 * P), m = cols * rows;
+    CudaEncoder enc;
+    if (!enc.stage(mp, true, err) || !enc.create(err)) {
+        std::printf("stage or create: %s\n", err.c_str());
+        g_fail++;
+        return;
+    }
+    void* arena = nullptr;
+    const size_t bytes = enc.arena_bytes(m);
+    if (cudaMalloc(&arena, bytes) != cudaSuccess) { std::printf("arena: out of device memory\n"); g_fail++; return; }
+    if (!enc.attach(arena, bytes, m, err)) {
+        std::printf("attach: %s\n", err.c_str());
+        g_fail++;
+        cudaFree(arena);
+        return;
+    }
+    const Image img = random_picture(w, h);
+    std::vector<float> ref;
+    if (!enc.encode_padded(img, ref, {})) {
+        std::printf("encode: %s\n", enc.last_error().c_str());
+        g_fail++;
+        cudaFree(arena);
+        return;
+    }
+    const std::string tag = " " + std::to_string(w) + "x" + std::to_string(h);
+    const bool pinned = enc.weights_pinned();
+    if (pinned) verdict("image encoder weights" + tag + " (page-locked)", 1.0, 1.0, /*less=*/false);
+    else std::printf("%-58s ok (the driver refuses page-locked memory)\n", ("image encoder weights" + tag).c_str());
+    // The borrower survives its pageable source's destruction and keeps the old immutable image when that source restages.
+    CudaEncoder shared;
+    void* shared_arena = nullptr;
+    std::vector<float> shared_rows;
+    bool shared_ready = false;
+    {
+        CudaEncoder stage_owner;
+        if (!stage_owner.stage(mp, false, err) || !shared.share_stage(stage_owner, err) ||
+            !shared.shares_stage_with(stage_owner) || shared.weights_pinned() || shared.device_created()) {
+            std::printf("share stage: %s\n", err.c_str());
+            g_fail++;
+        } else if (!stage_owner.stage(mp, false, err) || shared.shares_stage_with(stage_owner)) {
+            std::printf("restage owner: %s\n", err.c_str());
+            g_fail++;
+        } else {
+            shared_ready = true;
+        }
+    }
+    if (!shared_ready) {
+        std::printf("share stage: %s\n", err.c_str());
+    } else if (!shared.create(err)) {
+        std::printf("create (shared): %s\n", err.c_str());
+        g_fail++;
+    } else if (!shared.device_created()) {
+        std::printf("%-58s FAIL\n", ("shared encoder device objects" + tag).c_str());
+        g_fail++;
+    } else if (cudaMalloc(&shared_arena, shared.arena_bytes(m)) != cudaSuccess) {
+        std::printf("arena (shared): out of device memory\n");
+        g_fail++;
+    } else if (!shared.attach(shared_arena, shared.arena_bytes(m), m, err) || !shared.encode_padded(img, shared_rows, {})) {
+        std::printf("encode (shared): %s %s\n", err.c_str(), shared.last_error().c_str());
+        g_fail++;
+    } else if (shared_rows.size() != ref.size()) {
+        std::printf("%-58s FAIL\n", ("rows (shared stage)" + tag).c_str());
+        g_fail++;
+    } else {
+        verdict("output, shared stage against owner" + tag, rel_l2(shared_rows.data(), ref.data(), ref.size()), 1e-6);
+    }
+    shared.detach();
+    if (shared_arena) cudaFree(shared_arena);
+    // a second encoder whose pinning the driver refuses
+    CudaEncoder enc2;
+    enc2.set_fail_pinned_weights(true);
+    void* arena2 = nullptr;
+    std::vector<float> got;
+    if (!enc2.stage(mp, true, err)) {
+        std::printf("stage (fallback): %s\n", err.c_str());
+        g_fail++;
+    } else if (enc2.weights_pinned()) {
+        std::printf("%-58s FAIL\n", ("weights pageable despite the refused pin" + tag).c_str());
+        g_fail++;
+    } else if (!enc2.create(err)) {
+        std::printf("create (fallback): %s\n", err.c_str());
+        g_fail++;
+    } else if (cudaMalloc(&arena2, enc2.arena_bytes(m)) != cudaSuccess) {
+        std::printf("arena (fallback): out of device memory\n");
+        g_fail++;
+    } else if (!enc2.attach(arena2, enc2.arena_bytes(m), m, err)) {
+        std::printf("attach (fallback): %s\n", err.c_str());
+        g_fail++;
+    } else if (!enc2.encode_padded(img, got, {})) {
+        std::printf("encode (fallback): %s\n", enc2.last_error().c_str());
+        g_fail++;
+    } else if (got.size() != ref.size()) {
+        std::printf("%-58s FAIL\n", ("rows (fallback)" + tag).c_str());
+        g_fail++;
+    } else {
+        verdict("output, pageable against the pinned run" + tag, rel_l2(got.data(), ref.data(), ref.size()), 1e-6);
+    }
+    enc2.detach();
+    if (arena2) cudaFree(arena2);
+    enc.detach();
+    cudaFree(arena);
+
+    if (pair) {
+        const int original_device = 0, peer_device = 1;
+        CudaEncoder upload[2];
+        void* upload_arena[2] = {};
+        std::vector<float> upload_rows[2];
+        std::string upload_err[2];
+        bool setup = true;
+        const int devices[2] = {original_device, peer_device};
+        for (int i = 0; i < 2; ++i) {
+            const basalt::core::OnDevice on(devices[i]);
+            setup = setup && on.ok() && upload[i].share_stage(enc, upload_err[i]) && upload[i].create(upload_err[i]) &&
+                    cudaMalloc(&upload_arena[i], upload[i].arena_bytes(m)) == cudaSuccess;
+        }
+        if (!setup) {
+            std::printf("concurrent shared setup: %s %s\n", upload_err[0].c_str(), upload_err[1].c_str());
+            g_fail++;
+        } else {
+            std::promise<bool> start_promise;
+            const std::shared_future<bool> start = start_promise.get_future().share();
+            auto run = [&](int i) {
+                if (!start.get()) return false;
+                const basalt::core::OnDevice on(devices[i]);
+                if (!on.ok()) return false;
+                return upload[i].attach(upload_arena[i], upload[i].arena_bytes(m), m, upload_err[i]) &&
+                       upload[i].encode_padded(img, upload_rows[i], {});
+            };
+            std::future<bool> a, b;
+            bool launched = true;
+            try {
+                a = std::async(std::launch::async, run, 0);
+                b = std::async(std::launch::async, run, 1);
+            } catch (...) {
+                launched = false;
+            }
+            start_promise.set_value(launched);
+            const auto join = [](std::future<bool>& f) {
+                if (!f.valid()) return false;
+                try { return f.get(); } catch (...) { return false; }
+            };
+            const bool ok_a = join(a);
+            const bool ok_b = join(b);
+            const bool ok = launched && ok_a && ok_b;
+            if (!launched) {
+                std::printf("concurrent shared encode: worker launch failed\n");
+                g_fail++;
+            } else if (!ok || upload_rows[0].size() != ref.size() || upload_rows[1].size() != ref.size()) {
+                std::printf("concurrent shared encode: %s %s\n", upload_err[0].c_str(), upload_err[1].c_str());
+                g_fail++;
+            } else {
+                verdict("shared concurrent CUDA0/device output A" + tag,
+                        rel_l2(upload_rows[0].data(), ref.data(), ref.size()), 1e-6);
+                verdict("shared concurrent CUDA0/device output B" + tag,
+                        rel_l2(upload_rows[1].data(), ref.data(), ref.size()), 1e-6);
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            const basalt::core::OnDevice on(devices[i]);
+            if (on.ok()) {
+                upload[i].detach();
+                if (upload_arena[i]) cudaFree(upload_arena[i]);
+            }
+        }
+    }
+}
+
 // us per call of fn over 10 calls after a warm-up
 template <class Fn>
 double time_us(Fn fn) {
@@ -420,7 +597,19 @@ void bench() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool pair = argc == 2 && std::strcmp(argv[1], "--pair") == 0;
+    if (argc != 1 && !pair) { std::printf("usage: cls_encoder_parity [--pair]\n"); return 2; }
+    if (pair) {
+        for (int device : {0, 1}) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, device) != cudaSuccess || !basalt::core::cuda_cc_is_ours(prop.major, prop.minor)) {
+                std::printf("SKIP: --pair requires two compatible CUDA devices\n");
+                return 77;
+            }
+        }
+        if (cudaSetDevice(0) != cudaSuccess) return 1;
+    }
     if (cudaFree(nullptr) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
     const std::string path = "cls_encoder_parity.gguf";
     write_gguf(path.c_str());
@@ -438,6 +627,7 @@ int main() {
     check_encoder(fr, 240, 160);     // 6 x 4 cells: patches fewer than the table's
     check_encoder(fr, 1281, 640);    // 33 x 16 cells, the grid wider than the table
     check_encoder(fr, 1840, 1840);   // 46 x 46 cells: the sequence past one chunk of product rows
+    check_pinned_fallback(fr, pair);
     std::remove(path.c_str());
     bench();
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");

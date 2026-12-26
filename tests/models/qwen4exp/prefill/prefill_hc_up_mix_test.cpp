@@ -8,10 +8,11 @@
 //   4. output hashes of both paths (FNV-1a over the three images);
 //   5. unless --no-bench: us per call, TFLOP/s of the product and GB/s of the bytes moved, against the two steps.
 //
-//     build/prefill_hc_up_mix_test [--no-bench]
+//     build/prefill_hc_up_mix_test [--no-bench] [--a3b]
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
 
@@ -26,10 +27,11 @@
 
 namespace P = basalt::prefill;
 namespace K = basalt::kernels;
+namespace Q = basalt::models::qwen4exp;
 
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+constexpr int HC = 4;
 
 uint16_t bf16(float x) {
     uint32_t u;
@@ -57,12 +59,14 @@ struct Out {
     float* mixed = nullptr;
     uint16_t *m16 = nullptr, *m16lo = nullptr, *mh = nullptr;
     void alloc(int64_t T) {
+        const int N = Q::active_shape().embd;
         cudaMalloc((void**) &mixed, (size_t) T * N * 4);
         cudaMalloc((void**) &m16, (size_t) T * N * 2);
         cudaMalloc((void**) &m16lo, (size_t) T * N * 2);
         cudaMalloc((void**) &mh, (size_t) T * N * 2);
     }
     void clear(int64_t T) {
+        const int N = Q::active_shape().embd;
         cudaMemset(mixed, 0xff, (size_t) T * N * 4);
         cudaMemset(m16, 0xff, (size_t) T * N * 2);
         cudaMemset(m16lo, 0xff, (size_t) T * N * 2);
@@ -71,6 +75,7 @@ struct Out {
 };
 // rows [t0, t0 + n) of a and b bitwise equal, b's rows starting at b_t0
 size_t diff_rows(const Out& a, int64_t a_t0, const Out& b, int64_t b_t0, int64_t n) {
+    const int N = Q::active_shape().embd;
     const size_t e = (size_t) n * N;
     std::vector<uint32_t> x(e), y(e);
     std::vector<uint16_t> u(e), v(e);
@@ -88,6 +93,7 @@ size_t diff_rows(const Out& a, int64_t a_t0, const Out& b, int64_t b_t0, int64_t
     return bad;
 }
 uint64_t hash_out(const Out& o, int64_t T) {
+    const int N = Q::active_shape().embd;
     std::vector<uint8_t> h((size_t) T * N * 4);
     uint64_t x = 1469598103934665603ull;
     cudaMemcpy(h.data(), o.mixed, (size_t) T * N * 4, cudaMemcpyDeviceToHost);
@@ -99,13 +105,9 @@ uint64_t hash_out(const Out& o, int64_t T) {
     return x;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    setvbuf(stdout, nullptr, _IONBF, 0);
-    const bool bench = !(argc > 1 && std::string(argv[1]) == "--no-bench");
-    int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
+template <class RT>
+int check_mix(bool bench) {
+    const int N = Q::active_shape().embd, D = N * HC, LR = Q::active_shape().lr;
     const int64_t TM = 27798;   // one chunk of a long prompt
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -114,19 +116,25 @@ int main(int argc, char** argv) {
     std::vector<uint16_t> lo((size_t) TM * LR), wu((size_t) D * LR);
     for (auto& x : lo) { const float v = 2.0f * nd(rng) / HC; x = bf16(v / (1.0f + std::exp(-v))); }
     for (auto& x : wu) x = bf16(0.05f * nd(rng) * std::exp2((float) (int) (rng() % 6) - 3.0f));
-    std::vector<float> R((size_t) TM * D), rs((size_t) TM * HC), wn(D);
-    for (auto& x : R) x = nd(rng) * 0.7f;
+    std::vector<RT> R((size_t) TM * D);
+    std::vector<float> rs((size_t) TM * HC), wn(D);
+    for (auto& x : R) {
+        const float v = nd(rng) * 0.7f;
+        if constexpr (sizeof(RT) == 2) x = bf16(v);
+        else x = v;
+    }
     for (auto& x : rs) x = 1.0f + 0.25f * std::fabs(nd(rng));
     for (auto& x : wn) x = 1.0f + 0.3f * nd(rng);
 
     uint16_t *dlo, *dwu;
-    float *dR, *drs, *dwn, *gated;
+    RT* dR;
+    float *drs, *dwn, *gated;
     cudaMalloc((void**) &dlo, lo.size() * 2); cudaMalloc((void**) &dwu, wu.size() * 2);
-    cudaMalloc((void**) &dR, R.size() * 4); cudaMalloc((void**) &drs, rs.size() * 4); cudaMalloc((void**) &dwn, D * 4);
+    cudaMalloc((void**) &dR, R.size() * sizeof(RT)); cudaMalloc((void**) &drs, rs.size() * 4); cudaMalloc((void**) &dwn, D * 4);
     cudaMalloc((void**) &gated, (size_t) TM * D * 4);
     cudaMemcpy(dlo, lo.data(), lo.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dwu, wu.data(), wu.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dR, R.data(), R.size() * sizeof(RT), cudaMemcpyHostToDevice);
     cudaMemcpy(drs, rs.data(), rs.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dwn, wn.data(), D * 4, cudaMemcpyHostToDevice);
     cudaStream_t st;
@@ -187,7 +195,8 @@ int main(int argc, char** argv) {
                     const size_t j = (size_t) c * N + d;
                     double g = 0;
                     for (int k = 0; k < LR; ++k) g += f32(lo[(size_t) t * LR + k]) * f32(wd[j * LR + k]);
-                    const double x = (double) R[(size_t) t * D + j] * rs[(size_t) t * HC + c] * wn[j];
+                    const RT r = R[(size_t) t * D + j];
+                    const double x = (sizeof(RT) == 2 ? f32((uint16_t) r) : (double) r) * rs[(size_t) t * HC + c] * wn[j];
                     m += x / (1.0 + std::exp(-g));
                 }
                 m /= HC;
@@ -254,12 +263,27 @@ int main(int argc, char** argv) {
         const double t2 = time_us([&] { two_steps((const uint16_t*) wq, 0, T, a); });
         const double tf = time_us([&] { fused((const uint16_t*) wq, 0, T, b, 0); });
         const double fl = 2.0 * T * D * LR;
-        const double by2 = (double) T * D * 4 * 3 + (double) T * N * (4 + 2 + 2 + 2);   // gate write + read, R, outputs
-        const double byf = (double) T * D * 4 + (double) T * N * (4 + 2 + 2 + 2);
+        const double by2 = (double) T * D * (2 * sizeof(float) + sizeof(RT)) + (double) T * N * (4 + 2 + 2 + 2);   // gate write + read, R, outputs
+        const double byf = (double) T * D * sizeof(RT) + (double) T * N * (4 + 2 + 2 + 2);
         std::printf("bench T=%lld: two steps %.1f us (%.1f TFLOP/s, %.0f GB/s); gr_up_mix %.1f us (%.1f TFLOP/s, %.0f GB/s), "
                     "x%.2f\n",
                     (long long) T, t2, fl / t2 / 1e6, by2 / t2 / 1e3, tf, fl / tf / 1e6, byf / tf / 1e3, t2 / tf);
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "PASSED\n", g_fail);
     return g_fail ? 1 : 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    bool bench = true, a3b = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--no-bench") bench = false;
+        if (std::string(argv[i]) == "--a3b") a3b = true;
+    }
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
+    if (a3b) Q::active_shape_index_ref() = Q::kA3bShape;
+    return a3b ? check_mix<uint16_t>(bench) : check_mix<float>(bench);
 }

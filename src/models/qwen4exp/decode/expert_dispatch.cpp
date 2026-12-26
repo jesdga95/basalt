@@ -3,7 +3,9 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/core/pinned.hpp"
@@ -116,6 +118,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
     } job_of_reset{d, ids, n};
+    const int expert_place = models::qwen4exp::adapter_place(d.layers, models::qwen4exp::Proj::ExpertDown);
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) std::max<int64_t>(n_tok, MAXT));
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
@@ -130,7 +133,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const auto c0 = std::chrono::steady_clock::now();
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+            if (ids[i] >= 0 && ids[i] < d.n_expert)
+                d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += d.usage_weight;
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
@@ -266,6 +270,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (kind[i] == 2) kind[i] = -1;
     if (peer_ok && !ext) {         // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
+        d.peer->adapt(d.row_adapter == nullptr ? PeerExperts::RowAdapters{}
+                                               : PeerExperts::RowAdapters{d.adapters->slots(expert_place, d.peer->device()), d.adapters->stride(), d.row_adapter});
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
             basalt::log::error("basalt", "%s (layer %lld)", perr.c_str(), (long long) d.layers);
             d.failed = true;
@@ -371,10 +377,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.multi_entries;
         }
     const auto c3 = std::chrono::steady_clock::now();
+    ExpertPool::AfterDown adapt;
+    if (d.row_adapter != nullptr)
+        adapt = [&](const ExpertJobMulti& job, int t, const float* h) {
+            const int64_t i = (job.out[t] - out) / H;   // the entry: its row and its expert
+            if (const adapter::Factors* f = d.adapters->host(expert_place, d.row_adapter[i / k]))
+                adapter::add_expert(*f, d.adapters->places().list[(size_t) expert_place], (int) ids[i], h, job.out[t]);
+        };
     // the pool takes at most kMaxSplitMulti jobs a batch
     for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)
         d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + j0,
-                                       std::min(ExpertPool::kMaxSplitMulti, njobs - j0), !d.prompt);
+                                       std::min(ExpertPool::kMaxSplitMulti, njobs - j0), !d.prompt, adapt ? &adapt : nullptr);
     if (peer_ok && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {

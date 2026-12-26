@@ -161,6 +161,20 @@ void ConversationStore::drop_read(const std::string& name, uint64_t entry_id, co
 
 bool ConversationStore::load(const Match& m, SavedConversation& out, std::string& error,
                              std::unique_ptr<ConversationKvRead>* kv_read) {
+    try {
+        return load_checked(m, out, error, kv_read);
+    } catch (const std::bad_alloc&) {
+        // Windows refuses an allocation once the commit limit is reached, whatever RAM is free: the image is not
+        // read, its files stay, and the request reads its prompt.
+        out = SavedConversation{};
+        if (kv_read) kv_read->reset();
+        error = "conversation store: allocation failed";
+        return false;
+    }
+}
+
+bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std::string& error,
+                                     std::unique_ptr<ConversationKvRead>* kv_read) {
     std::shared_lock<std::shared_mutex> publication(publish_mu_);   // the files are the indexed ones while they open
     std::shared_ptr<Job> job;
     std::string name;
@@ -214,7 +228,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         img.geometry = src.geometry;
         img.layer_lo = src.layer_lo;
         img.layer_hi = src.layer_hi;
-        img.cvec = src.cvec;
+        img.adapter = src.adapter;
         if (cut.root >= 0) {
             ConversationCheckpoint root = src.checkpoints[(size_t) cut.root];
             root.used = 0;
@@ -291,13 +305,13 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     std::copy(std::begin(h.geometry), std::end(h.geometry), img.geometry.begin());
     img.layer_lo = h.layer_lo;
     img.layer_hi = h.layer_hi;
-    img.cvec = h.cvec != 0;
-    const bool cvec = h.cvec != 0;
+    const uint64_t adapter = (uint64_t) h.position;
+    img.adapter = adapter;
     // a block or state file checks out against the token prefix it belongs to as well as its bytes
     auto open_part = [&](char kind, uint64_t key, int64_t prefix_tokens, int64_t position) -> bool {
         if (!open_file(part_name(identity_, kind, key), kind == 'b' ? kBlockFile : kStateFile, key)) return false;
         const Opened& f = opened.back();
-        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, cvec);
+        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, adapter);
         if (f.h.prefix_key != prefix || f.h.position != position ||
             content_key(f.tab, f.hashes, prefix) != key) {
             error = "its bytes or its tokens do not match its key";
@@ -531,6 +545,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         }
     }
     std::lock_guard<std::mutex> lk(mu_);
+    if (Entry* e = find_entry_locked(m)) e->mtime = basalt::platform::file_time_now();   // touched above
     ++stats_.restored;
     if (kv_read && *kv_read) ++stats_.kv_in_files;   // its K/V came to no image: a ConversationKvRead hands it over
     stats_.read_bytes += read;

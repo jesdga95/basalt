@@ -24,6 +24,17 @@ void check(const char* what) {
     if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
 }
 
+// Called before a launch sequence whose check() would otherwise report a sticky error left by an earlier, unrelated
+// call on this thread under this launch's name.  A prior error is named as prior and exits here (as check() would
+// have, under the launch's name); with none pending, the following check() reports only the sequence's launches.
+void check_prior(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "%s: prior CUDA call failed: %s", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);

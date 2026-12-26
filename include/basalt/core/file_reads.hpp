@@ -1,6 +1,6 @@
 // include/basalt/core/file_reads.hpp - expert blobs read from the pack into RAM places, off the caller's thread.
 //
-// A lookup that routes to experts only the file holds reads each one whole into a place of the RAM tier. The reads go
+// A lookup or visit to experts only the file holds reads each one whole into a place of the RAM tier. The reads go
 // through platform::DirectFile: an aligned piece lands straight in its slot, a misaligned one through a staging buffer,
 // so the CPU never faults the file in a page at a time. Read around the OS file cache, the cache does not compete with
 // the RAM tier for memory; on Windows, where the pack is also mapped, that is the tier's choice (see open). A file
@@ -9,6 +9,7 @@
 
 #include "basalt/platform/direct_file.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -20,10 +21,14 @@ namespace basalt::core {
 
 class FileReads {
 public:
-    /// `bytes` of the file at `off` go to `dst`.
+    enum class State : uint8_t { Pending, Ready, Failed };
+    using ReadState = std::atomic<State>;
+
+    /// `bytes` of the file at `off` go to `dst`. An optional state is published after every piece of the blob lands.
     struct Blob {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
+        ReadState* state = nullptr;
     };
 
     FileReads() = default;
@@ -41,11 +46,18 @@ public:
     /// are asynchronous either way); a file that refused the direct open reads through `fd`.
     bool unbuffered() const { return direct_.bypasses_cache(); }
 
-    /// Starts reading `blobs` (the previous batch was waited for). Their destinations stay untouched by the caller until `wait`.
+    /// Starts reading `blobs` (the previous batch was waited for). The destinations and states stay alive until `wait`.
+    /// A caller may consume a destination earlier once its state is Ready (acquire).
     void start(const std::vector<Blob>& blobs);
     bool busy() const { return started_; }
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
+    /// Wait until this blob has landed; false if any of its pieces could not be read. Still call `wait` to drain the batch.
+    bool wait_one(const ReadState& state, std::string& err);
+    /// Waits until more of the entries marked in `reading` have landed, and moves their marks to `landed`, which holds no
+    /// others. Entry i of `n` is the blob of `states[index[i]]`; entries may share one. Returns how many landed, 0 when none
+    /// was left, -1 when a blob could not be read (the marks mean nothing then). Still call `wait` to drain the batch.
+    int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n);
 
 private:
     struct Piece {
@@ -55,10 +67,12 @@ private:
         uint32_t copy = 0;        ///< wanted bytes
         uint8_t* dst = nullptr;
         bool direct = false;      ///< lands in dst without a staging copy (offset, length and dst are 4096-aligned)
+        size_t blob = 0;
     };
     void run();
     bool read_direct(const std::vector<Blob>& blobs);
     bool read_buffered(const std::vector<Blob>& blobs);
+    void complete(const Blob& blob, bool ok);
 
     platform::DirectFile direct_;
     int fd_ = -1;

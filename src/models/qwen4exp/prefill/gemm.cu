@@ -204,7 +204,10 @@ cublasHandle_t g_prepared[16] = {};
 // its K split from the whole problem shape, T included, so the same token row got different bits from a 37-row chunk
 // than from a 512-row one.  One algorithm is therefore chosen per weight shape (types, N, K, ldy) at the width a full
 // window is read with, with split-K 1 so the K reduction stays one pass, and every width of that shape runs it through
-// cublasLt.  A shape whose algorithm is not valid at every probed width takes cublasGemmEx at every width instead:
+// cublasLt.  Some split-K 1 kernels still give a row other bits at another width, so the pick is the heuristic's first
+// candidate that gives a row the same bits at every probed width up to that window, tested once on random data; when
+// none does, or the card has no room for the test, the heuristic's first runs and says so.  A shape with no candidate
+// valid at every probed width takes cublasGemmEx at every width instead:
 // never one width the pinned algorithm and another the heuristic.  A width the probe did not cover can still reject the
 // algorithm at run time; that width alone falls back to cublasGemmEx and says so once per shape, because its bits can
 // then differ from a pinned width's.  The plan is shared by every stage's Gemm, so a peer prompt stage that
@@ -234,6 +237,113 @@ std::mutex g_pin_mu;
 std::map<std::tuple<int, int64_t, int64_t, int64_t>, Pinned> g_pinned;
 cublasLtHandle_t g_pin_lt = nullptr;   // made on the main card (CUDA 0): the heuristic runs there
 
+// Values in [-1, 1) from a hash of the index, for the same-bits test.
+__global__ void pin_fill_kernel(uint16_t* p, int64_t n, uint32_t seed, bool f16) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        uint32_t h = (uint32_t) i * 0x9E3779B1u ^ seed;
+        h ^= h >> 16;
+        h *= 0x7FEB352Du;
+        h ^= h >> 15;
+        h *= 0x846CA68Bu;
+        h ^= h >> 16;
+        const float v = (float) (h >> 8) * (1.0f / 8388608.0f) - 1.0f;
+        p[i] = f16 ? __half_as_ushort(__float2half_rn(v)) : __bfloat16_as_ushort(__float2bfloat16_rn(v));
+    }
+}
+
+// Sets *differ when one of the rows x n floats (row stride ld) of a has other bits than b's.
+__global__ void pin_differ_kernel(const float* a, const float* b, int64_t n, int64_t rows, int64_t ld, int* differ) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n * rows; i += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t r = i / n, c = i - r * n;
+        if (__float_as_uint(a[r * ld + c]) != __float_as_uint(b[r * ld + c])) {
+            atomicExch(differ, 1);
+            return;
+        }
+    }
+}
+
+// The algorithm is valid at every probed width of the shape.
+bool valid_at_probed_widths(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t a, const cublasLtMatmulAlgo_t& algo,
+                            cudaDataType_t dt, int64_t N, int64_t K, int64_t ldy) {
+    for (int64_t t : PIN_PROBE) {
+        cublasLtMatrixLayout_t bt = nullptr, ct = nullptr;
+        cublasLtMatmulHeuristicResult_t chk{};
+        const bool ok = cublasLtMatrixLayoutCreate(&bt, dt, (uint64_t) K, (uint64_t) t, K) == CUBLAS_STATUS_SUCCESS &&
+                        cublasLtMatrixLayoutCreate(&ct, CUDA_R_32F, (uint64_t) N, (uint64_t) t, ldy) == CUBLAS_STATUS_SUCCESS &&
+                        cublasLtMatmulAlgoCheck(g_pin_lt, op, a, bt, ct, ct, &algo, &chk) == CUBLAS_STATUS_SUCCESS;
+        if (bt != nullptr) cublasLtMatrixLayoutDestroy(bt);
+        if (ct != nullptr) cublasLtMatrixLayoutDestroy(ct);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// Every row of a launch at each probed width below PIN_T has the bits it has in a PIN_T-row launch, its window shifted
+// so a row's place in the launch moves too.
+// Widths above PIN_T are checked for validity only, as the test's buffers are PIN_T rows.
+bool same_bits(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t a, const cublasLtMatmulAlgo_t& algo, cudaDataType_t dt,
+               int64_t N, int64_t K, int64_t ldy, const uint16_t* W, const uint16_t* X, float* Y0, float* Y1, void* ws,
+               size_t ws_bytes, int* differ, cudaStream_t s) {
+    const float alpha = 1.0f, beta = 0.0f;
+    auto run = [&](int64_t t, const uint16_t* x, float* y) {
+        cublasLtMatrixLayout_t bt = nullptr, ct = nullptr;
+        const bool ok = cublasLtMatrixLayoutCreate(&bt, dt, (uint64_t) K, (uint64_t) t, K) == CUBLAS_STATUS_SUCCESS &&
+                        cublasLtMatrixLayoutCreate(&ct, CUDA_R_32F, (uint64_t) N, (uint64_t) t, ldy) == CUBLAS_STATUS_SUCCESS &&
+                        cublasLtMatmul(g_pin_lt, op, &alpha, W, a, x, bt, &beta, y, ct, y, ct, &algo, ws, ws_bytes, s) ==
+                            CUBLAS_STATUS_SUCCESS;
+        if (bt != nullptr) cublasLtMatrixLayoutDestroy(bt);
+        if (ct != nullptr) cublasLtMatrixLayoutDestroy(ct);
+        return ok;
+    };
+    if (!run(PIN_T, X, Y0) || cudaMemsetAsync(differ, 0, sizeof(int), s) != cudaSuccess) return false;
+    for (int64_t t : PIN_PROBE) {
+        if (t >= PIN_T) break;
+        const int64_t r0 = PIN_T - t >= 8 ? 8 : 0;
+        if (!run(t, X + r0 * K, Y1)) return false;
+        pin_differ_kernel<<<256, 256, 0, s>>>(Y0 + r0 * ldy, Y1, N, t, ldy, differ);
+    }
+    int h = 1;
+    return cudaMemcpyAsync(&h, differ, sizeof h, cudaMemcpyDeviceToHost, s) == cudaSuccess &&
+           cudaStreamSynchronize(s) == cudaSuccess && h == 0;
+}
+
+// The index of the first candidate that passes same_bits on random data, -1 when none does, -2 when the card has no
+// room for the test.
+int first_same_bits(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t a,
+                    const cublasLtMatmulHeuristicResult_t* cands, int count, cudaDataType_t dt, int64_t N, int64_t K,
+                    int64_t ldy) {
+    auto up = [](size_t v) { return (v + 255) & ~(size_t) 255; };
+    size_t ws = 0;
+    for (int i = 0; i < count; ++i) ws = std::max(ws, cands[i].workspaceSize);
+    const size_t wb = up((size_t) N * K * 2), xb = up((size_t) PIN_T * K * 2), yb = up((size_t) PIN_T * ldy * 4);
+    uint8_t* mem = nullptr;
+    cudaStream_t s = nullptr;
+    if (cudaMalloc((void**) &mem, wb + xb + 2 * yb + 256 + up(ws)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return -2;
+    }
+    int found = -2;
+    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess) {
+        uint16_t* W = (uint16_t*) mem;
+        uint16_t* X = (uint16_t*) (mem + wb);
+        float* Y0 = (float*) (mem + wb + xb);
+        float* Y1 = (float*) (mem + wb + xb + yb);
+        int* differ = (int*) (mem + wb + xb + 2 * yb);
+        void* wsp = ws > 0 ? mem + wb + xb + 2 * yb + 256 : nullptr;
+        const bool f16 = dt == CUDA_R_16F;
+        pin_fill_kernel<<<256, 256, 0, s>>>(W, N * K, 0x5EEDu, f16);
+        pin_fill_kernel<<<256, 256, 0, s>>>(X, PIN_T * K, 0xC0FFEEu, f16);
+        found = -1;
+        for (int i = 0; i < count && found == -1; i++)
+            if (same_bits(op, a, cands[i].algo, dt, N, K, ldy, W, X, Y0, Y1, wsp, ws, differ, s)) found = i;
+        cudaStreamSynchronize(s);
+        cudaStreamDestroy(s);
+    }
+    cudaFree(mem);
+    (void) cudaGetLastError();
+    return found;
+}
+
 Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
     Pinned& p = g_pinned[std::make_tuple(type, N, K, ldy)];
@@ -259,36 +369,35 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
              CUBLAS_STATUS_SUCCESS;
     cublasLtMatmulHeuristicResult_t rs[16]{};
     int got = 0;
-    bool found = false;
     if (ok) ok = cublasLtMatmulAlgoGetHeuristic(g_pin_lt, p.op, p.a, b, c, c, pref, 16, rs, &got) == CUBLAS_STATUS_SUCCESS;
-    for (int i = 0; ok && i < got && !found; i++) {    // the best that keeps the K reduction in one pass
+    // Compact valid candidates in heuristic order. NVCC 13.0 crashes compiling a vector of these results.
+    int count = 0;
+    for (int i = 0; ok && i < got; i++) {
         int sp = 0;
         size_t ret = 0;
         if (rs[i].state == CUBLAS_STATUS_SUCCESS && rs[i].workspaceSize <= ws &&
             cublasLtMatmulAlgoConfigGetAttribute(&rs[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sp, sizeof sp, &ret) ==
                 CUBLAS_STATUS_SUCCESS &&
-            sp == 1) {
-            p.algo = rs[i].algo;
-            p.need_ws = rs[i].workspaceSize;
-            found = true;
-        }
+            sp == 1 && valid_at_probed_widths(p.op, p.a, rs[i].algo, dt, N, K, ldy))
+            rs[count++] = rs[i];
     }
     if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
     if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
     if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
-    ok = ok && found;                       // no split-K 1 candidate: every width takes cublasGemmEx
-    for (int64_t t : PIN_PROBE) {           // the same algorithm has to be valid at every width
-        if (!ok) break;
-        cublasLtMatrixLayout_t bt = nullptr, ct = nullptr;
-        if (cublasLtMatrixLayoutCreate(&bt, dt, (uint64_t) K, (uint64_t) t, K) != CUBLAS_STATUS_SUCCESS ||
-            cublasLtMatrixLayoutCreate(&ct, CUDA_R_32F, (uint64_t) N, (uint64_t) t, ldy) != CUBLAS_STATUS_SUCCESS) {
-            ok = false;
-        } else {
-            cublasLtMatmulHeuristicResult_t chk{};
-            ok = cublasLtMatmulAlgoCheck(g_pin_lt, p.op, p.a, bt, ct, ct, &p.algo, &chk) == CUBLAS_STATUS_SUCCESS;
-        }
-        if (bt != nullptr) cublasLtMatrixLayoutDestroy(bt);
-        if (ct != nullptr) cublasLtMatrixLayoutDestroy(ct);
+    ok = ok && count > 0;              // none: every width takes cublasGemmEx
+    if (ok) {
+        const int same = first_same_bits(p.op, p.a, rs, count, dt, N, K, ldy);
+        if (same == -1)
+            basalt::log::warn("basalt", "prefill gemm: no algorithm gives a %lld x %lld product's rows the same bits at "
+                                        "every window width: the heuristic's first runs",
+                              (long long) N, (long long) K);
+        else if (same == -2)
+            basalt::log::warn("basalt", "prefill gemm: no room to test a %lld x %lld product's algorithms for the same bits "
+                                        "at every window width: the heuristic's first runs",
+                              (long long) N, (long long) K);
+        const cublasLtMatmulHeuristicResult_t& pick = rs[same > 0 ? same : 0];
+        p.algo = pick.algo;
+        p.need_ws = pick.workspaceSize;
     }
     p.ok = ok;
     if (!ok)
@@ -755,18 +864,21 @@ void Gemm::q8_multi(const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, 
 }
 
 namespace {
+template <int Pack>
 __global__ void narrow_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t rows, int64_t width,
                                    int64_t ldy) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * Pack;
     if (i >= rows * width) return;
-    const int64_t r = i / width, c = i % width;
-    dst[r * ldy + c] = __bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
-}
-__global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float f = __uint_as_float((uint32_t) in[i] << 16);
-    out[i] = __half_as_ushort(__float2half_rn(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f)));
+    const int64_t j = width == ldy ? i : i + (i / width) * (ldy - width);
+    if constexpr (Pack == 4) {
+        const float4 v = *reinterpret_cast<const float4*>(src + i);
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+        *reinterpret_cast<uint2*>(dst + j) =
+            make_uint2(*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi));
+    } else {
+        dst[j] = __bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
+    }
 }
 __global__ void swiglu_pair_f16_kernel(const uint16_t* __restrict__ g, const uint16_t* __restrict__ u,
                                        uint16_t* __restrict__ out, int64_t n) {
@@ -802,13 +914,14 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
         for (int64_t t0 = 0; t0 < T; t0 += tb) {
             const int64_t m = std::min<int64_t>(tb, T - t0);
             f16(X + t0 * K, scratch_, nat_, m, n, K, n);
-            narrow_bf16_kernel<<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy + r0, m, n, ldy);
+            uint16_t* dst = Y + t0 * ldy + r0;
+            // A slice may start inside a row. All its rows must keep the vector alignment.
+            if (n % 4 == 0 && ldy % 4 == 0 && ((uintptr_t) nat_ & 15) == 0 && ((uintptr_t) dst & 7) == 0)
+                narrow_bf16_kernel<4><<<blocks_of(m * n / 4), 256, 0, (cudaStream_t) stream_>>>(nat_, dst, m, n, ldy);
+            else
+                narrow_bf16_kernel<1><<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, dst, m, n, ldy);
         }
     }
-}
-
-void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream) {
-    if (n > 0) bf16_to_f16_kernel<<<blocks_of(n), 256, 0, (cudaStream_t) stream>>>(in, out, n);
 }
 
 void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t rows, int64_t width, void* stream) {

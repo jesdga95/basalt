@@ -141,6 +141,13 @@ SplitCut split_cut(const GpuCards& c, const SplitSpec& s) {
             return cut;
         }
         cut.first[1] = c.diag_cut;
+    } else if (c.main_first && sh.from != "gpu-share") {
+        // each card in turn takes the layers its room holds, leaving every card after it one at least
+        for (size_t i = 0; i + 1 < n; ++i) {
+            int e = cut.first[i] + 1;
+            while (e < L - (int) (n - 1 - i) && fixed(i) + below[(size_t) e + 1] - below[(size_t) cut.first[i]] <= room(i)) ++e;
+            cut.first[i + 1] = e;
+        }
     } else {
         uint64_t total = below[(size_t) L];
         for (size_t i = 0; i < n; ++i) total += fixed(i);
@@ -194,7 +201,9 @@ SplitCut split_cut(const GpuCards& c, const SplitSpec& s) {
     for (size_t i = 0; i < n; ++i)
         if (cut.need[i] > room(i)) {
             cut.error = "gpu-mode split: " + c.cards[i].label + " takes " + cut_layers(cut, i, L) +
-                        (c.diag_cut > 0 ? " at --diag-gpu-cut " + std::to_string(c.diag_cut) : " at share " + share_text(sh.of[i])) +
+                        (c.diag_cut > 0                              ? " at --diag-gpu-cut " + std::to_string(c.diag_cut)
+                         : c.main_first && sh.from != "gpu-share" ? std::string(" with the cards before it full")
+                                                                  : " at share " + share_text(sh.of[i])) +
                         " and needs " + gib(cut.need[i]) + ", " + gib(room(i)) +
                         " free; lower its gpu-share, max-context or parallel";
             return cut;
@@ -269,6 +278,10 @@ std::string gpu_start_line(const GpuCards& c) {
     else if (!c.given.empty()) sh = shares_for(c, ShareUse::Split);
     else sh = {std::vector<double>(c.cards.size(), 1.0 / (double) c.cards.size()), "equal"};
     std::string line = std::string("gpus: ") + mode;
+    if (c.mode == program::GpuMode::Split && c.main_first && c.given.empty()) {   // the cut comes with the layers' bytes
+        for (size_t i = 0; i < c.cards.size(); ++i) line += "; " + card_name(c.cards[i]) + (i == 0 ? " main" : " split");
+        return line + " (main card first)";
+    }
     for (size_t i = 0; i < c.cards.size(); ++i)
         line += "; " + card_name(c.cards[i]) + (i == 0 ? " main" : std::string(" ") + mode) + ", share " + share_text(sh.of[i]);
     return line + " (" + sh.from + ")";

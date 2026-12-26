@@ -96,9 +96,9 @@ void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
     a.off = sum * kExl3Offset;
 }
 
-void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
+void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a) {
     const __m256 sign = _mm256_set1_ps(-0.0f);
-    for (int b = 0; b < n / kExl3Had; ++b) {
+    for (int b = b0; b < b1; ++b) {
         __m256 r[16];
         for (int i = 0; i < 16; ++i)
             r[i] = _mm256_mul_ps(_mm256_loadu_ps(x + b * kExl3Had + 8 * i), f16x8(suh_f16 + 2 * (b * kExl3Had + 8 * i)));

@@ -45,7 +45,7 @@ class Rows(unittest.TestCase):
         out = cs.run_rows(runs)
         self.assertEqual(len(out), len(runs))
         for (rel, row), (i, model, data) in zip(runs, out):
-            self.assertEqual((i, model, json.loads(data)), (cb.row_id(row), row["model"], cs.stored_row(row)))
+            self.assertEqual((i, model, json.loads(data)), (Path(rel).stem, row["model"], cs.stored_row(row)))
             self.assertNotIn("\n", data)
 
     def test_unknown_quant_is_stored_capitalised(self):

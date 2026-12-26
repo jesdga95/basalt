@@ -3,9 +3,10 @@
 // context) has the same bytes and the greedy tokens that follow, which read every KV cell, are the same; a read stopped part-way ends
 // within a few chunks and the same session then reads the prompt again to the same bytes.  Needs a 27B pack (argument or
 // BASALT_QWEN35_PACK) and a GPU; exits 77 without them.  Runs with the pack's drafter on and the KV in fp16, plain with the
-// KV in int8, and plain with the KV in nvfp4: the three caches the stage carries a chunk's cells of.  With one GPU the second
+// KV in int8, and both ways with NVFP4. With one GPU the second
 // card is CUDA0 as well, so the same copies run between two sessions there (the cells' layout, the bytes and their places).
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/qwen35/adapter.hpp"
@@ -59,7 +60,6 @@ std::vector<uint8_t> save(model::ModelSession& s, int64_t pos) {
 struct Read {
     std::vector<uint8_t> state;      // the running state after the whole prompt
     std::vector<int32_t> tokens;     // greedy tokens after it
-    std::vector<uint8_t> state_again;   // after a stopped read and a second whole one (the stage's session only)
     int stopped_at = 0;              // tokens the stopped read had read when it ended
 };
 
@@ -79,6 +79,8 @@ basalt::model::GpuCards two_cards(basalt::program::GpuMode mode, int same_dev = 
         k.info.cc_major = ma;
         k.info.cc_minor = mi;
         k.info.name = "CUDA" + std::to_string(k.device);
+        // Match the CLI's bandwidth split. Missing rates give unlike cards equal shares.
+        k.info.mem_gbps = core::device_mem_bytes(k.device) / 1e9;
         size_t free_b = 0, total_b = 0;
         int prev_dev = 0;
         cudaGetDevice(&prev_dev);

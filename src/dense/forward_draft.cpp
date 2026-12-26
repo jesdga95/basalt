@@ -19,9 +19,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const cudaStream_t s = stream ? stream : sts[0]->stream;
-    const int H = g.n_embd, AQ = bd.n_head * bd.head_dim, KV = bd.n_kv * bd.head_dim;
-    const bool has_conv = bd.conv_group > 0;
-    const int groups = has_conv ? H / bd.conv_group : 0;
+    const int H = g.n_embd;
     // session k's rows: r0[k] .. r0[k] + widths[k] - 1
     int r0[kBatch + 1] = {};
     for (int k = 0; k < S; ++k) {
@@ -63,71 +61,18 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     auto run_body = [&](bool captured) {
     kernels::PdlScope pdl(true, true);   // after the uploads: each product stages its weights during the kernel before
     embed_rows(m, b.tok, R, s);
-    const kernels::RopeSpec rope = block_rope(bd);
-    // the dynamic convolution runs along each block's own rows into b.bh
-    kernels::WindowSegs wsegs;
-    wsegs.n = S;
-    for (int k = 0; k <= S; ++k) wsegs.row0[k] = r0[k];
-    const auto conv = [&](const float* x, const float* dyn, int64_t ld_dyn, const float* base) {
-        kernels::dyn_conv2(x, dyn, ld_dyn, base, b.bh, R, H, bd.conv_group, s, &wsegs);
-    };
-    for (size_t l = 0; l < bd.layers.size(); ++l) {
-        const BlockDrafter::Layer& D = bd.layers[l];
-        // attention, optionally through the dynamic convolution (DFlash 2)
-        if (has_conv) {
-            prod(m, D.conv_a, wnorm(m, b.x, D.attn_norm, b.xn, D.conv_a.type, H, R, bd.eps, s), b.dyn, R, s);
-            conv(b.xn, b.dyn, D.conv_a.rows, D.base_a);
-            prod_group(m, b.bh, wact(m, b.bh, D.q.type, H, R, s), D.q.type, {{&D.q, b.bq}, {&D.k, b.bk}, {&D.v, b.bv}}, R, s);
-        } else {
-            const void* aq = wnorm(m, b.x, D.attn_norm, b.xn, D.q.type, H, R, bd.eps, s);
-            prod_group(m, b.xn, aq, D.q.type, {{&D.q, b.bq}, {&D.k, b.bk}, {&D.v, b.bv}}, R, s);
-        }
-        kernels::GqaWindowSeg gs[kernels::kWindowSegsMax];
-        int64_t cells = 0;
-        for (int k = 0; k < S; ++k) {
-            SessionState& st = *sts[k];
-            const size_t q0 = (size_t) r0[k];
-            const int B = widths[k];
-            kernels::attn_qk_prepare(b.bq + q0 * AQ, b.bk + q0 * KV, b.bv + q0 * KV, D.q_norm, D.k_norm, bd.eps, rope,
-                                     b.bpos + q0 * 3, B, bd.n_head, bd.n_kv, b.bqo + q0 * AQ, st.dk[l], st.dv[l], pos[k], s,
-                                     bd.head_dim, false, st.dctx_cap, captured ? b.pos0 : nullptr);
-            gs[k].k_cache = st.dk[l];
-            gs[k].v_cache = st.dv[l];
-            gs[k].pos0 = pos[k];
-            gs[k].T = B;
-            gs[k].hi = pos[k] + B;
-            gs[k].window = bd.window;
-            gs[k].cap = st.dctx_cap;
-            gs[k].min_pos = std::clamp<int64_t>(st.dctx_from, 0, pos[k]);   // context below dctx_from is gone
-            gs[k].pos_dev = captured ? b.pos0 : nullptr;
-            cells = std::max<int64_t>(cells, st.dctx_cap);
-        }
-        // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
-        kernels::gqa_window_attn_segs(b.bqo, bd.n_head, bd.n_kv, bd.head_dim, gs, S, b.battn, cells, b.bao, s, true);
-        prod(m, D.o, wact(m, b.bao, D.o.type, AQ, R, s), b.tmp, R, s);
-        if (has_conv) {
-            conv(b.tmp, b.dyn + 2 * groups, D.conv_a.rows, D.base_a + 2 * H);
-            kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
-        } else {
-            kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
-        }
-        // the FFN, likewise
-        if (has_conv) {
-            prod(m, D.conv_f, wnorm(m, b.x, D.ffn_norm, b.xn, D.conv_f.type, H, R, bd.eps, s), b.dyn, R, s);
-            conv(b.xn, b.dyn, D.conv_f.rows, D.base_f);
-            prod_swiglu(m, D.gate, D.up, b.bh, wact(m, b.bh, D.gate.type, H, R, s), b.h, R, s);
-        } else {
-            const void* fq = wnorm(m, b.x, D.ffn_norm, b.xn, D.gate.type, H, R, bd.eps, s);
-            prod_swiglu(m, D.gate, D.up, b.xn, fq, b.h, R, s);
-        }
-        prod(m, D.down, wact(m, b.h, D.down.type, D.gate.rows, R, s), b.tmp, R, s);
-        if (has_conv) {
-            conv(b.tmp, b.dyn + 2 * groups, D.conv_f.rows, D.base_f + 2 * H);
-            kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
-        } else {
-            kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
-        }
+    spec::dflash2::Seg segs[kBatch];
+    int64_t cells = 0;
+    for (int k = 0; k < S; ++k) {
+        SessionState& st = *sts[k];
+        segs[k] = {st.dk.data(), st.dv.data(), pos[k], widths[k], st.dctx_cap, st.dctx_from, captured ? b.pos0 : nullptr};
+        cells = std::max<int64_t>(cells, st.dctx_cap);
     }
+    spec::dflash2::Scratch<uint16_t> sc;
+    sc.x = b.x, sc.xn = b.xn, sc.dyn = b.dyn, sc.bh = b.bh, sc.bq = b.bq, sc.bk = b.bk, sc.bv = b.bv, sc.bqo = b.bqo;
+    sc.battn = b.battn, sc.bao = b.bao, sc.tmp = b.tmp, sc.h = b.h, sc.bpos = b.bpos;
+    BlockOps ops{m, bd, s};
+    spec::dflash2::block_layers(ops, (int) bd.layers.size(), block_shape(m, bd), sc, segs, S, r0, R, cells, s);
     // slots 1 .. B-1 of each block: the head's candidates, then one path through them
     // the head over the vocabulary's first rows only (a BPE vocabulary's ids run roughly by frequency): its picks there
     // for a lone block, skip its unused anchor row 0 through the head and selector
@@ -162,11 +107,11 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
         const size_t q0 = (size_t) r0[k];
         const size_t h0 = skip0 ? 0 : q0 + 1;
         const int B = widths[k];
-        kernels::row_logprobs(b.hl + h0 * (size_t) nv, B - 1, nv, b.tok + q0 + 1, bd.top_k, b.blp, b.lp_scratch, s);
         if (bd.sel_u_scale != nullptr && sts[k]->dtree != nullptr && sts[k]->dgreedy) {
+            kernels::row_logprobs(b.hl + h0 * (size_t) nv, B - 1, nv, b.tok + q0 + 1, bd.top_k, b.blp, b.lp_scratch, s);
             kernels::candidate_tree(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred,
                                     bd.succ, bd.rank, sts[k]->win_tok, B - 1, std::clamp(m.o.spec, 2, kWindow), sts[k]->dtree, s, bd.sel_u_scale,
-                                    bd.sel_c_scale);
+                                    bd.sel_c_scale, b.bpairs);
         } else {
             kernels::CandidateDraw draw;
             draw.temperature = sts[k]->dtemp;
@@ -174,8 +119,9 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             draw.pos0 = pos[k] + 1;
             draw.q_ids = sts[k]->dq_ids;
             draw.q_p = sts[k]->dq_p;
-            kernels::candidate_path(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred, bd.succ, bd.rank,
-                                    sts[k]->win_tok, B - 1, sts[k]->dids, sts[k]->dconf, draw, s, bd.sel_u_scale, bd.sel_c_scale);
+            spec::dflash2::draft_path(b.hl + h0 * (size_t) nv, (int) nv, B, b.tok + q0 + 1, bd.top_k, b.blp, b.lp_scratch,
+                                      b.bsel + h0 * (size_t) bd.rank, bd.pred, bd.succ, bd.rank, sts[k]->win_tok, sts[k]->dids,
+                                      sts[k]->dconf, draw, s, bd.sel_u_scale, bd.sel_c_scale);
         }
     }
     };

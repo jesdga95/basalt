@@ -8,8 +8,8 @@ namespace basalt::kernels {
 
 /// The entries of the pairs sid[0..n) whose expert has a blob: pair i takes first[x] plus the pairs before it on the same
 /// expert x (dst = i, tok = i / k). NT pairs at a time (NT the block's threads): a warp finds its pairs on one expert with
-/// __match_any_sync and adds the counts of the warps before it (wcnt [NT / 32][n_expert], zero on entry and on return);
-/// first[] advances past each chunk.
+/// __match_any_sync and adds the counts of the warps before it (wcnt [NT / 32][n_expert], zero for the participating warps on entry);
+/// first[] advances between chunks.
 template <int NT>
 __device__ __forceinline__ void plan_entries(const int32_t* sid, int n, int k, int n_expert, const unsigned long long* blob,
                                              int32_t* first, int32_t* wcnt, int32_t* __restrict__ dst, int32_t* __restrict__ tok) {
@@ -28,6 +28,7 @@ __device__ __forceinline__ void plan_entries(const int32_t* sid, int n, int k, i
             dst[p] = i;
             tok[p] = i / k;
         }
+        if (base + NT >= n) return;
         __syncthreads();
         for (int e = tid; e < n_expert; e += NT) {
             int t = 0;
