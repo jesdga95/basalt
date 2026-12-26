@@ -319,11 +319,10 @@ class Parse(unittest.TestCase):
         r, c, done, _ = parse("a < b and <tool_calls> are tags", False)
         self.assertEqual((c, done), ("a < b and <tool_calls> are tags", []))
 
-    def test_a_cut_call_is_closed_without_a_tool_call(self):
+    def test_a_cut_call_stays_open_without_a_tool_call(self):
         text = T.calls + T.call + "get_weather" + T.key + "city" + T.key_end + T.value + "Par"
         _, _, done, streamed = parse(text, False, tools=[WEATHER])
-        self.assertEqual(done, [])
-        self.assertEqual(json.loads(streamed[0]), {"city": "Par"})
+        self.assertEqual((done, streamed), ([], ['{"city":"Par']))
 
     def test_a_held_start_that_never_completes_is_text(self):
         self.assertEqual(parse("answer <tool_c", False)[1], "answer <tool_c")

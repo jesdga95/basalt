@@ -524,7 +524,6 @@ private:
         double reg_s = 0;
         bool pinned_ok = false;
         std::string note;
-        bool pin = false;
         std::chrono::steady_clock::time_point pin_t0{};
         double alloc_s = 0;
         uint64_t read_bytes = 0;

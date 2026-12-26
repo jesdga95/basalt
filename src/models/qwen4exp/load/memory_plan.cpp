@@ -18,6 +18,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -29,6 +30,13 @@
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "elastic_plan.hpp"
 #include "late_bytes.hpp"
+#include "dense_i8.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/models/qwen4exp/kernels/mrope.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "tensor_budget.hpp"
+#include "basalt/core/cuda_cc.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "peer_deal.hpp"
 #include "peer_keep.hpp"
 #include "pin_plan.hpp"
@@ -218,7 +226,7 @@ std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Opt
 // within each card's free memory past the reserve and the cut's estimates; each card's expert cache, of its own layers'
 // experts, fills what is left, and the elastic KV's tail comes out of its last slots. False with p.reason.
 bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelSources& srcs, const core::ModelGeometry& g,
-                 const core::ModelGeometry* draft, int draft_spec, const DenseI8& i8, uint64_t reserve, uint64_t slot, int64_t want,
+                 const core::ModelGeometry* draft, int draft_spec, const engine_local::LayerSplit::DenseBytes& dense, uint64_t reserve, uint64_t slot, int64_t want,
                  const std::vector<std::pair<int32_t, int32_t>>& profile_order, model::MemoryPlan& p,
                  int64_t& on_gpus_full, uint64_t adapters) {   // (`adapters`: their factors on a card, an even share of the experts')
     using engine_local::LayerSplit;
@@ -249,16 +257,9 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
         extra[i] = (uint64_t) (i == 0 ? engine_local::kSplitDrafterMib
                                       : engine_local::kSplitWindowMib + (pair ? engine_local::kSplitPairLaterMib : 0) + (i + 1 == n ? engine_local::kSplitHeadMib : 0)) * kMiB + adapters;
     const int64_t floor = generate::elastic_kv_floor_cells(o, want, true);
-    const core::PackFiles pack = core::PackFiles::from(srcs);
-    const std::vector<std::string> shards = {ask.req.paths.front()};
-    const std::set<std::string> skip;
     LayerSplit split;
     LayerSplit::Open in;
-    in.pack = &pack;
-    in.native_shards = &shards;
-    in.skip = &skip;
     in.g = &g;
-    in.dense_i8 = &i8;
     in.k = K;
     in.max_context = want;
     in.kv_floor = floor;
@@ -268,7 +269,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     };
     split.set_open(in);
     model::SplitKv kv;
-    const model::SplitSpec spec = split.bytes(o.gpus, kv);
+    const model::SplitSpec spec = split.bytes(o.gpus, kv, dense);
     if (spec.layer.size() != (size_t) g.n_layers) {
         p.reason = "qwen4exp: the dense weights by layer cannot be read from the pack";
         return false;
@@ -346,6 +347,7 @@ struct PlanPack {
     core::FileRange hc_fp8;
     uint64_t arena = 0, native = 0;
     DenseI8 i8;
+    engine_local::LayerSplit::DenseBytes split_dense;
     int64_t n_vocab = 0;
     core::NativeHead::Form head_form;
     bool dflash2 = false;   // the block drafter runs (run_engine; the default --spec is 8)
@@ -355,6 +357,7 @@ struct PlanPack {
     bool has_mtp = false;
     uint64_t mtp_layer = 0;
     uint64_t draft_bind = 0;
+    kernels::cpu::ExpertLayout tensor_half;   // each card's half of the experts
 };
 
 void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPack& k) {
@@ -444,6 +447,8 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         !core::NativeDense::plan_bytes(shards, true, 0, -1, k.native, err))
         return refuse(err);
     if (!k.i8.open(meta.get("dense_i8"), k.names, err)) return refuse(err);
+    if (split && !k.split_dense.read(pack, shards, g.n_layers, k.i8, nullptr))
+        return refuse("the dense weights by layer cannot be read from the pack");
     const core::Json* et = tensors ? tensors->get("token_embd.weight") : nullptr;
     const core::Json* es = et ? et->get("shape") : nullptr;
     if (!es || es->items.size() != 2) return refuse("token_embd.weight has no shape");
@@ -456,17 +461,46 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         if (!core::Dflash2Config::from_meta(meta, g, k.srcs.dflash2.bytes, k.dc, err)) return refuse(err);
         const core::Json* d2 = meta.get("dflash2");
         k.dflash2_book = tensor_bytes(d2 ? d2->get("tensors") : nullptr, "candidate_selector.predecessor_codebook");
-        k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, window_rows(o), k.srcs.dflash2.bytes, head);
+        if (o.gpus.mode != program::GpuMode::Tensor)
+            k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, window_rows(o), k.srcs.dflash2.bytes, head);
     }
     k.has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty() && !k.dflash2;
     if (k.has_mtp) k.draft = core::MtpDrafter::draft_geometry(core::MtpFiles::from(k.srcs), g);
+    if (o.gpus.mode == program::GpuMode::Tensor && !core::hc_fp8_read(k.mf, err)) return refuse(err);
     const bool mtp_on = k.has_mtp && o.plan_spec >= 2;
     if (mtp_on && !split && !core::MtpDrafter::plan_bytes(core::MtpFiles::from(k.srcs), k.draft, k.mtp_layer, err)) return refuse(err);
-    if (o.serve && k.dflash2)
+    if (o.serve && k.dflash2 && o.gpus.mode != program::GpuMode::Tensor)
         k.draft_bind = core::Dflash2Drafter::bind_bytes(k.dc, k.srcs.mtp_draft_vocab, g.n_embd, sessions, k.head_form, k.n_vocab);
     else if (mtp_on)
         k.draft_bind = core::MtpDrafter::bind_bytes(core::MtpFiles::from(k.srcs), g.n_embd, o.plan_spec, k.head_form, k.n_vocab);
+    if (o.gpus.mode == program::GpuMode::Tensor) {
+        const auto* head_i8 = meta.get("head_i8");
+        if (k.i8.empty() || k.mf.range(k.i8.section()).empty() || !k.hc_fp8.bytes || !k.head_form.i8 ||
+            !head_i8 || !head_i8->get("scales_offset") || k.mf.range("head_i8").empty() || k.n_vocab <= 0)
+            return refuse("tensor needs dense_i8, hc_fp8 and head_i8");
+        if (o.drafter == "dflash2" && k.srcs.dflash2.empty()) return refuse("pack has no DFlash 2");
+        if (o.drafter == "mtp" && !k.has_mtp) return refuse("pack has no MTP");
+        const auto& layout = kernels::cpu::expert_layout();
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            if (layout.has_per_expert(l)) return refuse("tensor requires uniform NVFP4 experts");
+        if (k.dflash2) {
+            const auto* df = meta.get("dflash2");
+            const auto* tables = df ? df->get("tensors") : nullptr;
+            uint64_t a = 0, b = 0;
+            const uint64_t bytes = (uint64_t) k.n_vocab * k.dc.rank * 2;
+            if (!tables || !bytes ||
+                !core::dflash2_span(tables->get("candidate_selector.predecessor_codebook"), bytes, k.srcs.dflash2.bytes, a) ||
+                !core::dflash2_span(tables->get("candidate_selector.successor_codebook"), bytes, k.srcs.dflash2.bytes, b))
+                return refuse("invalid DFlash 2 codebooks");
+            // Only a listed vocabulary with aligned, disjoint tables can cut them from the device slab.
+            if (k.srcs.mtp_draft_vocab.empty() || bytes % 256 || std::min(a, b) + bytes > std::max(a, b))
+                k.dflash2_book = 0;
+        }
+        if (!kernels::cpu::expert_layout_halved(layout, k.tensor_half, err)) return refuse(err);
+    }
 }
+
+#include "tensor_cards.inc"
 
 }  // namespace
 
@@ -475,13 +509,26 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const size_t n_cards = ask.cards.size();
     const bool peer = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Peer;
     const bool split = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Split;
-    if (n_cards > 1 && !peer && !split) {
+    const bool tensor = raw_o.gpus.mode == program::GpuMode::Tensor && !raw_o.gpu_plan;   // the start's plan only
+    if (tensor && n_cards != 2) { p.reason = "qwen4exp: tensor requires two cards"; return; }
+    if (n_cards > 1 && !peer && !split && !tensor) {
         p.reason = std::string("qwen4exp: gpu-mode ") + program::gpu_mode_name(raw_o.gpus.mode) + " has no dry run";
         return;
     }
     if (raw_o.gpus.diag_same || raw_o.gpus.cards.size() != n_cards) {
         p.reason = "qwen4exp: the dry run covers the chosen cards, not --diag-gpu-same";
         return;
+    }
+    if (tensor) {
+        if (!raw_o.serve) p.reason = "tensor requires --serve";
+        else if (raw_o.drafter == "dmtp") p.reason = "tensor does not support dmtp";
+        else if (!raw_o.adapters.empty()) p.reason = "tensor does not support adapters";
+        else if (!raw_o.images.empty() || !raw_o.image_at.empty()) p.reason = "tensor does not support one-shot image blocks";
+        else if (raw_o.peer_exclusive) p.reason = "--peer-exclusive requires peer";
+        for (const auto& card : raw_o.gpus.cards)
+            if (!core::cuda_cc_is_ours(card.info.cc_major, card.info.cc_minor))   // as the start (engine_run)
+                p.reason = "tensor requires two " + core::cuda_cc_name() + " cards";
+        if (!p.reason.empty()) return;
     }
     if (const char* reason = cli::kv_streaming_error(ask.kv, raw_o.kv_resident)) {
         p.reason = std::string("qwen4exp: ") + reason;
@@ -545,7 +592,18 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // drafter's windows are the planned ones (planned_spec)
     Options r = o;
     if (r.expert_profile.empty()) r.expert_profile = k.profile;
-    (void) cli::resolve_model_options(r, split);
+    if (cli::resolve_model_options(r, split) && tensor) {
+        p.reason = "invalid tensor load options";
+        return;
+    }
+    if (tensor) {
+        if (r.expert_profile.empty()) { p.reason = "tensor needs an expert profile for serving"; return; }
+        r.spec = o.plan_spec;
+        // the runtime sizes read the process-wide layout: it holds the halves for this sizing only
+        const kernels::cpu::ExpertLayoutScope halves(k.tensor_half);
+        tensor_cards(ask, r, k, p);
+        return;
+    }
     const int spec = o.plan_spec;
     r.spec = spec;
     std::vector<int64_t> profile_blobs = k.profile_blobs;
@@ -710,7 +768,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     int64_t on_gpus_full = 0;
     if (split) {
-        if (!split_cards(ask, o, srcs, g, active_draft, spec, k.i8, c.reserve, slot, want, k.profile_pairs, p, on_gpus_full,
+        if (!split_cards(ask, o, srcs, g, active_draft, spec, k.split_dense, c.reserve, slot, want, k.profile_pairs, p, on_gpus_full,
                          adapters.dense + adapters.experts / n_cards))
             return;
     } else {

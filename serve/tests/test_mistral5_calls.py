@@ -265,6 +265,23 @@ class Replies(Base):
                 _, content, calls, finish = self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap})
                 self.assertEqual((content, calls, finish), ("", [], "length"))
 
+    def test_required_call_logprobs_keep_the_next_opener_with_its_call(self):
+        # The prompt supplies the first opener. Only the second is a generated token.
+        second = "[TOOL_CALLS]time[ARGS]{}"
+        for first in ("time[ARGS]{}", "time[ARGS]{bad}"):
+            with self.subTest(first=first):
+                self.serve(first + second)
+                run = self.engine.generate
+                self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, []))
+                                                        for t in run(*a, **k))
+                body = {"messages": self.MSG, "tools": TOOLS, "tool_choice": "required", "logprobs": True,
+                        "chat_template_kwargs": {"enable_thinking": False}}
+                choice = self.post(body)["choices"][0]
+                probs = choice["logprobs"]
+                content = "".join(e["token"] for e in probs["content"])
+                calls = ["".join(e["token"] for e in group["content"]) for group in probs["tool_calls"]]
+                self.assertEqual((content, calls), (first, [second]) if "bad" in first else ("", [first, second]))
+
     def test_a_dropped_call_leaves_no_logprobs(self):
         reply = '[THINK]ok[/THINK]Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
         for cap in (18, 30, 200):

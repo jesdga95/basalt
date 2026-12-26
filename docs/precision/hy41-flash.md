@@ -200,3 +200,35 @@ drafting enabled. All 120,832 FP32 values matched bitwise on every emitted row a
 On the NVFP4 variant at `f1b3a4c4eb`, both the 4,108- and 14,163-token WikiText-2 prefixes gave 256 identical picks with matched
 placement. With drafting disabled in both runs, raising capacity from 5,289 to 5,699 changed logits at
 zero-based rows 2 and 8 respectively. Both prefixes changed their first greedy pick at row 10.
+
+## STQ-Trellis (`PAIR1` v8) packs
+
+The community STQ-Trellis packs on [Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt)
+quantize all 41 × 512 routed experts directly from `tencent/Hy4.1-flash`'s BF16 checkpoint
+(`e08355106a4203e212bc512c809912a28d2509ff`) with Hessian-calibrated STQ-Trellis (`PAIR1` v8) coding, keeping the
+Q8_0 / BF16 dense trunk, SigLIP2 vision tower, E4M3 Engram table (`59.01 GiB`, read by row by default via `--ple-io direct`),
+and DFly2.1 drafter intact.
+
+Measured against the same BF16 WikiText-2 reference (`hy41flash-bf16-base.kld`, revision
+`a9683535040db0329dc217f9b307b1bec4125136`, base PPL `31.7396`, 100 chunks / 25,500 predictions, `T 1`, `--kv fp16`)
+on two RTX PRO 6000 Blackwell cards in `split` mode with `--ple-io ram` (100% VRAM residency, 0% CPU fallback, DFly2.1 loaded;
+placement therefore differs from the RTX 5090 + RTX 5060 Ti peer runs above):
+
+| Pack (SHA-256 prefix) | Avg bpw | Disk | Loaded (`--ple-io direct`) | Top-1 | Mean KLD | Median | p99 | PPL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Hy4.1-Flash-STQ-4.000bpw-exp.basalt` (`fc8a68ba`) | 4.000 | 139.57 GiB | ~78.2 GiB | 87.36% | 0.19599 | 0.02147 | 3.6763 | 33.3018 |
+| `Hy4.1-Flash-STQ-3.500bpw-exp.basalt` (`e493fa3a`) | 3.500 | 130.92 GiB | ~69.5 GiB | 86.32% | 0.22329 | 0.02695 | 3.6531 | 33.1552 |
+| `Hy4.1-Flash-STQ-3.000bpw-exp.basalt` (`3b4586ab`) | 3.000 | 122.27 GiB | ~60.9 GiB | 83.79% | 0.28973 | 0.03854 | 4.6259 | 34.2807 |
+
+```sh
+bin/basalt-bench --model Hy4.1-Flash-STQ-4.000bpw-exp.basalt --kld 100 --kld-t 1 --kld-base hy41flash-bf16-base.kld \
+    -- --kv fp16 --gpu 0,1 --gpu-mode split --ple-io ram
+```
+
+Decode smoke check with DFly2.1 active on the same two RTX PRO 6000 cards (`basalt-bench --model Hy4.1-Flash-STQ-4.000bpw-exp.basalt -t conv,struct,prose --seed 1 -- --kv fp16 --gpu 0,1 --gpu-mode split --ple-io ram`):
+
+| Pack | Conversation (tok/s, accept %, draft len) | Structured (tok/s, accept %, draft len) | Prose (tok/s, accept %, draft len) |
+| --- | ---: | ---: | ---: |
+| `Hy4.1-Flash-STQ-4.000bpw-exp.basalt` | 147 (57.0%, 2.32) | 353 (99.2%, 6.95) | 118 (48.2%, 1.37) |
+| `Hy4.1-Flash-STQ-3.500bpw-exp.basalt` | 142 (49.2%, 2.76) | 367 (99.1%, 6.96) | 122 (45.5%, 1.47) |
+| `Hy4.1-Flash-STQ-3.000bpw-exp.basalt` | 113 (57.6%, 2.19) | 286 (99.1%, 6.95) | 94 (50.8%, 1.29) |

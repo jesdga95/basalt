@@ -84,6 +84,55 @@ class PickSlot(unittest.TestCase):
         e.claim_slot(0, "s1")
         self.assertEqual(e.pick_slot([6700, 0, 0], 6750, "s1"), 1)
 
+    def test_a_short_shared_head_takes_an_empty_slot(self):
+        e = self.engine(4)
+        e.slot_held = [9000, 0, 137000, 111000]     # three long chats share a 2400-token start; one lost its slot
+        e.slot_used = [5.0, 0.0, 1.0, 2.0]
+        self.assertEqual(e.pick_slot([0, 0, 2400, 2400], 135000), 1)
+        self.assertEqual(e.pick_slot([0, 0, 137000, 2400], 138000), 2)     # a continuation keeps its slot
+        self.assertEqual(e.pick_slot([0, 0, 2400, 0], 2500), 2)            # most of the prompt: its checkpoint
+        e.slot_cancelled = [False, False, True, False]
+        self.assertEqual(e.pick_slot([0, 0, 2400, 2400], 135000), 2)       # a cancelled slot is reused as before
+        e.slot_cancelled = [False] * 4
+        e.slot_busy[1] = True
+        self.assertEqual(e.pick_slot([0, 0, 2400, 2400], 135000), 2)       # nothing empty: the older of the two
+        e.slot_busy[1] = False
+        e.slot_owner = {0: "a", 1: "b", 2: "c", 3: "d"}
+        self.assertEqual(e.pick_slot([0, 0, 2400, 2400], 135000), 1)       # every slot owned, no session named
+
+    def test_an_empty_slot_waits_for_half_a_start_and_for_the_last_pass(self):
+        e = self.engine(2)
+        for held, size in ((10000, 11000), (11000, 10000)):
+            e.slot_held = [held, 0]
+            self.assertEqual(e.pick_slot([4999, 0], size), 1)              # under half of the shorter one
+            self.assertEqual(e.pick_slot([5000, 0], size), 0)
+        e.slot_held = [10000, 0]
+        for meet in (1023, 1024):
+            self.assertEqual(e.pick_slot([meet, 0], 11000, prefer=0), 0)   # the slot its last pass ended in
+        e.slot_owner = {0: "a", 1: "b"}
+        self.assertEqual(e.pick_slot([1024, 0], 11000, prefer=0), 1)       # not when another session owns it
+
+    def test_a_kept_turn_beats_an_empty_slot(self):
+        e = self.engine(2)
+        e.slot_held = [22000, 0]                    # the chat came back cut to under half of what its slot holds
+        self.assertEqual(e.pick_slot([10000, 0], 21000, turns={0}), 0)
+        self.assertEqual(e.pick_slot([10000, 0], 21000), 1)                # a shared start alone
+
+    def test_an_unowned_turn_competes_with_shorter_continuations(self):
+        e = self.engine(3)
+        e.slot_held = [2048, 585600, 0]
+        meet = [2048, 584157, 0]
+        self.assertEqual(e.pick_slot(meet, 587182, turns={1}), 1)
+        self.assertEqual(e.pick_slot(meet, 587182), 0)  # a shared start alone
+        e.claim_slot(1, "other")
+        self.assertEqual(e.pick_slot(meet, 587182, turns={1}), 0)
+
+    def test_an_unowned_turn_below_the_shared_head_minimum(self):
+        e = self.engine(2)
+        e.slot_held = [0, 2000]
+        self.assertEqual(e.pick_slot([0, 800], 900, turns={1}), 1)
+        self.assertEqual(e.pick_slot([0, 800], 900), 0)
+
     def test_a_cancelled_slot_reuses_its_checkpoint(self):
         e = self.engine(3)
         e.slot_held = [400, 0, 400]                 # below SHARED_HEAD_MIN: slot 0 ended cancelled, slot 2 ended normally
@@ -515,6 +564,44 @@ class ParallelService(ParallelCase):
         self.assertLessEqual(len(yields), max(1, len(long_q) // ProcessEngine.PASS_MIN), yields)
         self.assertFalse(any(self.engine.slot_busy))
 
+    def test_a_long_request_waiting_its_turn_does_not_block_the_free_slot(self):
+        """Two long requests wait for a slot. The first reads; the second is next in the slot line and may not read before
+        the first has ended. A short request takes the slot that is free meanwhile."""
+        self.start(2, multi=1, ready=8192)
+        first, second = "aaaa " * 1200, "bbbb " * 1300
+        done, errors, threads = {}, [], []
+
+        def go(t, n):
+            try:
+                self.assertTrue(self.chat(t, max_tokens=n)["choices"][0]["message"]["content"])
+                done[t] = time.time()
+            except Exception as e:   # noqa: BLE001 - reported below
+                errors.append(e)
+
+        def send(t, n, until):
+            threads.append(threading.Thread(target=go, args=(t, n)))
+            threads[-1].start()
+            deadline = time.time() + 5
+            while not until() and time.time() < deadline:
+                time.sleep(0.005)
+            self.assertTrue(until(), t)
+        e = self.engine
+        send("one LONGREPLY", 64, lambda: self.log.exists() and "GEN" in self.log.read_text())
+        send("two LONGREPLY", 40, lambda: sum(e.slot_busy) == 2)
+        send(first, 64, lambda: len(e.admission) == 1)
+        send(second, 64, lambda: len(e.admission) == 2)
+        deadline = time.time() + 20
+        while not (len(done) == 2 and sum(e.slot_busy) == 1) and time.time() < deadline:
+            time.sleep(0.005)
+        send("short", 64, lambda: "short" in done or first in done)
+        for th in threads:
+            th.join(30)
+        self.assertEqual(errors, [])
+        log = self.log.read_text().splitlines()
+        self.assertLess(done["short"], done[first], log)
+        self.assertLess(done[first], done[second], log)
+        self.assertFalse(any(e.slot_busy))
+
     def test_a_read_that_gave_way_finishes_before_another_long_one_starts(self):
         """Two long prompts and short ones: each short one interrupts the read that runs, and the second long read
         starts once the first has ended."""
@@ -651,6 +738,35 @@ class ParallelService(ParallelCase):
 class SessionAffinity(PickSlot):
     """A session header keeps a conversation in its own slot, so the next turn continues the K/V already there."""
 
+    def test_subagent_spares_parent_when_an_older_session_holds_spare_slots(self):
+        e = self.engine(4)
+        for i, owner in enumerate(("old", "old", "live", "live")):
+            e.claim_slot(i, owner)
+        e.slot_used = [1, 2, 3, 4]
+        e.slot_held = [16000, 16000, 200000, 150000]
+        e.slot_busy[3] = True
+        meet = [0, 0, 7000, 7000]
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 0)
+        self.assertEqual(e.slot_owner[0], "old")  # selection is read-only
+        self.assertEqual(e.pick_slot(meet, 30000, "live", turns={2}), 2)
+        self.assertEqual(e.pick_slot(meet, 30000, "live", prefer=2), 2)
+        self.assertIsNone(e.pick_slot(meet, 30000, "live", pin_session=True))
+        self.assertEqual(e.pick_slot([0, 0, 20000, 7000], 30000, "live"), 2)
+        e.slot_held[0:2] = [210000, 210000]
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+        e.slot_held[0:2] = [16000, 16000]
+        e.slot_busy[3] = False
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+        e.slot_busy[3] = True
+        e.slot_busy[1] = True
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+        e.slot_busy[1] = False
+        e.slot_used[1] = 5
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+        e.slot_used[1] = 2
+        e.claim_slot(1, "other")
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+
     def test_a_client_can_omit_the_replys_thinking(self):
         e = self.engine(3)
         e.claim_slot(0, "s")
@@ -665,6 +781,20 @@ class SessionAffinity(PickSlot):
         self.assertEqual(e.pick_slot(meet, 1250, turns=turns), 1)
         self.assertEqual(e.pick_slot(meet, 1250, "s"), 1)  # a different prompt with only the shared head
         self.assertEqual(e.pick_slot([1216, 0, 0], 1250, "s", turns=turns), 1)  # the slot changed
+
+    def test_another_adapters_slot_is_spared_and_not_continued(self):
+        """The engine tells a slot of another adapter as 0:<held>: no prefix to go on from, but a conversation to keep."""
+        e = self.engine(3)
+        sent = []
+        e._send = sent.append
+        e._drain_control = lambda *a, **kw: "PMATCH 7 0:9000 0:0 1216:1216"
+        meet, turns = e._meet(7, born=1, adapter="Qwen4%20pi")
+        self.assertEqual((meet, turns, e.slot_held), ([0, 0, 1216], set(), [9000, 0, 1216]))
+        self.assertEqual(e.pick_slot(meet, 9100, turns=turns), 2)
+        e._drain_control = lambda *a, **kw: "PMATCH 7 0:9000 0:0 0:1216"
+        meet, turns = e._meet(7, born=1)
+        self.assertEqual(e.pick_slot(meet, 9100, turns=turns), 1)        # the empty one
+        self.assertEqual(sent, ["PMATCH 7 adapter=Qwen4%20pi", "PMATCH 7"])
 
     def test_a_move_off_the_sessions_slot_is_logged(self):
         # #2885: a turn that parts from its own slot inside the slot's last reply, with no turn checkpoint there, goes
@@ -762,12 +892,35 @@ class SessionAffinity(PickSlot):
         self.hold(e, [[1, 2, 3, 4], [1, 2], [9]])
         self.assertEqual(self.pick(e, [7, 8], session="s1"), 1)            # all occupied: its least recently used
 
+    def test_sessionless_replacement_releases_the_previous_owner(self):
+        e = self.engine(2)
+        e.claim_slot(0, "old")
+        e.claim_slot(1, "other")
+        e.slot_used = [1.0, 2.0]
+        e.slot_held = [4096, 2048]
+        self.assertEqual(e.pick_slot([0, 0], 1200), 0)
+        e.claim_slot(0, None)
+        e.slot_busy[0] = True
+        # The old session has no request running and can take the other idle slot.
+        self.assertEqual(e.pick_slot([0, 0], 5000, "old", pin_session=True), 1)
+        self.assertEqual(e.slot_owner, {1: "other"})
+
+    def test_sessionless_turn_stays_on_a_reclaimed_slot(self):
+        e = self.engine(2)
+        e.claim_slot(1, "old")
+        e.slot_busy[0] = True
+        self.assertEqual(e.pick_slot([0, 0], 584157), 1)
+        e.claim_slot(1, None)
+        e.slot_busy[0] = False
+        e.slot_held = [2048, 585600]
+        self.assertEqual(e.pick_slot([2048, 584157], 587182, turns={1}), 1)
+
     def test_no_session_behaves_exactly_as_before(self):
         e = self.engine(3)
         self.hold(e, [[1, 2, 3], [], [1, 2, 3, 4, 5]])
         e.slot_used = [5.0, 0.0, 9.0]
         before = [self.pick(e, p) for p in ([1, 2, 3, 4, 5, 6], [1, 2, 3, 9], [7, 8], [1, 2, 3])]
-        e.claim_slot(0, None)            # a claim with no session is a no-op
+        e.claim_slot(0, None)            # an unowned slot stays unowned
         self.assertEqual(e.slot_owner, {})
         after = [self.pick(e, p, None) for p in ([1, 2, 3, 4, 5, 6], [1, 2, 3, 9], [7, 8], [1, 2, 3])]
         self.assertEqual(before, after)

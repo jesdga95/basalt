@@ -271,6 +271,37 @@ int main() {
         }
     }
 
+    // 2b. A shift in free VRAM leaves a partial extension, closed_wanted reports the remainder, and room returning regrows it.
+    {
+        auto tier_p = std::make_unique<core::ExpertTier>(make_spec(0, /*keep_homes=*/true, "grow-partial"));
+        auto& tier = *tier_p;
+        if (!open_with_ext(tier, 0, /*keep_homes=*/true)) return 1;
+        const int64_t full_slots = tier.slots();
+        tier.shrink();
+        const int64_t base_slots = tier.slots();
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        CHECK(core::device_memory(-1, free_b, total_b, why));
+        const uint64_t full_ext_bytes = (uint64_t) (kTotalTarget - kBaseTarget) * one_each;
+        const uint64_t half_room = full_ext_bytes / 2;
+        if (free_b > half_room + (1ull << 20)) {
+            tier.set_free_floor((int64_t) ((free_b - half_room) >> 20));
+            tier.grow_start();
+            CHECK(tier.grow_finish());
+            const int64_t partial_slots = tier.slots();
+            CHECK(partial_slots > base_slots && partial_slots < full_slots);
+            CHECK(tier.closed_wanted(0) > 0);
+            tier.set_free_floor(-1);
+            tier.grow_start();
+            CHECK(tier.grow_finish());
+            CHECK(tier.slots() == full_slots);
+            CHECK(tier.closed_wanted(0) == 0);
+            int n_res = 0;
+            CHECK(verify_all_resident(tier, 0, data, blob, n_res));
+            CHECK(n_res == full_slots);
+        }
+    }
+
     // 3. Copies-only tier: lend_all -> reclaim(restore=false) -> grow_start -> grow_finish syncs stream-0 base zeroing.
     {
         auto tier_p = std::make_unique<core::ExpertTier>(make_spec(0, /*keep_homes=*/false, "grow-copies")); auto& tier = *tier_p;

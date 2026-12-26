@@ -38,6 +38,9 @@ public:
     void report_copies(int64_t& slots, uint64_t& bytes) const;
     int64_t copy_hits() const;
     void new_request();
+    void rearm_copies();
+    /// Release temporary decode copies, synchronize, and rebuild device tables without consuming pending window choices.
+    bool release_copies(cudaStream_t stream, std::string& err);
 
     /// The current tables have at least one expert off the main card.
     bool off_card() const;

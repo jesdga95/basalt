@@ -51,6 +51,7 @@ int main() {
     started.sessions.push_back(std::move(session));
     SessionRuntime rt(opts, model_file, err, started);
     rt.policy.emplace(1, 0.03, false, false);
+    rt.conversations.emplace(0, 0);      // off, as init_before_input() makes it: a restore limits its reuse either way
     rt.solo_slot = rt.admit_slot = -1;   // as dispatch() leaves them for a request in no slot
     rt.line = "GEN 3 1,2,3,4";
     const Flow flow = SessionRequest(rt).execute();

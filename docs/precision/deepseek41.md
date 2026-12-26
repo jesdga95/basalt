@@ -133,6 +133,17 @@ adaptive placement (116 main copies, loans and promotions active) stay within no
 | Frozen, zero loans (`--expert-cache 4000`) | banded -> striped (`42.9%/34.2% -> 34.6%/42.6%`, CPU `22.8%`) | 2.8059 -> 2.8021 | 0.99867 (0.99553 to 1.00182) | 0.22673 -> 0.22663 | -0.00010 (-0.00166 to +0.00146) | 85.68% -> 85.75% | +0.06 pp (-0.12 to +0.25) |
 | Default adaptive | banded -> striped (`55.7%/42.3% -> 36.9%/61.2%`, CPU `1.7% -> 1.6%`) | 2.8072 -> 2.8093 | 1.00074 (0.99779 to 1.00371) | 0.22848 -> 0.22687 | -0.00160 (-0.00306 to -0.00015) | 85.62% -> 85.68% | +0.06 pp (-0.13 to +0.26) |
 
+On one card, letting an STQ pack's main card homes give way to more used RAM experts of the same size also moves experts between the
+CPU and the card. Fixed against moving homes, on the same base, chunks and `T`, with the 1214 STQ 2.75 bpw pack, `--kv fp8` and
+nothing in the file, both KLD differences stay within noise, and Top-1 shows no drop beyond noise. The base is the 1017 checkpoint, so
+the paired columns carry the result, not the means. The fixed build also kept room for a read-ahead ring it never started, which is
+why it has fewer homes in the automatic row:
+
+| Placement | Experts promoted | CPU share | PPL ratio (B/A) | KLD mean | Paired KLD (B - A, 95% CI) | Paired Top-1 (95% CI) |
+|---|---|---|---:|---:|---:|---:|
+| Pinned, no copy slots (`--diag-tier-vram 149 --diag-tier-ram 235`) | 0 -> 43,249 | 19.4% -> 3.9% | 1.00091 (0.99917 to 1.00260) | 0.25850 -> 0.25852 | +0.00002 (-0.00107 to +0.00115) | -0.04 pp (-0.20 to +0.11) |
+| Automatic (homes 155 -> 160, copy slots 16 -> 11) | 406,208 -> 162,712 | 7.5% -> 1.8% | 0.99990 (0.99812 to 1.00174) | 0.25910 -> 0.25928 | +0.00018 (-0.00089 to +0.00122) | +0.17 pp (+0.01 to +0.33) |
+
 ## Against llama.cpp
 
 Basalt's kernels are its own ports of the same graph. Per-layer tensors on the same weights, relative RMS: router logits 1e-7 (decode),

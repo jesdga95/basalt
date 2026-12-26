@@ -24,6 +24,10 @@ if(BUILD_TESTING)
   target_link_libraries(peer_share_parity PRIVATE peer_share core ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME peer_share_parity COMMAND peer_share_parity)
   set_tests_properties(peer_share_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  add_executable(peer_share_policy_test tests/prefill/peer_share_policy_test.cpp)
+  target_include_directories(peer_share_policy_test PRIVATE include src)
+  target_link_libraries(peer_share_policy_test PRIVATE warnings)
+  basalt_cpu_test(NAME peer_share_policy_test COMMAND peer_share_policy_test)
   if(BASALT_PEER_ARCH_FLAGS)
     # its SwiGLU runs on the second card, which may be an older peer
     set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS
@@ -286,6 +290,9 @@ if(BUILD_TESTING)
   # NVFP4 on the CPU tier: AVX2/AVX-512 dots vs plain C, the expert with its tail scales vs a double reference
   basalt_gpu_test(NAME native_expert_parity_nvfp4 COMMAND native_expert_parity --synthetic nvfp4/nvfp4 nvfp4/nvfp4)
   set_tests_properties(native_expert_parity_nvfp4 PROPERTIES TIMEOUT 120)
+  # A different shape exercises the requested row strides in the generator and the reference paths.
+  basalt_gpu_test(NAME native_expert_parity_nvfp4_1536 COMMAND native_expert_parity --synthetic nvfp4/nvfp4@1536:1536)
+  set_tests_properties(native_expert_parity_nvfp4_1536 PROPERTIES TIMEOUT 120)
   add_executable(exl3_rows_parity tests/kernels/exl3_rows_parity.cpp)
   target_include_directories(exl3_rows_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(exl3_rows_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
