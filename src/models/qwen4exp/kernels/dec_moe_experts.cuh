@@ -261,12 +261,19 @@ __device__ __forceinline__ bool dm_formats_built(const NativeExpertLayout& L) {
     }
 }
 
-// The phases as functions a kernel calls, once a ring each: the kernels of a file that serve every format
-// (dm_experts_any) share one compiled body a format.  Q2_0 rows run two a warp as well (gu2.cuh's kGu2Q2).
+// The phases as dm_experts_any runs them, once a ring each.  Most are functions the kernel calls: a body compiled by
+// itself takes less time than inlined among all the others, and its rows are read as fast or faster.  The gate/up formats
+// that run two rows a warp (gu2.cuh) use every register a thread has here and lose up to 15 % in a call: those are inlined.
 template<int TG, int TU = TG>
-__device__ __noinline__ DmGuItems dm_experts_gu_fn(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate,
-                                                   float* up, unsigned int* done, int b, int nb, bool gu2) {
+__device__ __noinline__ DmGuItems dm_experts_gu_call(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate,
+                                                     float* up, unsigned int* done, int b, int nb, bool gu2) {
     return dm_experts_gu<TG, true, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
+}
+template<int TG, int TU = TG>
+__device__ __forceinline__ DmGuItems dm_experts_gu_fn(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate,
+                                                      float* up, unsigned int* done, int b, int nb, bool gu2) {
+    if constexpr (kGu2Q2<TG>) return dm_experts_gu<TG, true, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
+    else return dm_experts_gu_call<TG, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
 }
 template<int TD>
 __device__ __noinline__ void dm_experts_down_fn(DmShared& sm, const NativeExpertLayout& L, float* gate, float* up, float* out,
