@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "models/mistral5/decode_copies_state.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -171,7 +172,7 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
         cudaGetLastError();
         return 0;
     }
-    return m_.tier()->closed_wanted(free_b);
+    return m_.tier()->closed_wanted(decode_copies_available_vram(free_b, m_.experts()->copy_bytes(), m_.idle_kept_bytes(this)));
 }
 
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
@@ -311,13 +312,22 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     // During an external loan the reserved bytes may already be in use. Pay for the
     // encoder from the remaining copies and return only the segments it closed.
     const int64_t boundary = tier && m_.vram_loan() ? tier->mapped_base() : -1;
-    const bool borrow = tier && (boundary >= 0 || free_b < tier->free_floor() + room);
+    const uint64_t required = tier ? room + (boundary >= 0 ? 0 : tier->free_floor()) : 0;
+    bool borrow = tier && (boundary >= 0 || free_b < required);
     if (borrow) {
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
         tier->settle();
-        const uint64_t required = room + (boundary >= 0 ? 0 : tier->free_floor());
+        if (boundary < 0) {
+            if (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+                if (free_b >= required) borrow = false;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
+    if (borrow) {
         bool tier_ok = true;
         if (tier->partial_lend()) {
             // Desktop use on WDDM (or another card owner) can take back part of the room a lend just freed. Lend in
