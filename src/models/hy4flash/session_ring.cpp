@@ -242,7 +242,8 @@ bool Session::file_open(std::string& err) {
             return false;
         }
     }
-    if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err)) {
+    // The pack is also opened through the file cache on m_.fd() and in the expert tier (mapped_elsewhere=true).
+    if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err, /*mapped_elsewhere=*/true)) {
         file_close();
         return false;
     }
@@ -266,37 +267,59 @@ void Session::file_close() {
     }
 }
 
+// The card whose device is current on this thread (the ring's thread and the main one may be on different cards).
+int Session::file_card() const {
+    int dev = m_.device();
+    cudaGetDevice(&dev);
+    return split_ && dev == m_.card_device(1) ? 1 : 0;
+}
+
+// The buffer the next batch is read into, once its prior copies have landed, with `card`'s event for the new ones made; -1
+// with `err`. The caller holds file_mu_ from here until the batch's copies are fenced (file_fence).
+int Session::file_buffer(int card, std::string& err) {
+    const int h = file_next_;
+    file_next_ ^= 1;
+    for (int c = 0; c < 2; ++c) {   // the buffer's prior copies have landed on either card
+        if (!file_copied_[c][h]) continue;
+        const cudaError_t se = cudaEventSynchronize(file_copied_[c][h]);
+        if (se != cudaSuccess) {
+            cudaGetLastError();
+            err = std::string("waiting for pack-read copy event failed: ") + cudaGetErrorString(se);
+            return -1;
+        }
+    }
+    if (!file_copied_[card][h] &&
+        cudaEventCreateWithFlags(&file_copied_[card][h], cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot create the event for experts read from the pack";
+        return -1;
+    }
+    return h;
+}
+
+// Buffer `h` is free again once the copies queued on `s` so far have landed.
+bool Session::file_fence(int card, int h, cudaStream_t s, std::string& err) {
+    const cudaError_t re = cudaEventRecord(file_copied_[card][h], s);
+    if (re == cudaSuccess) return true;
+    cudaGetLastError();
+    err = std::string("recording pack-read copy event failed: ") + cudaGetErrorString(re);
+    return false;
+}
+
 // `to` holds (expert, device destination) pairs of tier layer tl.
 bool Session::copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>& to, cudaStream_t s, std::string& err) {
     std::lock_guard<std::mutex> g(file_mu_);
     if (!file_open(err)) return false;
     const double t0 = now_ms();
-    int dev = m_.device();
-    cudaGetDevice(&dev);
-    const int card = split_ && dev == m_.card_device(1) ? 1 : 0;
+    const int card = file_card();
     const int l = tl + tier_lo_c_;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
     const uint64_t base = m_.pack().experts_range.offset + el.offset;
     std::vector<core::FileReads::Blob> blobs;
     for (size_t b0 = 0; b0 < to.size(); b0 += kStageExperts) {
         const size_t n = std::min<size_t>(kStageExperts, to.size() - b0);
-        const int h = file_next_;
-        file_next_ ^= 1;
-        for (int c = 0; c < 2; ++c) {   // the buffer's prior copies have landed on either card
-            if (!file_copied_[c][h]) continue;
-            const cudaError_t se = cudaEventSynchronize(file_copied_[c][h]);
-            if (se != cudaSuccess) {
-                cudaGetLastError();
-                err = std::string("waiting for pack-read copy event failed: ") + cudaGetErrorString(se);
-                return false;
-            }
-        }
-        if (!file_copied_[card][h] &&
-            cudaEventCreateWithFlags(&file_copied_[card][h], cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
-            err = "cannot create the event for experts read from the pack";
-            return false;
-        }
+        const int h = file_buffer(card, err);
+        if (h < 0) return false;
         blobs.clear();
         for (size_t i = 0; i < n; ++i)
             blobs.push_back({base + (uint64_t) to[b0 + i].first * el.blob_bytes, el.blob_bytes, file_host_[h] + stride_ * i});
@@ -313,12 +336,7 @@ bool Session::copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>
                 return false;
             }
         }
-        const cudaError_t re = cudaEventRecord(file_copied_[card][h], s);
-        if (re != cudaSuccess) {
-            cudaGetLastError();
-            err = std::string("recording pack-read copy event failed: ") + cudaGetErrorString(re);
-            return false;
-        }
+        if (!file_fence(card, h, s, err)) return false;
     }
     n_stage_file_ += (int64_t) to.size();
     t_file_ms_ = t_file_ms_ + (now_ms() - t0);

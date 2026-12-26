@@ -12,6 +12,7 @@ Each model has one page for what it computes in and what each rounding costs. Th
 - [Qwen3.8-27B](qwen38-27b.md): the dense stack's roundings and quality against its BF16 reference.
 - [Qwen4-35B-A3B](qwen4-35b-a3b.md): the pack's per-part formats, decode and prompt roundings, and quality against its BF16
   reference by kind.
+- [Qwen4-35B-A3B automatic prefill](qwen4-35b-a3b-prefill.md): the effect of overlapping direct n-gram reads on decode quality.
 - [Qwen4-35B-A3B in tensor mode](qwen4-35b-a3b-tensor.md): how two cards sum their halves, and the cost against one card and BF16.
 - [Qwen4-35B-A3B peer-side prompt reduction](qwen4-35b-a3b-peer-reduce.md): fixed-split peer-side FP32 reduction in routed prompt prefill, and paired quality-suite results against raw return.
 - [Qwen3.6-35B-A3B](qwen36-35b-a3b.md): NVFP4 routed experts, KV cache roundings, and quality against its BF16 reference.

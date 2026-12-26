@@ -81,7 +81,7 @@ struct Shared {
     float* mx_gu = nullptr;                                              // the MLP's gate and up rows [2][R][n_ff]
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
-    float* attn_scr = nullptr;
+    float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]
     int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
@@ -261,6 +261,9 @@ public:
 
 private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
+    model::Result encode_large_image_pair(const std::vector<uint8_t>& first_file, const std::vector<uint8_t>& second_file,
+                                          int first_patches, int second_patches,
+                                          model::ImageEncoding& first, model::ImageEncoding& second);
     void clear_graphs();
     void evict_graphs(uint64_t keep_bucket);
     static model::Result stale() {

@@ -206,6 +206,14 @@ class Monitor:
             record["_pending_tool"] = read
         turn.callback(stop)
 
+    def note_timings(self, timings):
+        """Remember this request's figures for replies that do not include timings."""
+        record = getattr(self.trace, "record", None)
+        if record is not None and timings:
+            with self.lock:
+                if not record["timings"]:
+                    record["timings"] = dict(timings)
+
     def finish(self):
         """Close this request's record; safe to call more than once."""
         record = getattr(self.trace, "record", None)
@@ -223,10 +231,6 @@ class Monitor:
                     record["http_status"] = 200          # a stream that did not fail never goes through _json
                 if record["state"] != "error":
                     record["state"] = "completed"
-                if not record["timings"]:
-                    last = getattr(self.svc, "last_timings", None)
-                    if isinstance(last, dict):
-                        record["timings"] = dict(last)
         self.trace.record = None
 
     # ------------------------------------------------------------------ capture

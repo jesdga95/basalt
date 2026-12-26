@@ -1,7 +1,9 @@
 // tests/core/expert_tier_shared_test.cpp - the shared canonical RAM region on a synthetic pack: the owner
 // populates every expert; a second tier in this process attaches to the same region and resolves the same
 // bytes; lookup/promotion churn never writes into the region; with no share token the tier stays private;
-// keep_homes placement (not complete copies-only) falls back to a working private tier.
+// keep_homes placement (not complete copies-only) falls back to a working private tier. On a unified-memory
+// device the shared cases cannot run (sharing is bypassed there), so same-token tiers are instead checked
+// to stay private.
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
@@ -82,12 +84,6 @@ int main() {
         std::printf("expert_tier_shared_test: no GPU, skipped\n");
         return 77;
     }
-    // Sharing is bypassed on unified-memory devices (see ExpertTier::open), so the shared-backing
-    // assertions below cannot hold there; skip with the UMA test's convention.
-    if (core::current_device_unified_memory()) {
-        std::printf("expert_tier_shared_test: unified memory device, skipped\n");
-        return 77;
-    }
     const std::string path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_shared_test.bin";
     std::vector<uint8_t> data((size_t) kLayers * kExperts * kBlob);
     {
@@ -99,6 +95,111 @@ int main() {
     const int fd = platform::open_fd_utf8(path);
     CHECK(fd >= 0);
     if (fd < 0) return 1;
+
+    if (core::current_device_unified_memory()) {
+        // Sharing is bypassed on unified-memory devices (ExpertTier::shared_probe probes only when
+        // !unified), so the shared-backing cases below cannot hold here and a unified-memory run validates none of
+        // that. What must hold instead: two tiers opened with the same share token stay private - correct
+        // bytes via ram_blob (RAM-resident), and a write through one tier's host mapping invisible to the
+        // other in every layer. diag_tier_ram pins every expert in RAM so both checks are unconditional.
+        const std::string utoken = "basalt-tier-shared-test-uma-" + std::to_string((long long) platform::process_id());
+        if (setenv("BASALT_RAM_TABLE_SHARE", utoken.c_str(), 1) != 0) {
+            std::fprintf(stderr, "unified private check: setenv BASALT_RAM_TABLE_SHARE failed\n");
+            platform::close_fd(fd);
+            std::remove(path.c_str());
+            return 1;
+        }
+        auto uma_spec = [&] {
+            core::ExpertTierSpec spec;
+            spec.area = "basalt test";
+            spec.name = "test";
+            spec.n_layers = kLayers;
+            spec.n_expert = kExperts;
+            spec.top_k = 1;
+            spec.n_embd = spec.n_ff = kDim;
+            for (int l = 0; l < kLayers; ++l)
+                spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * kBlob, kBlob, 0.f});
+            spec.path = path;
+            spec.fd = fd;
+            spec.range = core::FileRange(path, 0, data.size());
+            spec.shared_ram_ok = true;
+            spec.diag_tier_ram = kExperts;
+            spec.admit_uses = 1;
+            return spec;
+        };
+        float* h_rows_a = nullptr;
+        float* h_rows_b = nullptr;
+        if (cudaHostAlloc((void**) &h_rows_a, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
+            cudaSuccess) {
+            std::fprintf(stderr, "unified private check: cudaHostAlloc for tier a failed\n");
+            unsetenv("BASALT_RAM_TABLE_SHARE");
+            platform::close_fd(fd);
+            std::remove(path.c_str());
+            return 1;
+        }
+        if (cudaHostAlloc((void**) &h_rows_b, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
+            cudaSuccess) {
+            std::fprintf(stderr, "unified private check: cudaHostAlloc for tier b failed\n");
+            cudaFreeHost(h_rows_a);
+            unsetenv("BASALT_RAM_TABLE_SHARE");
+            platform::close_fd(fd);
+            std::remove(path.c_str());
+            return 1;
+        }
+        core::ExpertTier a(uma_spec());
+        core::ExpertTier b(uma_spec());
+        core::LoadPlan plan_a, plan_b;
+        std::string err_a, err_b;
+        const bool open_a = a.open(copies_only(), h_rows_a, plan_a, err_a) && load_tier(a, plan_a, err_a);
+        const bool open_b = b.open(copies_only(), h_rows_b, plan_b, err_b) && load_tier(b, plan_b, err_b);
+        if (!open_a) std::fprintf(stderr, "unified private tier a: %s\n", err_a.c_str());
+        if (!open_b) std::fprintf(stderr, "unified private tier b: %s\n", err_b.c_str());
+        CHECK(open_a && open_b);
+        if (open_a && open_b) {
+            for (core::ExpertTier* t : {&a, &b}) {
+                int checked = 0;
+                for (int l = 0; l < kLayers; ++l) {
+                    for (int e = 0; e < kExperts; ++e) {
+                        const uint8_t* p = t->ram_blob(l, e);
+                        CHECK(p != nullptr);
+                        if (p) {
+                            CHECK(std::memcmp(p, data.data() + ((size_t) l * kExperts + (size_t) e) * kBlob, kBlob) == 0);
+                            ++checked;
+                        }
+                        if (g_fail > 4) break;
+                    }
+                    if (g_fail > 4) break;
+                }
+                CHECK(checked == kLayers * kExperts);
+            }
+            for (int l = 0; l < kLayers; ++l) {
+                bool wrote = false;
+                for (int e = 0; e < kExperts && !wrote; ++e) {
+                    uint8_t* pa = const_cast<uint8_t*>(a.ram_blob(l, e));
+                    const uint8_t* pb = b.ram_blob(l, e);
+                    if (!pa || !pb) continue;
+                    const uint8_t saved_a = pa[100], saved_b = pb[100];
+                    pa[100] = (uint8_t) (saved_a ^ 0xFF);
+                    CHECK(std::memcmp(pa, pb, kBlob) != 0);
+                    CHECK(pb[100] == saved_b);
+                    pa[100] = saved_a;
+                    wrote = true;
+                }
+                CHECK(wrote);
+            }
+        }
+        CHECK(unsetenv("BASALT_RAM_TABLE_SHARE") == 0);
+        if (h_rows_a) cudaFreeHost(h_rows_a);
+        if (h_rows_b) cudaFreeHost(h_rows_b);
+        platform::close_fd(fd);
+        std::remove(path.c_str());
+        if (g_fail) {
+            std::fprintf(stderr, "expert_tier_shared_test: unified private check: %d failures\n", g_fail);
+            return 1;
+        }
+        std::printf("expert_tier_shared_test: unified memory private ok\n");
+        return 0;
+    }
 
     {   // Role admission at the rendezvous (H1/H2): a refused owner publishes nothing attachable, an attacher
         // is charged only by its own predicate, and admitted owner/attacher still rendezvous on one region.
