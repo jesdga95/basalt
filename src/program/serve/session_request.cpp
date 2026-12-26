@@ -82,7 +82,8 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
     if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
     const bool sampled = sampled_copies();
-    const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match, sampled)
+    const bool parts = is_tree && !std::equal(sbuf_.begin(), sbuf_.begin() + std::min(k, n_draft_), drafts_.begin());
+    const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match, sampled, parts)
                                                     : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match, sampled);
     if (pk.lookup) {
         T = std::min(pk.t, most);

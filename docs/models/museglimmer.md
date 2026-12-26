@@ -155,6 +155,7 @@ single card and on a two-card split when both cards have room for the wider wind
 An STQ pack on one card checks up to 32 rows of either.
 These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
 leaves the choice between a repeated passage and the neural drafts to the usual policy.
+Where a repeated passage and the neural drafts differ, the drafts keep a window while their last one was accepted to its end.
 When a whole series window matches and the series fills
 another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
 grammars keep the regular window.
@@ -163,7 +164,8 @@ grammars keep the regular window.
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
 second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
-stream in two layers at a time. The text model reads a picture's rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
+stream in two layers at a time, once for as many pictures or frame pairs as fit the largest picture's room; each gets the rows it
+gets alone. The text model reads their rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
 For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
 beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures

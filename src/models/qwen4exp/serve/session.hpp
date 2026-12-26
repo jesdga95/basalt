@@ -3,6 +3,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include "fixed_prefix.hpp"
 #include "basalt/core/head_draws.hpp"
 #include <limits>
 
@@ -35,6 +36,11 @@ public:
         return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
     }
     int64_t prompt_checkpoint_rows() const override;
+    std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const override {
+        if (!e_.tp.active || !e_.pf_parts.empty() || e_.o.prompt_cache_every != 0) return std::nullopt;
+        return fixed_prefix_cut(from, before, e_.sp.chunk(), e_.tp.sp.chunk(), e_.o.short_read,
+                                prefill_mixed_images());
+    }
     bool shares_prompt_prefixes() const override;
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
@@ -122,13 +128,15 @@ public:
 
     // pictures
     bool reads_patches() const override;
-    void images_begin(const std::vector<ImageKvHold>& holds) override { e_.vis_kv_holds = holds; }
+    void images_begin(const std::vector<ImageKvHold>& holds) override;
     basalt::model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                        basalt::model::ImageGrid& grid) override;
     basalt::model::Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
                                             size_t second_bytes, basalt::model::ImageEncoding& first,
                                             basalt::model::ImageEncoding& second) override;
-    bool pairs_images() const override { return e_.o.vision_in_engine && e_.tp.active && e_.aux_vis_enc != nullptr; }
+    bool pairs_images() const override {
+        return e_.o.vision_in_engine && e_.tp.active && e_.aux_vis_enc != nullptr && e_.aux_vis_command;
+    }
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     void images_done() override;
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,

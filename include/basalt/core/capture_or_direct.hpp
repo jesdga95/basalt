@@ -1,11 +1,11 @@
-// src/models/mistral5/capture_or_direct.hpp - a shape's work captured as a graph, or run direct when the card has no memory for the graph.
+// include/basalt/core/capture_or_direct.hpp - a shape's work captured as a graph, or run direct when the card has no memory for the graph.
 #pragma once
 
 #include <cuda_runtime.h>
 
 #include <string>
 
-namespace basalt::models::mistral5 {
+namespace basalt::core {
 
 enum class CaptureRun { Captured, Direct, Failed };
 
@@ -27,4 +27,12 @@ CaptureRun capture_or_direct(Graph& graph, Stream stream, Body&& body, Recover&&
     return CaptureRun::Direct;
 }
 
-}  // namespace basalt::models::mistral5
+/// The usual `recover`: the error taken back and the stream drained; false when the stream itself failed.
+inline bool capture_dropped(cudaStream_t stream, std::string& err) {
+    (void) cudaGetLastError();
+    const cudaError_t rc = cudaStreamSynchronize(stream);
+    if (rc != cudaSuccess) err = cudaGetErrorString(rc);
+    return rc == cudaSuccess;
+}
+
+}  // namespace basalt::core

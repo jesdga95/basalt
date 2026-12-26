@@ -94,6 +94,12 @@ int main(int argc, char** argv) {
         bool ready = false;
         std::thread sleeper([&] {
             std::lock_guard<std::mutex> lk(held);
+            // A protocol writer stuck in a write to a full pipe holds this lock.
+#if defined(_WIN32)
+            _lock_file(stdout);
+#else
+            flockfile(stdout);
+#endif
             {
                 std::lock_guard<std::mutex> rk(ready_mu);
                 ready = true;
@@ -109,6 +115,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         std::fputs("before-hard-exit\n", stderr);
+        basalt::core::release_gpu_fn().store([](std::FILE* f) { std::fputs("released-waits\n", f); });
         basalt::core::end_engine(basalt::core::kStallExit);
     }
     using namespace basalt::platform;
@@ -243,6 +250,10 @@ int main(int argc, char** argv) {
     check(spawn_piped({self, "--hard-exit"}, hard_log, hard, hard_err), "hard-exit child starts: " + hard_err);
     if (hard.in_fd >= 0) {
         const int rc = child_wait(hard.child, 10000);
+        if (rc == -1) {
+            child_terminate(hard.child);
+            child_wait(hard.child, -1);
+        }
         check(rc == basalt::core::kStallExit, "end_engine hard-exits promptly with kStallExit (70)");
         close_fd(hard.in_fd);
         close_fd(hard.out_fd);
@@ -250,6 +261,7 @@ int main(int argc, char** argv) {
         std::ifstream hf(hard_log);
         std::string all((std::istreambuf_iterator<char>(hf)), std::istreambuf_iterator<char>());
         check(all.find("before-hard-exit") != std::string::npos, "end_engine flushes stderr before terminating");
+        check(all.find("released-waits") != std::string::npos, "stall exit releases GPU waits with stdout locked");
         check(all.find("atexit-ran") == std::string::npos, "end_engine bypasses atexit and DLL teardown");
     }
     std::remove(hard_log.c_str());

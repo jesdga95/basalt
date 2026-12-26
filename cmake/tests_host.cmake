@@ -20,6 +20,11 @@ set_tests_properties(ram_table_shared_processes_test PROPERTIES TIMEOUT 900)
 add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
 target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})
 basalt_cpu_test(NAME gpu_mem_info_test COMMAND gpu_mem_info_test)
+# a window's work captured as a graph, or run direct when the graph finds no device memory (CPU only).
+add_executable(capture_or_direct_test tests/core/capture_or_direct_test.cpp)
+target_link_libraries(capture_or_direct_test PRIVATE core ${_gpu_runtime_target})
+basalt_embed_manifest(capture_or_direct_test)
+basalt_cpu_test(NAME capture_or_direct_test COMMAND capture_or_direct_test)
 
 # A path carried as UTF-8 reaching the OS intact: the seam in both directions, and a path past 260 chars
 # (longPathAware). The program also runs itself as a child with a non-ASCII name as one argument, which is how a
@@ -253,6 +258,14 @@ target_link_libraries(expert_tier_split_test PRIVATE expert_tier ${_gpu_runtime_
 basalt_embed_manifest(expert_tier_split_test)
 basalt_gpu_test(NAME expert_tier_split_test COMMAND expert_tier_split_test)
 set_tests_properties(expert_tier_split_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# pinned host staging ring for VRAM promotions from pageable RAM layers (needs a GPU)
+add_executable(expert_tier_pageable_test tests/core/expert_tier_pageable_test.cpp)
+target_include_directories(expert_tier_pageable_test PRIVATE include ${_gpu_include_directories})
+target_compile_definitions(expert_tier_pageable_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(expert_tier_pageable_test PRIVATE expert_tier ${_gpu_runtime_target})
+basalt_embed_manifest(expert_tier_pageable_test)
+basalt_gpu_test(NAME expert_tier_pageable_test COMMAND expert_tier_pageable_test)
+set_tests_properties(expert_tier_pageable_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(exact_slots_test tests/core/exact_slots_test.cpp)
 target_include_directories(exact_slots_test PRIVATE include)
 target_link_libraries(exact_slots_test PRIVATE warnings)

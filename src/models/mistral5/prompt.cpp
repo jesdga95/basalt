@@ -32,7 +32,6 @@ namespace mx = basalt::prefill::mxfp8;
 namespace {
 
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
-
 constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
 
@@ -861,6 +860,7 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
 void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                          bool accumulate, cudaStream_t st) {
     const cublasHandle_t h = (cublasHandle_t) blas_;
+    // after the stream, which resets a handle to the default pool this model's start shrinks (blas_own_workspaces)
     cublasSetStream(h, st);
     cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
     const float one = 1.0f, beta = accumulate ? 1.0f : 0.0f;

@@ -1,6 +1,7 @@
 // src/kernels/cuda/native_mmvq_mx_cpasync.cuh - the MXFP8 block layout constant and cp.async stage helpers.
 #pragma once
 
+#include "basalt/kernels/ptx_async.cuh"
 #include "mx_mma.cuh"
 
 #include <cuda_runtime.h>
@@ -15,15 +16,12 @@ namespace mx_cpasync {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mx_cp_async_ca_16(void* smem_ptr, const void* gmem_ptr) {
-    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+    ptx::cp_async_ca_16(smem_ptr, gmem_ptr);
 }
-__device__ __forceinline__ void mx_cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::);
-}
+__device__ __forceinline__ void mx_cp_async_commit() { ptx::cp_async_commit(); }
 template <int N>
 __device__ __forceinline__ void mx_cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+    ptx::cp_async_wait<N>();
 }
 #endif
 
