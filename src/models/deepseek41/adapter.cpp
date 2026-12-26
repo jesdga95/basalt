@@ -15,6 +15,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
+#include "models/deepseek41/first_token_experts.hpp"
 #include "models/deepseek41/meta.hpp"
 #include "models/deepseek41/model.hpp"
 
@@ -134,6 +135,16 @@ public:
         const core::Json* used = geo ? geo->get("expert_used_count") : nullptr;
         if (const std::optional<int> c = model::finish_route_flags(o, used ? (int) used->num() : 0, kRoutePriorBare, "basalt deepseek41"))
             return c;
+        if (o.short_text_guard && meta) {
+            const core::Json* name = kv ? kv->get("general.name") : nullptr;
+            if (!name || name->s.find(kFirstTokenCheckpoint) == std::string::npos) {
+                basalt::log::error("basalt deepseek41", "--short-text-guard is made for DeepSeek-V4.1-Flash-1214; this pack is %s",
+                                   name ? name->s.c_str() : "unnamed");
+                return 2;
+            }
+            o.lossy.push_back({"--short-text-guard", "--short-text-guard: texts of up to 128 tokens keep off the first token's "
+                                                     "experts, which is not the model's own routing"});
+        }
         if (!meta) return std::nullopt;
         const core::Json* native = kv ? kv->get("deepseek41.context_length") : nullptr;
         const ctxp::Plan p = ctxp::plan_context(o.max_context, native ? (int64_t) native->u64() : 0, UINT64_MAX, {}, fmt);

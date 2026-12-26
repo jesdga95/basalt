@@ -112,6 +112,7 @@ struct LoadRequest {
     std::vector<int> peer_reserves_mib; ///< reserves in peer order
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     bool prompt_replay = false;       ///< a read's layers past that one run its last window of rows only (changes output)
+    bool short_text_guard = false;    ///< a short text's rows keep off the experts of its first token (changes output)
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)

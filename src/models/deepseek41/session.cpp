@@ -144,6 +144,17 @@ bool Session::init(std::string& err) {
     }
     h_dfeat_ = wr.h_dfeat;
     h_feat_ = wr.h_feat;
+    if (m_.tiers().short_text_guard) {   // the first window fills them: the weights may not be on the card yet
+        head_bias_.assign((size_t) g_.n_layers, nullptr);
+        for (int il = 0; il < g_.n_layers; ++il) {
+            ToCard there(*this, m_.card_of(il));
+            if (cudaMalloc(&head_bias_[(size_t) il], (size_t) g_.n_expert * sizeof(float)) != cudaSuccess) {
+                err = "deepseek41: out of memory for the router biases of --short-text-guard";
+                return false;
+            }
+            allocs_.push_back(head_bias_[(size_t) il]);
+        }
+    }
     return true;
 }
 

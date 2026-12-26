@@ -861,6 +861,8 @@ private:
                 // picture rows select experts with the image bias
                 const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
+                const float* own = bias;
+                if (short_text && !embd) bias = m_.guarded_bias(il);
                 const float* nx = cd.normed + (size_t) r1 * n;
                 if (Tf >= 256 && n % 32 == 0) {
                     kernels::f32_rows_dot(nx, wf(il, "ffn_gate_inp.weight"), cd.rlogits, Tf, g_.n_expert, (int64_t) n, st);
@@ -868,6 +870,7 @@ private:
                 } else {
                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
+                if (bias != own && pos0 + r1 == 0) router_select(cd.rlogits, own, 1, ra, cd.ids, cd.rw, st);
                 if (cd.ffn) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);

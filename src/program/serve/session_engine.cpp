@@ -37,6 +37,7 @@ int SessionRuntime::init_before_input() {
         if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
         // a replayed read's rows are not a full read's: a server without the option must not resume them
         if (o.prompt_replay) text += " prompt-replay";
+        if (o.short_text_guard) text += " short-text-guard";   // other rows than without it
         // the bank steers every row the state holds: its whole contents join the identity, so a conversation
         // saved under another bank, or under none, is never restored; the whole file is hashed, since the sampled
         // helper leaves bytes between its windows unhashed in a large enough bank. A bank that

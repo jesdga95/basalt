@@ -13,6 +13,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
+#include "models/deepseek41/first_token_experts.hpp"
 #include "models/deepseek41/session.hpp"
 #include "basalt/ggml/ggml.h"
 
@@ -134,6 +135,12 @@ public:
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
+    /// --short-text-guard: a text's first token runs alone and a window ends where the text stops being short, so rows route
+    /// alike at any width.
+    int window_limit(int64_t pos) const override {
+        if (!m_.tiers().short_text_guard || pos >= kShortText) return 0;
+        return pos == 0 ? 1 : (int) (kShortText - pos);
+    }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;
@@ -398,6 +405,12 @@ private:
     DsModel& m_;
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
+    // --short-text-guard: the captured heads read their router bias here, [layer] on its card (empty without the option)
+    std::vector<float*> head_bias_;
+    int head_guarded_ = -1;      // whether head_bias_ holds the guarded biases (-1: not filled yet)
+    int64_t read_end_ = 0;       // the length of the prompt being read, its last token (the first window's) included
+    int64_t window_end_ = 0;     // the same while its rows run as windows, else 0
+    bool set_head_bias(bool guarded);
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     static constexpr int kHistoryCap = 4096;
     struct DrawnPack {

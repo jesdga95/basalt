@@ -177,7 +177,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
     ops_->stage_rows(T, normed_, row_st_);
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
-    router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    router(normed_, wf(il, "ffn_gate_inp.weight"), head_bias_.empty() ? wf(il, "exp_probs_b.bias") : head_bias_[(size_t) il], T, ra, rlogits_,
+           ids_, rw_, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                  lossy_->route_counts(), st);
@@ -222,12 +223,28 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
                          (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
     const int wmax = can_win ? kMaxWindow : 1;
     for (int i = 0; i < n;) {
-        const int w = std::min(wmax, n - i);
-        if (!step(tokens + i, w, pos + i, false, nullptr, nullptr, err)) return false;
+        const int w = !head_bias_.empty() && pos + i == 0 ? 1 : std::min(wmax, n - i);   // the first token keeps its experts
+        window_end_ = read_end_;
+        const bool ok = step(tokens + i, w, pos + i, false, nullptr, nullptr, err);
+        window_end_ = 0;
+        if (!ok) return false;
         i += w;
         if (progress) progress(i);
         if (stop && stop()) break;
     }
+    return true;
+}
+
+// The router biases of the captured heads for the coming window: they change when a text starts and when it passes the limit.
+bool Session::set_head_bias(bool guarded) {
+    if (head_bias_.empty() || head_guarded_ == (int) guarded) return true;
+    head_guarded_ = -1;   // until every layer has its own
+    for (int il = 0; il < g_.n_layers; ++il) {
+        ToCard there(*this, m_.card_of(il));
+        DS_CUDA(cudaMemcpyAsync(head_bias_[(size_t) il], guarded ? m_.guarded_bias(il) : wf(il, "exp_probs_b.bias"),
+                                (size_t) g_.n_expert * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+    }
+    head_guarded_ = guarded;
     return true;
 }
 
@@ -293,6 +310,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
         if (drafter_) drafter_->reset(dwin_);
     }
+    if (!set_head_bias(bars_first_token_experts(pos, std::max<int64_t>(pos + T, window_end_)))) return false;
     // Issue the first Engram layer's SSD reads immediately at window entry (before stage_token and embedding upload)
     // so they overlap both window setup and layer 0; defer later Engram layers until after the first Engram layer's
     // head launches so they never contend with it on the SSD queue.

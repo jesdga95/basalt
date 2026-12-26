@@ -102,6 +102,31 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
   chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
 - State is saved or resumed only at a read's end.
 
+### Short text guard
+
+`--short-text-guard` (off by default, **changes output**; DeepSeek-V4.1-Flash-1214 only). The checkpoint routes token 0 at the start of
+a text through a chain of its own experts, which make its hidden state very large. In a short text another token can take that chain,
+and the reply then breaks off or repeats itself ("Hi! How can / can I help you today?"). With the option, while prompt and reply
+together are at most 128 tokens, every text row but the one at position 0 keeps off these 22 experts
+([where the cause was found](https://github.com/sgl-project/sglang/pull/58929)). Rows past 128 tokens route as without the option,
+but they read the cache the first ones wrote: a chat that starts short and grows keeps its guarded rows, and one read again from its
+start at more than 128 tokens has none. The other way round, a short prompt that goes on from the cached start of a longer one keeps
+that start's unguarded rows.
+
+Measured on the STQ 1.75 bpw pack, an RTX 4090, `--spec 0`, frozen expert placement (a repeat gives the same rows), ± one standard
+error; KLD and NLL are against the same build without the option:
+
+| | without | with |
+|---|---:|---:|
+| Damaged replies to 40 greetings behind 0 to 96 words of system text (240) | 70 | 0 |
+| 48 texts in chat form, 121 tokens, the reply's 60 rows: NLL a token | | −0.009 ± 0.003 |
+| the same, mean KLD / same first choice | | 0.0085 ± 0.0005 / 95.8 % |
+| 72 pieces cut out of code, documentation and logs, no chat form, 119 rows: NLL a token | | +0.039 ± 0.006 |
+| the same, mean KLD / same first choice | | 0.055 ± 0.002 / 89.6 % |
+
+So chats gain and raw text that starts in the middle loses, most of it in its first 32 tokens: the option is for chats, not for
+completions of bare text.
+
 ### Prompt replay
 
 `--prompt-replay` (off by default, **changes output**) shortens the prompt skip: layers 20 to 39 run only a read's last 128

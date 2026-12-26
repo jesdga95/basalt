@@ -6,6 +6,7 @@ namespace basalt::models::deepseek41 {
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!may_go(r.pos)) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
+    read_end_ = r.pos + std::max<int64_t>(r.total_tokens, r.n_tokens + std::max<int64_t>(r.rows_after, 0)) + 1;
     settle_tier();
     {
         std::string fe;
@@ -83,6 +84,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (yl > 0) replay_layer_ = yl;
             prefill_->set_replay_from(from);
             set_replay_floor(prefillp::replay_floor(replay_floor_, r.pos, from));
+            prefill_->short_text = m_.tiers().short_text_guard && read_end_ <= kShortText;
             const bool ran = prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n);
             if (prefill_->left_rows() && (ran || replay_floor_ > 0))
                 whole_from_ = prefillp::whole_from(stop, kWindow, replay_floor_, kWindowSlots - kWindow);   // under a floor also a failed read's

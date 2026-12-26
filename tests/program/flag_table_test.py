@@ -61,6 +61,7 @@ CASES = [
     ("deepseek41", [], None, "prompt_replay=false"),
     ("deepseek41", ["--prompt-replay"], None, "prompt_replay=true"),
     ("mistral5", ["--prompt-replay"], 2, "unknown argument: --prompt-replay"),
+    ("deepseek41", ["--short-text-guard"], None, "short_text_guard=true"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone

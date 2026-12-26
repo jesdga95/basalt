@@ -21,6 +21,8 @@ public:
     std::function<void(int layer, const float* x, int T, void* stream)> layer_tap;
     /// Optional: a chunk of T tokens at pos0 has run; false with `err` fails the read.
     std::function<bool(int T, int64_t pos0, std::string& err)> chunk_done;
+    /// The next run()'s text rows, but for position 0, keep off the first token's experts (first_token_experts.hpp).
+    bool short_text = false;
     /// Runs tokens[0..n) at positions pos0.. through the layers, chunk by chunk, leaving the layer state exactly as
     /// n single-token steps would for what any token from the read's stop on reads. `rows_after`: positions between these
     /// tokens and the stop (-1 unknown): rows further from it than the layers past the first ratio-1 layer can see stop at

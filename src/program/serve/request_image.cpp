@@ -24,7 +24,7 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
     req_temperature = 0.0f;
     req_think_temperature = -1.0f;
     req_think_close = -1;
-    req_ppl_t = std::clamp(req_ppl_t, 1, most_rows);
+    req_ppl_t = runtime_.o.short_text_guard ? 1 : std::clamp(req_ppl_t, 1, most_rows);   // its windows end at 128 tokens
     return Flow::proceed;
 }
 

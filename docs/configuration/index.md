@@ -196,6 +196,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `prompt-tight-staging` | entry or engine | switch | off | Mistral 5 only. On a card without room for the prompt path's expert staging, try to read a long prompt in chunks, with one staging layer or a layer's experts in slices, before decode windows; with more than 64 experts of a layer off the card, one card and every expert layer MXFP4, only the slices are tried (a one-layer staging that already fits is kept). A read that does not fit, or a pack without MXFP4 experts on one card, still uses the windows. Faster where it applies; lower quality. [precision](../precision/mistral5.md#tight-staging) |
 | `no-prompt-skip` | entry or engine | switch | off | DeepSeek only. Run every row through every layer, the last one up to its attention. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip) |
 | `prompt-replay` | entry or engine | switch | off | DeepSeek only. **Changes output.** A prompt read runs layers 20 to 39 on its last 128 tokens only (and 8 more, which the window rings can step back), with windows clipped there. [precision](../precision/deepseek41.md#prompt-replay) |
+| `short-text-guard` | entry or engine | switch | off | DeepSeek-V4.1-Flash-1214 only. **Changes output.** While prompt and reply together are at most 128 tokens, only the first token uses the 22 experts that serve it. Stops short replies that break off or repeat themselves. [precision](../precision/deepseek41.md#short-text-guard) |
 
 ## Drafting
 
