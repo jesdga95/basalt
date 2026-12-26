@@ -27,6 +27,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/wait_abort.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
@@ -36,7 +37,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <chrono>
 #include <cstring>
 #include <random>
 #include <string>

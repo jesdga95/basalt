@@ -2,13 +2,13 @@
 #include "basalt/platform/process.hpp"
 
 #include "basalt/core/progress.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <climits>
 #include <csignal>
 #include <cstdlib>

@@ -32,13 +32,13 @@
 // is a miscount: it is reported once as a warning (and stops a debug build) and the total stays as announced.
 // Thread safe.
 #include <cassert>
-#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 namespace basalt::core {
 

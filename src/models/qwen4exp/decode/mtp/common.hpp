@@ -9,6 +9,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -49,7 +50,6 @@
 #include <memory>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

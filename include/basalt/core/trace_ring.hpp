@@ -9,9 +9,10 @@
 // a branch: no clock read, no store.  Header-only; no CUDA, no NVTX.
 #pragma once
 
+#include "basalt/platform/clock.hpp"
+
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>

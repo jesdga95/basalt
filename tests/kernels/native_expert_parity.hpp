@@ -11,6 +11,7 @@
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/ggml/ggml.h"
 #include "basalt/platform/compiler.hpp"
@@ -19,7 +20,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

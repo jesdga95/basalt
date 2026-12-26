@@ -21,12 +21,12 @@
 
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/cpu.hpp"
 
 #include <atomic>
 #include <cstdio>
 #include <memory>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>

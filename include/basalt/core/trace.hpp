@@ -8,10 +8,10 @@
 // inside a CUDA graph capture.
 #pragma once
 
-#include <chrono>
 #include <cstdint>
 
 #include "basalt/core/trace_ring.hpp"
+#include "basalt/platform/clock.hpp"
 
 #if defined(BASALT_NVTX) && BASALT_NVTX
 #include <nvtx3/nvToolsExt.h>

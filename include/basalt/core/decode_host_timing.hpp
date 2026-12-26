@@ -1,7 +1,8 @@
 #pragma once
 
+#include "basalt/platform/clock.hpp"
+
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <utility>
 

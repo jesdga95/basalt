@@ -14,10 +14,10 @@
 #include "kv_disk_test_util.hpp"
 #include "kv_stream_selection.hpp"
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
-#include <chrono>
 #include <thread>
 
 using kv_stream_test::selection;

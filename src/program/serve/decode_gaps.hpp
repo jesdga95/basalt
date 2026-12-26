@@ -15,7 +15,6 @@
 #pragma once
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -23,6 +22,7 @@
 
 #include "basalt/core/window_parts.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 namespace basalt::program::serve {
 

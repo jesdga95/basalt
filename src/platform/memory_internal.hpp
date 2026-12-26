@@ -2,13 +2,13 @@
 // huge-page policy a region asks about.
 #pragma once
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/working_set.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>

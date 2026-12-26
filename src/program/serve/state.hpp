@@ -24,6 +24,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
@@ -42,7 +43,6 @@
 #include <algorithm>
 #include <thread>
 #include <atomic>
-#include <chrono>
 #include <cerrno>
 #include <cmath>
 #include <condition_variable>

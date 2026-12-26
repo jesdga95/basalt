@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdarg>
@@ -22,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/dynlib.hpp"
 #include "basalt/platform/file.hpp"

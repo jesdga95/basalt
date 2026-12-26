@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/clock.hpp"
 #include "../../../program/serve/state.hpp"
 #include "runtime_figures.hpp"
 #include "basalt/adapter/apply.hpp"
@@ -70,7 +71,6 @@
 #include <cuda_runtime.h>
 
 #include <array>
-#include <chrono>
 #include <algorithm>
 #include <iostream>
 #include <future>

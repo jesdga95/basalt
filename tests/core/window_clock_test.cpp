@@ -9,8 +9,9 @@
 // running sums); the two-owners checks use fresh threads whose parts start at 0, so they read exact amounts.
 #include "basalt/core/window_clock.hpp"
 
+#include "basalt/platform/clock.hpp"
+
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <thread>

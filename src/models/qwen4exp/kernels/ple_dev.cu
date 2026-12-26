@@ -2,9 +2,9 @@
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
-#include <chrono>
 #include <mutex>
 #include <stdexcept>
 

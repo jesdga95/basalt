@@ -2,9 +2,9 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine_local.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 
 namespace basalt::models::qwen4exp::engine_local {
 

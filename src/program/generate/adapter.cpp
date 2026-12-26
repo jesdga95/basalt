@@ -20,6 +20,7 @@
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
@@ -27,7 +28,6 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/protocol.hpp"
 #include <cuda_runtime.h>
-#include <chrono>
 #include <cstdio>
 
 #include <atomic>
