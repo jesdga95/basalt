@@ -401,7 +401,7 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
         bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     }
     bk::NativeExpertLayout L = m_.pack().experts[(size_t) mw.layer].layout;
-    L.colmajor_down = m_.tier() && m_.tier()->sparse_down();
+    L.colmajor_down = m_.tier() && m_.tier()->fmt(mw.layer).sparse_down;
     L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,

@@ -1043,7 +1043,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
         for (int r = 0; r < rows; r += 256)
             bk::native_quantize_q8_1(lat + (size_t) r * LT, (uint8_t*) w_->exq + r * q8_row, LT, std::min(256, rows - r), st);
     }
-    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down(), dn_sectors = m_.tier() && m_.tier()->fmt(l).down_sectors;
+    const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down, dn_sectors = m_.tier() && m_.tier()->fmt(l).down_sectors;
     // a layer's units in turn (one unless sliced_), each waiting for its ring's copies
     for (int u = first_unit_[(size_t) l]; u < first_unit_[(size_t) l + 1]; ++u) {
         const Unit& unit = units_[(size_t) u];
@@ -1072,7 +1072,7 @@ void PromptPath::experts_pass(int l, int rows, cudaStream_t st) {
     const int NE = g.n_expert;
     const auto* up = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
     const auto* dn = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE);
-    const bool colmajor_dn = m_.tier()->sparse_down(), dn_sectors = m_.tier()->fmt(l).down_sectors;
+    const bool colmajor_dn = m_.tier()->fmt(l).sparse_down, dn_sectors = m_.tier()->fmt(l).down_sectors;
     const Chunk& c = chunks_[0];
     mx::quantize_tokens(c.lat, rows, g.n_latent, g.n_latent, pass_xq_, st);
     bk::moe_sort(c.ids, rows, g.n_used, NE, pass_eb_.sort_scr, pass_eb_.bounds, pass_eb_.tok, pass_eb_.dst, nullptr, st);
