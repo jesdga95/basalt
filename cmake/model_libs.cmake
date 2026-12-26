@@ -3,7 +3,7 @@
 
 # LoRA adapters and control vectors read from their files (host only)
 add_library(adapter_files STATIC src/adapter/adapter.cpp src/adapter/read_gguf.cpp src/adapter/read_peft.cpp)
-target_link_libraries(adapter_files PUBLIC artifact platform warnings)
+target_link_libraries(adapter_files PUBLIC artifact json platform warnings)
 # and held on the cards beside the weights
 add_library(adapter_bank STATIC src/adapter/bank.cpp src/adapter/apply.cpp)
 target_include_directories(adapter_bank PRIVATE ${_gpu_include_directories})
@@ -13,7 +13,7 @@ target_link_libraries(adapter_bank PUBLIC adapter_files kernels core ${_gpu_runt
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/session_check.cpp src/model/session_continuation.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/session_check.cpp src/model/session_continuation.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/batch_driver.cpp src/model/batch_window.cpp src/model/adapter.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(model PUBLIC artifact core_host warnings ${_gpu_runtime_target})

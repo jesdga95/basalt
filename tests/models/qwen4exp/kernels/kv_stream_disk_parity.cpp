@@ -18,6 +18,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <random>
 #include <thread>
 
 using kv_stream_test::selection;

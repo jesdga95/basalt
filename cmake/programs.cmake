@@ -5,7 +5,13 @@
 # ids, so a tokenizer is never on one side of a logit comparison.
 # The prompt path: batched prompt processing (tensor-core GEMMs through cuBLAS).
 
+# which slots decode together, and what a slow window is blamed on (no GPU, no model)
+add_library(serve_policy STATIC src/program/serve/batch_plan.cpp src/program/serve/decode_gaps.cpp)
+target_include_directories(serve_policy PUBLIC include)
+target_link_libraries(serve_policy PUBLIC platform warnings)
+
 add_library(serve_shared STATIC src/program/serve/commands.cpp
+            src/program/serve/runtime_state.cpp
             src/program/serve/batch_round.cpp
             src/program/serve/slot_window.cpp
             src/program/serve/protocol.cpp
@@ -29,7 +35,7 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/cli/tokens.cpp
             src/program/cli/help.cpp)
 target_include_directories(serve_shared PUBLIC include PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(serve_shared PUBLIC adapter_files tiers model engine_session grammar tokenizer spec trace_recorder ${_gpu_runtime_target})
+target_link_libraries(serve_shared PUBLIC serve_policy adapter_files tiers model engine_session grammar tokenizer spec trace_recorder ${_gpu_runtime_target})
 
 add_executable(basalt src/program/generate.cpp
                        src/program/generate/adapter.cpp
@@ -94,7 +100,7 @@ add_custom_target(git_stamp
 execute_process(COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${_git_stamp}
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_stamp.cmake)
 # the engine driven as a child process and the report logic, used by basalt-bench
-add_library(engine_session STATIC src/program/engine_session.cpp src/program/load_summary.cpp src/program/auto_plan.cpp src/program/community_row.cpp src/program/model_registry.cpp src/program/host_rates.cpp
+add_library(engine_session STATIC src/program/ppl_gate.cpp src/program/engine_session.cpp src/program/load_summary.cpp src/program/auto_plan.cpp src/program/community_row.cpp src/program/model_registry.cpp src/program/host_rates.cpp
             src/program/gpu_select.cpp src/program/image_loan.cpp)
 target_include_directories(engine_session PUBLIC include)
 find_package(Threads REQUIRED)
@@ -104,6 +110,11 @@ add_library(trace_recorder STATIC src/core/trace_recorder.cpp)
 target_include_directories(trace_recorder PUBLIC include)
 target_link_libraries(trace_recorder PRIVATE warnings platform Threads::Threads)
 # the GBNF grammar engine and the JSON-schema and tool-call grammar builders (CPU only, no engine dependency)
+# JSON text read and written in place (host only)
+add_library(json STATIC src/program/json_scan.cpp src/program/grammar/json_value.cpp)
+target_include_directories(json PUBLIC include)
+target_link_libraries(json PRIVATE warnings)
+
 add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/grammar_mask.cpp src/program/grammar/grammar_parse.cpp
             src/program/grammar/schema.cpp src/program/grammar/schema_tools.cpp src/program/grammar/schema_tool_params.cpp
             src/program/grammar/schema_free_text.cpp src/program/grammar/json_schema.cpp
@@ -112,14 +123,14 @@ add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/g
             src/program/grammar/schema_convert_visit.cpp
             src/program/grammar/guard.cpp src/program/grammar/json_key_guard.cpp src/program/script_guard.cpp)
 target_include_directories(grammar PUBLIC include)
-target_link_libraries(grammar PUBLIC platform PRIVATE warnings)
+target_link_libraries(grammar PUBLIC json platform PRIVATE warnings)
 
 # the C++ byte-level BPE tokenizer the engine runs on request text (CPU only)
 add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp src/program/tokenizer/bpe_merge.cpp
             src/program/tokenizer/unicode_flags.cpp src/program/tokenizer/pretok_qwen35.cpp
             src/program/tokenizer/pretok_glm4.cpp src/program/tokenizer/pretok_cased.cpp)
 target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenizer)
-target_link_libraries(tokenizer PUBLIC platform PRIVATE warnings)
+target_link_libraries(tokenizer PUBLIC json platform PRIVATE warnings)
 if(BUILD_TESTING)
   # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
   add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp src/program/tokenizer/bpe_merge.cpp
@@ -131,7 +142,7 @@ if(BUILD_TESTING)
   endif()
   target_include_directories(tokenizer_test PRIVATE include src src/program/tokenizer)
   target_compile_definitions(tokenizer_test PRIVATE _GLIBCXX_ASSERTIONS)
-  target_link_libraries(tokenizer_test PRIVATE warnings)
+  target_link_libraries(tokenizer_test PRIVATE json platform warnings)
   basalt_embed_manifest(tokenizer_test)
   if(BASALT_BUILD_BENCH)
     add_executable(tokenizer_bench tests/program/tokenizer_bench.cpp)

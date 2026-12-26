@@ -9,6 +9,9 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <iostream>
+#include <sstream>
+
 namespace basalt::program::serve {
 
 // ---- what the watchdog prints before it stops a stalled engine

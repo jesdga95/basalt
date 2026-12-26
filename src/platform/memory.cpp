@@ -2,6 +2,7 @@
 // This file: locking memory resident and the host regions.
 #include "memory_internal.hpp"
 #include <new>
+#include <sstream>
 #if defined(_WIN32)
 #include <psapi.h>
 #endif

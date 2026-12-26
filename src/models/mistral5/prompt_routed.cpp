@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <future>
 #include <stdexcept>
 
 namespace basalt::models::mistral5 {

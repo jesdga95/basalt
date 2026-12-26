@@ -3,6 +3,10 @@
 // RAM guard.
 #include "memory_internal.hpp"
 
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
 namespace basalt::platform {
 
 namespace {
