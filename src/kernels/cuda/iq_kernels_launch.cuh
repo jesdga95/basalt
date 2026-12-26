@@ -1,5 +1,5 @@
-// src/kernels/cuda/iq_kernels_launch.cuh - the launch helpers of iq_kernels.cu: the format predicates, the mmvq
-// and gate/up launches (with the tensor-core gate and the grid size) and the down launches.
+// src/kernels/cuda/iq_kernels_launch.cuh - the launch helpers of iq_kernels.cu: the format predicates and the gate/up
+// launches (with the grid size).
 #pragma once
 
 #include "gu2.cuh"
@@ -77,22 +77,6 @@ bool sm90_usable(const void* func) {
     }
     return v == 1;
 }
-// The codebook tables stay in constant memory here (blocks of 128 threads, one per 4 rows): staging their 2-8 KB per block
-// cost more than it saved, while the grouped expert kernels gain from it (bitwise the same either way).
-template<int TY>
-void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
-                 cudaStream_t s) {
-    const dim3 grid((unsigned) ((n_out + 3) / 4)), block(32, 4);
-    auto go = [&](auto kernel) { launch_pdl(kernel, grid, block, 0, s, W, rb, X, y, n_in, n_out, ncols); };
-    if constexpr (!kSplit<TY>) go(mmvq_kernel<TY>);
-    else if (g_old_kernels) go(mmvq_kernel<TY>);
-    else if (ncols <= 1) go(mmvq_multi_kernel<TY, 1>);
-    else if (ncols == 2) go(mmvq_multi_kernel<TY, 2>);
-    else if (ncols <= 4) go(mmvq_multi_kernel<TY, 4>);
-    else if (ncols <= 6) go(mmvq_multi_kernel<TY, 6>);
-    else go(mmvq_multi_kernel<TY, 8>);   // 8 at a time past 8
-}
-
 // swiglu_q8_1_entries_kernel's body after the wait
 __global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const float* __restrict__ gate,
                                                                       const float* __restrict__ up,
@@ -164,65 +148,6 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     if constexpr (!kSplit<TG>) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if (g_old_kernels) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-}
-
-// The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
-// through its generic path (not the n_ff 640 paths): n_ff 2304 of 256-value blocks, or NVFP4 at n_ff 1152 or 512.
-template<int TD>
-bool down_sub8(const NativeExpertLayout& L) {
-    if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 512;
-    else if constexpr (TD == 8 || TD == 46) return L.n_ff == 1152 && L.n_embd == 2304;   // Q8_0 at 1152 x 2304: 144 calls
-    else if constexpr (kDown40<TD> || TD == 42) return false;
-    else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
-}
-
-// a down kernel that takes `dep`: as a programmatic dependent, or plain
-template<typename... KArgs, typename... Args>
-void launch_down_kernel(void (*kernel)(KArgs...), dim3 grid, cudaStream_t s, bool dep, Args... args) {
-    if (dep) launch_dependent(kernel, grid, s, args..., true);
-    else kernel<<<grid, 256, 0, s>>>(args..., false);
-}
-
-template<int TD>
-void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
-                 const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
-                 float* out, bool dep = false, bool mxfp4_cpasync = false) {
-    if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else if (!g_grouped_v1 && down_sub8<TD>(L)) {
-        const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
-        if constexpr (TD == 40) {
-            if (L.n_ff == 512) {   // 32 calls a row
-                launch_down_kernel(native_down_sub8_kernel<40, 32>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-                return;
-            }
-        }
-        launch_down_kernel(native_down_sub8_kernel<TD>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    }
-    else if constexpr (TD == 39) {
-        if (!g_grouped_v1 && mxfp4_cpasync && mxfp4_down_cpasync_usable(L)) {
-            const dim3 gd16((unsigned) ((L.n_embd + 15) / 16), grid.y);
-            if (L.n_ff == 2304) {
-                if (dep) launch_dependent(native_down_mxfp4_cpasync_kernel<72, true>, gd16, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-                else native_down_mxfp4_cpasync_kernel<72, false><<<gd16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            } else {
-                if (dep) launch_dependent(native_down_mxfp4_cpasync_kernel<64, true>, gd16, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-                else native_down_mxfp4_cpasync_kernel<64, false><<<gd16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            }
-            return;
-        }
-        if (!g_grouped_v1 && L.n_ff == 2048) {
-            launch_down_kernel(native_down_multi_kernel<39, 128>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            return;
-        }
-        if (mxfp4_down_staged_usable(L)) {
-            if (dep) launch_dependent(native_down_staged_kernel<true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else native_down_staged_kernel<false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            return;
-        }
-        launch_down_kernel(native_down_multi_kernel<39>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    }
-    else launch_down_kernel(native_down_multi_kernel<TD>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 
 }  // namespace
