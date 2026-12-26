@@ -6,6 +6,7 @@
 #pragma once
 
 #include "mmq_common.cuh"
+#include "mmq_fixup.hpp"
 
 #include <climits>
 #include <cstdint>
@@ -686,150 +687,6 @@ static __global__ void mul_mat_q(
     }
 }
 
-template <ggml_type type, int J, bool fallback>
-__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback)/2, 1)
-static __global__ void mul_mat_q_stream_k_fixup(
-        const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds, float * __restrict__ dst,
-        float * __restrict__ tmp_last_tile, const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst,
-        const int stride_col_dst, const uint3 nchannels_y, const int stride_channel_dst, const uint3 nsamples_y,
-        const int stride_sample_dst, const uint3 ntx) {
-    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
-    constexpr int nwarps          = (ggml_cuda_mmq_get_nthreads(type, J, fallback) / 2) / warp_size;
-    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback);
-    constexpr int qk              = ggml_cuda_type_traits<type>::qk;
-    constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback);
-    constexpr int blocks_per_iter = ITER_K / qk;
-
-    float sum[J / nwarps] = {0.0f};
-    const int i = blockIdx.y*warp_size + threadIdx.x;
-
-    const int nty = (nrows_x + I - 1) / I;
-
-    const int bidx0 = blockIdx.x;
-
-    // kbc == k block continuous, current index in continuous ijk space.
-    int kbc0      = int64_t(blockIdx.x)    *(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
-    int kbc0_stop = int64_t(blockIdx.x + 1)*(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
-
-    kbc0      -= fastmodulo(kbc0,      blocks_per_ne00) % blocks_per_iter;
-    kbc0_stop -= fastmodulo(kbc0_stop, blocks_per_ne00) % blocks_per_iter;
-
-    const bool did_not_have_any_data   = kbc0 == kbc0_stop;
-    const bool wrote_beginning_of_tile = fastmodulo(kbc0, blocks_per_ne00) == 0;
-    const bool did_not_write_last      = fastdiv(kbc0, blocks_per_ne00) == fastdiv(kbc0_stop, blocks_per_ne00) && fastmodulo(kbc0_stop, blocks_per_ne00) != 0;
-    if (did_not_have_any_data || wrote_beginning_of_tile || did_not_write_last) {
-        return;
-    }
-
-    bool any_fixup = false;
-
-    // Iterate over previous blocks and sum up partial sums written to fixup buffer.
-    // All CUDA blocks that get here must have a previous block that needs a fixup.
-    int bidx = bidx0 - 1;
-    int kbc_stop = kbc0;
-    while(true) {
-        int kbc = int64_t(bidx)*(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
-        kbc -= fastmodulo(kbc, blocks_per_ne00) % blocks_per_iter;
-
-        if (kbc == kbc_stop) { // Did not have any data.
-            bidx--;
-            kbc_stop = kbc;
-            continue;
-        }
-
-        any_fixup = true;
-
-#pragma unroll
-        for (int j0 = 0; j0 < J; j0 += nwarps) {
-            const int j = j0 + threadIdx.y;
-
-            sum[j0/nwarps] += tmp_last_tile[bidx*(J*I) + j*I + i];
-        }
-
-        // If this block started in a previous tile we are done and don't need to combine additional partial results.
-        if (fastmodulo(kbc, blocks_per_ne00) == 0 || fastdiv(kbc, blocks_per_ne00) < fastdiv(kbc0, blocks_per_ne00)) {
-            break;
-        }
-        bidx--;
-        kbc_stop = kbc;
-    }
-
-    if (!any_fixup) {
-        return;
-    }
-
-    int tmp = fastdiv(kbc0, blocks_per_ne00);
-    uint2 tmp2 = fast_div_modulo(tmp, ntx);
-    const int jt = tmp2.y;
-    tmp = tmp2.x;
-    tmp2 = fast_div_modulo(tmp, nchannels_y);
-    const int zt = tmp2.y;
-    tmp = tmp2.x;
-    tmp2 = fast_div_modulo(tmp, nsamples_y);
-    const int wt = tmp2.y;
-    const int it = tmp2.x;
-
-    if (!ids_dst) {
-        const int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst + it*I;
-        dst += offset_dst;
-
-        const int i_max = nrows_x   - it*I - 1;
-        const int j_max = ncols_dst - jt*J - 1;
-        if (fallback && i > i_max) {
-            return;
-        }
-
-#pragma unroll
-        for (int j0 = 0; j0 < J; j0 += nwarps) {
-            const int j = j0 + threadIdx.y;
-
-            if (j > j_max) {
-                return;
-            }
-
-            dst[j*stride_col_dst + i] += sum[j0/nwarps];
-        }
-        return;
-    }
-
-    __shared__ int ids_dst_shared[J];
-    const int col_low  = expert_bounds[zt + 0];
-    const int col_high = expert_bounds[zt + 1];
-    const int col_diff = col_high - col_low;
-
-    // a tile past the expert's last row: the main kernel left it out and nothing is added to it (its ids lie beyond the buffer)
-    if (jt*J >= col_diff) {
-        return;
-    }
-
-    for (int j = threadIdx.y*warp_size + threadIdx.x; j < J; j += nwarps*warp_size) {
-        if (jt*J + j < col_diff) {
-            ids_dst_shared[j] = ids_dst[col_low + jt*J + j];
-        }
-    }
-    __syncthreads();
-
-    const int offset_dst = it*I;
-    dst += offset_dst;
-
-    const int i_max = nrows_x  - it*I - 1;
-    const int j_max = col_diff - jt*J - 1;
-    if (fallback && i > i_max) {
-        return;
-    }
-
-#pragma unroll
-    for (int j0 = 0; j0 < J; j0 += nwarps) {
-        const int j = j0 + threadIdx.y;
-
-        if (j > j_max) {
-            return;
-        }
-
-        dst[ids_dst_shared[j]*stride_col_dst + i] += sum[j0/nwarps];
-    }
-}
-
 struct mmq_args {
     const char * x; ggml_type type_x; const int * y; const int32_t * ids_dst; const int32_t * expert_bounds; float * dst;
     int64_t ncols_x; int64_t nrows_x; int64_t ncols_dst; int64_t stride_row_x; int64_t ncols_y; int64_t nrows_dst;
@@ -915,6 +772,8 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
+    static_assert(ggml_cuda_mmq_get_I(type, J, fallback) == mmq_fixup::kTileRows &&
+                  ggml_cuda_mmq_get_nthreads(type, J, fallback) == mmq_fixup::kTileThreads);
     const bool fixup_needed = !whole && ntiles_dst % nsm != 0;
 
     ggml_cuda_pool & pool = ctx.pool(id);
@@ -922,9 +781,6 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     if (fixup_needed) {
         tmp_fixup.alloc(block_nums_stream_k.x * config.J*config.I);
     }
-
-    const dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
-    const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
 
     mul_mat_q<type, J, fallback, has_x_ptrs><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
         (x_arg, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr,
@@ -938,10 +794,11 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     }
 
     CUDA_CHECK(cudaGetLastError());
-    mul_mat_q_stream_k_fixup<type, J, fallback><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
-        (args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
-         args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,
-         ntx_fd);
+    mmq_fixup::launch(J, {args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd,
+                          ggml_cuda_mmq_get_K_vram(type, J, fallback) / (int) ggml_cuda_type_traits<type>::qk,
+                          (int) args.nrows_x, (int) args.ncols_dst, (int) args.nrows_dst, nchannels_y_fd,
+                          (int) args.stride_channel_dst, nsamples_y_fd, (int) args.stride_sample_dst, ntx_fd},
+                      (int) block_nums_stream_k.x, stream);
 }
 
 template <ggml_type type, int J, bool fallback>
@@ -1066,7 +923,7 @@ static void mul_mat_q_load_J(const size_t smpbo, bool pointer_weights) {
                     mul_mat_q_raise_smem<type, J, fallback, true>(nbytes_shared);
                 }
                 if (ggml_cuda_mmq_get_stream_k(type, J, fallback))
-                    ggml_cuda_func_load((const void *) mul_mat_q_stream_k_fixup<type, J, fallback>);
+                    mmq_fixup::load(J);
             }
         }
         mul_mat_q_load_J<type, fallback, J + 8>(smpbo, pointer_weights);

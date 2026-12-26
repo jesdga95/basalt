@@ -172,7 +172,7 @@ endif()
 set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs mxfp4 q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4)
 # the Q2_0 pack's prompt experts on the engine's own int8 kernels (moe_fused.cu)
 set(_mmq_fast_srcs src/prefill/moe_mmq.cu
-            src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)
+            src/prefill/mmq/mmq_host.cu src/prefill/mmq/mmq_fixup.cu src/prefill/mmq/quantize.cu)
 # q8_0: the drafter's matrices
 foreach(_t IN LISTS _mmq_types)
   list(APPEND _mmq_fast_srcs src/prefill/mmq/instances/mmq_${_t}.cu)
