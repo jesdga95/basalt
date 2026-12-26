@@ -611,16 +611,33 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundar
     core::ExpertTier* tier = m_.tier();
     if (boundary >= 0) {
         if (!tier->reclaim_to(boundary, err)) return false;
-    } else {
-        // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
-        bool no_room = false;
-        if (!tier->reclaim(err, true, &no_room)) {
-            if (!no_room) return false;
-            basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
-            err.clear();
-        }
-        tier->grow();
+        if (!m_.experts()->prompt_begin(st, err)) return false;
+        if (cudaStreamSynchronize(st) == cudaSuccess) return true;
+        err = "cannot restore the expert tables after the prompt";
+        return false;
     }
+    // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
+    bool no_room = false;
+    if (!tier->reclaim(err, true, &no_room)) {
+        if (!no_room) return false;
+        basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
+        err.clear();
+    }
+    if (tier->main_card_homes() > 0 && !tier->reads_open()) {
+        if (!m_.experts()->prompt_begin(st, err) ||
+            (!tier->can_grow_async() && !m_.experts()->prompt_begin(st, err))) {
+            tier->grow();
+            return false;
+        }
+        if (cudaStreamSynchronize(st) != cudaSuccess) {
+            tier->grow();
+            err = "cannot restore the expert tables after the prompt";
+            return false;
+        }
+        tier->grow_async();   // falls back to sync grow() if any non-async precondition still holds
+        return true;
+    }
+    tier->grow();
     if (!m_.experts()->prompt_begin(st, err)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;
     err = "cannot restore the expert tables after the prompt";

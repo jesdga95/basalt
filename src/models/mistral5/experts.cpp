@@ -271,7 +271,7 @@ struct TierExperts::Impl {
             fail(err);
             return false;
         }
-        tier->settle();
+        if (!window || !tier->ext_grow_in_flight() || tier->poll_bulk()) tier->settle();
         return place(stream, err, window);
     }
 

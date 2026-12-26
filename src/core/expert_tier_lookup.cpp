@@ -61,6 +61,7 @@ void ExpertTier::apply(const PeerMove& m) {
 // A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
 // in the order they were claimed, before its next lookup.
 void ExpertTier::land(int layer) {
+    if (ext_grow_async_ && !poll_bulk()) return;
     finish_bulk();
     if (tier_failed_) return;
     issue(layer, 0);
@@ -626,6 +627,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
 }
 
 int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole, bool later) {
+    if (ext_grow_async_) return -1;
     if (claims_ >= claim_cap_ || free_events_.empty()) {
         ++dropped_;
         return -1;
@@ -966,7 +968,7 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 }
 
 void ExpertTier::promote(int layer, const Lookup& lk) {
-    if (s_.diag_tier_frozen) return;
+    if (s_.diag_tier_frozen || ext_grow_async_) return;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
         promote_pinned(layer, lk, i);

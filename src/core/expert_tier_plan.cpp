@@ -155,7 +155,7 @@ bool ExpertTier::place_with_reloc(int layer, int e, bool allow_base, uint64_t st
 
 bool ExpertTier::finish_bulk() {
     const bool base_ok = base_ready();
-    if (bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_) return base_ok;
+    if (bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_) { ext_grow_async_ = false; return base_ok; }
     const cudaError_t ce = cudaStreamSynchronize(copy_stream_);
     if (ce != cudaSuccess)
         basalt::log::error(s_.area.c_str(), "tier restore sync: %s", cudaGetErrorString(ce));
@@ -214,7 +214,7 @@ bool ExpertTier::finish_bulk() {
     d2d_pending_.clear();
     bulk_pending_.clear();
     bulk_submit_failed_ = false;
-    ext_zero_pending_ = false;
+    ext_zero_pending_ = ext_grow_async_ = false;
     return ok;
 }
 
@@ -929,7 +929,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     return true;
 }
 void ExpertTier::grow_start() {
-    if (ext_per_layer_ >= ext_n_ || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
+    if (ext_grow_async_ || ext_per_layer_ >= ext_n_ || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
     const int64_t n = fit_ext_slots(ext_n_);
     if (keeping_for_prompt() && ext_.full_slots() != n * n_layers_) shrink_ext(0);   // a new stride needs a new arena
     if (n <= ext_per_layer_) return;

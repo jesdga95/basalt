@@ -940,6 +940,22 @@ int main() {
                 CHECK(tier.lend(lend_want) && tier.ext_bytes() == 0 && tier.slots() == home_slots);
                 int n_after_lend = 0;
                 CHECK(verify_all_resident(tier, 0, data, blob, n_after_lend) && n_after_lend == home_slots);
+                // Async refill path: queues ext_ on copy_stream_, stays safe across poll_bulk()/settle().
+                CHECK(tier.can_grow_async() && !tier.ext_grow_in_flight());
+                tier.grow_async();
+                while (tier.ext_grow_in_flight()) {
+                    CHECK(!tier.all_on_main());
+                    (void) tier.poll_bulk();
+                }
+                CHECK(!tier.ext_grow_in_flight() && tier.slots() == full_slots);
+                int n_async = 0;
+                CHECK(verify_all_resident(tier, 0, data, blob, n_async) && n_async == full_slots);
+                // Async refill followed immediately by shrink() must drain copy_stream_ cleanly.
+                tier.shrink();
+                CHECK(tier.can_grow_async());
+                tier.grow_async();
+                tier.shrink();
+                CHECK(!tier.ext_grow_in_flight() && tier.ext_bytes() == 0 && tier.slots() == home_slots);
             }
         }
         // 9b. Non-segmented copy tier (homes_.main == 0, !partial_lend()) with ext_per_layer_ > 0 rejects cleanly.
@@ -949,7 +965,7 @@ int main() {
             if (!open_with_ext(tier, 0, /*keep_homes=*/false)) return 1;
             const int64_t full_slots = tier.slots();
             const uint64_t beside = tier.ext_bytes();
-            CHECK(tier.main_card_homes() == 0 && !tier.partial_lend() && beside > 0);
+            CHECK(tier.main_card_homes() == 0 && !tier.partial_lend() && !tier.can_grow_async() && beside > 0);
             CHECK(!tier.lend_bytes(1) && !tier.lend_bytes(beside) && !tier.lend_bytes(beside + 1));
             CHECK(tier.slots() == full_slots && tier.ext_bytes() == beside);
             uint64_t free_b = 0, total_b = 0; std::string why;

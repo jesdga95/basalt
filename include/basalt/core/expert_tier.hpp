@@ -274,6 +274,12 @@ public:
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
     void grow_start();
     bool grow_finish();
+    /// Async exclusive-mode refill: opens/enqueues `ext_` on `copy_stream_` without blocking.
+    /// poll_bulk() returns true once no bulk work remains in flight (commits on success, rolls back on error).
+    bool can_grow_async() const;
+    void grow_async();
+    bool ext_grow_in_flight() const { return ext_grow_async_; }
+    bool poll_bulk();
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
@@ -707,6 +713,7 @@ private:
     std::vector<D2dPending> d2d_pending_;   ///< D2D slot relocations queued on copy_stream_ for multi-class bin-packing
     bool base_zero_pending_ = false;        ///< base arena zeroed on stream 0, not yet synced against copy_stream_
     bool ext_zero_pending_ = false;         ///< ext_ arena memset queued on copy_stream_ awaiting sync
+    bool ext_grow_async_ = false;           ///< exclusive-mode ext_ refill in flight; poll_bulk() commits on completion
     bool bulk_submit_failed_ = false;
     bool tier_failed_ = false;              ///< a failed zero/drain could not be recovered safely
     std::vector<Pending> pending_;          ///< issued copies not landed yet
