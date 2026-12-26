@@ -436,7 +436,7 @@ struct QsaBuffers {
     float* vcur = nullptr;         ///< n_head_kv * head_dim
     float* idx_raw = nullptr;      ///< idx_key_dim: NEVER normed and NEVER rotated
     float* q_idx = nullptr;        ///< idx_q_heads * idx_key_dim
-    float* cell_scores = nullptr;  ///< max_cells
+    float* cell_scores = nullptr;  ///< max_cells / idx_block + 2: one score a block
     int32_t* ids = nullptr;        ///< cap = qsa_selection_width(kTopkMaxCells, s)
     uint16_t* k_scratch = nullptr; ///< cap * n_head_kv * head_dim
     uint16_t* v_scratch = nullptr;
