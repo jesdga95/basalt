@@ -176,8 +176,8 @@ def test_context_and_pack_follow_the_docs():
 
 
 def test_packs():
-    """`packs`: the file names of the packs published at `pack`, smallest first, one model each. Each list names a pack
-    the guide's column of docs/models/index.md names."""
+    """`packs`: the file names of the single-file packs published at `pack` (smallest first, plus earlier releases still
+    recognized), one model each. Each list names a pack the guide's column of docs/models/index.md names."""
     seen = set()
     columns = index_columns()
     for m in MODELS:
