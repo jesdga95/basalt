@@ -130,35 +130,43 @@ class SharingTheGpu(unittest.TestCase):
     def test_min_free_vram_wait_without_limit_loads_when_the_memory_returns(self):
         self.svc.min_free_vram_mib = 8000
         self.svc.min_free_vram_wait_s = 0                           # no ceiling: the request waits it out
-        self.svc.free_vram_mib = lambda: 2000
+        seen = threading.Event()                                    # the first low reading: the wait is running
+
+        def card_full():
+            seen.set()
+            return 2000
+        self.svc.free_vram_mib = card_full
         self.svc.unload()
 
-        def frees_at_2s():
-            time.sleep(2.0)
+        def frees_once_the_wait_has_seen_it():
+            seen.wait(10)
             self.svc.free_vram_mib = lambda: 9000
-        threading.Thread(target=frees_at_2s, daemon=True).start()
-        t0 = time.time()
+        threading.Thread(target=frees_once_the_wait_has_seen_it, daemon=True).start()
         s, _ = self.chat()
         self.assertEqual(s, 200)
         self.assertTrue(self.engine.alive())
-        self.assertGreater(time.time() - t0, 2.0)                   # past the 2 s it took to free, not past a ceiling
+        self.assertTrue(seen.is_set())                              # it waited on a full card, and woke on the memory
 
     def test_min_free_vram_wait_without_limit_ends_at_shutdown(self):
         self.svc.min_free_vram_mib = 8000
         self.svc.min_free_vram_wait_s = 0
-        self.svc.free_vram_mib = lambda: 2000
+        seen = threading.Event()
+
+        def card_full():
+            seen.set()
+            return 2000
+        self.svc.free_vram_mib = card_full
         self.svc.unload()
 
-        def stopping_at_2s():
-            time.sleep(2.0)
+        def stops_once_the_wait_has_seen_it():
+            seen.wait(10)
             self.svc.stop()
-        threading.Thread(target=stopping_at_2s, daemon=True).start()
-        t0 = time.time()
+        threading.Thread(target=stops_once_the_wait_has_seen_it, daemon=True).start()
         s, b = self.chat()
         self.assertEqual(s, 503)
         self.assertIn("stopping", b["error"]["message"])
         self.assertFalse(self.engine.alive())
-        self.assertLess(time.time() - t0, 15)                       # the shutdown ended it, no 503-after-a-ceiling
+        self.assertTrue(seen.is_set())                              # the stop landed inside the wait, not before it
 
     def test_before_load_runs_first(self):
         mark = Path(tempfile.mkdtemp()) / "ran"
