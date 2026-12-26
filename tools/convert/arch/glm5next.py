@@ -66,7 +66,19 @@ class Glm5Next(Arch):
     side_sections = False     # no hc8, no --mtp-source: the drafter is the GGUF's last block
     mmproj_only = True        # `--mmproj` adds llama.cpp's glm5v projector GGUF (the side file of the release) as vision/mmproj
     projector_type = "glm5v"
-    projector_aliases = ("glm5next",)
+
+    def accepts_projector(self, path) -> bool:
+        import struct
+        from gguf_reader import GGUFFile
+
+        # glm5next also names a language model. Only a CLIP projector field identifies the side file.
+        try:
+            kv = GGUFFile(path).metadata
+        except (ValueError, struct.error, KeyError):
+            return False
+        kind = kv.get("clip.projector_type", kv.get("clip.vision.projector_type"))
+        return kv.get("general.architecture") == "clip" and kind in (self.projector_type, "glm5next")
+
     sampling_kv = {}          # the GGUF carries general.sampling.temp and general.sampling.top_p
 
     def mtp_layers(self, kv):
