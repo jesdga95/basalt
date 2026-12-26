@@ -375,8 +375,8 @@ public:
 
 private:
     Flow prepare_image() override;
-    void shift_media(int64_t delta) override {
-        for (Block& b : blocks_) b.at += delta;
+    void place_media() override {
+        for (size_t i = 0; i < blocks_.size(); ++i) blocks_[i].at = runtime_.req_imgs[i].start;
     }
     int64_t held_tokens();
     std::string rows_needed(int64_t from) const;

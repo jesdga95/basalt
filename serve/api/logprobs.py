@@ -91,7 +91,7 @@ class Channels:
     def __init__(self, thinking: bool):
         self.thinking, self.pending, self.frame, self.calls, self.answered, self.last = thinking, [], [], 0, False, None
 
-    def _drop_tag(self, entry: dict | None) -> None:
+    def _drop_tag(self, entry: dict | None, *, keep_text: bool = False) -> None:
         """Drop held pieces of a split closing tag from pending; keep any earlier real text (e.g. whitespace)."""
         if entry is not None and entry["token"].startswith("<"):
             return
@@ -99,7 +99,8 @@ class Channels:
             if "<" in self.pending[i]["token"]:
                 del self.pending[i:]
                 return
-        self.pending.clear()
+        if not keep_text:
+            self.pending.clear()
 
     def drop_tail(self, tail_chars: int) -> list[dict]:
         """Pop and return trailing pending entries covering `tail_chars` characters (held back by ToolMarkupHold)."""
@@ -123,9 +124,15 @@ class Channels:
         it and its events: the entries whose channel is now known, as (channel, entry, call index or None)."""
         shows = [ev for ev in evs if ev.text or ev.kind in ("tool_start", "tool_call")]
         if state0 == "reasoning" and state1 != "reasoning":
-            entry = None                                 # the thinking's close: in neither text
             if not any(ev.kind == "reasoning" and ev.text for ev in evs):
-                self.pending.clear()                     # (held pieces of the tag)
+                self.pending.clear()
+            elif entry is not None:
+                # A token can end one tag and start another. Ignore any '<' after the first '>'
+                # when deciding whether the closing tag began in an earlier token.
+                prefix, end, _ = entry["token"].partition(">")
+                if end and "<" not in prefix:
+                    self._drop_tag(entry, keep_text=True)
+            entry = None                                 # the thinking's close: in neither text
         elif state0 not in _FRAMING_STATES and state1 in _FRAMING_STATES:
             if state0 in ("content", "literal_call") and not any(ev.kind == "content" and ev.text for ev in evs):
                 self._drop_tag(entry)

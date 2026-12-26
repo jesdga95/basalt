@@ -15,7 +15,7 @@ constexpr int kTopHistBins = 2048;       // 11 bits (passes 0 & 1); 1024 bins (1
 constexpr int kTopChunkKeys = 8192;      // 8192 floats = 8 floats/thread (single global read, register-cached)
 constexpr int kTopChunkMinKeys = 32768;  // a row is split into chunks once max_keys >= 32768
 constexpr int kTopMaxChunks = 64;
-constexpr int kTopMergeFan = 8;          // candidate lists one block merges, before the row's last select
+constexpr int kTopMergeFan = kIdxTopkMergeFan;
 
 __device__ __forceinline__ uint32_t order_key(float f) {
     const uint32_t u = __float_as_uint(f);

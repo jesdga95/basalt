@@ -155,6 +155,12 @@ std::string_view skip_blank(std::string_view s) {
     return at == std::string_view::npos ? std::string_view() : s.substr(at);
 }
 
+// The end of a tag completed by the token at 'from', even when the tag spans several tokens.
+size_t tag_end(std::string_view text, size_t from, std::string_view tag) {
+    const size_t at = text.find(tag, from >= tag.size() ? from - tag.size() + 1 : 0);
+    return at == std::string_view::npos ? at : at + tag.size();
+}
+
 // The text without the whitespace around it, Unicode's too, as the reply's parser takes it off a header.
 std::string_view trim(std::string_view s) {
     static constexpr std::string_view kSpaces[] = {
@@ -327,10 +333,14 @@ Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) cons
         if (unnamed(s)) return Hold::refused;
         if (std::string_view(s.said).ends_with(form.call_start)) return Hold::refused;   // the tag broke off
         const std::string_view to = s.header ? recipient(s.said, role_) : bare_recipient(s.said);
+        if (!to.empty()) s.draft = to == form.think_to ? Draft::text : Draft::none;
+        else if (s.draft != Draft::none) s.draft = Draft::text;   // a bare header end stays in the same message
         const auto tool = std::find(call_names_.begin(), call_names_.end(), to);
         return tool != call_names_.end() && s.st.start(form.call_head + *tool + form.call_join_end) ? Hold::started : Hold::pass;
     }
-    if (framing || !s.opens) return Hold::pass;
+    if (framing) return Hold::pass;
+    if (tag_after_draft(s, b)) return Hold::refused;
+    if (!s.opens) return Hold::pass;
     const std::string body = s.said + b;
     const std::string_view text = skip_blank(body);
     if (!text.starts_with(form.call_start)) return Hold::pass;
@@ -339,15 +349,36 @@ Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) cons
 
 bool Guard::unnamed(const State& s) const { return !s.st.active() && s.header && recipient(s.said, role_).empty(); }
 
+bool Guard::tag_after_draft(const State& s, const std::string& b) const {
+    if (s.draft == Draft::closed) return skip_blank(b).starts_with('<');
+    // One token can finish the draft and start the next tag (`></`).
+    if (s.draft != Draft::open || b.find('>') == std::string::npos || b.find('<') == std::string::npos) return false;
+    const std::string text = s.said + b;
+    const size_t end = tag_end(text, s.said.size(), tool_form().call_close);
+    return end != std::string::npos && skip_blank(std::string_view(text).substr(end)).starts_with('<');
+}
+
 void Guard::note_said(State& s, int32_t token, const std::string& b) const {
     if (s.st.active() || is_framing(token)) {
         s.said.clear();
         s.opens = !s.st.active() && token == pv_.header_end;
+        if (!s.opens) s.draft = Draft::none;
         s.header = !s.st.active() && token == header_open_;
         return;
     }
     constexpr size_t kKeep = 256;   // a header's recipient or call_start: a tool's name is at most 64 characters in the APIs
+    const size_t from = s.said.size();
     s.said += b;
+    if (s.draft == Draft::closed && !skip_blank(b).empty()) s.draft = Draft::text;
+    if (s.draft != Draft::none && b.find('>') != std::string::npos) {
+        const ToolForm& form = tool_form();
+        if (s.draft == Draft::text && tag_end(s.said, from, form.trigger) != std::string::npos) s.draft = Draft::open;
+        if (s.draft == Draft::open) {
+            const size_t end = tag_end(s.said, from, form.call_close);
+            if (end != std::string::npos)
+                s.draft = skip_blank(std::string_view(s.said).substr(end)).empty() ? Draft::closed : Draft::text;
+        }
+    }
     if (s.opens) s.opens = s.said.size() <= kKeep && tool_form().call_start.starts_with(skip_blank(s.said));
     if (s.said.size() > 2 * kKeep) s.said.erase(0, s.said.size() - kKeep);
 }
@@ -359,7 +390,8 @@ void Guard::forbid_held(size_t n_words, const uint32_t*& bits) {
     const bool cut = !state_.st.active() && std::string_view(state_.said).ends_with(start);
     const bool opens = !state_.st.active() && state_.opens;
     const bool nobody = unnamed(state_);
-    if (!text && !cut && !opens && !nobody) return;
+    const bool draft = state_.draft == Draft::open || state_.draft == Draft::closed;
+    if (!text && !cut && !opens && !nobody && !draft) return;
     if (bits != mask_bits_.data()) mask_bits_.assign(bits, bits + n_words);
     const auto forbid = [&](size_t t) { mask_bits_[t >> 5] &= ~(1u << (unsigned) (t & 31u)); };
     if (text)
@@ -373,6 +405,12 @@ void Guard::forbid_held(size_t n_words, const uint32_t*& bits) {
             if (more.size() + body.size() <= start.size() || !more.starts_with(std::string_view(start).substr(body.size()))) continue;
             GrammarState st = state_.st.clone();
             if (!st.start(body + std::string(more))) forbid(t);
+        }
+    }
+    if (draft) {
+        for (size_t t = 0; t < pv_.vocab->size(); ++t) {
+            const int32_t token = (int32_t) t;
+            if (tag_after_draft(state_, pv_.vocab->bytes(token)) && !is_framing(token) && !is_end(token)) forbid(t);
         }
     }
     bits = mask_bits_.data();

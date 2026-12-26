@@ -70,12 +70,15 @@ public:
     /// Opens the peers, the same for every model: each peer card's own buffers (peer_card), the deal of what the model
     /// divides (peer_spec) within the rooms they leave (peer_room), a peer that would hold nothing refused, then the
     /// model's part on each card (peer_place). False with `err`.
-    bool peer_open(const GpuCards& c, std::string& err) {
+    bool peer_open(const GpuCards& c, std::string& err, uint64_t room_headroom = 0) {
         if (c.mode != program::GpuMode::Peer || c.cards.size() < 2) return true;
         for (size_t i = 1; i < c.cards.size(); ++i)
             if (!peer_card(i, c.cards[i].device, err)) return false;
         std::vector<uint64_t> room(c.cards.size(), 0);
-        for (size_t i = 1; i < c.cards.size(); ++i) room[i] = peer_room(i);
+        for (size_t i = 1; i < c.cards.size(); ++i) {
+            const uint64_t r = peer_room(i);
+            room[i] = r > room_headroom ? r - room_headroom : 0;
+        }
         const PeerSpec s = peer_spec();
         std::string refused;
         placed_ = deal_peers(c, s, room, refused);
