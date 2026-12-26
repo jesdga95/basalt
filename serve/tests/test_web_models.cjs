@@ -202,6 +202,20 @@ async function main() {
     console.log("models view: no local packs leaves the section empty");
   }
 
+  // a server started without a --config file has no config to add a pack to: only delete is offered
+  {
+    const { els, state, view } = boot();
+    const c = catalog(); c.configured = false;
+    state.answer = { status: 200, body: c };
+    view.start(); await tick();
+    assert.ok(!els.grid.innerHTML.includes('data-act="config"'), "no config file, no add to config");
+    assert.ok(!els.local.innerHTML.includes('data-act="config"'), "nor on a local pack");
+    assert.ok(els.grid.innerHTML.includes('data-act="delete" data-file="Gamma-OLD.basalt"'), "delete stays");
+    assert.ok(els.foot.textContent === "This server was not started from a config file");
+    view.stop();
+    console.log("models view: a server without a config file offers no add to config");
+  }
+
   // Refresh asks again; a failed fetch draws the failure and a 401 says the server wants a key
   {
     const { els, state, view } = boot();

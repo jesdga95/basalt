@@ -99,7 +99,7 @@ function deleteButton(pack) {
 function packRow(pack, live) {
   const acts = [live, serveButton(pack)];
   if (pack.size != null) {
-    if (!pack.registered) acts.push(configButton(pack));
+    if (!pack.registered && catalog && catalog.configured) acts.push(configButton(pack));   // no --config file: nothing to add it to
     acts.push(deleteButton(pack));
   }
   const buttons = acts.filter(Boolean).join("");

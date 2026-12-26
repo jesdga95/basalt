@@ -146,9 +146,11 @@ def catalog_routes(router, shared):
             self._json(202, {"status": "cancelling", "model": model_id})
 
         def _pack_param(self, req) -> str:
-            """The file name of the pack an add-to-config or delete route acts on."""
+            """The file name of the pack an add-to-config or delete route acts on: a bare .basalt name, so a file the
+            pack folders hold for other reasons (the config beside them, a note) is out of reach."""
             name = req.get("file")
-            if not isinstance(name, str) or not name.strip() or Path(name.strip()).name != name.strip():
+            if (not isinstance(name, str) or not name.strip() or Path(name.strip()).name != name.strip()
+                    or not name.strip().endswith(".basalt")):
                 raise ValueError("file: a pack's file name")
             return name.strip()
 
@@ -171,10 +173,10 @@ def catalog_routes(router, shared):
             from serve import model_catalog
             from serve.config import read_config
             from serve.config_edit import NEW, Conflict
+            name = self._pack_param(req)
             editor = getattr(shared, "config_editor", None)
             if editor is None:
                 return self._json(409, {"error": {"message": "this server's settings are not known"}})
-            name = self._pack_param(req)
             entries = getattr(shared, "config_entries", None) or []
             base = getattr(shared, "config_dir", "") or None
             path = model_catalog.pack_path(entries, base, getattr(shared, "model_dir", None), name)
@@ -261,7 +263,8 @@ def catalog_routes(router, shared):
                 except (OSError, ValueError):
                     pass
             try:
-                path.unlink()
+                for part in model_catalog.pack_files(path):          # a pack in parts goes part by part
+                    part.unlink()
             except OSError as e:
                 return self._json(500, {"error": {"message": f"{name} could not be deleted: {e.strerror or e}"}})
             print(f"[server] {name} deleted from the models page ({path.parent})", flush=True)

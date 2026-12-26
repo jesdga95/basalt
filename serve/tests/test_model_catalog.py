@@ -98,6 +98,18 @@ class Catalog(unittest.TestCase):
 
 
 
+    def test_a_pack_in_parts_is_listed_once_with_the_bytes_of_every_part(self):
+        for n, size in ((1, 10), (2, 20)):
+            (self.packs / f"Gemma-4-12B-it-{n:02d}.basalt").write_bytes(b"p" * size)
+        out = catalog([{"alias": "G", "model": "packs/Gemma-4-12B-it-01.basalt"}], self.dir, docs=self.docs)
+        row = next(m for m in out["models"] if m["id"] == "Gemma-4-12B")
+        self.assertEqual(row["packs"], [{"alias": "G", "file": "Gemma-4-12B-it-01.basalt", "size": 30,
+                                         "registered": True}])
+        self.assertTrue(row["downloaded"] and row["configured"])
+        self.assertEqual([p["file"] for p in out["local"] if p["file"].startswith("Gemma-4-12B")], [],
+                         "the parts after the first are no packs of their own")
+
+
 class Shared:
     """The fields the folder code reads: the --config file directory and the models page settings file."""
     def __init__(self, settings_file: str):
@@ -268,6 +280,24 @@ class Api(unittest.TestCase):
         self.assertEqual(status, 409, body)
         self.assertIn("settings are not known", body["error"]["message"])
 
+    def test_the_pack_routes_take_only_basalt_file_names(self):
+        shared = self.httpd.router.shared
+        other = Path(self.tmp.name) / "beside.json"
+        other.write_text("{}", encoding="utf-8")
+        old_dir = getattr(shared, "model_dir", None)
+        shared.model_dir = Path(self.tmp.name)
+        try:
+            for path in ("/api/model-catalog/config", "/api/model-catalog/delete"):
+                status, body = self._post(path, {"file": other.name})
+                self.assertEqual(status, 400, body)
+                self.assertIn("a pack's file name", body["error"]["message"])
+            self.assertTrue(other.exists(), "a file beside the packs is out of reach")
+        finally:
+            if old_dir is None:
+                shared.__dict__.pop("model_dir", None)
+            else:
+                shared.model_dir = old_dir
+
     def test_the_delete_route_removes_a_pack_on_disk(self):
         shared = self.httpd.router.shared
         pack = Path(self.tmp.name) / "Orphan-Delete.basalt"
@@ -323,6 +353,25 @@ class Api(unittest.TestCase):
             self.assertIn(keep.name, [p["file"] for p in body["local"]])
         finally:
             self._restore_config(shared, old)
+
+    def test_the_delete_route_removes_every_part_of_a_pack(self):
+        shared = self.httpd.router.shared
+        first, second = Path(self.tmp.name) / "Parts-Delete-01.basalt", Path(self.tmp.name) / "Parts-Delete-02.basalt"
+        first.write_bytes(b"1" * 10)
+        second.write_bytes(b"2" * 10)
+        old_dir = getattr(shared, "model_dir", None)
+        shared.model_dir = Path(self.tmp.name)
+        try:
+            status, body = self._post("/api/model-catalog/delete", {"file": first.name})
+            self.assertEqual(status, 200, body)
+            self.assertFalse(first.exists())
+            self.assertFalse(second.exists(), "the pack's other parts go with it")
+            self.assertNotIn(first.name, [p["file"] for p in body["local"]])
+        finally:
+            if old_dir is None:
+                shared.__dict__.pop("model_dir", None)
+            else:
+                shared.model_dir = old_dir
 
     def test_the_delete_route_refuses_the_only_model_of_the_config(self):
         pack = Path(self.tmp.name) / "Only-Delete.basalt"

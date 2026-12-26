@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs" / "models" / "models.json"
 ALIASES = {"qwen3.8-flash-next": ("qwen3.8-fn",)}   # this model's packs abbreviate Flash-Next as FN
 SETTINGS_FILE = "serve-settings.json"               # the models page's own settings, beside the --config file
+PART_TAIL = re.compile(r"-(?!01)\d\d\.basalt$")     # a part after the first: a pack in parts is named by its -01
 
 
 def _squash(text) -> str:
@@ -47,6 +48,32 @@ def _path(entry: dict, base) -> Path | None:
     return path if path.is_absolute() else Path(base or ".") / path
 
 
+def pack_size(path: Path) -> int | None:
+    """The bytes of a pack: its one file's, or every part's of NAME-01.basalt, NAME-02.basalt, ...; None when the
+    pack's own file is not there."""
+    try:
+        if not path.is_file():
+            return None
+        if not path.name.endswith("-01.basalt"):
+            return path.stat().st_size
+        parts = [p for p in path.parent.iterdir() if re.fullmatch(re.escape(path.name[:-len("01.basalt")]) +
+                                                                   r"\d\d\.basalt", p.name)]
+        return sum(p.stat().st_size for p in parts) or None
+    except OSError:
+        return None
+
+
+def pack_files(path: Path) -> list[Path]:
+    """The files a pack is made of: its one file, or every part of NAME-01.basalt, NAME-02.basalt, ... that is there."""
+    try:
+        if not path.name.endswith("-01.basalt"):
+            return [path] if path.is_file() else []
+        return sorted(p for p in path.parent.iterdir()
+                      if re.fullmatch(re.escape(path.name[:-len("01.basalt")]) + r"\d\d\.basalt", p.name))
+    except OSError:
+        return []
+
+
 def scan_dirs(entries, base, model_dir=None) -> list[Path]:
     """The folders the catalog scans for packs: each configured pack's folder, then the one the page chose."""
     dirs: list[Path] = []
@@ -71,14 +98,10 @@ def _packs(entries, base, model_dir=None) -> list[dict]:
         if key in seen:
             return
         seen.add(key)
-        try:
-            size = path.stat().st_size if path.is_file() else None
-        except OSError:
-            size = None
         # The server's runtime name for an unaliased entry is the file name (server.py Registry); an unregistered
         # file is only shown until it has a config entry, so it keeps the shorter stem the page displays.
-        rows.append({"alias": alias or (path.name if registered else path.stem), "file": path.name, "size": size,
-                     "registered": registered})
+        rows.append({"alias": alias or (path.name if registered else path.stem), "file": path.name,
+                     "size": pack_size(path), "registered": registered})
 
     for entry in entries or []:
         if isinstance(entry, dict):
@@ -91,13 +114,14 @@ def _packs(entries, base, model_dir=None) -> list[dict]:
         except OSError:
             files = []
         for path in files:
-            row(path, None, False)
+            if not PART_TAIL.search(path.name):
+                row(path, None, False)
     return rows
 
 
 def pack_path(entries, base, model_dir, name) -> Path | None:
     """The pack file a pack's file name alone names among the files the catalog scans, or None."""
-    if not isinstance(name, str) or not name or Path(name).name != name:
+    if not isinstance(name, str) or not name.endswith(".basalt") or Path(name).name != name:
         return None
     for directory in scan_dirs(entries, base, model_dir):
         path = directory / name

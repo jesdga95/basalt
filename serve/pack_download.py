@@ -1,8 +1,9 @@
 """The models page's downloads: a model's pack fetched from Hugging Face, with the progress the page shows.
 
 The pack's file name is not written down anywhere: the Hugging Face API lists the repository's .basalt files and the
-model's own name picks the one that belongs to it (serve.model_catalog.belongs). The bytes stream into FILE.part
-beside the other packs and the finished file is renamed into place, so a half download never looks like a pack. A
+model's own name picks the one that belongs to it (serve.model_catalog.belongs) — one file, or the parts NAME-01.basalt,
+NAME-02.basalt, ... of a pack in parts. The bytes stream into FILE.part beside the other packs, and every part is
+renamed into place together when all of them are whole, so a half download never looks like a pack. A
 download can be paused: its bytes stay in FILE.part beside FILE.part.json, a small record of the source validator
 (ETag or Last-Modified) that produced them. A resume asks the origin for the rest with a Range request guarded by
 If-Range; when the validator no longer matches, or a part has none, its bytes are dropped and the pack is read from
@@ -121,8 +122,40 @@ def _files(url: str, timeout: float):
     return data if isinstance(data, list) else []
 
 
-def pick_pack(repo: str, model_id: str, timeout: float = 30.0) -> tuple[str, int | None]:
-    """(file name, size) of repo's pack for model_id: the .basalt file the model's name picks from the API listing."""
+_PART_NAME = re.compile(r"^(?P<base>.+)-(?P<index>\d\d)\.basalt$")
+
+
+def _listing_packs(files: list[dict]) -> list[list[tuple[str, int | None]]]:
+    """A repository listing's .basalt files by pack and in part order: one file for a pack in one file, or
+    NAME-01.basalt, NAME-02.basalt, ... for a pack in parts. The engine names a pack by its first part (its header
+    holds how many parts follow), so a part whose 01 is not there, and one past a gap, is no pack yet."""
+    numbered: dict[str, dict[int, tuple[str, int | None]]] = {}
+    packs: list[list[tuple[str, int | None]]] = []
+    for f in files:
+        name, size = Path(str(f.get("path", ""))).name, f.get("size")
+        match = _PART_NAME.match(name)
+        if match is None:
+            packs.append([(name, size)])
+        else:
+            numbered.setdefault(match.group("base"), {})[int(match.group("index"))] = (name, size)
+    for parts in numbered.values():
+        run: list[tuple[str, int | None]] = []
+        while len(run) + 1 in parts:
+            run.append(parts[len(run) + 1])
+        if run:
+            packs.append(run)
+    return packs
+
+
+def _parts_total(parts: list[tuple[str, int | None]]) -> int | None:
+    """The pack's whole size when the listing gave every part's, else None."""
+    sizes = [size for _, size in parts]
+    return sum(sizes) if sizes and all(isinstance(s, int) and s > 0 for s in sizes) else None
+
+
+def pick_pack(repo: str, model_id: str, timeout: float = 30.0) -> list[tuple[str, int | None]]:
+    """The files of repo's pack for model_id in part order, each with the size the listing gives it: one file, or the
+    pack in parts (NAME-01.basalt, NAME-02.basalt, ...). The model's name picks the pack among those listed."""
     url = f"{_base()}/api/models/{repo}/tree/main"
     try:
         listing = _files(url, timeout)
@@ -138,13 +171,12 @@ def pick_pack(repo: str, model_id: str, timeout: float = 30.0) -> tuple[str, int
              and str(f.get("path", "")).endswith(".basalt")]
     if not files:
         raise DownloadError(f"{repo} has no .basalt file", 404)
-    mine = [f for f in files if belongs(model_id, str(f["path"]))]
+    mine = [pack for pack in _listing_packs(files) if belongs(model_id, pack[0][0])]
     if not mine:
         names = ", ".join(Path(str(f["path"])).name for f in files)
         raise DownloadError(f"{repo} has no pack for {model_id}: {names}", 404)
-    mine.sort(key=lambda f: (-_common_prefix(model_id, str(f["path"])), -(f.get("size") or 0)))
-    best = mine[0]
-    return Path(str(best["path"])).name, best.get("size")
+    mine.sort(key=lambda pack: (-_common_prefix(model_id, pack[0][0]), -sum(size or 0 for _, size in pack)))
+    return mine[0]
 
 
 def _size_text(n: int | None) -> str:
@@ -278,7 +310,7 @@ class Manager:
             if any(other.get("state") in RUNNING for other in self.records.values()):
                 raise DownloadError("another pack download is running", 409)
             rec.update(state="downloading", paused=False, cancel=False, speed=0, error=None)
-            args = (model_id, rec["repo"], rec["file"], Path(rec["dir"]) / rec["file"], rec.get("total"))
+            args = (model_id, rec["repo"], rec["parts"], Path(rec["dir"]))
         threading.Thread(target=self._run, args=args, name=f"pack-download-{model_id}", daemon=True).start()
         return True
 
@@ -289,46 +321,51 @@ class Manager:
                 raise DownloadError("another pack download is running", 409)
             self.records[model_id] = {"state": "resolving", "file": None, "done": 0, "total": None,
                                       "speed": 0, "error": None, "repo": repo, "dir": str(target_dir),
-                                      "paused": False, "cancel": False, "validator": None}
+                                      "paused": False, "cancel": False, "validator": None, "parts": []}
         try:
-            name, size = pick_pack(repo, model_id)
+            parts = pick_pack(repo, model_id)
         except DownloadError as e:
             self._update(model_id, state="failed", error=str(e))
             raise
-        target = Path(target_dir) / name
-        part = target.with_name(target.name + ".part")
-        if target.is_file():
-            _drop_part(part)  # a sidecar left by an interrupted promotion has no part to belong to
-            self._update(model_id, state="done", file=name, done=target.stat().st_size,
-                         total=target.stat().st_size, speed=0)
+        folder = Path(target_dir)
+        name = parts[0][0]
+        target = folder / name
+        total = _parts_total(parts)
+        if all((folder / part).is_file() for part, _ in parts):
+            for part, _ in parts:
+                _drop_part((folder / part).with_name(part + ".part"))  # the sidecars an interrupted promotion left
+            here = total or target.stat().st_size
+            self._update(model_id, state="done", file=name, done=here, total=here, speed=0, parts=parts)
             raise DownloadError(f"{name} is already here", 409)
-        source = _source_url(repo, name)
-        offset, validator = _part_state(part, source)
-        if validator is None:
-            _drop_part(part)  # without the validator that produced them, partial bytes cannot be continued
-            offset = 0
-        elif isinstance(size, int) and size > 0 and offset > size:
-            _drop_part(part)  # a part longer than the pack cannot be continued
-            offset = 0
-            validator = None
+        done = 0
+        for part, size in parts:
+            if (folder / part).is_file():
+                done += size or (folder / part).stat().st_size     # a part promoted before a stop
+                continue
+            partial = (folder / part).with_name(part + ".part")
+            offset, validator = _part_state(partial, _source_url(repo, part))
+            if validator is None or (isinstance(size, int) and size > 0 and offset > size):
+                _drop_part(partial)  # without the validator that produced them, partial bytes cannot be continued
+                offset = 0
+            done += offset
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            free = shutil.disk_usage(str(target.parent)).free
+            folder.mkdir(parents=True, exist_ok=True)
+            free = shutil.disk_usage(str(folder)).free
         except OSError as e:
             self._update(model_id, state="failed", error=str(e))
-            raise DownloadError(f"cannot write to {target.parent}: {e}", 507) from None
-        need = (size - offset) if isinstance(size, int) and size > 0 else 0
+            raise DownloadError(f"cannot write to {folder}: {e}", 507) from None
+        need = max(0, (total or 0) - done)
         if need > 0 and free < need + (need >> 6):
             why = f"{name} needs {_size_text(need)}, {_size_text(free)} free"
             self._update(model_id, state="failed", error=why)
             raise DownloadError(f"not enough disk space: {why}", 507)
-        self._update(model_id, state="downloading", file=name, total=size, done=offset, validator=validator)
+        self._update(model_id, state="downloading", file=name, total=total, done=done, parts=parts)
         if self._is_paused(model_id):
             self._update(model_id, state="paused", speed=0)
-            return {"model": model_id, "file": name, "size": size, "state": "paused"}
-        threading.Thread(target=self._run, args=(model_id, repo, name, target, size),
+            return {"model": model_id, "file": name, "size": total, "state": "paused"}
+        threading.Thread(target=self._run, args=(model_id, repo, parts, folder),
                          name=f"pack-download-{model_id}", daemon=True).start()
-        return {"model": model_id, "file": name, "size": size}
+        return {"model": model_id, "file": name, "size": total}
 
     def _update(self, model_id: str, **fields) -> None:
         with self.lock:
@@ -342,8 +379,11 @@ class Manager:
             return bool(rec is not None and rec.get("paused"))
 
     def _unlink_part(self, rec: dict) -> None:
-        if rec.get("file") and rec.get("dir"):
-            _drop_part(Path(rec["dir"], str(rec["file"]) + ".part"))
+        """Drop the partial bytes of a pack — every part's — and their source sidecars."""
+        if not rec.get("dir"):
+            return
+        for part, _ in rec.get("parts") or []:
+            _drop_part(Path(rec["dir"], part + ".part"))
 
     def _check_stop(self, model_id: str) -> None:
         with self.lock:
@@ -353,111 +393,129 @@ class Manager:
             if rec.get("paused"):
                 raise _Paused()
 
-    def _run(self, model_id: str, repo: str, name: str, target: Path, size) -> None:
-        part = target.with_name(target.name + ".part")
-        url = _source_url(repo, name)
-        total = size or 0
+    def _run(self, model_id: str, repo: str, parts: list[tuple[str, int | None]], folder: Path) -> None:
+        """Stream every part of the pack into its .part, then promote them all: a pack in parts is whole or it is
+        not there, so the page never lists a part as a pack."""
+        total = _parts_total(parts)
         done = 0
         try:
-            self._check_stop(model_id)
-            offset, validator = _part_state(part, url)
-            if validator is None:
-                _drop_part(part)  # a part with no recorded source validator is not safe to continue
-                offset = 0
-            elif isinstance(size, int) and size > 0 and offset > size:
-                _drop_part(part)
-                offset = 0
-                validator = None
-            self._update(model_id, done=offset, validator=validator)
-            response = None
-            for _ in (0, 1):  # a rejected range drops the part and asks for the whole pack on the second pass
-                request = urllib.request.Request(url, headers=_headers())
-                if offset:
-                    request.add_header("Range", f"bytes={offset}-")
-                    request.add_header("If-Range", validator)
-                try:
-                    response = _OPENER.open(request, timeout=60)
-                except urllib.error.HTTPError as e:
-                    if e.code != 416 or not offset:
-                        raise
-                    same = _response_validator(e.headers) == validator
-                    complete = _unsatisfied_total(e.headers.get("Content-Range"))
-                    e.close()
-                    if same and (complete == offset if complete is not None else isinstance(size, int) and size == offset):
-                        # the validator is unchanged and the range starts at the pack's end: the part is whole
-                        os.replace(part, target)
-                        _drop_meta(part)
-                        self._update(model_id, state="done", done=offset, total=offset, speed=0, validator=None)
-                        return
-                    _drop_part(part)
-                    offset = 0
-                    validator = None
-                    total = size or 0
-                    self._update(model_id, done=0, total=total or None, validator=None)
+            for name, size in parts:
+                target = folder / name
+                if target.is_file():                  # a part already in place: nothing to fetch for it
+                    done += size or target.stat().st_size
                     continue
-                status = getattr(response, "status", 200)
-                if offset and status == 206:
-                    first, range_total = _content_range(response.headers.get("Content-Range"))
-                    if first != offset or _response_validator(response.headers) != validator:
-                        # the origin answered another range or another representation: start the pack over
-                        response.close()
-                        _drop_part(part)
-                        offset = 0
-                        validator = None
-                        total = size or 0
-                        self._update(model_id, done=0, total=total or None, validator=None)
-                        continue
-                    if range_total:
-                        total = range_total
-                    mode = "ab"
-                    _save_meta(part, url, validator)
-                elif status == 200:
-                    if offset:
-                        # If-Range did not match (or the origin ignored Range): these are not the part bytes' body
-                        self._update(model_id, done=0, validator=None)
-                    offset = 0
-                    _drop_part(part)
-                    total = int(response.headers.get("Content-Length") or 0) or total or (size or 0)
-                    validator = _response_validator(response.headers)
-                    if validator:
-                        _save_meta(part, url, validator)
-                    self._update(model_id, validator=validator)
-                    mode = "wb"
-                else:
-                    response.close()
-                    raise DownloadError(f"the origin answered HTTP {status}")
-                break
-            else:
-                raise DownloadError("the origin answered a different range")
-            done = offset
-            recent = [(time.monotonic(), done)]
-            with response, open(part, mode) as f:
-                while True:
-                    self._check_stop(model_id)
-                    chunk = response.read(CHUNK)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    done += len(chunk)
-                    now = time.monotonic()
-                    recent.append((now, done))
-                    while len(recent) > 2 and now - recent[1][0] > SPEED_WINDOW_S:
-                        recent.pop(0)
-                    span = now - recent[0][0]
-                    speed = int((done - recent[0][1]) / span) if span > 0.2 else 0
-                    self._update(model_id, done=done, total=total or None, speed=speed)
-            if total and done != total:
-                raise DownloadError(f"the download ended at {done} of {total} bytes")
-            os.replace(part, target)
-            _drop_meta(part)
-            self._update(model_id, state="done", done=done, total=done or total, speed=0, validator=None)
+                done += self._fetch_part(model_id, repo, name, target, size, done, total, len(parts) == 1)
+            self._check_stop(model_id)
+            for name, _ in parts:
+                part = (folder / name).with_name(name + ".part")
+                os.replace(part, folder / name)
+                _drop_meta(part)
+            self._update(model_id, state="done", done=done, total=total or done, speed=0, validator=None)
         except _Paused:
             self._update(model_id, state="paused", speed=0)
         except _Cancelled:
-            _drop_part(part)
+            for name, _ in parts:
+                _drop_part((folder / name).with_name(name + ".part"))
             self._update(model_id, state="cancelled", speed=0, validator=None)
-        except Exception as e:  # noqa: BLE001 - any failure is the page's to show; the part stays for a resume
+        except Exception as e:  # noqa: BLE001 - any failure is the page's to show; the parts stay for a resume
             self._update(model_id, state="failed", speed=0, error=str(e))
+
+    def _fetch_part(self, model_id: str, repo: str, name: str, target: Path, size, base: int,
+                    total: int | None, sole: bool) -> int:
+        """Stream one part into its .part, continuing the bytes a partial file with the same source validator holds;
+        returns the part's bytes when they are whole, the progress counting the parts before it as `base`."""
+        part = target.with_name(target.name + ".part")
+        url = _source_url(repo, name)
+        part_total = size or 0
+        self._check_stop(model_id)
+        offset, validator = _part_state(part, url)
+        if validator is None:
+            _drop_part(part)  # a part with no recorded source validator is not safe to continue
+            offset = 0
+        elif isinstance(size, int) and size > 0 and offset > size:
+            _drop_part(part)
+            offset = 0
+            validator = None
+        self._update(model_id, done=base + offset, validator=validator)
+        response = None
+        for _ in (0, 1):  # a rejected range drops the part and asks for the whole part on the second pass
+            request = urllib.request.Request(url, headers=_headers())
+            if offset:
+                request.add_header("Range", f"bytes={offset}-")
+                request.add_header("If-Range", validator)
+            try:
+                response = _OPENER.open(request, timeout=60)
+            except urllib.error.HTTPError as e:
+                if e.code != 416 or not offset:
+                    raise
+                same = _response_validator(e.headers) == validator
+                complete = _unsatisfied_total(e.headers.get("Content-Range"))
+                e.close()
+                if same and (complete == offset if complete is not None else isinstance(size, int) and size == offset):
+                    # the validator is unchanged and the range starts at the part's end: the part is whole
+                    return offset
+                _drop_part(part)
+                offset = 0
+                validator = None
+                part_total = size or 0
+                self._update(model_id, done=base, validator=None)
+                continue
+            status = getattr(response, "status", 200)
+            if offset and status == 206:
+                first, range_total = _content_range(response.headers.get("Content-Range"))
+                if first != offset or _response_validator(response.headers) != validator:
+                    # the origin answered another range or another representation: start the part over
+                    response.close()
+                    _drop_part(part)
+                    offset = 0
+                    validator = None
+                    part_total = size or 0
+                    self._update(model_id, done=base, validator=None)
+                    continue
+                if range_total:
+                    part_total = range_total
+                mode = "ab"
+                _save_meta(part, url, validator)
+            elif status == 200:
+                if offset:
+                    # If-Range did not match (or the origin ignored Range): these are not the part bytes' body
+                    self._update(model_id, done=base, validator=None)
+                offset = 0
+                _drop_part(part)
+                part_total = int(response.headers.get("Content-Length") or 0) or part_total or (size or 0)
+                validator = _response_validator(response.headers)
+                if validator:
+                    _save_meta(part, url, validator)
+                self._update(model_id, validator=validator)
+                mode = "wb"
+            else:
+                response.close()
+                raise DownloadError(f"the origin answered HTTP {status}")
+            break
+        else:
+            raise DownloadError("the origin answered a different range")
+        if total is None and sole and part_total:
+            total = part_total                    # the listing gave no size: one part is the pack, its length is the total
+        done = offset
+        recent = [(time.monotonic(), done)]
+        with response, open(part, mode) as f:
+            while True:
+                self._check_stop(model_id)
+                chunk = response.read(CHUNK)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                now = time.monotonic()
+                recent.append((now, done))
+                while len(recent) > 2 and now - recent[1][0] > SPEED_WINDOW_S:
+                    recent.pop(0)
+                span = now - recent[0][0]
+                speed = int((done - recent[0][1]) / span) if span > 0.2 else 0
+                self._update(model_id, done=base + done, total=total, speed=speed)
+        if part_total and done != part_total:
+            raise DownloadError(f"the download ended at {done} of {part_total} bytes")
+        return done
 
 
 _MANAGER_LOCK = threading.Lock()      # guards first use for Shared objects without a lock of their own
