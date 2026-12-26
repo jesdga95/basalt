@@ -99,7 +99,7 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   per layer and window. Absolute lookup counts can therefore differ with drafting. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
-  For sustained drafting on one discrete GPU with a single slot and automatic placement, spare VRAM can
+  For sustained drafting on one discrete GPU with automatic placement, spare VRAM can
   temporarily hold the drafter's remaining RAM experts, then those of up to four early routed layers.
   Each layer switches over after its copies finish. Prompt staging, KV pressure and sleep return the space.
   Fixed expert placement, file-backed experts and `--reproducible` disable these copies.
