@@ -17,7 +17,7 @@ inline void set_slot_params(std::vector<kernels::SamplerParams>& slots, int slot
     s = sp;
     PhaseSampler phase;
     phase.reset(sp.think_temperature, sp.think_close_id, sp.think_close_seq, sp.think_close_seq_n);
-    if (phase.active()) { s.temperature = phase.think_temperature; s.greedy = false; }
+    if (phase.active()) { s.temperature = phase.think_temperature; s.greedy = phase.think_temperature <= 0.0f; }
 }
 
 /// Draw a window's rows, each by its own `rows` entry, over `out` (device), which holds the window's greedy picks: a plain
