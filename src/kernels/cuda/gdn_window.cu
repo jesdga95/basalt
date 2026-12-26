@@ -10,6 +10,7 @@
 // adds the four warps' butterflies in rank order through distributed shared memory. A warp computes a token's
 // alpha and beta and pushes both to all four ranks before the grid dependency wait.
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
@@ -109,14 +110,13 @@ struct RecResultSmem : RecSmemCore<M> {
 
 // NJ: uint4 of bf16 per lane in an alpha/beta row (its width / 256). M: rows (rec_rows).
 template<int NJ, int M = 8, bool SPLIT = false>
-struct RecSmem : RecResultSmem<M> {
+struct RecSmem : std::conditional_t<SPLIT, RecSmemCore<M>, RecResultSmem<M>> {
     uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
 };
-
-template<int NJ, int M>
-struct RecSmem<NJ, M, true> : RecSmemCore<M> {
-    uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
-};
+// for up to MAXT rows of any width: the rows of the widest one
+template<int MAXT, bool SPLIT>
+using RecSmemAny = RecSmem<20, rec_rows(MAXT), SPLIT>;
+constexpr int kPairWidth = 5120;   // the width whose heads run in pairs (pair_heads)
 
 // The launch's value head `head` under the head map (gdn_window.hpp): gh the layer's value head, qh its key head, lq
 // the card's key head, nkl / nvl the card's key and value heads, cl the card's qkv channels.
@@ -182,7 +182,7 @@ using DmRecClusterPtr = cg::cluster_group*;
 #endif
 
 // One block of a head's cluster.  `head` = the launch's value head (head_map), `rank` = its column group.  SPLIT: no cluster and no z; the
-// head's raw output goes to a.o for dec_gdn_rec_norm.
+// head's raw output goes to a.o for dec_gdn_rec_norm.  NJ 0: the width is a.n_embd's.
 template<int MAXT, int NJ, bool SPLIT, bool SUB = false, bool PAIR = false, bool TREE = false, class Smem = RecSmem<NJ, rec_rows(MAXT), SPLIT>>
 __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, int rank, Smem& sm,
                                           DmRecClusterPtr cluster) {
@@ -210,8 +210,9 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 #pragma unroll
     for (int j = 0; j < 3; ++j) { hq[j] = hist[cq * 3 + j]; hk[j] = hist[ck * 3 + j]; hv[j] = hist[cv * 3 + j]; }
     if constexpr (!PAIR) {
-        for (int i = tid; i < 2 * 32 * NJ; i += S) {   // the alpha/beta rows into shared memory
-            const int r = i / (32 * NJ), k = i % (32 * NJ);
+        const int row_u4 = 32 * (NJ ? NJ : a.n_embd / 256);
+        for (int i = tid; i < 2 * row_u4; i += S) {   // the alpha/beta rows into shared memory
+            const int r = i >= row_u4, k = r ? i - row_u4 : i;
             const uint4* src = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd) + k;
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k])),
                          "l"(src) : "memory");
@@ -482,32 +483,31 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 // Two independent 128-thread heads share the same four-block cluster. Both halves
 // run the same token count and take the same barriers. Read gate weights directly
 // to leave the two heads' state within one block's static shared-memory budget.
-template<int MAXT, int NJ, bool TREE>
+template<int MAXT, bool TREE>
 __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(2 * S, 2) rec_pair_kernel(const DecRecArgs a, int T) {
     __shared__ RecResultSmem<rec_rows(MAXT)> sm[2];
     cg::cluster_group cl = cg::this_cluster();
     const int slot = threadIdx.x / S;
-    rec_block<MAXT, NJ, false, false, true, TREE>(a, T, 2 * (blockIdx.x / 4) + slot, blockIdx.x % 4, sm[slot], &cl);
+    rec_block<MAXT, kPairWidth / 256, false, false, true, TREE>(a, T, 2 * (blockIdx.x / 4) + slot, blockIdx.x % 4, sm[slot], &cl);
 }
-template<int MAXT, int NJ>
+template<int MAXT>
 __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
-    __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
+    __shared__ RecSmemAny<MAXT, false> sm;
     cg::cluster_group cl = cg::this_cluster();
-    rec_block<MAXT, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+    rec_block<MAXT, 0, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
-template<int NJ>
 __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs a, int T) {
     extern __shared__ __align__(16) unsigned char dyn_smem[];
-    auto& sm = *reinterpret_cast<RecSmem<NJ, 32>*>(dyn_smem);
+    auto& sm = *reinterpret_cast<RecSmemAny<32, false>*>(dyn_smem);
     cg::cluster_group cl = cg::this_cluster();
-    rec_block<32, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+    rec_block<32, 0, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
 #endif  // !DM_REC_NO_CLUSTERS
 
-template<int MAXT, int NJ>
+template<int MAXT>
 __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
-    __shared__ RecSmem<NJ, rec_rows(MAXT), true> sm;
-    rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+    __shared__ RecSmemAny<MAXT, true> sm;
+    rec_block<MAXT, 0, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
 
 // A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
@@ -538,15 +538,16 @@ __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRo
 // rec_kernel over a segmented window: cluster row y is a window row, of which only a segment's first works, on the
 // segment's rows and state
 #if !DM_REC_NO_CLUSTERS
-template<int MAXT, int NJ>
+template<int MAXT>
 __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(const DecRecArgs a0, const SegRow* rows,
                                                                               size_t state_off, const SegDst* dst,
                                                                               size_t off_c, size_t off_hv) {
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
-    __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
+    __shared__ RecSmemAny<MAXT, false> sm;
     cg::cluster_group cl = cg::this_cluster();
-    rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+    rec_block<MAXT, 0, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4,
+                              sm, &cl);
 }
 
 #include "gdn_segmented.cuh"
@@ -610,23 +611,17 @@ template<class L> static void by_nj(int n_embd, L launch) {
     else if (n_embd == 2560) launch(std::integral_constant<int, 10>{});
     else launch(std::integral_constant<int, 8>{});
 }
-// the kernel for a block width: NJ = n_embd / 256
-template<template<int, int> class K, int NJ, class L>
+// launch(MAXT) for the smallest kernel that takes a window's rows
+template<class L>
 static void by_rows(int max_t, L launch) {
-    if (max_t <= 2) launch(K<2, NJ>::f); else if (max_t <= 4) launch(K<4, NJ>::f); else if (max_t <= 8) launch(K<8, NJ>::f);
-    else launch(K<16, NJ>::f);
+    if (max_t <= 2) launch(std::integral_constant<int, 2>{});
+    else if (max_t <= 4) launch(std::integral_constant<int, 4>{});
+    else if (max_t <= 8) launch(std::integral_constant<int, 8>{});
+    else launch(std::integral_constant<int, 16>{});
 }
-template<template<int, int> class K, class L>
-static void by_width(int n_embd, int max_t, L launch) { by_nj(n_embd, [&](auto nj) { by_rows<K, decltype(nj)::value>(max_t, launch); }); }
 static void check_gdn(cudaError_t status, const char* op) {
     if (status != cudaSuccess) { basalt::log::error("basalt", "%s: %s", op, cudaGetErrorString(status)); std::exit(1); }
 }
-template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
-template<int MAXT, int NJ> struct PairK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, false>; };
-template<int MAXT, int NJ> struct PairTreeK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, true>; };
-template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
-template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
-
 // Pair 48 heads into one wave on 48..95 SMs, except when collecting per-block timestamps.
 static bool pair_heads() {
     int dev = 0;
@@ -639,19 +634,6 @@ static bool pair_heads() {
     return sms >= 48 && sms < 96;
 }
 
-template<int NJ>
-static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block, cudaStream_t s) {
-    constexpr size_t smem = sizeof(RecSmem<NJ, 32>);
-    static thread_local int previous = -1;   // the opt-in is per device and kernel
-    int dev;
-    check_gdn(cudaGetDevice(&dev), "dec_gdn_rec");
-    if (dev != previous) {
-        check_gdn(cudaFuncSetAttribute(rec_tree32_kernel<NJ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem), "dec_gdn_rec");
-        previous = dev;
-    }
-    launch_pdl(rec_tree32_kernel<NJ>, grid, block, smem, s, a, n_tok);
-}
-
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     if (n_tok < 1 || n_tok > kRecBlockRows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
@@ -660,13 +642,20 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     if (n_tok > kSegMaxT) {
-        by_nj(a.n_embd, [&](auto nj) { launch_tree32<decltype(nj)::value>(a, n_tok, grid, block, s); });
-    } else if (a.n_embd == 5120 && mapped_heads(a) == 48 && !a.stamps && pair_heads()) {
-        const auto launch = [&](auto k) { launch_pdl(k, dim3(grid.x / 2), dim3(2 * S), 0, s, a, n_tok); };
-        if (a.tree_parent) by_rows<PairTreeK, 20>(n_tok, launch);
-        else by_rows<PairK, 20>(n_tok, launch);
+        constexpr size_t smem = sizeof(RecSmemAny<32, false>);
+        check_gdn(cuda_launch::ensure_dynamic_smem<rec_tree32_kernel>(smem), "dec_gdn_rec");
+        launch_pdl(rec_tree32_kernel, grid, block, smem, s, a, n_tok);
+    } else if (a.n_embd == kPairWidth && mapped_heads(a) == 48 && !a.stamps && pair_heads()) {
+        by_rows(n_tok, [&](auto t) {
+            constexpr int MAXT = decltype(t)::value;
+            launch_pdl(a.tree_parent ? rec_pair_kernel<MAXT, true> : rec_pair_kernel<MAXT, false>, dim3(grid.x / 2),
+                       dim3(2 * S), 0, s, a, n_tok);
+        });
     } else {
-        by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+        by_rows(n_tok, [&](auto t) {
+            constexpr int MAXT = decltype(t)::value;
+            launch_pdl(rec_kernel<MAXT>, grid, block, 0, s, a, n_tok);
+        });
     }
     check_gdn(cudaGetLastError(), "dec_gdn_rec");
 }
@@ -680,7 +669,11 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
     }
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
+    by_rows(max_n, [&](auto t) {
+        constexpr int MAXT = decltype(t)::value;
+        launch_pdl(rec_seg_kernel<MAXT>, grid, block, 0, s, a, rows, state_off, dst, off_c,
+                   off_hv);
+    });
     check_gdn(cudaGetLastError(), "dec_gdn_rec_seg");
 }
 
@@ -728,7 +721,10 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    by_rows(n_tok, [&](auto t) {
+        constexpr int MAXT = decltype(t)::value;
+        launch_pdl(rec_split_kernel<MAXT>, grid, block, 0, s, a, n_tok);
+    });
     check_gdn(cudaGetLastError(), "dec_gdn_rec_split");
 }
 
