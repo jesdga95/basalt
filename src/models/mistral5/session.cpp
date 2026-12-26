@@ -311,6 +311,7 @@ BatchScratch::~BatchScratch() {
     if (row_kv_h) cudaFreeHost(row_kv_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (picks_h) cudaFreeHost(picks_h);
+    if (r1_logits_host) cudaFreeHost(r1_logits_host);
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,

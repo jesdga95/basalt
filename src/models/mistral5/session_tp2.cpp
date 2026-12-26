@@ -238,37 +238,6 @@ bool Session::init_tp2(std::string& err) {
     return true;
 }
 
-void Session::destroy_tp2() {
-    if (stream_) cudaStreamSynchronize(stream_);
-    if (m_.tp_worker().active()) {
-        m_.tp_worker().run([this] {
-            if (r1_.stream) cudaStreamSynchronize(r1_.stream);
-            if (backed_ > 0) r1_.pk.trim(0, m_.kv_pool(1));
-            for (cudaEvent_t& e : r1_.stage_ev)
-                if (e) cudaEventDestroy(e);
-            for (cudaEvent_t& e : mtp_io_ev_[1])
-                if (e) cudaEventDestroy(e);
-            r1_.graphs.clear();
-            r1_.ds.graphs.clear();
-            r1_.settle_graphs.clear();
-            for (void* p : r1_.bufs) cudaFree(p);
-            r1_.bufs.clear();
-        });
-    }
-    if (backed_ > 0) pk_.trim(0, m_.kv_pool(0));
-    for (cudaEvent_t& e : stage_ev_)
-        if (e) cudaEventDestroy(e);
-    for (cudaEvent_t& e : mtp_io_ev_[0])
-        if (e) cudaEventDestroy(e);
-    graphs_.clear();
-    graph_lru_.clear();
-    ds_.graphs.clear();
-    settle_graphs_.clear();
-    for (void* p : bufs_) cudaFree(p);
-    for (void* p : pinned_) cudaFreeHost(p);
-}
-
-// A 2-rank transaction with rollback on refusal/failure so both ranks always back identical positions.
 bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
     refused = false;
     if (positions <= backed_) return true;
@@ -339,18 +308,6 @@ bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
         m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
     }
     return true;
-}
-
-void Session::kv_trim_tp2(int64_t positions) {
-    positions = std::max<int64_t>(positions, 0);
-    cells_valid_ = std::min(cells_valid_, positions);
-    if (positions >= backed_) return;
-    m_.tp_worker().run_pair(
-        [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); },
-        [&] { cudaStreamSynchronize(r1_.stream); r1_.pk.trim(positions, m_.kv_pool(1)); });
-    backed_ = positions;
-    div_win_ = div_ready_ = false, mtp_exact_ = -1;
-    if (positions == 0) stale_ = false;
 }
 
 bool Session::settle_tp2(int64_t pos, std::string& err) {
@@ -523,8 +480,9 @@ void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool w
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     if (!xq) bk::native_quantize_q8_1(w.xa, w.xq, (int) b.gdp.in.K, rows, st);
     mx8_tp2(b.gdp.in, w, w.xq, rows, w.proj, st);
+    const bool batch = !segs_.empty();
     float* rrec_ab = rank == 0 ? rec_ab_ : r1_.rec_ab;
-    float* ab = window ? rrec_ab + (size_t) b.state * w.R * abw : w.ab;
+    float* ab = (window && !batch) ? rrec_ab + (size_t) b.state * w.R * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();
     bk::bf16_gemv_fp32_mmvf_multi(w.xa, E, b.gdp.ab.w, ab, lab, E, abw, rows, st);
     float* rgs = rank == 0 ? gs_ : r1_.gs;
@@ -533,10 +491,19 @@ void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool w
     float* st_ptr = rgs + (size_t) b.state * sf;
     float* cst = rgconv + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
-        float* in = (rank == 0 ? rec_in_ : r1_.rec_in) + (size_t) b.state * w.R * cc;
-        float* conv = (rank == 0 ? rec_conv_ : r1_.rec_conv) + (size_t) b.state * w.R * cc;
-        gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, st);
-        gdp_scan(conv, ab, abw, st_ptr, rgs_win + (size_t) b.state * sf, rows, s, w.go, st);
+        if (batch) {
+            const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * w_.R * cc,
+                             (int64_t) b.state * w_.R * abw, (int64_t) b.state * (int64_t) sf};
+            const int nseg = (int) segs_.size();
+            gdp_conv_prep_segs(w.proj, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias,
+                               m_.batch(rank).gseg, nseg, off, st);
+            gdp_scan_segs(abw, s, w.go, m_.batch(rank).gseg, nseg, off, st);
+        } else {
+            float* in = (rank == 0 ? rec_in_ : r1_.rec_in) + (size_t) b.state * w.R * cc;
+            float* conv = (rank == 0 ? rec_conv_ : r1_.rec_conv) + (size_t) b.state * w.R * cc;
+            gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, st);
+            gdp_scan(conv, ab, abw, st_ptr, rgs_win + (size_t) b.state * sf, rows, s, w.go, st);
+        }
     } else {
         gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, st);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, st);
@@ -547,8 +514,13 @@ void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool w
     mx8_tp2(b.gdp.out, w, w.xq, rows, w.upd, st);
 }
 
+const SdsaCache& Session::seg_cache_tp2(int rank, const Seg& sg, int state) const {
+    if (rank == 0) return state == kMtpState ? sg.s->mtp_cache_ : sg.s->caches_[(size_t) state];
+    return state == kMtpState ? sg.s->r1_.mtp_cache : sg.s->r1_.caches[(size_t) state];
+}
+
 void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
-                            const int32_t* pos, bool keys_only, bool xq) {
+                            const int32_t* pos, bool keys_only, bool xq, int state) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
@@ -562,26 +534,48 @@ void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaC
         mx8_tp2(s.idx_q, w, w.xq, rows, w.iq, st);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
-    kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, st);
-    idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c, w.qf, w.qw, st);
+    auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
+        kv_store(w.proj + (size_t) r0 * ld + qd, w.proj + (size_t) r0 * ld + qd + g_.head_dim, ld, pos + r0, n, sc, st);
+        idx_prepare(w.iq + (size_t) r0 * g_.idx_heads * g_.idx_dim, w.kw + (size_t) r0 * kwr, kwr, s.k_norm, s.k_norm_b,
+                    g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
+                    w.qw + (size_t) r0 * g_.idx_heads, st);
+    };
+    if (segs_.empty() || state == -1) keys_of_rows(c, 0, rows);
+    else
+        for (const Seg& sg : segs_) keys_of_rows(seg_cache_tp2(rank, sg, state), sg.row0, sg.rows);
 }
 
 void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
-                       const int32_t* pos, int64_t keys, float* out, bool xq) {
+                       const int32_t* pos, int64_t keys, float* out, bool xq, int state) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-    sdsa_keys_tp2(rank, w, s, c, x, rows, pos, false, xq);
+    sdsa_keys_tp2(rank, w, s, c, x, rows, pos, false, xq, state);
     const int64_t ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
-    const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(keys, 1)));
-    for (int r0 = 0; r0 < rows; r0 += pass) {
-        const int n = std::min(pass, rows - r0);
-        idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, c, keys,
-                   w.scores, keys, st);
-        idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, w.top_scr, st);
-        sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c, keys,
-                         w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, st);
+    if (segs_.empty() || state == -1) {
+        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(keys, 1)));
+        for (int r0 = 0; r0 < rows; r0 += pass) {
+            const int n = std::min(pass, rows - r0);
+            idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, c, keys,
+                       w.scores, keys, st);
+            idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, w.top_scr, st);
+            sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c, keys,
+                             w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, st);
+        }
+    } else {
+        int64_t most = 1;
+        for (const Seg& sg : segs_) {
+            const SdsaCache& sc = seg_cache_tp2(rank, sg, state);
+            idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H, g_.top_k,
+                       sc, sg.keys, w.scores, sg.keys, st);
+            idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k, w.top_scr,
+                     st);
+            most = std::max(most, sg.keys);
+        }
+        const SdsaCache& c0 = seg_cache_tp2(rank, segs_[0], state);
+        sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, st,
+                         m_.batch(rank).row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
     }
     mx8_tp2(s.out, w, w.xq, rows, out, st);
 }
@@ -710,7 +704,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         }
 
         if (b.b.kind == Kind::Gdp) gdp_tp2(rank, w, b, rows, window, true);
-        else sdsa_tp2(rank, w, b.sdsa, caches[(size_t) b.state], w.xa, rows, pos, keys, w.upd, true);
+        else sdsa_tp2(rank, w, b.sdsa, caches[(size_t) b.state], w.xa, rows, pos, keys, w.upd, true, b.state);
 
         if (b.moe.layer < 0) {
             StreamRead nrd[2];
@@ -734,6 +728,42 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
     }
 
     if (only_block >= 0) return;
+    if (!segs_.empty()) {
+        for (const Seg& sg : segs_) {
+            float* dst_tap = rank == 0 ? sg.s->tap_ : sg.s->r1_.tap;
+            cudaMemcpyAsync(dst_tap, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, st);
+        }
+        if (head > 0) {
+            BatchScratch& b0 = m_.batch(0);
+            BatchScratch& b1 = m_.batch(1);
+            const int r0 = (int) m_.head(0).rows;
+            const int r1 = (int) m_.head(1).rows;
+            const bool hs = b0.r0_logits != nullptr;
+            bk::native_quantize_q8_1(w.hn, w.xq, E, rows, st);
+            if (rank == 0) {
+                if (hs) mx8_tp2(m_.head(0), w, w.xq, rows, b0.r0_logits, st);
+                else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w.xq, b0.logits, E, r0, V, rows, st);
+            } else {
+                mx8_tp2(m_.head(1), w, w.xq, rows, b1.logits, st);
+            }
+            for (int row0 = 0; row0 < rows; row0 += bk::TpSync::kHeadMaxT) {
+                const int n = std::min(bk::TpSync::kHeadMaxT, rows - row0);
+                if (rank == 0) {
+                    bk::tp_head_finish(b0.logits + (size_t) row0 * V, pick_,
+                                       b0.r1_logits_dev0 ? b0.r1_logits_dev0 + (size_t) row0 * r1 : nullptr,
+                                       b0.keep0_d, n, r0, V, sync, st, hs,
+                                       hs ? b0.r0_logits + (size_t) row0 * r0 : nullptr);
+                } else {
+                    float* peer_dst = m_.tp_link() == bk::TpLink::P2P
+                                          ? (hs ? b0.logits + (size_t) row0 * V : b0.logits + (size_t) row0 * V + r0)
+                                          : b0.r1_logits_dev1 + (size_t) row0 * r1;
+                    const int ld_dst = m_.tp_link() == bk::TpLink::P2P ? V : r1;
+                    bk::tp_head_push(b1.logits + (size_t) row0 * r1, peer_dst, b1.keep0_d, n, r0, r1, ld_dst, sync, st, hs);
+                }
+            }
+        }
+        return;
+    }
     float* rtap = rank == 0 ? tap_ : r1_.tap;
     if (window) cudaMemcpyAsync(rtap, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, st);
     if (head > 0) {
@@ -943,50 +973,6 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
     return !ex->failed(err);
-}
-
-// Lazily recompute exact full-vocab logits (if mx_vhead ran) or re-gather Rank 1's half (if keep_d=1).
-bool Session::ensure_full_logits_tp2(std::string& err) {
-    if ((head_full_ && head_exact_) || head_rows_ <= 0) return true;
-    const int E = g_.n_embd, r0 = (int) m_.head(0).rows, r1 = (int) m_.head(1).rows, V = g_.n_vocab, T = head_rows_;
-    const bool recompute = !head_exact_, hs = r0_logits_ != nullptr;
-    if (win_rows_ < T) { err = "tensor-mode logit re-gather after settle"; return false; }
-    const int row_off = win_rows_ - T;
-    bool ok0 = false, ok1 = false;
-    m_.tp_worker().run_pair(
-        [&] {
-            if (!m_.tp_gate().arrive(0)) return;
-            if (recompute) {
-                bk::native_quantize_q8_1(tap_ + (size_t) row_off * E, w_.xq, E, T, stream_);
-                if (hs) bk::native_mxfp8_mmvq(m_.head(0).w, w_.xq, r0_logits_, E, r0, T, stream_);
-                else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w_.xq, logits_, E, r0, V, T, stream_);
-            }
-            bk::tp_wait_logits(m_.tp_dec(0), stream_, m_.tp_link() == bk::TpLink::Host ? r1_logits_dev0_ : nullptr,
-                               logits_, T, r0, r1, hs);
-            const size_t sb = 128 * 4;
-            if (hs)
-                cudaMemcpy2DAsync(logits_, 2 * sb, r0_logits_, sb, sb, (size_t) T * r0 / 128, cudaMemcpyDeviceToDevice,
-                                  stream_);
-            ok0 = cudaStreamSynchronize(stream_) == cudaSuccess;
-        },
-        [&] {
-            if (!m_.tp_gate().arrive(1)) return;
-            if (recompute) {
-                bk::native_quantize_q8_1(r1_.tap + (size_t) row_off * E, r1_.w.xq, E, T, r1_.stream);
-                bk::native_mxfp8_mmvq(m_.head(1).w, r1_.w.xq, r1_.logits, E, r1, T, r1_.stream);
-            }
-            const bool p2p = m_.tp_link() == bk::TpLink::P2P;
-            float* peer_dst = p2p ? (hs ? logits_ : logits_ + r0) : r1_logits_dev1_;
-            bk::tp_push_logits_f32(r1_.logits, peer_dst, T, r1, p2p ? V : r1, m_.tp_dec(1), r1_.stream, hs && p2p);
-            ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess;
-        });
-    if (!ok0 || !ok1 || m_.tp_timed_out_any()) {
-        m_.tp_recover_or_exit(2000);
-        err = "tensor-mode lazy logit re-gather failed";
-        return false;
-    }
-    head_full_ = head_exact_ = true;
-    return true;
 }
 
 }  // namespace basalt::models::mistral5

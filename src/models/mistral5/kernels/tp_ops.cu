@@ -740,30 +740,26 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
     cudaStream_t cs = (cudaStream_t) stream;
     if (!norm || !aligned16(e) || !aligned16(out) || !aligned16(norm) || (bell != nullptr && !aligned16(host_rows)))
         throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: non-null norm and 16-byte alignment required");
-    const bool fast = k >= 1 && (width & 3) == 0 && width <= 4096 && rows <= kBatchCap &&
-                      (int64_t) rows * width <= sync.max_f32_elems;
-    if (!fast) {
+    constexpr int kChunk = 16;
+    if (!(k >= 1 && (width & 3) == 0 && width <= 4096 && (int64_t) std::min(rows, kChunk) * width <= sync.max_f32_elems)) {
         if (bell != nullptr) moe_merge(ids, rows, k, ring_tab, host_rows, const_cast<float*>(e), width, bell, seq, stream);
         latent_masked_sum(e, w, ids, own_mask, rows, k, width, out, stream);
         bk::tp_allreduce_f32(out, out, rows * width, sync, stream);
         bk::rms_norm_rows(out, norm, rows, width, eps, out, stream);
-        check("tp_latent_merge_allreduce_norm");
-        return;
+        check("tp_latent_merge_allreduce_norm"); return;
     }
     const SyncArgs sa = sync_args(sync);
     const bool merge = bell != nullptr && ring_tab != nullptr && host_rows != nullptr && seq != nullptr;
-    auto launch = [&](auto fn, const unsigned long long* rt, const float* hr, MoeBell* bl, const uint32_t* sq) {
-        bk::launch_pdl(fn, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids, own_mask, k, width, norm, eps, out, rt, hr,
-                       bl, sq, sa);
-    };
-    if (merge) {
-        if (rows == 1) launch(tp_latent_ar_norm_kernel<false, true, true>, ring_tab, host_rows, bell, seq);
-        else if (sync.link == TpLink::P2P) launch(tp_latent_ar_norm_kernel<true, true, true>, ring_tab, host_rows, bell, seq);
-        else launch(tp_latent_ar_norm_kernel<true, false, true>, ring_tab, host_rows, bell, seq);
-    } else {
-        if (rows == 1) launch(tp_latent_ar_norm_kernel<false, true, false>, nullptr, nullptr, nullptr, nullptr);
-        else if (sync.link == TpLink::P2P) launch(tp_latent_ar_norm_kernel<true, true, false>, nullptr, nullptr, nullptr, nullptr);
-        else launch(tp_latent_ar_norm_kernel<true, false, false>, nullptr, nullptr, nullptr, nullptr);
+    if (merge && rows > kChunk) moe_merge(ids, rows, k, ring_tab, host_rows, const_cast<float*>(e), width, bell, seq, stream);
+    const bool fm = merge && rows <= kChunk, p2p = sync.link == TpLink::P2P;
+    for (int r0 = 0; r0 < rows; r0 += kChunk) {
+        const int nr = std::min(kChunk, rows - r0);
+        auto go = [&](auto fn, const unsigned long long* rt, const float* hr, MoeBell* bl, const uint32_t* sq) {
+            bk::launch_pdl(fn, dim3(nr), dim3(kRowThreads), 0, cs, e + (size_t) r0 * k * width, w + (size_t) r0 * k,
+                           ids + (size_t) r0 * k, own_mask, k, width, norm, eps, out + (size_t) r0 * width, rt, hr, bl, sq, sa);
+        };
+        if (fm) go(nr == 1 ? tp_latent_ar_norm_kernel<false, true, true> : p2p ? tp_latent_ar_norm_kernel<true, true, true> : tp_latent_ar_norm_kernel<true, false, true>, ring_tab, host_rows, bell, seq);
+        else go(nr == 1 ? tp_latent_ar_norm_kernel<false, true, false> : p2p ? tp_latent_ar_norm_kernel<true, true, false> : tp_latent_ar_norm_kernel<true, false, false>, nullptr, nullptr, nullptr, nullptr);
     }
     check("tp_latent_merge_allreduce_norm");
 }
@@ -826,17 +822,23 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
         bf16 = bf16 || reads[j].out_bf16 != nullptr || reads[j].out_mx != nullptr || reads[j].out == nullptr;
     }
     if (!al) throw std::runtime_error("mistral5 tp_ar_stream_step: 16-byte alignment required");
-    const bool fast = !bf16 && (width % 128) == 0 && width <= 4096 && rows <= kBatchCap &&
-                      (int64_t) rows * width <= sync.max_f32_elems;
+    constexpr int kChunk = 16;
+    const bool fast = !bf16 && (width % 128) == 0 && width <= 4096 && (int64_t) std::min(rows, kChunk) * width <= sync.max_f32_elems;
     if (!fast) {
         if (update2) tp_add_allreduce_f32(update, update2, const_cast<float*>(update), rows * width, sync, stream);
         else bk::tp_allreduce_f32(update, const_cast<float*>(update), rows * width, sync, stream);
         stream_step(streams, update, nullptr, write, retain, max_forget, reads, n_reads, eps, rows, width, stream);
         return;
     }
-    TpStepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
-    for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    launch_ar_step(a, sync_args(sync), rows, sync.link == TpLink::P2P, cs);
+    for (int r0 = 0; r0 < rows; r0 += kChunk) {
+        TpStepArgs a{streams + (size_t) r0 * kStreams * width, update + (size_t) r0 * width,
+                     update2 ? update2 + (size_t) r0 * width : nullptr, write, retain, max_forget, eps, width, n_reads, {}};
+        for (int j = 0; j < n_reads; ++j) {
+            a.read[j] = reads[j]; a.read[j].out += (size_t) r0 * width;
+            if (reads[j].out_q) a.read[j].out_q = static_cast<Q81*>(reads[j].out_q) + (size_t) r0 * (width >> 5);
+        }
+        launch_ar_step(a, sync_args(sync), std::min(kChunk, rows - r0), sync.link == TpLink::P2P, cs);
+    }
     check("tp_ar_stream_step");
 }
 
@@ -927,25 +929,23 @@ void tp_mtp_ffn_ar_norm(const float* a, const float* b, const float* res, const 
         throw std::runtime_error("mistral5 tp_mtp_ffn_ar_norm: width % 4 and 16-byte alignment required");
     need_sync(sync, "tp_mtp_ffn_ar_norm");
     cudaStream_t cs = (cudaStream_t) stream;
-    const bool fast = (width % 128) == 0 && width <= 4096 && rows <= kBatchCap &&
-                      (int64_t) rows * width <= sync.max_f32_elems;
-    if (!fast) {
+    constexpr int kChunk = 32;
+    if (!((width % 128) == 0 && width <= 4096 && (int64_t) std::min(rows, kChunk) * width <= sync.max_f32_elems)) {
         tp_add_allreduce_f32(a, b, out, rows * width, sync, stream);
         add(out, res, out, (int64_t) rows * width, stream);
         bk::rms_norm_rows(out, norm, rows, width, eps, out, stream);
         if (out_q) bk::native_quantize_q8_1(out, out_q, width, rows, stream);
         return;
     }
-    const dim3 grid((unsigned) rows), thr((unsigned) (width >> 2));
-    if (rows == 1)
-        bk::launch_pdl(tp_mtp_ffn_ar_norm_kernel<false, true>, grid, thr, 0, cs, a, b, res, norm, eps, width, out,
-                       out_q, sync_args(sync));
-    else if (sync.link == TpLink::P2P)
-        bk::launch_pdl(tp_mtp_ffn_ar_norm_kernel<true, true>, grid, thr, 0, cs, a, b, res, norm, eps, width, out,
-                       out_q, sync_args(sync));
-    else
-        bk::launch_pdl(tp_mtp_ffn_ar_norm_kernel<true, false>, grid, thr, 0, cs, a, b, res, norm, eps, width, out,
-                       out_q, sync_args(sync));
+    const SyncArgs sa = sync_args(sync);
+    const dim3 thr((unsigned) (width >> 2));
+    for (int r0 = 0; r0 < rows; r0 += kChunk) {
+        const int nr = std::min(kChunk, rows - r0);
+        const size_t off = (size_t) r0 * width;
+        void* oq = out_q ? static_cast<Q81*>(out_q) + (size_t) r0 * (width >> 5) : nullptr;
+        auto fn = nr == 1 ? tp_mtp_ffn_ar_norm_kernel<false, true> : sync.link == TpLink::P2P ? tp_mtp_ffn_ar_norm_kernel<true, true> : tp_mtp_ffn_ar_norm_kernel<true, false>;
+        bk::launch_pdl(fn, dim3((unsigned) nr), thr, 0, cs, a + off, b + off, res + off, norm, eps, width, out + off, oq, sa);
+    }
     check("tp_mtp_ffn_ar_norm");
 }
 

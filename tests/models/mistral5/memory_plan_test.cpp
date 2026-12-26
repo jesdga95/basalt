@@ -6,6 +6,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
+#include "basalt/kernels/window_segs.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cstdio>
@@ -17,6 +18,7 @@ constexpr int layers = 28, experts = 512;
 constexpr uint64_t blob = 3342336;   // two MXFP4 matrices of 768 x 4096
 constexpr uint64_t unit = layers * blob;
 uint64_t available = 50 * GiB;
+bool allow_tensor = false;
 }  // namespace
 
 namespace basalt::platform {
@@ -29,7 +31,10 @@ uint64_t ram_reserve() { return 2 * GiB; }
 }  // namespace basalt::platform
 
 namespace basalt::core {
-uint64_t ram_padded(uint64_t) { std::abort(); }
+uint64_t ram_padded(uint64_t b) {
+    if (!allow_tensor) std::abort();
+    return b;
+}
 void PeerExperts::set_capacity(int64_t) {}
 uint64_t PeerExperts::device_overhead_bytes(int64_t, int64_t) { return 0; }
 }  // namespace basalt::core
@@ -38,20 +43,59 @@ uint64_t PeerExperts::device_overhead_bytes(int64_t, int64_t) { return 0; }
 namespace basalt::kernels {
 bool mx_screen_supported(int) noexcept { std::abort(); }
 size_t mx_screen_bytes(int, int64_t) { std::abort(); }
-size_t mx_vproxy_bytes(int, int64_t) { std::abort(); }
-size_t mx_vhead_scratch_bytes() { std::abort(); }
-bool mx_vhead_supported(int, int, int) { std::abort(); }
+size_t mx_vproxy_bytes(int, int64_t) {
+    if (!allow_tensor) std::abort();
+    return 16ull << 20;
+}
+size_t mx_vhead_scratch_bytes() {
+    if (!allow_tensor) std::abort();
+    return 4ull << 20;
+}
+bool mx_vhead_supported(int, int, int) {
+    if (!allow_tensor) std::abort();
+    return true;
+}
 }  // namespace basalt::kernels
 
 namespace basalt::models::mistral5 {
-TpSlotSplit tp_split_slots(const int64_t[2], int, int, int, bool, int, const std::vector<float>&) { std::abort(); }
-std::vector<float> tp_layer_slot_weights(int) { std::abort(); }
-uint64_t tp_cache_side_bytes(uint64_t, uint64_t, int, int, int) { std::abort(); }
-int verify_window_rows(const model::LoadRequest&, int) { std::abort(); }
-uint64_t tp_slot_bytes(const Geometry&, bool, int) { std::abort(); }
-uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool, bool) { std::abort(); }
+TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int, bool, int, const std::vector<float>&) {
+    if (!allow_tensor) std::abort();
+    TpSlotSplit s;
+    for (int r = 0; r < 2; ++r) {
+        const int64_t per = std::min<int64_t>(n_expert, avail[r] / std::max(1, n_moe));
+        s.counts[r].assign((size_t) n_moe, per);
+    }
+    return s;
+}
+std::vector<float> tp_layer_slot_weights(int n) {
+    if (!allow_tensor) std::abort();
+    return std::vector<float>((size_t) n, 1.0f);
+}
+uint64_t tp_cache_side_bytes(uint64_t floor, uint64_t, int, int, int) {
+    if (!allow_tensor) std::abort();
+    return floor + (16ull << 20);
+}
+int verify_window_rows(const model::LoadRequest&, int) {
+    if (!allow_tensor) std::abort();
+    return 1;
+}
+uint64_t tp_slot_bytes(const Geometry&, bool, int) {
+    if (!allow_tensor) std::abort();
+    return 8ull << 20;
+}
+uint64_t batch_bytes(const Geometry&, int br, int vr, int64_t, bool, bool, bool) {
+    if (!allow_tensor) std::abort();
+    return ((uint64_t) std::max(br, vr) + 1) << 20;
+}
 
 bool open_pack(const std::string&, Pack& p, std::string&) {
+    p.geo.n_embd = 4096;
+    p.geo.n_vocab = 131072;
+    p.geo.n_head = 32;
+    p.geo.head_dim = 128;
+    p.geo.n_ff = 1024;
+    p.geo.n_latent = 768;
+    p.geo.gdp.heads = 24;
     p.geo.n_moe = layers;
     p.geo.n_expert = experts;
     p.geo.n_used = 10;
@@ -162,6 +206,45 @@ int main() {
             std::fprintf(stderr, "host KV plan mismatch: dev_tok=%llu host_tok=%llu dev_pin=%llu host_pin=%llu\n",
                          (unsigned long long) p_dev.cards[0].kv_per_token, (unsigned long long) p_host.cards[0].kv_per_token,
                          (unsigned long long) p_dev.host.pinned, (unsigned long long) p_host.host.pinned);
+            ++failures;
+        }
+    }
+
+    // Tensor mode (--gpu-mode tensor) supports --max-running 1..kWindowSegsMax and refuses above that bound.
+    allow_tensor = true;
+    available = 60 * GiB;
+    basalt::model::MemoryAsk task;
+    task.req.paths = {"metadata"};
+    task.req.spec = 0;
+    task.req.vram_reserve_given = true;
+    task.req.vram_reserve_mib = 512;
+    task.req.gpus.mode = basalt::program::GpuMode::Tensor;
+    task.req.gpus.cards = {{0, {}, 0, "main", 14 * GiB}, {1, {}, 1, "tensor", 14 * GiB}};
+    task.cards = {{0, 0, 14 * GiB, 16 * GiB}, {1, 1, 14 * GiB, 16 * GiB}};
+    task.context = 32768;
+    task.kv = "fp8";
+    task.host_available = available;
+    uint64_t prev_kv = 0, prev_ws0 = 0;
+    for (int s : {1, 2, 4, 8}) {
+        task.req.sessions = s;
+        basalt::model::MemoryPlan tp;
+        basalt::models::mistral5::plan_memory(task, tp);
+        if (!tp.reason.empty() || !tp.why.empty() || tp.cards.size() != 2u ||
+            tp.cards[0].kv <= prev_kv || tp.cards[0].workspace <= prev_ws0 ||
+            tp.cards[0].workspace <= tp.cards[1].workspace) {
+            std::fprintf(stderr, "tensor --max-running %d failed: %s %s\n", s, tp.reason.c_str(), tp.why.c_str());
+            ++failures;
+        }
+        prev_kv = tp.cards[0].kv;
+        prev_ws0 = tp.cards[0].workspace;
+    }
+    task.req.sessions = basalt::kernels::kWindowSegsMax + 1;
+    {
+        basalt::model::MemoryPlan tp;
+        basalt::models::mistral5::plan_memory(task, tp);
+        if (tp.why.find("--max-running") == std::string::npos || tp.why.find("exceeds maximum") == std::string::npos) {
+            std::fprintf(stderr, "tensor --max-running %d should have been refused, got: %s\n",
+                         task.req.sessions, tp.why.c_str());
             ++failures;
         }
     }
