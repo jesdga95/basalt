@@ -168,8 +168,14 @@ public:
                             cudaStream_t st);
     /// Wait on `st` for any copy launched by the matching `stage_kv_begin()` call before reading staged KV.
     void stage_kv_wait(cudaStream_t st);
+    /// Scratch buffer for the chunk-16 tensor-core GDP prompt scan, or null when unavailable.
+    void* gdp_tc_scratch() const { return gdp_tc_scr_; }
+    size_t gdp_tc_bytes() const { return gdp_tc_bytes_; }
+    void note_gdp_tc(bool used) { ++(used ? gdp_tc_calls_ : gdp_tc_fallbacks_); }
 
 private:
+    bool alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
+    void log_gdp_tc_summary();
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
@@ -259,6 +265,9 @@ private:
     std::vector<void*> peer_ping_;                   // 4-byte per-direct-peer device word keeping peer memory clocks awake
     std::chrono::steady_clock::time_point last_peer_ping_{};
     bool ping_direct_peers(std::string& err);
+    void* gdp_tc_scr_ = nullptr;
+    size_t gdp_tc_bytes_ = 0;
+    uint64_t gdp_tc_calls_ = 0, gdp_tc_fallbacks_ = 0;
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
 };
 

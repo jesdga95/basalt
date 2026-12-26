@@ -294,6 +294,7 @@ void PromptPath::free_all() {
     pass_streams_.clear();
     pass_io_.clear();
     tail_streams_ = nullptr, tail_io_ = nullptr, tail_rows_ = 0;   // (the buffers are in bufs_)
+    log_gdp_tc_summary(); gdp_tc_scr_ = nullptr, gdp_tc_bytes_ = 0;
     hold_ = false;
     inp_alias_ = false;
     own_scan_bufs_ = false;
@@ -536,6 +537,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     bk::native_expert_gateless(L, g.clamp);
     uint64_t untouched = 0;
     if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
+    const uint64_t after_fork = untouched & ~uint64_t(255);
+    if (!alloc_gdp_tc_buf(protect, after_fork, kMargin, untouched, err)) return false;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);

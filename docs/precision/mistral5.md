@@ -152,6 +152,33 @@ diverge on mixed homes (4 of 6 prompts diverged at `150/362`; copies-only `512` 
 tokens). Pinned ABBA decode latency at 475 W (ms/window): conversation `7.343 → 5.778`, structured `9.908 → 7.340`,
 prose `5.813 → 4.362`.
 
+### Chunk-16 tensor-core GDP prompt scan
+
+On SM 9.0+ cards, `PromptPath` runs the chunk-16 BF16 tensor-core WY scan (`gdp_scan_tc_prompt`) in place of `gdp_gram`
+plus the FP32 `gdp_scan_prompt` kernel when opt-in shared memory and strip scratch are available. Because the WY scan
+accumulates in BF16 on the tensor cores rather than FP32, outputs are not bitwise identical to the FP32 scan. Scored on
+the 7-conversation long-prompt suite (conversations `410..416`, `max-context 36000`, `12,530` assistant rows against
+`ref_mistral5_nano_assistant.safetensors`, SHA-256 `d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76`,
+2,000 conversation bootstrap resamples, `--gpu 0,1,2 --gpu-mode peer --peer-reserve-mib 600,600 --kv fp8 --spec 4
+--diag-tier-frozen --prompt-cache 0 --ppl-t 32 --top 256`, pinned `274` main copies / `24.73 GiB`, RTX 5090 at 500 W,
+RTX 5080 at 280 W, RTX 3090 at 280 W with its FP16 Tensor Core rate unlocked; the scan runs only on the lead RTX 5090
+while the RTX 3090 holds peer experts, `0.0%` CPU lookups):
+
+| Subset | Metric | FP32 scan (`main`) | BF16 TC scan | Paired delta (`B - A`) |
+| --- | --- | ---: | ---: | ---: |
+| All 7 convs (`12,530` rows) | Mean KLD | `0.009686 ± 0.000346` | `0.009528 ± 0.000254` | `-0.000158 ± 0.000210` |
+| All 7 convs (`12,530` rows) | Top-1 agreement | `96.8715% ± 0.1500%` | `96.9593% ± 0.1030%` | `+0.0878 ± 0.0808 pp` |
+| All 7 convs (`12,530` rows) | `PPL(Q)` (`PPL(B)/PPL(A)`) | `1.243949` (`1.009311 ± 0.000550` vs BF16) | `1.244301` (`1.009596 ± 0.000490` vs BF16) | `1.000283 ± 0.000506` |
+| Fired 5 convs (`410..414`, `7,730` rows) | Mean KLD | `0.009652 ± 0.000493` | `0.009396 ± 0.000339` | `-0.000256 ± 0.000314` |
+| Fired 5 convs (`410..414`, `7,730` rows) | Top-1 agreement | `96.8176% ± 0.2070%` | `96.9599% ± 0.1257%` | `+0.1423 ± 0.1205 pp` |
+| Fired 5 convs (`410..414`, `7,730` rows) | `PPL(Q)` (`PPL(B)/PPL(A)`) | `1.245284` | `1.245854` | `1.000458 ± 0.000770` |
+
+Conversations `415` and `416` (`4,800` rows, `28,505` and `31,051` tokens) lent `7.86 GiB` down to the `5,421`-slot floor
+with less than `62 MiB` spare owned VRAM and unprotected loans, so they fell back cleanly to the FP32 scan and stayed
+byte-identical. On the 24-conversation decode suite (`max-context 5120`, `29,681` rows), `0/24` conversations opened
+`PromptPath` (first assistant positions `38..278`), so all 24 output files stayed byte-identical (`KLD 0.005847 ± 0.000633`).
+All paired deltas are within about 1.2 standard errors.
+
 ## Reproduce
 
 ```sh
