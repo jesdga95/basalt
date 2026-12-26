@@ -917,16 +917,16 @@ int main() {
                 // Tighter VRAM: grow_start() clamps to what fits and closed_wanted() reports the missing portion.
                 uint64_t free_after_lend = 0, total_after_lend = 0;
                 CHECK(core::device_memory(-1, free_after_lend, total_after_lend, why));
-                const uint64_t need_floor = tier.free_floor() + beside / 2;
-                void* hold = nullptr;
-                if (free_after_lend > need_floor) {
-                    CHECK(cudaMalloc(&hold, (size_t) (free_after_lend - need_floor)) == cudaSuccess);
+                // As in case 2b, simulate pressure without allocating the rest of the card.
+                const uint64_t half_room = beside / 2;
+                if (free_after_lend > half_room + (1ull << 20)) {
+                    tier.set_free_floor((int64_t) ((free_after_lend - half_room) >> 20));
                     tier.grow_start();
                     CHECK(tier.grow_finish());
                     CHECK(tier.slots() > home_slots && tier.slots() < full_slots);
                     CHECK(tier.ext_bytes() > 0 && tier.ext_bytes() < beside);
                     CHECK(tier.closed_wanted(0) > tier.free_floor());
-                    CHECK(cudaFree(hold) == cudaSuccess);
+                    tier.set_free_floor(-1);
                 }
                 // Restoring with full VRAM brings all ext_ slots back cleanly.
                 tier.shrink(); tier.grow_start();
