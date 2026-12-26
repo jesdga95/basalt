@@ -222,8 +222,8 @@ bool Verifier::commit_in_window() const {
     const std::vector<uint8_t>& ip = in_place_[in_place_run_];
     int64_t gi = 0;
     for (int64_t l = 0; l < lb_; ++l) gi += is_qsa_layer(g, l) ? 0 : 1;
-    for (int64_t l = lb_; l < le_; ++l) {
-        if (is_qsa_layer(g, l)) continue;
+    for (int64_t k = 0; k < window_steps(); ++k) {
+        if (is_qsa_layer(g, step_layer(k))) continue;
         if ((size_t) gi >= ip.size() || ip[(size_t) gi] == 0) return false;
         ++gi;
     }

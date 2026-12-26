@@ -345,7 +345,7 @@ void Engine::measure_link(int c) {
     double bytes = 0.0, ns = 0.0;
     for (size_t l = 0; l < fg.size() && 2 * l + 1 < st.size(); ++l) {
         if (fg[l] <= 0 || st[2 * l] == 0 || st[2 * l + 1] <= st[2 * l]) continue;
-        bytes += (double) fg[l] * (double) lay.blob_bytes((int64_t) l);
+        bytes += (double) fg[l] * (double) lay.blob_bytes(cv.step_layer((int64_t) l));
         ns += (double) (st[2 * l + 1] - st[2 * l]);
     }
     if (bytes < 24e6 || ns <= 0.0) return;   // a few blobs: the copy's launch is most of its time

@@ -6,6 +6,7 @@
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -426,7 +427,14 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     return true;
 }
 
-// The host's side of the window: each layer's ring, served as the GPU reaches it.
+int64_t Verifier::window_steps() const { return basalt::kernels::loop_adapter().loaded() ? n_steps_ : le_ - lb_; }
+
+int64_t Verifier::step_layer(int64_t k) const {
+    const auto& la = basalt::kernels::loop_adapter();
+    return la.loaded() ? la.step(k).phys_layer : lb_ + k;
+}
+
+// The host's side of the window: each step's ring, served as the GPU reaches it.
 bool Verifier::run_serve(PoolMultiFn pool, void* user, std::string& err) {
     for (;;) {
         const int r = serve_poll(pool, user, err);
@@ -446,10 +454,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
     const uint32_t* const ple_rows = fl_.ple_rows.data();
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int64_t steps = le_ - lb_;
+    const int64_t steps = window_steps();
     while (fl_.k < steps) {
         const int64_t k = fl_.k;
-        const int64_t l = lb_ + k;
+        const int64_t l = step_layer(k);
         const uint32_t want = (uint32_t) (k + 1);
         if (!fl_.waiting) {
             fl_.waiting = true;
@@ -526,14 +534,15 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             ms_host += ms_since(tp);
         }
         *flag = want;
-        if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+        if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && k + 1 < steps) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
+            const int64_t next = step_layer(k + 1);
             warm_pool_->idle_stop();
-            w.layer = (int) (l + 1);
+            w.layer = (int) next;
             w.n_tok = std::min(n, (int) kVerifyMaxT);
             w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
-            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
-            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+            w.res0 = dm_->shadow0.data() + (size_t) next * g.n_expert;
+            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) next * g.n_expert : nullptr;
             w.arrive.store(0, std::memory_order_relaxed);
             w.ready.store(0, std::memory_order_relaxed);
             w.blob = nullptr;

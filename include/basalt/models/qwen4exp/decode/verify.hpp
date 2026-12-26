@@ -416,8 +416,12 @@ public:
     }
     /// The sets of solo graphs held for sessions other than init's.
     int solo_set_count() const;
-    /// The last batch window's staged-copy stamps (ns, two a layer: start, end; 0: no copy that layer); false before any.
+    /// The last batch window's staged-copy stamps (ns, two a step: start, end; 0: no copy that step); false before any.
     bool link_stamps(std::vector<unsigned long long>& out);
+    /// The steps a window of this stage runs, one ring each, and the layer of step k: with the looped adapter its schedule's,
+    /// which passes some layers more than once, else the stage's layers.
+    int64_t window_steps() const;
+    int64_t step_layer(int64_t k) const;
 
     // ---- PIPELINED WINDOWS (a layer split of two stages with two chains of verifiers over the same sessions, A and B).
     /// The next window's graph on this verifier waits for `e` (then it forgets it): work on the same card it must not

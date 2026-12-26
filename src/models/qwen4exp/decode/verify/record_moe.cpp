@@ -129,7 +129,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
             ga.plan = P; ga.xq = v_.nat_xq_;
             { ga.ring_on = true; ga.ring = glue_ring; }
             if (v_.dm_->landed_pin != nullptr) {
-                ga.landed = v_.dm_->landed + (step - step_lo);
+                ga.landed = v_.dm_->landed + (l - v_.lb_);
                 ga.landed_need = v_.dm_->landed + v_.dm_->rings;
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
