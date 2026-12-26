@@ -87,10 +87,11 @@ inline bool pool_only_fits_roots(size_t pool, int64_t slots) {
 }
 
 /// The checkpoint to drop once the chains hold more than the pool: `chains[c]` are chain c's stamps, its root first.
-/// The least recently used one that is no chain's root; a root (a head other chats share) only when nothing else is
-/// left.  {chains.size(), 0} when every chain is empty.
+/// Evict the least recently used non-root before roots. If that would immediately discard the turn just
+/// saved, prefer an older idle slot's lone root. {chains.size(), 0} when every chain is empty.
 inline std::pair<size_t, size_t> pool_victim(const std::vector<std::vector<uint64_t>>& chains,
-                                           const std::vector<size_t>& roots = {}) {
+                                           const std::vector<size_t>& roots = {},
+                                           const std::vector<bool>& idle = {}, uint64_t saved_turn = 0) {
     size_t vc = chains.size(), vi = 0;
     bool v_root = true;
     for (size_t c = 0; c < chains.size(); ++c)
@@ -102,6 +103,13 @@ inline std::pair<size_t, size_t> pool_victim(const std::vector<std::vector<uint6
                 v_root = root;
             }
         }
+    if (saved_turn && !v_root && chains[vc][vi] == saved_turn) {
+        for (size_t c = 0; c < chains.size() && c < idle.size(); ++c)
+            if (idle[c] && chains[c].size() == 1 && chains[c][0] < chains[vc][vi]) {
+                vc = c;
+                vi = 0;
+            }
+    }
     return {vc, vi};
 }
 

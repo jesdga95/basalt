@@ -51,8 +51,9 @@ with a 400 that names the length.
 Each slot normally keeps up to three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
 from the turn before it. The slots share a pool of page-locked RAM. One block is set aside for a save. If the remaining
-blocks hold at most one checkpoint per slot, the server warns at startup. The first checkpoint of each chain
-is evicted last. Together they can fill the pool and leave no room for even the newest turn.
+blocks hold at most one checkpoint per slot, the server warns at startup. The pool normally evicts roots last.
+If that would discard a turn as soon as it is saved, the pool drops the oldest lone root of an idle slot
+instead, if one is available. Returning to that idle conversation may then require a longer read.
 Use fewer slots, or raise `--checkpoint-pool-mib` if the pool limit is binding and host RAM permits.
 
 On one card, `--prompt-cache-every N` (off by default) keeps up to four checkpoints inside a long message at multiples of N.

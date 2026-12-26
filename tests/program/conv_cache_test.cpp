@@ -189,7 +189,19 @@ int run_conv_cache_test() {
         const size_t pool = pool_checkpoints(4096 * mib, 800 * mib, 6, 4);
         check(pool == 4 && pool_only_fits_roots(pool, 4), "one root per slot can fill the reserved pool");
         const auto v = pool_victim({{1}, {2}, {3}, {4, 5}});
-        check(v.first == 3 && v.second == 1, "four roots leave the newest turn as the only victim");
+        check(v.first == 3 && v.second == 1, "without an idle slot, roots stay protected");
+        const std::vector<bool> idle{true, true, false, false};
+        using Victim = std::pair<size_t, size_t>;
+        check(pool_victim({{1}, {2}, {3}, {4, 5}}, {}, idle, 5) == Victim{0, 0},
+              "an idle root makes room for the only turn just saved");
+        check(pool_victim({{3}, {2}, {1}, {4, 5}}, {}, idle, 5) == Victim{1, 0},
+              "the oldest eligible root leaves, not the active slot's root");
+        check(pool_victim({{1}, {2}, {3}, {4, 5}}, {}, idle, 6) == Victim{3, 1},
+              "an older turn still goes before a root");
+        check(pool_victim({{1}, {2, 4}, {3}, {5, 6}}, {}, idle, 6) == Victim{1, 1},
+              "an older non-root leaves first");
+        check(pool_victim({{1}, {2}, {3}, {5, 4}}, {0, 0, 0, 1}, idle, 5) == Victim{0, 0},
+              "the saved turn can precede the declared root");
         const size_t room = pool_checkpoints(4800 * mib, 800 * mib, 6, 4);
         check(room == 5 && !pool_only_fits_roots(room, 4), "one turn fits past the roots and the save block");
         check(pool_only_fits_roots(3, 4) && !pool_only_fits_roots(2, 1) && !pool_only_fits_roots(0, 4),
