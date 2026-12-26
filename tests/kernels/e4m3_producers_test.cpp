@@ -42,6 +42,31 @@ int main() {
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     std::mt19937 rng(11);
     bool ok = true;
+    {   // Make each warp own a row maximum in turn, then test a row of zeros.
+        constexpr int rows = 9, cols = 4096;
+        std::vector<float> x(rows * cols), scales(rows);
+        std::vector<uint8_t> codes(rows * cols);
+        std::mt19937 gen(7);
+        for (int r = 0; r < 8; ++r) {
+            scales[r] = (float) (1 << r);
+            for (int c = 0; c < cols; ++c) {
+                const int value = c == 3072 + 128 * r + 127 ? (r & 1 ? -127 : 127) : (int) (gen() % 251) - 125;
+                x[r * cols + c] = (float) value * scales[r];
+                codes[r * cols + c] = (uint8_t) value;
+            }
+        }
+        auto* dx = dev(x);
+        void* plane = nullptr;
+        cudaMalloc(&plane, i8::plane_bytes(rows, cols));
+        i8::quantize(dx, i8::In::F32, rows, cols, cols, plane, nullptr);
+        const bool same = cudaDeviceSynchronize() == cudaSuccess && host(plane, codes.size()) == codes &&
+                          host(i8::plane_scales(plane, rows, cols), rows * sizeof(float)) ==
+                              std::vector<uint8_t>((const uint8_t*) scales.data(), (const uint8_t*) (scales.data() + rows));
+        cudaFree(dx);
+        cudaFree(plane);
+        std::printf("i8 per-warp maxima: %s\n", same ? "exact" : "DIFFER");
+        ok = ok && same;
+    }
     {   // attention: 24 heads of 256, the gate in q_full's second half
         const int64_t T = 333;
         const int nh = 24, cols = nh * 256;
