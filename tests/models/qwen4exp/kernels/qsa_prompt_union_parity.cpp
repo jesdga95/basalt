@@ -11,10 +11,13 @@
 //   2. a call over a tile-aligned part of the queries gives those queries' bits of the whole call: FP32 rows, and the
 //      BF16 gated entry's rows with their int8 image;
 //   3. coverage: the tiles take the kernels the case expects (both by union size, or split-D only);
-//   4. a NaN in one query head's row makes that head's output NaN and moves no other output;
+//   4. a NaN in one query head's row makes that head's output NaN and moves no other output: FP32 rows, and the BF16
+//      gated entry's;
 //   5. a query value past FP16's range leaves a union tile's output finite exactly in a build for sm_89, whose products
-//      over an int8 pool are integers: the walk the build should have is the one that ran.
-// Two cases hold values at the ends of what an int8 pool stores, under a softmax that is flat over many cells.
+//      over an int8 pool are integers: the walk the build should have is the one that ran;
+//   6. the gated entry over FP32 rows that hold the BF16 rows' values gives the BF16 entry's bits, int8 image included.
+// Two cases hold values at the ends of what an int8 pool stores, under a softmax that is flat over many cells, one holds
+// values up to 950 under a peaked one, and two have pages of 1 and 6 cells.
 // Each case also times the gated entry over its call (median of 5, after an L2 flush).
 // --dump PATH [--layers L,...]: the records of a BASALT_QSA_DUMP file (qsa layer, p0, T, cap, then T x cap ids) with
 // random K/V and queries. --bench times them on the BF16 gated entry with its int8 image, as the prompt path calls it,
@@ -78,8 +81,11 @@ uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uin
 float bf2f(uint16_t b) { const uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; }
 uint16_t f2bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
 
+int64_t page_cells = 4;   // the pool's page, a case's own
+
 k::QsaShapes shapes() {
     k::QsaShapes s = k::qsa_real_shapes();
+    s.page_size = page_cells;
     s.n_head = NH;   // Qwen4-35B-A3B: eight query heads a KV head
     return s;
 }
@@ -245,7 +251,7 @@ struct Dev {
     int64_t max_q = 0, cap = 0;
     std::vector<float> q, qf, q_bf;   // q_bf: q as the BF16 entry reads it
     int32_t *ids = nullptr, *steps = nullptr;
-    float *dq = nullptr, *attn = nullptr, *scales = nullptr;
+    float *dq = nullptr, *dq_bf = nullptr, *dqf = nullptr, *attn = nullptr, *scales = nullptr;   // dq_bf, dqf: q_bf, qf
     uint16_t *qb = nullptr, *qfb = nullptr, *o16 = nullptr;
     int8_t* codes = nullptr;
     void* scratch = nullptr;
@@ -265,7 +271,7 @@ struct Dev {
         q_bf.resize(q.size());
         for (size_t i = 0; i < b.size(); ++i) q_bf[i] = bf2f(b[i]);
         for (size_t i = 0; i < bf.size(); ++i) qf[i] = bf2f(bf[i]);
-        dq = up(q); qb = up(b); qfb = up(bf);
+        dq = up(q); qb = up(b); qfb = up(bf); dq_bf = up(q_bf); dqf = up(qf);
         ids = alloc<int32_t>(max_q * cap);
         steps = alloc<int32_t>(max_q * k::kStepCount);
         attn = alloc<float>(max_q * NH * HD);
@@ -279,7 +285,8 @@ struct Dev {
     ~Dev() {
         for (const void* p : {(const void*) ids, (const void*) steps, (const void*) dq, (const void*) attn,
                               (const void*) scales, (const void*) qb, (const void*) qfb, (const void*) o16,
-                              (const void*) codes, (const void*) scratch, (const void*) flush})
+                              (const void*) codes, (const void*) scratch, (const void*) flush, (const void*) dq_bf,
+                              (const void*) dqf})
             cudaFree(const_cast<void*>(p));
     }
     void load(const Call& c) {
@@ -302,10 +309,18 @@ struct Dev {
                                              shapes(), qfb + at * NH * 2 * HD, o16 + at * NH * HD, m, scratch,
                                              scratch_bytes, nullptr, codes + at * NH * HD, scales + at);
     }
+    bool gated_fp32(const Pools& p, int64_t at, int64_t m) {
+        return k::qsa_prompt_attn_union(dq_bf + at * NH * HD, p.dev, ids + at * cap, steps + at * k::kStepCount, cap,
+                                        shapes(), nullptr, dqf + at * NH * 2 * HD, o16 + at * NH * HD, m, scratch,
+                                        scratch_bytes, nullptr, codes + at * NH * HD, scales + at);
+    }
     // the gated rows, their int8 codes and scales of queries [at, at + m), as bytes
-    std::vector<uint8_t> gated_bytes(const Pools& p, int64_t at, int64_t m) {
-        if (!gated(p, at, m)) { std::fprintf(stderr, "qsa_prompt_attn_union_bf16 refused the call\n"); std::exit(2); }
-        ck(cudaDeviceSynchronize(), "union bf16");
+    std::vector<uint8_t> gated_bytes(const Pools& p, int64_t at, int64_t m, bool fp32 = false) {
+        if (!(fp32 ? gated_fp32(p, at, m) : gated(p, at, m))) {
+            std::fprintf(stderr, "the gated entry refused the call\n");
+            std::exit(2);
+        }
+        ck(cudaDeviceSynchronize(), "union gated");
         const size_t n = (size_t) (m * NH * HD);
         std::vector<uint8_t> out(n * 3 + (size_t) m * 4);
         ck(cudaMemcpy(out.data(), o16 + at * NH * HD, n * 2, cudaMemcpyDeviceToHost), "down");
@@ -444,7 +459,20 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
         for (size_t i = at; i < after; ++i) nan_seen &= std::isnan(with[i]);
         nan_seen &= std::memcmp(with.data(), rows.data(), at * 4) == 0 &&
                     std::memcmp(with.data() + after, rows.data() + after, (rows.size() - after) * 4) == 0;
+        const uint16_t bnan = 0x7fc0, bwas = f2bf(d.q_bf[at + 77]);
+        ck(cudaMemcpy(d.qb + at + 77, &bnan, 2, cudaMemcpyHostToDevice), "upload");
+        const std::vector<uint8_t> gwith = d.gated_bytes(p, 0, nq);
+        ck(cudaMemcpy(d.qb + at + 77, &bwas, 2, cudaMemcpyHostToDevice), "upload");
+        for (size_t i = at; i < after; ++i) {
+            uint16_t h;
+            std::memcpy(&h, gwith.data() + i * 2, 2);
+            nan_seen &= std::isnan(h2f(h));
+        }
+        nan_seen &= std::memcmp(gwith.data(), g.data(), at * 2) == 0 &&
+                    std::memcmp(gwith.data() + after * 2, g.data() + after * 2, (rows.size() - after) * 2) == 0;
     }
+    // 6. the gated entry over FP32 rows
+    const bool same_entry = d.gated_bytes(p, 0, nq, true) == g;
     // 5. a query value past FP16's range in a union tile
     bool own_walk = true;
     if (!fp4 && !on_union.empty()) {
@@ -475,14 +503,14 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
                          (expect == Expect::SplitOnly && on_union.empty());
     const double us = d.time_gated(p, nq, 5);
     const bool close = err[0] <= 1.5e-3 * scale && err[1] <= 1.5e-3 * scale && gerr[0] <= 1.5e-3 * gscale && gerr[1] <= 1.5e-3 * gscale;
-    const bool ok = close && same_parts && covered && nan_seen && own_walk && bad == 0;
+    const bool ok = close && same_parts && covered && nan_seen && own_walk && same_entry && bad == 0;
     std::printf("%s %s: %lld queries at %lld, cap %lld; vs FP64 union tiles %.3g, split-D tiles %.3g (output scale %.3g), "
-                "gated %.3g, %.3g (%.3g); parts %s; %zu of %zu tiles split-D%s%s%s; gated %.1f us\n",
+                "gated %.3g, %.3g (%.3g); parts %s; %zu of %zu tiles split-D%s%s%s%s; gated %.1f us\n",
                 ok ? "PASS" : "FAIL", name, (long long) nq, (long long) (ctx - nq), (long long) cap, err[0], err[1], scale,
                 gerr[0], gerr[1], gscale,
                 aligned ? (same_parts ? "bitwise" : "DIFFER") : "-", on_split.size(), U.size(),
                 bad ? " NON-FINITE OUTPUT" : "", nan_seen ? "" : " A NaN QUERY IS LOST OR SPREADS",
-                own_walk ? "" : " NOT THIS BUILD'S WALK", us);
+                own_walk ? "" : " NOT THIS BUILD'S WALK", same_entry ? "" : " FP32 AND BF16 ENTRY DIFFER", us);
     return ok;
 }
 
@@ -664,6 +692,13 @@ int main(int argc, char** argv) {
         // V up to 64,770 and up to 0.004, a flat softmax
         if (!check("large V", 16384, 256, false, Expect::Any, 16, false, 1e-3f, 17000.0f)) ++fails;
         if (!check("small V", 16384, 256, false, Expect::Any, 16, false, 1e-3f, 1e-3f)) ++fails;
+        // V up to 950, the largest scales whose probabilities keep the smallest FP16 step
+        if (!check("wide V", 16384, 256, false, Expect::Any, 16, false, 1.0f, 249.0f)) ++fails;
+        for (int64_t cells : {1, 6}) {
+            page_cells = cells;
+            if (!check(cells == 1 ? "pages of 1" : "pages of 6", 16384, 256, false, Expect::Any, 16)) ++fails;
+        }
+        page_cells = 4;
         // Selection widths 1 through 128 exercise every partial 64-key stage, including empty warp pairs.
         if (!check("nvfp4 short", 128, 128, true, Expect::Any, 16, true)) ++fails;
         for (int i = 0; i < 4; ++i) {
