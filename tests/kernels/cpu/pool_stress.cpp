@@ -19,6 +19,8 @@
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -34,6 +36,26 @@
 namespace cpu = basalt::kernels::cpu;
 
 constexpr int kWidth = 2560, kFF = 640;
+
+// Inspect the watchdog output only after the warm-up loop, when no more work is published.
+static bool host_idle(const cpu::ExpertPool& pool) {
+    const std::string path = basalt::platform::temp_dir() + "/pool_stress_" + std::to_string(basalt::platform::process_id());
+    std::FILE* f = basalt::platform::open_file_utf8(path, "wb+x");
+    if (!f) {
+        std::perror("pool_stress: open diagnostic file");
+        return false;
+    }
+    pool.diag(f);
+    std::rewind(f);
+    std::string report;
+    char buf[512];
+    while (std::fgets(buf, sizeof buf, f)) report += buf;
+    std::fclose(f);
+    basalt::platform::remove_file(path);
+    if (report.find("; host idle for ") != std::string::npos) return true;
+    std::printf("pool_stress: stale host state after a wait\n%s", report.c_str());
+    return false;
+}
 
 int main(int argc, char** argv) {
     const double seconds = argc > 1 ? std::atof(argv[1]) : 20.0;
@@ -201,7 +223,9 @@ int main(int argc, char** argv) {
         pool.idle_stop();
         beat.fetch_add(1);
     }
+    const bool stopped = !warm_runs || host_idle(pool);
     pool.set_active_workers(pool.workers());
+    const bool parked = host_idle(pool);
     std::printf("pool_stress: %lld of %d warm-up batches never reached their ready point\n", warm_missed, warm_runs);
     overlaps += warm_missed;
     finished.store(true);
@@ -209,7 +233,7 @@ int main(int argc, char** argv) {
     std::printf("pool_stress: %lld batches (%lld after the workers slept), %lld jobs not run, %lld outputs not equal "
                 "to the first run's, %lld idle jobs run, %lld still running after a batch or a stop\n",
                 batches, sleeps, missed, wrong, idle.runs.load(), overlaps);
-    if (missed || wrong || overlaps) {
+    if (missed || wrong || overlaps || !stopped || !parked) {
         std::printf("pool_stress: FAILED\n");
         return 1;
     }

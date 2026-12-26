@@ -480,7 +480,8 @@ public:
     // ---- the slots: a prompt the server sends once (`PROMPT`: text the engine tokenizes, `PROMPTI`: ids) and then names by
     // handle (`#<handle>[+<id>,...]` where a GEN line has its ids), so a request that runs in several engine runs or
     // waits for a slot does not send or tokenize it again.  The input thread takes it in and answers `PROMPT <handle>
-    // <n>` at once, even while a request runs; `PMATCH <handle>` then says what each idle slot holds of it.  Guarded by gent_mu.
+    // <n>` at once, even while a request runs; `PMATCH <handle> [adapter=<name>]` then says what each
+    // idle slot of that adapter holds of it.  Guarded by gent_mu.
     struct HeldPrompt {
         std::vector<int32_t> ids;
         bool media = false;   ///< its pictures are placed by the request that reads it: a held conversation meets it only as an exact prefix
@@ -496,7 +497,11 @@ public:
         int64_t held = 0;    ///< the tokens it holds
         bool turn = false;   ///< the prompt keeps the latest turn, even if the client omitted the reply's thinking
     };
-    std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media) const;
+    /// An adapter id no slot has: the GEN of an unknown name is refused, so no slot covers its prompt.
+    static constexpr uint64_t kNoAdapter = UINT64_MAX;
+    uint64_t match_adapter(const std::string& words);
+    /// `want_adapter`: the request's (0: the base model). A slot of another one covers nothing; what it holds is still told.
+    std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media, uint64_t want_adapter) const;
     /// Holds a prompt and returns its handle.
     uint64_t hold_prompt(HeldPrompt&& p);
     /// PROMPTI [img] <id,id,...>, from the input thread: held and answered.
@@ -519,7 +524,7 @@ public:
     /// tokens of a held prompt that an idle slot or a conversation in RAM holds. The server orders its waiting prompts by it.
     void left_command(const std::string& line);
     void answer_left();   ///< the LEFT lines that wait behind a read
-    /// PMATCH <handle> and direct PFREE <handle> on the main loop.
+    /// PMATCH <handle> [adapter=<name>] and direct PFREE <handle> on the main loop.
     void prompt_command(const std::string& line);
     std::vector<std::pair<uint64_t, uint64_t>> freed_partial_owners_{};   ///< guarded by gent_mu: {freed_handle, replacement}
     std::atomic<bool> stop_req{};

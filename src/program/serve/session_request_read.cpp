@@ -48,28 +48,34 @@ int64_t SessionRequest::held_tokens() {
     const bool in_own = runtime_.slot0_solo() && own > 0;
     const bool copies = runtime_.slots_copy_checkpoints();
     int64_t most = 0;
-    const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, int copied_from) {
-        if ((int64_t) held.size() > most && starts_with(held, imgs) &&
-            (copied_from < 0 || runtime_.slot_copy_possible(copied_from, (int64_t) held.size())))
-            most = (int64_t) held.size();
+    // `respells`: respell_prompt() looks at it, so it may also spell the prompt's start in other pieces
+    const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, int copied_from, bool respells) {
+        const int64_t len = (int64_t) held.size();
+        if (len <= most || (copied_from >= 0 && !runtime_.slot_copy_possible(copied_from, len))) return;
+        int64_t shared;
+        most = std::max(most, respells ? meets(held, imgs, shared).resume : starts_with(held, imgs) ? len : 0);
     };
     const auto chain = [&](const std::vector<ConvCheckpoint>& checks, int copied_from) {
-        for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from);
+        for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from, copied_from < 0);
     };
+    const auto offer_parked = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) { offer(held, imgs, -1, true); };
     if (runtime_.adapter_cached == adapter) {
-        if (!in_own && runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, -1);
+        if (!in_own && runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, -1, true);
         if (!in_own || copies) chain(runtime_.checks, in_own ? 0 : -1);
     }
     for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
         const BSlot& sl = runtime_.bs[(size_t) b];
         const bool mine = in_own ? b == own : runtime_.slot0_solo() && b == 0;
         if (sl.adapter != adapter || !(mine ? sl.cached && !sl.active : copies && (sl.cached || sl.active))) continue;
-        if (mine || (!in_own && !sl.active && runtime_.slots_share_cells())) offer(sl.ids, sl.imgs, mine ? -1 : b);
+        if (mine || (!in_own && !sl.active && runtime_.slots_share_cells())) offer(sl.ids, sl.imgs, mine ? -1 : b, true);
         chain(sl.checks, mine ? -1 : b);
     }
     most = std::max(most, runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens);
-    if (runtime_.disk.enabled())
+    runtime_.conversations->each_live(adapter, offer_parked);
+    if (runtime_.disk.enabled()) {
         most = std::max(most, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
+        runtime_.disk.each_live(adapter, offer_parked);
+    }
     return most;
 }
 
@@ -109,6 +115,7 @@ Flow SessionRequest::prepare_image() {
     for (int64_t i = 0; bad.empty() && i < n;) {
         if (!is_pad(ids[(size_t) i])) { ++i; continue; }
         Block b;
+        bool retained = false;
         int32_t hdr[5] = {};
         if (manifest) {
             std::string handle;
@@ -129,7 +136,18 @@ Flow SessionRequest::prepare_image() {
                 head = {};
                 part = 0;
                 ++item;
-                if (got == 1 && hdr[0] == kMediaMagic) {
+                if (got == 1 && hdr[0] == kMediaHandle) {
+                    uint32_t length = 0;
+                    if (std::fread(&length, sizeof length, 1, ef) != 1 || length == 0 || length > 256) {
+                        bad = "bad media handle"; break;
+                    }
+                    std::string handle(length, '\0');
+                    if (std::fread(handle.data(), 1, length, ef) != length) { bad = "short media handle"; break; }
+                    if (!rt_.media_cache.get(handle, b)) { bad = "media rows needed " + std::to_string(item); break; }
+                    if (b.n_rows < 1) { bad = "bad media handle"; break; }
+                    retained = true;
+                    hdr[1] = b.n_rows;
+                } else if (got == 1 && hdr[0] == kMediaMagic) {
                     if (std::fread((char*) &head + sizeof head.magic, sizeof head - sizeof head.magic, 1, ef) != 1 ||
                         head.parts < 1 || head.rows < 0) {
                         bad = "bad embeddings file"; break;
@@ -138,9 +156,9 @@ Flow SessionRequest::prepare_image() {
                 }
             }
             b.item = item;
-            if (head.rows > 0) {
+            if (!retained && head.rows > 0) {
                 hdr[1] = head.rows;
-            } else {
+            } else if (!retained) {
                 const int had = hdr[0] != 0 ? 1 : 0;   // a bare record's magic is read already
                 if (std::fread(hdr + had, sizeof(int32_t), (size_t) (5 - had), ef) != (size_t) (5 - had) ||
                     hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
@@ -153,7 +171,7 @@ Flow SessionRequest::prepare_image() {
         b.at = i;
         if (head.parts > 0) b.hash = fnv1a(&part, sizeof part, head.id);
         if (!manifest) b.n_rows = hdr[1];
-        if (!manifest && head.rows == 0) {
+        if (!manifest && !retained && head.rows == 0) {
             if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
                 bad = "bad embeddings file"; break;
             }

@@ -331,7 +331,7 @@ private:
     const int card_, dev_;      // the card this instance runs, and its CUDA device (0 and the main device with one card)
     const int tier_lo_;         // the global layer its tier's layer 0 covers: a call's tier index is il - tier_lo_
     const Geometry& g_;
-    std::unique_ptr<AttnBatch> batch_;
+    std::shared_ptr<AttnBatch> batch_;
     int64_t floor_ = 0;       ///< window_floor()
     int floor_layer_ = 0;
     std::vector<void*> allocs_;

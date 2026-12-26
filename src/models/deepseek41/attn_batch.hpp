@@ -40,6 +40,10 @@ public:
     virtual float* adapter_scratch() const = 0;
     /// Windows of `layer` and the ones after it start at `floor` at the earliest (--prompt-replay; 0 = whole windows).
     virtual void window_floor(int64_t floor, int layer) = 0;
+    /// Rebinds to another session's caches without reallocating the scratch workspaces.
+    virtual void rebind(const AttnCaches& caches) = 0;
+    /// Drains pending position copies and clears session cache pointers while idle.
+    virtual void detach() = 0;
 };
 
 /// The workspaces of a batch of up to `max_tokens` tokens per call. They are a prompt's workspaces: opened and

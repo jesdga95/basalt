@@ -33,6 +33,15 @@ constexpr int kCpuShareRows = 12288;               // pre-allocated pinned CPU o
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
+
+/// Whether a cached short-prompt workspace of capacity `cached_cap` satisfies a new short prompt of `tokens`
+/// without reallocating (short prompts cap their reusable chunk at `kShortChunk` even for prompts up to `kShortPrompt`).
+inline bool short_prefill_reusable(bool short_prompt, int cached_cap, int tokens) {
+    return short_prompt && cached_cap > 0 && tokens > 0 && cached_cap >= std::min(tokens, kShortChunk);
+}
+
+/// Whether an AttnBatch sized for `max_tokens` belongs in the model's reusable short-prompt cache.
+inline bool attn_batch_cacheable(int max_tokens) { return max_tokens > 0 && max_tokens <= kShortChunk; }
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
