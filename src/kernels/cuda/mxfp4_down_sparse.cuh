@@ -19,9 +19,11 @@
 #include "iq_kernels_quant.cuh"
 #include "mxfp4_cpasync.cuh"
 
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_async.cuh"
 
 #include <cuda_runtime.h>
 
@@ -48,8 +50,7 @@ __host__ __device__ constexpr size_t sp_sc_bytes(int ng, int ch) { return sp_ali
 __host__ __device__ constexpr size_t sp_smem_bytes(int ng, int ch) { return sp_a_bytes(ng, ch) + sp_sc_bytes(ng, ch); }
 
 __device__ __forceinline__ void sp_cp_async_4(void* smem_ptr, const void* glob_ptr) {
-    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(a), "l"(glob_ptr));
+    ptx::cp_async_ca_4(smem_ptr, glob_ptr);
 }
 
 template<int CH>
@@ -273,18 +274,12 @@ inline bool mxfp4_down_sparse_usable(const NativeExpertLayout& L) {
 // The smem opt-in, once a device per kernel instance.
 template<bool DEP, int CH>
 inline bool sp_opt_in(size_t smem) {
-    static std::atomic<int> ok[64];   // 0 unknown, 1 raised to 96 KiB, 2 failed
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return smem <= 48 * 1024; }
     if (smem <= 48 * 1024) return true;
-    int v = ok[dev].load(std::memory_order_acquire);
-    if (v == 0) {
-        v = cudaFuncSetAttribute(native_down_colmajor_sparse_kernel<DEP, CH>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 96 * 1024) == cudaSuccess ? 1 : 2;
-        if (v == 2) (void) cudaGetLastError();
-        ok[dev].store(v, std::memory_order_release);
+    if (cuda_launch::ensure_dynamic_smem<native_down_colmajor_sparse_kernel<DEP, CH>>(96 * 1024) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
     }
-    return v == 1;
+    return true;
 }
 
 template<int CH>

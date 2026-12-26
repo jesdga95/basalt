@@ -45,30 +45,16 @@ struct TmaCfg {
 
 namespace tma {
 
-__device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(n) : "memory");
-}
-__device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) {
-    asm volatile("{\n.reg .pred done;\nwait_%=:\n"
-                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
-                 "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n" ::"r"(smem_u32(b)), "r"(phase), "r"(0x989680u)
-                 : "memory");
-}
-__device__ __forceinline__ void bar_arrive(uint64_t* b) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(b)) : "memory");
-}
+__device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) { ptx::mbarrier_init(b, n); }
+__device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) { ptx::mbarrier_wait(b, phase); }
+__device__ __forceinline__ void bar_arrive(uint64_t* b) { ptx::mbarrier_arrive(b); }
 // the barrier's arrival once every cp.async this thread issued has landed (counted in the barrier's arrivals)
-__device__ __forceinline__ void cp_arrive(uint64_t* b) {
-    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_u32(b)) : "memory");
-}
+__device__ __forceinline__ void cp_arrive(uint64_t* b) { ptx::cp_async_mbarrier_arrive(b); }
 // a stage's generic-proxy reads ordered before its async-proxy refill
-__device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
-__device__ __forceinline__ void bar_expect_tx(uint64_t* b, uint32_t bytes) {
-    asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
-}
+__device__ __forceinline__ void fence_reads() { ptx::fence_proxy_async_cta(); }
+__device__ __forceinline__ void bar_expect_tx(uint64_t* b, uint32_t bytes) { ptx::mbarrier_expect_tx(b, bytes); }
 __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* b, uint64_t pol) {
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
-                 ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)), "l"(pol) : "memory");
+    ptx::bulk_g2s_hint(dst, src, bytes, b, pol);
 }
 // Coherent 128-bit global load (no .nc): reads activation rows written by the preceding kernel in the PDL chain.
 __device__ __forceinline__ uint4 ld_global_u4(const void* p) {

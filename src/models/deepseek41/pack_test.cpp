@@ -1,6 +1,6 @@
 // src/models/deepseek41/pack_test.cpp - CPU unit tests for DeepSeek-V4.1 open_pack validation:
 // geometry bounds, tensor table bounds, experts.layout duplicate/zero/bounds checks, and Engram
-// row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8) and hash/section bounds. No GPU.
+// row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0, Q4_K) and hash/section bounds. No GPU.
 #include "models/deepseek41/pack.hpp"
 
 #include "basalt/core/model_format.hpp"
@@ -139,7 +139,7 @@ bool try_open(const Spec& sp, Pack& p, std::string& err) {
     return open_pack(tp.str(), p, err);
 }
 
-void expect_reject(const Spec& sp, const char* label, const char* needle) {
+void expect_reject(const Spec& sp, const char* label, const std::string& needle) {
     Pack p;
     std::string err;
     const bool ok = try_open(sp, p, err);
@@ -150,7 +150,7 @@ void expect_reject(const Spec& sp, const char* label, const char* needle) {
 }  // namespace
 
 int main() {
-    // 1. Valid packs across all five supported Engram row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8).
+    // 1. Valid packs across all seven supported Engram row types.
     struct RowTypeCase {
         int type;
         size_t row_bytes;
@@ -162,6 +162,8 @@ int main() {
         {kEngramQ6K, 210, "Q6_K"},
         {kEngramMxfp4, 136, "MXFP4"},
         {kEngramMxfp8, 264, "MXFP8"},
+        {kEngramQ2_0, 72, "Q2_0"},
+        {kEngramQ4K, 144, "Q4_K"},
     };
     for (const RowTypeCase& tc : types) {
         Spec sp;
@@ -288,10 +290,34 @@ int main() {
     {
         Spec sp;
         sp.engram_meta =
-            R"({"section":"engram","rows":5,"row_values":256,"row_bytes":144,"type_id":12,)"
+            R"({"section":"engram","rows":5,"row_values":256,"row_bytes":272,"type_id":8,)"
             R"("ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":2,)"
             R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
-        expect_reject(sp, "unsupported engram type Q4_K", "Q6_K, MXFP4 and MXFP8");
+        sp.engram_bytes = 5 * 272;
+        expect_reject(sp, "unsupported engram type Q8_0", "IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0 and Q4_K");
+    }
+    // wrong row_bytes for Q2_0 (4 * 18 = 72) and Q4_K (one 144-byte super-block)
+    for (const auto& [type, want_bytes, wrong_bytes, label] :
+         std::vector<std::tuple<int, size_t, size_t, const char*>>{{42, 72, 144, "Q2_0"},
+                                                                   {12, 144, 72, "Q4_K"}}) {
+        Spec sp;
+        sp.engram_meta = "{\"section\":\"engram\",\"rows\":5,\"row_values\":256,\"row_bytes\":" +
+                         std::to_string(wrong_bytes) + ",\"type_id\":" + std::to_string(type) +
+                         R"(,"ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":2,)"
+                         R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
+        sp.engram_bytes = 5 * want_bytes;
+        expect_reject(sp, label, "the Engram rows are type " + std::to_string(type));
+    }
+    // row values that are not whole blocks of Q2_0 (64) or Q4_K (256)
+    for (const auto& [type, rv, label] : std::vector<std::tuple<int, int, const char*>>{{42, 63, "Q2_0"},
+                                                                                         {12, 128, "Q4_K"}}) {
+        Spec sp;
+        sp.engram_meta = "{\"section\":\"engram\",\"rows\":5,\"row_values\":" + std::to_string(rv) +
+                         R"(,"row_bytes":144,"type_id":)" + std::to_string(type) +
+                         R"(,"ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":2,)"
+                         R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
+        sp.engram_bytes = 5 * 144;
+        expect_reject(sp, label, "rows of 256 values are read");
     }
     {
         Spec sp;

@@ -102,7 +102,10 @@ class LiveRate(unittest.TestCase):
         self.assertEqual(done_line(0, 100, 0, "stop", False, None, None, 0.0),
                          "[server] s1 done  pp=100/0c  tg=0  end=stop")
         self.assertEqual(done_line(None, 100, 7, "error", False, None, 0.5, 21.0),
-                         "[server] s? done  pp=100/0c  tg=7  ttft=0.5s  end=error")
+                         "[server] s? done  input=100  pp=?/?c  tg=7  ttft=0.5s  end=error")
+        self.assertEqual(done_line(0, 80203, 0, "error", False, None, None, 0.0),
+                         "[server] s1 done  input=80203  pp=?/?c  tg=0  end=error")
+        self.assertIn("pp=3839/3838c", done_line(0, 3839, 10, "error", False, tm, None, 0.0))
         self.assertIn("tg=20 21.0t/s", done_line(0, 100, 20, "stop", False, None, 0.5, 21.0))
 
     def live(self, rows, now):
@@ -308,11 +311,13 @@ class LiveRate(unittest.TestCase):
         try:
             body = json.dumps({"model": "basalt", "max_tokens": self.TOKENS, "stream": True,
                                "messages": [{"role": "user", "content": "hi"}]}).encode()
-            with urllib.request.urlopen(urllib.request.Request(base + "/v1/chat/completions", data=body,
-                                                               headers={"Content-Type": "application/json"}),
-                                        timeout=30) as r:
+            log = io.StringIO()
+            req = urllib.request.Request(base + "/v1/chat/completions", data=body,
+                                         headers={"Content-Type": "application/json"})
+            with contextlib.redirect_stdout(log), urllib.request.urlopen(req, timeout=30) as r:
                 text = r.read().decode()
             self.assertIn('"error"', text)
+            self.assertIn("pp=?/?c  tg=3", log.getvalue())
             row = svc.metrics()["requests"][0]
             self.assertEqual(row["finish"], "error")
             self.assertEqual(row["output_tokens"], 3)
