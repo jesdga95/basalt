@@ -381,7 +381,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                 if t in self.stop_ids:
                                     for _ev in _drain_pending():
                                         yield "event", _ev
-                                    if not closed_early and can_close_thinking(parser, detok):
+                                    # When calls close the current message, the close marker flushes any held text.
+                                    if (not closed_early
+                                            and (can_close_thinking(parser, detok)
+                                                 or (self.dialect.closes_message_for_call
+                                                     and parser.state == "reasoning" and not detok.pending()))):
                                         n -= 1              # the end token is not part of the reply
                                         ended_thinking = True
                                         break
@@ -389,8 +393,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                             and ((self.dialect.thinks_in_blocks and not parser.buf
                                                   and parser.state in ("between", "content"))
                                                  or (self.dialect.closes_message_for_call
-                                                     and ((parser.state == "content" and not parser.buf)
-                                                          or parser.state == "header"
+                                                     and (parser.state in ("content", "header")
                                                           or getattr(parser, "unmatched_empty_call", lambda: False)())))):
                                         n -= 1              # the end token is not part of the reply
                                         opens = True
