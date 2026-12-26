@@ -93,7 +93,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         pdl_wait();
         pdl_launch_dependents();   // the tail wait may start polling the tiers once every block is past its wait
     }
-    __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
+    __shared__ __align__(16) uint32_t s_hq_buf[GRP_NC * 20 * 9];
     const int nb = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk), hb = (int) (down_k(TD, L.n_ff) / 32);
     if constexpr (kDown40<TD>) {   // K = 40 calls per row either way: 8 lanes a row
         if (hb == 20) {
@@ -209,9 +209,17 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
             for (int e = e0; e < e1; e += GRP_NC) {
                 const int n = min(GRP_NC, e1 - e);
                 const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
-                const int words = n * (20 * 9);
+                // Each entry is 20 Q8_1 blocks, exactly 45 vectors.
+                // Keep four-byte scratch alignment valid for all callers.
+                constexpr int words = 20 * sizeof(block_q8_1) / sizeof(uint32_t);
+                static_assert(words == 180);
                 __syncthreads();
-                for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+                if (TD == 8 && (reinterpret_cast<uintptr_t>(src) & 15) == 0) {
+                    auto* dst = reinterpret_cast<uint4*>(s_hq_buf);
+                    for (int i = threadIdx.x; i < n * (words / 4); i += 256) dst[i] = reinterpret_cast<const uint4*>(src)[i];
+                } else {
+                    for (int i = threadIdx.x; i < n * words; i += 256) s_hq_buf[i] = src[i];
+                }
                 __syncthreads();
                 if (valid_r) {
                     if (n == 1) {
