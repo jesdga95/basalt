@@ -34,6 +34,7 @@ class Arch:
     # only the vision projector section (vision/mmproj), written when --mmproj is given
     mmproj_only = False
     projector_type = ""
+    projector_aliases: tuple[str, ...] = ()
     # needs the model's Hugging Face directory (--hf-dir) for its license text and config.json
     needs_hf_dir = False
     # takes a DSpark drafter GGUF (--dspark) as the dspark/gguf section
