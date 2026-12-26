@@ -527,7 +527,6 @@ class EngineBatch:
                     try:
                         line = pump.next()
                     except DeadlinePassed:
-                        phase = "none"
                         raise self._batch_timeout(target[0], f"the engine stopped answering batch slot {slot}")
                     if self._run is not run:
                         raise EngineDied("the engine restarted during the request")
@@ -542,7 +541,6 @@ class EngineBatch:
                     beat = time.monotonic()
                     pump.note_line()
                     if line is None:
-                        phase = "none"
                         raise self._died()
                     if line.startswith("BP "):                  # a kept pick's logprobs, ahead of its BT line
                         slot_lp.append(logprob_line(line.split()[2:]))
@@ -608,6 +606,12 @@ class EngineBatch:
                             solo_again += 1
                             break
                         return
+        except EngineDied:
+            if phase == "slot":                   # the admission DONE predates every BT window
+                phase = "none"
+                if isinstance(self.last, dict) and self.last is not last0:
+                    self.last = self._slot_result(self.last, received, "error")
+            raise
         finally:
             drain_slot = False
             try:
@@ -664,39 +668,34 @@ class EngineBatch:
                             self.slot_cv.notify_all()
             if drain_slot:                         # wait outside slot_cv, the reader needs it too
                 self._note_first_reused(first, last0, totals)
-                snap = dict(self.last) if isinstance(self.last, dict) and self.last is not last0 else None
-                snap_first = list(first)
-                snap_totals = dict(totals)
-                snap_read_ms = self.read_ms
-                snap_read_tokens = self.read_tokens
-                snap_net_read = self.net_read
-                snap_out = len(out)
+                def incomplete(count, deferred):
+                    if not isinstance(self.last, dict) or self.last is last0:
+                        return None
+                    self.last = self._slot_result(self.last, count, "cancel")
+                    if not deferred:
+                        return None
+                    # Settle what the caller knows now. Only the log line waits for BDONE.
+                    self._merge_final(self.last, first, totals, self.read_ms, self.net_read)
+                    stamp_eff()
+                    totals["echoed"] = True
+                    prior_passes = getattr(self._tl, "request_passes", None) or []
+                    self._tl.request_passes = None
+                    snap = dict(self.last)
+                    read_tokens = self.read_tokens
+                    earlier = totals["generated"]
 
-                def finish_bg(done_fields):
-                    if snap is None or snap_totals.get("echoed"):
-                        return
-                    if done_fields is not None:
-                        merged = self._bdone_last(done_fields, base=snap)
-                        self._merge_final(merged, snap_first, snap_totals, snap_read_ms, snap_net_read)
-                    else:
-                        merged = dict(snap)
-                        self._merge_final(merged, snap_first, snap_totals, snap_read_ms, snap_net_read)
-                        merged["generated"] = snap_out
-                    self._echo_request(merged, prompt_read=snap_read_tokens)
+                    def finish_bg(fields, drained):
+                        # BDONE replaces the slot's count and adds its time to the admission and earlier runs.
+                        merged = self._bdone_last(fields, base=snap) if fields else dict(snap, generated=drained)
+                        merged["generated"] += earlier
+                        self._echo_request(merged, prompt_read=read_tokens, prior_passes=prior_passes)
+
+                    return finish_bg
 
                 f = self._release_slot_when_done(slot, size(), wait_s=self.BDONE_WAIT_S, cancel=cancel,
-                                                 born=slot_gen, received=received, owner=run, on_done=finish_bg)
+                                                 born=slot_gen, received=received, owner=run, on_incomplete=incomplete)
                 if f is not None:
                     self._bdone_last(f)
-                    self._carry_run(carry, first, last0, True, totals=totals)
-                    stamp_eff()
-                else:
-                    totals["echoed"] = True
-                    if isinstance(self.last, dict):
-                        # the BDONE is still to come: the counts of the DONE before it are not this request's
-                        for k in ("drafts_accepted", "drafts_offered", "windows"):
-                            self.last.pop(k, None)
-                        carry[:] = [0, 0, 0]
             if not totals["echoed"] and isinstance(self.last, dict) and self.last is not last0:
                 self._carry_run(carry, first, last0, True, totals=totals)
                 stamp_eff()

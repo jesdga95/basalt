@@ -17,7 +17,7 @@ from unittest import mock
 
 from serve.engine import process
 from serve.engine.slots import AdmissionQueue
-from serve.engine.errors import EngineError, KvRoomRefused, split_err
+from serve.engine.errors import EngineDied, EngineError, KvRoomRefused, split_err
 from serve.engine.process import ProcessEngine, request_err
 from serve.prompt import PromptText
 from serve.util.text import ByteTokenizer
@@ -400,6 +400,93 @@ class RequestLines(unittest.TestCase):
             "10000.0 tok/s decode 100.0 tok/s"
         ])
         self.assertFalse(e.slot_busy[0])
+
+    def test_late_bdone_keeps_first_prompt_and_known_totals_for_the_caller(self):
+        e = self._mem_batch_engine()
+        e.BDONE_WAIT_S = 0
+        cancel = threading.Event()
+
+        def send(cmd, **kw):
+            if cmd.startswith("GEN "):
+                e.lines.put("T 65")
+                e.lines.put("T 66")
+                e.lines.put("DONE 2 3000 1500.0 50.0 cancel 0 0 0 0 0 0 0 0.0 3000 0 1")
+            elif cmd.startswith("BGEN "):
+                e.lines.put("DONE 0 3002 5.0 0.0 length 0 0 3001 0 0 0 0 0.0 1 0 0")
+                e.lines.put("BADM 0 2")
+                e.slot_q[0].put("BT 0 67 68")
+
+        e._send = send
+        out = io.StringIO()
+        with mock.patch.object(process, "REQUEST_LINES", True), contextlib.redirect_stdout(out):
+            with e.request_lines():
+                gen = e._generate_batched([1] * 3000, {"handle": 1, "gen": 1}, 3000, 20, {}, cancel,
+                                          None, None, None)
+                self.assertEqual([next(gen) for _ in range(3)], [65, 66, 67])
+                cancel.set()
+                gen.close()
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(e.last, dict(prompt_tokens=3000, reused=0, prompt_read=3000, prompt_ms=1505.0,
+                                          generated=4, decode_ms=50.0, finish="cancel"))
+            e.last = later = {"generated": 7}
+            e.slot_q[0].put("BDONE 0 2 cancel 30.0 0 0 1")
+            deadline = time.monotonic() + 2.0
+            while not out.getvalue() and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertIs(e.last, later)
+        self.assertEqual(out.getvalue().count("[server] request "), 1)
+        self.assertIn("prompt 3000 cached 0 output 4 prompt_read 1505 ms total 1585 ms", out.getvalue())
+
+    def test_slot_lost_during_drain_counts_the_whole_window_and_previous_pass(self):
+        e = self._mem_batch_engine(continuous=True)
+        cancel = threading.Event()
+
+        def send(cmd, **kw):
+            if cmd.startswith("BGEN "):
+                e.lines.put(self.ADMIT_DONE)
+                e.lines.put("BADM 0 2")
+                e.slot_q[0].put("BT 0 65 66")
+            elif cmd == "BSTOP 0":
+                e.slot_q[0].put("BT 0 67")
+                e.slot_q[0].put(None)
+
+        e._send = send
+        out = io.StringIO()
+        with mock.patch.object(process, "REQUEST_LINES", True), contextlib.redirect_stdout(out), e.request_lines():
+            e._echo_request(dict(prompt_tokens=2980, reused=10, generated=20, prompt_ms=20.0, decode_ms=50.0))
+            gen = e._generate_batched([1] * 3000, {"handle": 1, "gen": 1}, 3000, 20, {}, cancel, None, None, None)
+            self.assertEqual(next(gen), 65)
+            cancel.set()
+            gen.close()
+        self.assertEqual(out.getvalue().count("[server] request "), 1)
+        self.assertEqual(e.last["generated"], 3)
+        self.assertIn("prompt 2980 cached 10 output 23 prompt_read 1520 ms total 1570 ms", out.getvalue())
+
+    def test_slot_dies_after_a_window(self):
+        e = self._mem_batch_engine(continuous=True)
+        e._died = lambda: EngineDied("engine stopped")
+
+        def send(cmd, **kw):
+            if cmd.startswith("BGEN "):
+                e.lines.put(self.ADMIT_DONE)
+                e.lines.put("BADM 0 2")
+                e.slot_q[0].put("BT 0 65 66 67")
+                e.slot_q[0].put(None)
+
+        e._send = send
+        out = io.StringIO()
+        with mock.patch.object(process, "REQUEST_LINES", True), contextlib.redirect_stdout(out):
+            gen = e._generate_batched([1] * 3000, {"handle": 1, "gen": 1}, 3000, 20, {}, threading.Event(),
+                                      None, None, None)
+            self.assertEqual([next(gen) for _ in range(3)], [65, 66, 67])
+            with self.assertRaisesRegex(EngineDied, "engine stopped"):
+                next(gen)
+        self.assertEqual(e.last["finish"], "error")
+        self.assertEqual(e.last["generated"], 3)
+        self.assertNotIn("lookups", e.last)
+        self.assertFalse(e.slot_busy[0])
+        self.assertEqual(out.getvalue().count("[server] request "), 1)
+        self.assertIn("prompt 3000 cached 1000 output 3 ", out.getvalue())
 
     def test_solo_then_bwait_cancel_echoes_solo_once_without_doubling(self):
         e = self._mem_batch_engine()
