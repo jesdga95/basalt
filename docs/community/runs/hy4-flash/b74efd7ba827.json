@@ -1,0 +1,38 @@
+{
+  "submitter": "zyf0717",
+  "date": "2026-12-22",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Hy4-flash",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 26.9,
+      "sm_mhz": 2850,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 191,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 61.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 57.1,
+  "prefill_64k_tps": 30.7,
+  "decode_tps": 28.5,
+  "decode_conv_tps": 24.3,
+  "decode_struct_tps": 30.4,
+  "decode_prose_tps": 23.9,
+  "accept_conv_pct": 73.1,
+  "accept_struct_pct": 96.2,
+  "accept_prose_pct": 69.0,
+  "draft_len_conv": 1.6,
+  "draft_len_struct": 5.6,
+  "draft_len_prose": 0.9,
+  "engine_args": "--gpu 0 --max-context 56544"
+}
