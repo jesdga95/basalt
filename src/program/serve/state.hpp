@@ -357,7 +357,7 @@ public:
     void note_state_refused(const char* what, const std::string& why);
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes, the strides first.  `strides_only`: after a chain was copied, only those.
-    void trim_check_pool(bool strides_only = false);
+    void trim_check_pool(bool strides_only = false, uint64_t saved_turn = 0);
     /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
     bool checks_read = false;
     /// The checkpoints of the largest running state every chain holds together: the pool --checkpoint-pool-mib fits
