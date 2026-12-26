@@ -57,7 +57,7 @@ SHA-256 checksums:
 ```sh
 hf download florian862-art/Hy4.1-flash-STQ-Basalt \
     Hy4.1-Flash-STQ-4.000bpw-exp.basalt Hy4.1-Flash-STQ-4.000bpw-exp.basalt.sha256 --local-dir models
-sha256sum -c models/Hy4.1-Flash-STQ-4.000bpw-exp.basalt.sha256
+(cd models && sha256sum -c Hy4.1-Flash-STQ-4.000bpw-exp.basalt.sha256)
 ```
 
 Runs on one GPU, two GPUs in `split` mode, or multi-GPU `peer` mode — on `peer`, compact per-expert slots hold each

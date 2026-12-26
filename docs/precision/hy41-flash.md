@@ -221,7 +221,7 @@ placement therefore differs from the RTX 5090 + RTX 5060 Ti peer runs above):
 | `Hy4.1-Flash-STQ-3.000bpw-exp.basalt` (`3b4586ab`) | 3.000 | 122.27 GiB | ~60.9 GiB | 83.79% | 0.28973 | 0.03854 | 4.6259 | 34.2807 |
 
 ```sh
-bin/basalt-bench --model Hy4.1-Flash-STQ-4.000bpw-exp.basalt --kld 100 --kld-base hy41flash-bf16-base.kld \
+bin/basalt-bench --model Hy4.1-Flash-STQ-4.000bpw-exp.basalt --kld 100 --kld-t 1 --kld-base hy41flash-bf16-base.kld \
     -- --kv fp16 --gpu 0,1 --gpu-mode split --ple-io ram
 ```
 
