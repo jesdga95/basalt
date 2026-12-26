@@ -928,20 +928,6 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     return true;
 }
 
-// Each layer's prompt-share prices, from the main card and the card that holds the layer (blocks_ is set).
-void ExpertTier::fill_share_rates() {
-    int main_dev = 0;
-    cudaGetDevice(&main_dev);
-    const core::DeviceRates r0 = core::device_rates(main_dev);
-    rates_.assign((size_t) n_layers_, {});
-    for (size_t card = 0; card < blocks_.lo.size() && card < peers_.size(); ++card) {
-        const core::DeviceRates r1 = core::device_rates(peers_[card]->device());
-        for (int l = blocks_.lo[card]; l < blocks_.hi[card]; ++l) {
-            rates_[(size_t) l] = prefill::share_rates(r0.link_bytes, r0.sm_hz, r1.link_bytes, r1.sm_hz, s_.n_embd, s_.n_ff);
-        }
-    }
-}
-
 program::ExpertSpill ExpertTier::spill() const {
     uint64_t one_each = 0;
     for (const ExpertTierSpec::Layer& e : s_.layers) one_each += e.blob_bytes;
