@@ -117,10 +117,6 @@ BASALT_FORCEINLINE __m512 fma_one_tok(__m512 acc, const DecPair& dp, const TokPa
     return _mm512_fmadd_ps(_mm512_mul_ps(tok.d, dp.ws), _mm512_cvtepi32_ps(p), acc);
 }
 
-BASALT_FORCEINLINE void scale_add_one(float* p, __m512 v, __m512 s) {
-    _mm512_store_ps(p, _mm512_fmadd_ps(v, s, _mm512_load_ps(p)));
-}
-
 // Named ZMM accumulator fields (up to 8 tokens) so MSVC scalar-replaces every accumulator into registers without
 // allocating an indexable stack array.
 template <int NT>
@@ -148,29 +144,6 @@ struct TokAcc {
         if constexpr (NT >= 6) v5 = fma_one_tok(v5, dp, tk[5]);
         if constexpr (NT >= 7) v6 = fma_one_tok(v6, dp, tk[6]);
         if constexpr (NT >= 8) v7 = fma_one_tok(v7, dp, tk[7]);
-    }
-
-    BASALT_FORCEINLINE void fma_w(const __m512 w, const float* const* ff, int col) {
-        v0 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[0][col]), v0);
-        if constexpr (NT >= 2) v1 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[1][col]), v1);
-        if constexpr (NT >= 3) v2 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[2][col]), v2);
-        if constexpr (NT >= 4) v3 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[3][col]), v3);
-        if constexpr (NT >= 5) v4 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[4][col]), v4);
-        if constexpr (NT >= 6) v5 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[5][col]), v5);
-        if constexpr (NT >= 7) v6 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[6][col]), v6);
-        if constexpr (NT >= 8) v7 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[7][col]), v7);
-    }
-
-    template <int STRIDE>
-    BASALT_FORCEINLINE void scale_add_strip(const __m512 s, float (*acc_strip)[STRIDE], int off) const {
-        scale_add_one(acc_strip[0] + off, v0, s);
-        if constexpr (NT >= 2) scale_add_one(acc_strip[1] + off, v1, s);
-        if constexpr (NT >= 3) scale_add_one(acc_strip[2] + off, v2, s);
-        if constexpr (NT >= 4) scale_add_one(acc_strip[3] + off, v3, s);
-        if constexpr (NT >= 5) scale_add_one(acc_strip[4] + off, v4, s);
-        if constexpr (NT >= 6) scale_add_one(acc_strip[5] + off, v5, s);
-        if constexpr (NT >= 7) scale_add_one(acc_strip[6] + off, v6, s);
-        if constexpr (NT >= 8) scale_add_one(acc_strip[7] + off, v7, s);
     }
 
     BASALT_FORCEINLINE void store_hsum(float* dst) const {
