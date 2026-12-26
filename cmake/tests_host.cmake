@@ -666,6 +666,10 @@ target_include_directories(kv_arena_cow_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(kv_arena_cow_test PRIVATE core ${_gpu_runtime_target})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
    (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
+    # --wrap does not reach a call between two LTO objects. elastic_array.cpp makes every call the test fails, so the
+    # test compiles it itself, without LTO.
+    target_sources(kv_arena_cow_test PRIVATE src/core/elastic_array.cpp)
+    target_compile_options(kv_arena_cow_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-lto>)
     target_compile_definitions(kv_arena_cow_test PRIVATE BASALT_TEST_VMM_FAULTS=1)
     target_link_options(kv_arena_cow_test PRIVATE
         "-Wl,--wrap=_ZN6basalt4core3vmm8map_onlyEPhmy"

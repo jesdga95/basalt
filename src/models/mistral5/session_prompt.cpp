@@ -351,8 +351,11 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             if (status != cudaSuccess) (void) cudaGetLastError();
             if (!prompt_->restore_tier(stream_, err, boundary)) return {model::Status::Error, "mistral5: " + err};
             if (status != cudaSuccess) return {model::Status::Error, "mistral5: cannot query free memory for the image encoder"};
-            return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
-                                              " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
+            const uint64_t floor_b = required - room;
+            return {model::Status::Error,
+                    "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) + " MiB" +
+                        (floor_b > 0 ? " + " + std::to_string(floor_b >> 20) + " MiB reserved" : "") + ", " +
+                        std::to_string(free_b >> 20) + " MiB free)"};
         }
     }
     grid = {};

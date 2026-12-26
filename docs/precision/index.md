@@ -15,7 +15,7 @@ Each model has one page for what it computes in and what each rounding costs. Th
 - [Qwen4-35B-A3B in tensor mode](qwen4-35b-a3b-tensor.md): how two cards sum their halves, and the cost against one card and BF16.
 - [Qwen3.6-35B-A3B](qwen36-35b-a3b.md): NVFP4 routed experts, KV cache roundings, and quality against its BF16 reference.
 - [Qwen3.6-35B-A3B, compute detail](qwen35moe.md): the experts' roundings in decode and in prompt chunks, and long-prompt quality.
-- [Hy4.1-flash](hy41-flash.md): expert formats, placement, KV cache formats and long-context drafting against its BF16 reference.
+- [Hy4.1-flash](hy41-flash.md): expert formats (Q6_K, Q5_K, NVFP4, STQ `PAIR1` v8), placement, KV cache formats and long-context drafting against its BF16 reference.
 - [Hy4-flash](hy4-flash.md): weights, stages, the attention caches, drafting, quality against its BF16 reference and the lossy
   routing flags.
 - [Inkling 2 Mini](inkling2.md): weights, stages, the attention caches and quality against its reference (the release with

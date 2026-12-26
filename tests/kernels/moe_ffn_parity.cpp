@@ -454,7 +454,7 @@ int main(int argc, char** argv) {
         CK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
         CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
         const bool is_compact = integrated != 0 && sms > 0 && sms <= 64;
-        // Both hidden widths skip rows_kernel for up to eight pairs on discrete GPUs.
+        // the gate/up rows_kernel launch is skipped only inside the FP32-row band: 8 pairs at both widths
         const auto skips_rows = [&](int n) { return !is_compact && n * K <= 8; };
         // extended width invariance: row 5 alone vs windows of 2, 8, 31, 64, 128 and 160 rows
         std::printf("tile extended width invariance (2..160 rows, isolated RNG):\n");
