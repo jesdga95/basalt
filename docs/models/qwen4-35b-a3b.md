@@ -214,10 +214,6 @@ the MTP instead):
 python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO
 ```
 
-A DMTP drafter joins the same way, as the `dmtp` section (`convert.py --dmtp DIR --into PACK --undo-dir UNDO`), and is then
-the default on one card and beside a peer: the MTP drafts the first token and the DMTP block the rest behind it. `--drafter dflash2` or
-`--drafter mtp` picks another; `--drafter dmtp` is refused with a layer split or `gpu-mode tensor`.
-
 It reads five target layers, each as the next layer's block input (the hyper-connection read's mixed rows), and drafts a
 causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
 the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
@@ -226,6 +222,10 @@ listed tokens' rows on the card. The other tokens use the full codebooks in pinn
 out of pinned memory during startup, Basalt tries to move the full tables to the main card (about 243 MiB on the
 NVFP4 pack) and retries the failed allocation once. The table values stay the same. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
+
+A DMTP drafter joins the same way, as the `dmtp` section (`convert.py --dmtp DIR --into PACK --undo-dir UNDO`), and is then
+the default on one card and beside a peer: the MTP drafts the first token and the DMTP block the rest behind it. `--drafter dflash2` or
+`--drafter mtp` picks another; `--drafter dmtp` is refused with a layer split or `gpu-mode tensor`.
 
 ## Speed
 
