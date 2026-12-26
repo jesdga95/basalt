@@ -217,6 +217,17 @@ public:
     const std::vector<std::unique_ptr<SplitGraphCache>>& split_serial_batch_graph_caches() const {
         return split_serial_batch_graphs_;
     }
+    /// Test-only gate for the GDP+MoE `moe_finish` overlap (R6a): true only for a
+    /// forked `Kind::Gdp` block with `b.moe.layer >= 0`, experts all on the card,
+    /// `rows <= kRows`, no prompt rows, and every `moe_finish` buffer disjoint
+    /// (by byte range) from every GDP/shared-MLP buffer and weight the block uses.
+    /// `body_range` computes the actual overlap from this plus the fork guard.
+    bool moe_finish_overlap_ok(const BlockWeights& b, const Work& w, int rows, const TierExperts* ex) const;
+    /// Test-only hook: when true, `body_range` disables the GDP+MoE `moe_finish`
+    /// overlap (the Sdsa overlap is unchanged), so a test can run a genuine
+    /// non-overlapped/direct GDP+MoE baseline. Off by default; shipped
+    /// behaviour is unchanged.
+    static bool& gdp_moe_overlap_disabled_for_test();
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
     model::Result set_logit_bias(const float* bias) override;

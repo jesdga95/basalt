@@ -15,6 +15,7 @@
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/split_run.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/experts.hpp"
 
 #include "basalt/kernels/logprobs.hpp"
 #include <cuda_runtime.h>
@@ -268,7 +269,6 @@ std::string adapter_path() {
     if (const char* e = std::getenv("BASALT_MISTRAL5_ADAPTER"); e && *e && file_nonempty(e)) return e;
     return "";
 }
-
 void add_adapter(model::LoadRequest& req, const std::string& path) {
     std::vector<basalt::adapter::Named> named;
     std::string err;
@@ -1464,6 +1464,214 @@ void test_split_async_host_bounce_events(const model::ModelAdapter& a, const std
     check_copy_host_async_case(devs, 352, 16, false, 3, "copy_host_async injected failure on slice 3");
     check_copy_host_async_error_drains(devs);
 }
+
+void test_gdp_moe_overlap_gate(const model::ModelAdapter& a, const std::string& pack,
+                              const std::vector<int>& devs) {
+    using basalt::models::mistral5::kRows;
+    // The gate is a pure pointer/geometry predicate, so it is exercised on a real
+    // GDP+MoE block's weights and a real TierExperts, with synthetic Work buffers
+    // (distinct cudaMallocs, then deliberately aliased). The end-to-end part then
+    // compares the overlapped one-card and two-card runs bitwise against a
+    // non-overlapped/direct GDP+MoE reference (test-only hook).
+    Setup su;
+    su.cards = 1;
+    su.slots = 1;
+    su.mtp = false;
+    su.prompt = 32;
+    model::Started started = start_model(a, pack, su, devs, false);
+    auto* sess = dynamic_cast<models::mistral5::Session*>(started.sessions.front().get());
+    const auto* mm = dynamic_cast<const models::mistral5::Mistral5Model*>(started.model.get());
+    check(sess != nullptr && mm != nullptr, "gdp_moe_overlap_gate: session and model are accessible");
+    if (!sess || !mm) return;
+    const auto& blocks = mm->blocks();
+    const models::mistral5::BlockWeights* gdp_block = nullptr;
+    for (const auto& b : blocks)
+        if (b.b.kind == models::mistral5::Kind::Gdp && b.moe.layer >= 0) { gdp_block = &b; break; }
+    check(gdp_block != nullptr, "gdp_moe_overlap_gate: tiny pack has a GDP+MoE block");
+    if (!gdp_block) return;
+    models::mistral5::TierExperts* ex = mm->experts(0);
+    check(ex != nullptr && ex->all_on_card(), "gdp_moe_overlap_gate: one-card experts are all on card 0");
+    if (!ex) return;
+
+    cudaSetDevice(devs[0]);
+    std::vector<void*> allocs;
+    auto alloc = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        if (cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) return nullptr;
+        allocs.push_back(p);
+        return p;
+    };
+    models::mistral5::Work w;
+    w.R = kRows;
+    w.prompt = false;
+    w.ex_rows = (float*) alloc(1 << 20);
+    w.rw = (float*) alloc(1 << 20);
+    w.latn = (float*) alloc(1 << 20);
+    w.routed = (float*) alloc(1 << 20);
+    w.ad_zr = (float*) alloc(1 << 20);
+    w.xa = (float*) alloc(1 << 20);
+    w.xq = alloc(1 << 20);
+    w.proj = (float*) alloc(1 << 20);
+    w.ab = (float*) alloc(1 << 20);
+    w.go = (float*) alloc(1 << 20);
+    w.upd = (float*) alloc(1 << 20);
+    w.xf = (float*) alloc(1 << 20);
+    w.ffh = (float*) alloc(1 << 20);
+    w.ad_z = (float*) alloc(1 << 20);
+    const bool buffers_ok = w.ex_rows && w.rw && w.latn && w.routed && w.ad_zr && w.xa && w.xq && w.proj && w.ab &&
+                            w.go && w.upd && w.xf && w.ffh && w.ad_z;
+    check(buffers_ok, "gdp_moe_overlap_gate: synthetic Work buffers allocated");
+    if (!buffers_ok) {
+        for (void* p : allocs) cudaFree(p);
+        return;
+    }
+
+    check(sess->moe_finish_overlap_ok(*gdp_block, w, 1, ex),
+          "gdp_moe_overlap_gate: true for a forked GDP+MoE block, all-on-card, 1 row");
+    check(sess->moe_finish_overlap_ok(*gdp_block, w, kRows, ex),
+          "gdp_moe_overlap_gate: true at rows == kRows");
+    check(!sess->moe_finish_overlap_ok(*gdp_block, w, kRows + 1, ex),
+          "gdp_moe_overlap_gate: false at rows == kRows + 1");
+    check(!sess->moe_finish_overlap_ok(*gdp_block, w, 0, ex),
+          "gdp_moe_overlap_gate: false at rows == 0");
+    check(!sess->moe_finish_overlap_ok(*gdp_block, w, 1, nullptr),
+          "gdp_moe_overlap_gate: false with no expert tier");
+    {
+        models::mistral5::BlockWeights sdsa_block = *gdp_block;
+        sdsa_block.b.kind = models::mistral5::Kind::Sdsa;
+        check(!sess->moe_finish_overlap_ok(sdsa_block, w, 1, ex),
+              "gdp_moe_overlap_gate: false for a non-GDP (Sdsa) block");
+        models::mistral5::BlockWeights mlp_block = *gdp_block;
+        mlp_block.b.kind = models::mistral5::Kind::Mlp;
+        check(!sess->moe_finish_overlap_ok(mlp_block, w, 1, ex),
+              "gdp_moe_overlap_gate: false for a non-GDP (Mlp) block");
+        models::mistral5::BlockWeights no_moe = *gdp_block;
+        no_moe.moe.layer = -1;
+        check(!sess->moe_finish_overlap_ok(no_moe, w, 1, ex),
+              "gdp_moe_overlap_gate: false when b.moe.layer < 0");
+    }
+    {
+        models::mistral5::Work pw = w;
+        pw.prompt = true;
+        check(!sess->moe_finish_overlap_ok(*gdp_block, pw, 1, ex),
+              "gdp_moe_overlap_gate: false for a prompt Work at rows == 1 (w.prompt, not prompt_rows)");
+    }
+    // Every alias collision: each moe_finish buffer against each GDP/ffn buffer and
+    // each GDP / lat_up weight pointer used by the block.
+    // Adapter scratch (w.ad_z / w.ad_zr) exists only when adapter_rank > 0;
+    // with no adapters adapt() is a no-op, so aliasing it is not a hazard.
+    const bool adapter_scratch = mm->geo().adapter_rank > 0;
+    std::vector<std::pair<const char*, void*>> targets = {
+        {"w.xa", (void*) w.xa}, {"w.xq", w.xq}, {"w.proj", (void*) w.proj}, {"w.ab", (void*) w.ab},
+        {"w.go", (void*) w.go}, {"w.upd", (void*) w.upd}, {"w.xf", (void*) w.xf}, {"w.ffh", (void*) w.ffh},
+        {"b.gdp.in.w", (void*) gdp_block->gdp.in.w},
+        {"b.gdp.out.w", (void*) gdp_block->gdp.out.w}, {"b.gdp.ab.w", (void*) gdp_block->gdp.ab.w},
+        {"b.gdp.conv", (void*) gdp_block->gdp.conv}, {"b.gdp.a_log", (void*) gdp_block->gdp.a_log},
+        {"b.gdp.dt_bias", (void*) gdp_block->gdp.dt_bias}, {"b.gdp.norm", (void*) gdp_block->gdp.norm},
+        {"b.moe.lat_up.w", (void*) gdp_block->moe.lat_up.w}, {"b.moe.lat_norm", (void*) gdp_block->moe.lat_norm},
+    };
+    if (adapter_scratch) targets.push_back({"w.ad_z", (void*) w.ad_z});
+    struct FinishField { const char* name; float* models::mistral5::Work::* ptr; };
+    // float* fields only (w.xq is void*, but aliasing it is covered via the float* fields' targets).
+    std::vector<FinishField> finish_fields = {
+        {"w.ex_rows", &models::mistral5::Work::ex_rows}, {"w.rw", &models::mistral5::Work::rw},
+        {"w.latn", &models::mistral5::Work::latn}, {"w.routed", &models::mistral5::Work::routed},
+    };
+    if (adapter_scratch) finish_fields.push_back({"w.ad_zr", &models::mistral5::Work::ad_zr});
+    for (const auto& field : finish_fields) {
+        float* saved = w.*field.ptr;
+        for (const auto& target : targets) {
+            if (!target.second) continue;
+            w.*field.ptr = (float*) target.second;
+            check(!sess->moe_finish_overlap_ok(*gdp_block, w, 1, ex),
+                  std::string("gdp_moe_overlap_gate: false when ") + field.name + " aliases " + target.first);
+        }
+        w.*field.ptr = saved;
+    }
+    // An offset (interior) alias, not just a base-pointer alias.
+    {
+        float* saved = w.ex_rows;
+        w.ex_rows = (float*) ((char*) w.xf + 4);
+        check(!sess->moe_finish_overlap_ok(*gdp_block, w, 1, ex),
+              "gdp_moe_overlap_gate: false for an interior (offset) alias of w.xf");
+        w.ex_rows = saved;
+    }
+    check(sess->moe_finish_overlap_ok(*gdp_block, w, 1, ex),
+          "gdp_moe_overlap_gate: true again after restoring disjoint buffers");
+    for (void* p : allocs) cudaFree(p);
+    allocs.clear();
+
+    // Off-card experts: cap each card's expert slots so the tier spills off-card.
+    {
+        Setup spill;
+        spill.cards = 2;
+        spill.cut = 2;
+        spill.slots = 1;
+        spill.mtp = false;
+        spill.tier_vram = 2;
+        spill.prompt = 32;
+        model::Started spill_started = start_model(a, pack, spill, devs, false);
+        auto* spill_sess = dynamic_cast<models::mistral5::Session*>(spill_started.sessions.front().get());
+        const auto* spill_mm = dynamic_cast<const models::mistral5::Mistral5Model*>(spill_started.model.get());
+        check(spill_sess != nullptr && spill_mm != nullptr, "gdp_moe_overlap_gate: spill session and model accessible");
+        if (spill_sess && spill_mm) {
+            const models::mistral5::BlockWeights* spill_block = nullptr;
+            for (const auto& b : spill_mm->blocks())
+                if (b.b.kind == models::mistral5::Kind::Gdp && b.moe.layer >= 0) { spill_block = &b; break; }
+            check(spill_block != nullptr, "gdp_moe_overlap_gate: spill model has a GDP+MoE block");
+            if (spill_block) {
+                const size_t card = spill_mm->card_of_block(0);
+                (void) card;
+                models::mistral5::TierExperts* spill_ex = spill_mm->experts(0);
+                check(spill_ex != nullptr && !spill_ex->all_on_card(),
+                      "gdp_moe_overlap_gate: tier_vram=2 spills experts off-card");
+                if (spill_ex) {
+                    models::mistral5::Work sw;
+                    sw.R = kRows;
+                    sw.prompt = false;
+                    sw.ex_rows = (float*) alloc(1 << 20);
+                    sw.rw = (float*) alloc(1 << 20);
+                    sw.latn = (float*) alloc(1 << 20);
+                    sw.routed = (float*) alloc(1 << 20);
+                    sw.ad_zr = (float*) alloc(1 << 20);
+                    sw.xa = (float*) alloc(1 << 20);
+                    sw.xq = alloc(1 << 20);
+                    sw.proj = (float*) alloc(1 << 20);
+                    sw.ab = (float*) alloc(1 << 20);
+                    sw.go = (float*) alloc(1 << 20);
+                    sw.upd = (float*) alloc(1 << 20);
+                    sw.xf = (float*) alloc(1 << 20);
+                    sw.ffh = (float*) alloc(1 << 20);
+                    sw.ad_z = (float*) alloc(1 << 20);
+                    check(!spill_sess->moe_finish_overlap_ok(*spill_block, sw, 1, spill_ex),
+                          "gdp_moe_overlap_gate: false for off-card experts");
+                    for (void* p : allocs) cudaFree(p);
+                    allocs.clear();
+                }
+            }
+        }
+    }
+    // End-to-end: the reference is a genuine non-overlapped/direct GDP+MoE run
+    // (the test-only hook disables only the GDP overlap; the pre-existing Sdsa
+    // overlap is unchanged). Both the overlapped one-card run and the overlapped
+    // two-card split run must be bitwise identical to it -- comparing two
+    // overlapped runs would not catch a bug shared by both.
+    Setup ref_su;
+    ref_su.mtp = true;
+    ref_su.slots = 2;
+    ref_su.prompt = 64;
+    models::mistral5::Session::gdp_moe_overlap_disabled_for_test() = true;
+    const Out ref = run(a, pack, ref_su, devs);
+    models::mistral5::Session::gdp_moe_overlap_disabled_for_test() = false;
+    compare(ref, run(a, pack, ref_su, devs),
+            "gdp_moe_overlap_gate: overlapped 1 card vs non-overlapped direct GDP+MoE");
+    Setup split_su = ref_su;
+    split_su.cards = 2;
+    split_su.cut = 2;
+    compare(ref, run(a, pack, split_su, devs),
+            "gdp_moe_overlap_gate: overlapped 2 cards, cut 2, vs non-overlapped direct GDP+MoE");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1479,6 +1687,7 @@ int main(int argc, char** argv) {
     test_split_baseline_matrix(*a, pack, devs, greedy_dump);
 
     test_split_vhead_gpu_exact_logits(*a, pack, devs);
+    test_gdp_moe_overlap_gate(*a, pack, devs);
 
     Setup ref_su;
     ref_su.mtp = true;

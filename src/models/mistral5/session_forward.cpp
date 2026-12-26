@@ -22,6 +22,7 @@
 #include "models/mistral5/split_prototype.hpp"
 
 #include <cmath>
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -645,6 +646,86 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 }
 
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
+// R6a gate: may `moe_finish` run on the side stream beside a GDP block's mixer
+// and shared MLP? `moe_finish` (all-on-card, non-prompt) reads/writes only
+// w.ex_rows, w.rw, w.latn, w.routed and w.ad_zr, plus the lat_up/lat_norm
+// weights. A GDP block on the main stream reads/writes w.xa, w.xq, w.proj,
+// w.ab, w.go, w.upd, w.ad_z and its own weights, and the shared MLP reads/
+// writes w.xf, w.xq, w.ffh, w.upd and w.ad_z. The two sides are safe exactly
+// when those byte ranges are disjoint. `moe_start`/`decode_own` already run on
+// the side stream before `moe_finish`, sequentially, so their buffers need no
+// check; CardSession state (gs_/gconv_/rec_*) and BatchCard::gseg are separate
+// allocations, never Work aliases. The prompt layout's `lay_work` overlays
+// (share) are excluded by the `w.prompt` guard, as are off-card merges.
+static bool ranges_overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
+    if (a_bytes == 0 || b_bytes == 0) return false;
+    const uintptr_t a0 = (uintptr_t) a, a1 = a0 + a_bytes, b0 = (uintptr_t) b, b1 = b0 + b_bytes;
+    return a0 < b1 && b0 < a1;
+}
+
+bool& Session::gdp_moe_overlap_disabled_for_test() {
+    static bool disabled = false;
+    return disabled;
+}
+
+bool Session::moe_finish_overlap_ok(const BlockWeights& b, const Work& w, int rows, const TierExperts* ex) const {
+    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    if (rows <= 0 || rows > kRows || w.prompt) return false;
+    if (b.b.kind != Kind::Gdp || b.moe.layer < 0) return false;
+    if (!ex || !ex->all_on_card()) return false;
+    if (E <= 0 || LT <= 0 || k <= 0 || w.R <= 0) return false;
+    if (!w.ex_rows || !w.rw || !w.latn || !w.routed || !w.xa || !w.xq || !w.proj || !w.ab || !w.go || !w.upd ||
+        !w.xf || !w.ffh)
+        return false;
+    if (!b.gdp.in.w || !b.gdp.out.w || !b.gdp.ab.w || !b.gdp.conv || !b.gdp.a_log || !b.gdp.dt_bias || !b.gdp.norm ||
+        !b.moe.lat_up.w || !b.moe.lat_norm || b.gdp.in.rows <= 0 || b.gdp.in.K <= 0 || b.gdp.out.rows <= 0 ||
+        b.gdp.out.K <= 0 || b.moe.sh_down.K <= 0)
+        return false;
+    const bool adapted_scratch = g_.adapter_rank > 0;
+    if (adapted_scratch && (!w.ad_z || !w.ad_zr)) return false;
+    const int64_t max_k = std::max<int64_t>({b.gdp.in.K, b.moe.sh_up.K, b.moe.sh_down.K, (int64_t) g_.gdp.out_cols()});
+    if (max_k <= 0) return false;
+    struct Range { const void* p; size_t bytes; };
+    // Fixed-size stack arrays: this gate runs on every GDP+MoE block of every
+    // non-captured decode step, so no heap allocation here. `finish` holds at
+    // most 5 entries and `other` at most 18.
+    Range finish[5];
+    size_t finish_n = 0;
+    finish[finish_n++] = {w.ex_rows, (size_t) rows * (size_t) k * (size_t) LT * 4};
+    finish[finish_n++] = {w.rw, (size_t) rows * (size_t) k * 4};
+    finish[finish_n++] = {w.latn, (size_t) rows * (size_t) LT * 4};
+    finish[finish_n++] = {w.routed, (size_t) rows * (size_t) E * 4};
+    if (adapted_scratch)
+        finish[finish_n++] = {w.ad_zr, bk::adapter::scratch_floats(1, w.R, g_.adapter_rank) * 4};
+    Range other[18];
+    size_t other_n = 0;
+    other[other_n++] = {w.xa, (size_t) rows * (size_t) E * 4};
+    other[other_n++] = {w.xq, (size_t) rows * (size_t) (max_k / 32) * 36};
+    other[other_n++] = {w.proj, (size_t) rows * (size_t) std::max<int64_t>(b.gdp.in.rows, (int64_t) g_.gdp.conv_cols()) * 4};
+    other[other_n++] = {w.ab, (size_t) rows * (size_t) (g_.gdp.heads * (1 + g_.gdp.n)) * 4};
+    other[other_n++] = {w.go, (size_t) rows * (size_t) g_.gdp.out_cols() * 4};
+    other[other_n++] = {w.upd, (size_t) rows * (size_t) E * 4};
+    other[other_n++] = {w.xf, (size_t) rows * (size_t) E * 4};
+    other[other_n++] = {w.ffh, (size_t) rows * (size_t) (b.moe.sh_up.rows > 0 ? b.moe.sh_up.rows : g_.n_ff_exp) * 4};
+    if (adapted_scratch)
+        other[other_n++] = {w.ad_z, bk::adapter::scratch_floats(bk::adapter::kMaxDests, w.R, g_.adapter_rank) * 4};
+    // `b.gdp.in`/`b.gdp.out` are Mx8 (type 46): rows * (K / 128) * 132 bytes,
+    // not rows * K.
+    other[other_n++] = {b.gdp.in.w, (size_t) b.gdp.in.rows * (size_t) (b.gdp.in.K / 128) * 132};
+    other[other_n++] = {b.gdp.out.w, (size_t) b.gdp.out.rows * (size_t) (b.gdp.out.K / 128) * 132};
+    other[other_n++] = {b.gdp.ab.w, (size_t) b.gdp.ab.rows * (size_t) b.gdp.ab.K * 2};
+    other[other_n++] = {b.gdp.conv, (size_t) g_.gdp.conv_cols() * (size_t) g_.gdp.conv * 4};
+    other[other_n++] = {b.gdp.a_log, (size_t) g_.gdp.heads * 4};
+    other[other_n++] = {b.gdp.dt_bias, (size_t) g_.gdp.heads * 4};
+    other[other_n++] = {b.gdp.norm, (size_t) g_.gdp.out_cols() * 4};
+    other[other_n++] = {b.moe.lat_up.w, (size_t) b.moe.lat_up.rows * (size_t) b.moe.lat_up.K * 2};
+    other[other_n++] = {b.moe.lat_norm, (size_t) LT * 4};
+    for (size_t i = 0; i < finish_n; ++i)
+        for (size_t j = 0; j < other_n; ++j)
+            if (ranges_overlap(finish[i].p, finish[i].bytes, other[j].p, other[j].bytes)) return false;
+    return true;
+}
+
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm, int card) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     TierExperts* ex = m_.experts(card);
@@ -840,7 +921,9 @@ void Session::body_range(Work& w, int rows, int head, int64_t keys, bool window,
             }
             // After sparse attention the card's experts can finish before the shared MLP. Collect
             // and project the routed rows on their own stream while the mixer writes its update.
-            const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa;
+            const bool gdp_moe_overlap = fork && !gdp_moe_overlap_disabled_for_test() && b.moe.layer >= 0 &&
+                moe_finish_overlap_ok(b, w, rows, ex);
+            const bool overlap = fork && b.moe.layer >= 0 && (b.b.kind == Kind::Sdsa || gdp_moe_overlap);
             const auto finish = [&] {
                 Mx8 warm;
                 if (bi + 1 < blocks.size() && m_.card_of_block(bi + 1) == card) {   // not across a card boundary: the
