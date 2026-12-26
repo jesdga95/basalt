@@ -158,7 +158,7 @@ bool split_d_ready() {
     }
     return true;
 }
-// The walk's kernel and shared memory: over an int8 pool a build for sm_89 alone takes the integer QK.
+// The walk's kernel and shared memory: kIntegerQk builds sum an int8 pool's QK as integers.
 #if BASALT_CUDA_CC < 90
 constexpr bool kIntegerQk = true;
 #else

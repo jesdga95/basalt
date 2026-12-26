@@ -213,7 +213,7 @@ __global__ void __launch_bounds__(256, 1)
     float acc[16][4];
 #pragma unroll
     for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
-    float mx[2] = {-INFINITY, -INFINITY}, smx[2] = {0.0f, 0.0f}, sum[2] = {0.0f, 0.0f};
+    float mx[2] = {-INFINITY, -INFINITY}, top[2] = {0.0f, 0.0f}, sum[2] = {0.0f, 0.0f};
     constexpr float scale = 1.4426950408889634f / 16.0f;   // log2(e) / sqrt(256)
 
     if (stages > 0) {
@@ -278,7 +278,9 @@ __global__ void __launch_bounds__(256, 1)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int r = r0 + (j / 2) * 8;
-                    score[n][j] = s.blocks[i & 3][r / 4].membership & (1u << (8 * (r % 4) + warp)) ? score[n][j] * qs[j % 2] : -INFINITY;
+                    // rounded before the maximum is taken, so no score lies above it
+                    const float v = __fmul_rn(score[n][j], qs[j % 2]);
+                    score[n][j] = s.blocks[i & 3][r / 4].membership & (1u << (8 * (r % 4) + warp)) ? v : -INFINITY;
                 }
             }
         }
@@ -300,8 +302,8 @@ __global__ void __launch_bounds__(256, 1)
             for (int o = 4; o <= 16; o <<= 1) m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], o));
             const float prev = mx[h];
             mx[h] = fmaxf(mx[h], m[h]);
-            smx[h] = mx[h] == -INFINITY ? 0.0f : mx[h] * scale;
-            alpha[h] = ex2(__fmaf_rn(prev, scale, -smx[h]));
+            top[h] = mx[h] == -INFINITY ? 0.0f : mx[h];
+            alpha[h] = ex2((prev - top[h]) * scale);   // scaled after the difference, so no probability rounds past 1
         }
         const float unit = prob_unit(now), per_unit = __uint_as_float(0x7f000000u - __float_as_uint(unit));   // 1 / unit
         unsigned pf[N / 16][2];
@@ -311,7 +313,7 @@ __global__ void __launch_bounds__(256, 1)
             float pr[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                pr[j] = ex2(__fmaf_rn(score[n][j], scale, -smx[j % 2]));
+                pr[j] = ex2((score[n][j] - top[j % 2]) * scale);
                 ts[j % 2] += pr[j];
             }
             const unsigned packed[2] = {pack_h2(pr[0] * per_unit, pr[1] * per_unit), pack_h2(pr[2] * per_unit, pr[3] * per_unit)};

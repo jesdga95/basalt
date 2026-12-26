@@ -13,11 +13,11 @@
 //   3. coverage: the tiles take the kernels the case expects (both by union size, or split-D only);
 //   4. a NaN in one query head's row makes that head's output NaN and moves no other output: FP32 rows, and the BF16
 //      gated entry's;
-//   5. a query value past FP16's range leaves a union tile's output finite exactly in a build for sm_89, whose products
-//      over an int8 pool are integers: the walk the build should have is the one that ran;
+//   5. a query value past FP16's range leaves a union tile's output finite exactly where the build's products over an
+//      int8 pool are integers: the walk the build should have is the one that ran;
 //   6. the gated entry over FP32 rows that hold the BF16 rows' values gives the BF16 entry's bits, int8 image included.
 // Two cases hold values at the ends of what an int8 pool stores, under a softmax that is flat over many cells, one holds
-// values up to 950 under a peaked one, and two have pages of 1 and 6 cells.
+// values up to 950 under a peaked one, one has equal scores in the millions, and two have pages of 1 and 6 cells.
 // Each case also times the gated entry over its call (median of 5, after an L2 flush).
 // --dump PATH [--layers L,...]: the records of a BASALT_QSA_DUMP file (qsa layer, p0, T, cap, then T x cap ids) with
 // random K/V and queries. --bench times them on the BF16 gated entry with its int8 image, as the prompt path calls it,
@@ -110,8 +110,10 @@ struct Pools {
     std::vector<k::block_q4_0> kf4, vf4;
     std::vector<int32_t> table;
     k::QsaAttnPools dev;
-    // k_mul, v_mul: factors on the int8 pool's scales; with one, two dimensions of V hold its largest code in every cell
-    Pools(int64_t cells, uint64_t seed, bool fp4_ = false, float k_mul = 1.0f, float v_mul = 1.0f) : ctx(cells), fp4(fp4_) {
+    // k_mul, v_mul: factors on the int8 pool's scales; with one, two dimensions of V hold its largest code in every cell.
+    // alike: every cell holds one key, and V's scales are the largest below a power of two
+    Pools(int64_t cells, uint64_t seed, bool fp4_ = false, float k_mul = 1.0f, float v_mul = 1.0f, bool alike = false)
+        : ctx(cells), fp4(fp4_) {
         const k::QsaShapes s = shapes();
         const int64_t pages = (ctx + s.page_size - 1) / s.page_size, rows = pages * s.n_head_kv * s.page_size;
         std::mt19937_64 rng(seed);
@@ -145,6 +147,13 @@ struct Pools {
             for (auto& x : vs) x = f2h(sc(rng) * v_mul);
             if (v_mul != 1.0f)
                 for (int64_t r = 0; r < rows; ++r) vq[r * HD + 5] = vq[r * HD + 200] = 127;
+            if (alike) {
+                for (int64_t r = 1; r < rows; ++r) {
+                    std::copy_n(kq.begin(), HD, kq.begin() + r * HD);
+                    std::copy_n(ks.begin(), 4, ks.begin() + r * 4);
+                }
+                std::fill(vs.begin(), vs.end(), f2h(511.75f));
+            }
             dev.k_q = up(kq); dev.v_q = up(vq); dev.k_scale = up(ks); dev.v_scale = up(vs);
         }
         dev.page_table = up(table);
@@ -258,12 +267,12 @@ struct Dev {
     uint64_t scratch_bytes = 0;
     void* flush = nullptr;
     static constexpr size_t kFlushBytes = 256ull << 20;
-    Dev(int64_t queries, int64_t cap_, uint64_t seed) : max_q(queries), cap(cap_) {
+    Dev(int64_t queries, int64_t cap_, uint64_t seed, float q_mul = 1.0f) : max_q(queries), cap(cap_) {
         std::mt19937 rng((unsigned) seed);
         std::normal_distribution<float> nd(0.f, 1.f);
         q.resize(max_q * NH * HD);
         qf.resize(max_q * NH * 2 * HD);
-        for (auto& x : q) x = nd(rng) * 2.0f;
+        for (auto& x : q) x = nd(rng) * 2.0f * q_mul;
         for (auto& x : qf) x = nd(rng) * 3.0f;
         std::vector<uint16_t> b(q.size()), bf(qf.size());
         for (size_t i = 0; i < b.size(); ++i) b[i] = f2bf(q[i]);
@@ -386,13 +395,13 @@ double reference(const Call& c, const Pools& p, const std::vector<float>& q, int
 
 enum class Expect { Both, SplitOnly, Any };
 
-// the checks on one synthetic call
+// the checks on one synthetic call; q_mul: a factor on the queries, with one every cell holds the same key
 bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expect, int samples, bool fp4 = false,
-           float k_mul = 1.0f, float v_mul = 1.0f) {
+           float k_mul = 1.0f, float v_mul = 1.0f, float q_mul = 1.0f) {
     std::mt19937 rng(77 + (unsigned) ctx + (unsigned) nq);
     const Call c = make_selections(ctx, nq, rng);
-    const Pools p(ctx, 1000 + (uint64_t) ctx, fp4, k_mul, v_mul);
-    Dev d(nq, c.cap, 2000 + (uint64_t) nq);
+    const Pools p(ctx, 1000 + (uint64_t) ctx, fp4, k_mul, v_mul, q_mul != 1.0f);
+    Dev d(nq, c.cap, 2000 + (uint64_t) nq, q_mul);
     d.load(c);
     const std::vector<float> rows = d.rows(p, 0, nq);
     const std::vector<uint8_t> g = d.gated_bytes(p, 0, nq);
@@ -694,6 +703,9 @@ int main(int argc, char** argv) {
         if (!check("small V", 16384, 256, false, Expect::Any, 16, false, 1e-3f, 1e-3f)) ++fails;
         // V up to 950, the largest scales whose probabilities keep the smallest FP16 step
         if (!check("wide V", 16384, 256, false, Expect::Any, 16, false, 1.0f, 249.0f)) ++fails;
+        // equal scores in the millions under the largest V: a probability above 1 takes a stage's sum past FP16. Union tiles
+        // over integer products only: the other walks round such scores by several percent
+        if (BASALT_CUDA_CC < 90 && !sweep && !check("high scores", 2100, 120, false, Expect::Any, 16, false, 17000.0f, 17000.0f, 64.0f)) ++fails;
         for (int64_t cells : {1, 6}) {
             page_cells = cells;
             if (!check(cells == 1 ? "pages of 1" : "pages of 6", 16384, 256, false, Expect::Any, 16)) ++fails;
