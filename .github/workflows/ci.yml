@@ -213,6 +213,12 @@ jobs:
         if: runner.os == 'Linux'
         run: python tools/check_spills.py build
 
+      # a clean build takes as long as the machine code of its kernels: a file or a kernel that grows past the limits
+      # slows every build down
+      - name: Device code within limits
+        if: runner.os == 'Linux'
+        run: python tools/check_device_code.py build
+
       - name: CPU tests
         run: |
           mkdir -p build/tmp
