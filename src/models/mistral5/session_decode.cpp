@@ -17,8 +17,14 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
+void Session::between_requests() {
+    if (!m_.tp2() && m_.experts()) m_.experts()->new_request();
+}
+
 void Session::end_prompt() {
-    if (!m_.tp2() && m_.slots() == 1) m_.experts()->new_request();
+    if (m_.tp2() || !m_.experts()) return;
+    if (m_.slots() == 1) m_.experts()->new_request();
+    else m_.experts()->rearm_copies();
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
@@ -231,9 +237,8 @@ Session::ExpertCounts Session::expert_counts() const {
         return {t->hits(), t->lookups(), t->offloaded(), 0};
     }
     const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card())
-        return {t->hits() + m_.experts()->copy_hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
-    return {lookups_, lookups_, 0, 0};
+    if (!t) return {};
+    return {t->hits() + m_.experts()->copy_hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {

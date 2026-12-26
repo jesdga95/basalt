@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "models/mistral5/decode_copies_state.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -157,12 +158,8 @@ int Session::prefill_alone_rows() const {
 
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
-int Session::chunk_from() const {
-    constexpr int kCopiedFrom = 320;
-    return m_.experts_off() ? kCopiedFrom : 2 * kRows;
-}
+// Keep the prompt path stable across placement changes. Chunks and windows round differently.
+int Session::chunk_from() const { return m_.tp2() && !m_.experts_off() ? 2 * kRows : 320; }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
@@ -175,7 +172,7 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
         cudaGetLastError();
         return 0;
     }
-    return m_.tier()->closed_wanted(free_b);
+    return m_.tier()->closed_wanted(decode_copies_available_vram(free_b, m_.experts()->copy_bytes(), m_.idle_kept_bytes(this)));
 }
 
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
@@ -315,13 +312,22 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     // During an external loan the reserved bytes may already be in use. Pay for the
     // encoder from the remaining copies and return only the segments it closed.
     const int64_t boundary = tier && m_.vram_loan() ? tier->mapped_base() : -1;
-    const bool borrow = tier && (boundary >= 0 || free_b < tier->free_floor() + room);
+    const uint64_t required = tier ? room + (boundary >= 0 ? 0 : tier->free_floor()) : 0;
+    bool borrow = tier && (boundary >= 0 || free_b < required);
     if (borrow) {
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
         tier->settle();
-        const uint64_t required = room + (boundary >= 0 ? 0 : tier->free_floor());
+        if (boundary < 0) {
+            if (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+                if (free_b >= required) borrow = false;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
+    if (borrow) {
         bool tier_ok = true;
         if (tier->partial_lend()) {
             // Desktop use on WDDM (or another card owner) can take back part of the room a lend just freed. Lend in
@@ -355,8 +361,11 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             if (status != cudaSuccess) (void) cudaGetLastError();
             if (!prompt_->restore_tier(stream_, err, boundary)) return {model::Status::Error, "mistral5: " + err};
             if (status != cudaSuccess) return {model::Status::Error, "mistral5: cannot query free memory for the image encoder"};
-            return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
-                                              " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
+            const uint64_t floor_b = required - room;
+            return {model::Status::Error,
+                    "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) + " MiB" +
+                        (floor_b > 0 ? " + " + std::to_string(floor_b >> 20) + " MiB reserved" : "") + ", " +
+                        std::to_string(free_b >> 20) + " MiB free)"};
         }
     }
     grid = {};

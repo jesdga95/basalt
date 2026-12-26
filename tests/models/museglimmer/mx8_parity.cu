@@ -1,6 +1,7 @@
 // tests/models/museglimmer/mx8_parity.cu - embed_rows_mx8 against a host reference on random MXFP8 tables: a row as the
 // table holds it is exact (the E4M3 code times its block's power of two), the normed row is within 1e-5 of the reference's
 // (the norm in double), and a token's row has the same bits alone and at any position of a wider call.
+// Both raw and normed rows must match bit for bit from mapped host RAM and device memory.
 // --bench: us per call and the table bytes read over that time. Exit 77 without a GPU.
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -21,6 +22,7 @@ namespace {
 
 int fails = 0;
 double max_abs = 0, max_rel = 0;   // the normed rows against the reference, over every case (rel: fp32's normal range)
+double max_mapped = 0;             // raw and normed rows against the device table
 void fail(const char* what, int width, int rows) {
     std::printf("FAIL: %s width %d rows %d\n", what, width, rows);
     ++fails;
@@ -76,9 +78,10 @@ void rows_case(int width, int n_rows, int rows, std::mt19937& g) {
     mg::embed_rows_mx8(dt, dk, rows, width, eps, normed, nullptr);
     for (int r = 0; r < rows; ++r) mg::embed_rows_mx8(dt, dk + r, 1, width, eps, one + (size_t) r * width, nullptr);
     std::vector<float> hraw(n), hnorm(n), hone(n);
-    cudaMemcpy(hraw.data(), raw, n * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(hnorm.data(), normed, n * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(hone.data(), one, n * 4, cudaMemcpyDeviceToHost);
+    if (cudaMemcpy(hraw.data(), raw, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(hnorm.data(), normed, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(hone.data(), one, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+        fail("copying device table results", width, rows);
     bool raw_ok = true, norm_ok = true;
     std::vector<double> v((size_t) width);
     for (int r = 0; r < rows; ++r) {
@@ -103,6 +106,29 @@ void rows_case(int width, int n_rows, int rows, std::mt19937& g) {
     if (!raw_ok) fail("the table's rows", width, rows);
     if (!norm_ok) fail("the normed rows", width, rows);
     if (std::memcmp(hnorm.data(), hone.data(), n * 4) != 0) fail("a row alone and in the call", width, rows);
+
+    // Reuse the single-row output buffers for the same tokens over a mapped copy of the table.
+    void *hp = nullptr, *dp = nullptr;
+    if (cudaHostAlloc(&hp, table.size(), cudaHostAllocMapped) != cudaSuccess || !hp) {
+        fail("allocating the pinned table", width, rows);
+    } else if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
+        fail("mapping the pinned table", width, rows);
+    } else {
+        std::memcpy(hp, table.data(), table.size());
+        for (bool norm : {false, true}) {
+            const auto& expected = norm ? hnorm : hraw;
+            mg::embed_rows_mx8(static_cast<const uint8_t*>(dp), dk, rows, width, eps, one, nullptr, norm);
+            if (cudaMemcpy(hone.data(), one, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                fail("copying mapped table results", width, rows);
+                break;
+            }
+            for (size_t i = 0; i < n; ++i)
+                max_mapped = std::max(max_mapped, std::fabs((double) expected[i] - hone[i]));
+            if (std::memcmp(expected.data(), hone.data(), n * sizeof(float)) != 0)
+                fail(norm ? "mapped normed row bits" : "mapped raw row bits", width, rows);
+        }
+    }
+    if (hp) cudaFreeHost(hp);
     for (void* p : {(void*) dt, (void*) dk, (void*) raw, (void*) normed, (void*) one}) cudaFree(p);
 }
 
@@ -152,6 +178,7 @@ int main(int argc, char** argv) {
     }
     std::printf("normed rows against the double reference: max abs %.3e rel %.3e (normal values); the table's rows exact\n", max_abs,
                 max_rel);
+    if (!fails || max_mapped > 0) std::printf("mapped vs device table, raw and normed rows: max err %g\n", max_mapped);
     std::printf(fails ? "museglimmer mx8 parity: %d FAILED\n" : "museglimmer mx8 parity: ok\n", fails);
     return fails ? 1 : 0;
 }

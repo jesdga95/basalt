@@ -63,13 +63,13 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
+- **Prompt:** a read longer than 320 rows on one card or with off-card experts, or 32 rows on fully resident TP2 runs in chunks
   of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
-  A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
+  A final tail of up to 320 rows on one card or with off-card experts, or 32 rows on fully resident TP2 stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
   With more than one slot the chunks end at multiples of 16,384 positions wherever the read starts. While no slot decodes, the server
@@ -92,10 +92,14 @@ tier can give some experts a permanent home on the card.
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
 
-- **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
+- **Decode:** the card computes its resident experts from a table of their weights. When all experts are on the main
+  card, windows skip the host hand-off and the copy of routing choices to the CPU. If the tier gives up slots,
+  subsequent windows resume the hand-off as needed. Fully resident windows count one hit per selected
+  expert per verification row, including rejected rows. The host path counts each distinct expert once
+  per layer and window. Absolute lookup counts can therefore differ with drafting. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
-  For sustained drafting on one discrete GPU with a single slot and automatic placement, spare VRAM can
+  For sustained drafting on one discrete GPU with automatic placement, spare VRAM can
   temporarily hold the drafter's remaining RAM experts, then those of up to four early routed layers.
   Each layer switches over after its copies finish. Prompt staging, KV pressure and sleep return the space.
   Fixed expert placement, file-backed experts and `--reproducible` disable these copies.
@@ -137,10 +141,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card
-  or in tensor mode, automatic expert copies can use the space for cells beyond the default context until the conversation
-  needs it. The engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the
-  full amount.
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card,
+  beside a peer, or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
+  the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
+  engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
+  Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
 - **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
   RAM mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
   `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
@@ -257,8 +262,9 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
   three identify a unique next numeric token. For a table with several changing fields, three completed
   rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
-  agree with the start of any unfinished row. The model verifies every token and keeps only the matching
-  prefix. Sampling and grammars keep the ordinary window.
+  agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
+  copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
+  grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

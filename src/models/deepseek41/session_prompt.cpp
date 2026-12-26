@@ -99,6 +99,25 @@ model::Result Session::prepare() {
     // Allocate small pinned staging (CardScratch, h_x, h_rows) for every card before any card's ExpertTier pins host RAM.
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c] && !op_[(size_t) c]->ensure_staging(e)) return {model::Status::Error, e};
+    if (nc_ > 1) {
+        std::vector<int> open_cards;
+        std::vector<std::shared_ptr<core::ExpertTier>> built;
+        std::vector<core::ExpertTier::SplitStage> stages;
+        for (int c = 0; c < nc_; ++c) {
+            if (!op_[(size_t) c] || m_.shared_tier(c).tier) continue;
+            open_cards.push_back(c);
+            built.push_back(std::make_shared<core::ExpertTier>(m_.tier_spec(c)));
+            stages.push_back({built.back().get(), m_.tier_reserve(c), m_.shared_tier(c).h_rows, m_.card_device(c)});
+        }
+        if (!stages.empty()) {
+            core::LoadPlan* reads = m_.planning();
+            if (reads == nullptr)
+                return {model::Status::Error, "deepseek41: the expert tier opens only while the model starts"};
+            core::PeerExperts::set_capacity((int64_t) m_.batch_rows() * g_.n_used);
+            if (!core::ExpertTier::open_split(stages, *reads, e)) return {model::Status::Error, e};
+            for (size_t i = 0; i < open_cards.size(); ++i) m_.shared_tier(open_cards[i]).tier = std::move(built[i]);
+        }
+    }
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c] && !op_[(size_t) c]->expert_tier(e) && !e.empty()) return {model::Status::Error, e};
     return {};
@@ -265,9 +284,25 @@ model::Result Session::kv_back(int64_t positions) {
 // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
 // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
 bool Session::make_prefill_fit(int tokens, std::string& err) {
-    // one session at a time keeps a short read's workspaces (the tier plans for one set): the holder's go first
+    // One session at a time holds the short-prompt workspace bound to its ops/streams. Rebind the shared
+    // Prefill + AttnBatch directly when switching slots so short prompts avoid cudaFree/cudaMalloc churn.
     void*& holder = m_.short_prompt_holder();
-    if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
+    if (holder && holder != this) static_cast<Session*>(holder)->detach_short_prompt();
+    if (m_.shared_prefill() && prefillp::short_prefill_reusable(short_prompt_, m_.shared_prefill()->capacity(), tokens)) {
+        LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
+        void* sts[2] = {stream_on(0), stream_on(head_)};
+        if (m_.shared_prefill()->rebind(ops_a, sts, err)) {
+            prefill_ = m_.shared_prefill();
+            holder = this;
+            return true;
+        }
+        err.clear();
+        m_.clear_shared_prefill();
+    } else if (m_.shared_prefill()) {
+        // Long prompt or cached short workspace too small for `tokens`: release VRAM before planning.
+        if (holder == this) holder = nullptr;
+        m_.clear_shared_prefill();
+    }
     const prefillp::Dims d = m_.prompt_dims();
     // what every card holds is what the chunk gets: a split sizes to the tighter card
     uint64_t free_b = ~0ull, total_b = 0;
@@ -318,10 +353,14 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
-            if (short_prompt_) holder = this;
+            if (short_prompt_) {
+                m_.shared_prefill() = prefill_;
+                holder = this;
+            }
             return true;
         }
         prefill_.reset();
+        cudaGetLastError();   // nor is its error the next size's: the first kernel launched there would end the engine with it
         if (!e.empty()) err = e;
         if (retained) return false;
     }
@@ -362,9 +401,20 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
 model::Result Session::prompt_failed(const std::string& err, model::Status status) {
     in_prompt_ = false;
     reopen_plan_ = 0;
-    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-    prefill_.reset();
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        cudaStreamSynchronize(stream_on(c));
+    }
+    const bool owns_shared = m_.short_prompt_holder() == this || (prefill_ && prefill_ == m_.shared_prefill());
+    if (prefill_) {
+        prefill_->detach();
+        prefill_.reset();
+    }
     short_prompt_ = false;
+    if (owns_shared) {
+        if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+        m_.clear_shared_prefill();
+    }
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
@@ -424,12 +474,23 @@ void Session::forget_tier_use() {
     }
 }
 
-void Session::release_short_prompt() {
+void Session::detach_short_prompt() {
     if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
-    if (!short_prompt_) return;
-    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+    if (!short_prompt_ && (!prefill_ || prefill_ != m_.shared_prefill())) return;
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        cudaStreamSynchronize(stream_on(c));
+    }
+    if (prefill_) prefill_->detach();
     prefill_.reset();
     short_prompt_ = false;
+}
+
+void Session::release_short_prompt() {
+    if (void* holder = m_.short_prompt_holder(); holder && holder != this)
+        static_cast<Session*>(holder)->detach_short_prompt();
+    detach_short_prompt();
+    m_.clear_shared_prefill();
 }
 
 // A short read's workspaces stay for the next one: the tier planned for them.
@@ -445,8 +506,19 @@ void Session::close_prompt_path(bool reset_prompt) {
         }
         return;
     }
-    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-    prefill_.reset();
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        cudaStreamSynchronize(stream_on(c));
+    }
+    const bool owns_shared = m_.short_prompt_holder() == this || (prefill_ && prefill_ == m_.shared_prefill());
+    if (prefill_) {
+        prefill_->detach();
+        prefill_.reset();
+    }
+    if (owns_shared) {
+        if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+        m_.clear_shared_prefill();
+    }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);

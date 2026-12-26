@@ -104,6 +104,8 @@ struct LoadRequest {
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
+    std::string expert_profile_save;  ///< nonempty: learn from the serving session's decode lookups
+    double expert_profile_save_min = 0;
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
@@ -244,6 +246,9 @@ public:
     virtual bool prefill_mixed_images() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
     virtual int prefill_mixed_chunk_rows() const { return 0; }
+    /// True when prefill_chunk takes pictures wherever they lie among its tokens, also part of one: the server then cuts,
+    /// paces and resumes a read with pictures as it does a text's, and never calls prefill_embeddings.
+    virtual bool prefill_pictures_as_text() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between
@@ -329,6 +334,8 @@ public:
     virtual Result prepare() { return {}; }
     /// Called once on the first session when a request finishes with no slot still decoding.
     virtual void between_requests() {}
+    /// Once on clean serving shutdown, after any split work has drained.
+    virtual void end_serving() {}
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.

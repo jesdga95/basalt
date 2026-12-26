@@ -180,10 +180,10 @@ struct MoeBell {
     alignas(64) uint32_t done;
     uint32_t abort;
 };
-constexpr int kMoePairs = 128;   ///< a window's (row, slot) pairs at most
+constexpr int kMoePairs = 512;   ///< a window's (row, slot) pairs at most (kBatchRows * 8)
 /// When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs xr[r] * w of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
-/// rows <= kRows, rows * k <= kMoePairs.
+/// rows <= kBatchRows, rows * k <= kMoePairs.
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* xr, const float* w, int width,
               int layer, float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream);
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; the

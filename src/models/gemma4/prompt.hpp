@@ -45,7 +45,7 @@ public:
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight.
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
-    /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
+    /// The stream a chunk read beside decode windows runs on (the lowest priority: decode windows take the card first).
     cudaStream_t beside_stream() const { return beside_; }
     /// One picture: its `rows` (at most kChunk) embedding rows (host [rows][n_embd]) at positions pos0.., as chunk() reads
     /// tokens but the rows as they are and the window layers' attention both ways among them.
@@ -96,6 +96,7 @@ private:
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;                        // experts a buffer holds
     bool began_ = false;                     // begin ran (end gives the copies beside the homes back)
+    bool lent_ = false;                      // begin lent expert-tier segments for staging
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {};
     cudaEvent_t pace_[2] = {};           // a paced chunk's last two slices

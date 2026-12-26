@@ -246,7 +246,81 @@ int main() {
         std::printf("loan_moves_test: %lld random re-lends, %lld moved experts from RAM, %lld broke without the mask\n",
                     (long long) cases, (long long) with_ram, (long long) old_bad);
     }
-    // The return's order is based on the current prompt's histogram, with profile and expert ID breaking ties.
+    // The worker claims a second batch during a window. Only later batches may change
+    // order, and their slots must still receive the right expert's bytes.
+    {
+        const int32_t count = (int32_t) (3 * kLoanReturnBatch + 2);
+        std::vector<LentEntry> entries;
+        std::vector<uint8_t> weights(count);
+        std::vector<const uint8_t*> blobs(count);
+        for (int32_t i = 0; i < count; ++i) {
+            entries.emplace_back(i, count - i - 1);
+            weights[i] = (uint8_t) i;
+            blobs[i] = &weights[i];
+        }
+        LoanReturnState state;
+        state.begin(entries, entries.size());
+        std::vector<int32_t> residency(count, -1), bytes(count, kBuffers);
+        auto fill = [&](int32_t expert, int32_t slot, const uint8_t* blob) {
+            CHECK(blob == &weights[expert]);
+            CHECK(bytes[slot] == kBuffers);
+            bytes[slot] = *blob;
+            return true;
+        };
+        auto upload = [] { return true; };
+        CHECK(state.copy_batch(blobs, fill));
+        // A server without adaptive usage counts keeps the initial order.
+        state.begin_window({});
+        state.end_window({});
+        CHECK(state.entries == entries);
+        FakeLoanEvents partial{{LoanEvent::Landed, LoanEvent::Pending, LoanEvent::Pending, LoanEvent::Pending}};
+        CHECK(!state.finish(false, partial, residency, upload));
+        std::vector<float> usage(entries.size(), 0.0f);
+        usage[count - 3] = 30.0f;   // frequent on an earlier request, unused now
+        state.begin_window(usage);
+        CHECK(state.copy_batch(blobs, fill));
+        usage[1] += 1;
+        usage[kLoanReturnBatch + 1] += 1;
+        usage[count - 2] += 0.5f;
+        usage[count - 1] += 0.5f;
+        state.end_window(usage);
+        for (size_t i = 0; i < 2 * kLoanReturnBatch; ++i) CHECK(state.entries[i] == entries[i]);
+        CHECK(state.entries[2 * kLoanReturnBatch] == entries[count - 2]);
+        CHECK(state.entries[2 * kLoanReturnBatch + 1] == entries[count - 1]);
+        CHECK(state.entries[2 * kLoanReturnBatch + 2] == entries[2 * kLoanReturnBatch]);
+        CHECK(state.reserves(count - 1) && residency.back() == -1);
+        // A later window takes precedence. Ties keep the earlier window's order.
+        state.begin_window(usage);
+        usage[count - 1] += 1;
+        state.end_window(usage);
+        CHECK(state.entries[2 * kLoanReturnBatch] == entries[count - 1]);
+        CHECK(state.entries[2 * kLoanReturnBatch + 1] == entries[count - 2]);
+        CHECK(state.copy_batch(blobs, fill));
+        partial.batches[1] = partial.batches[2] = LoanEvent::Landed;
+        CHECK(!state.finish(false, partial, residency, upload));
+        CHECK(residency.back() == 0 && residency[count - 3] == -1);
+        CHECK(state.copy_batch(blobs, fill));
+        CHECK(state.finish(true, partial, residency, upload) == entries.size());
+        for (const auto& [expert, slot] : entries)
+            CHECK(residency[expert] == slot && bytes[slot] == weights[expert]);
+    }
+    // A copy failure stops submission immediately. Even a successful copy in that batch
+    // has no completion event and must stay unpublished.
+    {
+        LoanReturnState state;
+        state.begin({{2, 0}, {0, 1}, {1, 2}}, 3);
+        std::vector<const uint8_t*> blobs(3);
+        int copies = 0;
+        CHECK(!state.copy_batch(blobs, [&](int32_t, int32_t, const uint8_t*) { return ++copies != 2; }));
+        CHECK(copies == 2);
+        FakeLoanEvents failed{{}, true};
+        std::vector<int32_t> residency(3, -1);
+        int uploads = 0;
+        CHECK(state.finish(false, failed, residency, [&] { ++uploads; return true; }) == 0);
+        CHECK(!state.active() && failed.joins == 1 && uploads == 0);
+        CHECK(residency == std::vector<int32_t>(3, -1));
+    }
+    // The return's initial order is based on the current prompt's histogram, with profile and expert ID breaking ties.
     {
         std::vector<LentEntry> ordered{{2, 12}, {4, 14}, {1, 11}, {0, 10}, {3, 13}};
         order_loan_return(ordered, {0, 3, 3, 2}, {1, 3, 0, 2});

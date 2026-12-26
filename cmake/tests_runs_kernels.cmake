@@ -274,11 +274,15 @@ if(Python3_Interpreter_FOUND)
   endif()
   if(BASALT_MODEL_HY4FLASH)
   # a long prompt's last-row logits in one chunk and in chunks of one attention step each
-  basalt_gpu_test(NAME hy4flash_prompt_steps_test
-                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/hy4flash/prompt_steps_test.py
-                          --engine $<TARGET_FILE:basalt>
-                          --model ${CMAKE_CURRENT_SOURCE_DIR}/models/Hy4-flash-NVFP4.basalt)
-  set_tests_properties(hy4flash_prompt_steps_test PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
+  function(hy4_prompt_steps name pack)
+    basalt_gpu_test(NAME ${name}
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/hy4flash/prompt_steps_test.py
+                            --engine $<TARGET_FILE:basalt>
+                            --model ${CMAKE_CURRENT_SOURCE_DIR}/models/${pack}.basalt)
+    set_tests_properties(${name} PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
+  endfunction()
+  hy4_prompt_steps(hy4flash_prompt_steps_test Hy4-flash-NVFP4)
+  hy4_prompt_steps(hy41flash_prompt_steps_test Hy4.1-flash-Q6_K-Q5_K)
   endif()
   basalt_cpu_test(NAME community_row_fix_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/community_row_fix_test.py
@@ -599,6 +603,14 @@ target_link_libraries(sampler_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME sampler_parity COMMAND sampler_parity --selftest)
 basalt_gpu_test(NAME sampler_split_parity COMMAND sampler_parity --split)
 basalt_gpu_test(NAME sampler_drawn_parity COMMAND sampler_parity --drawn)
+# a greedy batch slot beside one with a thinking temperature
+if(BASALT_MODEL_QWEN4EXP)
+  add_executable(slot_thinking_parity tests/models/qwen4exp/kernels/slot_thinking_parity.cpp)
+  target_include_directories(slot_thinking_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(slot_thinking_parity PRIVATE kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME slot_thinking_parity COMMAND slot_thinking_parity)
+  set_tests_properties(slot_thinking_parity PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 # the wide sampler with a seed and draw index of its own for every row against the one-row call of each row, the same
 # tokens (GPU, synthetic; --bench times N one-row calls against one batched call)
 add_executable(sampler_rows_wide_parity tests/kernels/sampler_rows_wide_parity.cpp)
@@ -834,6 +846,11 @@ add_executable(kv_disk_verifier_test tests/models/qwen4exp/kv_disk_verifier_test
 target_include_directories(kv_disk_verifier_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_disk_verifier_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_disk_verifier_test COMMAND kv_disk_verifier_test)
+# the waits for the host's expert plan: published, and given up while the host still writes it
+add_executable(host_wait_test tests/models/qwen4exp/host_wait_test.cpp)
+target_include_directories(host_wait_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(host_wait_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
+basalt_gpu_test(NAME host_wait_test COMMAND host_wait_test)
 if(BASALT_BUILD_BENCH)
   add_executable(kv_stream_disk_bench tests/models/qwen4exp/kernels/kv_stream_disk_bench.cu)
   set_target_properties(kv_stream_disk_bench PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

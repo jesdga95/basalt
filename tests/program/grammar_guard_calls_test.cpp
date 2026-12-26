@@ -13,7 +13,7 @@ using Text = std::vector<std::string>;   // a reply as its tokens' texts
 const Text kPieces = {" to=",     "fact",  "ping", "user", "self",   "<|message|>", "<|eom|>", "<|start|>", "<|eot|>", "assistant", "<",
                       "atem",     ":",     "function", "_calls", ">", "\n",         "invoke",  " name",     "=\"",     "\">",       "parameter",
                       "text",     "</",    "|",    "message", "plan", "atempo",      " ",       "q",         "7",         " constrain=",
-                      "json",     "\xC2\xA0", "\xC3\xA9", "to="};
+                      "json",     "\xC2\xA0", "\xC3\xA9", "to=", " <", ">\n\n", "></", "</atem:function_calls>", "<|end_of_text|>"};
 
 int32_t id(const std::string& p) { return (int32_t) (std::find(kPieces.begin(), kPieces.end(), p) - kPieces.begin()); }
 
@@ -29,7 +29,7 @@ Text cat(std::initializer_list<Text> parts) {
     return out;
 }
 
-// kPieces as a pack's tokenizer files: ids 5 to 8 are control tokens, 8 ends the reply.
+// kPieces as a pack's tokenizer files: ids 5 to 8 are control tokens, 8 and the last token end the reply.
 bool load_pieces(PackVocab& pv, std::string& err) {
     std::string vocab = "{", types = "[";
     for (size_t i = 0; i < kPieces.size(); ++i) {
@@ -39,7 +39,7 @@ bool load_pieces(PackVocab& pv, std::string& err) {
         vocab += (i ? ", \"" : "\"") + key + "\": " + std::to_string(i);
         types += std::string(i ? ", " : "") + (control ? "3" : "1");
     }
-    return vocab_from_pack(vocab + "}", types + "]", kPieces.size(), {8}, pv, err);
+    return vocab_from_pack(vocab + "}", types + "]", kPieces.size(), {8, id("<|end_of_text|>")}, pv, err);
 }
 
 const Text kOpen = {"<", "atem", ":", "function", "_calls", ">", "\n"}, kName = {"<", "atem", ":", "invoke", " name", "=\""},
@@ -175,6 +175,45 @@ void guard_calls_cases() {
     CHECK(refused(cat({kUser, {"plan", " to=", "fact"}, kQuoted, {"plan"}, kEnd})) == -1);
     CHECK(refused(cat({{" to=", "self"}, kMsg, {"plan"}, kNext, kUser, {"plan"}, kEnd})) == -1);
     CHECK(refused(cat({kUser, {"plan"}, kEnd})) == -1);
+
+    // A call inside the thinking stays text. After its close another tag can repeat until the thinking budget ends.
+    form.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
+    set_tool_form(form);
+    const Text thought = {" to=", "self", "<|message|>", "plan"}, draft = cat({thought, call});
+    const int drafted = (int) draft.size();
+    CHECK(refused(cat({draft, {"</", "atem", ":", "invoke", ">"}})) == drafted);
+    CHECK(refused(cat({draft, {"<", "atem", ":", "invoke"}})) == drafted);
+    CHECK(refused(cat({draft, {" <", "q"}})) == drafted);
+    CHECK(refused(cat({thought, kMsg, {"plan"}, call, {"</"}})) == drafted + 2);
+    CHECK(refused(cat({draft, Text(512, " "), {"<"}})) == drafted + 512);
+    const Text closing(draft.begin(), draft.end() - 1);
+    CHECK(refused(cat({closing, {">\n\n", "</"}})) == drafted);
+    CHECK(refused(cat({thought, {"</atem:function_calls>", "<", "q"}, kEnd})) == -1);
+    CHECK(refused(cat({draft, {"\n", "plan", "</"}, kEnd})) == -1);
+    CHECK(refused(cat({draft, kEnd})) == -1 && refused(cat({draft, {"<|end_of_text|>"}})) == -1);
+    CHECK(refused(cat({draft, kNext, kFact, call, kEnd})) == -1);
+    CHECK(refused(cat({draft, kNext, kFact, {"plan"}})) == drafted + (int) (kNext.size() + kFact.size()));
+    CHECK(refused(cat({draft, kNext, kUser, {"plan"}, call, {"\n", "</", "atem", ":", "invoke", ">"}, kEnd})) == -1);
+    {
+        Guard g = guard();
+        const auto v = ids(cat({thought, kOpen, kName, {"fact"}, kParam, Text(600, "q"), kDone}));
+        CHECK(g.scan(v.data(), (int) v.size() - 1, 0) == -1);
+        const int32_t joined = id("></");
+        CHECK(g.scan(&joined, 1, 0) == 0);
+        Draws close{{id(">")}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, close.draw(), close.read(), tok) == Redraw::drawn && tok == id(">"));
+        CHECK(!close.allows(joined) && close.allows(id(">")));
+        const auto next = ids({"\n", " ", "</"});
+        CHECK(g.scan(next.data(), (int) next.size(), 0) == 2);
+        Draws d{{id("plan")}, {}, {}};
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("plan"));
+        CHECK(!d.allows(id("<")) && !d.allows(id("</")) && !d.allows(id(" <")) && !d.allows(id("</atem:function_calls>")));
+        CHECK(d.allows(5) && d.allows(6) && d.allows(7) && d.allows(8) && d.allows(id("<|end_of_text|>")));
+        CHECK(d.allows(id("\n")) && d.allows(id("plan")) && d.allows(id("></")));
+    }
+    form.trigger_pattern.clear();
+    set_tool_form(form);
 
     // the draw after a refused framing token takes the tag's next characters; in a text only that token is ruled out
     for (const Text& lead : {cat({kUser, {"<", "atem"}}), cat({kUser, {"plan", "<", "atem"}})}) {
