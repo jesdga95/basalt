@@ -1,8 +1,12 @@
 """Pool routing weighted by per-card pool-weights (split out of test_router.py at the file-length limit)."""
 from __future__ import annotations
 
+import unittest
+
+from serve.config import build_parser, model_settings
 from serve.router import Router
 from serve.service import Service
+from serve.tests.test_config import conf
 from serve.tests.test_router import Base, SwapEngine
 
 
@@ -99,3 +103,27 @@ class PoolWeights(Base):
         self.assertIs(queued[1].replica, primary)
         for turn in queued:
             self.router.leave(turn)
+
+
+class PoolWeightsConfig(unittest.TestCase):
+    # config-side pool-weights parsing (split out of test_config.py at the file-length limit)
+    def test_pool_weights_per_card(self):
+        # "9,4": one routing weight per pool card, kept aside; engine slots stay max-running's
+        p = conf({"models": [{"model": "a.basalt", "gpu": "1,0", "gpu-mode": "pool", "pool-weights": "9,4"}]})
+        ((a, _, _, _),) = model_settings(build_parser(), ["--config", p])
+        self.assertEqual(a.pool_weights_cards, [9, 4])
+        # a bare number is one count, not one per card: kept as a list so the shape rules reject it by name
+        p = conf({"models": [{"model": "a.basalt", "pool-weights": 6}]})
+        ((a, _, _, _),) = model_settings(build_parser(), ["--config", p])
+        self.assertEqual(a.pool_weights_cards, [6])
+        # absent: no weights, the router fills by slots
+        p = conf({"models": [{"model": "a.basalt", "gpu": "1,0", "gpu-mode": "pool"}]})
+        ((a, _, _, _),) = model_settings(build_parser(), ["--config", p])
+        self.assertIsNone(a.pool_weights_cards)
+
+    def test_pool_weights_out_of_range(self):
+        # the running-count bounds apply: 0, negative, fractional and over-64 weights are refused at parse
+        for bad in ("0,4", "-1,4", "1.5,2", "65,4"):
+            p = conf({"models": [{"model": "a.basalt", "gpu": "1,0", "gpu-mode": "pool", "pool-weights": bad}]})
+            with self.assertRaises(SystemExit):
+                model_settings(build_parser(), ["--config", p])
