@@ -11,7 +11,7 @@ import re
 
 from serve.flag_table import facts
 
-PAGES = ("docs/configuration/index.md", "docs/configuration/diagnostics.md")
+PAGES = ("docs/configuration/index.md", "docs/configuration/server.md", "docs/configuration/diagnostics.md")
 MARK = re.compile(r"<!-- flag rows: ([a-z ]+) -->")
 CELLS = {"Where": "where", "Binary": "binary", "Type, values": "type", "Default": "default", "What it does": "text"}
 WHERE = {"server": "server", "entry": "entry or engine", "model-entry": "entry only", "command-line": "command line"}
