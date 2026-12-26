@@ -558,7 +558,7 @@ void Session::read_ahead(int l, uint32_t word, cudaStream_t st) {
 
 // Only the read order is speculative. The tier and the weighted sum see the regular router's picks.
 bool Session::warm_experts(int tl, int rows, std::string& err) {
-    if (cudaEventSynchronize(ids_ev_) != cudaSuccess) {
+    if (cudaEventSynchronize(hint_event(tl)) != cudaSuccess) {
         err = "the expert read-ahead failed";
         return false;
     }
@@ -568,7 +568,7 @@ bool Session::warm_experts(int tl, int rows, std::string& err) {
     pool->warm_clear();
     for (int j = 0; j < g_.n_used && warm_ids_.size() < count; ++j) {
         for (int r = 0; r < rows && warm_ids_.size() < count; ++r) {
-            const int e = h_ids_[kSoloK + r * g_.n_used + j];
+            const int e = h_ids_[hint_offset(tl) + r * g_.n_used + j];
             if (e < 0 || e >= g_.n_expert || std::find(warm_ids_.begin(), warm_ids_.end(), e) != warm_ids_.end()) continue;
             if (const auto* p = tier_->locate(tl, e).pinned) {
                 pool->warm_expert(tier_->fmt(tl), p);

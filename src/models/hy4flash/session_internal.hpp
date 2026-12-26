@@ -441,7 +441,14 @@ private:
     bool warm_routes_ = false;
     std::vector<int> warm_ids_;
     bool warm_experts(int tl, int rows, std::string& err);
-    void moe_router(int l, int R, int32_t* ids, bool lossy);
+    // The host may still be reading this layer's hint as the card publishes the next.
+    // Alternate the unused tail of the mapped id buffer and the two prompt events.
+    static int hint_offset(int tl) {
+        static_assert(kLookupK >= 3 * kSoloK);
+        return (1 + (tl & 1)) * kSoloK;
+    }
+    cudaEvent_t hint_event(int tl) const { return (tl & 1) ? ids_done_ : ids_ev_; }
+    void moe_router(int l, int R, int32_t* ids, float* weights, bool lossy);
     void moe_head(int l, int R, bool prompt);
     void moe_tail(int l, int R);
 
