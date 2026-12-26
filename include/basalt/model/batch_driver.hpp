@@ -185,7 +185,8 @@ public:
         cudaError_t synced = cudaSuccess;
         {
             core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the window's one sync
-            synced = core::sync_yield::stream_sync(st);   // spin-then-sleep wait (sync_yield.hpp)
+            if (core::wait_stats::enabled()) core::wait_stats::set_window_hints(w.rows, 0);
+            synced = core::sync_yield::stream_sync_window(st);   // spin-then-sleep wait (sync_yield.hpp)
         }
         end.open = false;
         if (!batch_end(synced) || synced != cudaSuccess)
@@ -284,7 +285,7 @@ public:
         cudaError_t synced = cudaSuccess;
         {
             core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the stage-1 window's sync
-            synced = core::sync_yield::stream_sync(st1);   // spin-then-sleep wait (sync_yield.hpp)
+            synced = core::sync_yield::stream_sync_window(st1);   // spin-then-sleep wait (sync_yield.hpp)
         }
         end.open = false;
         if (!batch_end(synced) || synced != cudaSuccess)

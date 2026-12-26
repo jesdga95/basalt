@@ -30,7 +30,7 @@ inline cudaError_t host_sync(cudaEvent_t e) {
 /// a window that is about to finish without a park or wake, and frees the core once the wait runs long.
 inline cudaError_t host_sync_yield(cudaStream_t s) {
     window_clock::Timer t(window_clock::Part::gpu_wait);
-    return core::sync_yield::stream_sync(s);
+    return core::sync_yield::stream_sync_window(s);
 }
 
 /// a host loop spinning on mapped memory for the GPU: its whole span is gpu_wait
