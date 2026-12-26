@@ -6,6 +6,28 @@
 
 namespace basalt::models::mistral5 {
 
+/// A read of more rows than this runs as chunks, a shorter one as decode windows: a chunk copies in every expert the card lacks,
+/// a window computes them where they are.
+inline constexpr int kPromptChunkFrom = 320;
+/// The same beside a peer whose card pair holds nearly all experts (prompt_peer_resident): the windows find them on a card.
+inline constexpr int kPromptChunkFromPeer = 1024;
+inline constexpr int kPromptPeerMinGpuPercent = 75;
+inline constexpr int kPromptPeerMinHomesPercent = 25;
+
+/// Whether a peer placement holds enough on the cards for the longer windows: at least kPromptPeerMinGpuPercent of all experts on
+/// the cards and at least kPromptPeerMinHomesPercent of a layer's experts homed on the peers.
+inline bool prompt_peer_resident(int64_t gpu_slots, int64_t experts, int peer_homes, int layer_experts) {
+    return experts > 0 && layer_experts > 0 &&
+           gpu_slots * 100 >= experts * kPromptPeerMinGpuPercent &&
+           (int64_t) peer_homes * 100 >= (int64_t) layer_experts * kPromptPeerMinHomesPercent;
+}
+
+/// `tensor_resident`: a tensor pair with every expert on its cards, which reads in chunks from two windows on.
+inline int prompt_chunk_from(bool tensor_resident, bool peer_windows, int window_rows) {
+    if (tensor_resident) return 2 * window_rows;
+    return peer_windows ? kPromptChunkFromPeer : kPromptChunkFrom;
+}
+
 /// The full-width chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes (with what
 /// the tier lent) above `held`, at most `chunks` (those the rows take) and `most`.
 inline int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks, int most) {

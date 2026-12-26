@@ -90,8 +90,9 @@ RAM for those, such homes stay fixed and only the copy slots beside them adapt. 
   start, before the RAM tier: the pinned ring of file
   reads (only when experts may stay in the file, at most 240 experts), the staging of a short read, a peer card's prompt
   rows, and a chunk's Engram reads. A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
-  is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest, so the RAM tier,
-  the homes and the copies are planned exactly as with `--vision off`. The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
+  is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest — the
+  plan still charges the vision room, because a request's pictures can open the encoder, while `--vision off` takes it back (see
+  **VRAM** below). The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
   pinned pages (`RAM floor X GiB of N GiB free`). The tier reserves the VRAM mapping of its pinned pages on every card
   before it places its slots. In a split each card's tier reads the free RAM less what the tiers
   before it planned, so the two share one machine's RAM: the second sizes itself against what is left, and what still
@@ -117,7 +118,9 @@ RAM for those, such homes stay fixed and only the copy slots beside them adapt. 
   take the tier's copies first (homes stay) and halve their chunks to fit above the reserve.
   `--vision dynamic` has no card memory at rest: a request's pictures borrow the encoder's weights and work buffers from the tier's copies
   beside the homes (all the copies when those do not hold them), and the tier takes them back and refills them when the pictures are read.
-  The homes keep 1.5 GiB free beside them when the pack carries a projector, with vision on or off, so the plan is the same either way.
+  The homes keep 1.5 GiB free beside them when the pack carries a projector and vision is on — `dynamic` counts as on, since a
+  request's pictures can open the encoder at any time. `--vision off` reclaims that room: the homes keep shrinks by it, so where
+  homes are live an off start plans more homes per layer than a dynamic one, and in copies-only regimes both flags plan alike.
   Packs with a `Q6_K` output head allocate an optional 2-bit verify-head proxy (`q6k_vhead`, about 197 MiB at `5120 x 129280`) only **after** the expert tier attaches and only on a card where every layer's experts are already GPU-resident with spare headroom above the reserve floor, remaining KV growth reserve, and kernel-module reserve (shared in place by DSpark on the head card, or packed on card 0 in `split` mode when card 0 also meets the headroom gate). Tight or partially GPU-resident cards pay 0 bytes and lose 0 expert slots, staying on full exact `native_mmvq`.
 - **Cache precision:** `--kv fp8` (default) stores the caches as the model's reference rounds them, 920 bytes per position;
   `--kv fp16` keeps the unrounded values, 3,200 bytes per position (a 1M context about 3.2 GiB). [precision](../precision/deepseek41.md#where-each-stage-rounds)
