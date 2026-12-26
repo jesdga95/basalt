@@ -22,10 +22,7 @@ struct DecMoe {
     basalt::kernels::DmPlan* plan = nullptr;
     unsigned int* ctr = nullptr;
     unsigned long long* slot_off = nullptr;  ///< CUDA0's per-slot offsets (null: slot * blob)
-    int vram = -1;   // the VRAM share's kernels (dec_moe_vram's kind; -1 grouped)
-    void* vscr = nullptr;                    ///< its gate/up rows
     void* xq_pub = nullptr;   // the side stream's q8_1 rows for the ring
-    unsigned int* vsync = nullptr;           ///< its counters
     unsigned long long* wstat = nullptr;   // the per-layer wait counters (device), with --wait-stats
     unsigned long long* ptab0 = nullptr;   // [n_layers * n_expert] CUDA0 blob address or 0
     unsigned int* pub = nullptr;           // [rings][4] the FFN read's counts for the ring's block (HcFusedArgs::pub_ctr)

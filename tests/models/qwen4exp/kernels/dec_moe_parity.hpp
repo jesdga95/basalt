@@ -222,8 +222,6 @@ struct LayerCase {
     float*& d_parts;
     float*& d_hit;
     unsigned int*& d_ctr;
-    void*& d_vscr;
-    unsigned int*& d_vsync;
     K::DmRing*& h_rings;
     float*& h_x;
     uint8_t*& h_xq;
