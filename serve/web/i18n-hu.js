@@ -552,6 +552,7 @@ window.BASALT_LOCALES.hu = {
   "models.contextM": "{n}M",
   "models.delete": "Törlés",
   "models.deleteAsk": "Törli ezt a csomagot a lemezről?",
+  "models.deleteAskConfig": "Törli ezt a csomagot a lemezről és eltávolítja a konfigurációból?",
   "models.fType": "Típus",
   "models.fContext": "Kontextus",
   "models.fDrafter": "Drafter",

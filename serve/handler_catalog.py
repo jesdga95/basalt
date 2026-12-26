@@ -205,19 +205,61 @@ def catalog_routes(router, shared):
                   f"{done['backup']} (used at the next start)", flush=True)
             self._json(200, self._catalog_body())
 
-        def _catalog_delete(self, req) -> None:
-            """POST /api/model-catalog/delete {"file": NAME}: delete a pack on disk. A pack the config names is refused,
-            because the next start would not find it: its config entry goes first."""
+        def _unname_pack(self, path, entries, base):
+            """Take the --config file's entries that name the pack out through the config editor, as its file goes: None
+            when none names it any more, else (status, message) of the refusal."""
             from serve import model_catalog
+            from serve.config_edit import Conflict
+            editor = getattr(shared, "config_editor", None)
+            while True:
+                hits = model_catalog.naming_entries(self._named_entries(entries), base, path)
+                if not hits:
+                    return None
+                if editor is None:
+                    return 409, "this server's settings are not known"
+                if router.registering:
+                    return 503, "the server is still starting: try again in a moment"
+                target = f"models[{hits[0]}]"
+                try:
+                    proposal = editor.propose(target, None, True, remove=True)
+                except ValueError as e:
+                    return 400, str(e)
+                if "revision" not in proposal:
+                    return 409, "the config file can't be written here: it is read-only"
+                try:
+                    editor.save(target, None, proposal["revision"], remove=True)
+                except Conflict as e:
+                    return 409, str(e)
+                except OSError as e:
+                    return 500, f"the config file can't be written: {e.strerror or e}"
+
+        def _catalog_delete(self, req) -> None:
+            """POST /api/model-catalog/delete {"file": NAME}: delete a pack on disk, and the --config file's entries that
+            name it (through the config editor, so its comments stay and the start's own checks run). A pack the server
+            serves now is refused: it is unloaded first."""
+            from serve import model_catalog
+            from serve.config import read_config
             name = self._pack_param(req)
             entries = getattr(shared, "config_entries", None) or []
             base = getattr(shared, "config_dir", "") or None
             path = model_catalog.pack_path(entries, base, getattr(shared, "model_dir", None), name)
             if path is None:
                 return self._json(404, {"error": {"message": f"no pack {name} is in the folders this page scans"}})
-            if model_catalog.names_pack(self._named_entries(entries), base, path):
-                return self._json(409, {"error": {"message": f"the config names {name}: remove its entry from the "
-                                                             "config first"}})
+            out = self._catalog_body()
+            row = next((p for m in out["models"] for p in m.get("packs") or [] if p.get("file") == name), None) or \
+                next((p for p in out.get("local") or [] if p.get("file") == name), None)
+            if row and row.get("serve") and (row["serve"]["loaded"] or row["serve"]["loading"]):
+                return self._json(409, {"error": {"message": f"{row.get('alias') or name} is loaded: unload it first"}})
+            refused = self._unname_pack(path, entries, base)
+            if refused:
+                status, message = refused
+                return self._json(status, {"error": {"message": message}})
+            editor = getattr(shared, "config_editor", None)
+            if editor is not None and editor.path:
+                try:
+                    shared.config_entries = copy.deepcopy(read_config(editor.path)["models"])
+                except (OSError, ValueError):
+                    pass
             try:
                 path.unlink()
             except OSError as e:

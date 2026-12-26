@@ -243,14 +243,7 @@ class Api(unittest.TestCase):
         keep, pack = Path(self.tmp.name) / "Keep-Me.basalt", Path(self.tmp.name) / "Added-Pack.basalt"
         keep.write_bytes(b"k" * 10)
         pack.write_bytes(b"x" * 10)
-        config = Path(self.tmp.name) / "basalt_config.json"
-        config.write_text(json.dumps({"version": 2, "models": [{"model": str(keep), "alias": "keep"}]}) + "\n",
-                          encoding="utf-8")
-        old = (getattr(shared, "config_editor", None), getattr(shared, "config_entries", None),
-               getattr(shared, "config_dir", None))
-        shared.config_editor = ConfigEditor(str(config), ["--mock-engine", "--config", str(config)], None, lambda: [])
-        shared.config_entries = [{"model": str(keep), "alias": "keep"}]
-        shared.config_dir = self.tmp.name
+        config, shared, old = self._with_config([{"model": str(keep), "alias": "keep"}])
         try:
             status, body = self._post("/api/model-catalog/config", {"file": pack.name})
             self.assertEqual(status, 200, body)
@@ -268,11 +261,7 @@ class Api(unittest.TestCase):
             self.assertEqual(status, 400, body)
             self.assertIn("a pack's file name", body["error"]["message"])
         finally:
-            for name, value in zip(("config_editor", "config_entries", "config_dir"), old):
-                if value is None:
-                    shared.__dict__.pop(name, None)
-                else:
-                    setattr(shared, name, value)
+            self._restore_config(shared, old)
 
     def test_the_config_route_refuses_a_server_whose_settings_are_not_known(self):
         status, body = self._post("/api/model-catalog/config", {"file": "Added-Pack.basalt"})
@@ -296,19 +285,76 @@ class Api(unittest.TestCase):
             else:
                 shared.model_dir = old_dir
 
-    def test_the_delete_route_refuses_a_pack_the_config_names(self):
+    def _with_config(self, models, entries=None):
+        """A config file holding `models`, and the settings a server started from it has; returns (config path, shared,
+        the old settings for _restore_config)."""
+        from serve.config_edit import ConfigEditor
         shared = self.httpd.router.shared
-        pack = Path(self.tmp.name) / "Named-Delete.basalt"
+        config = Path(self.tmp.name) / f"config-{len(list(Path(self.tmp.name).glob('config-*.json')))}.json"
+        config.write_text(json.dumps({"version": 2, "models": models}) + "\n", encoding="utf-8")
+        old = (getattr(shared, "config_editor", None), getattr(shared, "config_entries", None),
+               getattr(shared, "config_dir", None))
+        shared.config_editor = ConfigEditor(str(config), ["--mock-engine", "--config", str(config)], None, lambda: [])
+        shared.config_entries = entries if entries is not None else models
+        shared.config_dir = self.tmp.name
+        return config, shared, old
+
+    def _restore_config(self, shared, old):
+        for name, value in zip(("config_editor", "config_entries", "config_dir"), old):
+            if value is None:
+                shared.__dict__.pop(name, None)
+            else:
+                setattr(shared, name, value)
+
+    def test_the_delete_route_removes_the_config_entries_of_a_configured_pack(self):
+        keep, pack = Path(self.tmp.name) / "Keep-Delete.basalt", Path(self.tmp.name) / "Named-Delete.basalt"
+        keep.write_bytes(b"k" * 10)
         pack.write_bytes(b"x" * 10)
-        old = (shared.config_entries, shared.config_dir)
-        shared.config_entries = [{"alias": "Named-Delete", "model": str(pack)}]
+        config, shared, old = self._with_config([{"model": str(keep), "alias": "keep"},
+                                                 {"model": str(pack), "alias": "named-delete"}])
+        try:
+            status, body = self._post("/api/model-catalog/delete", {"file": pack.name})
+            self.assertEqual(status, 200, body)
+            self.assertFalse(pack.exists())
+            saved = json.loads(config.read_text(encoding="utf-8"))["models"]
+            self.assertEqual(saved, [{"model": str(keep), "alias": "keep"}])
+            self.assertEqual(shared.config_entries, saved, "the page sees the entry leave at once")
+            self.assertNotIn(pack.name, [p["file"] for p in body["local"]])
+            self.assertIn(keep.name, [p["file"] for p in body["local"]])
+        finally:
+            self._restore_config(shared, old)
+
+    def test_the_delete_route_refuses_the_only_model_of_the_config(self):
+        pack = Path(self.tmp.name) / "Only-Delete.basalt"
+        pack.write_bytes(b"x" * 10)
+        config, shared, old = self._with_config([{"model": str(pack), "alias": "only"}])
+        try:
+            before = config.read_text(encoding="utf-8")
+            status, body = self._post("/api/model-catalog/delete", {"file": pack.name})
+            self.assertEqual(status, 400, body)
+            self.assertIn("only model", body["error"]["message"])
+            self.assertTrue(pack.exists())
+            self.assertEqual(config.read_text(encoding="utf-8"), before)
+        finally:
+            self._restore_config(shared, old)
+
+    def test_the_delete_route_refuses_a_pack_the_server_serves_now(self):
+        router = self.httpd.router
+        front, shared = router.front, router.shared
+        pack = Path(self.tmp.name) / "Loaded-Delete.basalt"
+        pack.write_bytes(b"x" * 10)
+        old_model = front.model
+        front.model = "loaded-delete"
+        old = (getattr(shared, "config_entries", None), getattr(shared, "config_dir", None))
+        shared.config_entries = [{"alias": "loaded-delete", "model": str(pack)}]
         shared.config_dir = self.tmp.name
         try:
             status, body = self._post("/api/model-catalog/delete", {"file": pack.name})
             self.assertEqual(status, 409, body)
+            self.assertIn("is loaded: unload it first", body["error"]["message"])
             self.assertTrue(pack.exists())
-            self.assertIn("the config names", body["error"]["message"])
         finally:
+            front.model = old_model
             shared.config_entries, shared.config_dir = old
         status, body = self._post("/api/model-catalog/delete", {"file": "No-Such-Pack.basalt"})
         self.assertEqual(status, 404, body)

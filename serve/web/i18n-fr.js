@@ -552,6 +552,7 @@ window.BASALT_LOCALES.fr = {
   "models.contextM": "{n}M",
   "models.delete": "Supprimer",
   "models.deleteAsk": "Supprimer ce paquet du disque ?",
+  "models.deleteAskConfig": "Supprimer ce paquet du disque et le retirer de la configuration ?",
   "models.fType": "Type",
   "models.fContext": "Contexte",
   "models.fDrafter": "Drafter",

@@ -155,6 +155,7 @@ window.BASALT_LOCALES.zh = {
   "models.contextM": "{n}M",
   "models.delete": "删除",
   "models.deleteAsk": "从磁盘删除这个 pack？",
+  "models.deleteAskConfig": "从磁盘删除这个 pack，并从配置里移除它？",
   "models.fType": "类型",
   "models.fContext": "上下文",
   "models.fDrafter": "Drafter",

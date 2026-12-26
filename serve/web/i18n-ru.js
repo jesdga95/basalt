@@ -155,6 +155,7 @@ window.BASALT_LOCALES.ru = {
   "models.contextM": "{n}M",
   "models.delete": "Удалить",
   "models.deleteAsk": "Удалить этот пакет с диска?",
+  "models.deleteAskConfig": "Удалить этот пакет с диска и убрать его из конфигурации?",
   "models.fType": "Тип",
   "models.fContext": "Контекст",
   "models.fDrafter": "Drafter",
