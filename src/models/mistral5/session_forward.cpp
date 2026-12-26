@@ -172,7 +172,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const int stride = rows > kRows ? kSoloRows : kRows;
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
-    if (w.prompt_rows(rows)) {
+    if (w.prompt_rows(rows) && !prompt_->tiled()) {
         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
     } else {
         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
@@ -203,6 +203,13 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
     const bool chunk = w.prompt_rows(rows);
+    if (chunk && prompt_->tiled()) {
+        // The sparse indexer is idle in a DeltaProduct block. Its prompt buffer
+        // has at least one float per gate output, enough for the Q8_1 rows.
+        gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, nullptr, w.qf, GdpCodes::Q8_1, stream_);
+        prompt_->tiled_projection(b.gdp.out, w.qf, rows, w.upd, stream_);
+        return;
+    }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, touched(w, At::Out) ? w.go : nullptr,
                   chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
     mx8(w, b.gdp.out, nullptr, rows, w.upd);
@@ -595,6 +602,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         } else if (touched(w, At::Up) || touched(w, At::Down)) {
             step({b.ffn.read, b.ffn_norm, w.xf}, {}, 1);
             adapted_mlp(w, up, down, rows);
+        } else if (prompt_->tiled()) {
+            step({b.ffn.read, b.ffn_norm, w.xf, nullptr}, {}, 1);
+            prompt_->tiled_mlp(up, down, w.xf, rows, w.upd, stream_);
         } else {
             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
             prompt_->mlp(up, down, rows, w.upd, stream_);
@@ -637,14 +647,18 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             moe_finish(w, b.moe, rows, true, w.routed, &warm);
         };
         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
-        if (!fork && b.b.kind == Kind::Gdp) {
+        if (!fork && !prompt_->tiled() && b.b.kind == Kind::Gdp) {
             // Both projections read after the routed branch has used the prompt's own input planes.
             // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
             attn.out = nullptr;
             attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
             attn.out_mx = attn.out_bf16 + (size_t) rows * E;
         }
-        if (b.moe.layer >= 0) {
+        if (b.moe.layer >= 0 && only_block >= 0 && prompt_->tiled_pass()) {
+            // The routing prepass filled all chunks. Combine before the mixer reuses the rows.
+            moe_finish(w, b.moe, rows, true, w.routed);
+            step(attn, {}, 1);
+        } else if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();

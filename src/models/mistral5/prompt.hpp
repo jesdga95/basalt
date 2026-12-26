@@ -107,6 +107,8 @@ public:
     int tail_stream_rows() const { return tail_streams_ ? tail_rows_ : 0; }
     /// The work's streams and rows to chunk `s` of the pass.
     void use(int s);
+    bool tiled() const { return tile_ != 0; }
+    bool tiled_pass() const { return tile_ && pass_cap() > 1; }
     /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
@@ -123,9 +125,13 @@ public:
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// Prepare the staging buffers for a pass.
     void start(cudaStream_t st);
-    /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores. Null x uses input_planes(); `planes`: where x is
-    /// rounded to, in place of the path's own choice.
+    /// y [rows][m.rows] = x [rows][m.K] . m^T on FP8 tensor cores or with tiled Q8_1 rows. On the FP8 path,
+    /// planes overrides the scratch for rounding x and null x selects precomputed planes.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes = nullptr);
+    /// A tiled gate writes Q8_1 rows straight into the unused indexer buffer.
+    void tiled_projection(const Mx8& m, const void* q, int rows, float* y, cudaStream_t st);
+    /// Tiled MLPs quantize the normed rows in batches, reusing the product scratch.
+    void tiled_mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);
     /// A GDP read leaves both products' inputs in xa, each rounded from the same normed value.
     void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st);
     /// A preceding kernel can write the next product's MXFP8 activation planes directly.
@@ -174,13 +180,15 @@ private:
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     void free_all();
+    static constexpr uint64_t kMargin = 256ull << 20;   // the products' launch scratch
     uint64_t work_bytes(int R) const;
+    size_t input_capacity() const;
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
-    int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
+    int32_t* io_h_ = nullptr;           // pinned IO and routing maps for tiled chunks
     PromptBuffers bufs_;
     int banks_ = 2;
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
@@ -195,11 +203,29 @@ private:
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;
-    // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
+    // The experts: [n_moe][n_expert] up and down addresses. Only two-bank staging can use tiles.
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
+    // When two full layers cannot fit, alternate pairs of bounded RAM tiles.
+    static constexpr int kTypeMxfp4 = 39;
+    // Pinned routing boundaries and bank descriptors per chunk.
+    static size_t tile_map_stride(int ne) { return (size_t) 4 * (ne + 1) + 2048; }
+    int tile_ = 0;
+    struct Group {
+        float *rw = nullptr, *out = nullptr;
+        void* latent = nullptr;
+        ExpertBufs products;
+    };
+    std::vector<Group> groups_;
+    int current_ = 0;
+    uint64_t extra_pass_bytes_ = 0;
+    bool can_tile(int most, uint64_t available) const;
+    bool plan_tiles(int rows, int most, uint64_t available, int& pass, std::string& err);
+    void take_tile_group(bool& ok);
+    void tiled_mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    void tiled_products(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
     cudaStream_t kv_copy_ = nullptr;
     cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
     uint8_t* kv_stage_ = nullptr;
@@ -230,7 +256,7 @@ private:
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
-    static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
+    static constexpr int kPassChunks = 3;   // full chunks per pass; smaller tiles subdivide that budget
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
     float* tail_streams_ = nullptr;     // the short last chunk's streams [tail_rows_][kStreams][E] and its rows [2][rows_]

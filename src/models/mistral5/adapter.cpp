@@ -76,8 +76,13 @@ public:
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     bool kv_resident_host() const override { return true; }
-    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+    // The prompt staging policy, the MTP head's tokens and the tensor pair's link.
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::tiled_prefill) {
+            tiled_prefill_enabled() = true;
+            o.lossy.push_back({"--tiled-prefill", "--tiled-prefill uses chunk arithmetic in place of decode windows on tight cards"});
+            return true;
+        }
         if (row.id == model::Flag::draft_vocab) {
             draft_vocab_file() = value.text;
             return true;

@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 4f73a393a740663c98d7ad04bef138e0325c7fd51ab9c62009e59de5cf36f476
+// table sha256 53aba0d7d211f717fc97360c365c297e6e4ea6c0b89f4129682148b047d5d3fa
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -142,6 +142,7 @@ BASALT_FLAG(stop_eos, "--stop-eos", Switch, true, false, 0x0, 0x0, 0, "", "", "b
 BASALT_FLAG(suffix_draft, "--suffix-draft", Int, false, false, 0xff, 0x5f, 0, "", "", "basalt")
 BASALT_FLAG(tail_role_token, "--tail-role-token", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(temperature, "--temperature", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(tiled_prefill, "--tiled-prefill", Switch, false, false, 0x200, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(tokens, "--tokens", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(tokens_file, "--tokens-file", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(top_k, "--top-k", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
