@@ -44,7 +44,7 @@ __device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh
     constexpr int kGu = 2 * 512 / DmTileGu::ROWS, kDn = 2048 / DmTileDn::ROWS;
     for (int it = b; it < nt * kGu; it += nb) {
         const int tile = it / kGu, rb = it - tile * kGu;
-        xt::gate_up_item<xt::kNvfp4, 2048, DmTileGu, false>(P, L, xh, h, tsmem, tile, rb);
+        xt::gate_up_item<xt::kNvfp4, 2048, DmTileGu>(P, L, xh, h, tsmem, tile, rb, false);
         __threadfence();
         __syncthreads();   // the item's rows are out, and its shared memory is free
         if (tid == 0) atomicAdd(done + tile, 1u);
@@ -66,7 +66,7 @@ __device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh
             if (sm.stop) return;
             waited = tile;
         }
-        xt::down_item<xt::kNvfp4, 512, DmTileDn, DmTileNoFinish, false>(P, L, h, out, none, false, tsmem, tile, rb);
+        xt::down_item<xt::kNvfp4, 512, DmTileDn, DmTileNoFinish>(P, L, h, out, none, false, tsmem, tile, rb, false);
         __syncthreads();
     }
 }

@@ -183,7 +183,7 @@ void gate_up_one(const ExpertCall& e, cudaStream_t s) {
     const int tiles = xt::max_tiles(e.pairs, e.n_expert, C::TT);
     const dim3 grid((unsigned) (tiles * (2 * kFf / C::ROWS)));
     bk::launch_pdl(kern, grid, dim3(C::NT), (size_t) C::SMEM, s, plan_of(e), e.L, static_cast<const uint16_t*>(e.x),
-                   static_cast<uint16_t*>(e.h));
+                   static_cast<uint16_t*>(e.h), true);
 }
 
 template<int TY, class C>
@@ -193,7 +193,7 @@ void down_one(const ExpertCall& e, const Finish& f, bool fin, cudaStream_t s) {
     const int tiles = xt::max_tiles(e.pairs, e.n_expert, C::TT);
     const dim3 grid((unsigned) (tiles * (kWidth / C::ROWS)));
     bk::launch_pdl(kern, grid, dim3(C::NT), (size_t) C::SMEM, s, plan_of(e), e.L, static_cast<const uint16_t*>(e.h),
-                   const_cast<float*>(f.a.rows), f, fin);
+                   const_cast<float*>(f.a.rows), f, fin, true);
 }
 
 void check_call(const ExpertCall& e, const char* what) {
