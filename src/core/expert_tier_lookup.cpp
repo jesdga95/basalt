@@ -585,7 +585,7 @@ bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, co
     return await_reads(err);
 }
 
-int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes) const {
+int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes, uint64_t recent_span) const {
     int32_t slot = -1;
     best = ~0ull;
     uint16_t best_looks = 0;
@@ -603,7 +603,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             const uint64_t st = empty ? 0 : stamp_[base + o];
             if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
                 if (!empty && st == tick_) continue;
-                const uint16_t lk = empty ? 0 : looks_[base + o];
+                const uint16_t lk = empty ? 0 : core::policy::look_score(looks_[base + o], st, tick_, recent_span);
                 bool take = false;
                 if (slot < 0) take = true;
                 else if (empty != best_empty) take = empty;
@@ -642,14 +642,15 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     return slot;
 }
 
-int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole, bool later) {
+int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole,
+                          bool later, uint64_t recent_span) {
     if (claims_ >= claim_cap_ || free_events_.empty()) {
         ++dropped_;
         return -1;
     }
     uint64_t best = ~0ull;
     const uint64_t bytes = blob_bytes_at(layer, e);
-    const int32_t slot = oldest_slot(layer, homes_too, best, bytes);
+    const int32_t slot = oldest_slot(layer, homes_too, best, bytes, recent_span);
     if (slot < 0 || best == tick_) return -1;   // every fitting slot is in use by this very lookup
     const bool home = homes_.main > 0 && slot < base_slots();
     const int32_t o = owner_[(size_t) slot];
@@ -936,7 +937,12 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             ++far_started;
         } else {
             int32_t slot = -1;
-            if (admit) slot = claim(layer, lk.experts[i], lk.host[i], fetch_stream_, false, /*whole=*/true);
+            if (admit) {
+                // With one card and read-ahead these copies are also the way new experts enter the cache.
+                // Give a burst of hits in the last eight windows a short lead over stale counts.
+                const uint64_t recent_span = warm && !pc ? 8ull * n_layers_ : 0;
+                slot = claim(layer, lk.experts[i], lk.host[i], fetch_stream_, false, /*whole=*/true, /*later=*/false, recent_span);
+            }
             if (slot >= 0) {
                 lk.dev[i] = slot_ptr(slot);
                 lk.host[i] = nullptr;

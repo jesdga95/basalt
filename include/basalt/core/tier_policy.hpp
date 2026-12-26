@@ -40,6 +40,11 @@ inline void count_look(uint16_t& looks) {
     if (looks < kLookCap) ++looks;
 }
 
+/// A recent hit is worth two extra lookups for replacement only. Zero is an untouched slot.
+inline uint16_t look_score(uint16_t looks, uint64_t stamp, uint64_t now, uint64_t recent_span) {
+    return stamp && recent_span && now - stamp <= recent_span ? (uint16_t) (looks + 2) : looks;
+}
+
 /// With victims picked by use: whether a slot whose expert has `looks_a` lookups and was last used at `stamp_a` gives way
 /// before one with `looks_b` and `stamp_b`. Fewer lookups first; the one used longest ago among equals.
 inline bool yields_before(uint16_t looks_a, uint64_t stamp_a, uint16_t looks_b, uint64_t stamp_b) {

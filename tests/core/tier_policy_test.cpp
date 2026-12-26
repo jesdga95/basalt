@@ -348,6 +348,11 @@ int main() {
         uint16_t looks = 0;
         for (int i = 0; i < 3 * kLookCap; ++i) count_look(looks);
         CHECK(looks == kLookCap);
+        CHECK(look_score(0, 0, 5, 8) == 0);
+        CHECK(look_score(4, 9, 10, 0) == 4);
+        CHECK(look_score(4, 1, 10, 8) == 4);
+        CHECK(look_score(4, 2, 10, 8) == 6);
+        CHECK(look_score(kLookCap, 9, 10, 8) == kLookCap + 2);
         int halvings = 0;
         for (uint64_t t = 0; t < 10 * 256; t += 3) halvings += crosses(t, 3, 256);
         CHECK(halvings == 10);
