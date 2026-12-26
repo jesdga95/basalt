@@ -368,7 +368,7 @@ struct CnXq {
 };
 template <int T, int QM = 0>
 __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* part, float* cns, bool ss, CnXq xq = {}) {
-    constexpr int NV = CN_W / 4 / THREADS + 1;   // float4 per thread and token: tid, then THREADS + tid when in range
+    constexpr int NV = (CN_W / 4 + THREADS - 1) / THREADS;   // float4 per thread and token: tid, then THREADS + tid where the half-stream has more
     const int c = hs >> 1, lane = tid & 31, warp = tid >> 5;
     float4 r[T][NV], bb[T][NV], g[NV];
     float ip[T];   // every token's gate input first: no load waits inside the token loop
@@ -463,20 +463,20 @@ __device__ void cn_dot(const CnRows& w, int tid, const char* smem, uint64_t* bar
 #pragma unroll
     for (int q = 0; q < CN_W / 256; ++q) {
         const int j = lane + 32 * q;
-        float4 x0[T], x1[T];
-#pragma unroll
-        for (int k = 0; k < T; ++k) {
-            x0[k] = X[k * (CN_W / 4) + j];
-            x1[k] = X[k * (CN_W / 4) + CN_W / 8 + j];
-        }
+        float4 w0[4], w1[4];
+        float sc[4];
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            const int row = 4 * warp + r;
-            const uint2 wq = *reinterpret_cast<const uint2*>(smem + row * CN_W + j * 8);
-            const float4 w0 = i8x4_f(wq.x), w1 = i8x4_f(wq.y);
-            const float sc = h2f(reinterpret_cast<const uint16_t*>(smem + soff + r * CN_SB)[j >> 2]);
+            const uint2 wq = *reinterpret_cast<const uint2*>(smem + (4 * warp + r) * CN_W + j * 8);
+            w0[r] = i8x4_f(wq.x);
+            w1[r] = i8x4_f(wq.y);
+            sc[r] = h2f(reinterpret_cast<const uint16_t*>(smem + soff + r * CN_SB)[j >> 2]);
+        }
 #pragma unroll
-            for (int k = 0; k < T; ++k) acc[r * T + k] = fmaf(sc, dot8ff(w0, w1, x0[k], x1[k]), acc[r * T + k]);
+        for (int k = 0; k < T; ++k) {   // a token at a time: x of all T tokens live at once spills registers
+            const float4 x0 = X[k * (CN_W / 4) + j], x1 = X[k * (CN_W / 4) + CN_W / 8 + j];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) acc[r * T + k] = fmaf(sc[r], dot8ff(w0[r], w1[r], x0, x1), acc[r * T + k]);
         }
     }
     constexpr int ROUNDS = (4 * T + 15) / 16;
