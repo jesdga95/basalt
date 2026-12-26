@@ -556,8 +556,10 @@ bool Session::moe_finish_overlap_ok(const BlockWeights& b, const Work& w, int ro
         !w.xf || !w.ffh)
         return false;
     if (!b.gdp.in.w || !b.gdp.out.w || !b.gdp.ab.w || !b.gdp.conv || !b.gdp.a_log || !b.gdp.dt_bias || !b.gdp.norm ||
-        !b.moe.lat_up.w || !b.moe.lat_norm || b.gdp.in.rows <= 0 || b.gdp.in.K <= 0 || b.gdp.out.rows <= 0 ||
-        b.gdp.out.K <= 0 || b.moe.sh_down.K <= 0)
+        !b.moe.lat_up.w || !b.moe.lat_norm || !b.moe.sh_up.w || !b.moe.sh_down.w || b.gdp.in.rows <= 0 ||
+        b.gdp.in.K <= 0 || b.gdp.out.rows <= 0 || b.gdp.out.K <= 0 || b.gdp.ab.rows <= 0 || b.gdp.ab.K <= 0 ||
+        b.moe.lat_up.rows <= 0 || b.moe.lat_up.K <= 0 || b.moe.sh_up.rows <= 0 || b.moe.sh_up.K <= 0 ||
+        b.moe.sh_down.rows <= 0 || b.moe.sh_down.K <= 0)
         return false;
     const bool adapted_scratch = g_.adapter_rank > 0;
     if (adapted_scratch && (!w.ad_z || !w.ad_zr)) return false;
@@ -566,7 +568,7 @@ bool Session::moe_finish_overlap_ok(const BlockWeights& b, const Work& w, int ro
     struct Range { const void* p; size_t bytes; };
     // Fixed-size stack arrays: this gate runs on every GDP+MoE block of every
     // non-captured decode step, so no heap allocation here. `finish` holds at
-    // most 5 entries and `other` at most 18.
+    // most 5 entries and `other` at most 20.
     Range finish[5];
     size_t finish_n = 0;
     finish[finish_n++] = {w.ex_rows, (size_t) rows * (size_t) k * (size_t) LT * 4};
@@ -575,7 +577,7 @@ bool Session::moe_finish_overlap_ok(const BlockWeights& b, const Work& w, int ro
     finish[finish_n++] = {w.routed, (size_t) rows * (size_t) E * 4};
     if (adapted_scratch)
         finish[finish_n++] = {w.ad_zr, bk::adapter::scratch_floats(1, w.R, g_.adapter_rank) * 4};
-    Range other[18];
+    Range other[20];
     size_t other_n = 0;
     other[other_n++] = {w.xa, (size_t) rows * (size_t) E * 4};
     other[other_n++] = {w.xq, (size_t) rows * (size_t) (max_k / 32) * 36};
@@ -596,8 +598,11 @@ bool Session::moe_finish_overlap_ok(const BlockWeights& b, const Work& w, int ro
     other[other_n++] = {b.gdp.a_log, (size_t) g_.gdp.heads * 4};
     other[other_n++] = {b.gdp.dt_bias, (size_t) g_.gdp.heads * 4};
     other[other_n++] = {b.gdp.norm, (size_t) g_.gdp.out_cols() * 4};
+    // moe_finish's own weights, and the shared-MLP weights it runs beside.
     other[other_n++] = {b.moe.lat_up.w, (size_t) b.moe.lat_up.rows * (size_t) b.moe.lat_up.K * 2};
     other[other_n++] = {b.moe.lat_norm, (size_t) LT * 4};
+    other[other_n++] = {b.moe.sh_up.w, (size_t) b.moe.sh_up.rows * (size_t) (b.moe.sh_up.K / 128) * 132};
+    other[other_n++] = {b.moe.sh_down.w, (size_t) b.moe.sh_down.rows * (size_t) (b.moe.sh_down.K / 128) * 132};
     for (size_t i = 0; i < finish_n; ++i)
         for (size_t j = 0; j < other_n; ++j)
             if (ranges_overlap(finish[i].p, finish[i].bytes, other[j].p, other[j].bytes)) return false;
@@ -936,7 +941,6 @@ bool Session::ensure_exact_logits(std::string& err) {
         head_exact_ = ok;
         return ok;
     }
-    if (head_exact_ || head_rows_ <= 0) return true;
     if (win_rows_ < head_rows_) {
         err = "the window's states are gone";
         return false;

@@ -1040,18 +1040,40 @@ bool Mistral5Model::init_split_vhead(std::string& err) {
     const core::OnDevice on(card_device(0));
     if (vproxy_.empty()) vproxy_.assign(1, nullptr);
     if (vproxy_[0] != nullptr || vhead_scr_ != nullptr) return true;   // already packed
+    const auto release = [&](void* p) {
+        if (!p) return;
+        for (auto it = dev_.begin(); it != dev_.end(); ++it) {
+            if (it->ptr == p) {
+                const core::OnDevice on(it->device);
+                cudaFree(p);
+                dev_.erase(it);
+                return;
+            }
+        }
+    };
     vproxy_[0] = static_cast<uint8_t*>(device_buf(basalt::kernels::mx_vproxy_bytes(E, V)));
     vhead_scr_ = vproxy_[0] ? device_buf(plan.vhead_scratch) : nullptr;
     if (!vproxy_[0] || !vhead_scr_) {
         basalt::log::warn("basalt mistral5", "split verify head skipped (insufficient VRAM)");
+        release(vproxy_[0]);
+        release(vhead_scr_);
         vproxy_[0] = nullptr;
         vhead_scr_ = nullptr;
         return true;   // degrade: every window runs the exact head
     }
-    const bool zeroed = cudaMemset(vhead_scr_, 0, plan.vhead_scratch) == cudaSuccess;
-    basalt::kernels::mx_vproxy_pack(head_.w, E, head_.rows, vproxy_[0], nullptr);
-    if (cudaDeviceSynchronize() != cudaSuccess || !zeroed) {
+    if (cudaMemset(vhead_scr_, 0, plan.vhead_scratch) != cudaSuccess) {
         err = "the split verify head's copy failed";
+        release(vproxy_[0]);
+        release(vhead_scr_);
+        vproxy_[0] = nullptr;
+        vhead_scr_ = nullptr;
+        return false;
+    }
+    basalt::kernels::mx_vproxy_pack(head_.w, E, head_.rows, vproxy_[0], nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = "the split verify head's copy failed";
+        release(vproxy_[0]);
+        release(vhead_scr_);
         vproxy_[0] = nullptr;
         vhead_scr_ = nullptr;
         return false;

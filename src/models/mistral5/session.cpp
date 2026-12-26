@@ -569,8 +569,8 @@ bool Mistral5Model::shared_init(std::string& err) {
         in.fixed_tier = flags().diag_tier_frozen;
         in.shared_pool = true;    // model_tier.cpp joins every split tier to split_pool_
         in.shared_cluster = true; // profile_layers makes each split tier an ExpertTier split stage
-        // Task 11 has not made split tiers eligible for MXFP4 sector packing; keep both hard gates and
-        // the runtime capability false rather than advertising a fast path the tier rejects.
+        // Split tiers share a pool and cluster, so sector packing stays disabled
+        // rather than advertising a fast path the tier rejects.
         in.sector_capable = false;
         for (int c = 0; c < cards(); ++c) {
             core::ExpertTier* t = tier(c);

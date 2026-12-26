@@ -131,10 +131,6 @@ void destroy_hop(SplitHop& h, int src_dev, int dst_dev) {
                 (void) cudaEventDestroy(h.ready[i]);
                 h.ready[i] = nullptr;
             }
-            if (h.src_dev[i]) {
-                (void) cudaFree(h.src_dev[i]);
-                h.src_dev[i] = nullptr;
-            }
             if (h.pinned[i]) {
                 (void) cudaFreeHost(h.pinned[i]);
                 h.pinned[i] = nullptr;
@@ -171,7 +167,6 @@ bool init_hop(SplitHop& h, int src_dev, int dst_dev, uint64_t bytes, SplitHopTra
         const core::OnDevice on(src_dev);
         for (int i = 0; i < 2 && ok; ++i) {
             if (cudaEventCreateWithFlags(&h.ready[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
-            if (ok && cudaMalloc(&h.src_dev[i], (size_t) bytes) != cudaSuccess) ok = false;
             if (ok && transport == SplitHopTransport::kAsyncMapped) {
                 if (cudaHostAlloc((void**) &h.pinned[i], (size_t) bytes, cudaHostAllocPortable) != cudaSuccess)
                     ok = false;
@@ -182,7 +177,8 @@ bool init_hop(SplitHop& h, int src_dev, int dst_dev, uint64_t bytes, SplitHopTra
         const core::OnDevice on(dst_dev);
         for (int i = 0; i < 2 && ok; ++i) {
             if (cudaEventCreateWithFlags(&h.consumed[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
-            if (ok && cudaMalloc(&h.dst_dev[i], (size_t) bytes) != cudaSuccess) ok = false;
+            if (ok && transport == SplitHopTransport::kPeer &&
+                cudaMalloc(&h.dst_dev[i], (size_t) bytes) != cudaSuccess) ok = false;
         }
     }
     if (!ok) {
@@ -190,6 +186,12 @@ bool init_hop(SplitHop& h, int src_dev, int dst_dev, uint64_t bytes, SplitHopTra
         return false;
     }
     return true;
+}
+
+/// Device bytes a hop allocates on its destination card: two kPeer staging
+/// slots, none for kAsyncMapped (pinned host only) or kLegacyMapped.
+uint64_t hop_dst_device_bytes(SplitHopTransport transport, uint64_t bytes) {
+    return transport == SplitHopTransport::kPeer ? 2 * bytes : 0;
 }
 
 }  // namespace
@@ -390,19 +392,18 @@ bool SplitShared::init_optional_hops(const Mistral5Model& m, std::string& err) {
         const int dst_dev = devs[(size_t) ((c + 1) % n)];
         const SplitHopTransport tr = policy[(size_t) c];
         if (tr != SplitHopTransport::kLegacyMapped && stream_bytes > 0) {
-            const uint64_t need_per_dev = 2 * stream_bytes;
+            const uint64_t dst_extra = hop_dst_device_bytes(tr, stream_bytes);
             const uint64_t src_free = core::card_free_bytes(src_dev);
             const uint64_t dst_free = core::card_free_bytes(dst_dev);
             const uint64_t src_need = split_card_keep_bytes(!cards.empty() && src_dev == cards[0].dev, reserve_mib_) +
-                                      dev_reserved[src_dev] + need_per_dev;
+                                      dev_reserved[src_dev];
             const uint64_t dst_need = split_card_keep_bytes(!cards.empty() && dst_dev == cards[0].dev, reserve_mib_) +
-                                      dev_reserved[dst_dev] + need_per_dev;
+                                      dev_reserved[dst_dev] + dst_extra;
             if (src_free <= src_need || dst_free <= dst_need ||
                 !init_hop(window_hops[(size_t) c], src_dev, dst_dev, stream_bytes, tr)) {
                 window_hops[(size_t) c].transport = SplitHopTransport::kLegacyMapped;
             } else {
-                dev_reserved[src_dev] += need_per_dev;
-                dev_reserved[dst_dev] += need_per_dev;
+                dev_reserved[dst_dev] += dst_extra;
             }
         }
     }
@@ -454,33 +455,6 @@ bool SplitShared::ensure_prompt_hops(int rows, std::string& err) {
     (void) err;
     const int n = (int) cards.size();
     if (same_ || n < 2 || rows <= 0 || n_embd_ <= 0) return true;
-    // Per-hop desired size: the runtime rows capped by the planned prompt_transport budget for that hop.
-    // Rows above a hop's cap stay on the legacy-mapped fallback in send/recv_prompt_hop (bytes > h.bytes),
-    // so a larger chunk never allocates past the plan or into card 0's reserve.
-    std::vector<uint64_t> desired((size_t) n, 0);
-    for (int c = 0; c < n; ++c) {
-        const uint64_t budget = c < (int) prompt_transport_budget_.size() ? prompt_transport_budget_[(size_t) c] : 0;
-        desired[(size_t) c] = split_handoff_streams_bytes(split_prompt_hop_cap_rows(rows, budget, n_embd_), n_embd_);
-    }
-    if ((int) prompt_hops.size() == n && (int) prompt_attempted_bytes_.size() == n) {
-        bool need = false;
-        for (int c = 0; c < n && !need; ++c)
-            need = desired[(size_t) c] > 0 && prompt_hops[(size_t) c].bytes < desired[(size_t) c] &&
-                   prompt_attempted_bytes_[(size_t) c] < desired[(size_t) c];
-        if (!need) return true;
-    }
-    // Drain all card streams before reallocating prompt hop rings.
-    if (!sync()) {
-        err = "the split prompt's stream sync failed before transport reallocation";
-        return false;
-    }
-    for (int c = 0; c < n; ++c) {
-        const int dst = (c + 1) % n;
-        if (c < (int) prompt_hops.size())
-            destroy_hop(prompt_hops[(size_t) c], cards[(size_t) c].dev, cards[(size_t) dst].dev);
-    }
-    prompt_hops.assign((size_t) n, SplitHop{});
-    prompt_attempted_bytes_.assign((size_t) n, 0);
     std::vector<int> devs((size_t) n, 0);
     for (int c = 0; c < n; ++c) devs[(size_t) c] = cards[(size_t) c].dev;
     std::vector<SplitHopTransport> policy = split_hop_policy(
@@ -503,6 +477,45 @@ bool SplitShared::ensure_prompt_hops(int rows, std::string& err) {
             policy[(size_t) c] = want;
         }
     }
+    // Per-hop desired size: kPeer hops hold a full chunk (capped by the planned
+    // prompt_transport budget); kAsyncMapped hops hold only one slice, since
+    // copy_host_async moves the chunk in kSplitAsyncSliceRows slices. Rows
+    // above a peer hop's cap stay on the legacy-mapped fallback in
+    // send/recv_prompt_hop (bytes > h.bytes), so a larger chunk never
+    // allocates past the plan or into card 0's reserve.
+    std::vector<uint64_t> desired((size_t) n, 0);
+    for (int c = 0; c < n; ++c) {
+        const uint64_t budget = c < (int) prompt_transport_budget_.size() ? prompt_transport_budget_[(size_t) c] : 0;
+        if (budget == 0 || policy[(size_t) c] == SplitHopTransport::kLegacyMapped) continue;
+        if (policy[(size_t) c] == SplitHopTransport::kAsyncMapped) {
+            const uint64_t slice_bytes =
+                split_handoff_streams_bytes(std::min(rows, kSplitAsyncSliceRows), n_embd_);
+            desired[(size_t) c] = slice_bytes <= budget ? slice_bytes : 0;
+        } else {
+            desired[(size_t) c] = split_handoff_streams_bytes(split_prompt_hop_cap_rows(rows, budget, n_embd_), n_embd_);
+        }
+    }
+    if ((int) prompt_hops.size() == n && (int) prompt_attempted_bytes_.size() == n) {
+        bool need = false;
+        for (int c = 0; c < n && !need; ++c)
+            // A different desired size retries even if a larger size was
+            // attempted and fell back: a smaller chunk may fit.
+            need = desired[(size_t) c] > 0 && prompt_hops[(size_t) c].bytes < desired[(size_t) c] &&
+                   prompt_attempted_bytes_[(size_t) c] != desired[(size_t) c];
+        if (!need) return true;
+    }
+    // Drain all card streams before reallocating prompt hop rings.
+    if (!sync()) {
+        err = "the split prompt's stream sync failed before transport reallocation";
+        return false;
+    }
+    for (int c = 0; c < n; ++c) {
+        const int dst = (c + 1) % n;
+        if (c < (int) prompt_hops.size())
+            destroy_hop(prompt_hops[(size_t) c], cards[(size_t) c].dev, cards[(size_t) dst].dev);
+    }
+    prompt_hops.assign((size_t) n, SplitHop{});
+    prompt_attempted_bytes_.assign((size_t) n, 0);
     std::map<int, uint64_t> dev_reserved;
     for (int c = 0; c < n; ++c) {
         prompt_attempted_bytes_[(size_t) c] = desired[(size_t) c];
@@ -511,19 +524,18 @@ bool SplitShared::ensure_prompt_hops(int rows, std::string& err) {
         const SplitHopTransport tr = policy[(size_t) c];
         const uint64_t bytes = desired[(size_t) c];
         if (tr == SplitHopTransport::kLegacyMapped || bytes == 0) continue;
-        const uint64_t need_per_dev = 2 * bytes;
+        const uint64_t dst_extra = hop_dst_device_bytes(tr, bytes);
         const uint64_t src_free = core::card_free_bytes(src_dev);
         const uint64_t dst_free = core::card_free_bytes(dst_dev);
         const uint64_t src_need = split_card_keep_bytes(!cards.empty() && src_dev == cards[0].dev, reserve_mib_) +
-                                 dev_reserved[src_dev] + need_per_dev;
+                                 dev_reserved[src_dev];
         const uint64_t dst_need = split_card_keep_bytes(!cards.empty() && dst_dev == cards[0].dev, reserve_mib_) +
-                                 dev_reserved[dst_dev] + need_per_dev;
+                                 dev_reserved[dst_dev] + dst_extra;
         if (src_free <= src_need || dst_free <= dst_need ||
             !init_hop(prompt_hops[(size_t) c], src_dev, dst_dev, bytes, tr)) {
             prompt_hops[(size_t) c].transport = SplitHopTransport::kLegacyMapped;
         } else {
-            dev_reserved[src_dev] += need_per_dev;
-            dev_reserved[dst_dev] += need_per_dev;
+            dev_reserved[dst_dev] += dst_extra;
         }
     }
     return true;
@@ -772,14 +784,20 @@ bool SplitShared::prompt_hop_uses_async_staging(int src_card, int rows) const {
     if (src_card < 0 || src_card >= (int) prompt_hops.size() || rows <= 0 || n_embd_ <= 0) return false;
     const SplitHop& h = prompt_hops[(size_t) src_card];
     if (h.transport != SplitHopTransport::kAsyncMapped) return false;
-    const uint64_t bytes = split_handoff_streams_bytes(rows, n_embd_);
-    return h.bytes >= bytes && h.bytes > 0;
+    // copy_host_async moves one slice at a time, so one slice's bytes suffice
+    // regardless of the chunk's total rows.
+    const uint64_t slice_bytes = split_handoff_streams_bytes(std::min(rows, kSplitAsyncSliceRows), n_embd_);
+    return h.bytes >= slice_bytes && h.bytes > 0;
 }
 
 bool SplitShared::copy_host_async(SplitHop& hop, float* dst, int dst_dev, const float* src, int src_dev,
                                  cudaStream_t src_stream, int rows, int slice, cudaStream_t dst_stream,
                                  std::string& err) {
-    AsyncHostBounceObserver& observer = async_host_bounce_observer_for_test();
+    // Only tests arm the global observer; production calls record into a
+    // stack dummy so test-only state is not mutated on every hop.
+    AsyncHostBounceObserver& global_observer = async_host_bounce_observer_for_test();
+    AsyncHostBounceObserver local_observer;
+    AsyncHostBounceObserver& observer = global_observer.active ? global_observer : local_observer;
     observer.slices_run = 0;
     ++observer.calls;
     // Every cudaStreamSynchronize in this function goes through this wrapper, so the
@@ -820,7 +838,7 @@ bool SplitShared::copy_host_async(SplitHop& hop, float* dst, int dst_dev, const 
         return fail("the split prompt's async host staging has invalid arguments");
     }
     for (int i = 0; i < 2; ++i) {
-        if (!hop.pinned[i] || !hop.dst_dev[i] || !hop.ready[i] || !hop.consumed[i]) {
+        if (!hop.pinned[i] || !hop.ready[i] || !hop.consumed[i]) {
             return fail("the split prompt's async host staging hop is not allocated");
         }
     }
@@ -859,15 +877,10 @@ bool SplitShared::copy_host_async(SplitHop& hop, float* dst, int dst_dev, const 
             if (const cudaError_t e = cudaStreamWaitEvent(dst_stream, hop.ready[slot], 0); e != cudaSuccess)
                 return fail("the split prompt's async host staging ready wait failed: " +
                             std::string(cudaGetErrorString(e)));
-            if (const cudaError_t e = cudaMemcpyAsync(hop.dst_dev[slot], hop.pinned[slot], bytes,
+            if (const cudaError_t e = cudaMemcpyAsync(dst_slice, hop.pinned[slot], bytes,
                                                       cudaMemcpyHostToDevice, dst_stream);
                 e != cudaSuccess)
                 return fail("the split prompt's async host staging H2D failed: " +
-                            std::string(cudaGetErrorString(e)));
-            if (const cudaError_t e = cudaMemcpyAsync(dst_slice, hop.dst_dev[slot], bytes,
-                                                      cudaMemcpyDeviceToDevice, dst_stream);
-                e != cudaSuccess)
-                return fail("the split prompt's async host staging destination copy failed: " +
                             std::string(cudaGetErrorString(e)));
             if (const cudaError_t e = cudaEventRecord(hop.consumed[slot], dst_stream); e != cudaSuccess)
                 return fail("the split prompt's async host staging consumed event failed: " +

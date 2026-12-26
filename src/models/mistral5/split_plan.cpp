@@ -554,6 +554,7 @@ SplitOptionalPlan split_optional_plan_of(const SplitPlan& required, const Pack& 
                                          const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib,
                                          uint64_t adapter_dense, const SplitOptionalPlanInput* input) {
     (void) kv;
+    (void) ctx;
     (void) adapter_dense;
 
     SplitOptionalPlanInput defaults;
@@ -568,30 +569,6 @@ SplitOptionalPlan split_optional_plan_of(const SplitPlan& required, const Pack& 
     const bool split = n > 1 && !same;
     if (!required.ok() || required.room.size() != (size_t) n || required.cut.need.size() != (size_t) n) return out;
 
-    std::vector<bool> vram_resident((size_t) std::max(n, 0), false);
-    if (in.vram_resident.size() == (size_t) n) {
-        vram_resident = in.vram_resident;
-    } else if (!input) {
-        // Compatibility callers only have the required plan. Recover full VRAM residency from its expert bytes;
-        // unknown or partial placement remains ineligible rather than enabling a pipeline speculatively.
-        vram_resident.assign((size_t) std::max(n, 0), true);
-        for (size_t i = 0; i < g.blocks.size(); ++i) {
-            const int moe = g.blocks[i].moe;
-            if (moe < 0) continue;
-            const int owner = block_owner(required.cut.first, (int) g.blocks.size(), (int) i);
-            const uint64_t full = moe < (int) pack.experts.size()
-                                      ? pack.experts[(size_t) moe].blob_bytes * (uint64_t) g.n_expert
-                                      : 0;
-            const bool full_resident = owner >= 0 && i < required.layer_experts.size() && full > 0 &&
-                                       required.layer_experts[i] >= full;
-            if (owner >= 0 && !full_resident) vram_resident[(size_t) owner] = false;
-        }
-        if (mtp && g.n_moe >= 0 && g.n_moe < (int) pack.experts.size() && n > 0) {
-            const uint64_t full = pack.experts[(size_t) g.n_moe].blob_bytes * (uint64_t) g.n_expert;
-            if (required.fixed_experts.empty() || required.fixed_experts[0] < full) vram_resident[0] = false;
-        }
-    }
-    const bool all_vram = n > 0 && std::all_of(vram_resident.begin(), vram_resident.end(), [](bool v) { return v; });
     const bool sector_resident = n > 0 && in.sector_resident.size() == (size_t) n &&
                                  std::all_of(in.sector_resident.begin(), in.sector_resident.end(), [](bool v) { return v; });
     const bool fixed_tier = in.fixed_tier || flags.diag_tier_ram >= 0 || flags.diag_tier_vram >= 0 ||
@@ -602,26 +579,20 @@ SplitOptionalPlan split_optional_plan_of(const SplitPlan& required, const Pack& 
     std::vector<SplitHopTransport> hops((size_t) std::max(n, 0), SplitHopTransport::kLegacyMapped);
     if (in.hop_transport.size() == hops.size()) hops = in.hop_transport;
     else if (in.p2p) std::fill(hops.begin(), hops.end(), SplitHopTransport::kPeer);
-    const bool transport_hops = n > 0 && std::all_of(hops.begin(), hops.end(), [](SplitHopTransport t) {
-        return t != SplitHopTransport::kLegacyMapped;
-    });
     const int window_rows = in.window_rows > 0 ? in.window_rows : (batch_rows > 0 ? batch_rows : kRows);
-    const bool batch = split && n == 2 && slots > 1 && batch_rows >= 2 * kRows && transport_hops && all_vram;
-    const bool prefill = split && transport_hops && g.n_embd > 0 && out.prompt_rows > 0;
-    out.batch_pipeline = batch;
-    out.prefill_pipeline = prefill;
-    out.prefill_pass_count = prefill ? 3 : 1;
+    // Batch and prefill pipelines are not landed; their budgets stay zero so
+    // landed prompt transport and the single vhead scratch are not shed or
+    // doubled for a non-existent second stage.
+    out.batch_pipeline = false;
+    out.prefill_pipeline = false;
+    out.prefill_pass_count = 1;
     out.sector_packing = sector_geometry && sector_resident && in.sector_capable && !in.shared_pool && !in.shared_cluster &&
                          !fixed_tier;
     out.automatic_copies = split && flags.expert_cache <= 0 && !flags.resident_budget && !flags.diag_tier_frozen &&
                            flags.diag_tier_vram < 0 && flags.diag_tier_ram < 0 && !flags.reproducible;
 
     const uint64_t window_b = (uint64_t) std::max(window_rows, 0) * (uint64_t) kStreams * (uint64_t) g.n_embd * sizeof(float);
-    const uint64_t batch_b = (uint64_t) std::max(batch_rows, 0) * (uint64_t) kStreams * (uint64_t) g.n_embd * sizeof(float);
     const uint64_t prompt_b = (uint64_t) out.prompt_rows * (uint64_t) kStreams * (uint64_t) g.n_embd * sizeof(float);
-    const uint64_t base_prompt = PromptPath::reserve_bytes(g, ctx);
-    const uint64_t multi_prompt = PromptPath::reserve_bytes_for_rows(g, ctx, out.prompt_rows, 3);
-    const uint64_t extra_prefill = multi_prompt > base_prompt ? multi_prompt - base_prompt : 0;
     const bool vhead = split && basalt::kernels::mx_vhead_supported((int) g.n_embd, (int) g.n_vocab, kRows);
     const uint64_t vhead_proxy = vhead ? basalt::kernels::mx_vproxy_bytes((int) g.n_embd, g.n_vocab) : 0;
     const uint64_t vhead_scratch = vhead ? basalt::kernels::mx_vhead_scratch_bytes() : 0;
@@ -630,21 +601,11 @@ SplitOptionalPlan split_optional_plan_of(const SplitPlan& required, const Pack& 
         SplitOptionalCardPlan& card = out.cards[(size_t) c];
         if (split && c < (int) hops.size() && hops[(size_t) c] != SplitHopTransport::kLegacyMapped)
             card.window_transport = 4 * window_b;
-        if (prefill) {
-            if (c < (int) hops.size() && hops[(size_t) c] != SplitHopTransport::kLegacyMapped)
-                card.prompt_transport = 4 * prompt_b;
-            card.prefill_pass_bytes = extra_prefill;
-        }
-        if (batch) {
-            int caches = c < (int) required.sdsa_n.size() ? required.sdsa_n[(size_t) c] : 0;
-            if (c == 0 && mtp) ++caches;
-            // Each of the two stage contexts owns its own per-card hop rings.
-            card.batch_scratch = batch_card_bytes(g, batch_rows, ctx, caches) + 8 * batch_b;
-            if (c == 0) card.batch_scratch += batch_main_bytes(g, batch_rows, ctx, mtp);
-        }
+        if (split && c < (int) hops.size() && hops[(size_t) c] != SplitHopTransport::kLegacyMapped)
+            card.prompt_transport = 4 * prompt_b;
         if (c == 0 && vhead) {
             card.vhead_proxy = vhead_proxy;
-            card.vhead_scratch = vhead_scratch * (batch ? 2 : 1);
+            card.vhead_scratch = vhead_scratch;
         }
     }
 
@@ -675,13 +636,13 @@ SplitOptionalPlan split_optional_plan_of(const SplitPlan& required, const Pack& 
         if (!out.prefill_pipeline) return;
         out.prefill_pipeline = false;
         out.prefill_pass_count = 1;
-        for (SplitOptionalCardPlan& c : out.cards) {
-            c.prefill_pass_bytes = 0;
-            c.prompt_transport = 0;
-        }
+        for (SplitOptionalCardPlan& c : out.cards) c.prefill_pass_bytes = 0;
     };
     const auto shed_window = [&] {
-        for (SplitOptionalCardPlan& c : out.cards) c.window_transport = 0;
+        for (SplitOptionalCardPlan& c : out.cards) {
+            c.window_transport = 0;
+            c.prompt_transport = 0;
+        }
     };
     const auto shed_vhead = [&] {
         for (SplitOptionalCardPlan& c : out.cards) {

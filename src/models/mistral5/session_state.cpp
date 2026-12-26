@@ -330,42 +330,11 @@ void Session::kv_trim(int64_t positions) {
 }
 
 bool Session::evict_graphs(int64_t keep_keys) {
-    // Per-card split caches are cleared only after every card's main and
-    // MoE-fork streams drain (all-card, head and transport work); a failed
-    // drain leaves every split cache untouched.
-    if (m_.split()) {
-        if (const SplitShared* sp = m_.split_shared(); sp && !sp->sync_all()) return false;
-    }
     bool removed = false;
     std::vector<int> affected;   // devices that lost graphs (deduped: --diag-gpu-same maps every card to device 0)
     const auto note_device = [&](int dev) {
         if (std::find(affected.begin(), affected.end(), dev) == affected.end()) affected.push_back(dev);
     };
-    // Decode caches keep the current `{keys}` bucket; serial-batch buckets are
-    // ordered segment-key lists, which a single `keep_keys` cannot retain, so
-    // a kept-key eviction drops every serial-batch set.
-    const auto evict_split = [&](std::vector<std::unique_ptr<SplitGraphCache>>& caches, bool decode) {
-        for (size_t c = 0; c < caches.size(); ++c) {
-            SplitGraphCache* const cache = caches[c].get();
-            if (!cache) continue;
-            bool dropped = false;
-            if (keep_keys < 0) {
-                dropped = cache->size() > 0;
-                cache->clear();
-            } else if (decode) {
-                dropped = cache->evict_bucket({keep_keys}) > 0;
-            } else {
-                dropped = cache->size() > 0;
-                cache->clear();
-            }
-            if (dropped) {
-                removed = true;
-                note_device(m_.card_device((int) c));
-            }
-        }
-    };
-    evict_split(split_decode_graphs_, true);
-    evict_split(split_serial_batch_graphs_, false);
     const bool single_removed = [&] {
         if (keep_keys < 0) {
             const bool any = !graphs_.empty() || !ds_.graphs.empty();

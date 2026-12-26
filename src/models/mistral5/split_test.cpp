@@ -4,7 +4,6 @@
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/split_plan.hpp"
-#include "models/mistral5/split_graph.hpp"
 #include "models/mistral5/split_run.hpp"
 #include "models/mistral5/split_test_fixtures.hpp"
 
@@ -1366,31 +1365,36 @@ void test_optional_hop_transport() {
     if (!required.ok()) return;
     SplitOptionalPlanInput in = optional_input(2);
     const uint64_t window_b = (uint64_t) in.window_rows * (uint64_t) kStreams * (uint64_t) f.g.n_embd * sizeof(float);
+    const uint64_t prompt_b = (uint64_t) in.prompt_rows * (uint64_t) kStreams * (uint64_t) f.g.n_embd * sizeof(float);
 
-    in.p2p = false;   // the per-hop vector, not an all-pairs P2P flag, drives both pipelines
+    in.p2p = false;   // the per-hop vector, not an all-pairs P2P flag, drives transport planning
     in.hop_transport = {SplitHopTransport::kPeer, SplitHopTransport::kAsyncMapped};
     const SplitOptionalPlan mixed = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, in);
-    check(mixed.prefill_pipeline && mixed.batch_pipeline,
-          "peer and async-mapped hops both retain prefill and the usable-transport batch pipeline");
+    check(!mixed.prefill_pipeline && !mixed.batch_pipeline && mixed.cards[0].prompt_transport == 4 * prompt_b &&
+              mixed.cards[1].prompt_transport == 4 * prompt_b,
+          "peer and async-mapped hops retain prompt transport without the unlanded pipelines");
     check(mixed.cards[0].window_transport == 4 * window_b && mixed.cards[1].window_transport == 4 * window_b,
           "each eligible hop gets its own transport allocation");
 
     in.hop_transport = {SplitHopTransport::kPeer, SplitHopTransport::kLegacyMapped};
     const SplitOptionalPlan partial = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, in);
     check(!partial.prefill_pipeline && !partial.batch_pipeline,
-          "a legacy hop defers the atomic pipelines without disabling other hops' transport plan");
-    check(partial.cards[0].window_transport == 4 * window_b && partial.cards[1].window_transport == 0,
+          "a legacy hop keeps the serial path without disabling other hops' transport plan");
+    check(partial.cards[0].window_transport == 4 * window_b && partial.cards[1].window_transport == 0 &&
+              partial.cards[0].prompt_transport == 4 * prompt_b && partial.cards[1].prompt_transport == 0,
           "partial mesh accounting follows each hop rather than an all-pairs gate");
 
     in.hop_transport = {SplitHopTransport::kAsyncMapped, SplitHopTransport::kAsyncMapped};
     const SplitOptionalPlan mapped = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, in);
-    check(mapped.prefill_pipeline && mapped.batch_pipeline,
-          "async-mapped-only hops support both pipelines without requiring peer access");
+    check(!mapped.prefill_pipeline && !mapped.batch_pipeline && mapped.cards[0].prompt_transport == 4 * prompt_b &&
+              mapped.cards[1].prompt_transport == 4 * prompt_b,
+          "async-mapped-only hops retain prompt transport without the unlanded pipelines");
 
     in.hop_transport = {SplitHopTransport::kLegacyMapped, SplitHopTransport::kLegacyMapped};
     const SplitOptionalPlan serial = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, in);
     check(!serial.prefill_pipeline && !serial.batch_pipeline && serial.cards[0].window_transport == 0 &&
-              serial.cards[1].window_transport == 0,
+              serial.cards[1].window_transport == 0 && serial.cards[0].prompt_transport == 0 &&
+              serial.cards[1].prompt_transport == 0,
           "legacy-only hops retain the serial path and admit no optional transport buffers");
 }
 
@@ -1464,22 +1468,13 @@ void test_optional_plan_preserves_required_state() {
 
     const uint64_t window_b = (uint64_t) input.window_rows * (uint64_t) kStreams * (uint64_t) f.g.n_embd * sizeof(float);
     const uint64_t prompt_b = (uint64_t) input.prompt_rows * (uint64_t) kStreams * (uint64_t) f.g.n_embd * sizeof(float);
-    const uint64_t batch_b = (uint64_t) batch_rows * (uint64_t) kStreams * (uint64_t) f.g.n_embd * sizeof(float);
     check(window_b == split_handoff_streams_bytes(input.window_rows, f.g.n_embd) &&
               on.cards[0].window_transport == 4 * window_b && on.cards[0].prompt_transport == 4 * prompt_b,
           "optional transport uses the actual window rows and non-home prompt rows");
     for (int c = 0; c < 2; ++c) {
-        int caches = c < (int) required.sdsa_n.size() ? required.sdsa_n[(size_t) c] : 0;
-        if (c == 0 && mtp) ++caches;
-        const uint64_t stage_scratch = batch_card_bytes(f.g, batch_rows, ctx, caches) +
-                                       (c == 0 ? batch_main_bytes(f.g, batch_rows, ctx, mtp) : 0);
-        check(on.cards[(size_t) c].batch_scratch == stage_scratch + 8 * batch_b,
-              "batch storage includes the stage-1 scratch and both stages' transport rings");
-        const uint64_t base_prompt = PromptPath::reserve_bytes(f.g, ctx);
-        const uint64_t multi_prompt = PromptPath::reserve_bytes_for_rows(f.g, ctx, input.prompt_rows, 3);
-        const uint64_t extra = multi_prompt > base_prompt ? multi_prompt - base_prompt : 0;
-        check(on.cards[(size_t) c].prefill_pass_bytes == extra,
-              "prefill storage is the actual multi-pass reservation past the required home reserve");
+        check(on.cards[(size_t) c].batch_scratch == 0 && on.cards[(size_t) c].prefill_pass_bytes == 0 &&
+                  on.cards[(size_t) c].prompt_transport == 4 * prompt_b,
+              "unlanded batch/prefill budgets stay zero while landed prompt transport is planned per hop");
     }
 }
 
@@ -1497,25 +1492,19 @@ void test_optional_plan_sheds_in_priority_order() {
     if (!required.ok()) return;
     SplitOptionalPlanInput input = optional_input(2);
     const SplitOptionalPlan all = optional_plan_for(f, required, free, ctx, slots, batch_rows, mtp, input);
-    check(all.batch_pipeline && all.prefill_pipeline && all.automatic_copies && all.cards.size() == 2,
-          "the priority fixture starts with batch, prefill and automatic copies enabled");
+    check(!all.batch_pipeline && !all.prefill_pipeline && all.automatic_copies && all.cards.size() == 2,
+          "the priority fixture starts with the unlanded pipelines gated off and automatic copies enabled");
     if (all.cards.size() != 2) return;
     const uint64_t one_scratch = basalt::kernels::mx_vhead_scratch_bytes();
-    check(all.cards[0].vhead_scratch == 2 * one_scratch, "batch planning includes the stage-1 vhead scratch");
+    check(all.cards[0].vhead_scratch == one_scratch, "vhead planning charges a single scratch, not a stage-1 copy");
 
-    SplitOptionalPlan after_batch = all;
-    after_batch.batch_pipeline = false;
-    for (SplitOptionalCardPlan& c : after_batch.cards) c.batch_scratch = 0;
-    after_batch.cards[0].vhead_scratch = one_scratch;
-    SplitOptionalPlan after_prefill = after_batch;
-    after_prefill.prefill_pipeline = false;
-    after_prefill.prefill_pass_count = 1;
-    for (SplitOptionalCardPlan& c : after_prefill.cards) {
-        c.prefill_pass_bytes = 0;
+    SplitOptionalPlan after_batch = all;  // batch pipeline is gated off: shedding it changes nothing
+    SplitOptionalPlan after_prefill = after_batch;  // prefill pipeline likewise
+    SplitOptionalPlan after_window = after_prefill;
+    for (SplitOptionalCardPlan& c : after_window.cards) {
+        c.window_transport = 0;
         c.prompt_transport = 0;
     }
-    SplitOptionalPlan after_window = after_prefill;
-    for (SplitOptionalCardPlan& c : after_window.cards) c.window_transport = 0;
     SplitOptionalPlan after_vhead = after_window;
     for (SplitOptionalCardPlan& c : after_vhead.cards) {
         c.vhead_proxy = 0;
@@ -1682,14 +1671,14 @@ void test_split_vhead_budget_and_exact_logits() {
               single.cards[0].vhead_scratch == scratch && single.cards[1].vhead_proxy == 0 &&
               single.cards[1].vhead_scratch == 0 && same_required_plan(snapshot, required),
           "eligible split planning charges the vhead proxy and one scratch once on card 0, required state unchanged");
-    // Batch planning adds exactly the stage-1 vhead scratch (Task 17's second stage context).
+    // Multi-slot planning still charges only the single landed vhead scratch.
     const SplitPlan batch_required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, 2, 64, false, free, f.cards, false, 256);
     check(batch_required.ok(), "the batch vhead budget fixture has a valid required split");
     if (!batch_required.ok()) return;
     const SplitOptionalPlan batched = optional_plan_for(f, batch_required, free, ctx, 2, 64, false, input);
-    check(batched.batch_pipeline && batched.cards.size() == 2 && batched.cards[0].vhead_proxy == proxy &&
-              batched.cards[0].vhead_scratch == 2 * scratch,
-          "batch planning charges the stage-1 vhead scratch in addition to the single-slot charge");
+    check(!batched.batch_pipeline && batched.cards.size() == 2 && batched.cards[0].vhead_proxy == proxy &&
+              batched.cards[0].vhead_scratch == scratch,
+          "multi-slot planning charges only the single landed vhead scratch");
     // Unsupported width: zero vhead charge and the required state exactly as computed for that geometry.
     OptionalTestCase bad = f;
     bad.g.n_embd = 1024;
@@ -1794,7 +1783,7 @@ void test_split_hop_policy_partial_mesh() {
             req_plan, pack, g, req3, KvFmt::Fp8, 1024, 1, 0, false, free3, cards3, false, 256, 0, &in);
         const uint64_t win_b = split_hop_bytes(16, g.n_embd, SplitHopTransport::kPeer);
         const uint64_t prompt_b = split_hop_bytes(352, g.n_embd, SplitHopTransport::kPeer);
-        check(opt.prefill_pipeline && opt.cards.size() == 3 && prompt_b != win_b &&
+        check(!opt.prefill_pipeline && opt.cards.size() == 3 && prompt_b != win_b &&
                   opt.cards[0].window_transport == win_b && opt.cards[1].window_transport == win_b &&
                   opt.cards[2].window_transport == win_b &&
                   opt.cards[0].prompt_transport == prompt_b && opt.cards[1].prompt_transport == prompt_b &&
@@ -1856,26 +1845,26 @@ void test_split_prompt_hop_budget_cap() {
         in.vram_resident.assign(3, true);
         const SplitOptionalPlan opt = split_optional_plan_of(
             req_plan, pack, g, req3, KvFmt::Fp8, 1024, 1, 0, false, free3, cards3, false, 256, 0, &in);
-        check(opt.prefill_pipeline && opt.prompt_rows == planned_rows && opt.cards.size() == 3 &&
+        check(!opt.prefill_pipeline && opt.prompt_rows == planned_rows && opt.cards.size() == 3 &&
                   opt.cards[0].prompt_transport == budget && opt.cards[1].prompt_transport == budget &&
                   opt.cards[2].prompt_transport == budget &&
                   split_prompt_hop_cap_rows(8192, opt.cards[1].prompt_transport, g.n_embd) == planned_rows &&
                   split_prompt_hop_cap_rows(planned_rows, opt.cards[2].prompt_transport, g.n_embd) == planned_rows,
               "planned prompt_transport budgets cap runtime prompt hops at planned prompt_rows");
-        // A legacy hop sheds the prefill prompt transport for every hop (prefill requires usable hops), so caps are zero.
+        // A legacy hop sheds only its own prompt transport; other hops keep their planned budgets.
         SplitOptionalPlanInput shed_in = in;
         shed_in.hop_transport = {SplitHopTransport::kPeer, SplitHopTransport::kLegacyMapped, SplitHopTransport::kAsyncMapped};
         const SplitOptionalPlan shed = split_optional_plan_of(
             req_plan, pack, g, req3, KvFmt::Fp8, 1024, 1, 0, false, free3, cards3, false, 256, 0, &shed_in);
         check(!shed.prefill_pipeline && shed.cards.size() == 3 &&
-                  shed.cards[0].prompt_transport == 0 && shed.cards[1].prompt_transport == 0 &&
-                  shed.cards[2].prompt_transport == 0 && shed.cards[0].window_transport > 0 &&
+                  shed.cards[0].prompt_transport == budget && shed.cards[1].prompt_transport == 0 &&
+                  shed.cards[2].prompt_transport == budget && shed.cards[0].window_transport > 0 &&
                   shed.cards[1].window_transport == 0 &&
-                  split_prompt_hop_cap_rows(planned_rows, shed.cards[0].prompt_transport, g.n_embd) == 0,
-              "a legacy hop sheds planned prompt transport, so prompt hops cap to zero and fall back");
+                  split_prompt_hop_cap_rows(planned_rows, shed.cards[1].prompt_transport, g.n_embd) == 0,
+              "a legacy hop sheds only its own planned prompt transport, so its prompt hop falls back");
     }
 
-    // Tight free on card 0 sheds batch then prefill (prompt transport) before window transport, preserving required state.
+    // Tight free on card 0 sheds the transport group (window and prompt) before the fast paths, preserving required state.
     OptionalTestCase f = make_optional_test_case(true);
     f.pack.experts[0].blob_bytes = 4096;
     const int64_t ctx = 1024;
@@ -1888,23 +1877,17 @@ void test_split_prompt_hop_budget_cap() {
     if (required.ok()) {
         SplitOptionalPlanInput input = optional_input(2);
         const SplitOptionalPlan all = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, input);
-        check(all.batch_pipeline && all.prefill_pipeline && all.cards.size() == 2,
-              "prompt-hop shed fixture starts with batch and prefill enabled");
+        check(!all.batch_pipeline && !all.prefill_pipeline && all.cards.size() == 2,
+              "prompt-hop shed fixture starts with the unlanded pipelines gated off");
         if (all.cards.size() == 2) {
-            SplitOptionalPlan after_batch = all;
-            after_batch.batch_pipeline = false;
-            for (SplitOptionalCardPlan& c : after_batch.cards) c.batch_scratch = 0;
-            after_batch.cards[0].vhead_scratch = basalt::kernels::mx_vhead_scratch_bytes();
-            SplitOptionalPlan after_prefill = after_batch;
-            after_prefill.prefill_pipeline = false;
-            after_prefill.prefill_pass_count = 1;
-            for (SplitOptionalCardPlan& c : after_prefill.cards) {
-                c.prefill_pass_bytes = 0;
+            SplitOptionalPlan after_window = all;
+            for (SplitOptionalCardPlan& c : after_window.cards) {
+                c.window_transport = 0;
                 c.prompt_transport = 0;
             }
             const uint64_t keep0 = free_bytes - required.room[0];
             std::vector<uint64_t> at_free = free;
-            at_free[0] = required.cut.need[0] + keep0 + optional_card_bytes(after_batch.cards[0]) - 1;
+            at_free[0] = required.cut.need[0] + keep0 + optional_card_bytes(all.cards[0]) - 1;
             const SplitPlan on_required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, false,
                                                                  at_free, f.cards, false, 256);
             check(on_required.ok() && same_required_state(required, on_required),
@@ -1915,120 +1898,13 @@ void test_split_prompt_hop_budget_cap() {
                 check(same_required_plan(snapshot, on_required) && !got.batch_pipeline && !got.prefill_pipeline &&
                           got.prefill_pass_count == 1 && got.cards.size() == 2 &&
                           got.cards[0].prompt_transport == 0 && got.cards[1].prompt_transport == 0 &&
-                          got.cards[0].window_transport > 0 && got.cards[1].window_transport > 0 &&
-                          same_optional_bytes(got, after_prefill) &&
+                          got.cards[0].window_transport == 0 && got.cards[1].window_transport == 0 &&
+                          same_optional_bytes(got, after_window) &&
                           split_prompt_hop_cap_rows(input.prompt_rows, got.cards[0].prompt_transport, f.g.n_embd) == 0,
-                      "tight free sheds prompt transport before window transport, so prompt hops fall back to legacy");
+                      "tight free sheds the transport group, so prompt hops fall back to legacy");
             }
         }
     }
-}
-
-void test_split_graph_keys_and_eviction() {
-    // Decode key: every scalar in `fields`, keys alone in `bucket`.
-    const SplitGraphKey base = split_decode_graph_key(1, 2048, true, false, 1, 2, 0, false, SplitHopTransport::kAsyncMapped);
-    check(base.fields == std::vector<uint64_t>{1, 1, 0, 1, 2, 0, 0, 1} && base.bucket == std::vector<int64_t>{2048},
-          "split_decode_graph_key stores every scalar in order and keys as the bucket");
-    check(split_decode_graph_key(1, 2048, true, false, 1, 2, 0, false, SplitHopTransport::kAsyncMapped) == base,
-          "split_decode_graph_key is deterministic for identical scalars");
-    check(split_decode_graph_key(0, 2048, true, false, 1, 2, 0, false, SplitHopTransport::kAsyncMapped) != base,
-          "split_decode_graph_key distinguishes card");
-    check(split_decode_graph_key(1, 4096, true, false, 1, 2, 0, false, SplitHopTransport::kAsyncMapped) != base,
-          "split_decode_graph_key distinguishes keys bucket");
-    check(split_decode_graph_key(1, 2048, false, false, 1, 2, 0, false, SplitHopTransport::kAsyncMapped) != base,
-          "split_decode_graph_key distinguishes all_on_card");
-    check(split_decode_graph_key(1, 2048, true, true, 1, 2, 0, false, SplitHopTransport::kAsyncMapped) != base,
-          "split_decode_graph_key distinguishes off_card");
-    check(split_decode_graph_key(1, 2048, true, false, 2, 2, 0, false, SplitHopTransport::kAsyncMapped) != base,
-          "split_decode_graph_key distinguishes head");
-    check(split_decode_graph_key(1, 2048, true, false, 1, 3, 0, false, SplitHopTransport::kAsyncMapped) != base,
-          "split_decode_graph_key distinguishes rows");
-    check(split_decode_graph_key(1, 2048, true, false, 1, 2, 1, false, SplitHopTransport::kAsyncMapped) != base,
-          "split_decode_graph_key distinguishes vhead");
-    check(split_decode_graph_key(1, 2048, true, false, 1, 2, 0, true, SplitHopTransport::kAsyncMapped) != base,
-          "split_decode_graph_key distinguishes adapted");
-    check(split_decode_graph_key(1, 2048, true, false, 1, 2, 0, false, SplitHopTransport::kLegacyMapped) != base &&
-          split_decode_graph_key(1, 2048, true, false, 1, 2, 0, false, SplitHopTransport::kPeer) != base,
-          "split_decode_graph_key distinguishes copy_out transport");
-
-    // Batch key: every staged scalar in `fields`, ordered segment keys in `bucket`.
-    SplitBatchGraphInput in;
-    in.card = 0;
-    in.session_ids = {11, 22};
-    in.row0 = {0, 4};
-    in.rows = {4, 2};
-    in.heads = {1, 0};
-    in.adapters = {-1, 3};
-    in.positions = {31, 31};
-    in.keys = {1024, 2048};
-    in.all_on_card = true;
-    in.off_card = false;
-    in.total_rows = 6;
-    in.copy_out = SplitHopTransport::kLegacyMapped;
-    const SplitGraphKey bbase = split_batch_graph_key(in);
-    check(bbase.fields == std::vector<uint64_t>{0, 11, 22, 0, 4, 4, 2, 1, 0, 0xFFFFFFFFull, 3, 31, 31, 1, 0, 6, 0} &&
-          bbase.bucket == std::vector<int64_t>{1024, 2048},
-          "split_batch_graph_key stores every staged scalar in order and segment keys as the bucket");
-    const auto mutated = [&](auto fn) {
-        SplitBatchGraphInput m = in;
-        fn(m);
-        return split_batch_graph_key(m);
-    };
-    check(mutated([](SplitBatchGraphInput& m) { m.card = 1; }) != bbase, "split_batch_graph_key distinguishes card");
-    check(mutated([](SplitBatchGraphInput& m) { m.session_ids[1] = 23; }) != bbase, "split_batch_graph_key distinguishes session ids");
-    check(mutated([](SplitBatchGraphInput& m) { m.row0[0] = 1; }) != bbase, "split_batch_graph_key distinguishes row0");
-    check(mutated([](SplitBatchGraphInput& m) { m.rows[1] = 3; }) != bbase, "split_batch_graph_key distinguishes rows");
-    check(mutated([](SplitBatchGraphInput& m) { m.heads[0] = 0; }) != bbase, "split_batch_graph_key distinguishes heads");
-    check(mutated([](SplitBatchGraphInput& m) { m.adapters[1] = -1; }) != bbase, "split_batch_graph_key distinguishes adapters");
-    check(mutated([](SplitBatchGraphInput& m) { m.positions[0] = 30; }) != bbase, "split_batch_graph_key distinguishes staged positions");
-    check(mutated([](SplitBatchGraphInput& m) { m.keys[1] = 1024; }) != bbase, "split_batch_graph_key distinguishes segment keys");
-    check(mutated([](SplitBatchGraphInput& m) { std::swap(m.keys[0], m.keys[1]); }) != bbase,
-          "split_batch_graph_key bucket order is the segment order");
-    check(mutated([](SplitBatchGraphInput& m) { m.all_on_card = false; }) != bbase, "split_batch_graph_key distinguishes all_on_card");
-    check(mutated([](SplitBatchGraphInput& m) { m.off_card = true; }) != bbase, "split_batch_graph_key distinguishes off_card");
-    check(mutated([](SplitBatchGraphInput& m) { m.total_rows = 7; }) != bbase, "split_batch_graph_key distinguishes total_rows");
-    check(mutated([](SplitBatchGraphInput& m) { m.copy_out = SplitHopTransport::kPeer; }) != bbase, "split_batch_graph_key distinguishes copy_out");
-
-    // Cache eviction: only the kept bucket survives; direct/nocapture marks reset on clear.
-    SplitGraphCache cache;
-    cache.insert(split_decode_graph_key(0, 1024, true, false, 1, 1, 0, false, SplitHopTransport::kLegacyMapped), SplitGraphSet{});
-    cache.insert(split_decode_graph_key(0, 2048, true, false, 1, 1, 0, false, SplitHopTransport::kLegacyMapped), SplitGraphSet{});
-    cache.insert(split_decode_graph_key(1, 1024, true, false, 1, 1, 0, false, SplitHopTransport::kLegacyMapped), SplitGraphSet{});
-    check(cache.size() == 3 && cache.find(base) == nullptr, "SplitGraphCache stores sets by exact key");
-    check(cache.evict_bucket({1024}) == 1 && cache.size() == 2, "evict_bucket drops only stale-bucket sets");
-    check(cache.evict_bucket({1024}) == 0 && cache.size() == 2, "evict_bucket keeps the current bucket");
-    cache.mark_direct(base);
-    cache.mark_nocapture(base);
-    check(cache.direct(base) && cache.nocapture(base), "SplitGraphCache records direct and nocapture marks");
-    check(cache.evict_bucket({999}) == 2 && cache.size() == 0, "evict_bucket with an unseen bucket drops every set");
-    cache.clear();
-    check(cache.size() == 0 && !cache.direct(base) && !cache.nocapture(base), "SplitGraphCache::clear drops sets and marks");
-}
-
-void test_split_decode_graph_key_card0_vhead() {
-    // Regression for the split decode graph key: card 0's body and finish_head live in
-    // one SplitGraphSet, so both calls must key with the same vhead. The production
-    // run_card lambda keys with `c == 0 ? vhead : 0` (head is already passed
-    // identically for both card-0 calls); the pre-fix `finish_head ? vhead : 0`
-    // keyed the body with vhead 0 and the finish_head with vhead 1/2, so the
-    // finish_head lookup missed and was never captured or replayed.
-    const auto key_for = [](int c, int vhead) {
-        return split_decode_graph_key(c, 1024, true, false, 1, 1, c == 0 ? vhead : 0, false,
-                                     SplitHopTransport::kAsyncMapped);
-    };
-    const SplitGraphKey body1 = key_for(0, 1);
-    const SplitGraphKey finish1 = key_for(0, 1);  // finish_head call: same card, same head, same vhead
-    check(body1 == finish1 && body1.fields == std::vector<uint64_t>{0, 1, 0, 1, 1, 1, 0, 1} &&
-              body1.bucket == std::vector<int64_t>{1024},
-          "card-0 body and finish_head share one graph key when vhead == 1");
-    const SplitGraphKey body2 = key_for(0, 2);
-    const SplitGraphKey finish2 = key_for(0, 2);
-    check(body2 == finish2 && body2.fields[5] == 2,
-          "card-0 body and finish_head share one graph key when vhead == 2");
-    check(key_for(0, 1) != key_for(0, 0) && key_for(0, 2) != key_for(0, 0),
-          "card-0 vhead still discriminates the shared key from vhead == 0");
-    check(key_for(1, 1) == key_for(1, 2) && key_for(1, 1).fields[5] == 0 && key_for(1, 1) != key_for(0, 1),
-          "non-card-0 keys ignore vhead and stay distinct from card 0");
 }
 
 }  // namespace
@@ -2060,8 +1936,6 @@ int main() {
     test_optional_plan_sheds_in_priority_order();
     test_split_hop_policy_partial_mesh();
     test_split_prompt_hop_budget_cap();
-    test_split_graph_keys_and_eviction();
-    test_split_decode_graph_key_card0_vhead();
     test_split_vhead_budget_and_exact_logits();
     return fail ? 1 : 0;
 }

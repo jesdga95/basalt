@@ -1,6 +1,6 @@
 # Mistral5 split-mode throughput optimizations
 
-Status: draft for approval  
+Status: implemented (landed subset only); deferred tasks remain unimplemented
 Date: 2026-12-24  
 Base revision: 31d9088acc4bf08c4c5a1c3fe3fc5ed4aa0d9cf9
 

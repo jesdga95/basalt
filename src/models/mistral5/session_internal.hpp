@@ -20,7 +20,6 @@
 #include "basalt/adapter/apply.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/places.hpp"
-#include "models/mistral5/split_graph.hpp"
 #include <cuda_runtime.h>
 
 #include <functional>
@@ -205,12 +204,6 @@ public:
     ~Session() override;
     bool init(std::string& err);
 
-    const std::vector<std::unique_ptr<SplitGraphCache>>& split_decode_graph_caches() const {
-        return split_decode_graphs_;
-    }
-    const std::vector<std::unique_ptr<SplitGraphCache>>& split_serial_batch_graph_caches() const {
-        return split_serial_batch_graphs_;
-    }
     /// Test-only gate for the GDP+MoE `moe_finish` overlap (R6a): true only for a
     /// forked `Kind::Gdp` block with `b.moe.layer >= 0`, experts all on the card,
     /// `rows <= kRows`, no prompt rows, and every `moe_finish` buffer disjoint
@@ -583,8 +576,6 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
-    std::vector<std::unique_ptr<SplitGraphCache>> split_decode_graphs_;        ///< [card] decode graphs; one cache per card, never shared
-    std::vector<std::unique_ptr<SplitGraphCache>> split_serial_batch_graphs_; ///< [card] serial batch graphs; one cache per card, distinct from decode
 };
 
 }  // namespace basalt::models::mistral5

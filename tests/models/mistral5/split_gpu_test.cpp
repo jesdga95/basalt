@@ -1199,7 +1199,8 @@ void check_copy_host_async_case(const std::vector<int>& devs, int rows, int slic
     const int64_t per_row = (int64_t) models::mistral5::kStreams * kEmbd;
     const size_t total_elems = (size_t) rows * (size_t) per_row;
     const size_t total_bytes = total_elems * sizeof(float);
-    const uint64_t hop_bytes = models::mistral5::split_handoff_streams_bytes(rows, kEmbd);
+    const uint64_t hop_bytes = models::mistral5::split_handoff_streams_bytes(
+        std::min(rows, models::mistral5::kSplitAsyncSliceRows), kEmbd);
     models::mistral5::SplitShared sp;
     sp.n_embd_ = kEmbd;
     models::mistral5::SplitHop hop;
@@ -1226,7 +1227,6 @@ void check_copy_host_async_case(const std::vector<int>& devs, int rows, int slic
         alloc_ok = alloc_ok && cudaMalloc(&d_dst, total_bytes) == cudaSuccess;
         for (int i = 0; i < 2 && alloc_ok; ++i) {
             alloc_ok = alloc_ok && cudaEventCreateWithFlags(&hop.consumed[i], cudaEventDisableTiming) == cudaSuccess;
-            alloc_ok = alloc_ok && cudaMalloc(&hop.dst_dev[i], (size_t) hop_bytes) == cudaSuccess;
         }
     }
     check(alloc_ok && src_stream && dst_stream && d_src && d_dst, tag + " allocates streams, buffers and hop slots");
@@ -1241,6 +1241,7 @@ void check_copy_host_async_case(const std::vector<int>& devs, int rows, int slic
               tag + " uploads its source pattern");
     }
     models::mistral5::async_host_bounce_observer_for_test() = models::mistral5::AsyncHostBounceObserver{};
+    models::mistral5::async_host_bounce_observer_for_test().active = true;
     models::mistral5::async_host_bounce_fail_slice_for_test() = fail_slice;
     std::string err;
     const bool ok = sp.copy_host_async(hop, d_dst, dst_dev, d_src, src_dev, src_stream, rows, slice, dst_stream, err);
@@ -1295,7 +1296,6 @@ void check_copy_host_async_case(const std::vector<int>& devs, int rows, int slic
         if (d_dst) cudaFree(d_dst);
         for (int i = 0; i < 2; ++i) {
             if (hop.consumed[i]) cudaEventDestroy(hop.consumed[i]);
-            if (hop.dst_dev[i]) cudaFree(hop.dst_dev[i]);
         }
     }
     (void) cudaGetLastError();
@@ -1309,7 +1309,8 @@ void check_copy_host_async_error_drains(const std::vector<int>& devs) {
     const int64_t per_row = (int64_t) models::mistral5::kStreams * kEmbd;
     const size_t total_elems = (size_t) rows * (size_t) per_row;
     const size_t total_bytes = total_elems * sizeof(float);
-    const uint64_t hop_bytes = models::mistral5::split_handoff_streams_bytes(rows, kEmbd);
+    const uint64_t hop_bytes = models::mistral5::split_handoff_streams_bytes(
+        std::min(rows, models::mistral5::kSplitAsyncSliceRows), kEmbd);
     models::mistral5::SplitShared sp;
     sp.n_embd_ = kEmbd;
     models::mistral5::SplitHop hop;
@@ -1336,13 +1337,13 @@ void check_copy_host_async_error_drains(const std::vector<int>& devs) {
         alloc_ok = alloc_ok && cudaMalloc(&d_dst, total_bytes) == cudaSuccess;
         for (int i = 0; i < 2 && alloc_ok; ++i) {
             alloc_ok = alloc_ok && cudaEventCreateWithFlags(&hop.consumed[i], cudaEventDisableTiming) == cudaSuccess;
-            alloc_ok = alloc_ok && cudaMalloc(&hop.dst_dev[i], (size_t) hop_bytes) == cudaSuccess;
         }
     }
     check(alloc_ok && src_stream && dst_stream && d_src && d_dst,
           "copy_host_async error-drain cases allocate streams, buffers and hop slots");
     const auto reset_obs = [&]() {
         models::mistral5::async_host_bounce_observer_for_test() = models::mistral5::AsyncHostBounceObserver{};
+        models::mistral5::async_host_bounce_observer_for_test().active = true;
         models::mistral5::async_host_bounce_fail_slice_for_test() = -1;
     };
     const auto expect_drain = [&](const std::string& tag, const std::string& err) {
@@ -1419,7 +1420,6 @@ cleanup:
         if (d_dst) cudaFree(d_dst);
         for (int i = 0; i < 2; ++i) {
             if (hop.consumed[i]) cudaEventDestroy(hop.consumed[i]);
-            if (hop.dst_dev[i]) cudaFree(hop.dst_dev[i]);
         }
     }
     (void) cudaGetLastError();
@@ -1435,6 +1435,7 @@ void test_split_async_host_bounce_events(const model::ModelAdapter& a, const std
         HopOverrideGuard guard({models::mistral5::SplitHopTransport::kAsyncMapped,
                                 models::mistral5::SplitHopTransport::kAsyncMapped});
         models::mistral5::async_host_bounce_observer_for_test() = models::mistral5::AsyncHostBounceObserver{};
+    models::mistral5::async_host_bounce_observer_for_test().active = true;
         models::mistral5::async_host_bounce_fail_slice_for_test() = -1;
         Setup su;
         su.cards = 2;
@@ -1471,8 +1472,9 @@ void test_split_async_host_bounce_events(const model::ModelAdapter& a, const std
 void test_split_batch_captured_gate(const model::ModelAdapter& a, const std::string& pack,
                                     const std::vector<int>& devs) {
     Setup su;
-    su.cards = 1;
-    su.slots = 1;
+    su.cards = 2;
+    su.cut = 2;
+    su.slots = 2;
     su.mtp = false;
     su.prompt = 32;
     model::Started started = start_model(a, pack, su, devs, false);
@@ -1574,6 +1576,16 @@ void test_gdp_moe_overlap_gate(const model::ModelAdapter& a, const std::string& 
         check(!sess->moe_finish_overlap_ok(*gdp_block, pw, 1, ex),
               "gdp_moe_overlap_gate: false for a prompt Work at rows == 1 (w.prompt, not prompt_rows)");
     }
+    {
+        models::mistral5::BlockWeights zero_ab = *gdp_block;
+        zero_ab.gdp.ab.rows = 0;
+        check(!sess->moe_finish_overlap_ok(zero_ab, w, 1, ex),
+              "gdp_moe_overlap_gate: false for an empty b.gdp.ab shape");
+        models::mistral5::BlockWeights zero_lat_up = *gdp_block;
+        zero_lat_up.moe.lat_up.K = 0;
+        check(!sess->moe_finish_overlap_ok(zero_lat_up, w, 1, ex),
+              "gdp_moe_overlap_gate: false for an empty b.moe.lat_up shape");
+    }
     // Every alias collision: each moe_finish buffer against each GDP/ffn buffer and
     // each GDP / lat_up weight pointer used by the block.
     // Adapter scratch (w.ad_z / w.ad_zr) exists only when adapter_rank > 0;
@@ -1587,6 +1599,7 @@ void test_gdp_moe_overlap_gate(const model::ModelAdapter& a, const std::string& 
         {"b.gdp.conv", (void*) gdp_block->gdp.conv}, {"b.gdp.a_log", (void*) gdp_block->gdp.a_log},
         {"b.gdp.dt_bias", (void*) gdp_block->gdp.dt_bias}, {"b.gdp.norm", (void*) gdp_block->gdp.norm},
         {"b.moe.lat_up.w", (void*) gdp_block->moe.lat_up.w}, {"b.moe.lat_norm", (void*) gdp_block->moe.lat_norm},
+        {"b.moe.sh_up.w", (void*) gdp_block->moe.sh_up.w}, {"b.moe.sh_down.w", (void*) gdp_block->moe.sh_down.w},
     };
     if (adapter_scratch) targets.push_back({"w.ad_z", (void*) w.ad_z});
     struct FinishField { const char* name; float* models::mistral5::Work::* ptr; };
