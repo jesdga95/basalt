@@ -29,29 +29,39 @@ uint64_t ram_reserve() { return 2 * GiB; }
 }  // namespace basalt::platform
 
 namespace basalt::core {
-uint64_t ram_padded(uint64_t) { std::abort(); }
+uint64_t ram_padded(uint64_t bytes) { return bytes; }
 void PeerExperts::set_capacity(int64_t) {}
 uint64_t PeerExperts::device_overhead_bytes(int64_t, int64_t) { return 0; }
 }  // namespace basalt::core
 
-// The single-card and peer dry runs must never enter the tensor-mode path.
+// The tensor dry run uses a fixed window and no draft or verify proxy.
 namespace basalt::kernels {
 bool mx_screen_supported(int) noexcept { std::abort(); }
 size_t mx_screen_bytes(int, int64_t) { std::abort(); }
 size_t mx_vproxy_bytes(int, int64_t) { std::abort(); }
 size_t mx_vhead_scratch_bytes() { std::abort(); }
-bool mx_vhead_supported(int, int, int) { std::abort(); }
+bool mx_vhead_supported(int, int, int) { return false; }
 }  // namespace basalt::kernels
 
 namespace basalt::models::mistral5 {
-TpSlotSplit tp_split_slots(const int64_t[2], int, int, int, bool, int, const std::vector<float>&) { std::abort(); }
-std::vector<float> tp_layer_slot_weights(int) { std::abort(); }
-uint64_t tp_cache_side_bytes(uint64_t, uint64_t, int, int, int) { std::abort(); }
-int verify_window_rows(const model::LoadRequest&, int) { std::abort(); }
-uint64_t tp_slot_bytes(const Geometry&, bool, int) { std::abort(); }
-uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool, bool) { std::abort(); }
+TpSlotSplit tp_split_slots(const int64_t[2], int, int, int, bool, int, const std::vector<float>&) { return {}; }
+std::vector<float> tp_layer_slot_weights(int) { return {}; }
+uint64_t tp_cache_side_bytes(uint64_t floor, uint64_t, int, int, int) { return floor; }
+int verify_window_rows(const model::LoadRequest& req, int) {
+    if (req.gpus.mode != program::GpuMode::Tensor) std::abort();
+    return 1;
+}
+uint64_t tp_slot_bytes(const Geometry&, bool, int) { return 0; }
+uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool, bool) { return 0; }
 
-bool open_pack(const std::string&, Pack& p, std::string&) {
+bool open_pack(const std::string& path, Pack& p, std::string&) {
+    if (path == "vision") {
+        p.geo.vision = true;
+        p.geo.v_width = 1024;
+        p.geo.v_ff = 4096;
+        p.geo.v_patch = 16;
+        p.geo.v_layers = 4;
+    }
     p.geo.n_moe = layers;
     p.geo.n_expert = experts;
     p.geo.n_used = 10;
@@ -162,6 +172,43 @@ int main() {
             std::fprintf(stderr, "host KV plan mismatch: dev_tok=%llu host_tok=%llu dev_pin=%llu host_pin=%llu\n",
                          (unsigned long long) p_dev.cards[0].kv_per_token, (unsigned long long) p_host.cards[0].kv_per_token,
                          (unsigned long long) p_dev.host.pinned, (unsigned long long) p_host.host.pinned);
+            ++failures;
+        }
+    }
+    // Tensor mode stages the image encoder in host memory before fitting the expert store.
+    {
+        using namespace basalt::models::mistral5;
+        available = 64 * GiB;
+        basalt::model::MemoryAsk t;
+        t.req.paths = {"vision"};
+        t.req.gpus.mode = basalt::program::GpuMode::Tensor;
+        t.req.sessions = 1;
+        t.cards = ask.cards;
+        t.context = 32768;
+        t.kv = "fp8";
+        t.host_available = available;
+        basalt::model::MemoryPlan text, image, missing, multi, tight;
+        plan_memory(t, text);
+        t.req.vision = true;
+        plan_memory(t, image);
+        t.req.sessions = 2;
+        plan_memory(t, multi);
+        ask.req.gpus.mode = basalt::program::GpuMode::Tensor;
+        ask.req.sessions = 1;
+        ask.req.vision = true;
+        plan_memory(ask, missing);
+        available = t.host_available = 3 * GiB;
+        plan_memory(t, tight);
+        Pack pack;
+        std::string err;
+        open_pack("vision", pack, err);
+        if (!text.why.empty() || !image.why.empty() || image.cards.size() != 2 ||
+            image.host.pinned != text.host.pinned + ImageEncoder::staged_bytes_full(pack.geo) ||
+            tight.host.pinned != text.host.pinned + ImageEncoder::staged_bytes_ring(pack.geo) || tight.why.empty() ||
+            missing.why.find("no image encoder") == std::string::npos ||
+            multi.why.find("--max-running 1") == std::string::npos) {
+            std::fprintf(stderr, "tensor vision: %s / %s / %s / %s\n", text.why.c_str(), image.why.c_str(),
+                         missing.why.c_str(), multi.why.c_str());
             ++failures;
         }
     }
