@@ -1,14 +1,6 @@
 # cmake/model_libs.cmake - the model registry, every model's libraries and their tests, and the composition root that registers them.
 # Included from the top-level CMakeLists.txt at its place in the order.
 
-# ---- artifact -------------------------------------------------------
-# Header-only, and that is a deliberate property rather than an unfinished split: the GGUF reader and the
-# scalar dequantizers hold no state worth hiding, and a header-only boundary cannot introduce a
-# duplicate-symbol or missing-declaration bug into code that is already validated against the real artifact.
-add_library(artifact INTERFACE)
-target_include_directories(artifact INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(artifact INTERFACE platform warnings)
-
 # LoRA adapters and control vectors read from their files (host only)
 add_library(adapter_files STATIC src/adapter/adapter.cpp src/adapter/read_gguf.cpp src/adapter/read_peft.cpp)
 target_link_libraries(adapter_files PUBLIC artifact platform warnings)
