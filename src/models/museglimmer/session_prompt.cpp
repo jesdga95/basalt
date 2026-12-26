@@ -172,7 +172,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     mirrored_ = std::min<int64_t>(mirrored_, pos);
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in
-    draft_reset(pos + n_rows);   // pictures have no draft projection, even when replacing text
+    if (ds_) ds_->rewind(pos);   // discard the previous offer but keep live rows before the picture
     std::string err;
     const int E = g_.n_embd;
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
@@ -181,6 +181,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
+            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }

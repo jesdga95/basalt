@@ -92,7 +92,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         # The answer's text from a call opener at the start of a line is held until the reply shows whether it was a
         # call, so a reply that ends in call markup the parser did not read can be written again (once) in its place.
         hold = ToolMarkupHold(armed=bool(declared) and isinstance(parser, OutputParser) and not force)
-        retry_call = bool(declared) and not force and not hold.armed and hasattr(parser, "call_retry_prompt")
+        buffered_calls = hasattr(parser, "call_retry_prompt")
+        retry_call = buffered_calls and bool(declared) and not force and not hold.armed
         markup_retried = None                          # the retry's report for the done line
         parser_done = False                            # the retry finished the parser early
         deferred_evs = []                              # final parser events held until logprobs flush
@@ -459,8 +460,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                         len(parser.buf) if state0 == "call" and parser.state == "content"
                                         and any(ev.kind == "tool_call" for ev in evs) else 0)
                                     # A buffered call ends on the next call's control token. Its logprob
-                                    # belongs to that next call even if this one fell back to text.
-                                    if retry_call and evs and state0 == parser.state == "call" and lp is not None:
+                                    # belongs to the next call even when a forced opening rules out a retry.
+                                    if buffered_calls and evs and state0 == parser.state == "call" and lp is not None:
                                         held += len(lp["token"])
                                     for item in lp_channels.token(lp, state0, parser.state, evs, held_chars=held):
                                         if defer:

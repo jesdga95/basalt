@@ -647,6 +647,8 @@ private:
     uint64_t tiered_ext_bytes(int64_t ext_per_layer) const;
     /// Maximum ext_ slots per layer fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
     int64_t fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
+    /// Extension slots per layer that fit the card's current free memory, bounded by `cap`.
+    int64_t fit_ext_slots(int64_t cap) const;
     /// Least-used idle peer slot in `layer` (global slot index, or -1 if every slot is in use this tick).
     int32_t oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks) const;
     /// Moves (layer, e) into the second card when peer promotion beats the main card by age, bandwidth, and load.
@@ -844,12 +846,10 @@ private:
     float least_gain_ = 0.0f;   ///< lab: take_place gives up nothing worth this or more (0: whatever is worth the least)
     int64_t not_worth_ = 0;
     bool earns_card(int layer, int e) const;
-
 public:
     static int lab_rule();
     /// A window's choices [n_tokens][k], the heaviest first, whether they were computed or not (-1: not known). `reach`: how likely each row counts.
     void note_choices(int layer, const int32_t* ids, int n_tokens, int k, const float* reach);
-
 private:
     uint32_t care_rows_ = 0;
     float care_fast_ = -1.0f, care_slow_ = -1.0f, row_waits_[8] = {1, 1, 1, 1, 1, 1, 1, 1};
