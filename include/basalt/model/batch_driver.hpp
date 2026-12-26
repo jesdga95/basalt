@@ -219,12 +219,17 @@ public:
         BatchWindow w;
         std::string err;
         if (!w.build(reqs, n, batch_capacity(), batch_context(), err)) return {Status::Error, who + ": " + err};
-        const cudaStream_t st0 = batch_stream_stage0();
         for (int i = 0; i < n; ++i)
             if (!ss[(size_t) i]->batch_reserve_stage0(reqs[i], err)) return {Status::Refused, who + ": " + err};
-        for (int i = 1; i < n; ++i)
-            if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream_stage0()) != cudaSuccess)
+        const cudaStream_t st0 = batch_stream_stage0();
+        for (int i = 1; i < n; ++i) {
+            const cudaStream_t s = ss[(size_t) i]->batch_stream_stage0();
+            if (s == st0) continue;
+            bool seen = false;
+            for (int j = 1; j < i && !seen; ++j) seen = ss[(size_t) j]->batch_stream_stage0() == s;
+            if (!seen && cudaStreamSynchronize(s) != cudaSuccess)
                 return {Status::Error, who + ": a session's stream failed"};
+        }
         std::vector<int> head((size_t) n, 0);
         for (int i = 0; i < n; ++i) {
             const DecodeRequest& r = reqs[i];
@@ -264,9 +269,14 @@ public:
         } end{*this};
         for (int i = 0; i < n; ++i)
             if (!split_stage_.ss[(size_t) i]->batch_reserve_stage1(reqs[i], err)) return {Status::Refused, who + ": " + err};
-        for (int i = 1; i < n; ++i)
-            if (cudaStreamSynchronize(split_stage_.ss[(size_t) i]->batch_stream_stage1()) != cudaSuccess)
+        for (int i = 1; i < n; ++i) {
+            const cudaStream_t s = split_stage_.ss[(size_t) i]->batch_stream_stage1();
+            if (s == st1) continue;
+            bool seen = false;
+            for (int j = 1; j < i && !seen; ++j) seen = split_stage_.ss[(size_t) j]->batch_stream_stage1() == s;
+            if (!seen && cudaStreamSynchronize(s) != cudaSuccess)
                 return {Status::Error, who + ": a session's stage-1 stream failed"};
+        }
         const BatchView v1{split_stage_.w, split_stage_.ss.data(), reqs, split_stage_.head.data(), n, st1};
         if (!batch_forward_stage1(v1, err)) {
             cudaStreamSynchronize(st1);

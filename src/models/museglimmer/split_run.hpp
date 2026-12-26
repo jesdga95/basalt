@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -79,6 +80,7 @@ struct SplitShared {
         bool any_head = false;
     };
     bool pipe_on = false;
+    std::atomic<bool> pipe_broken{false};
     int chain_cursor = 0;
     PipeChain pipe[2];
     cudaStream_t stage0_stream = nullptr;  ///< card 0 shared stage-0 stream (thread 1)

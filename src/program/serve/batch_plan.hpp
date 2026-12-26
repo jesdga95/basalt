@@ -138,6 +138,26 @@ inline int pipeline_share_slots(int job_slots, int total_slots, bool full_draft)
     return full_draft ? job_slots : total_slots;
 }
 
+/// The row budget and share slot count of one continuation microbatch (`job_slots` of `total_slots` in flight) under a
+/// per-window `batch_cap` and round budget `round_cap` (= max(batch_cap, round_rows(total_slots))).
+struct PipelineJobBudget {
+    int micro_cap = 0;
+    int share_slots = 0;
+};
+
+inline PipelineJobBudget pipeline_continuation_budget(int batch_cap, int round_cap, int job_slots, int total_slots,
+                                                      bool full_draft) {
+    const int micro_cap = std::min(batch_cap, pipeline_job_cap(round_cap, job_slots, total_slots, full_draft));
+    const int share = round_cap >= 2 * batch_cap ? job_slots : pipeline_share_slots(job_slots, total_slots, full_draft);
+    return {micro_cap, share};
+}
+
+/// Fair row shares for a full_draft_windows plan whose budget `cap` is already scoped to `rows` (a full round or one
+/// continuation microbatch), without scaling `cap` by `rows.size() / total_slots` a second time.
+inline std::vector<int> full_draft_window_shares(const std::vector<int>& rows, int cap) {
+    return batch_fair_shares(rows, std::max((int) rows.size(), cap));
+}
+
 /// The windows of `rows` packed into groups of at most `cap` rows and at most `max_segs` segments, first fit in slot
 /// order: each group starts at the first window not yet taken and takes every later one that still fits. Any window
 /// larger than `cap` runs alone in its own group rather than being dropped.

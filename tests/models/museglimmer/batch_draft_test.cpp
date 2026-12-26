@@ -184,6 +184,24 @@ int main(int argc, char** argv) {
             check(redraw == rows[i][last], "slot redraws the same last pick");
         }
     }
+    // Reject per-session row_tokens requests exceeding verify_rows() (16) before batch_take can overflow logits_.
+    {
+        int32_t over_tok[17];
+        int32_t over_out[17] = {};
+        for (int k = 0; k < 17; ++k) over_tok[k] = 323;
+        model::DecodeRequest over[2] = {};
+        over[0].tokens = over_tok;
+        over[0].n_tokens = 17;
+        over[0].pos = pos[0];
+        over[0].row_tokens = over_out;
+        over[1].tokens = over_tok;
+        over[1].n_tokens = 1;
+        over[1].pos = pos[1];
+        over[1].next_token = &next[1];
+        const model::Result r_over = s[0]->decode_batch(s.data(), over, 2);
+        check(!r_over.ok() && r_over.status == model::Status::Refused,
+              "batch_reserve refuses a per-session row_tokens window larger than verify_rows()");
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

@@ -374,12 +374,34 @@ int run_batch_plan_test() {
     check(full_window_rows(0, 3) == 1 && full_window_rows(8, 0) == 8, "no rows or no slots: one row at least");
     using basalt::program::serve::pipeline_job_cap;
     using basalt::program::serve::pipeline_share_slots;
+    using basalt::program::serve::pipeline_continuation_budget;
+    using basalt::program::serve::full_draft_window_shares;
     check(pipeline_job_cap(8, 2, 4, true) == 8 && pipeline_job_cap(8, 1, 2, true) == 8,
           "a full draft job takes the whole batch's rows, whatever the round's slots");
     check(pipeline_job_cap(64, 2, 4, false) == 32 && pipeline_job_cap(64, 1, 3, false) == 22,
           "a job of other models takes its share of the rows over the round's slots");
     check(pipeline_share_slots(2, 4, true) == 2 && pipeline_share_slots(2, 4, false) == 4,
           "a full draft job shares its rows over its own slots, others over the round's");
+    {
+        // 6-slot full_draft_windows continuation (two 3-slot microbatches, batch_cap = 64, round_cap = 128):
+        // micro_cap is already scoped to the 3-slot microbatch, so three 16-row windows (48 rows) must not be
+        // scaled down a second time to 32 rows (11, 11, 10).
+        const auto b6 = pipeline_continuation_budget(64, 128, 3, 6, true);
+        check(b6.micro_cap == 64 && b6.share_slots == 3 && full_window_rows(b6.micro_cap, b6.share_slots) == 22,
+              "6-slot continuation budget gives the 3-slot microbatch the full 64-row cap");
+        check(full_draft_window_shares({16, 16, 16}, b6.micro_cap) == Rows({16, 16, 16}),
+              "6-slot continuation keeps three 16-row full-draft windows intact (not clipped to 11, 11, 10)");
+        check(full_draft_window_shares({22, 22, 22}, b6.micro_cap) == Rows({22, 21, 21}),
+              "6-slot continuation trims 66 rows fairly to the 64-row microbatch cap");
+        // Single-window full_draft_windows models (batch_cap == round_cap == 8) also keep their full microbatch cap.
+        const auto b4 = pipeline_continuation_budget(8, 8, 2, 4, true);
+        check(b4.micro_cap == 8 && b4.share_slots == 2 && full_draft_window_shares({4, 4}, b4.micro_cap) == Rows({4, 4}),
+              "4-slot full-draft continuation keeps 4 rows per slot inside an 8-row microbatch");
+        const auto b6s = pipeline_continuation_budget(8, 8, 3, 6, true);
+        check(b6s.micro_cap == 8 && b6s.share_slots == 3 &&
+                  full_draft_window_shares({3, 3, 3}, b6s.micro_cap) == Rows({3, 3, 2}),
+              "6-slot full-draft continuation trims 9 rows to 3, 3, 2 inside an 8-row microbatch");
+    }
     check(batch_fair_shares({1, 8, 2, 8}, 8) == Rows{1, 3, 2, 2}, "small windows in full, the rest split what is left");
     bool filled = true, fair = true;
     for (int n = 1; n <= 16; ++n) {
@@ -469,6 +491,13 @@ int run_batch_plan_test() {
         const std::vector<std::vector<double>> half = {{0.8, 0.7, 0.35, 0.2}, {0.8, 0.7, 0.35, 0.2}};
         check(batch_confident_shares(half, 4, 8, 4) == Rows({3, 3}),
               "batch_confident_shares: active_slots preserves full-round theta (0.50 vs 0.25)");
+        // Uneven 33-slot undrafted split (17 / 16): combined rows (in_flight + next) stays 33 > 32 on both halves.
+        const Groups g33 = split_pipeline_groups(Rows(33, 1), 64);
+        const auto worth = [](int n_slots, int total_rows) { return total_rows > n_slots || total_rows > 64 / 2; };
+        check(g33.size() == 2 && g33[0].size() == 17 && g33[1].size() == 16 &&
+                  worth(33, (int) g33[0].size() + (int) g33[1].size()) &&
+                  worth(33, (int) g33[1].size() + (int) g33[0].size()),
+              "split_pipeline_groups: 33-slot 17/16 split passes worthwhile gate on both halves with combined rows");
     }
 
     {   // GroupPolicy: the groups a round takes follow what the rounds measured

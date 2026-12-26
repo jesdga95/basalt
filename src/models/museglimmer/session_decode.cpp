@@ -132,6 +132,12 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = stale().message;
         return false;
     }
+    const int head = r.row_tokens ? r.n_tokens : (r.next_token || r.logits) ? 1 : 0;
+    if (head > m_.verify_rows()) {
+        err = "window head rows (" + std::to_string(head) + ") exceed session capacity (" +
+              std::to_string(m_.verify_rows()) + ")";
+        return false;
+    }
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
         err = b.message;
         return false;
@@ -159,6 +165,10 @@ bool Session::batch_reserve_stage1(const model::DecodeRequest&, std::string&) {
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key&, std::string& err) {
     if (sh_->split && sh_->split->pipe_on && v.stream == sh_->split->stage0_stream) {
         SplitShared& sp = *sh_->split;
+        if (sp.pipe_broken.load(std::memory_order_acquire)) {
+            err = "split pipeline disabled after an earlier error";
+            return false;
+        }
         const core::OnDevice on0(m_.device_of(0));
         const int ch = sp.chain_cursor;
         sp.chain_cursor ^= 1;
@@ -197,15 +207,37 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 }
 
 bool Session::batch_end(std::optional<cudaError_t> synced) {
+    bool ok = synced == cudaSuccess;
     if (pipe_active_) {
         pipe_active_ = false;
         active_blog_ = nullptr;
         if (sh_ && sh_->split && sh_->split->pipe_on) {
-            const core::OnDevice on0(m_.device_of(0));
-            cudaEventRecord(sh_->split->pipe[pipe_chain_].chain_free, sh_->split->head_stream);
+            SplitShared& sp = *sh_->split;
+            SplitShared::PipeChain& pc = sp.pipe[pipe_chain_];
+            bool drained = true;
+            if (!ok) {
+                {
+                    const core::OnDevice on0(sp.cards[0].dev);
+                    if (pc.stage0_done && cudaEventSynchronize(pc.stage0_done) != cudaSuccess) drained = false;
+                }
+                if (sp.cards.size() > 1 && sp.cards[1].stream) {
+                    const core::OnDevice on1(sp.cards[1].dev);
+                    if (cudaStreamSynchronize(sp.cards[1].stream) != cudaSuccess) drained = false;
+                }
+                {
+                    const core::OnDevice on0(sp.cards[0].dev);
+                    if (sp.head_stream && cudaStreamSynchronize(sp.head_stream) != cudaSuccess) drained = false;
+                }
+                (void) cudaGetLastError();
+            }
+            const core::OnDevice on0(sp.cards[0].dev);
+            if (!drained || cudaEventRecord(pc.chain_free, sp.head_stream) != cudaSuccess) {
+                sp.pipe_broken.store(true, std::memory_order_release);
+                ok = false;
+            }
         }
     }
-    return synced == cudaSuccess;
+    return ok;
 }
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {

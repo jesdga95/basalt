@@ -6,9 +6,11 @@
 #include "models/museglimmer/split_run.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "models/museglimmer/prompt.hpp"
+#include "models/museglimmer/session_internal.hpp"
 
 #include <cuda_runtime.h>
 
@@ -529,21 +531,69 @@ int main() {
             ask1.req.sessions = 1;
             ask1.cards.resize(2);
             for (auto& card : ask1.cards) card.free = card.total = 24ull << 30;
-            basalt::model::MemoryPlan p1, p4;
+            basalt::model::MemoryPlan p1, p2, p4, p8;
             plan_split_memory(ask1, pb, 65536, KvType::I8, p1);
+            basalt::model::MemoryAsk ask2 = ask1;
+            ask2.req.sessions = 2;
+            plan_split_memory(ask2, pb, 65536, KvType::I8, p2);
             basalt::model::MemoryAsk ask4 = ask1;
             ask4.req.sessions = 4;
             plan_split_memory(ask4, pb, 65536, KvType::I8, p4);
+            basalt::model::MemoryAsk ask8 = ask1;
+            ask8.req.sessions = 8;
+            plan_split_memory(ask8, pb, 65536, KvType::I8, p8);
             const uint64_t pipe4 = split_pipe_bytes(pb.geo, 4, false, false);
             const uint64_t base_ws4 = shared_bytes(pb.geo, 0, KvType::I8, 4, false, false);
             check(pipe4 > 0 && p4.cards.size() == 2 && p4.cards[0].workspace == base_ws4 + pipe4,
                   "2-card multi-session workspace includes split_pipe_bytes");
             check(p1.cards.size() == 2 && p4.cards.size() == 2 && p4.cards[0].weights < p1.cards[0].weights,
                   "2-card multi-session balances layers instead of packing card 0 first");
+            // Dry-run KV/weights breakdown: sk.fixed counts 1 conversation's pool_fixed_bytes (aligned with
+            // main_fixed_bytes), so multi-session plans do not misattribute (n - 1) * pool_fixed_bytes from
+            // Card 0 weights to KV.
+            const uint64_t gran = basalt::core::vmm::supported() ? basalt::core::vmm::granularity() : 0;
+            const uint64_t fixed_kv = basalt::core::kv_pages(pool_fixed_bytes(pb.geo, false), gran);
+            uint64_t layer_kv_sum = 0;
+            for (int l = 0; l < pb.geo.n_layers; ++l) {
+                const bool ring = pb.geo.swa[(size_t) l];
+                const uint64_t cell =
+                    ((uint64_t) kv_cell_bytes(layer_kv(KvType::I8, ring), pb.geo.n_kv, pb.geo.hd) + 15) & ~(uint64_t) 15;
+                layer_kv_sum += 2 * cell * (ring ? (uint64_t) ring_cells(pb.geo) : 65536ull);
+            }
+            const uint64_t expected_kv = fixed_kv + layer_kv_sum;
+            const auto non_kv_total = [](const basalt::model::MemoryPlan& mp) {
+                return mp.cards[0].weights + mp.cards[0].workspace + mp.cards[1].weights + mp.cards[1].workspace;
+            };
+            const uint64_t p1_non_kv = non_kv_total(p1);
+            const auto check_breakdown = [&](int n_sess, const basalt::model::MemoryPlan& mp, const char* label) {
+                const uint64_t kv_sum = mp.cards[0].kv + mp.cards[1].kv;
+                const uint64_t expected_non_kv =
+                    p1_non_kv +
+                    (attach_bytes(pb, 0, KvType::I8, n_sess, false) - attach_bytes(pb, 0, KvType::I8, 1, false)) +
+                    (later_card_bytes(pb.geo, n_sess, false) - later_card_bytes(pb.geo, 1, false)) +
+                    split_pipe_bytes(pb.geo, n_sess, false, false) + 2 * (uint64_t) (n_sess - 1) * kSessionGraphs;
+                check(mp.cards.size() == 2 && kv_sum == expected_kv && non_kv_total(mp) == expected_non_kv, label);
+            };
+            check(p1.cards[0].kv + p1.cards[1].kv == expected_kv, "1-session dry-run KV equals fixed region + layer KV");
+            check_breakdown(2, p2, "2-session dry-run KV/weights breakdown matches main_fixed_bytes");
+            check_breakdown(4, p4, "4-session dry-run KV/weights breakdown matches main_fixed_bytes");
+            check_breakdown(8, p8, "8-session dry-run KV/weights breakdown matches main_fixed_bytes");
+            // Same-device logical split (--diag-gpu-same) excludes pipeline scratch from workspace.
+            basalt::model::MemoryAsk ask_same = ask4;
+            ask_same.req.gpus.diag_same = true;
+            basalt::model::MemoryPlan psame;
+            plan_split_memory(ask_same, pb, 65536, KvType::I8, psame);
+            check(psame.cards.size() == 2 && psame.cards[0].workspace == base_ws4,
+                  "same-device logical split excludes split_pipe_bytes from workspace");
         } else {
             cudaGetLastError();
         }
     }
+
+    // One-row-slot threshold doubles when 2-card split pipelining is active (keeping round_rows and no_context aligned).
+    check(Session::one_row_slots(false) == Session::kOneRowSlots &&
+              Session::one_row_slots(true) == 2 * Session::kOneRowSlots,
+          "one_row_slots doubles for 2-card split pipeline (16 -> 32)");
 
     // An 8-bit (MXFP8) pack's split sizing (CPU only): a layer's bytes are its four matrices and its cells, and the
     // prompt path counts the 8-bit buffers.
@@ -581,6 +631,10 @@ int main() {
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
         const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
         check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
+        Geometry g_wide_ff = p8.geo;
+        g_wide_ff.n_ff *= 2;
+        check(split_pipe_bytes(p8.geo, 4, false, true) == split_pipe_bytes(g_wide_ff, 4, false, true),
+              "MXFP8 head_mx_q sizes for E rather than n_ff");
     }
 
     // Wide-K (> kExl3MaxN = 8192) CPU PAIR1 reference parity: K = 19968 (ffn_down width), rows = 128, n = 48.

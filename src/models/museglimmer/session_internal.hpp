@@ -99,14 +99,16 @@ public:
                           cudaStream_t st);
 
     int batch_rows() const override { return sh_->R; }
-    /// From kOneRowSlots running slots a round takes one row a slot, no drafts (doubled when the 2-card split pipeline is active).
-    int round_rows(int slots) const override {
-        if (batch_stage0_capable()) return slots >= 2 * kOneRowSlots ? slots : 2 * batch_rows();
-        return slots >= kOneRowSlots ? slots : batch_rows();
-    }
     static constexpr int kOneRowSlots = 16;
-    /// A batch window of one row a slot from kOneRowSlots slots drafts nothing after it.
-    static bool no_context(const model::BatchView& v) { return v.n >= kOneRowSlots && v.w.rows == v.n; }
+    static constexpr int one_row_slots(bool piped) { return piped ? 2 * kOneRowSlots : kOneRowSlots; }
+    int one_row_slots() const { return one_row_slots(batch_stage0_capable()); }
+    /// From one_row_slots() running slots a round takes one row a slot, no drafts.
+    int round_rows(int slots) const override {
+        if (slots >= one_row_slots()) return slots;
+        return batch_stage0_capable() ? 2 * batch_rows() : batch_rows();
+    }
+    /// A batch window of one row a slot from one_row_slots() slots drafts nothing after it.
+    bool no_context(const model::BatchView& v) const { return v.n >= one_row_slots() && v.w.rows == v.n; }
     /// Two to kFullWindowSlots running slots each draft and verify their whole window's share of the rows.
     bool full_draft_windows(int slots) const override {
         const int lim = batch_stage0_capable() ? 2 * kFullWindowSlots : kFullWindowSlots;
@@ -129,7 +131,9 @@ protected:
     // A split submits the per-card graphs and optional head in split_window.
     bool batch_captured() const override { return !m_.cut().split(); }
     bool batch_stage0_capable() const override {
-        return m_.cut().cards() == 2 && m_.sessions() > 1 && sh_ && sh_->split && sh_->split->pipe_on;
+        return m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1 &&
+               sh_ && sh_->split && sh_->split->pipe_on &&
+               !sh_->split->pipe_broken.load(std::memory_order_acquire);
     }
     bool split_pipeline_overlap_check() const override { return batch_stage0_capable(); }
     cudaStream_t batch_stream_stage0() const override { return sh_->split->stage0_stream; }

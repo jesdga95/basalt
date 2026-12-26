@@ -38,6 +38,7 @@ struct SplitPipeJob {
     std::vector<basalt::model::ModelSession*> ss;
     std::vector<basalt::model::DecodeRequest> rq;
     Clock::time_point t0{};
+    int rows = 0;
     int spec_cap = 0;
     int per_slot_cap = 0;
     int n_act = 0;
@@ -286,7 +287,7 @@ bool Runtime::batch_round() {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
-            const std::vector<int> share = batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)));
+            const std::vector<int> share = full_draft_window_shares(rows, cap);
             for (int i = 0; i < n_local; ++i)
                 if (share[(size_t) i] < rows[(size_t) i]) {
                     slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
@@ -348,6 +349,7 @@ bool Runtime::batch_round() {
         for (size_t k = 0; k < job->wins.size(); ++k) {
             rebind_win_ptrs(job->wins[k]);
             job->rq.push_back(job->wins[k].d);
+            job->rows += job->wins[k].T;
         }
         return job;
     };
@@ -451,13 +453,15 @@ bool Runtime::batch_round() {
             bool confident = false;
             const bool full = slot_session(avail[0]).full_draft_windows(total_act);
             const int round_cap = std::max(cap, slot_session(avail[0]).round_rows(total_act));
-            const int micro_cap = std::min(cap, pipeline_job_cap(round_cap, (int) avail.size(), total_act, full));
-            const int share = round_cap >= 2 * cap ? (int) avail.size() : pipeline_share_slots((int) avail.size(), total_act, full);
+            const PipelineJobBudget budget = pipeline_continuation_budget(cap, round_cap, (int) avail.size(), total_act, full);
+            const int micro_cap = budget.micro_cap;
+            const int share = budget.share_slots;
             plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, false);
             int next_rows = 0;
             for (int r : rows) next_rows += r;
+            const int combined_rows = split_pipe_->cur->rows + next_rows;
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
-            if (groups.size() == 1 && slot_session(avail[0]).split_pipeline_worthwhile(total_act, next_rows * 2)) {
+            if (groups.size() == 1 && slot_session(avail[0]).split_pipeline_worthwhile(total_act, combined_rows)) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                 next_job->share = share;
                 // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
