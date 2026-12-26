@@ -357,7 +357,7 @@ public:
     void note_state_refused(const char* what, const std::string& why);
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes, the strides first.  `strides_only`: after a chain was copied, only those.
-    void trim_check_pool(bool strides_only = false);
+    void trim_check_pool(bool strides_only = false, uint64_t saved_turn = 0);
     /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
     bool checks_read = false;
     /// The checkpoints of the largest running state every chain holds together: the pool --checkpoint-pool-mib fits
@@ -756,10 +756,12 @@ public:
     /// A SLEEP was answered and no WAKE or request has come since: the server may have the driver hold the process's
     /// GPU state in host memory (sleep_order.hpp), so the idle engine starts nothing that calls the GPU.
     bool asleep{};
+    bool integrated_gpu{};
     bool stay_awake_enabled{};
     basalt::platform::StayAwake stay_awake{};
     void init_stay_awake() {
-        stay_awake_enabled = basalt::core::current_device_integrated() && basalt::platform::gpu_memory_pages() &&
+        integrated_gpu = basalt::core::current_device_integrated();
+        stay_awake_enabled = integrated_gpu && basalt::platform::gpu_memory_pages() &&
                              basalt::platform::StayAwake::supported();
         sync_stay_awake();
     }

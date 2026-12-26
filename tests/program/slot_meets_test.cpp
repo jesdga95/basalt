@@ -225,6 +225,42 @@ void test_trim_waits_for_read() {
     CHECK(rt.checks.size() == 2);
 }
 
+// A reply sent back in other tokens, then a later one cut short: the slot still meets the prompt at its turn checkpoint,
+// where the restore respells it.  A conversation that only shares the start does not.
+void test_slot_meets_respelled_checkpoint() {
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    std::string err;
+    CHECK(rt.text_tokenizer.load("{\"a\":1,\"b\":2,\"ab\":3,\"\\n\":5,\"c\":6,\"d\":7,\"sys\":10,\"hi\":11}", "",
+                                 "[1,1,1,1,1,1,1,1,1,1,1,1]", err));
+    rt.bs.resize(2);
+    rt.bs[0].cached = true;
+    rt.bs[0].ids = {10, 11, 1, 2, 5, 11, 6, 6};
+    rt.bs[0].checks = {make_cp(ConvCheckpoint::kRoot, {10}), make_cp(ConvCheckpoint::kTurnEnd, {10, 11, 1, 2, 5, 11})};
+    rt.bs[1].cached = true;
+    rt.bs[1].ids = {10, 11, 7, 5, 11, 6};
+    rt.bs[1].checks = {make_cp(ConvCheckpoint::kRoot, {10}), make_cp(ConvCheckpoint::kTurnEnd, {10, 11, 7, 5, 11})};
+
+    const std::vector<int32_t> prompt{10, 11, 3, 5, 11, 6, 7, 5, 11};   // "ab" in one token, the last reply shorter
+    auto m = rt.slot_meets(prompt, /*media=*/false, 0);
+    CHECK(m[0].match == 6 && m[0].held == 8 && m[0].turn);
+    CHECK(m[1].match == 1 && m[1].held == 6 && !m[1].turn);
+
+    // the checkpoint spells the prompt in as many tokens as it has: its last token is still read
+    m = rt.slot_meets({10, 11, 3, 5, 11, 7}, /*media=*/false, 0);
+    CHECK(m[0].match == 5 && m[0].turn);
+
+    m = rt.slot_meets(prompt, /*media=*/true, 0);
+    CHECK(m[0].match == 1 && !m[0].turn);
+    rt.bs[0].checks[1].imgs = {{2, 77}};
+    m = rt.slot_meets(prompt, /*media=*/false, 0);
+    CHECK(m[0].match == 1 && !m[0].turn);
+}
+
 void test_slot_meets_media_prefix() {
     basalt::program::CommonOptions opts{};
     basalt::core::ModelFile model_file{};
@@ -355,6 +391,7 @@ void test_slot_meets_adapter() {
 int main() {
     test_slot_meets_turn();
     test_slot_meets_stride();
+    test_slot_meets_respelled_checkpoint();
     test_stride_room();
     test_trim_waits_for_read();
     test_slot_meets_media_prefix();

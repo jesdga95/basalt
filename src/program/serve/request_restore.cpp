@@ -1,4 +1,5 @@
 // src/program/serve/request_restore.cpp - request restore operations.
+#include "err_line.hpp"
 #include "prefix_anchor.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
@@ -155,7 +156,7 @@ Flow Request::restore() {
     r0 = Clock::now();
     want_adapter = adapter_wanted();
     if (!restore_begin()) {
-        std::printf("ERR %s\n", runtime_.err.c_str());
+        emit_err("%s", runtime_.err.c_str());
         return Flow::error;
     }
     mark_first_phase(FirstTokenTiming::Wait);
@@ -289,6 +290,7 @@ Flow Request::restore() {
     select_sources();
     const bool will_copy_slot = slot_source >= 0 && !from_disk && parked.tokens <= std::max(resume, slot_tokens);
     if (!room_admitted_ && !will_copy_slot) {
+        admit_reused_ = std::max({resume, slot_tokens, parked.tokens, on_disk.tokens});
         if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
         room_admitted_ = true;
         // Admission can park or preempt another slot into the RAM/disk cache, invalidating
@@ -463,7 +465,7 @@ Flow Request::restore() {
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
     if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
-        std::printf("ERR %s\n", runtime_.err.c_str());
+        emit_err("%s", runtime_.err.c_str());
         return Flow::error;
     }
     mark_first_phase(FirstTokenTiming::Park);
@@ -551,6 +553,7 @@ Flow Request::restore() {
     }
     runtime_.park_keep = -1;
     if (!room_admitted_) {
+        admit_reused_ = resume;
         if (const Flow flow = admit_room(); flow != Flow::proceed) {
             if (slot_source >= 0) {
                 runtime_.slot_session(slot_b).kv_trim(0);
@@ -638,6 +641,7 @@ Flow Request::restore() {
             resume = 0;
             from_live = false;
             // Re-verify admitted KV backing (and fail closed if a failed mount trimmed or poisoned an arena).
+            admit_reused_ = 0;
             if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
         }
     }
@@ -663,7 +667,7 @@ Flow Request::restore() {
     // a longer one before it gives them back to the expert cache
     mark_first_phase(FirstTokenTiming::Other);
     if (!release_room()) {
-        std::printf("ERR %s\n", runtime_.err.c_str());
+        emit_err("%s", runtime_.err.c_str());
         return Flow::error;
     }
     mark_first_phase(FirstTokenTiming::Kv);

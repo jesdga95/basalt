@@ -4,11 +4,14 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "admission.hpp"
 #include "prompt_read.hpp"
+#include "session.hpp"
 #include "slot_read.hpp"
 #include "tp_prompt_coord.hpp"
 
 #include <system_error>
+#include <unordered_set>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -317,6 +320,100 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
     if (!park_frees_vram(0)) return 0;
     const int64_t chunk = serve_loans::one_card_chunks(tokens, read_cap(), true, o.prefill_auto_fit).first;
     return own_chunk_shortfall(chunk).value_or(0);
+}
+
+// What a cold prompt of `prompt_tokens` tokens (backing up to `positions` positions; 0 before a read) needs from
+// unripe idle slots (`idle[0..n_idle)`) so backing and lending do not shrink the prompt chunk, hit the cache floor,
+// or collapse the live expert cache by more than half. 0 when the read runs cleanly beside those idle slots.
+uint64_t Engine::slot_preempt_room_wanted(int b, int64_t positions, int64_t prompt_tokens,
+                                          const basalt::model::ModelSession* const* idle, int n_idle) {
+    if (kv_floor <= 0 || prompt_tokens <= 0) return 0;
+    const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+    uint64_t want = 0;
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const KvSide sd = kv_side(k);
+        if (!sd.cache->segmented()) continue;
+        const basalt::core::SessionState& u = stage_state((size_t) k, b);
+        int64_t add = 0;
+        int64_t read_new = 0;
+        if (positions > 0 && (o.batch <= 0 || cells_needed(u, positions) > basalt::core::session_kv_cells(u))) {
+            const int64_t had = basalt::core::session_kv_cells(u);
+            const int64_t need_cells = cells_needed(u, positions);
+            const int64_t cells = o.batch > 0
+                ? slot_cells(u, positions)
+                : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
+            add = std::max<int64_t>(0, kv_fresh_bytes(sd, u, cells));
+            read_new = std::max<int64_t>(0, need_cells - had);
+        }
+        if (add == 0 && !park_frees_vram(k)) continue;
+        // Reclaimable physical VRAM held by unripe idle slots on this side (deduplicated against `u` and each other).
+        std::unordered_set<unsigned long long> seen;
+        (void) basalt::core::session_kv_unique_mapped_bytes(u, seen);
+        uint64_t other_kv = 0;
+        if (idle != nullptr && n_idle > 0) {
+            for (int i = 0; i < n_idle; ++i) {
+                const auto* s_idle = dynamic_cast<const Session*>(idle[i]);
+                if (s_idle == nullptr || &s_idle->e_ != this) continue;
+                const basalt::core::SessionState& other = stage_state((size_t) k, s_idle->slot());
+                if (&other != &u) other_kv += basalt::core::session_kv_unique_mapped_bytes(other, seen);
+            }
+        } else if (o.batch > 1 && (size_t) k < bslot_ss.size()) {
+            for (const auto& sp_slot : bslot_ss[(size_t) k])
+                if (sp_slot.get() != &u) other_kv += basalt::core::session_kv_unique_mapped_bytes(*sp_slot, seen);
+        }
+        if (other_kv == 0) continue;
+        // Pages returned into a held KV floor offset `add` directly; only pages above the floor return to driver VRAM.
+        uint64_t gain = other_kv;
+        if ((size_t) k < kv_pools.size() && kv_pools[(size_t) k]->reservoir.active() &&
+            kv_pools[(size_t) k]->reservoir.floor_bytes() > 0) {
+            const uint64_t owned_b = kv_pools[(size_t) k]->reservoir.owned_bytes();
+            const uint64_t floor_b = kv_pools[(size_t) k]->reservoir.floor_bytes();
+            const uint64_t above_floor = owned_b > floor_b ? owned_b - floor_b : 0;
+            const uint64_t to_vram = std::min(other_kv, above_floor);
+            const uint64_t to_floor = other_kv - to_vram;
+            gain = to_vram + std::min<uint64_t>(to_floor, (uint64_t) add);
+        }
+        if (gain == 0) continue;
+        const basalt::core::OnDevice on(sd.dev);
+        const int64_t room = read_kv_vram_room(k, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
+        const int64_t mapped = sd.cache->mapped_bytes();
+        const int64_t full_b = sd.cache->full_bytes();
+        const auto project_slots = [&](int64_t delta) -> int64_t {
+            if (delta < 0) {
+                const int64_t keep = std::max<int64_t>(0, (mapped + delta) / gran * gran);
+                return sd.cache->slots_after_shrink(keep);
+            }
+            return sd.cache->slots_within(std::min<int64_t>(full_b, mapped + delta));
+        };
+        const int64_t gain_i = (int64_t) std::min<uint64_t>(gain, (uint64_t) (std::numeric_limits<int64_t>::max() / 4));
+        const int64_t slots_after = project_slots(room - add);
+        const int64_t slots_best = project_slots(room + gain_i - add);
+        int64_t want_chunk = 0, chunk_after = 0;
+        if (prompt_tokens > o.short_read) {
+            const PfPart* part = nullptr;
+            for (const PfPart& p : pf_parts)
+                if (p.cache == sd.cache) part = &p;
+            if (part != nullptr && part->first >= 0) {
+                int64_t c_best = 0;
+                (void) loan_plan(*part, slots_best, c_best);
+                (void) loan_plan(*part, slots_after, chunk_after);
+                want_chunk = serve_loans::one_card_chunks(prompt_tokens, c_best, stages.empty(), o.prefill_auto_fit).first;
+            }
+        }
+        const int64_t base_floor = cache_floor_slots_side(sd);
+        const int64_t split_floor = k == 0 && o.batch > 1 ? split_floor_slots() : 0;
+        const int peers = k == 0 && o.batch > 1 ? peers_with_cells(sd, u) : 0;
+        const int64_t floor_slots = admission_floor_slots(base_floor, split_floor, read_new, kReadCells, peers);
+        if (prompt_preempt_needed(prompt_tokens, o.short_read, kReadCells, add, room, sd.cache->slots(),
+                                  slots_after, slots_best, floor_slots, want_chunk, chunk_after)) {
+            const int64_t free_room = std::max<int64_t>(0, room);
+            const uint64_t shortfall = add > free_room
+                ? (uint64_t) (add - free_room)
+                : (uint64_t) std::max<int64_t>(1, full_b - mapped);
+            want = std::max(want, shortfall);
+        }
+    }
+    return want;
 }
 
 std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk) {

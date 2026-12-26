@@ -118,6 +118,8 @@ public:
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
+    /// Before bind, return the optional selector pins if the verifier needs them.
+    bool release_selector_pins();
 
     /// The bytes `load` and `bind` place on the device for `sessions` sessions and windows of up to `window_rows` rows
     /// (weights, session 0's ring set, the lanes, the scratch of `sessions` batch slots, the head's top-k scratch for an
@@ -246,6 +248,7 @@ public:
     int64_t rounds = 0;
 
 private:
+    friend struct VerifierDiskTestAccess;
     /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its FP32 multiplier).
     struct Mat {
         const uint8_t* w = nullptr;
@@ -279,7 +282,7 @@ private:
     uint8_t* w_ = nullptr;   // the section's bytes on the device
     Mat fc_, sel_h_;
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
-    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables in mapped host memory)
+    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables)
     const int32_t* col_of_ = nullptr;
     const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned

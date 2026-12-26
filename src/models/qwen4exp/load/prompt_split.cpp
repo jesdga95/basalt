@@ -340,7 +340,8 @@ int prompt_split(Context& context) {
             basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
             // its layers' FP8 hyper-connection matrices last, at the first 256-byte boundary after the native slab
             const uint64_t fp8 = basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0;
-            ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + at, st.image_bytes - at - fp8, &images[j]);
+            ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + at, st.image_bytes - at - fp8,
+                               &images[j], basalt::core::NativeDense::LoadRole::Optional);
             basalt::core::NativeDense::set_layer_range(-1, -1);
             if (ok && fp8 > 0) {
                 uint8_t* const fp8_at = (uint8_t*) (((uintptr_t) (w_at + st.image_bytes - fp8) + 255) & ~(uintptr_t) 255);

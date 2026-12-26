@@ -17,12 +17,15 @@ from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
 N_EXPERT, N_LAYERS, ROWS = 4, 2, 5
 TOKENS = ["a", "b", "c", "d"]
 CHAT_TEMPLATE = "{{ messages }}"
-BLOCK = {"IQ1_S": 50, "IQ2_XXS": 66, "Q6_K": 210, "IQ4_NL": 18, "Q5_K": 176, "MXFP4": 17, "F8_E4M3_RAW": 33}
+BLOCK = {"IQ1_S": 50, "IQ2_XXS": 66, "Q6_K": 210, "IQ4_NL": 18, "Q5_K": 176, "MXFP4": 17, "F8_E4M3_RAW": 33,
+         "Q2_0": 18, "Q4_K": 144}
 # the Engram types the engine reads: the values in a block, the bytes of a row of 256 values the pack records for each,
 # and the ggml type. F8_E4M3_RAW is type 43 as the standalone MXFP8 table stores it (a scale, then 32 codes).
-ENGRAM_BLOCK_VALUES = {"IQ4_NL": 32, "Q5_K": 256, "Q6_K": 256, "MXFP4": 32, "F8_E4M3_RAW": 32}
-ENGRAM_ROW_BYTES = {"IQ4_NL": 144, "Q5_K": 176, "Q6_K": 210, "MXFP4": 136, "F8_E4M3_RAW": 264}
-GGML_TYPE = {"IQ4_NL": 20, "Q5_K": 13, "Q6_K": 14, "MXFP4": 39, "F8_E4M3_RAW": 43}
+ENGRAM_BLOCK_VALUES = {"IQ4_NL": 32, "Q5_K": 256, "Q6_K": 256, "MXFP4": 32, "F8_E4M3_RAW": 32,
+                       "Q2_0": 64, "Q4_K": 256}
+ENGRAM_ROW_BYTES = {"IQ4_NL": 144, "Q5_K": 176, "Q6_K": 210, "MXFP4": 136, "F8_E4M3_RAW": 264,
+                    "Q2_0": 72, "Q4_K": 144}
+GGML_TYPE = {"IQ4_NL": 20, "Q5_K": 13, "Q6_K": 14, "MXFP4": 39, "F8_E4M3_RAW": 43, "Q2_0": 42, "Q4_K": 12}
 GU = ["IQ1_S", "IQ2_XXS"]          # gate/up type per layer
 DOWN = ["IQ2_XXS", "IQ1_S"]        # down type per layer
 
@@ -131,7 +134,7 @@ class DeepSeek41Test(unittest.TestCase):
                 convert.convert(self.args(gguf=[str(gguf)], out=str(out)))
                 m = ModelFile(str(out))
                 table = self.raw["per_layer_token_embd.weight"]
-                self.assertEqual(len(table), ROWS * rb)          # one super-block, or eight 17-, 18- or 33-byte blocks
+                self.assertEqual(len(table), ROWS * rb)          # block geometry of the row type, byte for byte
                 self.assertEqual(m.read("engram"), table)        # byte for byte, requantized by no one
                 e = json.loads(m.read("meta"))["engram"]
                 self.assertEqual((e["type"], e["type_id"], e["row_values"], e["row_bytes"], e["bytes"]),
@@ -161,15 +164,28 @@ class DeepSeek41Test(unittest.TestCase):
         finally:
             convert.export_tokenizer = orig
 
+    def test_engram_block_geometry_matches_the_formats(self):
+        """Literal block geometry and row bounds, independent of ENGRAM_BLOCKS itself."""
+        from arch import deepseek41 as ds41_arch
+        expected = {12: (256, 144), 13: (256, 176), 14: (256, 210), 20: (32, 18), 39: (32, 17),
+                    42: (64, 18), 43: (32, 33)}
+        self.assertEqual(ds41_arch.ENGRAM_BLOCKS, expected)
+        self.assertEqual(ds41_arch.engram_row_bytes(42, 256), 72)     # Q2_0: four 18-byte blocks of 64 values
+        self.assertEqual(ds41_arch.engram_row_bytes(12, 256), 144)    # Q4_K: one 144-byte super-block of 256 values
+        self.assertEqual(ds41_arch.engram_row_bytes(42, 512), 144)
+        self.assertEqual(ds41_arch.engram_row_bytes(12, 512), 288)
+        for tid, rv in ((42, 63), (42, 65), (42, 0), (12, 128), (12, 33), (12, 0), (8, 256)):
+            self.assertEqual(ds41_arch.engram_row_bytes(tid, rv), 0, (tid, rv))
+
     def test_an_engram_type_the_engine_cannot_read_is_refused(self):
-        # Q4_K is 144 bytes a 256-value block: the shard holds whole blocks, so the table's type is what refuses it
+        # Q8_0 is 34 bytes a 32-value block (272 bytes a 256-value row): whole blocks, so the type is what refuses it
         g = GGUFWriter()
         g.add("general.architecture", "deepseek41")
-        g.add_raw("per_layer_token_embd.weight", [256, ROWS], "Q4_K", bytes(ROWS * 144))
-        p = g.write(self.t / "q4k-00001-of-00001.gguf")
+        g.add_raw("per_layer_token_embd.weight", [256, ROWS], "Q8_0", bytes(ROWS * 272))
+        p = g.write(self.t / "q8_0-00001-of-00001.gguf")
         with self.assertRaises(SystemExit) as cm:
             convert.convert(self.args(gguf=[str(p)]))
-        self.assertIn("IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8", str(cm.exception))
+        self.assertIn("IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0 or Q4_K", str(cm.exception))
 
     def test_bad_dense_tensor_type_is_refused_by_convert(self):
         for name, ty, want in (

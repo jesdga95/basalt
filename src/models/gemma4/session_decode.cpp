@@ -2,6 +2,9 @@
 // on a window's rows, and the assistant drafter's drafts.
 #include "models/gemma4/session_internal.hpp"
 
+#include "basalt/core/capture_or_direct.hpp"
+#include "basalt/core/load_progress.hpp"
+
 namespace basalt::models::gemma4 {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
@@ -139,12 +142,15 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 // the KV format and the experts' placement (a community row reads both); a dense model has no expert to spill
 std::string Session::info_words() const {
     const std::string kv = m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
+    const std::string room = m_.elastic_room_bytes() > 0
+        ? " " + core::kv_room_word(core::LoadProgress::cuda(m_.device()), m_.elastic_room_bytes(), m_.elastic_room_tokens()) : std::string();
     core::ExpertTier* t = m_.tier();
-    return t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
-                   " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
-             : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
-                   " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + " " +
-                   program::spill_words({});   // dense: the weights on the card and the embedding in RAM, as the dense stack reports
+    return (t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
+                    " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
+              : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
+                    " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + " " +
+                    program::spill_words({})) +
+           room;   // dense: the weights on the card and the embedding in RAM, as the dense stack reports
 }
 
 // A dense pack's weights as the server's map: each layer's projection bytes, all on the one card (a pack with routed
@@ -198,14 +204,15 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         auto it = ds_.graphs.find(n);
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
-        } else if (ds_.direct.insert(n).second) {
+        } else if (ds_.direct.insert(n).second || ds_.nocapture.count(n) != 0) {
             draft_chain(n);
         } else {
             core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
-            draft_chain(n);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
-            ds_.graphs.emplace(n, std::move(gr));
+            const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(n); },
+                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+            if (ran == core::CaptureRun::Failed) return {model::Status::Error, "gemma4: the drafter: " + err};
+            if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(n, std::move(gr));
+            else ds_.nocapture.insert(n), note_no_graph();
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("gemma4: the drafter: ") + e.what()};

@@ -183,6 +183,12 @@ class SourceModel:
             for t in g.tensors:
                 if EXPERT_ANY_RE.match(t.name) and not EXPERT_RE.match(t.name):
                     raise ConvertError(f"{p.name}: unsupported expert tensor {t.name}")
+                # Some writers pad every GGUF shape to four axes. A pruned model can still have one expert:
+                # keep its axis on both the router matrix and the stacked expert weights.
+                if len(t.shape) == 4:
+                    rank = 3 if t.name.endswith("_exps.weight") else 2 if t.name.endswith(".ffn_gate_inp.weight") else 1
+                    while len(t.shape) > rank and t.shape[-1] == 1:
+                        t.shape.pop()
                 n = self.size_of(t.name, t)
                 if n is not None and g.data_start + t.offset + n > size and t.name in described:
                     self.short.add(t.name)

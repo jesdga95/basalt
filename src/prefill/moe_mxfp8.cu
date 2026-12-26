@@ -709,7 +709,7 @@ static void plan_blocks_for(const int32_t* bounds, int n, int32_t* blk_off, void
     int p2 = 1;
     while (p2 < n) p2 <<= 1;
     plan_blocks_kernel<<<1, p2, 0, (cudaStream_t) stream>>>(bounds, n, blk_off, block_tokens);
-    ck("plan_blocks");
+    ck(name);
 }
 
 void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
