@@ -195,6 +195,9 @@ private:
                     std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err,
                     void* input_ready_event = nullptr);
     bool finish_share(Share& s, void* stream, std::string& err, void* rows_over = nullptr);
+    static double lab_cpu_row_ms();
+    bool lab_cpu_share(int il, int T, const float* w, const std::vector<std::vector<int32_t>>& by, const std::vector<int>& used, Share& s,
+                       std::vector<uint8_t>& stays, std::vector<int32_t>& tok_row, std::string& err);
     void plan_peer();
     bool start_ahead();
     void release_done(bool wait_oldest);
@@ -205,7 +208,7 @@ private:
     bool issue_next(std::string& err);
     bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
                       std::string& err, cudaEvent_t input_ready);
-    void stop_prefetch();
+    cudaError_t stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
     bool stage_next(int il, std::string& err);
@@ -383,12 +386,26 @@ private:
     void votes_take(int il);
     void guess(int il);
     bool next_open();
+    bool next_ready(const ExpertLayer& el);
     void next_routed(int il, const std::vector<std::vector<int32_t>>& by);
     void next_need(int il, const std::vector<int>& used);
     void next_pump();
     void next_free(int stage) { for (auto& n : next_) if (n->drain == stage) n->drain = -1; }
     int next_piece(int il, int e) const;
     void next_end();
+    // The file's experts one layer of a short chunk routes to, read into the pinned ring in the order its launches take them.
+    struct LayerFiles {
+        std::vector<int> experts;
+        size_t first = 0, end = 0, next = 0;   // the ones being read, and the next one a launch takes
+    };
+    LayerFiles files_;
+    uint8_t* file_at_ = nullptr;                           // the first ring place
+    std::vector<core::FileReads::ReadState> file_ready_;   // [ring place]
+    cudaEvent_t ring_free_ = nullptr;                      // the last copy out of the ring
+    bool in_file(int tl, int e) const;
+    prefillp::FileSpan file_place(int tl, int e) const;
+    bool start_files(int tl, std::string& err);
+    const uint8_t* take_file(int tl, int e, std::string& err);
     size_t file_stride_ = 0;
     cudaEvent_t file_free_[prefillp::kFileBanks] = {};
     std::vector<const uint8_t*> primed_;
