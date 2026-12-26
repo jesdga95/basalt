@@ -299,6 +299,19 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         holds[0].positions = std::max<int64_t>(holds[0].positions, (int64_t) ids.size());
         holds[0].active = holds[0].active || solo_busy;
     }
+    struct ImagesDone {
+        basalt::model::ModelSession& session;
+        bool active = true;
+        ~ImagesDone() noexcept {
+            if (!active) return;
+            try { session.images_done(); }
+            catch (...) { basalt::log::error("basalt serve", "image encoder cleanup failed"); }
+        }
+        void finish() {
+            active = false;
+            session.images_done();
+        }
+    } images_done{session()};
     session().images_begin(holds);
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
@@ -464,7 +477,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             }
         }
     }
-    session().images_done();
+    images_done.finish();
     // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
     if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
