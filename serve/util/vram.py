@@ -52,6 +52,20 @@ def gpu_count() -> int:
     return n
 
 
+def gpu_uuid(index: int) -> str | None:
+    """Return a physical GPU UUID even if CUDA masks the GPU from the engine."""
+    nv = _Nvml(index)
+    if not nv.ok():
+        return None
+    name = ctypes.create_string_buffer(96)
+    try:
+        if nv.lib.nvmlDeviceGetUUID(nv.dev, name, ctypes.c_uint(len(name))) == 0:
+            return name.value.decode("ascii")
+    except (AttributeError, OSError, UnicodeError):
+        pass
+    return None
+
+
 def process_by_gpu(pid: int, gpus: list[int] | None = None) -> dict[int, int] | None:
     """The memory process `pid` holds on each GPU, in MiB ({gpu: MiB}, the GPUs it is on); None when NVML does not list
     the process anywhere or cannot read its memory (a container, Windows): the caller must not take that for zero."""

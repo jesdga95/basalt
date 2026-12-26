@@ -40,6 +40,7 @@ from serve.pool_load import load_replicas_parallel, parallel_loads_admitted
 from serve.prometheus import Peaks, note_peaks
 from serve.router_status import RouterStatus
 from serve.service_core import Outcome
+from serve.service_load import wake_replicas
 from serve.session_dates import SessionDates
 from serve.service_sleep import available_ram_mib
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
@@ -445,7 +446,7 @@ class Router(RouterStatus):
                     close()
         self.stop_telemetry()
 
-    def sleep_control(self, wake: bool = False) -> str:
+    def sleep_control(self, wake: bool = False, gpu: int | None = None) -> str:
         """An external owner takes or returns the GPU between turns, for every loaded model at once; no swap or request
         may overlap."""
         with self.cv:
@@ -453,10 +454,13 @@ class Router(RouterStatus):
                 return Outcome("busy", "another model is swapping, unloading or serving a request")
             generation = self._pause_generation
             if (self.multi or self.pools) and not self.slept and not self.active:
-                if wake and self.paused:    # a pause unloaded everything, the next request can load its model
-                    self.paused = False
-                    self.cv.notify_all()
-                    return "awake"
+                if wake:
+                    if gpu is not None:
+                        raise ValueError("GPU migration requires a sleeping engine")
+                    if self.paused:        # a pause unloaded everything, the next request can load its model
+                        self.paused = False
+                        self.cv.notify_all()
+                        return "awake"
                 return "not loaded"
             svcs = list(self.slept or self.active or [self.front])
             self._sleep_control = True
@@ -465,10 +469,7 @@ class Router(RouterStatus):
         try:
             result = "not loaded"
             if wake:
-                for replica in replicas:
-                    result = replica.wake()
-                    if result != "awake":
-                        break
+                result = wake_replicas(replicas, gpu)
             else:
                 results = []
                 try:
@@ -520,7 +521,7 @@ class Router(RouterStatus):
             return "busy"
         return "unloaded" if "unloaded" in results else "not loaded"
 
-    def sleep_model(self, svc, wake: bool = False) -> str:
+    def sleep_model(self, svc, wake: bool = False, gpu: int | None = None) -> str:
         """One model sleeps as idle-sleep does (its VRAM freed, its next request wakes it) or wakes, every loaded replica
         of a pool, while the others serve. It holds the model like an unload: no swap, unload, load or hold overlaps it."""
         svc = base_of(svc)
@@ -537,7 +538,9 @@ class Router(RouterStatus):
             self._unloading = svc                       # its new requests wait, and no swap starts
         want = "awake" if wake else "asleep"
         try:
-            results = [r.wake() if wake else r.sleep() for r in replicas]
+            if gpu is not None and len(replicas) != 1:
+                raise ValueError("GPU migration requires exactly one loaded engine")
+            results = [r.wake(**({"gpu": gpu} if gpu is not None else {})) if wake else r.sleep() for r in replicas]
             return next((r for r in results if r != want), want)
         finally:
             with self.cv:

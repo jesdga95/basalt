@@ -11,6 +11,7 @@ from serve.handler import serve
 from serve.router import Router, WAITING
 from serve.service import Service
 from serve.startup import RETRY_AFTER_S
+from serve.tests import test_router
 from serve.tests.test_sleep_control import ControlledEngine
 from serve.util.text import ByteTokenizer
 
@@ -205,6 +206,24 @@ class PauseControl(unittest.TestCase):
         self.svc.api_key = "test-key"
         self.assertEqual(self.post("/pause")[0], 401)
         self.assertEqual(self.post("/pause", Authorization="Bearer test-key")[0], 200)
+
+
+class MultiModelPauseControl(test_router.Base):
+    def test_targeted_wake_without_a_sleeping_engine_keeps_admission_paused(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        status, body = self.post("/pause", {"unload": True})
+        self.assertEqual((status, json.loads(body)), (200, {"status": "paused", "unload": "unloaded"}))
+
+        status, body = self.post("/wake", {"gpu": 999})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body)["error"]["message"], "GPU migration requires a sleeping engine")
+        self.assertTrue(self.get("/health")[1]["paused"])
+        self.assertEqual(self.chat("A")[0], 503)
+        self.assertEqual(self.order(), [("start", "A"), ("end", "A")])
+
+        status, body = self.post("/wake", {})
+        self.assertEqual((status, json.loads(body)), (200, {"status": "awake"}))
+        self.assertEqual(self.chat("A")[0], 200)
 
 
 if __name__ == "__main__":
