@@ -59,6 +59,47 @@
 #include "native_mmvq_q80_mma.cuh"
 
 namespace basalt::kernels {
+namespace {
+
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
+                                           Q81Block* __restrict__ y, int n_in) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
+    const float xi = x[i];
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);   // q8_1_finite.hpp - the same bits for every finite block
+    const int8_t q = q8_1_quant(xi, d, amax);
+    y[i / Q8K].qs[i % Q8K] = q;
+    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate,
+                                                   const float* __restrict__ up,
+                                                   Q81Block* __restrict__ y, int n_in) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
+    const float gi = gate[i];
+    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);   // q8_1_finite.hpp - the same bits for every finite block
+    const int8_t q = q8_1_quant(xi, d, amax);
+    y[i / Q8K].qs[i % Q8K] = q;
+    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+
+bool g_multi_exact = true;   // the upstream layout is not the default
+
+}  // namespace
+
+void mmvq_files::load_mmvq() { cuda_launch::load_module<native_quantize_q8_1_kernel>(); }
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
 bool native_mmvq_multi_exact() { return g_multi_exact; }
@@ -77,7 +118,7 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     validate_quant_shape(n_in, ncols);
     validate_pointer(x);
     validate_pointer(x_q8_1);
-    validate_stream(stream);
+    begin_launch(stream);
     // Columns are contiguous and n_in is a multiple of 32, so ncols columns quantize as one vector of
     // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
@@ -93,7 +134,7 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     validate_pointer(gate);
     validate_pointer(up);
     validate_pointer(x_q8_1);
-    validate_stream(stream);
+    begin_launch(stream);
     const int n_total = n_in * ncols;
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     launch_pdl(native_swiglu_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream),
@@ -108,9 +149,9 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
-        launch_multi<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        mmvq_files::launch_kquant_columns(13, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
     }
@@ -136,7 +177,7 @@ void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     validate_pointer(x);
     validate_pointer(scratch_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q5_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
@@ -148,7 +189,7 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
         launch_multi<Q20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -175,7 +216,7 @@ void native_q2_0_f32(const void* weights, const float* x, void* scratch_q8_1,
     validate_pointer(x);
     validate_pointer(scratch_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q2_0_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
@@ -187,7 +228,7 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
         launch_multi<Q3KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -213,7 +254,7 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
         if (g_multi_exact && g_mmvq_mma && ncols >= g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0)) {
             if (const int sms = mmvq_mma_sms()) {
@@ -246,9 +287,9 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
-        launch_multi<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        mmvq_files::launch_kquant_columns(12, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
     }
@@ -272,9 +313,9 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
-        launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        mmvq_files::launch_kquant_columns(14, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
     }
@@ -299,7 +340,7 @@ void native_q6_k_mmvq_rows(const void* weights, const int32_t* rows, const void*
     validate_pointer(rows);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* w = static_cast<const Q6KBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
@@ -327,7 +368,7 @@ void native_shexp_q6k(const float* x, void* x_q8_1, const void* w_gate, const vo
     validate_pointer(w_up);
     validate_pointer(w_down);
     validate_pointer(w_gate_inp);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
     const auto* wg = static_cast<const Q6KBlock*>(w_gate);
@@ -377,7 +418,7 @@ void native_q8_0_mmvq_heads(const void* weights, const void* x_q8_1, float* y, i
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* w = static_cast<const Q80Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
@@ -397,7 +438,7 @@ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int 
     if (seg.n < 1 || seg.n > 3) throw std::invalid_argument("native_q8_0_mmvq_segments takes 1 to 3 segments");
     validate_shape(n_in, ncols, 32);
     validate_pointer(weights);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* w = static_cast<const Q80Block*>(weights);
     const auto s = static_cast<cudaStream_t>(stream);
     const std::size_t row_bytes = std::size_t(n_in / 32) * sizeof(Q80Block);
@@ -463,7 +504,7 @@ void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int
     validate_pointer(planes);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* codes = static_cast<const int8_t*>(planes);
     const Q8Planes w{codes, reinterpret_cast<const half*>(codes + std::size_t(n_out) * n_in), nullptr};
     const int row0 = 0;
@@ -477,7 +518,7 @@ void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8
     if (seg.n < 1 || seg.n > 3) throw std::invalid_argument("native_q8_planes_mmvq_segments takes 1 to 3 segments");
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(planes);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* codes = static_cast<const int8_t*>(planes);
     const Q8Planes w1{codes, reinterpret_cast<const half*>(codes + std::size_t(total_rows) * n_in), nullptr};
     const Q8Planes w[3] = {w1, w1, w1};
@@ -496,7 +537,7 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     if (n < 1 || n > 3) throw std::invalid_argument("native_i8row_mmvq_multi takes 1 to 3 matrices");
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(x_q8_1);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 3) {   // the tensor-core tiles: the same chain
         native_i8row_mmvq_tiles_multi(mats, n, x_q8_1, n_in, ncols, stream);
         return;
@@ -541,7 +582,7 @@ void native_i8row_swiglu_down(const float* gate, const float* up, const void* we
     validate_pointer(gate);
     validate_pointer(up);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     I8Mats m{};
     const int end = (n_out + 3) / 4;
     for (int i = 0; i < 3; ++i) {
@@ -567,7 +608,7 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* codes = static_cast<const int8_t*>(weights);
     if (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
         const I8RowMat m{weights, y, n_out};
@@ -590,7 +631,7 @@ void native_i8row_mmvq_tiles_multi(const I8RowMat* mats, int n, const void* x_q8
     if (n < 1 || n > 3) throw std::invalid_argument("native_i8row_mmvq_tiles_multi takes 1 to 3 matrices");
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(x_q8_1);
-    validate_stream(stream);
+    begin_launch(stream);
     Q8Planes w[3] = {};
     int row0[3] = {}, n_out[3] = {};
     const Q81Block* xs[3] = {};
@@ -616,7 +657,7 @@ void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Se
     if (seg.n < 1 || seg.n > 3) throw std::invalid_argument("native_i8row_mmvq_segments takes 1 to 3 segments");
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(weights);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* codes = static_cast<const int8_t*>(weights);
     const Q8Planes w1{codes, nullptr, reinterpret_cast<const float*>(codes + std::size_t(total_rows) * n_in)};
     const Q8Planes w[3] = {w1, w1, w1};
@@ -637,7 +678,7 @@ void native_q8_0_mmvq_stream(const void* weights, const void* x_q8_1, float* y, 
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* w = static_cast<const Q80Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
@@ -707,6 +748,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&
                        ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
     if (tiled) {
+        mmvq_files::load_modules();
         if (g_multi_exact && n_out > 0 && n_in > 0 &&
             weights && (reinterpret_cast<std::uintptr_t>(weights) % 4 == 0) &&
             x_q8_1 && (reinterpret_cast<std::uintptr_t>(x_q8_1) % 4 == 0) &&

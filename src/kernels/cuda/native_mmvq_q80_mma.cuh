@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include "native_mmvq_files.hpp"
 #include "native_mmvq_iq4xs_mma.cuh"
 #include "native_mmvq_staged.cuh"
 
@@ -257,8 +258,10 @@ void validate_pointer(const void* p) {
         throw std::invalid_argument("native MMVQ requires non-null 4-byte aligned device pointers");
     }
 }
-void validate_stream(void* stream) {
+// the last step before a launch: the stream's check, and the modules
+void begin_launch(void* stream) {
     if (!stream) throw std::invalid_argument("native MMVQ requires an explicit non-null CUDA stream");
+    mmvq_files::load_modules();
 }
 void launch_check() {
     const auto error = cudaGetLastError();
@@ -276,7 +279,7 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
         launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
