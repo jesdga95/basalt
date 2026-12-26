@@ -140,6 +140,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         prompt_->use(0);
     } catch (const std::exception& e) {
+        if (join_pending_) {
+            cudaStreamSynchronize(side_);
+            join_pending_ = false;
+        }
+        scan_fork_ = -1;
         prompt_->hold(false);
         err = e.what();
         return false;
