@@ -68,7 +68,7 @@ set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIO
 # the same Q2_0 rows with the AVX-VNNI instructions, called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/q2_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 find_package(Threads REQUIRED)
-target_link_libraries(kernels_cpu PUBLIC Threads::Threads platform)
+target_link_libraries(kernels_cpu PUBLIC Threads::Threads platform trace)
 
 # ---- ggml, extracted ----
 #
