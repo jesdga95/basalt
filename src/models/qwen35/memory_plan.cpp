@@ -15,9 +15,8 @@ namespace basalt::models::qwen35 {
 // keeping its margin and the main card its reserve; no KV pool
 static void plan_split_memory(const model::MemoryAsk& ask, const GgufFile& gg, const dense::Geometry& g, dense::Options o,
                        const dense::BlockDrafter& bd, model::MemoryPlan& p) {
-    if (o.kv_fp4 || o.kv_k8v5) {
-        p.why = std::string("gpu-mode split: --kv ") + (o.kv_fp4 ? "nvfp4" : "k8v5") +
-                " keeps every cell on the main card, and the layer cut moves fp16 and int8 cells; use one card (gpu 0) or --kv int8";
+    if (o.kv_k8v5) {
+        p.why = "gpu-mode split: --kv k8v5 keeps every cell on the main card, and the layer cut moves fp16, int8 and nvfp4 cells; use one card (gpu 0) or --kv int8";
         return;
     }
     o.kv_pool = false;
