@@ -1,10 +1,10 @@
 // src/models/mistral5/kernels/tp_latent_ar_norm_helpers.cuh - helpers for tp_latent_ar_norm_kernel in tp_ops.cu: the
 // host-doorbell spin for a row, and the BASALT_TP_TIMING segment timing (§7.2-lite for TP: block-0 clock64 segment
-// sums in cycles, buckets by rows<=4 / 5..31 / >=32; segments: 0 entry->bell done, 1 merge read, 2 exchange wait,
-// 3 pairsum+norm).
+// sums in cycles, buckets by
+// rows<=4 / 5..31 / >=32; segments: 0 entry->bell done, 1 merge read, 2 exchange wait, 3 pairsum+norm).
 //
-// Part of tp_ops.cu: it is included there in the tp_latent_combine_allreduce_norm section, after tp_sync_args.cuh,
-// inside the same anonymous namespace.
+// Part of tp_ops.cu: it is included there in the tp_latent_combine_allreduce_norm section, inside the same
+// anonymous namespace (SyncArgs comes from tp_exchange.cuh).
 static void tpseg_ensure() {
     if (g_tpseg_mapped) return;
     if (cudaHostAlloc((void**) &g_tpseg_mapped, 3 * 4 * sizeof(unsigned long long), cudaHostAllocMapped) != cudaSuccess) return;
