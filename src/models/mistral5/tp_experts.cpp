@@ -93,25 +93,46 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
     p.act_stride = (p.act_stride + 63) / 64 * 64;
     const cpu::PoolAffinity aff = cfg.pool_affinity_given ? cfg.pool_affinity : cpu::PoolAffinity::All;
     p.pool = std::make_unique<cpu::ExpertPool>(cpu::start_pool_workers(cfg.pool_workers, cfg.pool_affinity_given, aff), aff);
-    // the RAM tier: every expert of every layer, one span a layer, read in the start's one pass
-    for (int l = 0; l < p.NL; ++l) p.ram_total += core::ram_padded(p.blob_bytes(l) * (uint64_t) p.NE);
-    if (!tp_ram_fits(p.ram_total, cfg.resident_budget, platform::pinnable_memory(), cfg.host_staging,
-                     platform::ram_reserve(), err)) return false;
-    const bool huge = !core::pin_reaches_cma(p.ram_total);
-    p.ram.resize((size_t) p.NL);
-    const int file = reads.file_fd(cfg.fd);
-    for (int l = 0; l < p.NL; ++l) {
-        const uint64_t span = p.blob_bytes(l) * (uint64_t) p.NE;
-        if (!p.ram[(size_t) l].allocate(span, true, huge, /*all_devices=*/true))
-            return refuse(err, "cannot allocate the RAM expert tier (" + std::to_string(p.ram_total >> 20) + " MiB)");
-        core::LoadItem it;
-        it.file = file;
-        it.off = cfg.experts_range.offset + cfg.layers[(size_t) l].offset;
-        it.bytes = span;
-        it.host = p.ram[(size_t) l].data();
-        reads.add(it);
+    // Size RAM tier (full-RAM when it fits, else unbacked VRAM homes with off-card experts + swap spares in RAM).
+    uint64_t full_ram = 0;
+    for (int l = 0; l < p.NL; ++l) full_ram += core::ram_padded(p.blob_bytes(l) * (uint64_t) p.NE);
+    const uint64_t pinnable = platform::pinnable_memory(), reserve = platform::ram_reserve();
+    std::string full_err;
+    const bool full_fits = tp_ram_fits(full_ram, cfg.resident_budget, pinnable, cfg.host_staging, reserve, full_err);
+    uint64_t fr[2];
+    if (!p.free_bytes(worker, fr)) return refuse(err, "cannot read the cards' free memory");
+    const uint64_t need[2] = {cfg.need_r0, cfg.need_r1};
+    auto plan_for_ram = [&](uint64_t ram_est, TpSlotSplit& out, int64_t short_out[2], std::string& e) -> bool {
+        const uint64_t side = tp_cache_side_bytes(p.floor_bytes, ram_est, p.NL, p.NE, p.pairs);
+        int64_t avail[2];
+        for (int r = 0; r < 2; ++r) avail[r] = fr[r] > need[r] + side ? (int64_t) ((fr[r] - need[r] - side) / cfg.slot_bytes) : 0;
+        return tp_plan_split(out, avail, p.NM, p.NE, cfg.top_k, p.mtp, cfg.expert_cache, cfg.diag_tier_vram,
+                             cfg.layer_weights, fr[0] + fr[1], cfg.vram_reserve_mib, e, short_out);
+    };
+    TpSlotSplit sp;
+    int64_t short_of[2] = {-1, -1};
+    if (full_fits) {
+        p.homes_mode = false;
+        p.ram_total = full_ram;
+        p.ram_used.assign((size_t) p.NL, p.NE);
+        p.ram_cap.assign((size_t) p.NL, p.NE);
+        p.has_spare.assign((size_t) p.NL, 0);
+        if (!plan_for_ram(p.ram_total, sp, short_of, err)) return false;
+    } else {
+        p.homes_mode = true;
+        TpSlotSplit sp0;
+        if (!plan_for_ram(full_ram, sp0, short_of, err)) return false;
+        const uint64_t est_ram = tp_homes_ram_bytes(cfg.layers, p.NE, sp0, !cfg.diag_tier_frozen, core::ram_padded);
+        if (!plan_for_ram(est_ram, sp, short_of, err)) return false;
+        p.ram_total = tp_homes_ram_bytes(cfg.layers, p.NE, sp, !cfg.diag_tier_frozen, core::ram_padded, &p.ram_used,
+                                         &p.ram_cap, &p.has_spare);
+        if (!tp_ram_fits(p.ram_total, cfg.resident_budget, pinnable, cfg.host_staging, reserve, err, /*homes=*/true))
+            return false;
     }
-    reads.planned_ram_bytes += p.ram_total;
+    for (int r = 0; r < 2; ++r)
+        if (short_of[r] >= 0)
+            basalt::log::warn("basalt mistral5", "gpu-mode tensor experts: GPU %d holds %lld of the %lld asked a layer",
+                              p.dev[r], (long long) short_of[r], (long long) (r == 0 ? (cfg.diag_tier_vram + 1) / 2 : cfg.diag_tier_vram / 2));
     const size_t tn = p.tab_n();
     p.owner.assign(tn, kCpu), p.on_gpu.assign(tn, 0), p.slot.assign(tn, -1);
     p.looks.assign(tn, 0), p.uses.assign(tn, 0), p.stamp.assign(tn, 0);
@@ -120,7 +141,53 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
     p.ids_snap.assign((size_t) p.pairs, -1);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) p.NE, -1);
-    return p.size_caches(worker, err);
+    if (p.homes_mode) p.lent.init(tn);
+    if (!p.open_caches(sp, worker, err)) return false;
+    const bool huge = !core::pin_reaches_cma(p.ram_total);
+    p.ram.resize((size_t) p.NL);
+    const int file = reads.file_fd(cfg.fd);
+    for (int l = 0; l < p.NL; ++l) {
+        if (p.ram_cap[(size_t) l] <= 0) continue;
+        const uint64_t span = p.blob_bytes(l) * (uint64_t) p.ram_cap[(size_t) l];
+        if (!p.ram[(size_t) l].allocate(span, true, huge, /*all_devices=*/true))
+            return refuse(err, "cannot allocate the RAM expert tier (" + std::to_string(p.ram_total >> 20) + " MiB)");
+    }
+    if (!p.homes_mode) {
+        for (int l = 0; l < p.NL; ++l) {
+            core::LoadItem it;
+            it.file = file;
+            it.off = cfg.experts_range.offset + cfg.layers[(size_t) l].offset;
+            it.bytes = p.blob_bytes(l) * (uint64_t) p.NE;
+            it.host = p.ram[(size_t) l].data();
+            reads.add(it);
+        }
+    } else {
+        p.assign_initial(nullptr);
+        p.init_filled_main[0] = p.init_filled_main[1] = p.init_filled_mtp[0] = p.init_filled_mtp[1] = 0;
+        for (int l = 0; l < p.NL; ++l) {
+            const uint64_t layer_off = cfg.experts_range.offset + cfg.layers[(size_t) l].offset;
+            const uint64_t bb = p.blob_bytes(l);
+            for (int e = 0; e < p.NE; ++e) {
+                const size_t idx = (size_t) l * p.NE + e;
+                core::LoadItem it;
+                it.file = file;
+                it.off = layer_off + (uint64_t) e * bb;
+                it.bytes = bb;
+                if (const int32_t rs = p.ram_idx[idx]; rs >= 0) {
+                    it.host = p.ram_slot_ptr(l, rs);
+                } else {
+                    const int r = p.owner[idx];
+                    const int32_t s = p.slot[idx];
+                    it.dev = p.slot_ptr(r, s);
+                    it.device = p.dev[r];
+                    ++(p.is_mtp_slot(r, s) ? p.init_filled_mtp[r] : p.init_filled_main[r]);
+                }
+                reads.add(it);
+            }
+        }
+    }
+    reads.planned_ram_bytes += p.ram_total;
+    return true;
 }
 
 bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
@@ -129,6 +196,7 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     p.pinned.assign((size_t) p.NL, 0);
     int unpinned = 0;
     for (size_t l = 0; l < (size_t) p.NL; ++l) {
+        if (p.ram_cap[l] <= 0) { p.pinned[l] = 1; continue; }
         p.pinned[l] = l < p.pins.size() && (p.pins[l].registered_bytes > 0 || p.ram[l].allocation_pinned());
         unpinned += !p.pinned[l];
     }
@@ -137,21 +205,39 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     p.acts = (uint8_t*) platform::alloc_aligned(p.act_stride * (size_t) p.rows_cap, 64);
     if (!p.acts) return refuse(err, "cannot allocate the CPU activations");
     if (!p.alloc_tables(worker, err)) return false;
-    std::vector<int32_t> filled[2];
-    for (int l = 0; l < p.NL; ++l) {
-        size_t used[2] = {0, 0};
-        for (int rr = 0; rr < p.NE; ++rr)
-            for (const int r : {snake(rr), 1 - snake(rr)}) {
-                const std::vector<int32_t>& ls = p.lslots[r][(size_t) l];
-                if (used[r] >= ls.size()) continue;
-                p.assign(l, p.ranked(l, rr), r, ls[used[r]]); filled[r].push_back(ls[used[r]++]); break;
-            }
-    }
     std::vector<uint64_t> bbs((size_t) p.NL);
     for (int l = 0; l < p.NL; ++l) bbs[(size_t) l] = p.blob_bytes(l);
-    p.sparse_down_on = tp_ex_sparse::enable_sparse_down(p.NL, p.NE, p.width, p.cfg.n_ff_exp, bbs, p.ram, p.fmt,
-                                                        p.down_off, p.down_bytes);
-    if (!p.fill(worker, filled, err)) return false;
+    if (!p.homes_mode) {
+        std::vector<int32_t> filled[2];
+        p.assign_initial(filled);
+        p.sparse_down_on = tp_ex_sparse::enable_sparse_down(p.NL, p.NE, p.width, p.cfg.n_ff_exp, bbs, p.ram, p.fmt,
+                                                            p.down_off, p.down_bytes);
+        if (!p.fill(worker, filled, err)) return false;
+    } else {
+        p.sparse_down_on = tp_ex_sparse::enable_sparse_down(p.NL, p.NE, p.width, p.cfg.n_ff_exp, bbs, p.ram, p.fmt,
+                                                            p.down_off, p.down_bytes, &p.ram_used);
+        if (p.sparse_down_on) {
+            bool ok[2] = {true, true};
+            std::string e[2];
+            worker.run_pair(
+                [&] {
+                    const core::OnDevice on(p.dev[0]);
+                    ok[0] = tp_ex_homes::permute_device_downs(p.dev[0], p.total_slots[0], p.slot_exp[0],
+                                                              [&](int32_t s) { return p.slot_ptr(0, s); },
+                                                              p.down_off, p.down_bytes, p.width, p.cfg.n_ff_exp, p.copy_st[0], e[0]);
+                },
+                [&] {
+                    ok[1] = tp_ex_homes::permute_device_downs(p.dev[1], p.total_slots[1], p.slot_exp[1],
+                                                              [&](int32_t s) { return p.slot_ptr(1, s); },
+                                                              p.down_off, p.down_bytes, p.width, p.cfg.n_ff_exp, p.copy_st[1], e[1]);
+                });
+            if (!ok[0] || !ok[1]) return refuse(err, ok[0] ? e[1] : e[0]);
+        }
+        for (int r = 0; r < 2; ++r) {
+            if (p.init_filled_main[r] > 0) p.cache[r].note_filled(p.init_filled_main[r]);
+            if (p.init_filled_mtp[r] > 0) p.mtp_cache[r].note_filled(p.init_filled_mtp[r]);
+        }
+    }
     const uint64_t all = p.all_layers_mask();
     p.place(worker, all);
     if (!p.upload(nullptr, nullptr, worker, err, all)) return false;
@@ -161,8 +247,9 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     p.server = std::thread([&p] { p.serve(); });
     int64_t n[3] = {0, 0, 0};
     for (const uint8_t o : p.owner) ++n[o];
-    basalt::log::info("basalt mistral5", "tensor-mode experts: %lld on GPU %d, %lld on GPU %d, %lld through rank 0's doorbell "
-                      "(%d pool workers, RAM tier %.1f GiB)", (long long) n[0], p.dev[0], (long long) n[1], p.dev[1],
+    basalt::log::info("basalt mistral5", "tensor-mode experts%s: %lld on GPU %d, %lld on GPU %d, %lld through rank 0's doorbell "
+                      "(%d pool workers, RAM tier %.1f GiB)", p.homes_mode ? " (homes)" : "",
+                      (long long) n[0], p.dev[0], (long long) n[1], p.dev[1],
                       (long long) n[2], p.pool->workers(), (double) p.ram_total / 1073741824.0);
     return true;
 }
@@ -176,11 +263,19 @@ const uint8_t* TpExpertStore::resident_dev(int rank, int l, int e) const {
     return rank >= 0 && rank <= 1 && p.owner[idx] == rank ? p.slot_ptr(rank, p.slot[idx]) : nullptr;
 }
 const uint8_t* TpExpertStore::host_blob(int l, int e) const { return impl_->host_blob(l, e); }
-bool TpExpertStore::host_pinned(int l, int) const { return (size_t) l < impl_->pinned.size() && impl_->pinned[(size_t) l]; }
+bool TpExpertStore::host_pinned(int l, int e) const {
+    const Impl& p = *impl_;
+    if (p.homes_mode) {
+        const size_t idx = (size_t) l * p.NE + e;
+        return p.ram_idx[idx] >= 0 ? ((size_t) l < p.pinned.size() && p.pinned[(size_t) l]) : p.lent.is_pinned(idx);
+    }
+    return (size_t) l < p.pinned.size() && p.pinned[(size_t) l];
+}
 
 bool TpExpertStore::begin_window(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
     if (failed(err)) return false;
+    if (p.homes_mode && platform::ram_guard_level() != platform::RamLevel::Ok) p.lent.trim_idle(/*force=*/true);
     p.wake();
     p.close_logs();   // the windows before have run: their logs may be learned
     return p.ready(st0, st1, worker, err, false);
@@ -278,17 +373,66 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
         }
     }
     std::vector<std::pair<int32_t, int32_t>> moves[2];
+    std::vector<tp_ex_homes::EvictSrc> ev[2];
+    uint8_t* lent_buf[2] = {nullptr, nullptr};
+    uint32_t lent_ci[2] = {0, 0};
+    bool lent_pinned[2] = {false, false};
+    std::vector<uint64_t> lent_offs[2];
     for (int r = 0; r < 2; ++r) {
         if (keep_main[r] >= 0 || keep_mtp[r] >= 0) {
             const int64_t km = keep_main[r] >= 0 ? p.cache[r].slots_after_shrink(keep_main[r]) : -1;
             const int64_t kt = keep_mtp[r] >= 0 ? p.mtp_cache[r].slots_after_shrink(keep_mtp[r]) : -1;
-            p.plan_compact(r, km, kt, moves[r]);
+            p.plan_compact(r, km, kt, moves[r], ev[r]);
         }
     }
+    auto reserve_lent_pair = [&]() -> bool {
+        if (p.win_armed && p.win_ev) {
+            const core::OnDevice on(p.dev[0]);
+            (void) cudaEventSynchronize(p.win_ev);
+            p.win_armed = false;
+        }
+        p.lent.compact_sparse();
+        const uint64_t need[2] = {tp_ex_homes::LentStore::evict_bytes(ev[0]), tp_ex_homes::LentStore::evict_bytes(ev[1])};
+        TpLentRankPlan pl[2];
+        p.lent.plan_pair(need, pl);
+        worker.run_pair(
+            [&] {
+                const core::OnDevice on(p.dev[0]);
+                if (!ev[0].empty())
+                    lent_buf[0] = p.lent.reserve(0, ev[0], p.NE, lent_ci[0], lent_offs[0], lent_pinned[0],
+                                                 pl[0].want_pin, pl[0].use_slack, pl[0].allow_alloc, false);
+            },
+            [&] {
+                if (!ev[1].empty())
+                    lent_buf[1] = p.lent.reserve(1, ev[1], p.NE, lent_ci[1], lent_offs[1], lent_pinned[1],
+                                                 pl[1].want_pin, pl[1].use_slack, pl[1].allow_alloc, false);
+            });
+        for (int r = 0; r < 2; ++r) {
+            if (!ev[r].empty() && !lent_buf[r])
+                lent_buf[r] = p.lent.reserve(r, ev[r], p.NE, lent_ci[r], lent_offs[r], lent_pinned[r],
+                                             pl[r].want_pin, pl[r].use_slack, pl[r].allow_alloc, true);
+        }
+        p.lent.record_peaks();
+        if ((!ev[0].empty() && !lent_buf[0]) || (!ev[1].empty() && !lent_buf[1])) {
+            for (int r = 0; r < 2; ++r) if (lent_buf[r]) p.lent.cancel(r, lent_ci[r]);
+            return false;
+        }
+        return true;
+    };
+    if (p.homes_mode && !reserve_lent_pair()) {
+        basalt::log::warn("basalt mistral5", "tensor-mode experts (homes): out of host RAM backing lent experts");
+        return false;
+    }
+    for (int r = 0; r < 2; ++r)
+        if (keep_main[r] >= 0 || keep_mtp[r] >= 0) p.apply_compact(r, moves[r], ev[r]);
     bool ok0 = true, ok1 = true;
     worker.run_pair(
-        [&] { const core::OnDevice on(p.dev[0]); if (keep_main[0] >= 0 || keep_mtp[0] >= 0) ok0 = p.exec_compact_shrink(0, keep_main[0], keep_mtp[0], moves[0]); },
-        [&] { if (keep_main[1] >= 0 || keep_mtp[1] >= 0) ok1 = p.exec_compact_shrink(1, keep_main[1], keep_mtp[1], moves[1]); });
+        [&] { const core::OnDevice on(p.dev[0]); if (keep_main[0] >= 0 || keep_mtp[0] >= 0) ok0 = p.exec_compact_shrink(0, keep_main[0], keep_mtp[0], moves[0], ev[0], lent_buf[0], lent_offs[0], lent_pinned[0]); },
+        [&] { if (keep_main[1] >= 0 || keep_mtp[1] >= 0) ok1 = p.exec_compact_shrink(1, keep_main[1], keep_mtp[1], moves[1], ev[1], lent_buf[1], lent_offs[1], lent_pinned[1]); });
+    if (p.homes_mode) {
+        for (int r = 0; r < 2; ++r)
+            if (lent_buf[r]) p.lent.commit(r, lent_ci[r], ev[r], lent_offs[r], p.NE);
+    }
     p.dirty_mask = p.all_layers_mask();
     ++p.gen;
     return ok0 && ok1;
@@ -297,12 +441,69 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
 void TpExpertStore::lend_all(TpWorker& worker) {
     Impl& p = *impl_;
     p.settle(worker);
+    std::vector<tp_ex_homes::EvictSrc> ev[2];
     for (size_t idx = 0; idx < p.tab_n(); ++idx) {
         if (const uint8_t o = p.owner[idx]; o != kCpu) {
-            p.evicted[o].emplace_back((int) (idx / p.NE), (int) (idx % p.NE));
-            p.evict((int) (idx / p.NE), (int) (idx % p.NE));
+            const int l = (int) (idx / p.NE), e = (int) (idx % p.NE);
+            ev[o].push_back(tp_ex_homes::EvictSrc{p.slot[idx], l, e, p.blob_bytes(l)});
         }
     }
+    uint8_t* lent_buf[2] = {nullptr, nullptr};
+    uint32_t lent_ci[2] = {0, 0};
+    bool lent_pinned[2] = {false, false};
+    std::vector<uint64_t> lent_offs[2];
+    if (p.homes_mode) {
+        if (p.win_armed && p.win_ev) {
+            const core::OnDevice on(p.dev[0]);
+            (void) cudaEventSynchronize(p.win_ev);
+            p.win_armed = false;
+        }
+        p.lent.compact_sparse();
+        const uint64_t need[2] = {tp_ex_homes::LentStore::evict_bytes(ev[0]), tp_ex_homes::LentStore::evict_bytes(ev[1])};
+        TpLentRankPlan pl[2];
+        p.lent.plan_pair(need, pl);
+        worker.run_pair(
+            [&] {
+                const core::OnDevice on(p.dev[0]);
+                if (!ev[0].empty())
+                    lent_buf[0] = p.lent.reserve(0, ev[0], p.NE, lent_ci[0], lent_offs[0], lent_pinned[0],
+                                                 pl[0].want_pin, pl[0].use_slack, pl[0].allow_alloc, false);
+            },
+            [&] {
+                if (!ev[1].empty())
+                    lent_buf[1] = p.lent.reserve(1, ev[1], p.NE, lent_ci[1], lent_offs[1], lent_pinned[1],
+                                                 pl[1].want_pin, pl[1].use_slack, pl[1].allow_alloc, false);
+            });
+        for (int r = 0; r < 2; ++r)
+            if (!ev[r].empty() && !lent_buf[r])
+                lent_buf[r] = p.lent.reserve(r, ev[r], p.NE, lent_ci[r], lent_offs[r], lent_pinned[r],
+                                             pl[r].want_pin, pl[r].use_slack, pl[r].allow_alloc, true);
+        p.lent.record_peaks();
+        if ((!ev[0].empty() && !lent_buf[0]) || (!ev[1].empty() && !lent_buf[1])) {
+            for (int r = 0; r < 2; ++r) if (lent_buf[r]) p.lent.cancel(r, lent_ci[r]);
+            p.fail("out of host RAM backing experts for lend_all (needs " +
+                   std::to_string((need[0] + need[1]) >> 20) + " MiB above reserve)");
+            return;
+        }
+        bool ok[2] = {true, true};
+        auto save_r = [&](int r) {
+            bool need_sync = false;
+            ok[r] = tp_ex_homes::save_evicted(
+                ev[r], [&](int32_t s) { return p.slot_ptr(r, s); }, lent_buf[r], lent_offs[r], lent_pinned[r],
+                (size_t) p.cfg.slot_bytes, p.bounce[r], p.copy_st[r], need_sync);
+            if (ok[r] && need_sync) ok[r] = cudaStreamSynchronize(p.copy_st[r]) == cudaSuccess;
+        };
+        worker.run_pair([&] { const core::OnDevice on(p.dev[0]); save_r(0); }, [&] { save_r(1); });
+        if (!ok[0] || !ok[1]) {
+            for (int r = 0; r < 2; ++r) if (lent_buf[r]) p.lent.cancel(r, lent_ci[r]);
+            p.fail("saving evicted experts before lend_all");
+            return;
+        }
+        for (int r = 0; r < 2; ++r)
+            if (lent_buf[r]) p.lent.commit(r, lent_ci[r], ev[r], lent_offs[r], p.NE);
+    }
+    for (int r = 0; r < 2; ++r)
+        for (const auto& s : ev[r]) p.evicted[r].emplace_back(s.layer, s.expert), p.evict(s.layer, s.expert);
     for (int r = 0; r < 2; ++r) {
         if ((p.cache[r].valid() && p.cache[r].segmented()) || (p.mtp_cache[r].valid() && p.mtp_cache[r].segmented()))
             p.shrink_cache(r, 0, worker);
@@ -357,14 +558,24 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
                 if (p.empty_slot(r, l) >= 0) has_empty = true;
     }
     if (gained[0] + gained[1] == 0 && !has_empty) {
-        if (!restore) { p.evicted[0].clear(); p.evicted[1].clear(); }
+        if (!restore && !p.homes_mode) { p.evicted[0].clear(); p.evicted[1].clear(); }
         return true;
     }
     p.dirty_mask = p.all_layers_mask();
     ++p.gen;
-    if (restore) return p.refill(worker, err);
-    p.evicted[0].clear();
-    p.evicted[1].clear();
+    if (restore) {
+        if (!p.refill(worker, err)) return false;
+        if (p.homes_mode) {
+            if (p.win_armed && p.win_ev) {
+                const core::OnDevice on(p.dev[0]);
+                (void) cudaEventSynchronize(p.win_ev);
+                p.win_armed = false;
+            }
+            p.lent.compact_sparse();
+        }
+        return true;
+    }
+    if (!p.homes_mode) { p.evicted[0].clear(); p.evicted[1].clear(); }
     return true;
 }
 
@@ -397,6 +608,11 @@ size_t TpExpertStore::down_off() const { return impl_->down_off; }
 bool TpExpertStore::off_card() const { return impl_->server.joinable(); }
 bool TpExpertStore::frozen() const { return impl_->cfg.diag_tier_frozen; }
 uint64_t TpExpertStore::free_floor() const { return impl_->floor_bytes; }
+uint64_t TpExpertStore::mtp_mapped_bytes(int rank) const {
+    const Impl& p = *impl_;
+    const int r = rank & 1;
+    return p.mtp_cache[r].valid() && p.mtp_cache[r].segmented() ? (uint64_t) p.mtp_cache[r].mapped_bytes() : 0;
+}
 
 bool TpExpertStore::failed(std::string& err) const {
     std::lock_guard<std::mutex> lk(impl_->err_mu);
