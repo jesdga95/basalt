@@ -189,6 +189,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < from.size(); ++i) moved += std::memcmp(&other[i * N], &y8[(size_t) from[i] * N], N * 2) != 0;
     // double-precision reference on a sample of rows
     double e16 = 0, e8 = 0, ref2 = 0, worst = 0, worst_small = 0;
+    double apart = 0, top = 0, top16 = 0, top8 = 0, top_apart = 0;   // the kernels against each other, and the largest output and errors
     int checked = 0, lone_rows = 0;
     for (int e = 0; e < E; e += 5) {
         const uint8_t* b = blobs.data() + e * BLOB;
@@ -219,6 +220,10 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < FF; ++k) y += weight(b + DOWN + o * DR, k) * hh[(size_t) k];
                 const double a = y16[(size_t) r * N + o] - y, f = bf(y8[(size_t) r * N + o]) - y;
                 a2 += a * a; n2 += y * y; d2 += f * f;
+                if (large) continue;
+                apart += (f - a) * (f - a);
+                top = std::max(top, std::fabs(y)); top16 = std::max(top16, std::fabs(a));
+                top8 = std::max(top8, std::fabs(f)); top_apart = std::max(top_apart, std::fabs(f - a));
             }
             ++checked;
             lone_rows += large;
@@ -230,6 +235,8 @@ int main(int argc, char** argv) {
     const double r16 = std::sqrt(e16 / ref2), r8 = std::sqrt(e8 / ref2);
     std::printf("%d rows checked, %d with one value 300 or 1,000 times the others: relative rms FP16 groups %.3e, FP8 batch %.3e (worst row %.3e, with small scales %.3e)\n", checked,
                 lone_rows, r16, r8, worst, worst_small);
+    std::printf("largest output %.3e, largest error FP16 groups %.3e, FP8 batch %.3e; FP8 batch against FP16 groups: largest %.3e, relative rms %.3e\n", top, top16, top8,
+                top_apart, std::sqrt(apart / ref2));
     std::printf("layer of %d tokens x %d: FP16 groups %.3f ms, FP8 batch %.3f ms (%.0f TFMA/s)\n", T, K, t16, t8, fma / (t8 * 1e-3) / 1e12);
     std::printf("%ld of %zu rows differ beside other rows; token rows from FP32 and FP16 values %s\n", moved, from.size(), same_rows ? "agree" : "DIFFER");
     const bool ok = lone_rows > 0 && std::isfinite(r8) && r8 < 0.08 && worst < 0.12 && worst_small < 0.18 && r16 < 5e-3 && moved == 0 && same_rows;
