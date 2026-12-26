@@ -73,6 +73,10 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
 bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode peer --ple-io direct
 ```
 
+On one card with every other expert in RAM, the card's homes follow use: in layers with per-expert sizes a home gives way to an
+expert of its own size, which takes one free RAM place per layer for each size found both on the card and in RAM. Without the
+RAM for those, such homes stay fixed and only the copy slots beside them adapt. The engine logs which at the start; no flag.
+
 ## Memory
 
 - **Start:** experts are dealt out in routing order and loaded once per start, the same way on one card and two. A peer card
@@ -170,7 +174,7 @@ modes it runs.
 - Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache, as decode reads those it
   brings into RAM: a prompt goes through them once, and their copies in the cache would only cost CPU time and free RAM. Below
   the read-ahead threshold a layer's reads all start as soon as its routing is known.
-- `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
+- `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
   tokens were kept.

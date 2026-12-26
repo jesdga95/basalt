@@ -170,7 +170,9 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && ping_pong) {
-        if (cudaStreamCreateWithFlags(&kv_copy, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        int lo = 0, hi = 0;
+        cudaDeviceGetStreamPriorityRange(&lo, &hi);
+        if (cudaStreamCreateWithPriority(&kv_copy, cudaStreamNonBlocking, hi) != cudaSuccess) ok = false;
         for (int i = 0; i < 2 && ok; ++i)
             if (cudaEventCreateWithFlags(&kv_copy_ready[i], cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&kv_copy_done[i], cudaEventDisableTiming) != cudaSuccess)
@@ -209,7 +211,9 @@ Session::~Session() {
 }
 
 bool Session::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, hi) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }

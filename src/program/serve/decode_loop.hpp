@@ -7,6 +7,7 @@
 #include "request.hpp"
 #include "logprobs.hpp"
 #include "reply_rows.hpp"
+#include "window_guards.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
 
@@ -147,79 +148,31 @@ Flow Request::decode_loop(B& b) {
             a = b.accept_drafts(T);
         }
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
-        if (script_guard.on && ppl == nullptr && runtime_.script_vocab) {
+        if (ppl == nullptr) {
             const int max_emit = e0 + (int) std::max<int64_t>(0, max_new - produced_n);
-            if (!script_guard.check_window(
-                    runtime_.script_vocab.get(), outv.data(), e0, emit_a, a, max_emit, eos_ids, req_bias,
-                    [&](int miss, const std::vector<float>& bias, int32_t& t) {
-                        return b.resample_row(miss, p, nullptr, 0, bias.data(), t, runtime_.err);
-                    })) {
-                std::printf("ERR %s\n", runtime_.err.empty() ? "the script filter draw failed" : runtime_.err.c_str());
-                return Flow::error;
-            }
-        }
-        if (gguard != nullptr && gguard->on() && ppl == nullptr) {
-            std::shared_ptr<const std::vector<float>> g_sb;
-            std::vector<float> g_user_bias;
-            const std::vector<float>* g_bias_ptr = &req_bias;
-            const bool script_bias_on = script_guard.on && runtime_.script_vocab;
-            if (script_bias_on) {
-                if (req_bias.empty()) {
-                    g_sb = runtime_.script_vocab->bias(script_guard.banned_mask, script_guard.hard_ban);
-                    g_bias_ptr = g_sb.get();
-                } else {
-                    runtime_.script_vocab->combined_bias(req_bias, script_guard.banned_mask, script_guard.hard_ban,
-                                                         g_user_bias);
-                    g_bias_ptr = &g_user_bias;
-                }
-            }
-            const float* redraw_bias = (script_bias_on && g_bias_ptr->size() == (size_t) runtime_.n_vocab)
-                                           ? g_bias_ptr->data()
-                                           : nullptr;
             bool cont_ok = false;
             if constexpr (kSpec) cont_ok = e0 == 0 && b.can_continue_after_redraw(req_sp.greedy || req_temperature <= 0.0f);
-            int scan_from = e0;
-            bool first_scan = true;
-            while (scan_from <= a) {
-                // Only scan picks this window would actually emit (stopping at max_new or the first EOS).
-                const ReplyRows pre = reply_rows(outv.data(), e0, a, produced_n, max_new, eos_ids, false);
-                const int scan_rows = e0 + pre.emit;
-                if (scan_from >= scan_rows) break;
-                const int miss = gguard->scan(outv.data(), scan_rows, scan_from, first_scan);
-                first_scan = false;
-                if (miss < 0) break;
-                int32_t gtok = 0;
-                const basalt::program::grammar::Redraw verdict = gguard->redraw(
-                    *g_bias_ptr,
-                    [&](const uint32_t* allow_mask, size_t n_words, int32_t& t) {
-                        return b.resample_row(miss, p, allow_mask, n_words, redraw_bias, t, runtime_.err);
-                    },
-                    [&](std::vector<float>& lg) {
-                        lg.resize((size_t) runtime_.n_vocab);
-                        return b.copy_logits(miss, lg.data());
-                    },
-                    gtok);
-                if (verdict == basalt::program::grammar::Redraw::failed) {
-                    std::printf("ERR %s\n", runtime_.err.empty() ? "the masked draw failed" : runtime_.err.c_str());
-                    return Flow::error;
-                }
-                if (verdict == basalt::program::grammar::Redraw::dead) {
-                    grammar_dead = true;
-                    emit_a = miss - 1;
-                    a = std::max(e0, miss - 1);
-                    break;
-                }
-                outv[(size_t) miss] = gtok;
-                emit_a = a = miss;
-                ++grammar_resamples;
-                const ReplyRows cur_rr = reply_rows(outv.data(), e0, miss, produced_n, max_new, eos_ids, false);
-                if (!cont_ok || miss + 1 >= T || window[(size_t) miss + 1] != gtok || cur_rr.ends ||
-                    produced_n + cur_rr.emit >= max_new)
-                    break;
-                a = miss + 1;
-                while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
-                emit_a = a;
-                scan_from = miss + 1;
+            const WindowGuardStatus wgs = check_window_guards(
+                script_guard, runtime_.script_vocab.get(), gguard.get(), window.data(), outv.data(), T, e0, emit_a, a,
+                max_emit, eos_ids, req_bias, runtime_.n_vocab, grammar_dead, grammar_resamples,
+                [&](int, int cur_a) {
+                    const ReplyRows pre = reply_rows(outv.data(), e0, cur_a, produced_n, max_new, eos_ids, false);
+                    return e0 + pre.emit;
+                },
+                [&](int miss, int32_t gtok) {
+                    const ReplyRows cur_rr = reply_rows(outv.data(), e0, miss, produced_n, max_new, eos_ids, false);
+                    return cont_ok && miss + 1 < T && window[(size_t) miss + 1] == gtok && !cur_rr.ends &&
+                           produced_n + cur_rr.emit < max_new;
+                },
+                [&](int row, const uint32_t* allow_mask, size_t n_words, const float* bias, int32_t& t) {
+                    return b.resample_row(row, p, allow_mask, n_words, bias, t, runtime_.err);
+                },
+                [&](int row, std::vector<float>& lg) { return b.copy_logits(row, lg.data()); });
+            if (wgs != WindowGuardStatus::ok) {
+                const char* fallback_err = wgs == WindowGuardStatus::script_failed ? "the script filter draw failed"
+                                                                                   : "the masked draw failed";
+                std::printf("ERR %s\n", runtime_.err.empty() ? fallback_err : runtime_.err.c_str());
+                return Flow::error;
             }
         }
         if (req_logprobs >= 0 && ppl == nullptr && emit_a >= e0) {   // the picks are final: read their rows before the commit

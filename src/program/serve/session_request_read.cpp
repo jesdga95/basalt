@@ -48,12 +48,18 @@ int64_t SessionRequest::held_tokens() {
     const bool in_own = runtime_.slot0_solo() && own > 0;
     const bool copies = runtime_.slots_copy_checkpoints();
     int64_t most = 0;
+    HeldMeet spelled;   // the one respell_prompt() will take: the longest held, the first of equals in its order
     // `respells`: respell_prompt() looks at it, so it may also spell the prompt's start in other pieces
     const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, int copied_from, bool respells) {
         const int64_t len = (int64_t) held.size();
-        if (len <= most || (copied_from >= 0 && !runtime_.slot_copy_possible(copied_from, len))) return;
+        if (len <= (respells ? spelled.held : most) || (copied_from >= 0 && !runtime_.slot_copy_possible(copied_from, len))) return;
+        if (!respells) {
+            if (starts_with(held, imgs)) most = len;
+            return;
+        }
         int64_t shared;
-        most = std::max(most, respells ? meets(held, imgs, shared).resume : starts_with(held, imgs) ? len : 0);
+        const HeldMeet m = meets(held, imgs, shared);
+        if (m.held > spelled.held) spelled = m;
     };
     const auto chain = [&](const std::vector<ConvCheckpoint>& checks, int copied_from) {
         for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from, copied_from < 0);
@@ -76,7 +82,9 @@ int64_t SessionRequest::held_tokens() {
         most = std::max(most, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
         runtime_.disk.each_live(adapter, offer_parked);
     }
-    return most;
+    runtime_.conversations->each_checkpoint(adapter, offer_parked);
+    // The held ids replace the prompt's: what matched it by ids past them no longer does.
+    return spelled.respelled() ? spelled.resume : std::max(most, spelled.resume);
 }
 
 // The refusal of a request that names pictures a read from `from` on needs the rows of: their places, for the server to
@@ -590,38 +598,58 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     req.beside = true;
     std::atomic<bool> done{false};
     basalt::model::Result res;
-    std::thread worker([&] {   // (a session makes its own card current for a prompt read, on any thread)
+    auto& credit = basalt::model::beside_credit();
+    auto& need = basalt::model::beside_need();
+    auto& unpaced = basalt::model::beside_unpaced();
+    const auto share = [&, step = ses.beside_step_tokens()] { return basalt::model::step_tokens(rt_.last_round_rows, step); };
+    const bool ready0 = !failed && rt_.read_window_ready();
+    credit.store(basalt::model::beside_initial_credit(share(), ready0), std::memory_order_release);
+    need.store(0, std::memory_order_release);
+    unpaced.store(!ready0, std::memory_order_release);
+    basalt::model::batch_capture_held().store(true, std::memory_order_release);
+    struct BesideScope {
+        std::thread worker;
+        ~BesideScope() {
+            basalt::model::beside_unpaced().store(true, std::memory_order_release);
+            if (worker.joinable()) worker.join();
+            basalt::model::beside_unpaced().store(false, std::memory_order_release);
+            basalt::model::beside_need().store(0, std::memory_order_release);
+            basalt::model::beside_credit().store(0, std::memory_order_release);
+            basalt::model::batch_capture_held().store(false, std::memory_order_release);
+        }
+    } scope;
+    scope.worker = std::thread([&] {   // (a session makes its own card current for a prompt read, on any thread)
         res = ses.prefill_chunk(req);
         done.store(true, std::memory_order_release);
     });
-    basalt::model::batch_capture_held().store(true);
-    struct Release {
-        ~Release() { basalt::model::batch_capture_held().store(false); }
-    } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
-    auto& credit = basalt::model::beside_credit();
-    const auto share = [&, step = ses.beside_step_tokens()] { return basalt::model::step_tokens(rt_.last_round_rows, step); };
-    credit.store(share());
-    basalt::model::beside_waiting().store(false);
+    int64_t baseline_round_us = 0;
+    auto last_round = Clock::now();
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.read_window_ready()) {
-            // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
-            // overlap the round
-            if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
-                credit.load(std::memory_order_acquire) > share() / 4) {
+            unpaced.store(false, std::memory_order_release);
+            const int64_t s = share();
+            const int64_t waited_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - last_round).count();
+            if (!basalt::model::beside_should_run_round(credit.load(std::memory_order_acquire), s,
+                                                        need.load(std::memory_order_acquire), waited_us,
+                                                        basalt::model::beside_wait_budget_us(baseline_round_us))) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
+            const auto t0 = Clock::now();
             if (!rt_.next_batch_window()) failed = true;
-            credit.fetch_add(share());
+            const auto t1 = Clock::now();
+            const int64_t round_us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            baseline_round_us = basalt::model::beside_update_round_us(baseline_round_us, round_us);
+            last_round = t1;
+            basalt::model::beside_grant(share());
             basalt::core::progress_beat();
         } else {
-            credit.store(INT64_MAX / 2);   // nothing decodes: the chunk runs on unpaced
+            unpaced.store(true, std::memory_order_release);   // nothing decodes: the chunk runs on unpaced
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
     }
-    worker.join();
-    credit.store(0);
+    scope.worker.join();
     if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);
     return res;
 }
