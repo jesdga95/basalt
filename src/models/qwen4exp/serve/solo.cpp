@@ -286,6 +286,9 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     const int a = solo_kept_ - 1;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     solo_out[a] = anchor;
+    // the drafts' n-gram rows are asked for by the tokens before them: a prompt read leaves the drafter on the main session,
+    // whose last tokens are not this conversation's
+    mtp.set_ple_session(solo_bound_ ? solo_bound_ : &ss);
     mtp.set_cum_th(solo_cum_.th());
     mtp.set_host_th(solo_cum_.th());
     if (solo_rule_on_) {

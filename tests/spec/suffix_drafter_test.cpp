@@ -612,6 +612,13 @@ void unit_tests() {
         check(S::lookup_rows(4, 16, 4, true, false) == 4, "a KV boundary keeps the normal width");
         check(S::lookup_rows(4, 16, 16, true, true) == 4, "constrained requests keep the normal width");
         check(S::lookup_rows(1, 1, 100, true, false) == 1, "disabled drafting stays disabled");
+        check(S::lookup_rows(4, 32, 100, false, false, 8) == 8, "a sampled copy goes as wide as its cap");
+        check(S::lookup_rows(4, 32, 100, true, true, 32) == 32, "a constrained copy goes as wide as its cap");
+        check(S::lookup_rows(4, 32, 100, false, true, 64) == 32, "a cap past the verifier's rows is cut to them");
+        check(S::lookup_rows(4, 32, 11, false, true, 16) == 11, "a capped copy respects the remaining output budget");
+        check(S::lookup_rows(4, 32, 4, false, false, 16) == 4, "a capped copy keeps the normal width at a KV boundary");
+        check(S::lookup_rows(4, 32, 100, false, false, 3) == 4, "a cap under the normal width does not narrow it");
+        check(S::lookup_rows(4, 32, 100, true, false, 8) == 32, "a greedy, unconstrained copy does not ask the cap");
         SuffixDrafter d;   // the default cap: every model without a per-token side table runs this
         check(d.replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
         check(d.replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");

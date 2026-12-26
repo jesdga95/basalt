@@ -88,10 +88,9 @@ int cache_size(Context& context) {
                           (double) expert_total_bytes / 1073741824.0);
     }
     // what the peer's prompt buffers take on its card: they are allocated after its tier is filled, so the tier leaves them
-    // free.  A peer takes the rows of the routed-only chunks up to kPeerSlowRows (kPeerNoFp4Rows for an NVFP4 pack on a
-    // card without FP4 tensor cores), no streamed chunk.
+    // free.  A peer computes a balanced share of routed-only chunks (below kStreamAllMinPeer), no streamed chunk.
     const auto peer_prompt = o.serve && o.peer_device >= 1
-        ? basalt::prefill::Prefill::peer_memory(g, o.prefill_chunk, o.peer_device)
+        ? basalt::prefill::Prefill::peer_memory(g, o.prefill_chunk)
         : basalt::prefill::Prefill::PeerMemory{};
     auto peer_prompt_bytes = [&]() -> uint64_t { return peer_prompt.peer; };
     // the GDN mixer split is priced once, before either card sizes its experts: its peer reserve displaces experts
@@ -137,7 +136,7 @@ int cache_size(Context& context) {
     uint64_t kv_unbacked = 0;
     if (kv_floor > 0) {
         auto add = [&](const basalt::core::SessionState& s) {
-            kv_unbacked += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+            kv_unbacked += basalt::core::session_kv_grow_bytes(s, s.max_cells);
         };
         add(ss);
         if (!bslot_ss.empty())

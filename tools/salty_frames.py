@@ -22,6 +22,7 @@ from PIL import Image
 ART = "1576ce8c4a47bce207b80d907f3d30db097b94e94ee4575f89f3d5e80d2047e6"     # art.js at the commit above
 WEB = pathlib.Path(__file__).resolve().parents[1] / "serve" / "web"
 WIDTH = 1000
+FEET = (51, 78)                              # where his feet stand on the grid
 
 # runs after art.js in the same context. [animation, a point to leave it every so many frames (0: only at its end), name, direction]
 RENDER = r"""
@@ -81,23 +82,33 @@ def char(v: int) -> str:
     return chr(v + (35 if v < 57 else 36))      # printable, without the quote and the backslash
 
 
+def paint(path: str, script: str) -> dict:
+    """What `script` prints as JSON, run after the art.js at `path`, in its context."""
+    source = pathlib.Path(path).read_bytes()
+    if hashlib.sha256(source).hexdigest() != ART:
+        sys.exit(f"{path} is not the art.js of the pinned commit")
+    run = subprocess.run(["node", "-"], input=source.decode() + "\n{" + script + "}\n", capture_output=True, text=True, encoding="utf-8", check=False)
+    if run.returncode:
+        sys.exit(run.stderr)
+    return json.loads(run.stdout)
+
+
+def picture(frame: str, grid: tuple) -> Image.Image:
+    im = Image.new("RGBA", grid)
+    im.putdata([(*bytes.fromhex(p), 255) if p else (0, 0, 0, 0) for p in frame.split(",")])
+    return im
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    source = pathlib.Path(sys.argv[1]).read_bytes()
-    if hashlib.sha256(source).hexdigest() != ART:
-        sys.exit("salty_frames: this is not the art.js of the pinned commit")
-    run = subprocess.run(["node", "-"], input=source.decode() + "\n{" + RENDER + "}\n", capture_output=True, text=True, encoding="utf-8", check=False)
-    if run.returncode:
-        sys.exit("salty_frames: " + run.stderr)
-    art = json.loads(run.stdout)
+    art = paint(sys.argv[1], RENDER)
     clips, grid = art["clips"], (art["width"], art["height"])
     trim(clips)
     parts = lambda c: [c["pre"], c["body"], *c.get("outs", {}).values(), [c["blink"]] if "blink" in c else []]
     cut = {}                                    # frame: its picture, cut to its pixels, and where that goes on the grid
     for i in sorted({i for c in clips.values() for part in parts(c) for i in part}):
-        im = Image.new("RGBA", grid)
-        im.putdata([(*bytes.fromhex(p), 255) if p else (0, 0, 0, 0) for p in art["frames"][i].split(",")])
+        im = picture(art["frames"][i], grid)
         box = im.getbbox()
         cut[i] = im.crop(box), box[:2]
     order = sorted(cut, key=lambda i: (-cut[i][0].height, i))

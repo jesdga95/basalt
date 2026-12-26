@@ -93,6 +93,18 @@ uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reser
     return reserve.copies + vram_floor + (uint64_t) std::max(spec.top_k, 1) * one_each;
 }
 
+int64_t ExpertTier::fit_ext_slots(int64_t cap) const {
+    uint64_t free_b = 0, total_b = 0;
+    std::string why;
+    if (!core::device_memory(-1, free_b, total_b, why)) return cap;
+    // A prompt can retain mapped direct-file slots even while ext_per_layer_ is zero.
+    const uint64_t open = (uint64_t) ext_.mapped_bytes();
+    const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+    return std::min(cap, any_per_expert()
+        ? fit_tiered_ext_slots(free_b + open, room, free_floor_, cap)
+        : core::policy::grow_slots(free_b + open, room, free_floor_, one_each_, per_layer_, n_expert_, per_layer_ + cap));
+}
+
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = s_.gpus.cards.empty() ? 0 : s_.gpus.cards[0].device;
@@ -148,6 +160,15 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
     const uint64_t asked_free = (uint64_t) s_.vram_reserve_mib << 20;
     const uint64_t vram_floor = unified ? std::max(asked_free, eff_ram_reserve) : asked_free;
+    uint64_t pin_map_reserve = 0;
+    {
+        platform::HostMemory hm0;
+        if (s_.diag_tier_ram != 0 && platform::host_available_memory(hm0)) {
+            const uint64_t room = core::ram_tier_room(hm0, ram_reserve, true, plan_extra);
+            pin_map_reserve = core::pin_map_reserve_bytes(room, s_.resident_budget, compact_ram_total);
+        }
+    }
+    auto main_room = [&](uint64_t room) { return room > pin_map_reserve ? room - pin_map_reserve : 0; };
     auto copies_in = [&](uint64_t room) {
         int n = slots_in(room, reserve.copies + vram_floor);
         if (any_per_expert)
@@ -171,8 +192,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const auto floor_credit = [&](uint64_t beside) {
         return core::policy::kv_floor_credit(s_.kv_floor_bytes, s_.kv_floor_one_conv, reserve.caches, beside, reserve.modules);
     };
-    int copies = copies_in(free_b + floor_credit(reserve.copies));
-    int main_homes = main_homes_in(free_b + floor_credit(reserve.homes));
+    int copies = copies_in(main_room(free_b + floor_credit(reserve.copies)));
+    int main_homes = main_homes_in(main_room(free_b + floor_credit(reserve.homes)));
     start_floor_ = free_floor_ = vram_floor;
     if (s_.expert_cache > 0) {
         cap_per_layer_ = s_.expert_cache / n_layers_;
@@ -192,8 +213,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     main_homes_ = main_homes;
     peer_compact_ = false;
     peer_init_room_.clear();
-    if (!peer_open(s_.gpus, err)) return false;
-    for (const auto& p : peers_) peer_init_room_.push_back(p->room());
+    if (!peer_open(s_.gpus, err, pin_map_reserve)) return false;
+    for (const auto& p : peers_) peer_init_room_.push_back(p->room() > pin_map_reserve ? p->room() - pin_map_reserve : 0);
     const int uniform_peer_slots = peers_.empty() ? 0 : split_.on() ? split_.total() : peer_placement().homes;
     std::vector<std::vector<uint64_t>> ranked_bytes;
     auto peer_compact_count = [&](const std::vector<int>& rank_offset) -> int {
@@ -571,6 +592,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
     if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (s_.learn_profile) profile_looks_.assign((size_t) n_layers_ * n_expert_, 0);
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);
     int lo_prio = 0, hi_prio = 0;
@@ -852,7 +874,7 @@ int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64
     const prefill::PeerShare* sh = share_for(layer);
     const double out_cap = (tokens > 0 && sh && sh->can_reduce(tokens)) ? (double) tokens * out_row : -1.0;
     const double blob = (double) s_.layers[(size_t) layer].blob_bytes;
-    const double cap_s = (sh && r.link1 > 0) ? (double) sh->stage_capacity() * blob / r.link1 : 0.0;
+    const double cap_s = (sh && r.link1 > 0) ? (double) sh->stage_capacity(tokens) * blob / r.link1 : 0.0;
     const double peer_lead = (lead > 0.0 && cap_s > 0.0) ? std::min(lead, cap_s) : 0.0;
     return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, -1.0,
                               act_bytes, out_cap, peer_lead);
@@ -895,6 +917,7 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     d.max_tokens = s_.share_max_tokens;
     d.max_rows = (int64_t) s_.share_max_tokens * s_.top_k;
     d.n_expert = n_expert_;
+    d.peer_reserve_bytes = (size_t) ((uint64_t) std::max(s_.peer_reserve_for(card), 0) << 20);
     int main_dev = 0;
     cudaGetDevice(&main_dev);
     // the share runs on the card that holds the block's homes: start_peer hands it device pointers into that card's slots

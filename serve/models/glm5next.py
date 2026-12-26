@@ -13,7 +13,7 @@ vocabulary (154843..154850). The template writes each role as its own token (`<|
 inside `
 ...
 `. A reply is reasoning in a ``
- block, optional because the template switches it off with `enable_thinking`.
+ block; with thinking off the prompt closes it (`_Renderer`).
 """
 from __future__ import annotations
 
@@ -261,20 +261,32 @@ class GlmParser:
                 return out
 
     def finish(self) -> list:
-        """End of generation: flush what is held. A call cut off mid-way is dropped rather than reported, so an
-        incomplete argument never reaches the client as a call."""
+        """End of generation: flush what is held. A call cut off mid-way is dropped rather than reported and the arguments
+        it streamed stay open, so an incomplete argument never reaches the client as a call."""
         out: list = []
         while self.state == "call" and self._call(out):
             pass
         if self.state == "call":
-            if self.stream_tools and self._allowed() and not self.first:
-                out.append(Event("tool_args", "}", call=self.call))
             self.call, self.args, self.key, self.schema, self._raw_parts, self.first = None, {}, "", None, [], True
             self.buf = ""
             self.state = "content"
         if self.buf:
             self._emit(out, len(self.buf))
         return out
+
+
+class _Renderer:
+    """The model's template, with the think block its generation prompt opens closed when the request turned thinking
+    off: the template has no switch for it, and writes a past turn without thinking the same way."""
+
+    def __init__(self, source: str):
+        self.inner = frontend.ChatTemplate(source)
+        self.source = source
+
+    def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+        text = self.inner.render(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+        off = add_generation_prompt and kwargs.get("enable_thinking") is False
+        return text + THINK_END if off and text.endswith(THINK) else text
 
 
 class Glm5Next(Dialect):
@@ -291,7 +303,8 @@ class Glm5Next(Dialect):
     # chat_template.jinja: tools and several calls per turn, a leading system turn, and a `reasoning_effort` of only
     # `low` and `high` (anything else is the template's own `max`), which it states in its first line itself. Its
     # `clear_thinking` is the switch for the thinking of turns before the last user one. There is no thinking switch:
-    # `` is how the template writes no thinking, and `reasoning_close` closes the block the generation prompt opens.
+    # `` is how the template writes no thinking, `_Renderer` closes the
+    # block the generation prompt opens when thinking is off, `reasoning_close` one the model left open.
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 
@@ -310,7 +323,7 @@ class Glm5Next(Dialect):
         return out
 
     def template(self, source):
-        return frontend.ChatTemplate(source)
+        return _Renderer(source)
 
     def parser(self, thinking, tools, stream_tools=True):
         return GlmParser(thinking=thinking, tools=tools, stream_tools=stream_tools)

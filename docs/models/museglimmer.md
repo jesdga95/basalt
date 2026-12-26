@@ -152,6 +152,7 @@ pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); 
 so greedy output is the target's token for token. With one slot and the NVFP4 pack, a greedy request at
 `--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. This works on a
 single card and on a two-card split when both cards have room for the wider windows at the same layer cut.
+An STQ pack on one card checks up to 32 rows of either.
 These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
 leaves the choice between a repeated passage and the neural drafts to the usual policy.
 When a whole series window matches and the series fills
@@ -162,8 +163,9 @@ grammars keep the regular window.
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
 second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
-stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
-model keeps free beside its caches, so the tower holds no VRAM between requests. What staging its kernels leaves on the
+stream in two layers at a time. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
+For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
+beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
 are sized and cut as Meta's processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "basalt/core/weights.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "dense_i8.hpp"
@@ -22,6 +23,10 @@ namespace basalt::models::qwen4exp::engine_local {
 /// and a later card's share of chain B's pair.
 inline constexpr int64_t kSplitWindowMib = 96, kSplitDrafterMib = 1000, kSplitHeadMib = 600, kSplitPairLaterMib = 160;
 
+/// Add the session costs to the weights for the cut. The dry run subtracts these same costs to recover weights.
+model::SplitKv add_split_sessions(model::SplitSpec& spec, const model::GpuCards& cards, const core::ModelGeometry& g,
+                                  int64_t k, int64_t want, int64_t floor);
+
 class LayerSplit final : public basalt::model::SplitHooks {
 public:
     /// What the bytes are counted over, once the geometry is known.
@@ -31,7 +36,7 @@ public:
         const std::set<std::string>* skip = nullptr;    ///< tensors no card loads
         const basalt::core::ModelGeometry* g = nullptr;
         const DenseI8* dense_i8 = nullptr;              ///< the int8 projections by layer
-        int64_t k = 0, max_context = 0;
+        int64_t k = 0, max_context = 0, kv_floor = 0;
         std::function<uint64_t(size_t card)> room;      ///< per card: its free memory past its reserves
         std::vector<int64_t>* split_at = nullptr;       ///< out: each later stage's first layer
         std::vector<int>* split_devs = nullptr;         ///< out: each later stage's device
@@ -41,10 +46,13 @@ public:
     /// Each card's part beside its layers, once its expert cache is filled.
     std::function<std::string(size_t card)> part;
     /// The bytes the cut divides (split_spec), for the dry run.
-    basalt::model::SplitSpec bytes(const basalt::model::GpuCards& c) const { return split_spec(c); }
+    model::SplitSpec bytes(const model::GpuCards& c, model::SplitKv& kv) const;
 
 protected:
-    basalt::model::SplitSpec split_spec(const basalt::model::GpuCards& c) const override;
+    model::SplitSpec split_spec(const model::GpuCards& c) const override {
+        model::SplitKv kv;
+        return bytes(c, kv);
+    }
     bool split_place(const basalt::model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override { return part ? part(card) : std::string(); }
 
