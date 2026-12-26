@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -99,10 +100,12 @@ struct Harness {
     std::string err_s;
     int64_t nv = 0;
     std::optional<basalt::program::grammar::PackVocab> pv;
-    TestRuntime rt;
+    // A compiler can give every case its own stack slot. Keep the large runtime off the Windows thread stack.
+    std::unique_ptr<TestRuntime> runtime;
+    TestRuntime& rt;
     TestRequest req;
     explicit Harness(const std::vector<int32_t>& prompt, int64_t backed, int64_t vocab = 0)
-        : nv(vocab), rt(opts, model_file, err_s, nv, pv), req(rt) {
+        : nv(vocab), runtime(std::make_unique<TestRuntime>(opts, model_file, err_s, nv, pv)), rt(*runtime), req(rt) {
         opts.max_context = 64;
         rt.admit_slot = -1;   // a solo request: the context is the engine's, the answer cap the request's
         rt.admit_backed = backed;
