@@ -101,6 +101,9 @@ int main() {
           pin_reserve(47 * GiB, PinMapping::SingleVmm) == GiB + GiB / 2 &&
           pin_reserve(100 * GiB, PinMapping::SingleVmm) == 2 * GiB + GiB / 2,
           "single-adapter host VMM keeps a 512 MiB cushion above the larger of 1 GiB and two percent");
+    check(pin_reserve(0, PinMapping::SettledVmm) == GiB && pin_reserve(47 * GiB, PinMapping::SettledVmm) == GiB &&
+          pin_reserve(100 * GiB, PinMapping::SettledVmm) == 2 * GiB,
+          "beside a mapping that is in only the cushion is given up");
     check(pin_reserve(100 * GiB) == 5 * GiB && pin_reserve(100 * GiB, PinMapping::Shared) == 5 * GiB,
           "portable registrations and shared mappings keep five percent");
     uint64_t limit = 0;

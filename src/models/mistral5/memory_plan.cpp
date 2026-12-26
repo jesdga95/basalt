@@ -3,6 +3,7 @@
 // functions the start calls) and the tier's placement (model::plan_tier) from the tier's own reserve. With gpu-mode tensor,
 // each card's share of plan_tp2's split (model_tp2.cpp) and the expert store's slots (tp_split_slots).
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/routed_split.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -479,8 +480,19 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     peers.reserve = (uint64_t) req.peer_reserve_mib << 20;
     for (size_t i = 0; i < req.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) std::max(req.peer_reserves_mib[i], 0) << 20);
     c.runtime = kContextBytes;
-    model::plan_tier_card(c, t, layers, "mistral5: not enough device memory for the expert tier", p,
-                          req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
+    const model::TierFit fit = model::plan_tier_card(c, t, layers, "mistral5: not enough device memory for the expert tier", p,
+                                                     req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
+    // the routed reads' host room, where the start opens it (PromptPath::routed_fits, routed_measure): from what the tier, its spare
+    // places and the buffers above leave of the RAM
+    if (p.why.empty() && p.cards.size() == 1 && !req.reproducible && !req.diag_tier_frozen && fit.file == 0 && fit.start < g.n_expert) {
+        const RoutedRoom room = routed_room(g.n_expert, g.n_used, g.n_latent);
+        const uint64_t spare = fit.main > 0 ? fit.one_each_ram : 0;
+        if (routed_room_opens(core::ram_tier_room(hm, t.ram_reserve, true, core::plan_reserve(t.ram_reserve) - t.ram_reserve),
+                              p.host.total() + spare, room)) {
+            p.host.pinned += room.pinned();
+            p.host.pageable += room.pageable;
+        }
+    }
     // the start's own bytes beside the tier, counted after it (the tier's reserve keeps them free)
     model::CardMemory& m = p.cards.front();
     m.workspace = scratch_bytes(g, sz.batch_rows, sz.verify_rows, want, mtp);

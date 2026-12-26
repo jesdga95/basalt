@@ -154,7 +154,8 @@ std::string arena_source_version(const std::string& path);
 uint64_t shared_region_fill_id(const void* mapping_base, uint64_t shared_hash);
 void mark_shared_region_filled(void* mapping_base, uint64_t shared_hash, uint64_t fill_id);
 
-enum class PinMapping { Portable, SingleVmm, Shared };
+/// SettledVmm: a SingleVmm mapping whose allocations are all in, for a small buffer beside it.
+enum class PinMapping { Portable, SingleVmm, SettledVmm, Shared };
 
 /// The most host memory the GPU may map page-locked before its shared-memory segment is full, when the OS limits it
 /// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's
@@ -173,11 +174,13 @@ inline constexpr bool kBoundHostRegistration = false;
 inline constexpr bool kPreferHostVmm = false;
 #endif
 uint64_t system_page_size();
+/// The part of a single host VMM mapping's reserve that covers delayed usage updates while the mapping grows.
+inline constexpr uint64_t kPinCushion = 512ull << 20;
 inline uint64_t pin_reserve(uint64_t budget, PinMapping mapping = PinMapping::Portable) {
-    // A single host VMM mapping consumes one adapter's allowance. Keep a separate cushion for delayed usage updates.
-    const bool single = mapping == PinMapping::SingleVmm;
+    // A single host VMM mapping consumes one adapter's allowance.
+    const bool single = mapping == PinMapping::SingleVmm || mapping == PinMapping::SettledVmm;
     const uint64_t proportional = budget / (single ? 50 : 20);
-    return (proportional > (1ull << 30) ? proportional : (1ull << 30)) + (single ? (512ull << 20) : 0);
+    return (proportional > (1ull << 30) ? proportional : (1ull << 30)) + (mapping == PinMapping::SingleVmm ? kPinCushion : 0);
 }
 
 /// The machine's physical RAM in bytes (0 when unknown).
