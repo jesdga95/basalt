@@ -29,18 +29,25 @@ namespace basalt::models::museglimmer {
 
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
-constexpr int kChunk = 2048;
+constexpr int kChunk = 4096;
 constexpr int kNativeChunk = 512;
+constexpr int kCheckpointGrid = 2048;
 inline int prompt_chunk(const Geometry& g) { return g.native ? kNativeChunk : kChunk; }
+/// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
+constexpr int prompt_grid(int64_t interval) {
+    return interval % kChunk ? kCheckpointGrid : kChunk;
+}
 
-/// A lone DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
+/// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
+/// on an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows.
 /// The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
-    const bool nvfp4 = !pack.geo.native && !pack.has_stq && !pack.mx8;
-    return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 ? kLookupRows : kRows;
+    const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
+    if (!lone || pack.geo.native || pack.mx8 || (pack.has_stq && split)) return kRows;
+    return pack.has_stq ? 2 * kRows : kLookupRows;
 }
 
 /// The next neural block already needs its pages. Before reserving them, take the widest proposal within
@@ -143,13 +150,14 @@ inline StqDenseMat dense_of(const StqMat& m) {
     return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n, m.window};
 }
 
-/// One device slab holds a layer's five NVFP4 projection matrices at 4 KiB offsets, avoiding per-matrix 2 MiB rounding.
+/// One device slab holds a layer's five projection matrices (NVFP4 and/or STQ_PAIR1) at 4 KiB offsets, avoiding
+/// per-matrix 2 MiB rounding.
 struct LayerSlab {
     uint64_t off_qgkv = 0, off_o = 0, off_gate = 0, off_up = 0, off_down = 0, slab_bytes = 0;
 };
 
-LayerSlab make_layer_slab(const Geometry& g);
-bool layer_nvfp4_packable(const Pack& pack, int l);
+/// Whether layer `l`'s five projections (NVFP4 and/or STQ_PAIR1) can be packed into one device slab, and its layout.
+bool make_layer_slab(const Pack& pack, int l, LayerSlab& out);
 /// Whether a layer's gate, up and down are not all STQ or all NVFP4: an adapted MLP runs them as one format's products.
 bool mlp_formats_mixed(const Pack& pack);
 /// Each layer's device weight bytes after slab packing, shared by single-card planning and split accounting.
@@ -291,6 +299,7 @@ private:
     uint64_t blocks_left_ = 0;
     float* norm(const std::string& name, bool centered, std::string& err);
     model::Result allocate_native(const model::LoadRequest& req);
+    bool native_layer(const std::string& prefix, LayerWeights& w, core::LoadPlan& reads, int file, std::string& err);
     bool native_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
@@ -298,6 +307,8 @@ private:
     bool mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst, Mat& m,
                       std::string& err);
+    bool proj_mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,
+                           uint64_t dst_cap, Mat& nv, StqMat& stq, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);

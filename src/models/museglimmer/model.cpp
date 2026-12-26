@@ -278,21 +278,7 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
             err = "out of device memory loading " + name;
             return false;
         }
-        core::LoadItem it;
-        it.file = file;
-        it.off = t->offset;
-        it.bytes = t->bytes;
-        it.dev = p;
-        it.device = load_dev_;
-        reads.add(it);
-        stq.blob = static_cast<const uint8_t*>(p);
-        stq.rows = rows;
-        stq.K = K;
-        stq.rate_n = rate_n;
-        stq.window = basalt::kernels::cpu::stq_pair_window(t->type);
-        stq.bytes = t->bytes;
-        weight_bytes_ += t->bytes;
-        return true;
+        return proj_mat_into_dev(name, rows, K, reads, file, p, t->bytes, nv, stq, err);
     }
     return mat(name, rows, K, reads, file, nv, err);
 }
@@ -374,6 +360,29 @@ bool MuseGlimmerModel::mat_into_dev(const std::string& name, int64_t rows, int64
     return m.scale != nullptr;
 }
 
+bool MuseGlimmerModel::proj_mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
+                                         void* dev_dst, uint64_t dst_cap, Mat& nv, StqMat& stq, std::string& err) {
+    const TensorRef* t = pack_.find(name + ".weight");
+    int rate_n = 0;
+    if (t && stq_pair_type(t->type, rate_n)) {
+        if (t->section != "stq" || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
+            t->bytes != stq_pair_blob_bytes(rows, K, rate_n) || t->bytes > dst_cap) {
+            err = name + ".weight: malformed STQ_PAIR1 tensor";
+            return false;
+        }
+        core::LoadItem it;
+        it.file = file, it.off = t->offset, it.bytes = t->bytes, it.dev = dev_dst, it.device = load_dev_;
+        reads.add(it);
+        stq.blob = static_cast<const uint8_t*>(dev_dst);
+        stq.rows = rows, stq.K = K, stq.rate_n = rate_n;
+        stq.window = basalt::kernels::cpu::stq_pair_window(t->type), stq.bytes = t->bytes;
+        weight_bytes_ += t->bytes;
+        return true;
+    }
+    if (!t || t->bytes > dst_cap) { err = name + ".weight: slab capacity mismatch"; return false; }
+    return mat_into_dev(name, rows, K, reads, file, dev_dst, nv, err);
+}
+
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
     std::string err;
@@ -396,10 +405,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           req.kv_host_vmm_auto ? "auto" : "host");
     const Geometry& g = pack_.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
-    if (g.native) {
-        const auto result = allocate_native(req);
-        if (!result.ok()) return result;
-    }
+    if (const auto result = g.native ? allocate_native(req) : model::Result{}; !result.ok())
+        return result;
     // [split] the cut before the weights: each layer's weights and cells on its card
     cut_ = CardCut{};
     cut_.n_layers = g.n_layers;
@@ -539,7 +546,6 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     const size_t dev_mark = dev_.size();
     const uint64_t weight_mark = weight_bytes_;
-    const LayerSlab slab = make_layer_slab(g);
     auto place_layers = [&](core::LoadPlan& layer_reads) -> bool {
         const int layer_file = layer_reads.file_fd(fd_);
         layers_.assign((size_t) g.n_layers, LayerWeights{});
@@ -552,33 +558,29 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             load_dev_ = device_of(card_of(l));
             w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
             const uint64_t before = weight_bytes_;
+            LayerSlab slab;
             if (g.native) {
-                if (!mat(b + "attn_q", qd, E, layer_reads, layer_file, w.q, err) ||
-                    !mat(b + "attn_gate", qd, E, layer_reads, layer_file, w.qgate, err) ||
-                    !mat(b + "attn_k", kd, E, layer_reads, layer_file, w.k, err) ||
-                    !mat(b + "attn_v", kd, E, layer_reads, layer_file, w.v, err) ||
-                    !mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, err) ||
-                    !mat(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, w.gate, err) ||
-                    !mat(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, w.up, err) ||
-                    !mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.down, err))
-                    return false;
+                if (!native_layer(b, w, layer_reads, layer_file, err)) return false;
             } else if (pack_.mx8) {
                 if (!mx8_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, err) ||
                     !mx8_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, err) ||
                     !mx8_mat(b + "ffn_gate_up", 2 * (int64_t) g.n_ff, E, layer_reads, layer_file, w.gate_up, err) ||
                     !mx8_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.down, err))
                     return false;
-            } else if (layer_nvfp4_packable(pack_, l)) {
+            } else if (make_layer_slab(pack_, l, slab)) {
                 uint8_t* dbase = static_cast<uint8_t*>(device_buf(slab.slab_bytes));
                 if (!dbase) {
                     err = "out of device memory loading layer " + std::to_string(l);
                     return false;
                 }
-                if (!mat_into_dev(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, dbase + slab.off_qgkv, w.qgkv, err) ||
-                    !mat_into_dev(b + "attn_output", E, qd, layer_reads, layer_file, dbase + slab.off_o, w.o, err) ||
-                    !mat_into_dev(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, dbase + slab.off_gate, w.gate, err) ||
-                    !mat_into_dev(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, dbase + slab.off_up, w.up, err) ||
-                    !mat_into_dev(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, dbase + slab.off_down, w.down, err))
+                auto into = [&](const char* k, int64_t r, int64_t c, uint64_t off, uint64_t end, Mat& m, StqMat& s) {
+                    return proj_mat_into_dev(b + k, r, c, layer_reads, layer_file, dbase + off, end - off, m, s, err);
+                };
+                if (!into("attn_qgkv", 2 * qd + 2 * kd, E, slab.off_qgkv, slab.off_o, w.qgkv, w.stq_qgkv) ||
+                    !into("attn_output", E, qd, slab.off_o, slab.off_gate, w.o, w.stq_o) ||
+                    !into("ffn_gate", g.n_ff, E, slab.off_gate, slab.off_up, w.gate, w.stq_gate) ||
+                    !into("ffn_up", g.n_ff, E, slab.off_up, slab.off_down, w.up, w.stq_up) ||
+                    !into("ffn_down", E, g.n_ff, slab.off_down, slab.slab_bytes, w.down, w.stq_down))
                     return false;
             } else if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, w.stq_qgkv, err) ||
                 !proj_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, w.stq_o, err) ||
@@ -907,10 +909,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "native Muse Glimmer requires a single text slot and one card";
         return;
     }
-    if (split) {
-        plan_split_memory(ask, pack, want, kv, p);
-        return;
-    }
+    if (split) return plan_split_memory(ask, pack, want, kv, p);
     model::CardMemory c;
     c.device = ask.cards[0].device;
     c.role = "main";

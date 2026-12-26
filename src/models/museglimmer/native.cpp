@@ -49,6 +49,19 @@ model::Result MuseGlimmerModel::allocate_native(const model::LoadRequest& req) {
     return {};
 }
 
+bool MuseGlimmerModel::native_layer(const std::string& b, LayerWeights& w, core::LoadPlan& reads, int file, std::string& err) {
+    const Geometry& g = pack_.geo;
+    const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+    return mat(b + "attn_q", qd, E, reads, file, w.q, err) &&
+           mat(b + "attn_gate", qd, E, reads, file, w.qgate, err) &&
+           mat(b + "attn_k", kd, E, reads, file, w.k, err) &&
+           mat(b + "attn_v", kd, E, reads, file, w.v, err) &&
+           mat(b + "attn_output", E, qd, reads, file, w.o, err) &&
+           mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, err) &&
+           mat(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) &&
+           mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, err);
+}
+
 bool MuseGlimmerModel::native_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
     const int type = t ? t->type : -1;

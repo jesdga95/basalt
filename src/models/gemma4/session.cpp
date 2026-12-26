@@ -155,12 +155,14 @@ Session::~Session() {
 }
 
 bool Session::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, hi) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }
     if (g_.moe() &&
-        (cudaStreamCreateWithFlags(&moe_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        (cudaStreamCreateWithPriority(&moe_stream_, cudaStreamNonBlocking, hi) != cudaSuccess ||
          cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
          cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess)) {
         cudaGetLastError();
