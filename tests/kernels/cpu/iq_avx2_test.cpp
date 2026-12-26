@@ -1,19 +1,20 @@
-// tests/kernels/cpu/iq_avx2_test.cpp - the AVX2 i-quant and Q2_0 rows: the `madd`+`add` build against the AVX-VNNI build,
-// and both against a plain double-precision reference.
+// tests/kernels/cpu/iq_avx2_test.cpp - the AVX2 i-quant and Q2_0 rows: the base, BMI2 and AVX-VNNI builds against each
+// other and a plain double-precision reference.
 //
 //     build/iq_avx2_test [--bench]
 //
-// The two builds must agree to the bit (the VNNI instructions are the same arithmetic in one step): gate/up rows of
+// The builds must agree to the bit (the VNNI instructions are the same arithmetic in one step): gate/up rows of
 // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS, the plain dot rows, and the IQ4_NL and Q2_0 down rows, on random
 // weights and activations with the model's row geometry, 1 to 8 tokens, plus weights and activations pinned to their
 // extreme codes.  The down rows must also not depend on the number of tokens in a call or on the row range.
-// IQ3_S, IQ3_XXS and IQ2_S also run with their grid rows gathered (iq256_gu_rows_mode 1), on both builds, bitwise
+// IQ3_S, IQ3_XXS and IQ2_S also run with their grid rows gathered (iq256_gu_rows_mode 1), on each build, bitwise
 // against mode 0.
 // The reference dequantizes the weights and the activation and sums in double; its error is reported (the float order of
-// the kernels differs from it by rounding only). On a CPU without AVX-VNNI the base build is checked against the
-// reference alone. Every build's gate/up and dot rows must also hash to the values frozen from the kernels (the decode
-// may change, the bits may not), on a fixture made from the raw generator output only, so it is the same on every
-// standard library. The AVX-512 quantizer must match to the bit and its Q2_0 rows to rounding, where the CPU has them. A token's rows must not depend on how many tokens share the call. `--print` prints the hashes,
+// the kernels differs from it by rounding only). On a CPU without AVX-VNNI the base and any available BMI2 build are
+// checked against the reference and each other. Every build's gate/up and dot rows must also hash to the values frozen
+// from the kernels (the decode may change, the bits may not), on a fixture made from the raw generator output only, so
+// it is the same on every standard library. The AVX-512 quantizer must match to the bit and its Q2_0 rows to rounding,
+// where the CPU has them. A token's rows must not depend on how many tokens share the call. `--print` prints the hashes,
 // `--bench` one row range per format on each build.
 #include "iq_avx2_test.hpp"
 
@@ -40,8 +41,10 @@ void fnv(uint64_t& h, const float* p, size_t n) {
 
 
 // One build's rows against the frozen hashes: mode 0 random codes, 1 every code bit set, 2 random codes with saturating
-// activations, 3 every code bit clear; 1 to MAXT tokens over all FF rows. Returns the number of failures.
-int frozen_rows(const char* build, GuFn gu, DotFn dot, bool print) {
+// activations, 3 every code bit clear; 1 to MAXT tokens over all FF rows. When base_gu/base_dot are supplied, every
+// output is also compared bit for bit with that base build. Returns the number of failures.
+int frozen_rows(const char* build, GuFn gu, DotFn dot, bool print, GuFn base_gu = nullptr,
+                DotFn base_dot = nullptr) {
     int bad = 0;
     for (const Frozen& fz : kFrozen) {
         const int type = fz.type;
@@ -88,11 +91,31 @@ int frozen_rows(const char* build, GuFn gu, DotFn dot, bool print) {
                 }
                 gu(type, blob.data(), f.gu_row, f.up_off, H, ap, nt, fp, 0, FF);
                 dot(type, blob.data(), f.gu_row, H, ap, nt, dp, 0, FF);
+                std::vector<std::vector<float>> ff_base, dd_base;
+                float* fb_base[MAXT] = {};
+                float* db_base[MAXT] = {};
+                if (base_gu && base_dot) {
+                    ff_base.assign(nt, std::vector<float>(FF));
+                    dd_base.assign(nt, std::vector<float>(FF));
+                    for (int t = 0; t < nt; ++t) {
+                        fb_base[t] = ff_base[(size_t) t].data();
+                        db_base[t] = dd_base[(size_t) t].data();
+                    }
+                    base_gu(type, blob.data(), f.gu_row, f.up_off, H, ap, nt, fb_base, 0, FF);
+                    base_dot(type, blob.data(), f.gu_row, H, ap, nt, db_base, 0, FF);
+                }
                 for (int t = 0; t < nt; ++t) {
                     fnv(h, fp[t], FF);
                     fnv(h, dp[t], FF);
                     tok_diff += (size_t) (std::memcmp(fp[t], one_ff[(size_t) t].data(), FF * 4) != 0) +
                                 (size_t) (std::memcmp(dp[t], one_d[(size_t) t].data(), FF * 4) != 0);
+                    if (base_gu && base_dot &&
+                        (std::memcmp(fp[t], ff_base[(size_t) t].data(), FF * 4) != 0 ||
+                         std::memcmp(dp[t], dd_base[(size_t) t].data(), FF * 4) != 0)) {
+                        std::printf("MISMATCH %s type %d nt %d mode %d token %d against base\n", build, type, nt, mode,
+                                    t);
+                        ++bad;
+                    }
                 }
             }
         }
@@ -125,14 +148,19 @@ int main(int argc, char** argv) {
         return 0;
     }
     const bool vnni = cpu::cpu_avxvnni_ok();
+    const bool bmi2 = cpu::cpu_bmi2_fast_ok();
     const bool avx512 = cpu::cpu_avx512_ok();
-    std::printf("iq_avx2_test: %s, AVX-VNNI %s\n", cpu::cpu_name().c_str(), vnni ? "yes" : "no (base build only)");
+    std::printf("iq_avx2_test: %s, AVX-VNNI %s, fast BMI2 %s\n", cpu::cpu_name().c_str(), vnni ? "yes" : "no",
+                bmi2 ? "yes" : "no");
     int bad = 0, compared = 0;
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
 
     // ---- gate/up and plain dot rows against the frozen hashes
     bad += frozen_rows("base", cpu::iq256_gu_rows_base, cpu::iq256_rows_base, print);
+    if (bmi2)
+        bad += frozen_rows("bmi2", cpu::iq256_gu_rows_bmi2, cpu::iq256_rows_bmi2, false, cpu::iq256_gu_rows_base,
+                           cpu::iq256_rows_base);
     if (vnni) bad += frozen_rows("vnni", cpu::iq256_gu_rows_vnni, cpu::iq256_rows_vnni, false);
 
     // ---- gate/up and plain dot rows (Q8_K activations)
@@ -183,16 +211,21 @@ int main(int argc, char** argv) {
                     }
                     cpu::iq256_gu_rows_mode_base(0, type, blob.data(), f.gu_row, f.up_off, H, ap, nt, g0p, 0, FF);
                     cpu::iq256_rows_mode_base(0, type, blob.data(), f.gu_row, H, ap, nt, o0p, 0, FF);
-                    for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-                        (v ? cpu::iq256_gu_rows_mode_vnni : cpu::iq256_gu_rows_mode_base)(1, type, blob.data(), f.gu_row,
-                                                                                        f.up_off, H, ap, nt, gmp, 0, FF);
-                        (v ? cpu::iq256_rows_mode_vnni : cpu::iq256_rows_mode_base)(1, type, blob.data(), f.gu_row, H, ap,
-                                                                                  nt, omp, 0, FF);
+                    const int rungs = (vnni ? 2 : 1) + (bmi2 ? 1 : 0);
+                    for (int v = 0; v < rungs; ++v) {
+                        const bool use_vnni = vnni && v == 1;
+                        auto gu_fn = v == 0 ? cpu::iq256_gu_rows_mode_base
+                                            : use_vnni ? cpu::iq256_gu_rows_mode_vnni : cpu::iq256_gu_rows_mode_bmi2;
+                        auto dot_fn = v == 0 ? cpu::iq256_rows_mode_base
+                                             : use_vnni ? cpu::iq256_rows_mode_vnni : cpu::iq256_rows_mode_bmi2;
+                        const char* tag = v == 0 ? "base" : use_vnni ? "vnni" : "bmi2";
+                        gu_fn(1, type, blob.data(), f.gu_row, f.up_off, H, ap, nt, gmp, 0, FF);
+                        dot_fn(1, type, blob.data(), f.gu_row, H, ap, nt, omp, 0, FF);
                         for (int t = 0; t < nt; ++t) {
                             ++compared;
                             if (std::memcmp(g0p[t], gmp[t], FF * 4) || std::memcmp(o0p[t], omp[t], FF * 4)) {
                                 std::printf("MISMATCH type %d nt %d mode %d token %d: gathered rows (%s) against mode 0\n",
-                                            type, nt, mode, t, v ? "vnni" : "base");
+                                            type, nt, mode, t, tag);
                                 ++bad;
                             }
                         }
@@ -407,13 +440,13 @@ int main(int argc, char** argv) {
         std::printf("  Q8_0 down activations: %d codes -128, %d of them in a block with a nonzero scale\n", codes128, scaled128);
         if (scaled128 != 0) { std::printf("QUANTIZER wrote -128 in a block with a nonzero scale\n"); ++bad; }
     }
-    std::printf("iq_avx2_test: %d base/vnni and gathered-row comparisons, %d failures\n", compared, bad);
+    std::printf("iq_avx2_test: %d base/bmi2/vnni and gathered-row comparisons, %d failures\n", compared, bad);
 
-    if (int rc = iq_rows_cases(vnni, avx512, bad, compared, rng, nd)) return rc;
+    if (int rc = iq_rows_cases(vnni, bmi2, avx512, bad, compared, rng, nd)) return rc;
     bad += check_q8_1_finite(avx512);
     bad += check_q8_k_edge(avx512);
     bad += check_multitoken_bounds(vnni, avx512);
-    std::printf("iq_avx2_test: %d base/vnni and gathered-row comparisons, %d failures\n", compared, bad);
+    std::printf("iq_avx2_test: %d base/bmi2/vnni and gathered-row comparisons, %d failures\n", compared, bad);
 
     if (bench) {   // 200 gate/up rows (the pool's task) per call, the arena far larger than the caches
         for (int type : {22, 18, 21}) {
