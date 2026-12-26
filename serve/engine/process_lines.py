@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import threading
 import time
+from contextlib import contextmanager
 
 from serve.engine.console import LINES as CONSOLE_LINES
 from serve.engine.errors import EngineError, KvRoomRefused, split_err
@@ -12,6 +13,40 @@ from serve.prompt import ContextOverflow, kv_room_error
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT
 from serve.engine.progress import server_line
+
+
+@contextmanager
+def request_lines(local: threading.local, enabled: bool):
+    """Group the engine passes of one service request, including a thinking-budget continuation."""
+    if not enabled:
+        yield
+        return
+    owner = vars(local)     # the generator can close on another thread
+    prev = owner.get("request_passes")
+    owner["request_passes"] = passes = []
+    try:
+        yield
+    finally:
+        if owner.get("request_passes") is passes:
+            owner["request_passes"] = prev
+        if passes:          # a background drain clears the list when it takes over
+            print_request(passes)
+
+
+def print_request(passes: list) -> None:
+    d = passes[0]                            # later prompts include earlier generated tokens
+    read = sum(p.get("prompt_read", 0) for p in passes)
+    gen = sum(p["generated"] for p in passes)
+    prompt_ms = sum(p["prompt_ms"] for p in passes)
+    decode_ms = sum(p["decode_ms"] for p in passes)
+    try:
+        print("[server] request prompt %d cached %d output %d prompt_read %.0f ms total %.0f ms prefill %.1f tok/s "
+              "decode %.1f tok/s" % (d["prompt_tokens"], d.get("reused", 0), gen, prompt_ms,
+                                     prompt_ms + decode_ms,
+                                     1000.0 * read / prompt_ms if prompt_ms > 0 else 0.0,
+                                     1000.0 * gen / decode_ms if decode_ms > 0 else 0.0), flush=True)
+    except OSError:
+        pass
 
 
 def conversation_facts(line: str) -> dict:
@@ -117,7 +152,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "PHEAD ", "BADM ", "BWAIT ", "WAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "CACHE ", "ENC ", "VIDEO ") + CONSOLE_LINES
+                  "PROMPT ", "PMATCH ", "PHEAD ", "LEFT ", "BADM ", "BWAIT ", "WAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "CACHE ", "ENC ", "VIDEO ") + CONSOLE_LINES
 
 
 def log_unparsed(line: str, log) -> None:

@@ -792,7 +792,7 @@ int main(int argc, char** argv) {
             for (const Case& c : CASES)
                 if (match_cases(c.name, parity_pick)) ok = parity(c, s) && ok;
         const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
-                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {36, 37}, {39, 40}};
+                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {36, 37}, {39, 40}, {15, 45}, {45, 23}, {23, 15}};
         for (const auto& pr : pairs)
             if (match_cases(CASES[pr[0]].name, parity_pick) || match_cases(CASES[pr[1]].name, parity_pick))
                 ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;

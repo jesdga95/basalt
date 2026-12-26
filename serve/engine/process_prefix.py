@@ -20,6 +20,7 @@ class PrefixFlight:
     pending: bool = True
     ready: bool = False
     available: int = 0
+    read: int = 0                 # how far its own read has come
 
 
 def prefix_key(sampling, embeddings, session, pin_session):
@@ -98,6 +99,7 @@ class EnginePrefixes:
 
     def _free_prompt(self, held):
         with self.slot_cv:
+            getattr(self, "held_tokens", {}).pop((held["gen"], held["handle"]), None)
             if held["gen"] != self.gen or getattr(self, "starting", False) or not self.alive():
                 return
             target = self.proc, self._wlock()
@@ -136,6 +138,7 @@ class EnginePrefixes:
         with lock:
             handle, size, born = self._hold_prompt(ids, embeddings, expected_gen=expected_gen)
             held = {"handle": handle, "gen": born}
+            self._ask_left(held, size, (sampling or {}).get(ADAPTER_KEY))
             if self.batch < 2 or minimum <= 0 or size <= minimum:
                 return held, size
             try:
@@ -147,7 +150,9 @@ class EnginePrefixes:
                 flight = PrefixFlight(handle, held["gen"], size, key, heads)
                 with self.slot_cv:
                     flight.available = max((min(f.size - 1, size - 1, heads.get(f.handle, 0))
-                                            for f in peers if f.ready), default=0)
+                                            for f in peers if f.ready or f.read >= min(f.size - 1, size - 1, heads.get(f.handle, 0))),
+                                           default=0)
+                    flight.available = max(flight.available, self._held_of(held))   # its own start: it waits for no one's
                     flights.append(flight)
                     held["flight"] = flight
                     self.slot_cv.notify_all()
@@ -170,12 +175,14 @@ class EnginePrefixes:
                    min(f.size - 1, flight.size - 1, flight.heads.get(f.handle, 0)) >= minimum and
                    min(f.size - 1, flight.size - 1, flight.heads.get(f.handle, 0)) > ready for f in peers)
 
-    def _take_prefix_control(self, cancel, size, held, ids, embeddings, sampling, session, pin_session,
+    def _take_prefix_control(self, cancel, size, whole, held, ids, embeddings, sampling, session, pin_session,
                              after_epoch=None, on_restart=None):
         """Re-elect on a fresh engine before reserving a slot or entering the admission queue."""
         while True:
             turn = after_epoch if held["gen"] == self.gen else None
-            if not (yield from self._take_control(cancel, size, after_epoch=turn)):
+            key = (held["gen"], held["handle"])
+            asked = {"asked": key} if whole and key in getattr(self, "held_tokens", {}) else {}
+            if not (yield from self._take_control(cancel, size, after_epoch=turn, **asked)):
                 return False
             if held["gen"] == self.gen and not getattr(self, "starting", False):
                 return True
@@ -243,6 +250,20 @@ class EnginePrefixes:
                         shared = min(flight.size - 1, follower.size - 1, follower.heads.get(flight.handle, 0))
                         follower.available = max(follower.available, shared)
                 self.slot_cv.notify_all()
+
+    def _prefix_read(self, held, at):
+        """This prompt's read has reached `at`: the starts it shares up to there are ready, before its first token."""
+        flight = held.get("flight")
+        if flight is None or at <= flight.read:
+            return
+        with self.slot_cv:
+            flight.read = at
+            for follower in self.prefix_flights:
+                if follower.born == flight.born and follower.key == flight.key:
+                    shared = min(flight.size - 1, follower.size - 1, follower.heads.get(flight.handle, 0))
+                    if follower.available < shared <= at:
+                        follower.available = shared
+                        self.slot_cv.notify_all()
 
     def _prefix_release(self, held):
         flight = held.get("flight")

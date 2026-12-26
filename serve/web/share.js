@@ -3,7 +3,7 @@
    dialog over a dimmed, blurred page. The close, Copy image and Download controls are DOM over the canvas, so the exported PNG is
    clean. The card is always English: it is an image to post, and the canvas fonts are Geist's Latin subset.
    BTShare.open({ model, dec, pre, gpu, cpu, build }) draws the best card from topbar.js; with bench (bench.js's result) it draws the Bench card, and again adds a Run again button.
-   Both cards have a second look, Salty's (drawSalty); Switch style flips between the two. */
+   Both cards have a second look, Salty's (drawSalty), where he moves on screen; Switch style flips between the two. */
 function mulberry(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
 function makeNoise(seed){const r=mulberry(seed),P=[];for(let i=0;i<256*256;i++)P.push(r());
  const g=(x,y)=>P[((y&255)<<8)|(x&255)],sm=t=>t*t*(3-2*t);
@@ -103,15 +103,18 @@ function drawBest(c,d){
  x.textAlign="right";x.fillText("basaltllm.com",W-L,592);x.textAlign="left";
 }
 
-/* The playful Bench card, the Switch style button's other look: Salty on a trading card, one of six poses at random. Basalt colours
-   only, edge to edge. A pose's x, y, w, h place its picture in a 406 x 494 window: each is scaled so Salty's body is the same size. */
+/* The playful card, the Switch style button's other look: the pixel Salty on a trading card, one of six poses at random. His pictures and the ground
+   behind him, the whole card's, are in web/salty-cards.webp, made by tools/salty_cards.py: a row of 48 frames of 64 x 64 for each pose, in the
+   order below, then the grounds, 150 x 79 each. One picture pixel is ART card pixels. A pose moves at fps frames a second; `still` is its frame in the
+   exported picture and with reduced motion. */
+const ART = 8, CELL = 64, FRAMES = 48, GROUND = [150, 79], SALTY_AT = [86, 1];
 const POSES = {
- wave: { name: "Spark Wave", at: [12, 25, 389, 392], flavor: "Waves hello, then answers before you finish typing." },
- hex: { name: "Hex Conjurer", at: [24, 81, 369, 341], flavor: "Conjures a token from every hexagon of basalt." },
- focus: { name: "Deep Focus", at: [54, 67, 313, 362], flavor: "Breathes in. Reads 16K tokens. Breathes out." },
- rune: { name: "Rune Reader", at: [21, 64, 352, 408], flavor: "Reads a whole novel's worth of prompt before your coffee cools." },
- orbs: { name: "Orb Juggler", at: [13, 74, 373, 349], flavor: "Juggles JSON braces without dropping a single one." },
- overcharge: { name: "Overcharge", at: [44, 0, 326, 477], flavor: "Every lava crack running at full power." },
+ wave: { name: "Spark Wave", fps: 16, still: 0, flavor: "Waves hello, then answers before you finish typing." },
+ hex: { name: "Hex Conjurer", fps: 16, still: 18, flavor: "Conjures a token from every hexagon of basalt." },
+ focus: { name: "Deep Focus", fps: 12, still: 10, flavor: "Breathes in. Reads 16K tokens. Breathes out." },
+ rune: { name: "Rune Reader", fps: 16, still: 6, flavor: "Reads a whole novel's worth of prompt before your coffee cools." },
+ orbs: { name: "Orb Juggler", fps: 18, still: 5, flavor: "Juggles JSON braces without dropping a single one." },
+ overcharge: { name: "Overcharge", fps: 24, still: 3, flavor: "Every lava crack running at full power." },
 };
 const ICONS = { conv: "M4 5h16v11H9l-5 4z", struct: "M9 4c-3 0-3 2-3 4s-2 4-2 4 2 2 2 4 0 4 3 4M15 4c3 0 3 2 3 4s2 4 2 4-2 2-2 4 0 4-3 4",
  prose: "M20 4C10 4 6 10 5 19M20 4c0 6-4 10-10 11M5 19l3-3", prefill: "M13 2 4 14h7l-1 8 9-12h-7z" };
@@ -119,28 +122,13 @@ const ICONS = { conv: "M4 5h16v11H9l-5 4z", struct: "M9 4c-3 0-3 2-3 4s-2 4-2 4 
 const spaced = s => s.toUpperCase().split("").join(String.fromCharCode(8202));
 // the largest size up to px at which text fits in w
 function fit(x, text, weight, px, family, w) { for (; px > 12; px--) { x.font = `${weight} ${px}px ${family}`; if (x.measureText(text).width <= w) break; } }
-function drawSalty(c, d) {
- const W = 1200, H = 630, x = c.getContext("2d"), p = POSES[d.pose];
- x.fillStyle = "#12161A"; x.fillRect(0, 0, W, H);
- // one seamless ground: an ember glow behind Salty that fades out toward the text, faint rays from the same place
- const cx = 970, cy = 285;
- let g = x.createRadialGradient(cx, cy, 0, cx, cy, 640);
- [[0, "rgba(242,102,43,.95)"], [.22, "rgba(184,64,26,.75)"], [.5, "rgba(58,26,16,.55)"], [1, "rgba(18,22,26,0)"]].forEach(([o, col]) => g.addColorStop(o, col));
- x.fillStyle = g; x.fillRect(0, 0, W, H);
- g = x.createRadialGradient(cx, cy, 0, cx, cy, 700); g.addColorStop(0, "rgba(255,241,214,.10)"); g.addColorStop(1, "rgba(255,241,214,0)"); x.fillStyle = g;
- for (let a = 0; a < 360; a += 15) { const r0 = a * Math.PI / 180, r1 = r0 + Math.PI / 36;
-  x.beginPath(); x.moveTo(cx, cy); x.lineTo(cx + 1400 * Math.cos(r0), cy + 1400 * Math.sin(r0)); x.lineTo(cx + 1400 * Math.cos(r1), cy + 1400 * Math.sin(r1)); x.fill(); }
- // sparks scattered over the card, brighter near Salty
- x.save();
- const rnd = mulberry(0x5a17 + d.pose.length * 977), star = (sx, sy, r, col) => { x.fillStyle = col; x.beginPath(); x.moveTo(sx, sy - r);
-  x.quadraticCurveTo(sx, sy, sx + r, sy); x.quadraticCurveTo(sx, sy, sx, sy + r); x.quadraticCurveTo(sx, sy, sx - r, sy); x.quadraticCurveTo(sx, sy, sx, sy - r); x.fill(); };
- for (let i = 0; i < 26; i++) { const sx = 20 + rnd() * 1160, sy = 20 + rnd() * 590, near = Math.max(0, 1 - Math.hypot(sx - cx, sy - cy) / 700);
-  if (rnd() < .4 && sx > 700) star(sx, sy, 4 + rnd() * 6, `rgba(255,197,102,${.22 + .45 * near})`);
-  else { x.fillStyle = `rgba(255,181,71,${.2 + .4 * near})`; x.beginPath(); x.arc(sx, sy, 1 + rnd() * 1.8, 0, Math.PI * 2); x.fill(); } }
- x.restore();
- // Salty: a pose's place is given in a 406 x 494 window, here scaled by S about that window's middle
- const S = 1.15, ox = cx - 203 * S, oy = 286 - 247 * S;
- if (d.saltyImg) x.drawImage(d.saltyImg, ox + p.at[0] * S, oy + p.at[1] * S, p.at[2] * S, p.at[3] * S);
+// everything on the card but him, with `k` canvas pixels to a picture pixel: whole ones, so that nothing is smoothed
+function drawSaltyCard(c, d, k) {
+ const W = 1200, x = c.getContext("2d"), p = POSES[d.pose], row = Object.keys(POSES).indexOf(d.pose);
+ c.width = GROUND[0] * k; c.height = Math.round(630 / ART * k);
+ x.imageSmoothingEnabled = false;
+ x.drawImage(d.art, row * GROUND[0], Object.keys(POSES).length * CELL, ...GROUND, 0, 0, GROUND[0] * k, GROUND[1] * k);
+ x.scale(k / ART, k / ART);
  // the pose's name, a badge in the corner
  x.font = '700 13px Geist'; const nm = spaced(p.name), nw = x.measureText(nm).width;
  x.fillStyle = "rgba(9,11,13,.7)"; x.beginPath(); x.roundRect(W - 24 - nw - 18, 24, nw + 18, 25, 6); x.fill();
@@ -155,7 +143,7 @@ function drawSalty(c, d) {
  // the divider, a spell's trail: a spark, then a glowing line that tapers out, with a few embers along it
  const DY = 204;
  x.save(); x.shadowColor = "#F2662B"; x.shadowBlur = 10;
- g = x.createLinearGradient(L + 14, 0, R, 0); g.addColorStop(0, "#FFC566"); g.addColorStop(.35, "#F2662B"); g.addColorStop(1, "rgba(242,102,43,0)"); x.fillStyle = g;
+ const g = x.createLinearGradient(L + 14, 0, R, 0); g.addColorStop(0, "#FFC566"); g.addColorStop(.35, "#F2662B"); g.addColorStop(1, "rgba(242,102,43,0)"); x.fillStyle = g;
  x.beginPath(); x.moveTo(L + 14, DY - 1.5); x.lineTo(R, DY); x.lineTo(L + 14, DY + 1.5); x.closePath(); x.fill();
  x.fillStyle = "#FFE3A3"; x.beginPath(); x.moveTo(L + 6, DY - 9); x.quadraticCurveTo(L + 6, DY, L + 15, DY); x.quadraticCurveTo(L + 6, DY, L + 6, DY + 9);
  x.quadraticCurveTo(L + 6, DY, L - 3, DY); x.quadraticCurveTo(L + 6, DY, L + 6, DY - 9); x.fill();
@@ -190,8 +178,24 @@ function drawSalty(c, d) {
  x.save(); x.textAlign = "right"; x.shadowColor = "rgba(0,0,0,.85)"; x.shadowBlur = 6; x.font = '400 15px "Geist Mono"'; x.fillStyle = "#E9ECEE";
  x.fillText("basaltllm.com", W - 40, 587); x.restore();
 }
+// him over the card without him (`under`): only his cell is drawn anew
+function drawSaltyFrame(c, under, d, k, frame) {
+ const x = c.getContext("2d"), [l, t, w] = [SALTY_AT[0] * k, SALTY_AT[1] * k, CELL * k];
+ x.imageSmoothingEnabled = false;
+ x.drawImage(under, l, t, w, w, l, t, w, w);
+ x.drawImage(d.art, frame % FRAMES * CELL, Object.keys(POSES).indexOf(d.pose) * CELL, CELL, CELL, l, t, w, w);
+}
+function drawSalty(c, d, k, frame) {
+ const under = document.createElement("canvas");
+ drawSaltyCard(under, d, k);
+ c.width = under.width; c.height = under.height;
+ c.getContext("2d").drawImage(under, 0, 0);
+ drawSaltyFrame(c, under, d, k, frame);
+ return under;
+}
 
-const drawCard=(c,d)=>d.pose?drawSalty(c,d):d.bench?drawBench(c,d):drawBest(c,d);
+// how wide the card may be: 62% of the window on a wide one, with room above and below for the close button, the buttons and the note
+const shareWidth = (w, h) => Math.min(900, w > 900 ? .65 * w : w - 20, (h - (w > 900 ? 130 : 180)) * 1200 / 630);
 
 const BTShare = (function () {
   const t = (k, p) => BTI18N.t(k, p);
@@ -203,8 +207,7 @@ const BTShare = (function () {
     down: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7.5"/><path d="M4.8 7.2L8 10.4l3.2-3.2"/><path d="M3 13.5h10"/></svg>`,
     swap: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5.5h10l-2.5-2.5"/><path d="M13.5 10.5h-10l2.5 2.5"/></svg>`,
   };
-  let host = null, blob = null, timer = 0, returnTo = null, lastPose = "";
-  const saltyImgs = {};
+  let host = null, blob = null, timer = 0, moving = 0, resize = null, returnTo = null, lastPose = "", art = null;
 
   // the mark without its tile, cropped to the columns
   async function markImage() {
@@ -235,7 +238,7 @@ const BTShare = (function () {
   }
   function close() {
     if (!host) return;
-    clearTimeout(timer);
+    clearTimeout(timer); clearTimeout(moving); removeEventListener("resize", resize);
     host.remove(); host = null; blob = null;
     document.removeEventListener("keydown", onKey, true);
     if (returnTo && document.contains(returnTo)) returnTo.focus();
@@ -248,8 +251,7 @@ const BTShare = (function () {
     host = document.createElement("div");
     host.className = "scrim";
     noted = "";
-    host.innerHTML = `<div class="shr" role="dialog" aria-modal="true" data-i18n-aria-label="${d.bench ? "topbar.bench" : "topbar.bestSession"}"><div class="cv"><canvas id="sh-card" width="1200" height="630"></canvas><div class="sc1"></div>`
-      + `<button type="button" class="xb" id="sh-close" data-i18n-aria-label="topbar.close">${ICON.close}</button>`
+    host.innerHTML = `<div class="shr" role="dialog" aria-modal="true" data-i18n-aria-label="${d.bench ? "topbar.bench" : "topbar.bestSession"}"><button type="button" class="xb" id="sh-close" data-i18n-aria-label="topbar.close">${ICON.close}</button><div class="cv"><canvas id="sh-card" width="1200" height="630"></canvas>`
       + `<div class="bs">${d.again?`<button type="button" class="btn q" id="sh-again" data-i18n="bench.again"></button>`:""}<button type="button" class="btn q" id="sh-style">${ICON.swap}<span data-i18n="topbar.switchStyle"></span></button><button type="button" class="btn" id="sh-copy">${ICON.copy}<span data-i18n="topbar.copyImage"></span></button>`
       + `<a class="btn q" id="sh-dl" download="basalt-card.png" href="#">${ICON.down}<span data-i18n="topbar.download"></span></a></div></div><p class="note" id="sh-note" role="status"></p></div>`;
     BTI18N.apply(host);
@@ -268,27 +270,53 @@ const BTShare = (function () {
     const canvas = host.querySelector("#sh-card");
     const card = { bench: d.bench, dec: d.dec, pre: d.pre, model: d.model, gpu: d.gpu, cpu: d.cpu, build: d.build, date: new Date((d.bench && d.bench.at) || Date.now()).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }), markImg };
     const name = "basalt-" + (d.model || "card").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-    const draw = () => {
-      drawCard(canvas, card);
+    // the picture to post: 1200 x 630, on a canvas of its own when the one on screen has the screen's own pixels
+    const share = pic => {
       blob = null;
-      canvas.toBlob(b => {
-        if (host !== mine || !b) return;
+      const pose = card.pose;
+      pic.toBlob(b => {
+        if (host !== mine || !b || card.pose !== pose) return;
         blob = b;
         const a = host.querySelector("#sh-dl");
         if (a.href.startsWith("blob:")) URL.revokeObjectURL(a.href);
         a.href = URL.createObjectURL(b);
-        a.download = name + (card.pose ? "-salty" : "") + ".png";
+        a.download = name + (pose ? "-salty" : "") + ".png";
       }, "image/png");
     };
-    draw();
-    // Switch style: the serious card and Salty's, a new pose (not the last one) each time Salty comes up
-    const style = host.querySelector("#sh-style");
-    if (style) style.onclick = async () => {
-      if (card.pose) { card.pose = null; draw(); return; }
-      const keys = Object.keys(POSES).filter(k => k !== lastPose), k = keys[Math.floor(Math.random() * keys.length)];
-      if (!saltyImgs[k]) { const img = new Image(); img.src = `web/salty-card-${k}.webp`; await img.decode().catch(() => null); saltyImgs[k] = img; }
+    let under = null, k = 0;
+    const paint = frame => { if (frame === undefined) under = drawSalty(canvas, card, k, POSES[card.pose].still); else drawSaltyFrame(canvas, under, card, k, frame); };
+    // the card's width is a whole number of screen pixels for each picture pixel
+    const fitCard = () => {
       if (host !== mine) return;
-      lastPose = k; card.pose = k; card.saltyImg = saltyImgs[k]; draw();
+      const z = dlg.currentCSSZoom || 1, dpr = (window.devicePixelRatio || 1) * z, room = shareWidth(innerWidth / z, innerHeight / z);
+      const was = k; k = Math.max(1, Math.floor(room * dpr / GROUND[0] + .15));
+      dlg.style.width = `${GROUND[0] * k / dpr}px`;
+      if (card.pose && k !== was) paint();
+    };
+    const draw = () => {
+      if (!card.pose) { (card.bench ? drawBench : drawBest)(canvas, card); share(canvas); return; }
+      const pic = document.createElement("canvas");
+      drawSalty(pic, card, ART, POSES[card.pose].still); share(pic); paint();
+    };
+    const calm = matchMedia("(prefers-reduced-motion: reduce)");
+    const move = () => {
+      if (host !== mine) return;
+      const p = POSES[card.pose];
+      if (p && !document.hidden && !calm.matches) paint(p.still + Math.floor((performance.now() - since) * p.fps / 1000));
+      moving = setTimeout(move, 1000 / (p ? p.fps : 4));
+    };
+    let since = 0;
+    resize = fitCard; addEventListener("resize", resize);
+    fitCard(); draw();
+    // Switch style: the serious card and Salty's, a new pose (not the last one) each time Salty comes up
+    host.querySelector("#sh-style").onclick = async () => {
+      clearTimeout(moving);
+      if (card.pose) { card.pose = null; draw(); return; }
+      if (!art) { const img = new Image(); img.src = "web/salty-cards.webp"; await img.decode(); art = img; }
+      if (host !== mine) return;
+      const keys = Object.keys(POSES).filter(key => key !== lastPose);
+      card.art = art; card.pose = lastPose = keys[Math.floor(Math.random() * keys.length)];
+      draw(); since = performance.now(); move();
     };
   }
   // a language switch: the dialog's words are data-i18n (re-applied by BTI18N); the note under the card is redrawn from its key

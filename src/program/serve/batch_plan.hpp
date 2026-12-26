@@ -212,9 +212,19 @@ public:
         for (const int r : rows) total += r;
         const int key = klass(total), kmax = (int) std::min<size_t>(rows.size(), kArms);
         int k = 1;
+        // With one row per slot, rounding the per-group cap can alias two
+        // probes. Four rows requested as three groups pack as 2+2, so
+        // observe_round can never give the three-group arm a sample.
+        const bool single_rows = std::all_of(rows.begin(), rows.end(), [](int n) { return n == 1; });
+        const auto reachable = [&](int a) {
+            if (a < 1 || a > kmax) return false;
+            if (!single_rows) return true;
+            const int per_group = (total + a - 1) / a;
+            return (total + per_group - 1) / per_group == a;
+        };
         const int64_t r = ++rounds_[key];
         last_retry_ = false;
-        if (probe_left_ > 0 && probe_key_ == key) {   // a probe of a number whose mean was old: it holds for a few rounds
+        if (probe_left_ > 0 && probe_key_ == key && reachable(probe_k_)) {   // a probe of a number whose mean was old: it holds for a few rounds
             k = probe_k_;
             last_retry_ = --probe_left_ == 0;
         } else {
@@ -225,10 +235,10 @@ public:
                 // screen, the plan, the commit, the launches), which a near tie leaves unmeasured
                 double best = value_[key][1] * (1.0 + kClear);
                 for (int a = 2; a <= kmax; ++a)
-                    if (n_[key][a] >= 2 && value_[key][a] > best) { best = value_[key][a]; k = a; }
+                    if (reachable(a) && n_[key][a] >= 2 && value_[key][a] > best) { best = value_[key][a]; k = a; }
                 int unmeasured = 0;
                 for (int a = 2; a <= kmax && unmeasured == 0; ++a)
-                    if (n_[key][a] < 2) unmeasured = a;
+                    if (reachable(a) && n_[key][a] < 2) unmeasured = a;
                 if (unmeasured != 0 && round_ % 8 == 0) {
                     k = unmeasured;
                 } else if (r >= due_[key]) {   // the next number: its mean follows the state too
@@ -236,7 +246,7 @@ public:
                     // every other number in turn (the retry after the best's is not always the same one: a number the retries
                     // skipped keeps a mean from a past state, a transient one included, and is never measured again)
                     int a = probe_[key];
-                    do { a = a % kmax + 1; } while (a == k);
+                    do { a = a % kmax + 1; } while (a == k || !reachable(a));
                     probe_[key] = a;
                     k = a;
                     last_retry_ = true;

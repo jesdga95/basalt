@@ -756,5 +756,27 @@ class RespellContinuationAndShutdownTests(unittest.TestCase):
         self.assertEqual(data["choices"][0]["finish_reason"], "length")
 
 
+class RequestBudgetCapTests(unittest.TestCase):
+    def test_thinking_that_ends_before_the_requests_own_budget_keeps_the_whole_cap(self):
+        """The request's budget (1536) caps the clipped first pass, the answer room then lowers it: the thinking ends by
+        itself long before either, and the answer still gets the rest of max_new."""
+        tok = ByteTokenizer()
+        eng = RespellEngine(tok)
+        eng.delta = 0
+        words = "".join(f"{i} " for i in range(5000))
+        full = words[:300] + CLOSE + words[:3000] + END
+
+        def script(prompt, _cap):
+            said = prompt.rsplit("<think>\n", 1)[-1]
+            return full[len(said):]
+        eng.script = script
+        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        svc.fit_max_tokens = True
+        ids, thinking, max_new = svc.prepare([{"role": "user", "content": "hi"}], None, {"enable_thinking": True}, 2048)
+        done = [v for k, v in svc.run(ids, thinking, None, max_new, {"reasoning_budget_tokens": 1536}, threading.Event())
+                if k == "done"][0]
+        self.assertEqual(done["completion_tokens"], 2048)
+
+
 if __name__ == "__main__":
     unittest.main()

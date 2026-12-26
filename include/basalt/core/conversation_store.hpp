@@ -102,10 +102,11 @@ public:
     /// stored in the directory since it last looked.
     Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, uint64_t adapter);
 
-    /// Each stored conversation of this identity with no pictures read with `adapter`: its live tokens,
+    /// Each stored conversation of this identity read with `adapter`: its live tokens and its pictures,
     /// under the store's lock (copy what must outlive the call).  A prompt that spells a reply in other pieces than the
     /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
-    void each_live_ids(uint64_t adapter, const std::function<void(const std::vector<int32_t>&)>& f) const;
+    void each_live(uint64_t adapter, const std::function<void(const std::vector<int32_t>&,
+                                                              const std::vector<ConversationImageKey>&)>& f) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.

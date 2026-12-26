@@ -7,8 +7,8 @@
 namespace basalt::models::deepseek41 {
 
 KernelOps::~KernelOps() {
+    close_batch();
     core::OnDevice here(dev_);
-    batch_.reset();
     for (cudaEvent_t e : br_ev_)
         if (e) cudaEventDestroy(e);
     for (cudaStream_t s : br_)
@@ -312,8 +312,8 @@ bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_
 }
 
 bool KernelOps::open_batch(int max_tokens, std::string& err) {
+    close_batch();
     core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
-    batch_.reset();
     AttnCaches c;
     c.ring = &ring_;
     c.comp_kv = &comp_kv_;
@@ -325,13 +325,38 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[1] = freq_[1];
     c.rope = rope_;
     c.adapter = &adapter_;
-    batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
-    return batch_ != nullptr;
+    auto& shared = m_.shared_attn_batch(card_);
+    int& shared_cap = m_.shared_attn_batch_cap(card_);
+    const bool cacheable = prefillp::attn_batch_cacheable(max_tokens);
+    const bool shared_idle = !shared || shared.use_count() == 1;
+    if (cacheable && shared && shared_idle && shared_cap >= max_tokens) {
+        shared->rebind(c);
+        batch_ = shared;
+        return true;
+    }
+    if (shared && shared_idle) {
+        shared.reset();
+        shared_cap = 0;
+    }
+    std::shared_ptr<AttnBatch> fresh = make_attn_batch(m_, c, max_tokens, ctx_, err);
+    if (!fresh) return false;
+    if (cacheable && !shared) {
+        shared = fresh;
+        shared_cap = max_tokens;
+    }
+    batch_ = std::move(fresh);
+    return true;
 }
 
 void KernelOps::close_batch() {
     core::OnDevice here(dev_);
+    const bool owned_shared = batch_ && batch_ == m_.shared_attn_batch(card_);
+    if (batch_) batch_->detach();
     batch_.reset();
+    if (owned_shared && !m_.shared_prefill()) {
+        m_.shared_attn_batch(card_).reset();
+        m_.shared_attn_batch_cap(card_) = 0;
+    }
 }
 
 bool KernelOps::batch_open(std::string& err) const {
@@ -586,7 +611,11 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // caches are small) the largest chunk the context allows
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
                                           prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::kMaxChunk, context())));
-    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + (card == 0 && pack_.vision.bytes ? kVisionRoom : 0);
+    // the projector's room rides on vision being on as well as the pack carrying one: with vision off the
+    // encoder holds no memory of its own at rest -- its image buffers open with the flag alone -- so the homes take
+    // the room back and a text-only start plans what it always planned minus the room.
+    const uint64_t vision_term = vision_room(card, pack_.vision.bytes, tiers_.vision);
+    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + vision_term;
     r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
     r.modules = mod_room;
     return r;

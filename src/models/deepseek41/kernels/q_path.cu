@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/deepseek41/attn.hpp"
 
@@ -64,6 +65,8 @@ __device__ __forceinline__ void rms_norm_1280_row(float* row, const float* w, fl
 
 __global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const float* __restrict__ w, float eps,
                                                             kernels::Q81Fm* __restrict__ xq) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const size_t row_idx = (size_t) blockIdx.x;
     rms_norm_1280_row(x + row_idx * kAttnQRank, w, eps, row_idx * (kAttnQRank / 32), xq);
 }
@@ -73,8 +76,8 @@ __global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const floa
 size_t q_path_scratch_bytes(int n_tokens) { return kernels::native_q8_1_bytes(kAttnQRank, n_tokens); }
 
 void q_latent_norm(const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream) {
-    rms_norm_rows_kernel<<<n_tokens, 256, 0, (cudaStream_t) stream>>>(qr, w.q_norm, w.rms_eps,
-                                                                      static_cast<kernels::Q81Fm*>(qr_q8_1));
+    kernels::launch_pdl(rms_norm_rows_kernel, dim3(n_tokens), dim3(256), 0, (cudaStream_t) stream, qr, w.q_norm,
+                        w.rms_eps, static_cast<kernels::Q81Fm*>(qr_q8_1));
 }
 
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream) {

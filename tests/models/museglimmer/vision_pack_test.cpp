@@ -112,6 +112,76 @@ void group_case(ImageEncoder& enc, const Geometry& g, int w, int h) {
     check(worst_steps <= 2 && worst_cos >= 0.9999, what);
 }
 
+// pictures and frame pairs of several sizes in one pass of the tower: each one's rows are those it has alone
+void batch_case(ImageEncoder& enc, const Geometry& g) {
+    const Rgb pics[] = {pattern(28, 28), pattern(448, 700), pattern(1008, 56), pattern(924, 924), pattern(252, 644)};
+    const int cell = g.video_cell();
+    const Rgb pairs[] = {pattern(5 * cell, 3 * cell), pattern(4 * cell, 2 * cell), pattern(5 * cell, 3 * cell), pattern(4 * cell, 2 * cell)};
+    std::string err;
+    auto same = [&](const std::vector<ImageEncoder::Frame>& frames, int pool) {
+        std::vector<std::vector<float>> rows;
+        if (!enc.run_batch(frames, pool, rows, err) || rows.size() != frames.size()) return false;
+        for (size_t i = 0; i < frames.size(); ++i) {
+            std::vector<float> alone;
+            if (!enc.run(*frames[i].a, frames[i].b, pool, alone, err) || alone != rows[i]) return false;
+        }
+        return true;
+    };
+    std::vector<ImageEncoder::Frame> stills;
+    for (const Rgb& p : pics) stills.push_back({&p, nullptr});
+    check(same(stills, 1), "five pictures of different sizes in one pass give the rows each has alone " + err);
+    check(same({{&pairs[0], &pairs[2]}, {&pairs[1], &pairs[3]}}, g.video_pool), "two frame pairs in one pass likewise " + err);
+}
+
+void scratch_case(ImageEncoder& enc, const Geometry& g) {
+    const Rgb small = pattern(224, 112);
+    const Rgb frame = pattern(18 * g.video_cell(), 13 * g.video_cell());
+    const size_t bytes = enc.region_bytes((frame.w / g.cell()) * (frame.h / g.cell()));
+    std::vector<float> expected, actual;
+    std::string err;
+    const bool reference = enc.run(frame, &frame, g.video_pool, expected, err);
+    enc.release();
+    check(reference, "standalone video group " + err);
+    if (!reference) return;
+
+    uint8_t* ptr = nullptr;
+    constexpr size_t guard = 256;
+    if (cudaMalloc((void**) &ptr, bytes + guard) != cudaSuccess) {
+        check(false, "allocate device scratch");
+        return;
+    }
+    int requests = 0, returns = 0;
+    basalt::vision::RegionLender lender{
+        [&](uint64_t, std::string& e) {
+            ++requests;
+            e = "no extra room";
+            return false;
+        },
+        [&] { ++returns; }};
+    check(cudaMemset(ptr + bytes, 0xa5, guard) == cudaSuccess, "initialize scratch boundary");
+    enc.set_lender(lender, {ptr, bytes});
+    const bool reused = enc.run(small, nullptr, 1, actual, err) && enc.run(frame, &frame, g.video_pool, actual, err);
+    check(reused && actual == expected && requests == 0, "grow in borrowed scratch, video rows unchanged " + err);
+    enc.release();
+    enc.release();
+    uint8_t fence[guard] = {};
+    check(returns == 1 && cudaMemcpy(fence, ptr + bytes, guard, cudaMemcpyDeviceToHost) == cudaSuccess &&
+              std::all_of(fence, fence + guard, [](uint8_t b) { return b == 0xa5; }),
+          "release returns scratch once without freeing it or crossing its boundary");
+    enc.set_lender(lender, {ptr, bytes - 1});
+    check(enc.run(small, nullptr, 1, actual, err) && !enc.run(frame, &frame, g.video_pool, actual, err) &&
+              requests == 1 && err == "no extra room",
+          "outgrowing the scratch still checks the lender's reserve");
+    enc.release();
+    err.clear();
+    enc.set_lender(lender, {ptr, bytes});
+    check(enc.run(frame, &frame, g.video_pool, actual, err) && actual == expected && requests == 1,
+          "scratch is reusable after a refused resize");
+    enc.release();
+    enc.set_lender({}, {});
+    check(returns == 3 && cudaFree(ptr) == cudaSuccess, "scratch remains caller-owned");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -143,7 +213,9 @@ int main(int argc, char** argv) {
     if (!enc.stage(g, fd, find, err)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
     group_case(enc, g, 224, 112);   // wider than tall
     group_case(enc, g, 112, 336);   // taller than wide
+    batch_case(enc, g);
     enc.release();
+    scratch_case(enc, g);
     basalt::platform::close_fd(fd);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

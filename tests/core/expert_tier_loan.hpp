@@ -27,3 +27,13 @@ inline bool check_loan_release(basalt::core::ExpertTier& tier, int64_t full, std
     if (tier.lent_bytes() != 0 || tier.lent_data() != nullptr || tier.slots() != 0 || tier.partial_lend()) return false;
     return tier.reclaim(err) && tier.slots() == full && tier.partial_lend();
 }
+
+// A follow-up lend for a small remaining miss (the vision encoder retries after WDDM takes part of the freed room
+// back): another lend_bytes() gives up more of the mapped arena, and a request past what the arena still maps is
+// refused without changing the slots that remain.
+inline bool check_retry_lend(basalt::core::ExpertTier& tier, uint64_t segment) {
+    const int64_t before = tier.slots();
+    if (before <= 0 || !tier.lend_bytes(segment / 8) || tier.slots() >= before) return false;
+    const int64_t after = tier.slots();
+    return !tier.lend_bytes((uint64_t) tier.mapped_base() + 1) && tier.slots() == after;
+}

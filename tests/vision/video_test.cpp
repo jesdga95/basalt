@@ -161,6 +161,34 @@ void uploads(const std::string& clip) {
     fs::remove_all(dir, ec);
 }
 
+// A model with its own processor names the canvas and resizes the frames itself: its resize is given each sampled frame at
+// its decoded size, and the limit on the frames held counts its canvas.
+void own_canvas(const std::string& clip) {
+    VideoOptions o;
+    o.canvas = [](int w, int h) { return Size{w / 2, h / 2}; };
+    o.resize = [](Image f, Size to) {   // every second pixel of every second row
+        Image half{to.w, to.h, std::vector<uint8_t>((size_t) to.w * to.h * 3)};
+        for (size_t i = 0; i < half.rgb.size(); ++i) {
+            const size_t y = i / 3 / (size_t) to.w, x = i / 3 % (size_t) to.w;
+            half.rgb[i] = f.rgb[(2 * y * (size_t) f.w + 2 * x) * 3 + i % 3];
+        }
+        return half;
+    };
+    o.max_held_pixels = 5 * 48 * 32;
+    Video whole, v;
+    std::string err;
+    bool same = read_video(clip, VideoOptions{}, whole, err) && read_video(clip, o, v, err) && v.canvas == Size{48, 32} &&
+                v.frames.size() == (size_t) 5 * 48 * 32 * 3;
+    for (size_t i = 0; same && i < v.frames.size(); ++i) {
+        const size_t px = i / 3, f = px / (48 * 32), y = px / 48 % 32, x = px % 48;
+        same = v.frames[i] == whole.frames[((f * 64 + 2 * y) * 96 + 2 * x) * 3 + i % 3];
+    }
+    check(same, "a model's own canvas and resize make the frames" + (err.empty() ? "" : ": " + err));
+    o.max_held_pixels -= 1;
+    const bool refused = !read_video(clip, o, v, err);
+    check(refused && err.find("sampled frames would hold") != std::string::npos, "the limit on them counts that canvas: " + err);
+}
+
 // A phone stores a portrait clip on its side, with a matrix that says how to turn it. The clip with each quarter turn,
 // mirrored and not, written into its track header reads as the frames of the clip without one, turned.
 void upright(const std::string& clip) {
@@ -181,8 +209,9 @@ void upright(const std::string& clip) {
             for (int k = 0; k < 4; ++k) bytes[matrix + (size_t) (4 * i + k)] = (char) ((uint32_t) m[i] >> (24 - 8 * k));
         std::ofstream(turned, std::ios::binary) << bytes;
         const std::string what = "the matrix " + std::to_string(a) + " " + std::to_string(b) + " " + std::to_string(c) + " " + std::to_string(d);
-        const std::u8string path = turned.u8string();
-        if (!read_video(std::string(path.begin(), path.end()), VideoOptions{}, v, err)) { check(false, what + ": " + err); continue; }
+        const std::u8string u8 = turned.u8string();
+        const std::string path(u8.begin(), u8.end());
+        if (!read_video(path, VideoOptions{}, v, err)) { check(false, what + ": " + err); continue; }
         const int w = lying.canvas.w, h = lying.canvas.h, W = v.canvas.w, H = v.canvas.h;
         bool same = W == (a != 0 ? w : h) && H == (a != 0 ? h : w) && v.src_w == W && v.src_h == H && v.frames.size() == lying.frames.size();
         for (size_t f = 0; same && f < v.indices.size(); ++f)
@@ -193,6 +222,11 @@ void upright(const std::string& clip) {
                     for (size_t k = 0; k < 3; ++k) same &= v.frames[to + k] == lying.frames[from + k];
                 }
         check(same, what + " turns the frames");
+        VideoOptions own;
+        own.canvas = [](int cw, int ch) { return Size{cw, ch}; };
+        own.resize = [](Image f, Size) { return f; };
+        Video given;
+        check(read_video(path, own, given, err) && given.frames == v.frames, what + " turns them before a model's own resize");
     }
     std::error_code ec;
     fs::remove(turned, ec);
@@ -223,6 +257,7 @@ void fixture(const std::string& clip) {
     check(!read_video(clip + ".missing", VideoOptions{}, bad, err) && !err.empty(), "a missing file is refused with a reason");
     check(read_video(clip, VideoOptions{}, v, err) && v.groups() == 3 && err.empty(), "the clip decodes after a refusal left its reason");
     uploads(clip);
+    own_canvas(clip);
     upright(clip);
     // Two 3 s browser recordings beside it: no frame count and no frame rate, and in the second no length either. Their
     // frames are counted and the rate is what their times say.

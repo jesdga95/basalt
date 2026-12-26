@@ -34,6 +34,7 @@ struct ConversationStoreFixture {
         }
         return st.read_bufs_.size();
     }
+    static size_t read_buffers(const ConversationStore& st) { return st.read_bufs_.size(); }
     static std::unique_lock<std::timed_mutex> hold_writer(ConversationStore& st) {
         return std::unique_lock<std::timed_mutex>(st.write_mu_);
     }
@@ -365,6 +366,7 @@ void failed_write_keeps_stored(const std::string& dir, uint64_t id);
 void put_failure_keeps_stored(const std::string& dir, uint64_t id);
 void dir_lock_fail_closed(const std::string& dir, uint64_t id);
 void permanent_blockers_after_open(const std::string& dir, uint64_t id);
+void index_leaves_the_loads_buffers(const std::string& dir, uint64_t id);
 void index_before_name(const std::string& dir, uint64_t id);
 void failed_allocation_in_load(const std::string& dir, uint64_t id);
 void failed_allocation_in_writer(const std::string& dir, uint64_t id);

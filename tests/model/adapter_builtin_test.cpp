@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
         {"qwen35", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"deepseek41", {"fp8", "fp16"}, {}},
-        {"hy4flash", {"fp16", "fp8", "f32"}, {}},
+        {"hy4flash", {"fp16", "fp8", "int8", "nvfp4", "f32"}, {"int8", "nvfp4"}},
         {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
         {"ernie55", {"fp8", "fp16"}, {}},
         {"gemma4", {"fp16", "fp8"}, {}},

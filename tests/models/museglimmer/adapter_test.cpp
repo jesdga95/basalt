@@ -61,6 +61,7 @@ int main(int argc, char** argv) {
           "a later call is a message of its own, after <|eom|>");
     check(tf.call_start == "<atem" && tf.call_open.starts_with(tf.call_start) && tf.trigger.starts_with(tf.call_start),
           "a call is held from its opening tag's first characters");
+    check(tf.think_to == "self", "a message to self holds the thinking");
     check(a->reply_form().answer_header == " to=user<|message|>", "a JSON answer is held from the answer's message on");
     check(a->max_slots() > 1, "slots");
     {
@@ -135,7 +136,8 @@ int main(int argc, char** argv) {
             add_t(b + "ffn_down.input_scale", kTypeF32, 4);
         }
 
-        const mg::LayerSlab slab = mg::make_layer_slab(g);
+        mg::LayerSlab slab;
+        check(mg::make_layer_slab(p, 0, slab), "all-NVFP4 layer builds a device slab");
         const std::vector<uint64_t> packed_layers = mg::packed_layer_weight_bytes(p);
         check(packed_layers.size() == (size_t) g.n_layers, "packed_layer_weight_bytes has one entry per layer");
         const uint64_t unpacked_proj = core::cuda_malloc_bytes(b_qgkv) + core::cuda_malloc_bytes(b_o) +
@@ -145,7 +147,8 @@ int main(int argc, char** argv) {
         check(packed_proj < unpacked_proj, "a packed layer slab saves cudaMalloc rounding over five separate matrices");
         const uint64_t layer_misc = 7 * core::cuda_malloc_bytes(4) + 4 * core::cuda_malloc_bytes((uint64_t) E * 4);
         for (int l = 0; l < g.n_layers; ++l) {
-            check(mg::layer_nvfp4_packable(p, l), "all-NVFP4 layer is packable");
+            mg::LayerSlab lslab;
+            check(mg::make_layer_slab(p, l, lslab) && lslab.slab_bytes == slab.slab_bytes, "all-NVFP4 layer is packable");
             check(packed_layers[(size_t) l] == packed_proj + layer_misc, "packed layer bytes match slab plus scales and norms");
         }
 
@@ -185,6 +188,15 @@ int main(int argc, char** argv) {
         const uint64_t res_bytes = 1024ull << 20;
         const uint64_t conv_bytes = 256ull << 20;
         const uint64_t full_need = all_weights + ws_bytes + res_bytes + conv_bytes;
+
+        // The late check measures free VRAM with just the input table and its device scale still to allocate.
+        const uint64_t mapped_need = ws_bytes + res_bytes + conv_bytes + core::cuda_malloc_bytes(sizeof(float));
+        const uint64_t resident_need = mapped_need + embd_vram;
+        const auto spill = [&](uint64_t free) {
+            return mg::embedding_spill_fits(te_bytes, ws_bytes + res_bytes + conv_bytes, free, /*has_scale=*/true);
+        };
+        check(!spill(resident_need) && spill(resident_need - 1), "only spill a table that no longer fits on the card");
+        check(spill(mapped_need) && !spill(mapped_need - 1), "a mapped table still needs its device scale");
 
         const mg::SingleCardPlacement fitting =
             mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, full_need + (1ull << 30), true, 64ull << 30);
@@ -232,21 +244,107 @@ int main(int argc, char** argv) {
         check(!vram_failed.map_embd_host && vram_failed.host_embedding == 0 && vram_failed.gpu_weights == all_weights,
               "failed gpu_mem_info query (vram_known=false) does not spill token_embd to host");
 
-        // mixed STQ layer falls back to unpacked per-tensor accounting; MXFP8 pack disables NVFP4 slab/host placement
+        // malformed STQ tensor (wrong section/size) falls back to unpacked per-tensor accounting
         p.tensors["blk.0.ffn_gate.weight"].type = kTypeStqMin;
-        check(!mg::layer_nvfp4_packable(p, 0) && mg::layer_nvfp4_packable(p, 1),
-              "layer with STQ projection is not NVFP4-slab-packable");
+        mg::LayerSlab bad_slab;
+        check(!mg::make_layer_slab(p, 0, bad_slab) && mg::make_layer_slab(p, 1, bad_slab),
+              "malformed STQ tensor (section != stq / mismatched size) refuses slab packing");
         check(mg::packed_layer_weight_bytes(p)[0] == unpacked_proj + layer_misc,
               "non-packable layer falls back to per-tensor cudaMalloc accounting");
 
+        // --adapter's rule for an STQ pack: each layer's MLP in one format, the layers and the attention in any
+        check(mg::mlp_formats_mixed(p), "an STQ gate beside NVFP4 up and down is a mixed MLP");
+        p.tensors["blk.0.ffn_up.weight"].type = kTypeStqMin;
+        check(mg::mlp_formats_mixed(p), "an STQ gate and up beside an NVFP4 down is a mixed MLP");
+        p.tensors["blk.0.ffn_down.weight"].type = kTypeStqMin;
+        check(!mg::mlp_formats_mixed(p), "an all-STQ MLP is not mixed, other layers' NVFP4 ones notwithstanding");
+        p.tensors["blk.1.attn_output.weight"].type = kTypeStqMin;
+        check(!mg::mlp_formats_mixed(p), "an STQ attention projection does not mix the MLP");
+
+        // valid STQ and mixed NVFP4+STQ layers (W16 and W18 rates) pack into per-layer 4 KiB-aligned slabs
+        auto set_stq = [&](const std::string& name, int type_id, int64_t rows, int64_t K) {
+            int rate_n = 0;
+            check(mg::stq_pair_type(type_id, rate_n), "valid STQ type id");
+            auto& t = p.tensors[name];
+            t.type = type_id;
+            t.section = "stq";
+            t.rate_n = rate_n;
+            t.bytes = mg::stq_pair_blob_bytes(rows, K, rate_n);
+            return t.bytes;
+        };
+        // Layer 0: NVFP4 attention + W16 STQ MLP (rate n=48 -> 3.00 bpw, type 204)
+        const uint64_t l0_gate = set_stq("blk.0.ffn_gate.weight", 204, g.n_ff, E);
+        const uint64_t l0_up   = set_stq("blk.0.ffn_up.weight",   204, g.n_ff, E);
+        const uint64_t l0_down = set_stq("blk.0.ffn_down.weight", 204, E, g.n_ff);
+        mg::LayerSlab mix_slab;
+        check(mg::make_layer_slab(p, 0, mix_slab), "mixed NVFP4 attention + STQ MLP layer is slab-packable");
+        check((mix_slab.off_o & 4095) == 0 && (mix_slab.off_gate & 4095) == 0 && (mix_slab.off_up & 4095) == 0 &&
+                  (mix_slab.off_down & 4095) == 0 && (mix_slab.slab_bytes & 4095) == 0,
+              "mixed STQ layer slab offsets and size are 4 KiB aligned");
+        check(mix_slab.off_o >= b_qgkv && mix_slab.off_gate - mix_slab.off_o >= b_o &&
+                  mix_slab.off_up - mix_slab.off_gate >= l0_gate && mix_slab.off_down - mix_slab.off_up >= l0_up &&
+                  mix_slab.slab_bytes - mix_slab.off_down >= l0_down,
+              "mixed STQ layer slab regions do not overlap");
+        const uint64_t l0_unpacked = core::cuda_malloc_bytes(b_qgkv) + core::cuda_malloc_bytes(b_o) +
+                                     core::cuda_malloc_bytes(l0_gate) + core::cuda_malloc_bytes(l0_up) +
+                                     core::cuda_malloc_bytes(l0_down);
+        check(core::cuda_malloc_bytes(mix_slab.slab_bytes) < l0_unpacked,
+              "mixed STQ layer slab saves 2 MiB cudaMalloc rounding");
+        check(mg::packed_layer_weight_bytes(p)[0] == core::cuda_malloc_bytes(mix_slab.slab_bytes) + layer_misc,
+              "packed_layer_weight_bytes uses packed slab for mixed STQ layer");
+
+        // Layer 1: all-STQ with mixed W16 (n=48, type 204) and W18 (n=56, type 223) rates
+        const uint64_t l1_qgkv = set_stq("blk.1.attn_qgkv.weight",   223, 2 * qd + 2 * kd, E);
+        const uint64_t l1_o    = set_stq("blk.1.attn_output.weight", 223, E, qd);
+        const uint64_t l1_gate = set_stq("blk.1.ffn_gate.weight",    204, g.n_ff, E);
+        const uint64_t l1_up   = set_stq("blk.1.ffn_up.weight",      204, g.n_ff, E);
+        const uint64_t l1_down = set_stq("blk.1.ffn_down.weight",    204, E, g.n_ff);
+        mg::LayerSlab stq_slab;
+        check(mg::make_layer_slab(p, 1, stq_slab), "all-STQ W16/W18 layer is slab-packable");
+        const uint64_t l1_unpacked = core::cuda_malloc_bytes(l1_qgkv) + core::cuda_malloc_bytes(l1_o) +
+                                     core::cuda_malloc_bytes(l1_gate) + core::cuda_malloc_bytes(l1_up) +
+                                     core::cuda_malloc_bytes(l1_down);
+        check(core::cuda_malloc_bytes(stq_slab.slab_bytes) < l1_unpacked,
+              "all-STQ layer slab saves 2 MiB cudaMalloc rounding");
+        check(mg::packed_layer_weight_bytes(p)[1] == core::cuda_malloc_bytes(stq_slab.slab_bytes) + layer_misc,
+              "packed_layer_weight_bytes uses packed slab for all-STQ layer");
+
         p.mx8 = true;
-        check(!mg::layer_nvfp4_packable(p, 1), "MXFP8 pack does not use NVFP4 layer slabs");
+        mg::LayerSlab mx_slab;
+        check(!mg::make_layer_slab(p, 1, mx_slab), "MXFP8 pack does not use NVFP4/STQ layer slabs");
         const mg::SingleCardPlacement mx8_tight =
             mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, 1, true, te_bytes * 4);
         check(!mx8_tight.map_embd_host && mx8_tight.host_embedding == 0,
-              "MXFP8 pack does not map token_embd to host");
+              "an MXFP8 pack cannot map a mismatched NVFP4 token_embd");
     }
     if (!pack.empty()) {
+        mg::Pack real;
+        std::string load_error;
+        if (!mg::open_pack(pack, real, load_error)) {
+            std::printf("FAIL: %s\n", load_error.c_str());
+            return 1;
+        }
+        if (!real.mx8) {
+            uint64_t separate = 0, packed = 0;
+            for (int l = 0; l < real.geo.n_layers; ++l) {
+                mg::LayerSlab slab;
+                if (!mg::make_layer_slab(real, l, slab)) {
+                    std::printf("FAIL: cannot pack layer %d\n", l);
+                    return 1;
+                }
+                const uint64_t offsets[] = {slab.off_qgkv, slab.off_o, slab.off_gate, slab.off_up, slab.off_down, slab.slab_bytes};
+                const char* names[] = {"attn_qgkv", "attn_output", "ffn_gate", "ffn_up", "ffn_down"};
+                for (int j = 0; j < 5; ++j) {
+                    const auto* t = real.find("blk." + std::to_string(l) + "." + names[j] + ".weight");
+                    check(t && offsets[j] % 4096 == 0 && offsets[j] + t->bytes <= offsets[j + 1],
+                          "each real projection fits its aligned slab slice");
+                    if (t) separate += core::cuda_malloc_bytes(t->bytes);
+                }
+                packed += core::cuda_malloc_bytes(slab.slab_bytes);
+            }
+            std::printf("%d layers, rounded projection bytes: %llu separate, %llu packed\n", real.geo.n_layers,
+                        (unsigned long long) separate, (unsigned long long) packed);
+        }
         core::ModelFile file;
         std::string err;
         if (!file.open(pack, err) || !file.load_meta(err) || !file.register_gguf_view(err)) {

@@ -244,8 +244,13 @@ int main() {
         CHECK(tier.keep_for_prompt(0, floor));
         const int64_t homes = tier.slots();
         CHECK(homes < full && resident() == all);
+        // Retained mappings are already paid for, even with no room for another extension.
+        CHECK(core::device_memory(-1, free_b, total_b, err));
+        tier.set_free_floor((int64_t) (free_b >> 20));
         tier.grow();
         CHECK(!tier.keeping_for_prompt() && resident() == all);
+        tier.set_free_floor(-1);
+        tier.grow();
         const uint64_t mapped = tier.slots_by_card().front().bytes;
         if (core::vmm::supported() && core::vmm::granularity() <= spec.lend_segment) {
             CHECK(tier.keep_for_prompt(1, floor));

@@ -574,7 +574,7 @@ class BoundedPathTest(unittest.TestCase):
         rewrite_pack(pack, quantized, add_quantized_from)
         with mock.patch("hy4flash_bf16.verify", return_value=True) as verify_bf16:
             self.assertTrue(verify_pack.verify(str(quantized), str(gguf), workers=3))
-            verify_bf16.assert_called_once_with(str(quantized), str(gguf), 3)
+            verify_bf16.assert_called_once_with(str(quantized), str(gguf), 3, None)
             with self.assertRaisesRegex(verify_pack.S.ConvertError, "omit it to verify this pack"):
                 verify_pack.verify(str(quantized), str(gguf), max_ram=256 << 20)
             self.assertEqual(verify_bf16.call_count, 1)

@@ -138,6 +138,11 @@ public:
     bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     void finish_split_multi_native();
 
+    /// Runs `fn(ctx, i)` for `i` in `[0, n_tasks)` across the pool's active workers and the calling thread.
+    /// Non-reentrant (holds the pool batch gate); `fn` must not throw or call back into the pool.
+    using ParallelFn = void (*)(void* ctx, int idx);
+    void parallel_for(int n_tasks, ParallelFn fn, void* ctx);
+
     /// Pins worker i to the logical processors of `groups[i % groups.size()]` (one L3 cache each, platform::cpu_l3_groups)
     /// and from then on cuts each native batch's rows into one contiguous range per group (group_rows): a worker takes the
     /// tasks of its own group's range first and then the others', so what a group read into its L3 before the batch
@@ -256,6 +261,7 @@ private:
     void help_until_ready(int e, uint32_t epoch, const uint8_t* down, size_t down_bytes);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
     uint32_t begin_batch(int n);
+    void host_idle();
     /// The host's waits, bounded by `kStall`.
     void wait_parked(const char* what);
     void wait_done(int n);
@@ -315,7 +321,10 @@ private:
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
     int njobs_ = 0;
-    std::atomic<int> mode_{0};   // 7 idle work, 8 native, 9 grouped native
+    std::atomic<int> mode_{0};   // 7 idle work, 8 native, 9 grouped native, 10 parallel_for
+    int par_base_ = 0;
+    ParallelFn par_fn_ = nullptr;
+    void* par_ctx_ = nullptr;
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];

@@ -32,7 +32,7 @@ RESULTS, RESULTS_END = "[TOOL_RESULTS]", "[/TOOL_RESULTS]"
 SETTINGS, SETTINGS_END = "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"
 THINK, THINK_END = "[THINK]", "[/THINK]"
 CALL, ARGS = "[TOOL_CALLS]", "[ARGS]"
-_CALL, _ARGS = "\U000F2700", "\U000F2701"  # Detokenizer marks only the control IDs
+_CALL, _ARGS = "\udc00", "\udc01"  # Only control IDs can produce these marks. UTF-8 never decodes to surrogates.
 _EMBEDDED_CALL = re.compile(_CALL + r"\s*[\w.-]+\s*" + _ARGS)
 IMAGE = "[IMG]"
 EFFORTS = ("low", "high", "max")      # the settings' reasoning_effort values; `high` is the release's default
@@ -208,6 +208,14 @@ def _finite_number(raw: str) -> float:
     return value
 
 
+def _unique_object(pairs: list) -> dict:
+    # A duplicate key at any depth makes the object ambiguous: reject it rather than silently keep the last value.
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate tool argument key")
+    return obj
+
+
 def _unmark(text: str) -> str:
     return text.replace(_CALL, CALL).replace(_ARGS, ARGS)
 
@@ -223,7 +231,7 @@ class Mistral5Parser:
         self._opener, self._separator = (_CALL, _ARGS) if marked else (CALL, ARGS)
         # A marked opener is one control character. A literal '[' already belongs to the arguments.
         self._call_hold = () if marked else _CALL_HOLD
-        self.tools_offered = bool(tools)  # none offered: a call is text as written
+        self.tools_offered = {t["name"] for t in tools or [] if t.get("name")}  # none offered: a call is text as written
         self.stream_tools = stream_tools
         self.call: ToolCall | None = None
         self.name_done = False
@@ -269,20 +277,21 @@ class Mistral5Parser:
         marked = "".join(self._args).strip()
         raw = _unmark(marked)
         try:
-            args = json.loads(raw, parse_float=_finite_number, parse_constant=_finite_number)
+            args = json.loads(raw, parse_float=_finite_number, parse_constant=_finite_number,
+                              object_pairs_hook=_unique_object)
         except ValueError:
             args = None
         # A missing quote can swallow another call header and accidentally form valid JSON.
         # Leave the whole span as text rather than executing either fragment.
         embedded = _EMBEDDED_CALL.search(marked)
-        if isinstance(args, dict) and not embedded:
+        if isinstance(args, dict) and not embedded and self.call.name in self.tools_offered:
             self.call_retry_prompt = None
             # A client cannot retract a streamed call if the arguments later turn out to be plain text.
             if self.stream_tools:
                 out.append(Event("tool_start", call=self.call))
                 out.append(Event("tool_args", raw, call=self.call))
             out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=args, id=self.call.id)))
-        elif not cut:                     # arguments that do not parse: the text as the model wrote it
+        elif not cut:                     # not a valid call: the text as the model wrote it
             if embedded:
                 # The server may ask for a fresh call at a normal stop. Neither fragment is a tool result.
                 self.call_retry_prompt = (EOS + INST + "Your last tool call contained another call inside its arguments. "

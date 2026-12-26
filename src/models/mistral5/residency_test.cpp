@@ -3,6 +3,7 @@
 #include "models/mistral5/residency.hpp"
 
 #include <cstdio>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -47,6 +48,41 @@ void run_incremental(ResidencyState& st, const std::vector<uint8_t>& prev, const
         if (next[i] != prev[i]) st.update_entry(i, next[i], true, next_on);
     }
     st.commit(next.size(), next_on);
+}
+
+void test_peer_window() {
+    using basalt::models::mistral5::finish_peer_window;
+    struct Peer {
+        std::string calls;
+        bool bad_post = false, bad_wait = false;
+        bool settle(std::string& err) {
+            calls += 's';
+            if (bad_post) err = "post";
+            return !bad_post;
+        }
+        void end(int stream) {
+            check(stream == 7, "wait on the window's stream");
+            calls += 'e';
+            if (bad_wait) throw std::runtime_error("wait");
+        }
+    } peer;
+    struct Window {
+        Peer* pd;
+        bool direct_on = true, off = false;
+        std::string error;
+        void fail(const std::string& why) { if (error.empty()) error = why; }
+    } w{&peer, true, false, {}};
+    check(!finish_peer_window(w, 7) && !w.direct_on && peer.calls == "se", "resident window releases the mailbox");
+    check(!finish_peer_window(w, 7) && peer.calls == "se", "no wait without a post");
+    w.direct_on = w.off = true;
+    check(finish_peer_window(w, 7) && !w.direct_on && peer.calls == "sese", "next off-card window also waits once");
+    w.off = false;
+    w.direct_on = peer.bad_wait = true;
+    check(!finish_peer_window(w, 7) && !w.direct_on && w.error == "wait", "resident wait failure latched");
+    w.error.clear();
+    w.direct_on = peer.bad_post = true;
+    check(!finish_peer_window(w, 7) && !w.direct_on && w.error == "post" && peer.calls == "sesesese",
+          "failed settle still fences and keeps the first error");
 }
 
 void test_decode_plan() {
@@ -109,11 +145,14 @@ void test_decode_plan() {
 }  // namespace
 
 int main() {
+    test_peer_window();
     test_decode_plan();
     for (int64_t bucket : {1024, 2048, 8192, 16384, 262144}) {
         for (int steps = 1; steps <= 3; ++steps) {
-            const auto gpu = draft_graph_key(bucket, steps, false);
-            const auto ram = draft_graph_key(bucket, steps, true);
+            const auto gpu = draft_graph_key(bucket, steps, false, false);
+            const auto ram = draft_graph_key(bucket, steps, true, true);
+            const auto off = draft_graph_key(bucket, steps, false, true);
+            check(off != gpu && off != ram && draft_graph_keys(off) == bucket, "doorbell and RAM policies distinguish drafts");
             check(gpu != ram, "different RAM policies need different graphs");
             check(draft_graph_keys(gpu) == bucket, "retain current GPU draft bucket");
             check(draft_graph_keys(ram) == bucket, "retain current RAM draft bucket");
