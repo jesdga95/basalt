@@ -201,12 +201,16 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // One range of addresses for all layers.  On Windows a reservation takes longer the more pinned memory lies below the
     // place it finds: 5 s in all when each layer of a 46 GiB tier reserved its own.  The range goes above a stretch that is
     // free again right after, where later reservations (the KV arrays) find theirs without passing the tier.
+    // A layer's mapping rounds up to a host granule. Use separate reservations if that can exceed its padded span.
     if (platform::kPreferHostVmm && ram_total > 0) {
-        constexpr uint64_t kBelow = 64ull << 30;
-        uint8_t* below = core::vmm::reserve(kBelow);
-        ram_range_ = core::vmm::reserve(ram_total);
-        ram_range_bytes_ = ram_total;
-        (void) core::vmm::release_range(below, kBelow);
+        const uint64_t granule = core::vmm::host_granularity();
+        if (granule && core::ram_padded(1) % granule == 0) {
+            constexpr uint64_t kBelow = 64ull << 30;
+            uint8_t* below = core::vmm::reserve(kBelow);
+            ram_range_ = core::vmm::reserve(ram_total);
+            ram_range_bytes_ = ram_total;
+            (void) core::vmm::release_range(below, kBelow);
+        }
     }
     int main_device = 0;
     const bool device_known = cudaGetDevice(&main_device) == cudaSuccess;
