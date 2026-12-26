@@ -6,7 +6,7 @@
 
 namespace basalt::models::museglimmer {
 
-// A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
+// A prompt read in pieces of the canonical grid (each ends at the next grid boundary): a
 // piece that reaches past its chunk's first decode window of rows runs the prompt path, one within them decode windows,
 // so a prompt's rows take the same arithmetic in one call, one call a piece, or calls cut past a chunk's first window
 // (the server's turn checkpoint). A piece read beside batch windows (r.beside, on a worker thread)
@@ -29,15 +29,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
     bool staged = false;
     int windows = 0;
+    const int grid = prompt_grid(m_.flags().prompt_cache_every);
     for (int t0 = 0; t0 < r.n_tokens;) {
         // Drain a chunk already started on the first card, but never start another after a stop.
         const bool stop = r.stop && r.stop();
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
-        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
-        if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
+        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / grid + 1) * grid - at);
+        if ((at + n - 1) % grid >= kRows) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
-            const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
+            const int next = pipeline && !stop && left > kRows ? std::min(grid, left) : 0;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_);
@@ -175,9 +176,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (ds_) ds_->rewind(pos);   // discard the previous offer but keep live rows before the picture
     std::string err;
     const int E = g_.n_embd;
+    const int grid = prompt_grid(m_.flags().prompt_cache_every);
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
-        const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
+        const int n = (int) std::min<int64_t>(n_rows - t0, (at / grid + 1) * grid - at);
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
