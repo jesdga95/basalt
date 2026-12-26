@@ -119,8 +119,9 @@ Flow Request::read_prompt() {
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
     // The end of the system prompt needs no stop of its own where the model saves its state on the way. A part short enough
-    // to be read as decode windows keeps the stop.
-    root_inside = root_at - at > kWindowReadMax && root_at < (turn_at > 0 ? turn_at : n - 1) && ppl == nullptr &&
+    // to be read as decode windows keeps the stop, and so does --reproducible: a chat that resumes at the checkpoint then
+    // reads its rows in the same pieces as this one.
+    root_inside = root_at - at > kWindowReadMax && root_at < (turn_at > 0 ? turn_at : n - 1) && ppl == nullptr && !runtime_.o.reproducible &&
                           runtime_.req_imgs.empty() && runtime_.slot_session(0).checkpoints_inside()
                       ? root_at
                       : -1;

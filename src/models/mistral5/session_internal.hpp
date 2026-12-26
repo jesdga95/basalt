@@ -335,7 +335,7 @@ private:
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int vhead = 0, int half = 0);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
-    // The running state's regions on one card. A prompt pass leaves the buffers of a window's rows alone, so the state at
+    // The running state's regions. On one card a prompt pass leaves the buffers of a window's rows alone, so the state at
     // mark_ is kept there: `marked` names those.
     void running_view(core::RunningState& st, bool marked) const;
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
