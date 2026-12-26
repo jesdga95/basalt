@@ -356,15 +356,28 @@ model::Result Session::kv_back(int64_t positions) {
 void Session::clear_graphs() {
     graphs_.clear();
     direct_.clear();
+    nocapture_.clear();
     split_graphs_.clear();
     heads_.reset();
     mirrored_ = 0;
     tried_heads_ = false;
 }
 
+void Session::evict_graphs(uint64_t keep_bucket) {
+    for (auto it = graphs_.begin(); it != graphs_.end();) {
+        if (((it->first >> 40) & 0x3fffffull) != keep_bucket) it = graphs_.erase(it);
+        else ++it;
+    }
+    for (auto it = direct_.begin(); it != direct_.end();) {
+        if (((*it >> 40) & 0x3fffffull) != keep_bucket) it = direct_.erase(it);
+        else ++it;
+    }
+}
+
 void Session::kv_trim(int64_t positions) {
     keep_before(positions);
     mirrored_ = std::clamp<int64_t>(positions, 0, mirrored_);
+    nocapture_.clear();   // each request may find the memory for a graph that an earlier one did not
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
         split_sync();
