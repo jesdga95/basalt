@@ -85,7 +85,8 @@ std::string SharedRamRegion::make_key(const std::string& group, const std::strin
     return buf;
 }
 
-bool SharedRamRegion::open(const std::string& key, uint64_t capacity, const char* label, bool defer_attach) {
+bool SharedRamRegion::open(const std::string& key, uint64_t capacity, const char* label, bool defer_attach,
+                           const std::function<bool(bool owner, uint64_t capacity)>& admit) {
     close();
     if (key.empty() || capacity == 0) return false;
 
@@ -98,6 +99,14 @@ bool SharedRamRegion::open(const std::string& key, uint64_t capacity, const char
 
     auto* hdr = static_cast<Header*>(reg->base());
     if (reg->is_owner()) {
+        // Admission before anything attachable is published: a refused owner marks the fresh region failed
+        // and closes it without ever writing the magic/loading state, so attachers racing this creation see
+        // a failed open and fall back privately instead of committing to a region that will never publish.
+        if (admit && !admit(true, capacity)) {
+            hdr->state.store(kStateFailed, std::memory_order_release);
+            reg->close();
+            return false;
+        }
         hdr->magic = kMagic;
         hdr->version = kVersion;
         hdr->owner_pid = platform::SharedMemoryRegion::current_pid();
@@ -111,6 +120,12 @@ bool SharedRamRegion::open(const std::string& key, uint64_t capacity, const char
         return true;
     }
 
+    // Attacher admission is charged on the attacher's own incremental cost only (its predicate decides):
+    // refusing here leaves the caller's private fallback intact, before any placement commits to the region.
+    if (admit && !admit(false, capacity)) {
+        reg->close();
+        return false;
+    }
     // Wait for the owner to publish the initialized header before reading its fields.
     // The platform exposes the newly zeroed mapping before the owner initializes it.
     uint32_t state = hdr->state.load(std::memory_order_acquire);

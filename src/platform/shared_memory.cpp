@@ -140,6 +140,14 @@ uint64_t SharedMemoryRegion::header_alignment() {
 #endif
 }
 
+bool SharedMemoryRegion::deferred_rendezvous_supported() {
+#if defined(__linux__) && defined(SYS_memfd_create)
+    return true;   // create_memfd + the SCM_RIGHTS handoff this platform actually runs
+#else
+    return false;  // the Windows mapping path has no deferred rendezvous semantics yet
+#endif
+}
+
 uint64_t SharedMemoryRegion::current_pid() {
 #if defined(_WIN32)
     return (uint64_t) GetCurrentProcessId();

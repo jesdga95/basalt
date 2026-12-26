@@ -17,6 +17,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/shared_ram.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -25,6 +26,7 @@
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/core/tier_policy.hpp"
 
@@ -169,6 +171,9 @@ struct ExpertTierSpec {
     bool sparse_down = false;
     /// Target layers whose MXFP4 down planes may be packed in place when RAM and the main card each own experts.
     int mxfp4_sector_layers = 0;
+    /// Pool replicas may share one canonical RAM region holding every expert (see ExpertTier::shared_*):
+    /// set only by a model whose copies-only complete RAM tier needs no write-back into RAM. Off: private tier.
+    bool shared_ram_ok = false;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -803,6 +808,23 @@ private:
     uint64_t start_floor_ = 0, free_floor_ = 0;
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
+    /// Shared canonical RAM region (pool replicas): valid when shared_held_. The owner populates it once
+    /// (including the in-place sparse-down transform) and publishes readiness; attachers map the same region.
+    /// Every expert lives at shared_layer_off_[layer] + e * blob_bytes, for the tier's whole lifetime.
+    core::SharedRamRegion shared_ram_;
+    bool shared_held_ = false;
+    bool shared_owner_ = false;
+    std::vector<uint64_t> shared_layer_off_;
+    uint64_t shared_region_bytes_ = 0;
+    bool shared_try_open(uint64_t host_room);
+    bool shared_pin(std::string& err);
+    bool load_shared_ram(core::LoadPlan& plan);
+    bool shared_await_landed(std::string& err);
+    bool shared_attach_transforms(std::string& err);
+    void shared_probe(bool unified, int main_homes, int peer_slots, int ram_cap,
+                          const platform::HostMemory& hm, uint64_t usable,
+                          uint64_t ram_reserve, uint64_t plan_extra,
+                          const std::function<int()>& ram_slots_for);
     std::vector<core::RamAllocation> ram_allocations_;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] its pinned RAM places
@@ -862,7 +884,7 @@ private:
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
     bool sparse_down_ = false;
-    bool init_sparse_down(std::string& err);
+    bool init_sparse_down(std::string& err, bool permute = true);
     bool init_mxfp4_sectors(int layers, std::string& err);
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);

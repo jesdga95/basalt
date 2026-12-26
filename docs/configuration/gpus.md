@@ -164,6 +164,11 @@ its own model and KV cache. The slot limit `max-running` applies per replica; a 
 order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
 sizes. Pool mode has no `gpu-share` setting. A cold pool load may start its replicas at once (Linux, when memory
 headroom covers a private copy per replica); otherwise replicas load one after another, as before.
+For mistral5, replicas whose RAM expert tier is complete may share one host-RAM backing region for
+the expert payload across the pool instead of one private copy per replica (each replica still
+registers its own mapping of the region), so host RAM grows by one payload plus small per-replica
+tracking rather than one payload per replica. A replica that is not eligible to share, or is refused
+admission, keeps a private tier, as before.
 
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
 outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity, and among

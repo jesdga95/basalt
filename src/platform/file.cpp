@@ -654,6 +654,21 @@ bool pread_all(int fd, void* dst, uint64_t n, uint64_t off) {
     return true;
 }
 
+bool file_identity(int fd, std::string& out) {
+#if defined(_WIN32)
+    (void) fd;
+    (void) out;
+    return false;  // no stable file identity on this platform yet: callers refuse what depended on it
+#else
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) return false;
+    out = std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" +
+          std::to_string(st.st_mtim.tv_sec) + ":" + std::to_string(st.st_mtim.tv_nsec) + ":" +
+          std::to_string(st.st_ctim.tv_sec) + ":" + std::to_string(st.st_ctim.tv_nsec);
+    return true;
+#endif
+}
+
 std::string install_root() {
     std::string dir = module_path();
     for (int up = 0; up < 2; ++up) {   // the executable's name, then its directory

@@ -5,6 +5,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/pinned.hpp"
 #include "basalt/core/region_copy.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -19,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <string>
@@ -56,6 +58,7 @@ void ExpertTier::peer_bandwidths(int layer, double& main_gbps, double& peer_gbps
 bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     uint64_t max_blob = 0;
     for (const ExpertTierSpec::Layer& e : s_.layers) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
+    if (shared_held_ && load_shared_ram(plan)) return true;
     cover_ = homes_.ram;
     ram_.assign((size_t) n_layers_, nullptr);
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
@@ -348,8 +351,7 @@ bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
     // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
-    if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
-    if (!init_sparse_down(err)) return false;
+    if (!shared_attach_transforms(err)) return false;
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
@@ -363,7 +365,7 @@ bool ExpertTier::attach(std::string& err) {
 
 // Permute every RAM and main-card VRAM home expert's MXFP4 down matrix column-major once before seeding card copies
 // so CPU, GPU decode, GPU ext promotions, and prompt staging share one layout with no per-transfer unpermute.
-bool ExpertTier::init_sparse_down(std::string& err) {
+bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     namespace kc = kernels::cpu;
     if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return true;
     if (homes_.file > 0 || !peers_.empty() || any_per_expert() || homes_.main + cover_ != n_expert_) return true;
@@ -377,7 +379,7 @@ bool ExpertTier::init_sparse_down(std::string& err) {
             return true;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    if (homes_.main > 0) {
+    if (permute && homes_.main > 0) {
         std::vector<uint8_t*> dev_downs;
         dev_downs.reserve((size_t) n_layers_ * (size_t) homes_.main);
         for (int l = 0; l < n_layers_; ++l) {
@@ -424,7 +426,7 @@ bool ExpertTier::init_sparse_down(std::string& err) {
             }
         }
     }
-    if (cover_ > 0) {
+    if (permute && cover_ > 0) {
         const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
         std::atomic<int> next{0};
         std::vector<std::thread> workers;
@@ -440,13 +442,15 @@ bool ExpertTier::init_sparse_down(std::string& err) {
     }
     sparse_down_ = true;
     for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
-    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (homes_.main > 0)
+    if (!permute)
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts already permuted in the shared region",
+                          n_layers_, n_expert_);
+    else if (homes_.main > 0)
         basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
-                          n_layers_, homes_.main, cover_, dt);
+                          n_layers_, homes_.main, cover_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     else
         basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s",
-                          n_layers_, n_expert_, dt);
+                          n_layers_, n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return true;
 }
 
@@ -597,6 +601,7 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
 // The RAM tier's experts have landed (the pass's pinned staging is freed by then): its spans are pinned.
 bool ExpertTier::land_ram(std::string& err) {
     if (!ram_queued_) return true;
+    if (shared_held_) return shared_await_landed(err);
     if (cover_ > 0) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)

@@ -70,6 +70,10 @@ ExpertTier::~ExpertTier() {
         if (l < ram_pins_.size()) core::unpin_ram(ram_[l], ram_pins_[l]);
     }
     ram_allocations_.clear();
+    if (shared_held_) {   // after the unpins above: the registrations name the shared mapping
+        shared_ram_.close();
+        shared_held_ = false;
+    }
     platform::free_aligned(act_);
     if (held_ev_) {
         cudaEventSynchronize(held_ev_);
@@ -320,7 +324,6 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         if (s_.diag_tier_ram >= 0) slots = std::min(s_.diag_tier_ram, n_expert_);
         return slots;
     };
-    int ram_slots = ram_in();
     // what the machine can give the tier whatever else runs: its RAM (or the container's) less the engine's own buffers.
     // The home-versus-copies choice reads this alone, so the cache state at start never moves it.
     // In --gpu-mode split each card's tier holds only n_layers_ of s_.profile_layers MoE layers, so one_each_ram is
@@ -341,7 +344,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                         : p.unified ? 0
                         : ram_given ? -1
                         : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
-    core::policy::Homes homes = core::policy::plan_homes(n_expert_, p.main_homes, p.peer_slots, ram_slots, ram_cap);
+    shared_probe(p.unified, p.main_homes, p.peer_slots, ram_cap, hm, usable, p.ram_reserve, plan_extra, ram_in);
+    int ram_slots = shared_held_ ? n_expert_ : ram_in();
+    core::policy::Homes homes = homes_;
     if (homes.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
         usable = read_usable();
@@ -426,8 +431,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
     const bool use_compact_est = p.any_per_expert && homes.ram > 0 && homes.file == 0;
     const uint64_t ram_extra = (homes.file == 0 && homes.main == 0 && homes.peer == 0) ? 0 : 1;
+    // Shared canonical backing is charged once, by its owner only: the region already holds every expert,
+    // and an attacher allocates no expert payload (charging it the private tier would misstate planned RAM).
     uint64_t est_ram_bytes =
-        homes.ram == 0 ? 0
+        shared_held_ ? (shared_owner_ ? core::ram_padded(shared_region_bytes_) : 0)
         : use_compact_est ? ((homes.main + homes.peer) > 0 ? cold_ram_bytes(homes.main + homes.peer) : p.compact_ram_total)
                           : ((uint64_t) homes.ram + ram_extra) * p.one_each_ram;
     homes_ = homes;
@@ -450,6 +457,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         basalt::log::warn(s_.area.c_str(), "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: to follow use they need %.1f GiB of "
                           "RAM for the other experts, %llu MiB more than there is", (double) swap_ram_bytes / 1073741824.0,
                           (unsigned long long) ((swap_ram_bytes - swap_ram_room + 1048575) / 1048576));
+    // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
+    // against the same RAM, and the load commits the sum, so a sum past the free RAM runs the guard down mid-load
     const uint64_t planned_before = reads.planned_ram_bytes;
     reads.planned_ram_bytes += est_ram_bytes;
     if (reads.planned_ram_bytes > free_raw)
@@ -469,8 +478,11 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                              std::string& err) {
     homes_ = homes;
     const uint64_t plan_extra = core::plan_reserve(p.ram_reserve) - p.ram_reserve;
+    // Pin tracking is charged on what this process registers (H2): a shared attacher allocates no payload
+    // (est 0) but registers the whole region, so its charge is the padded region, not the estimate.
     uint64_t ram_floor = eff_ram_reserve + plan_extra + tier_extra +
-                         (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
+                         (homes_.ram > 0 ? core::pin_tracking_bytes(shared_held_ ? core::ram_padded(shared_region_bytes_)
+                                                                                 : est_ram_bytes) : 0);
     // the base arena (homes, or copies a long prompt borrows) leaves its reserve free; plan_ext() sizes what fills it
     // beside a short prompt
     reserve_ = p.reserve.beside_homes;

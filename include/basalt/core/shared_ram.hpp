@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -30,7 +31,12 @@ public:
     /// - If `is_owner()` is true: caller must populate `data()` and call `mark_ready()` once populated.
     /// - An attacher waits for populated bytes unless defer_attach is set. In that case the caller
     ///   must successfully await_ready before reading any data.
-    bool open(const std::string& key, uint64_t capacity, const char* label, bool defer_attach = false);
+    /// `admit`, when given, decides admission by role (`owner=true` creating the region, false attaching):
+    /// evaluated before a new owner publishes anything attachable and before an attacher waits, so a refused
+    /// owner fails the open (attachers see the failed state and fall back) instead of publishing then
+    /// backing out, and an attacher is charged only its own incremental cost, not the creator's payload.
+    bool open(const std::string& key, uint64_t capacity, const char* label, bool defer_attach = false,
+              const std::function<bool(bool owner, uint64_t capacity)>& admit = nullptr);
     bool await_ready(const char* label);
 
     /// Signals waiting attachers that the owner has finished populating `data()`.
