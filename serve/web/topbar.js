@@ -257,9 +257,8 @@ const BTBar = (function () {
     return pp(" mdl r", rows, t("topbar.models"), "dialog");
   }
   function apiBaseUrl() {
-    // Resolve v1 beside the console, keeping any proxy prefix even on api-monitor/.
-    const path = page === "requests" ? location.pathname.replace(/\/$/, "") : location.pathname;
-    return new URL("v1", window.BT_API_ORIGIN || location.origin + path).href;
+    const url = new URL("v1", window.BT_API_ORIGIN || document.baseURI);
+    return url.origin + url.pathname;
   }
   function morePop(v) {
     const url = esc(apiBaseUrl());

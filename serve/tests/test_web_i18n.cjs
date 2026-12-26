@@ -336,7 +336,7 @@ for (const f of ["index.html"]) {
   ctx.navigator.clipboard = { writeText(text) { copied = text; } };
   ctx.setTimeout = ctx.clearTimeout = () => {};
   const click = dataset => bar.click({ target: { closest: () => ({ dataset, getAttribute: () => null }) } });
-  ctx.location = new URL("http://127.0.0.1:8091/");
+  ctx.document.baseURI = "http://127.0.0.1:8091/";
   ctx.BT_API_ORIGIN = "http://127.0.0.1:8090/";
   click({ dd: "more" });
   assert.ok(bar.innerHTML.includes('aria-label="Copy API base URL"'));
@@ -344,7 +344,7 @@ for (const f of ["index.html"]) {
   assert.equal(copied, "http://127.0.0.1:8090/v1");
   assert.ok(bar.innerHTML.includes(`>${copied}</span>`));
   delete ctx.BT_API_ORIGIN;
-  ctx.location = new URL("https://example.org/proxy/api-monitor/?id=7#log");
+  ctx.document.baseURI = "https://example.org/proxy/api-monitor?id=7#log";
   ctx.BTBar.setPage("requests");
   click({ act: "copy" });
   assert.equal(copied, "https://example.org/proxy/v1");
