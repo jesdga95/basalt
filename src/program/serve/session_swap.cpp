@@ -452,6 +452,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 if (files.size() > 1) {
                     auto start = Clock::now();
                     const basalt::model::Result er = session().encode_images(files, [&](size_t n, basalt::model::ImageEncoding&& image) {
+                        // Concurrent batch members carry their own encoder time, including preparation.
+                        if (image.encoder_ms >= 0) start = Clock::now();
                         finish_image(i + n * 2, std::move(image), start);
                         start = Clock::now();
                         return fail.empty();

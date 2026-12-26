@@ -53,6 +53,7 @@
 #include "models/hy4flash/engram.hpp"
 #include "models/hy4flash/model.hpp"
 #include "models/hy4flash/session_bufs.hpp"
+#include "models/hy4flash/stq_launches.hpp"
 #include "models/hy4flash/stq_peer_prefill.hpp"
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
@@ -369,16 +370,21 @@ private:
 
     // Experts only the pack holds (a pack larger than RAM): read through core::FileReads into two pinned buffers of kStageExperts
     // blobs and copied to the card on `s`. One buffer fills while the other's copies run; a buffer is refilled once its copies
-    // landed. Ring threads and the main thread take the buffers one at a time.
+    // landed. Ring threads and the main thread take the buffers one at a time: file_mu_ is held while a batch is out (an STQ
+    // layer's whole pack share, moe_prompt_stq). A file that refuses direct reads is read through its cache by FileReads
+    // itself, so file_open fails only without the RAM or the thread, and the prompt with it.
     core::FileReads file_reads_;
     uint8_t* file_host_[2] = {};
     cudaEvent_t file_copied_[2][2] = {};   // [card][buffer]: an event may only be recorded on a stream of its own card
     int file_next_ = 0;
     std::mutex file_mu_;
     std::atomic<int64_t> n_stage_file_{0};
-    std::atomic<double> t_file_ms_{0};
+    std::atomic<double> t_file_ms_{0};   // the time the launches stood waiting for the reads, not the reads' own
     bool file_open(std::string& err);
     void file_close();
+    int file_card() const;
+    int file_buffer(int card, std::string& err);
+    bool file_fence(int card, int h, cudaStream_t s, std::string& err);
     bool copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>& to, cudaStream_t s, std::string& err);
     void ring_start(int tl, int R);
     bool ring_ready(int tl, int R);
@@ -624,7 +630,6 @@ private:
     // intermediate, and the stream and events that overlap them
     uint16_t *stq_dq_gu_[2] = {nullptr, nullptr}, *stq_dq_dn_[2] = {nullptr, nullptr};
     void *stq_gu_ = nullptr, *stq_fused_scr_ = nullptr;
-    uint8_t* stq_stage_host_[2] = {nullptr, nullptr};   // the card's scratch's pinned pack-read twins
     StqFusedPlan *stq_fused_plan_ = nullptr, *h_stq_fused_plan_ = nullptr;
     cudaStream_t stq_dq_stream_ = nullptr;
     cudaEvent_t stq_dq_done_[2] = {nullptr, nullptr}, stq_dq_free_[2] = {nullptr, nullptr};
