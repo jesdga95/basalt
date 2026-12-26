@@ -6,23 +6,26 @@ namespace basalt::models::gemma4 {
 
 size_t Session::running_bytes() const {
     size_t n = 0;
-    for (int l = 0; l < g_.n_layers; ++l)
-        if (g_.swa[(size_t) l]) {
-            const SegKv c = (size_t) l < caches_.size() ? caches_[(size_t) l] : SegKv{};
-            if (c.cs != 0) return (size_t) g_.shape(l).window * (size_t) c.cs;   // every ring in one range (running_state)
-            n += 2 * (size_t) g_.shape(l).window * cell_bytes(l);
-        }
+    std::array<bool, 2> done{};
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (!g_.swa[(size_t) l]) continue;
+        const size_t card = (size_t) m_.card_of(l);
+        if (done[card]) continue;
+        done[card] = true;
+        n += (size_t) g_.shape(l).window * (size_t) caches_[(size_t) l].cs;
+    }
     return n;
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
-    if (pos < 0 || pos > m_.context() || (save && pos > cells_valid_))
+    if (pos < 0) return {model::Status::Error, "gemma4: negative checkpoint position"};
+    if (pos > m_.context() || (save && pos > cells_valid_))
         return {model::Status::Error, "gemma4: checkpoint past valid cells"};
     if (save && stale_) return stale();
     if (save && (int64_t) hist_.size() - pos > kChunk)
         return {model::Status::Error, "gemma4: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "gemma4: a checkpoint past the session's position"};
-    bool rings_done = false;
+    std::array<bool, 2> rings_done{};
     for (int l = 0; l < g_.n_layers; ++l)
         if (g_.swa[(size_t) l]) {
             // cells pos - window .. pos - 1 in ring order: a run to the ring's end, then its start (two pieces at every
@@ -30,29 +33,25 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
             // negative positions are ones a later row writes before it reads them. Rings side by side in one range (the
             // KV pool): the same two runs hold every window layer's cells.
             const SegKv& c = caches_[(size_t) l];
-            if (c.cs != 0) {
-                if (rings_done) continue;
-                rings_done = true;
-                uint8_t* base = static_cast<uint8_t*>(c.k);   // the range's first cache
-                if (pos < g_.shape(l).window) {   // (the ring maps only the positions held: cells 0 .. pos - 1)
-                    st.regions.push_back({base, (size_t) pos * c.cs});
-                    continue;
-                }
-                const int64_t w = g_.shape(l).window, first = ((pos - w) % c.cap + c.cap) % c.cap;
-                const int64_t run = std::min(w, c.cap - first);
-                st.regions.push_back({base + (size_t) first * c.cs, (size_t) run * c.cs});
-                st.regions.push_back({base, (size_t) (w - run) * c.cs});
+            const size_t card = (size_t) m_.card_of(l);
+            if (rings_done[card]) continue;
+            rings_done[card] = true;
+            uint8_t* base = static_cast<uint8_t*>(c.k);   // the range's first cache
+            auto& regions = card == 0 ? st.regions : st.peer_regions;
+            const int64_t w = g_.shape(l).window;
+            if (pos < w) {   // the ring maps only cells 0 .. pos - 1
+                regions.push_back({base, (size_t) pos * c.cs});
                 continue;
             }
-            const int64_t w = g_.shape(l).window, first = ((pos - w) % c.cap + c.cap) % c.cap;
-            const int64_t run = std::min(w, c.cap - first);
-            const size_t cb = cell_bytes(l);
-            for (void* base : {c.k, c.v}) {
-                st.regions.push_back({(uint8_t*) base + (size_t) first * cb, (size_t) run * cb});
-                st.regions.push_back({base, (size_t) (w - run) * cb});
-            }
+            const int64_t first = (pos - w) % c.cap, run = std::min(w, c.cap - first);
+            regions.push_back({base + (size_t) first * c.cs, (size_t) run * c.cs});
+            regions.push_back({base, (size_t) (w - run) * c.cs});
         }
-    st.stream = stream_;
+    st.stream = main_stream_;
+    if (m_.split()) {
+        st.peer_device = m_.card_device(1);
+        st.peer_stream = second_stream_;
+    }
     return {};
 }
 
@@ -68,19 +67,26 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 
 bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const {
     if (&from == this || &from.m_ != &m_ || positions < 0 || positions > m_.context() ||
-        positions > from.cells_valid_ || caches_.size() != from.caches_.size() || !pooled_.usable() || !from.pooled_.usable() ||
-        (!from.pooled_.empty() && positions > from.pooled_.backed())) return false;
-    plan.add_stream(m_.device(), stream_);
-    plan.add_stream(m_.device(), from.stream_);
+        positions > from.cells_valid_ || caches_.size() != from.caches_.size()) return false;
+    const int cards = m_.split() ? 2 : 1;
+    for (int c = 0; c < cards; ++c) {
+        if (!pooled_[c].usable() || !from.pooled_[c].usable()) return false;
+        if (!from.pooled_[c].empty() && positions > from.pooled_[c].backed()) return false;
+        plan.add_stream(m_.card_device(c), c == 0 ? main_stream_ : second_stream_);
+        plan.add_stream(m_.card_device(c), c == 0 ? from.main_stream_ : from.second_stream_);
+    }
     for (int l = 0; l < g_.n_layers; ++l) {
         const SegKv& a = caches_[(size_t) l];
         const SegKv& b = from.caches_[(size_t) l];
         if (a.cap != b.cap || a.cs != b.cs || a.vcs != b.vcs) return false;
         if (g_.swa[(size_t) l]) continue;   // window cells are restored from the checkpoint's rings
         if (positions > a.cap) return false;
-        plan.rows(a.k, b.k, cell_bytes(l), positions, a.cs, b.cs, m_.device(), stream_, from.stream_);
+        const int card = m_.card_of(l);
+        const cudaStream_t to = card == 0 ? main_stream_ : second_stream_;
+        const cudaStream_t src = card == 0 ? from.main_stream_ : from.second_stream_;
+        plan.rows(a.k, b.k, cell_bytes(l), positions, a.cs, b.cs, m_.card_device(card), to, src);
         if (!g_.shape(l).one)
-            plan.rows(a.v, b.v, cell_bytes(l), positions, a.vcs, b.vcs, m_.device(), stream_, from.stream_);
+            plan.rows(a.v, b.v, cell_bytes(l), positions, a.vcs, b.vcs, m_.card_device(card), to, src);
     }
     std::string err;
     return plan.valid(err);
@@ -128,12 +134,18 @@ size_t Session::cells_bytes(int64_t positions) const {
 // A full layer's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run (V alone when its keys
 // are its values).
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (m_.split()) set_card(0);
     if (stale_) return stale();
     if (positions < 0 || positions > cells_valid_) return {model::Status::Error, "gemma4: positions past valid cells"};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
+    for (int c = 0; c < (m_.split() ? 2 : 1); ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        if (cudaStreamSynchronize(c == 0 ? main_stream_ : second_stream_) != cudaSuccess)
+            return {model::Status::Error, "gemma4: a cache stream failed"};
+    }
     kv.clear();
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
+        const core::OnDevice on(m_.card_device(m_.card_of(l)));
         const LayerShape s = g_.shape(l);
         const size_t run = (size_t) positions * cell_bytes(l);
         core::ConversationKv k;
@@ -159,13 +171,19 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (m_.split()) set_card(0);
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "gemma4: positions past the context"};
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     cells_valid_ = 0;
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
+    for (int c = 0; c < (m_.split() ? 2 : 1); ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        if (cudaStreamSynchronize(c == 0 ? main_stream_ : second_stream_) != cudaSuccess)
+            return {model::Status::Error, "gemma4: a cache stream failed"};
+    }
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
+        const core::OnDevice on(m_.card_device(m_.card_of(l)));
         const LayerShape s = g_.shape(l);
         const size_t run = (size_t) positions * cell_bytes(l);
         if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != s.n_kv ||
@@ -189,66 +207,127 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
-    if (pooled_.empty()) return {};
+    if (m_.split()) set_card(0);
+    const int64_t target = std::min<int64_t>(positions, m_.context());
     bool refused = false;
     std::string err;
-    if (pooled_.back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(), m_.clear_stream(), refused, err)) return {};
-    return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
+    if (!m_.split()) {
+        if (pooled_[0].back(target, m_.kv_pool(), m_.clear_stream(), refused, err)) return {};
+        return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
+    }
+    const std::array<int64_t, 2> old_pos{pooled_[0].backed(), pooled_[1].backed()};
+    const std::array<uint64_t, 2> old_bytes{pooled_[0].backing(), pooled_[1].backing()};
+    for (int c = 0; c < 2; ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        if (pooled_[c].back(target, m_.kv_pool(c), m_.clear_stream(c), refused, err)) continue;
+        // back() restored its own ranges. Restore the earlier parts even if only their position count grew.
+        for (int p = 0; p < c; ++p) {
+            const core::OnDevice rollback(m_.card_device(p));
+            pooled_[p].trim(old_pos[p], m_.kv_pool(p));
+        }
+        for (int p = 0; p <= c; ++p) {
+            if (pooled_[p].backed() != old_pos[p] || pooled_[p].backing() != old_bytes[p] || !pooled_[p].usable()) {
+                stale_ = true;
+                return {model::Status::Error, "gemma4: split KV backing rollback failed"};
+            }
+        }
+        return {refused ? model::Status::Refused : model::Status::Error, "gemma4: part " + std::to_string(c) + ": " + err};
+    }
+    return {};
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
 void Session::kv_trim(int64_t positions) {
     cells_valid_ = std::min(cells_valid_, std::max<int64_t>(positions, 0));
-    if (pooled_.empty()) return;
-    if (positions <= 0) {
-        cudaStreamSynchronize(stream_);
-        graphs_.clear();
-        direct_.clear();
-        ds_.graphs.clear();
-        ds_.direct.clear();
+    if (m_.split()) set_card(0);
+    const int cards = m_.split() ? 2 : 1;
+    for (int c = 0; c < cards; ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        if (positions <= 0) {
+            cudaStreamSynchronize(c == 0 ? main_stream_ : second_stream_);
+            if (c == 0) {
+                graphs_.clear();
+                direct_.clear();
+            }
+            if (c == cards - 1) {
+                ds_.graphs.clear();
+                ds_.direct.clear();
+                ds_.pending = 0;
+            }
+        }
+        pooled_[c].trim(positions, m_.kv_pool(c));
     }
-    pooled_.trim(positions, m_.kv_pool());
 }
 
 std::string Session::kv_pool_line() const {
-    if (pooled_.empty()) return {};
-    char line[200];
-    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
-                  (double) m_.kv_pool().pool.free() / 1048576.0, (double) m_.kv_pool().pool.budget() / 1048576.0,
-                  (long long) pooled_.backed(), (double) pooled_.backing() / 1048576.0);
+    if (pooled_[0].empty()) return {};
+    char line[280];
+    constexpr double mib = 1048576.0;
+    if (m_.split())
+        std::snprintf(line, sizeof line, "KV pools %.0f/%.0f and %.0f/%.0f MiB free, this slot backs %lld positions (%.0f + %.0f MiB)",
+                      m_.kv_pool(0).pool.free() / mib, m_.kv_pool(0).pool.budget() / mib,
+                      m_.kv_pool(1).pool.free() / mib, m_.kv_pool(1).pool.budget() / mib,
+                      (long long) pooled_[0].backed(), pooled_[0].backing() / mib, pooled_[1].backing() / mib);
+    else
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
+                      m_.kv_pool().pool.free() / mib, m_.kv_pool().pool.budget() / mib,
+                      (long long) pooled_[0].backed(), pooled_[0].backing() / mib);
     return line;
 }
 
 int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
-    if (pooled_.empty()) return -1;
+    if (pooled_[0].empty()) return -1;
     const auto* other = dynamic_cast<const Session*>(&freed);
     if (!other || &other->m_ != &m_) return -1;
-    return pooled_.fits_after(std::min<int64_t>(positions, m_.context()), m_.kv_pool(), other->pooled_);
+    const int64_t want = std::min<int64_t>(positions, m_.context());
+    if (!m_.split()) return pooled_[0].fits_after(want, m_.kv_pool(), other->pooled_[0]);
+    std::array<core::KvCardNeed, 2> cards;   // each part's layers from its own pool
+    for (int c = 0; c < 2; ++c) {
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const core::PooledKv& pk = pooled_[(size_t) c];
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        cards[(size_t) c] = {want > pk.backed() ? pk.growth(want) : 0, shared.pool.free(), other->pooled_[(size_t) c].pool_held()};
+    }
+    return core::kv_pool_fits_after(cards.data(), cards.size());
 }
 
 std::vector<Session::CardKv> Session::kv_by_card() const {
-    if (!pooled_.empty()) return {{m_.device(), pooled_.backing()}};
-    uint64_t n = 0;
-    for (int l = 0; l < g_.n_layers; ++l) n += g_.swa[(size_t) l] ? 2 * ring_bytes(l) : cells_bytes_layer(l);
-    return {{m_.device(), n}};
+    if (!m_.split()) return {{m_.device(), pooled_[0].backing()}};
+    if (m_.split_on_one_card()) return {{m_.device(), pooled_[0].backing() + pooled_[1].backing()}};
+    return {{m_.device(), pooled_[0].backing()}, {m_.card_device(1), pooled_[1].backing()}};
 }
 
 std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
-    const uint64_t held = m_.kv_pool().reservoir.free_bytes();
-    if (held == 0) return {};
-    return {{m_.device(), held}};
+    std::vector<CardKv> out;
+    for (int c = 0; c < (m_.split() ? 2 : 1); ++c)
+        if (const uint64_t held = m_.kv_pool(c).reservoir.free_bytes(); held > 0) out.push_back({m_.card_device(c), held});
+    return out;
 }
 
 // the tier's lookups when experts are off the card; else every lookup is a hit
 Session::ExpertCounts Session::expert_counts() const {
-    const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
-    return {lookups_, lookups_, 0, 0};
+    ExpertCounts out;
+    for (int c = 0; c < (m_.split() ? 2 : 1); ++c) {
+        const core::ExpertTier* t = m_.tier(c);
+        if (!t) continue;
+        if (m_.experts(c)->off_card()) {
+            out.hits += t->hits();
+            out.lookups += t->lookups();
+            out.offloaded += t->offloaded();
+            out.files += t->file_lookups();
+            out.peer += t->peer_lookups();
+        } else {
+            const int64_t n = (lookups_ / g_.n_layers) * m_.tier_n(c);
+            out.hits += n;
+            out.lookups += n;
+        }
+    }
+    return out;
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {
-    core::ExpertTier* const t = m_.tier();
-    return core::tier_cards({&t, 1});
+    const std::array<core::ExpertTier*, 2> ts{m_.tier(0), m_.tier(1)};
+    return core::tier_cards(ts);
 }
 
 }  // namespace basalt::models::gemma4

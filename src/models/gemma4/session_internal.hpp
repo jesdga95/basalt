@@ -37,6 +37,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -63,6 +64,7 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 // read beside the batch windows (on the reading thread).  One session runs no batch window and reads nothing beside one:
 // it has neither `side` nor the batch logits.
 struct Shared {
+    int device = -1;
     int R = kRows;
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xr = nullptr, *xn = nullptr;   // [R][E]
     float *q = nullptr, *k = nullptr, *v = nullptr, *qp = nullptr;                      // [R][qmax] / [R][kmax]
@@ -86,7 +88,7 @@ struct Shared {
     std::vector<void*> bufs;
     // session.cpp
     ~Shared();
-    bool init(const Gemma4Model& m, int rows, bool main, std::string& err);
+    bool init(const Gemma4Model& m, int rows, bool main, int part, std::string& err);
     template <class F>
     void g_alloc(F& f, int64_t R, int64_t FF) {
         g = f(R * FF), u = f(R * FF);
@@ -129,6 +131,7 @@ protected:
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_end(std::optional<cudaError_t> synced) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
+    bool batch_captured() const override { return !m_.split(); }
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
@@ -162,7 +165,6 @@ public:
     // ---- conversations: the full layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
     // row at `pos` or later reads; the ring holds them while the session has not run more than kChunk rows past `pos`.
-    size_t ring_bytes(int l) const { return (size_t) caches_[(size_t) l].cap * cell_bytes(l); }
     // session_state.cpp
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
@@ -180,13 +182,12 @@ public:
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
-    int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
+    int prefill_window_rows() const override { return pooled_[0].empty() ? 0 : kChunk; }
     // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks
     // it): its chunks read between the windows, which run on the whole tier
-    int prefill_beside_rows() const override { return m_.experts_off() ? std::numeric_limits<int>::max() : 1; }
+    int prefill_beside_rows() const override { return m_.split() || m_.experts_off() ? std::numeric_limits<int>::max() : 1; }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
-    size_t cells_bytes_layer(int l) const { return (g_.shape(l).one ? 1 : 2) * (size_t) m_.context() * cell_bytes(l); }
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
 
@@ -196,7 +197,6 @@ private:
         return {model::Status::Error, "gemma4: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
     // session_forward.cpp
-    void* alloc(size_t bytes, bool& ok);
     static int64_t full_keys_of(int64_t last);
     int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
@@ -205,7 +205,11 @@ private:
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows);
     void product(const Mat& m, float* y, int64_t ld_y, int rows);
-    void body(int rows, int head, int64_t full_keys, float* logits, float* tap);
+    void body(int rows, int head, int64_t full_keys, float* logits, float* tap, int l0 = 0, int l1 = -1);
+    void head_rows(int rows, int head, float* logits, float* tap);
+    bool split_body(int rows, int head, int64_t keys, float* logits, std::string& err);
+    bool split_suffix(const int32_t* tokens, int rows, int64_t pos, cudaStream_t first, bool picture, std::string& err);
+    void set_card(int card);
     void dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, bool row_scales = false);
     void draft_chain(int n);
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
@@ -213,13 +217,19 @@ private:
 
     Gemma4Model& m_;
     const Geometry& g_;
-    cudaStream_t stream_ = nullptr, moe_stream_ = nullptr;
-    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
-    std::vector<void*> bufs_;
+    cudaStream_t stream_ = nullptr, main_stream_ = nullptr, second_stream_ = nullptr;
+    std::array<std::vector<void*>, 2> bufs_;
+    // Each card runs its routed experts beside its own dense MLP.
+    struct MoeBranch {
+        cudaStream_t stream = nullptr;
+        cudaEvent_t fork = nullptr, join = nullptr;
+    };
+    std::array<MoeBranch, 2> moe_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
-    core::PooledKv pooled_;                  // with the KV pool: the full layers' cells, the rings and the logits
+    std::array<core::PooledKv, 2> pooled_;   // each card's full cells, rings, and fixed regions
     std::shared_ptr<Shared> sh_;
+    std::shared_ptr<Shared> split_sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: full layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run

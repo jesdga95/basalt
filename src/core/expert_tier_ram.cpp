@@ -359,7 +359,7 @@ bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
     return true;
 }
 
-bool ExpertTier::attach(std::string& err) {
+bool ExpertTier::attach(std::string& err, uint64_t beside) {
     if (!land_ram(err)) return false;
     // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
     if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
@@ -369,6 +369,7 @@ bool ExpertTier::attach(std::string& err) {
         return false;
     }
     promoted_ = 0;
+    reserve_ += beside;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
     for (size_t c = 0; c < shares_.size(); ++c) tune_share(c);
