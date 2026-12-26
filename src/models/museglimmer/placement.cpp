@@ -291,8 +291,11 @@ bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t wo
     if (kv_floor == 0) return true;
     const uint64_t budget = free_b - held;
     std::vector<model::KvFloorLaid> laid;
-    return model::plan_kv_floor(kv_floor, {{dev, free_b - need, UINT64_MAX, 0, one}}, laid).empty() &&
-           model::plan_kv_floor(kv_floor, {{dev, budget, budget, (uint64_t) dev.plan.slots * kSessionGraphs, 0}}, laid).empty();
+    const auto plan_error = model::plan_kv_floor(kv_floor, {{dev, free_b - need, UINT64_MAX, 0, one}}, laid);
+    if (!plan_error.empty()) return false;
+    const auto attach_error = model::plan_kv_floor(
+        kv_floor, {{dev, budget, budget, (uint64_t) dev.plan.slots * kSessionGraphs, 0}}, laid);
+    return attach_error.empty();
 }
 
 int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_drafter, int verify_rows,
