@@ -7,6 +7,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/platform/system.hpp"
 #include "session.hpp"
 
@@ -235,8 +236,14 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     // Usage decays by round. Keep a borrowed series at the weight of an ordinary full round
     // so it cannot drown out the next prompt. Peer promotion uses an absolute margin in routed
     // entries (kPromoteMargin), and a saved routing profile also counts every row.
+    float w = 1.0f;
     if (r.n_tokens == ver.series_rows() && !peer.valid() && heat.empty())
-        drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
+        w = (float) ver.solo_max_t() / (float) r.n_tokens;
+    // Surprisal-style modulation: a session whose drafts keep getting rejected handles content the
+    // model is surprised by, so the experts firing in such windows earn retention credit faster.
+    // The EMA lags one window, negligible at window cadence. Batch windows keep the uniform weight:
+    // several sessions share the table and one slot's acceptance cannot speak for all of them.
+    drive.d.usage_weight = w * surprise_weight(slot.acc_);
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
