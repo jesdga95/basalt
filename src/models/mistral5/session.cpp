@@ -246,6 +246,7 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
 template <class A>
 void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
     b.row_kv = (KvRows*) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
+    b.sseg = (SdsaSeg*) a((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
@@ -309,6 +310,7 @@ BatchScratch::~BatchScratch() {
     if (io_h) cudaFreeHost(io_h);
     if (dr.io_h) cudaFreeHost(dr.io_h);
     if (row_kv_h) cudaFreeHost(row_kv_h);
+    if (sseg_h) cudaFreeHost(sseg_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (picks_h) cudaFreeHost(picks_h);
     if (r1_logits_host) cudaFreeHost(r1_logits_host);
@@ -377,6 +379,7 @@ uint64_t tp_batch_aux_bytes(const Geometry& g, bool mtp) {
     };
     BatchScratch b;
     count((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
+    count((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
     count((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     if (mtp) {
         const int64_t E = g.n_embd, rows = kTpMaxSlots;
@@ -394,6 +397,7 @@ bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, bool mtp, std::string
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
     b.row_kv = (KvRows*) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
+    b.sseg = (SdsaSeg*) a((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     if (mtp) {
         const int64_t E = g.n_embd, rows = kTpMaxSlots;
@@ -421,6 +425,12 @@ bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, bool mtp, std::string
         cudaSuccess) {
         b.row_kv_h = nullptr;
         err = "cannot pin tensor-mode batch row tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.sseg_h, (size_t) kStage * (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg),
+                      cudaHostAllocPortable) != cudaSuccess) {
+        b.sseg_h = nullptr;
+        err = "cannot pin tensor-mode batch indexer segments";
         return false;
     }
     if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * kTpMaxSlots * 4, cudaHostAllocPortable) != cudaSuccess) {

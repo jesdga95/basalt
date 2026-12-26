@@ -138,6 +138,8 @@ struct BatchScratch {
     cudaEvent_t stage_ev[kStage] = {};
     KvRows* row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
     KvRows* row_kv_h = nullptr;   // pinned [kStage][...]: its staging
+    SdsaSeg* sseg = nullptr;      // device [sparse attention layers + the MTP block][kWindowSegsMax]: indexer segs
+    SdsaSeg* sseg_h = nullptr;    // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
@@ -580,6 +582,7 @@ private:
     bool any_head_ = false;
     int batch_vhead_mode_ = 0;               // tensor mode: 0 exact, 1 mx_vhead top-64, 2 mx_vhead depth
     int batch_slot_ = 0;                     // tensor mode: leader staging slot for io_h_ / keep_h_
+    int batch_n_sseg_ = 0;                   // tensor mode: 4-row indexer segments staged in BatchScratch::sseg
     bool batch_any_paged_ = false;           // tensor mode: any segment in the batch exceeds kv-resident
 };
 

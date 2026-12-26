@@ -228,12 +228,18 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             }
             cudaMemcpyAsync(br.dr.io, br.dr.io_h, (size_t) (kMaxDrafts + 1) * S * 4, cudaMemcpyHostToDevice, st);
             const int L = g_.sdsa_layers() + 1;
-            const uint8_t** h = br.row_kv_h + (size_t) slot * L * kBatchCap;
-            for (const Seg& sg : segs_)
-                h[(size_t) (L - 1) * kBatchCap + sg.row0] =
-                    (rank == 0 ? sg.s->mtp_cache_.kv : sg.s->r1_.mtp_cache.kv);
+            KvRows* h = br.row_kv_h + (size_t) slot * L * kBatchCap;
+            SdsaSeg* sh = br.sseg_h + (size_t) slot * L * bk::kWindowSegsMax;
+            for (size_t si = 0; si < segs_.size(); ++si) {
+                const Seg& sg = segs_[si];
+                const SdsaCache& sc = rank == 0 ? sg.s->mtp_cache_ : sg.s->r1_.mtp_cache;
+                h[(size_t) (L - 1) * kBatchCap + sg.row0] = sc.rows();
+                sh[(size_t) (L - 1) * bk::kWindowSegsMax + si] = SdsaSeg{sc.idx, sg.row0, 1};
+            }
             cudaMemcpyAsync(br.row_kv + (size_t) (L - 1) * kBatchCap, h + (size_t) (L - 1) * kBatchCap,
-                            (size_t) kBatchCap * sizeof(void*), cudaMemcpyHostToDevice, st);
+                            (size_t) kBatchCap * sizeof(KvRows), cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(br.sseg + (size_t) (L - 1) * bk::kWindowSegsMax, sh + (size_t) (L - 1) * bk::kWindowSegsMax,
+                            segs_.size() * sizeof(SdsaSeg), cudaMemcpyHostToDevice, st);
             cudaEventRecord(br.stage_ev[slot], st);
             if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode batch drafter gate aborted"; return false; }
             try {
@@ -251,6 +257,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             }
             return true;
         };
+        batch_n_sseg_ = rows;
         bool ok0 = false, ok1 = false;
         std::string e0, e1;
         m_.tp_worker().run_pair([&] { ok0 = stage_and_run(0, b0, stream_, e0); },

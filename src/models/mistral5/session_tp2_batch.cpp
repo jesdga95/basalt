@@ -194,12 +194,19 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
     auto stage_aux = [&](int rank, BatchScratch& br, cudaStream_t st) {
         const int L = g_.sdsa_layers() + 1;
         KvRows* h = br.row_kv_h + (size_t) aslot * L * kBatchCap;
-        for (const Seg& sg : segs_)
-            for (int r = sg.row0; r < sg.row0 + sg.rows; ++r)
-                for (int l = 0; l + 1 < L; ++l)
-                    h[(size_t) l * kBatchCap + r] =
-                        (rank == 0 ? sg.s->caches_[(size_t) l] : sg.s->r1_.caches[(size_t) l]).rows();
+        SdsaSeg* sh = br.sseg_h + (size_t) aslot * L * bk::kWindowSegsMax;
+        for (int l = 0; l + 1 < L; ++l) {
+            int si = 0;
+            for (const Seg& sg : segs_) {
+                const SdsaCache& sc = rank == 0 ? sg.s->caches_[(size_t) l] : sg.s->r1_.caches[(size_t) l];
+                const KvRows kr = sc.rows();
+                for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) h[(size_t) l * kBatchCap + r] = kr;
+                for (int off = 0; off < sg.rows && si < bk::kWindowSegsMax; off += 4)
+                    sh[(size_t) l * bk::kWindowSegsMax + si++] = SdsaSeg{sc.idx, sg.row0 + off, std::min(4, sg.rows - off)};
+            }
+        }
         cudaMemcpyAsync(br.row_kv, h, (size_t) (L - 1) * kBatchCap * sizeof(KvRows), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(br.sseg, sh, (size_t) (L - 1) * bk::kWindowSegsMax * sizeof(SdsaSeg), cudaMemcpyHostToDevice, st);
         GdpSeg* gs = br.gseg_h + (size_t) aslot * bk::kWindowSegsMax;
         for (size_t i = 0; i < segs_.size(); ++i) {
             const Session& t = *segs_[i].s;
@@ -209,6 +216,9 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
         cudaMemcpyAsync(br.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, st);
         cudaEventRecord(br.stage_ev[aslot], st);
     };
+    batch_n_sseg_ = 0;
+    for (const Seg& sg : segs_) batch_n_sseg_ += (sg.rows + 3) / 4;
+    if (batch_n_sseg_ > bk::kWindowSegsMax) batch_n_sseg_ = 0;
     bool ok0 = false, ok1 = false;
     m_.tp_worker().run_pair(
         [&] { stage_aux(0, b0, stream_); ok0 = cudaGetLastError() == cudaSuccess; },

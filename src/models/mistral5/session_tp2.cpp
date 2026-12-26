@@ -578,15 +578,16 @@ void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaC
         mx8_tp2(s.idx_q, w, w.xq, rows, w.iq, st);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
-    auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
-        kv_store(w.proj + (size_t) r0 * ld + qd, w.proj + (size_t) r0 * ld + qd + g_.head_dim, ld, pos + r0, n, sc, st);
-        idx_prepare(w.iq + (size_t) r0 * g_.idx_heads * g_.idx_dim, w.kw + (size_t) r0 * kwr, kwr, s.k_norm, s.k_norm_b,
-                    g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
-                    w.qw + (size_t) r0 * g_.idx_heads, st);
-    };
-    if (segs_.empty() || state == -1) keys_of_rows(c, 0, rows);
-    else
-        for (const Seg& sg : segs_) keys_of_rows(seg_cache_tp2(rank, sg, state), sg.row0, sg.rows);
+    if (segs_.empty() || state == -1) {
+        kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, st);
+        idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c, w.qf, w.qw, st);
+    } else {
+        const int layer_i = state == kMtpState ? g_.sdsa_layers() : state;
+        const SdsaCache& c0 = seg_cache_tp2(rank, segs_[0], state);
+        const KvRows* rkv = m_.batch(rank).row_kv + (size_t) layer_i * kBatchCap;
+        kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c0, st, rkv);
+        idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c0, w.qf, w.qw, st, rkv);
+    }
 }
 
 void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
@@ -614,29 +615,30 @@ void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache&
         for (const Seg& sg : segs_) {
             const SdsaCache& sc = seg_cache_tp2(rank, sg, state);
             if (sc.pages && sg.keys > sc.resident) any_paged = true;
-            const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(sg.keys, 1)));
-            for (int r0 = sg.row0; r0 < sg.row0 + sg.rows; r0 += pass) {
-                const int n = std::min(pass, sg.row0 + sg.rows - r0);
-                idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k,
-                           sc, sg.keys, w.scores, sg.keys, st);
-                idx_topk(w.scores, sg.keys, pos + r0, n, g_.top_k, sg.keys, w.sel + (size_t) r0 * g_.top_k, w.top_scr,
-                         st);
-            }
             most = std::max(most, sg.keys);
         }
-        if (any_paged && barrier) tp_barrier(*barrier, st);
-        if (any_paged) {
+        const int layer_i = state == kMtpState ? g_.sdsa_layers() : state;
+        const SdsaCache& c0 = seg_cache_tp2(rank, segs_[0], state);
+        const KvRows* rkv = m_.batch(rank).row_kv + (size_t) layer_i * kBatchCap;
+        if (batch_n_sseg_ > 0 && (int64_t) rows * most <= w.score_cap) {
+            const SdsaSeg* sseg = m_.batch(rank).sseg + (size_t) layer_i * bk::kWindowSegsMax;
+            idx_scores_segs(w.qf, w.qw, pos, sseg, batch_n_sseg_, H, g_.top_k, c0, most, w.scores, most, st);
+            idx_topk(w.scores, most, pos, rows, g_.top_k, most, w.sel, w.top_scr, st);
+        } else {
             for (const Seg& sg : segs_) {
                 const SdsaCache& sc = seg_cache_tp2(rank, sg, state);
-                sdsa_attend_q8_1(w.proj + (size_t) sg.row0 * ld, ld, pos + sg.row0, w.sel + (size_t) sg.row0 * g_.top_k,
-                                 sg.rows, g_.n_head, g_.top_k, scale, sc, sg.keys, w.attn_scr,
-                                 static_cast<uint8_t*>(w.xq) + (size_t) sg.row0 * q8_row_bytes, st);
+                const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(sg.keys, 1)));
+                for (int r0 = sg.row0; r0 < sg.row0 + sg.rows; r0 += pass) {
+                    const int n = std::min(pass, sg.row0 + sg.rows - r0);
+                    idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k,
+                               sc, sg.keys, w.scores, sg.keys, st);
+                    idx_topk(w.scores, sg.keys, pos + r0, n, g_.top_k, sg.keys, w.sel + (size_t) r0 * g_.top_k, w.top_scr,
+                             st);
+                }
             }
-        } else {
-            const SdsaCache& c0 = seg_cache_tp2(rank, segs_[0], state);
-            sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, st,
-                             m_.batch(rank).row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
         }
+        if (any_paged && barrier) tp_barrier(*barrier, st);
+        sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, st, rkv);
     }
     mx8_tp2(s.out, w, w.xq, rows, out, st);
 }
