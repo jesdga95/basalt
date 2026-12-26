@@ -17,6 +17,7 @@
 #include <tuple>
 #include <utility>
 
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::kernels::wgemm {
@@ -227,16 +228,9 @@ std::atomic<int> plan_dev{-1};   // plan_device
 
 // the SM count of the device that plans (plan_device's, else the current one)
 int sm_count() {
-    static std::mutex mu;
-    static std::map<int, int> known;
-    int dev = plan_dev.load(std::memory_order_relaxed);
-    if (dev < 0) cudaGetDevice(&dev);
-    std::lock_guard<std::mutex> lock(mu);
-    const auto it = known.find(dev);
-    if (it != known.end()) return it->second;
-    int v = 0;
-    cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
-    return known[dev] = v > 0 ? v : 1;
+    const int dev = plan_dev.load(std::memory_order_relaxed);
+    const int sms = cuda_launch::device_sms(dev);
+    return sms > 0 ? sms : 1;
 }
 
 // blocks of k that fit on the planning device at once: its blocks per SM (the same on every card of the architecture,

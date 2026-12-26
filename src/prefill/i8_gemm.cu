@@ -18,10 +18,11 @@
 #include <cstring>
 #include <string>
 
-#include "basalt/kernels/i8p.cuh"
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::i8 {
+void gemm_planes_dispatch(const Segment& s, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
+                          cudaStream_t stream, const float* act_scales, int group);
 namespace {
 
 constexpr int BK = 128;   // K per stage (one 128-byte swizzle row)
@@ -46,7 +47,6 @@ struct Seg {
     int rows, tile0;
     int part_off;         // split K: the segment's first row in a split's sums
     int wide;             // the tile epilogue stores 16-byte runs (wide_stores)
-    int planes;           // the weights are the int8 head's bit planes (i8p.cuh): each stage decoded before its reads
 };
 struct Args {
     TmaDesc tm[1 + kMaxSegments];   // activations, then each segment's weights
@@ -151,25 +151,6 @@ template <class C> __device__ __forceinline__ void consumers_sync() {
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
-// A stage's [BR][128] weight tile of the int8 head's bit planes (a 128-value tile of a row keeps its 128 bytes) decoded in
-// place into the int8 codes: four adjacent lanes a row, each its block of 32 values; a row's reads end before its writes.
-template <class C>
-__device__ __forceinline__ void decode_planes(unsigned char* ws, int tid) {
-    static_assert((C::BR * 4) % (C::NT - 32) == 0, "every lane runs the same rounds");
-    for (int it = tid; it < C::BR * 4; it += C::NT - 32) {
-        const int row = it >> 2, j = it & 3;
-        basalt::kernels::i8p::Block b;
-        b.nib = *reinterpret_cast<const uint4*>(ws + sw(row, 16 * j));
-        b.top = *reinterpret_cast<const uint2*>(ws + sw(row, 64 + 8 * j));
-        b.low = *reinterpret_cast<const uint2*>(ws + sw(row, 96 + 8 * j));
-        uint32_t q[8];
-        basalt::kernels::i8p::codes(b, q);
-        __syncwarp();
-        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j)) = make_uint4(q[0], q[1], q[2], q[3]);
-        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j + 16)) = make_uint4(q[4], q[5], q[6], q[7]);
-    }
-}
-
 template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
     extern __shared__ __align__(1024) unsigned char raw[];
@@ -214,15 +195,23 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     };
     // the pieces in order: a stream-K share's units u0..u1, tile by tile (row tiles fastest)
     auto for_pieces = [&](auto&& f) {
-        if (!skc) {
-            if (!p.persist) { f(piece_of((int) blockIdx.x)); return; }
-            for (int b = (int) blockIdx.x; b < p.tiles; b += (int) gridDim.x) f(piece_of(b));
-            return;
-        }
-        for (int u = u0; u < u1;) {
-            const int t = u / p.k_tiles, k0 = u - t * p.k_tiles, kn = min(p.k_tiles - k0, u1 - u);
-            f(tile_piece(t % row_tiles, p.sk_tok0 + t / row_tiles, k0, kn));
-            u += kn;
+        int b = (int) blockIdx.x, u = u0;
+        for (;;) {
+            Piece pc;
+            if (!skc) {
+                if (p.persist && b >= p.tiles) break;
+                pc = piece_of(b);
+            } else {
+                if (u >= u1) break;
+                const int t = u / p.k_tiles, k0 = u - t * p.k_tiles, kn = min(p.k_tiles - k0, u1 - u);
+                pc = tile_piece(t % row_tiles, p.sk_tok0 + t / row_tiles, k0, kn);
+                u += kn;
+            }
+            f(pc);
+            if (!skc) {
+                if (!p.persist) break;
+                b += (int) gridDim.x;
+            }
         }
     };
     if (threadIdx.x == 0) {
@@ -287,10 +276,6 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             }
             const unsigned char* as = act + st * C::BT * BK;
             const unsigned char* ws = wt + st * C::BR * BK;
-            if (p.seg[pc.si].planes) {   // every consumer decodes its share of the stage, then all of them read it
-                decode_planes<C>(wt + st * C::BR * BK, tid);
-                consumers_sync<C>();
-            }
             unsigned af[2][C::MT][4], bf[2][C::MR][2];
             auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
 #pragma unroll
@@ -635,7 +620,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         const Segment& s = seg[i];
         tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
-                    tiles, p.part_ld, wide_stores(s, epi), s.planes ? 1 : 0};
+                    tiles, p.part_ld, wide_stores(s, epi)};
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
         p.part_ld += (int) s.rows;
     }
@@ -798,6 +783,12 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
+    bool any_planes = false;
+    for (int i = 0; i < nseg; ++i) any_planes |= seg[i].planes;
+    if (any_planes) {
+        if (nseg != 1) { basalt::log::error("basalt", "i8 gemm: bit-plane segment must be single"); std::exit(1); }
+        return gemm_planes_dispatch(seg[0], w_cols, act, tokens, epi, st, act_scales, raster_group((int) ((tokens + 127) / 128)));
+    }
     int* part = static_cast<int*>(ws);
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
     if (pl.sk.ctas > 0) {

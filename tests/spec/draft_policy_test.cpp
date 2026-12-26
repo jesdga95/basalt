@@ -21,6 +21,8 @@
 //  14. drafting that commits more tokens per ms than plain rounds keeps drafting (after a short plain probe);
 //  15. drafting that loses pauses for most rounds, measures itself again, and drafts again when its rounds get cheap;
 //  16. an untimed policy always drafts.
+// A draft tree, which states no chances, against a copy that does not go on as it does (choose's `parts`):
+//  17. the tree keeps the window while its last one held to its end; once one broke off, the long match has it again.
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
@@ -425,6 +427,22 @@ int run_wide_copy_test() {
         check(p.choose(4, 31, 30).t > p.choose(4, 31, 30, true).t, "each kind's window follows its own rate");
         const float ch[3] = {0.5f, 0.5f, 0.5f};
         check(p.choose_window(ch, 3, 31, 30).t > p.choose_window(ch, 3, 31, 30, true).t, "against stated chances too");
+    }
+    {   // a tree of 15 drafts, then a copy of 31 tokens behind a long match that goes on otherwise
+        constexpr int kTree = 16, kCopy = 31, kMatch = 30;
+        const auto resident = [](int t) { return 10.0 + 0.2 * t; };   // a row costs little: every weight is on the card
+        DraftPolicy p(DraftPolicy::kMaxT);
+        for (int i = 0; i < 20; ++i) p.observe(false, kTree, 5, 0, resident(kTree));   // the text before the copy
+        for (int i = 0; i < 20; ++i) p.observe(true, kCopy + 1, kCopy, kMatch, resident(kCopy + 1));
+        const auto takes = [&](bool parts) { return p.choose(kTree, kCopy, kMatch, false, parts).lookup; };
+        check(takes(true) && takes(false), "a tree that broke off gives way to a long match");
+        p.observe(false, kTree, kTree - 1, 0, resident(kTree));
+        check(!takes(true) && p.choose(kTree, kCopy, kMatch, false, true).t == kTree, "one that held keeps its window where the copy parts from it");
+        check(takes(false), "a copy that goes on as the tree does still widens the window");
+        p.observe(true, kCopy + 1, kCopy, kMatch, resident(kCopy + 1));
+        check(!takes(true), "a copy between them does not change that");
+        p.observe(false, kTree, kTree - 2, 0, resident(kTree));
+        check(takes(true), "the next tree that breaks off gives way again");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

@@ -66,6 +66,12 @@ int lookup_limit(const Pools& pools, int64_t pos) {
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
+/// Whether a tap follows layer `l`.
+constexpr bool tap_after(int l) {
+    for (int j = 0; j < kTaps; ++j)
+        if (kTapLayers[j] == l) return true;
+    return false;
+}
 
 // Copying a full prefix does not pay for a short reply. Scale the minimum reply budget
 // by the fraction still missing. A warm mirror can catch up a narrow window even at the tail.
@@ -193,9 +199,9 @@ struct PackRead {
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
-/// What a start allocates after `--kv-resident auto` has measured the free memory and decided, and no plan counts: the
-/// prompt path's cuBLAS handle, kernel modules, stream resources (about 120 MiB seen). attach() cannot spill any more, so
-/// auto leaves this free.
+/// Room for allocations after auto placement, when attach can no longer spill. A lone device session is covered by
+/// shared_bytes' 256 MiB. With several slots the measured cost can exceed that estimate (134 MiB over on a 5090).
+/// The spilling path keeps this allowance for its KV floor check as well.
 inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
@@ -275,6 +281,7 @@ public:
     void set_least(uint64_t bytes) { least_ = bytes; }
     /// [vision] The image encoder (staged with --vision, else empty) and the card's spare its region's room is lent beside.
     vision::ImageEncoder& encoder() const { return vis_; }
+    vision::ImageEncoder& pair_encoder() const { return vis_pair_; }
     uint64_t card_spare() const { return card_spare_; }
     uint64_t pool_spare(int card = 0) const {
         return card >= 0 && (size_t) card < pool_spares_.size() ? pool_spares_[(size_t) card] : card_spare_;
@@ -350,6 +357,7 @@ private:
     core::KvFloorShape floor_shape_;
     std::vector<core::KvFloorShape> floor_shapes_;   ///< per card: its cells' share of a conversation
     mutable vision::ImageEncoder vis_;       ///< [vision]
+    mutable vision::ImageEncoder vis_pair_;  ///< [vision] second-card execution; destroyed before the owner of its weights
     uint64_t card_spare_ = 0;
 };
 

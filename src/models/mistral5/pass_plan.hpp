@@ -6,6 +6,28 @@
 
 namespace basalt::models::mistral5 {
 
+/// A read of more rows than this runs as chunks, a shorter one as decode windows: a chunk copies in every expert the card lacks,
+/// a window computes them where they are.
+inline constexpr int kPromptChunkFrom = 320;
+/// The same beside a peer whose card pair holds nearly all experts (prompt_peer_resident): the windows find them on a card.
+inline constexpr int kPromptChunkFromPeer = 1024;
+inline constexpr int kPromptPeerMinGpuPercent = 75;
+inline constexpr int kPromptPeerMinHomesPercent = 25;
+
+/// Whether a peer placement holds enough on the cards for the longer windows: at least kPromptPeerMinGpuPercent of all experts on
+/// the cards and at least kPromptPeerMinHomesPercent of a layer's experts homed on the peers.
+inline bool prompt_peer_resident(int64_t gpu_slots, int64_t experts, int peer_homes, int layer_experts) {
+    return experts > 0 && layer_experts > 0 &&
+           gpu_slots * 100 >= experts * kPromptPeerMinGpuPercent &&
+           (int64_t) peer_homes * 100 >= (int64_t) layer_experts * kPromptPeerMinHomesPercent;
+}
+
+/// `tensor_resident`: a tensor pair with every expert on its cards, which reads in chunks from two windows on.
+inline int prompt_chunk_from(bool tensor_resident, bool peer_windows, int window_rows) {
+    if (tensor_resident) return 2 * window_rows;
+    return peer_windows ? kPromptChunkFromPeer : kPromptChunkFrom;
+}
+
 /// The full-width chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes (with what
 /// the tier lent) above `held`, at most `chunks` (those the rows take) and `most`.
 inline int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks, int most) {
@@ -42,6 +64,17 @@ inline bool pass_serves(int rows, int chunk, int held, int asked, int ride, bool
     if (rides && !rode) return false;
     return held < asked || (rows + chunk - 1) / chunk - (rides ? 1 : 0) <= asked;
 }
+
+/// The rows a read still brings in chunks with `done` of its `in_chunks` rows behind it, at most `most` (what a pass can take). The last rows
+/// of a call are judged by their own number, not by the call's: a short rest may go a way of its own.
+inline int rows_to_come(int64_t in_chunks, int64_t done, int most) {
+    return (int) std::min<int64_t>(std::max<int64_t>(in_chunks - done, 0), most);
+}
+
+/// Whether open buffers take the rows that come one chunk at a time, so that each chunk may go a way of its own (a routed read): one chunk is
+/// all that comes, or the buffers serve the read (`serves`, as pass_serves() has it) with room for one chunk only. Buffers that were opened for
+/// one chunk are opened anew for a longer read: a pass shares one sweep of the staging among its chunks.
+inline bool chunk_by_chunk(int rows, int chunk, int slots, bool serves) { return rows <= chunk || (slots == 1 && serves); }
 
 /// The rows worth handing over in the next call, after a pass that was asked for `asked` rows of full chunks and found room for
 /// `held`: what it found, in whole chunks, when that was less; else `most`, a whole pass, once it was asked for more than `room`. Narrow
