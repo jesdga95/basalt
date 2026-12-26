@@ -155,6 +155,7 @@ window.BASALT_LOCALES.es = {
   "models.contextM": "{n}M",
   "models.delete": "Eliminar",
   "models.deleteAsk": "¿Eliminar este paquete del disco?",
+  "models.deleteAskConfig": "¿Eliminar este paquete del disco y quitarlo de la configuración?",
   "models.fType": "Tipo",
   "models.fContext": "Contexto",
   "models.fDrafter": "Drafter",

@@ -4,7 +4,7 @@
    /api/model-catalog/downloads for the progress, pauses through /api/model-catalog/download/pause and resumes or
    cancels through /api/model-catalog/download/resume|cancel. A pack on disk joins the --config file through
    /api/model-catalog/config (the next start loads it) and is deleted through /api/model-catalog/delete once the
-   console's dialog is confirmed. It registers
+   console's dialog is confirmed — with the config's entries that name it. It registers
    with shell.js like the other views: start() fetches and polls while the page is shown, stop() ends the polls, and
    state() takes the top bar's stream to mark the packs that are loaded. */
 (globalThis.BTViews ??= {}).models = (() => {
@@ -94,11 +94,14 @@ function deleteButton(pack) {
 }
 
 /* a pack's row: its configured state, what can be done with it — load or unload where the config names it, else add
-   it to the config or delete it — and its file. A pack the config names but the server does not serve yet waits for a
-   restart, which the row says. */
+   it to the config, and delete it (with its config entries) — and its file. A pack the config names but the server
+   does not serve yet waits for a restart, which the row says. */
 function packRow(pack, live) {
   const acts = [live, serveButton(pack)];
-  if (!pack.registered && pack.size != null) acts.push(configButton(pack), deleteButton(pack));
+  if (pack.size != null) {
+    if (!pack.registered) acts.push(configButton(pack));
+    acts.push(deleteButton(pack));
+  }
   const buttons = acts.filter(Boolean).join("");
   const why = packErr[pack.file];
   const restart = pack.registered && pack.size != null && !pack.serve
@@ -393,12 +396,22 @@ async function requestConfig(file) {
   draw();
 }
 
-/* deleting a pack on disk asks first, in the console's own dialog */
+/* the pack of a row, wherever the page lists it: its configured state names the dialog a delete asks in */
+function findPack(file) {
+  for (const m of (catalog && catalog.models) || []) {
+    const pack = (m.packs || []).find(p => p.file === file);
+    if (pack) return pack;
+  }
+  return ((catalog && catalog.local) || []).find(p => p.file === file) || null;
+}
+
+/* deleting a pack on disk asks first, in the console's own dialog; a pack the config names leaves it too */
 async function requestDelete(file) {
   if (!file || deleting.has(file)) return;
-  const box = BTViews.console;
+  const box = BTViews.console, pack = findPack(file);
+  const ask = pack && pack.registered ? "models.deleteAskConfig" : "models.deleteAsk";
   const yes = box && box.confirm
-    ? await box.confirm({ title: "models.deleteAsk", yes: "models.delete", no: "models.cancel" }) : false;
+    ? await box.confirm({ title: ask, yes: "models.delete", no: "models.cancel" }) : false;
   if (!yes) return;
   deleting.add(file);
   delete packErr[file];

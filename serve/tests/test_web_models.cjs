@@ -12,6 +12,7 @@ const EN = {
   "models.badgeDownloaded": "Downloaded", "models.badgeNotDownloaded": "Not downloaded",
   "models.config": "Configured", "models.onDisk": "On disk", "models.noPack": "No pack here yet",
   "models.configAdd": "Add to config", "models.delete": "Delete", "models.deleteAsk": "Delete this pack from disk?",
+  "models.deleteAskConfig": "Delete this pack from disk and remove it from the config?",
   "models.packFailed": "Could not change the pack: {why}", "models.restartToLoad": "Restart the server to load this pack",
   "models.pause": "Pause", "models.paused": "Paused", "models.progress": "{percent}% \u00b7 {done} / {total}",
   "models.repo": "Hugging Face", "models.resume": "Resume", "models.footHint": "The server loads the packs its config names",
@@ -85,7 +86,7 @@ function boot() {
     clearTimeout: id => state.cleared.push(id),
     BTI18N: { t: (k, p) => t(k, p), num: n => String(n), onChange(fn) { state.onLang = fn; } },
     BTLock: { key: () => null, hide() { state.hidden = (state.hidden || 0) + 1; }, show() { state.shown = true; } },
-    BTViews: { console: { confirm: async () => { state.asked = (state.asked || 0) + 1; return state.confirmYes; } } },
+    BTViews: { console: { confirm: async ask => { state.asked = (state.asked || 0) + 1; state.ask = ask; return state.confirmYes; } } },
   };
   vm.runInNewContext(web("models.js"), ctx);
   return { ctx, els, state, view: ctx.BTViews.models };
@@ -140,8 +141,9 @@ async function main() {
       "a pack on disk offers to join the config");
     assert.ok(html.includes('data-act="delete" data-file="Gamma-OLD.basalt" aria-label="Delete"'),
       "a pack on disk offers to be deleted");
-    assert.ok(!html.includes('data-act="delete" data-file="Alpha-NVFP4.basalt"'),
-      "a pack the config names cannot be deleted from the page");
+    assert.ok(html.includes('data-act="delete" data-file="Alpha-NVFP4.basalt" aria-label="Delete"')
+      && html.includes('data-act="delete" data-file="Delta-NVFP4.basalt" aria-label="Delete"'),
+      "a pack the config names offers to be deleted too, its config entries going with it");
     assert.equal(els.sum.textContent, "4 supported \u00b7 2 downloaded \u00b7 2 configured");
     assert.equal(els.foot.textContent, "The server loads the packs its config names");
     assert.equal((html.match(/<details class="mcard"/g) || []).length, 4, "each card is a details that folds");
@@ -164,6 +166,8 @@ async function main() {
     assert.ok(!local.includes('data-serve="Orphan-Pack"'), "an unregistered local pack has no load button");
     assert.ok(local.includes('data-act="config" data-file="Orphan-Pack.basalt"')
       && local.includes('data-act="delete" data-file="Orphan-Pack.basalt"'), "a pack only on disk joins the config or goes");
+    assert.ok(local.includes('data-act="delete" data-file="Swift-Qwen4-35B-A3B-MXFP8.basalt"'),
+      "a local pack the config names is deleted from its row too");
 
     // an opened card stays open across the redraws the poll makes, and folds again
     const toggle = (els.grid.listeners.toggle || [])[0];
@@ -390,14 +394,18 @@ async function main() {
     clickPack("delete", "Gamma-OLD.basalt");
     await tick(); await tick();
     assert.equal(state.asked, 1, "deleting asks first");
+    assert.equal(state.ask.title, "models.deleteAsk", "a pack on disk asks to delete the file");
     assert.ok(!state.urls.includes("api/model-catalog/delete"), "declining the dialog deletes nothing");
+    clickPack("delete", "Alpha-NVFP4.basalt");
+    await tick(); await tick();
+    assert.equal(state.ask.title, "models.deleteAskConfig", "a pack the config names asks for its config entry too");
+    assert.ok(!state.urls.includes("api/model-catalog/delete"), "declining that dialog deletes nothing either");
     state.confirmYes = true;
-    state.deleteAnswer = { status: 409, body: { error: { message: "the config names Gamma-OLD.basalt: remove its entry from the config first" } } };
+    state.deleteAnswer = { status: 409, body: { error: { message: "Gamma is loaded: unload it first" } } };
     clickPack("delete", "Gamma-OLD.basalt");
     await tick(); await tick();
     assert.ok(state.urls.includes("api/model-catalog/delete"), state.urls.join(","));
-    assert.ok(els.grid.innerHTML.includes("Could not change the pack: the config names Gamma-OLD.basalt: remove its entry from the config first"),
-      els.grid.innerHTML);
+    assert.ok(els.grid.innerHTML.includes("Could not change the pack: Gamma is loaded: unload it first"), els.grid.innerHTML);
     const gone = catalog(); gone.models[2].packs = [];
     state.deleteAnswer = { status: 200, body: gone };
     clickPack("delete", "Gamma-OLD.basalt");

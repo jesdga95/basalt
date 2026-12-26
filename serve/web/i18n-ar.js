@@ -552,6 +552,7 @@ window.BASALT_LOCALES.ar = {
   "models.contextM": "{n}M",
   "models.delete": "حذف",
   "models.deleteAsk": "حذف هذه الحزمة من القرص؟",
+  "models.deleteAskConfig": "حذف هذه الحزمة من القرص وإزالتها من الإعدادات؟",
   "models.fType": "النوع",
   "models.fContext": "السياق",
   "models.fDrafter": "Drafter",

@@ -106,15 +106,21 @@ def pack_path(entries, base, model_dir, name) -> Path | None:
     return None
 
 
-def names_pack(entries, base, path) -> bool:
-    """Whether a model entry of the config names the pack file at path."""
+def naming_entries(entries, base, path) -> list[int]:
+    """The indices of the model entries of the config that name the pack file at path."""
     want = os.path.abspath(str(path))
-    for entry in entries or []:
+    out = []
+    for i, entry in enumerate(entries or []):
         if isinstance(entry, dict):
             named = _path(entry, base)
             if named is not None and os.path.abspath(str(named)) == want:
-                return True
-    return False
+                out.append(i)
+    return out
+
+
+def names_pack(entries, base, path) -> bool:
+    """Whether a model entry of the config names the pack file at path."""
+    return bool(naming_entries(entries, base, path))
 
 
 def pack_dir(entries=None, base=None, model_dir=None) -> Path:

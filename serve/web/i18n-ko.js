@@ -12,6 +12,7 @@ window.BASALT_LOCALES.ko = {
   "models.contextM": "{n}M",
   "models.delete": "삭제",
   "models.deleteAsk": "이 팩을 디스크에서 삭제할까요?",
+  "models.deleteAskConfig": "이 팩을 디스크에서 삭제하고 설정에서도 제거할까요?",
   "models.fType": "유형",
   "models.fContext": "컨텍스트",
   "models.fDrafter": "Drafter",
