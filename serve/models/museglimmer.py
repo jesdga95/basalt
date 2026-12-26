@@ -42,7 +42,10 @@ VID_START, VID_END, VID_SEP = "<|vid_start|>", "<|vid_end|>", "<|vid_frame_separ
 OWN_TOKENS = (BOS, END_TEXT, START, MESSAGE, EOM, EOT, IMAGE_PAD, VIDEO_PAD)
 MARK0 = 0xF2600                         # the marks of the dialect's own tokens while a message is rendered
 FRAMING = (START, MESSAGE, EOM, EOT)    # the reply's framing tokens, which its parser reads by id
-MARK = {tag: chr(MARK0 + OWN_TOKENS.index(tag)) for tag in FRAMING}   # each as the Detokenizer writes it
+# The UTF-8 decoder can emit any private-use character. Only the parser sees these lone
+# surrogates, one per framing id. Spell out misplaced tokens before returning their text.
+MARK = {tag: chr(0xD800 + i) for i, tag in enumerate(FRAMING)}
+_UNMARK = {ord(mark): tag for tag, mark in MARK.items()}
 M_START, M_MESSAGE, M_EOM, M_EOT = (MARK[tag] for tag in FRAMING)
 EFFORTS = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
 _INVOKE_HEAD = re.compile(r'<atem:invoke\b[^>]*?\bname="([^"]+)">')
@@ -119,9 +122,13 @@ def _partial_tag(s: str, tag: str) -> bool:
     return tag.startswith(s) or (s.startswith(tag) and ">" not in s)
 
 
+def _unmark(s: str) -> str:
+    return s if s.isascii() else s.translate(_UNMARK)
+
+
 def _unattr(s: str) -> str:
     """A name as the template's esc_attr wrote it, back to its text."""
-    return (s.replace("&quot;", '"').replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
+    return (_unmark(s).replace("&quot;", '"').replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
             .replace("&amp;", "&"))
 
 
@@ -221,7 +228,7 @@ class GlimmerParser:
         if self.call is not None:
             self._drop_call()
         elif not self.block_called and self.buf[:i]:
-            out.append(Event("content", self.buf[:i]))
+            out.append(Event("content", _unmark(self.buf[:i])))
         self.buf, self.state = self.buf[i + n:], "header"
         self._reset_call()
         self.header_prefix = START + ROLE
@@ -241,7 +248,7 @@ class GlimmerParser:
                 self.state, self.recipient = "content", "user"
                 return True
             return False
-        head = b[:at].strip()
+        head = _unmark(b[:at]).strip()
         if head.startswith(ROLE):
             head = head[len(ROLE):].strip()
         recipient = head[3:].split(_CONSTRAIN, 1)[0].strip() if head.startswith("to=") else head
@@ -319,11 +326,12 @@ class GlimmerParser:
             if end < 0:
                 keep = frontend.hold_back(self.buf, (PARAM_END,))
                 text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
+                text = _unmark(text)
                 self.raw += text
                 if self.text_value:
                     self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
                 return False
-            chunk = self.buf[:end]
+            chunk = _unmark(self.buf[:end])
             self.raw += chunk
             self.args[self.key] = frontend._decode_param(self.raw, self.schema)
             if self.text_value:
@@ -438,13 +446,13 @@ class GlimmerParser:
                 self._emit_calls(out, body)
         elif self.state in ("reasoning", "content"):
             if self.buf:
-                out.append(Event(self.state, self.buf))
+                out.append(Event(self.state, _unmark(self.buf)))
         elif self.buf.strip() and M_MESSAGE not in self.buf:
             text = self.buf
             if text.startswith(M_START):
                 text = text[1:]
             if text.strip() and not text.strip().startswith(("to=", ROLE)):
-                out.append(Event("content", text))
+                out.append(Event("content", _unmark(text)))
         self.buf = ""
         return out
 
