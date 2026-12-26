@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/qsa_dec_q8_common.cuh - device primitives for exact two-pass INT8-g32 decode QSA selection.
+// src/models/qwen4exp/kernels/qsa_dec_q8_common.cuh - device primitives for exact two-pass INT7-g32 decode QSA selection.
 // Included by qsa_dec_q8.cu (compiled WITHOUT --use_fast_math for rigorous IEEE-754 directed rounding).
 #pragma once
 
@@ -18,42 +18,74 @@ constexpr float kAccFactor = 64.0f * 0x1p-23f;   // conservative FP32 accumulati
 constexpr float kAbsSlack = 1e-6f;               // subnormal / rounding floor
 constexpr float kSumDown = 1.0f - 0x1p-21f;      // 4-head sum downward slack
 constexpr float kSumUp = 1.0f + 0x1p-21f;        // 4-head sum upward slack
-constexpr int kScanWarps = 4;                    // 128 threads/CTA (2 CTAs/SM -> up to 255 regs/thread for NQ=8)
-constexpr int kRefThreads = 256;                 // 8 warps/CTA for sample & refine_topk
+constexpr int kScanDepth = 4;                    // 4-deep cp.async pipeline per warp (512 B SMEM/warp)
+constexpr int kCandBuf = 16;                     // per-(warp, query) shared buffer before coalesced global atomicAdd
+constexpr int kSampleThreads = 128;              // 4 warps/CTA for multi-CTA sample_eval
+constexpr int kRefThreads = 256;                 // 8 warps/CTA for select / prep / rescore / emit
 constexpr int kSortCap = 1024;                   // power-of-2 shared bitonic sort capacity (>= max chosen blocks 516)
+constexpr int kMaxSampleCtas = 64;               // max per-query CTAs for sample_eval (matches cta_bad[64])
 constexpr int kSegPlanMaxQ8 = 256;
 static_assert(kSegPlanMaxQ8 >= kQsaSegMaxRows, "q8 seg planner must hold a full batch window");
 static_assert(kQsaDecQ8CandCap <= 65535, "uint16_t uncertain index requires cand_cap <= 65535");
+static_assert(kQsaDecQ8SampleM <= kQsaDecQ8CandCap, "sample buffer aliases cand_blk");
 
 struct alignas(64) QueryMeta {
     float qn[4];
     float F;
     int32_t q8_safe;
-    int32_t mode;            // -1: identity (n_kv <= width), 0: FP32 fallback, 1: INT8-g32 two-pass
+    int32_t mode;            // -1: identity (n_kv <= width), 0: FP32 path, 1: INT7-g32 two-pass
     int32_t cnt_cells_ge_F;
     int32_t cand_cnt;
     int32_t bad;
-    int32_t pad[6];
+    int32_t unc_n;
+    int32_t need_fallback;
+    int32_t sample_n;
+    int32_t sample_ctas;
+    int32_t pad[2];
+    uint8_t cta_bad[kMaxSampleCtas];
 };
-static_assert(sizeof(QueryMeta) == 64, "QueryMeta must be 64 bytes");
+static_assert(sizeof(QueryMeta) == 128, "QueryMeta must be 128 bytes");
 
 __device__ __forceinline__ QueryMeta* query_meta(void* scratch, int64_t qi) {
     return reinterpret_cast<QueryMeta*>(reinterpret_cast<uint8_t*>(scratch) + (size_t) qi * kQsaDecQ8QueryBytes);
 }
+__device__ __forceinline__ uint32_t* query_samp(void* scratch, int64_t qi) {
+    return reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(scratch) + (size_t) qi * kQsaDecQ8QueryBytes + 128u);
+}
 __device__ __forceinline__ int32_t* query_cand_blk(void* scratch, int64_t qi) {
-    return reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(scratch) + (size_t) qi * kQsaDecQ8QueryBytes + 64u);
+    return reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(scratch) + (size_t) qi * kQsaDecQ8QueryBytes + 128u);
 }
 __device__ __forceinline__ float* query_cand_L(void* scratch, int64_t qi) {
     return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) + (size_t) qi * kQsaDecQ8QueryBytes +
-                                    64u + (size_t) kQsaDecQ8CandCap * 4u);
+                                    128u + (size_t) kQsaDecQ8CandCap * 4u);
 }
 __device__ __forceinline__ float* query_cand_U(void* scratch, int64_t qi) {
     return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) + (size_t) qi * kQsaDecQ8QueryBytes +
-                                    64u + (size_t) kQsaDecQ8CandCap * 8u);
+                                    128u + (size_t) kQsaDecQ8CandCap * 8u);
+}
+__device__ __forceinline__ uint16_t* query_unc_idx(void* scratch, int64_t qi) {
+    return reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(scratch) + (size_t) qi * kQsaDecQ8QueryBytes +
+                                       128u + (size_t) kQsaDecQ8CandCap * 12u);
 }
 
 __device__ __forceinline__ float key_to_float(uint32_t k) {
     return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
+}
+
+__device__ __forceinline__ void cp_async16_q8(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src)
+                 : "memory");
+}
+__device__ __forceinline__ void cp_async_commit_q8() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait_q8() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+
+__device__ __forceinline__ int bfe_s7(uint32_t bits, uint32_t pos) {
+    int out;
+    asm("bfe.s32 %0, %1, %2, 7;" : "=r"(out) : "r"(bits), "r"(pos));
+    return out;
 }
 
 // Transposed butterfly xor reduction (bit-identical to qsa_select_seg.cuh::XorTree).
@@ -78,39 +110,38 @@ struct XorTreeQ8<C, 0> {
     static __device__ __forceinline__ void run(float*, int) {}
 };
 
-// Raw warp load of one 144-byte INT8-g32 block (128 B codes across 32 lanes + 16 B meta on lane 0).
-// No __restrict__ so PDL kernels never hoist LDG.CONSTANT before ACQBULK.
-__device__ __forceinline__ void fetch_q8_raw(const uint8_t* q8_row, int lane, int32_t& c4, uint4& meta) {
-    c4 = reinterpret_cast<const int32_t*>(q8_row)[lane];
-    meta = (lane == 0) ? *reinterpret_cast<const uint4*>(q8_row + 128) : make_uint4(0u, 0u, 0u, 0u);
-}
+// Unpack one 128-byte INT7-g32 block held as one uint32_t word per lane (`raw` = row_u32[lane]).
+// Words 0..27 hold 4 groups x 7 uint32 words of tightly packed signed 7-bit codes (28 bits/lane).
+// Words 28..31 hold (s0|s1<<16), (s2|s3<<16), float rnorm, float knorm.
+__device__ __forceinline__ void unpack_q7_word(uint32_t raw, int lane, float4& k4, float& rnorm, float& knorm) {
+    const int g = lane >> 3;
+    const int gl = lane & 7;
+    const int w_lo = (gl == 0) ? 0 : (gl - 1);
+    const int w_hi = (gl < 7) ? gl : 6;
+    const uint32_t lo = __shfl_sync(0xffffffffu, raw, g * 7 + w_lo);
+    const uint32_t hi = __shfl_sync(0xffffffffu, raw, g * 7 + w_hi);
+    const uint32_t p28 = (gl == 0) ? lo : __funnelshift_r(lo, hi, 32u - (uint32_t) (gl * 4));
 
-__device__ __forceinline__ void unpack_q8_block(int32_t c4, uint4 meta, int lane, float4& k4, float& rnorm, float& knorm) {
-    meta.x = __shfl_sync(0xffffffffu, meta.x, 0);
-    meta.y = __shfl_sync(0xffffffffu, meta.y, 0);
-    meta.z = __shfl_sync(0xffffffffu, meta.z, 0);
-    meta.w = __shfl_sync(0xffffffffu, meta.w, 0);
-    const uint32_t spair = (lane & 16) ? meta.y : meta.x;
+    const uint32_t m0 = __shfl_sync(0xffffffffu, raw, 28);
+    const uint32_t m1 = __shfl_sync(0xffffffffu, raw, 29);
+    rnorm = __uint_as_float(__shfl_sync(0xffffffffu, raw, 30));
+    knorm = __uint_as_float(__shfl_sync(0xffffffffu, raw, 31));
+
+    const uint32_t spair = (lane & 16) ? m1 : m0;
     const uint16_t sbits = (uint16_t) ((lane & 8) ? (spair >> 16) : (spair & 0xffffu));
     const float sc = __half2float(__ushort_as_half(sbits));
-    const int c0 = (int) (int8_t) (c4 & 0xff);
-    const int c1 = (int) (int8_t) ((c4 >> 8) & 0xff);
-    const int c2 = (int) (int8_t) ((c4 >> 16) & 0xff);
-    const int c3 = (int) (int8_t) ((c4 >> 24) & 0xff);
-    k4 = make_float4((float) c0 * sc, (float) c1 * sc, (float) c2 * sc, (float) c3 * sc);
-    rnorm = __uint_as_float(meta.z);
-    knorm = __uint_as_float(meta.w);
+    k4 = make_float4((float) bfe_s7(p28, 0) * sc, (float) bfe_s7(p28, 7) * sc,
+                     (float) bfe_s7(p28, 14) * sc, (float) bfe_s7(p28, 21) * sc);
 }
 
-__device__ __forceinline__ void q8_block_bounds_1q(const uint8_t* q8_row, const float4 q0, const float4 q1,
+// Single-query exact lower/upper score enclosure from one coalesced 128-byte INT7-g32 row.
+__device__ __forceinline__ void q7_block_bounds_1q(const uint8_t* q8_row, const float4 q0, const float4 q1,
                                                    const float4 q2, const float4 q3, const float* qn, int lane,
                                                    float& L_out, float& U_out, bool& ok) {
-    int32_t c4;
-    uint4 meta;
-    fetch_q8_raw(q8_row, lane, c4, meta);
+    const uint32_t raw = reinterpret_cast<const uint32_t*>(q8_row)[lane];
     float4 k4;
     float rnorm, knorm;
-    unpack_q8_block(c4, meta, lane, k4, rnorm, knorm);
+    unpack_q7_word(raw, lane, k4, rnorm, knorm);
     const bool norm_ok = (rnorm <= FLT_MAX) && (knorm <= FLT_MAX) && (rnorm >= 0.0f) && (knorm >= 0.0f);
     float d0 = k4.x * q0.x + k4.y * q0.y + k4.z * q0.z + k4.w * q0.w;
     float d1 = k4.x * q1.x + k4.y * q1.y + k4.z * q1.z + k4.w * q1.w;
@@ -164,7 +195,7 @@ __device__ __forceinline__ float fp32_block_score_1q(const float* key, const flo
     return sc;
 }
 
-// 4-pass 8-bit radix select over n entries (256 threads/CTA).
+// 4-pass 8-bit warp-aggregated radix select over n entries (256 threads/CTA).
 __device__ uint32_t cta_radix_select(const uint32_t* ukeys, const float* fvals, const int32_t* blks, int n,
                                      int target_w, bool unit, int n_bid, int w_tail, int* hist, int* s_misc) {
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -269,10 +300,36 @@ __device__ __forceinline__ int next_pow2_cap(int n) {
     return p;
 }
 
-// Exact block_topk over `scores[0..min(n_bid, max_blocks - 1)]` (fallback path inside refine_topk CTA, 256 threads).
+// Warp-parallel exclusive scan of 256 int32 values in shared memory (256 threads/CTA).
+__device__ __forceinline__ void cta_excl_scan256(int* arr, int* s_warp_tot) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int v = arr[t];
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) s_warp_tot[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        int w = lane < 8 ? s_warp_tot[lane] : 0;
+        int z = w;
+#pragma unroll
+        for (int o = 1; o < 8; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, z, o);
+            if (lane >= o) z += y;
+        }
+        if (lane < 8) s_warp_tot[lane] = z - w;
+    }
+    __syncthreads();
+    arr[t] = s_warp_tot[warp] + x - v;
+}
+
+// Exact warp-aggregated block_topk over `scores[0..min(n_bid, max_blocks - 1)]` (short context & fallback, 256 threads).
 __device__ void cta_block_topk_from_scores(const float* sc, int n_kv, int n_bid, int max_blocks, int width,
-                                           int32_t* out, int* hist, int* s_a, int* s_b, int* s_misc) {
-    const int t = threadIdx.x;
+                                           int32_t* out, int* hist, int* s_a, int* s_b, int* s_misc, int* s_wt) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int nb = (n_bid < max_blocks) ? (n_bid + 1) : max_blocks;
     const int w_tail = n_kv - n_bid * R;
     const int per = (nb + kRefThreads - 1) / kRefThreads;
@@ -286,21 +343,52 @@ __device__ void cta_block_topk_from_scores(const float* sc, int n_kv, int n_bid,
         hist[t] = 0;
         __syncthreads();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int b = b0; b < b1; ++b) {
-            const int w = weight(b);
-            if (w == 0) continue;
-            const uint32_t k = order_key(sc[b]);
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], w);
+        for (int i0 = 0; i0 < nb; i0 += kRefThreads) {
+            const int b = i0 + t;
+            bool valid = b < nb;
+            int w = 0;
+            uint32_t k = 0u;
+            if (valid) {
+                w = weight(b);
+                if (w == 0) valid = false;
+                else k = order_key(sc[b]);
+            }
+            const bool hit = valid && ((k & hi_mask) == (prefix & hi_mask));
+            const int d = (int) ((k >> shift) & 255u);
+            const bool uniform_w = hit && (w == R);
+            const int g = uniform_w ? d : 256;
+            const unsigned grp = __match_any_sync(0xffffffffu, g);
+            if (g < 256 && lane == __ffs(grp) - 1) atomicAdd(&hist[d], R * __popc(grp));
+            if (hit && !uniform_w) atomicAdd(&hist[d], w);
         }
         __syncthreads();
-        if (t == 0) {
-            int cum = above, d = 255;
-            for (; d > 0; --d) {
-                if (cum + hist[d] >= width) break;
-                cum += hist[d];
+        if (warp == 0) {
+            int v[8], local = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { v[j] = hist[lane * 8 + j]; local += v[j]; }
+            int suf = local;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_down_sync(0xffffffffu, suf, o);
+                if (lane + o < 32) suf += y;
             }
-            s_misc[0] = d;
-            s_misc[1] = cum;
+            int cum = above + suf - local, best = -1, best_cum = 0;
+#pragma unroll
+            for (int j = 7; j >= 0; --j) {
+                const int dd = lane * 8 + j;
+                if (best < 0 && dd >= 1 && cum + v[j] >= width) { best = dd; best_cum = cum; }
+                cum += v[j];
+            }
+            const unsigned m = __ballot_sync(0xffffffffu, best >= 0);
+            const int top = m ? 31 - __clz((int) m) : 0;
+            const int dsel = __shfl_sync(0xffffffffu, best, top);
+            const int csel = __shfl_sync(0xffffffffu, best_cum, top);
+            const int all = __shfl_sync(0xffffffffu, suf, 0);
+            const int h0 = __shfl_sync(0xffffffffu, v[0], 0);
+            if (lane == 0) {
+                s_misc[0] = m ? dsel : 0;
+                s_misc[1] = m ? csel : above + all - h0;
+            }
         }
         __syncthreads();
         prefix |= (uint32_t) s_misc[0] << shift;
@@ -320,28 +408,14 @@ __device__ void cta_block_topk_from_scores(const float* sc, int n_kv, int n_bid,
     s_a[t] = gt;
     s_b[t] = eq;
     __syncthreads();
-    if (t == 0) {
-        int ag = 0, ae = 0;
-        for (int i = 0; i < kRefThreads; ++i) {
-            const int g = s_a[i], e = s_b[i];
-            s_a[i] = ag; s_b[i] = ae;
-            ag += g; ae += e;
-        }
-    }
-    __syncthreads();
+    cta_excl_scan256(s_b, s_wt);
     const int eq_before = s_b[t];
     int my_eq = eq_budget - eq_before;
     if (my_eq < 0) my_eq = 0;
     if (my_eq > eq) my_eq = eq;
-    const int sel = gt + my_eq;
+    s_a[t] = gt + my_eq;
     __syncthreads();
-    s_a[t] = sel;
-    __syncthreads();
-    if (t == 0) {
-        int a = 0;
-        for (int i = 0; i < kRefThreads; ++i) { const int c = s_a[i]; s_a[i] = a; a += c; }
-    }
-    __syncthreads();
+    cta_excl_scan256(s_a, s_wt);
     int wpos = s_a[t];
     int eq_left = my_eq;
     for (int b = b0; b < b1; ++b) {

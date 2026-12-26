@@ -1,6 +1,6 @@
-// tests/models/qwen4exp/kernels/qsa_dec_q8_parity.cpp - bitwise parity and microbench of the exact two-pass INT8-g32
+// tests/models/qwen4exp/kernels/qsa_dec_q8_parity.cpp - bitwise parity and microbench of the exact two-pass INT7-g32
 // decode QSA block selector (qsa_dec_q8.hpp) against qsa_block_scores(_seg) + qsa_block_topk.
-//   qsa_dec_q8_parity [--selftest | --bench]
+//   qsa_dec_q8_parity [--selftest | --bench [iters]]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
@@ -98,9 +98,9 @@ void fill_realistic_keys(std::vector<float>& buf, int64_t n_blocks, int64_t stri
     for (float& v : base) v = nd(rng);
     for (int64_t b = 0; b < n_blocks; ++b) {
         float* row = buf.data() + (size_t) b * stride;
-        if (pattern == 0) {   // smooth + sink + local cluster (realistic Qwen4 indexer distribution)
-            const float gain = (b < 16 || b + 64 >= n_blocks) ? 4.0f : (b % 97 == 0 ? 2.5f : 1.0f);
-            for (int d = 0; d < ID; ++d) row[d] = gain * (0.25f * base[d] + nd(rng));
+        if (pattern == 0) {   // realistic Qwen4 indexer distribution: low-rank topic clusters + sinks + recency
+            const float gain = (b < 16 || b + 64 >= n_blocks) ? 4.0f : ((b % 131 == 0) ? 3.2f : (0.6f + 0.8f * ((b * 37) % 100) / 100.0f));
+            for (int d = 0; d < ID; ++d) row[d] = gain * (0.45f * base[d] + nd(rng));
         } else if (pattern == 1) {   // heavy discrete ties
             for (int d = 0; d < ID; ++d) row[d] = std::floor(nd(rng) * 2.0f) * 0.5f;
         } else if (pattern == 2) {   // all identical (overflow > 1024 tied blocks -> fallback)
@@ -113,7 +113,7 @@ void fill_realistic_keys(std::vector<float>& buf, int64_t n_blocks, int64_t stri
 
 void run_solo_parity(cudaStream_t st, std::mt19937& rng) {
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, S_);
-    const int64_t MAXB = 32770;   // 131,072+ cells
+    const int64_t MAXB = 65538;   // 262,144+ cells (activates two-pass even on 128 MiB L2 GPUs)
     const int64_t L = 10;
     const int64_t ps_int = (int64_t) ID * L;
     const int64_t qs_int = k::kQsaDecQ8RowBytes * L;
@@ -136,24 +136,24 @@ void run_solo_parity(cudaStream_t st, std::mt19937& rng) {
     for (float& x : dead) x = nd(rng);
     up(d_dead, dead);
 
-    // 1. Interleaved 10-layer stride across widths 1, 2, 4, 5, 8, 12, depths 4K..131K, all n_kv % 4, partial sync.
+    // 1. Interleaved 10-layer stride across widths 1, 2, 4, 5, 8, 12, depths 4K..262K, all n_kv % 4, partial sync.
     std::vector<float> pooled_int((size_t) MAXB * ps_int, 0.0f);
     fill_realistic_keys(pooled_int, MAXB, ps_int, rng, 0);
     up(d_pooled, pooled_int);
 
     struct SoloCase { const char* name; int nq; int64_t pos0; int64_t sync_off; };
     const std::vector<SoloCase> cases = {
-        {"solo nq=1  identity (1024 cells)",      1,  1024,   0},
-        {"solo nq=4  short fp32 (12003 cells)",   4, 12003,   0},
-        {"solo nq=8  boundary (16380..16387)",    8, 16380,   0},
-        {"solo nq=1  32K rem=0 exact sync",       1, 32767,   0},
-        {"solo nq=1  32K rem=1 tail sync-50",     1, 32768, -50},
-        {"solo nq=2  64K rem=2,3",                2, 65537,  -3},
-        {"solo nq=4  98K rem=0..3",               4, 98303, -64},
-        {"solo nq=5  131K rem=0..3",              5, 131059, -17},
-        {"solo nq=8  131K DFlash2 spec=8",        8, 131059, -31},
-        {"solo nq=12 131K multi-row",            12, 131055,  +5},   // synced > pos0/4 -> clamped on device
-        {"solo nq=4  64K unsynced (synced=0)",    4, 65539, -999999},
+        {"solo nq=1  identity (1024 cells)",      1,   1024,   0},
+        {"solo nq=4  short fp32 (16383 cells)",   4,  16383,   0},
+        {"solo nq=8  boundary (32764..32771)",    8,  32764,   0},
+        {"solo nq=1  64K rem=0 exact sync",       1,  65535,   0},
+        {"solo nq=1  64K rem=1 tail sync-50",     1,  65536, -50},
+        {"solo nq=2  131K rem=2,3",               2, 131073,  -3},
+        {"solo nq=4  196K rem=0..3",              4, 196607, -64},
+        {"solo nq=5  262K rem=0..3",              5, 262131, -17},
+        {"solo nq=8  262K DFlash2 spec=8",        8, 262131, -31},
+        {"solo nq=12 262K multi-row",            12, 262127,  +5},   // synced > pos0/4 -> clamped on device
+        {"solo nq=4  131K unsynced (synced=0)",   4, 131075, -999999},
     };
     for (const SoloCase& c : cases) {
         std::vector<float> q((size_t) c.nq * IQ * ID);
@@ -176,8 +176,8 @@ void run_solo_parity(cudaStream_t st, std::mt19937& rng) {
         check_ids(c.name, c.nq, cap, steps, down(d_ids_q8, (size_t) c.nq * cap), down(d_ids_ref, (size_t) c.nq * cap));
     }
 
-    // 2. Contiguous stride + adversarial patterns: ties, all-equal (> 1024 ties fallback), all-zeros, NaN/Inf.
-    const int64_t adv_b = 8196;
+    // 2. Contiguous stride + adversarial patterns (49156 blocks -> activates two-pass on every Blackwell L2 size).
+    const int64_t adv_b = 49156;
     std::vector<float> pooled_c((size_t) adv_b * ID, 0.0f);
     for (int pat = 1; pat <= 4; ++pat) {
         const char* pname = pat == 1 ? "adversarial heavy ties" :
@@ -186,7 +186,7 @@ void run_solo_parity(cudaStream_t st, std::mt19937& rng) {
         fill_realistic_keys(pooled_c, adv_b, ID, rng, pat == 4 ? 0 : pat);
         if (pat == 4) {
             pooled_c[(size_t) 1234 * ID + 7] = std::numeric_limits<float>::quiet_NaN();
-            pooled_c[(size_t) 5678 * ID + 3] = std::numeric_limits<float>::infinity();
+            pooled_c[(size_t) 15678 * ID + 3] = std::numeric_limits<float>::infinity();
         }
         up(d_pooled, pooled_c);
         k::qsa_idx_q8_quantize_range(d_pooled, ID, d_q8, k::kQsaDecQ8RowBytes, 0, adv_b - 2, d_synced, (int32_t) (adv_b - 2), st);
@@ -217,7 +217,7 @@ void run_seg_parity(cudaStream_t st, std::mt19937& rng) {
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, S_);
     const int NS = 4;
     const int64_t L = 10;
-    const int64_t MAXB = 16386;   // 65K+ cells
+    const int64_t MAXB = 49154;   // 196K+ cells
     const int64_t ps_int = (int64_t) ID * L;
     const int64_t qs_int = k::kQsaDecQ8RowBytes * L;
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -227,7 +227,7 @@ void run_seg_parity(cudaStream_t st, std::mt19937& rng) {
     int32_t* d_sync[NS];
     float* d_dd[NS];
     k::QsaSegSlot sl_h[NS];
-    const int64_t slot_pos[NS] = {4095, 16387, 32770, 65535};
+    const int64_t slot_pos[NS] = {4095, 32775, 131074, 196605};
     for (int s = 0; s < NS; ++s) {
         const int64_t ps = (s == 2) ? ID : ps_int;
         const int64_t qs = (s == 2) ? k::kQsaDecQ8RowBytes : qs_int;
@@ -246,7 +246,7 @@ void run_seg_parity(cudaStream_t st, std::mt19937& rng) {
         sl_h[s].pooled = d_p[s];
         sl_h[s].dead = d_dd[s];
         sl_h[s].pooled_stride = (int32_t) ps;
-        // Slot 1 intentionally leaves idx_q8 null to test mixed FP32 + INT8-g32 batch windows.
+        // Slot 1 intentionally leaves idx_q8 null to test mixed FP32 + INT7-g32 batch windows.
         sl_h[s].idx_q8 = (s == 1) ? nullptr : d_q8[s];
         sl_h[s].idx_q8_synced = (s == 1) ? nullptr : d_sync[s];
         sl_h[s].idx_q8_stride = (int32_t) qs;
@@ -345,8 +345,13 @@ void run_bench(cudaStream_t st, std::mt19937& rng, int iters) {
                 k::qsa_select_dec_q8_solo(d_p, ps, d_q8, qs, d_sync, d_dd, d_q, d_steps, nq, MAXB, cap, S_,
                                           d_sc, d_scratch, d_ids, st);
             });
-            std::printf("ctx=%6lld nq=%d | base=%7.1f us | q8=%7.1f us | speedup=%5.2fx (save %+6.1f us/lay)\n",
-                        (long long) ctx, nq, base_us, q8_us, base_us / q8_us, base_us - q8_us);
+            // Read back QueryMeta[0] diagnostics (mode, cand_cnt, unc_n, need_fallback)
+            int32_t meta_words[16] = {};
+            ck(cudaMemcpy(meta_words, d_scratch, sizeof(meta_words), cudaMemcpyDeviceToHost), "meta");
+            std::printf("ctx=%6lld nq=%d | base=%7.1f us | q7=%7.1f us | speedup=%5.2fx (save %+6.1f us/lay) "
+                        "[mode=%d cand=%d unc=%d fb=%d]\n",
+                        (long long) ctx, nq, base_us, q8_us, base_us / q8_us, base_us - q8_us,
+                        meta_words[6], meta_words[8], meta_words[10], meta_words[11]);
         }
     }
     for (void* p : {(void*) d_p, (void*) d_q8, (void*) d_sync, (void*) d_dd, (void*) d_q, (void*) d_steps,
