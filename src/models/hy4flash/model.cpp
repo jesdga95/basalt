@@ -370,7 +370,7 @@ bool Hy4Model::split_place(const model::SplitCut& cut, const std::vector<int>& d
         for (int l : ix) lo = std::min(lo, l);
         if (lo < cut_l) {
             err = "gpu-mode split: the drafter reads target layer " + std::to_string(lo) + ", which its card does not run; "
-                  "give the second part a --diag-gpu-cut past layer " + std::to_string(lo) + " (or --spec 0)";
+                  "cut the model at layer " + std::to_string(lo) + " or before, with --diag-gpu-cut (or use --spec 0)";
             return false;
         }
     }
