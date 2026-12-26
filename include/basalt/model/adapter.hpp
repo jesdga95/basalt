@@ -244,6 +244,13 @@ public:
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
+    /// An optional checkpoint before changed media that does not alter this model's native prompt partition. `from` is
+    /// the exact read-span start after existing server stops; `before` is the first media row. None by default.
+    virtual std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const {
+        (void) from;
+        (void) before;
+        return std::nullopt;
+    }
     /// Whether the server may insert mid-prompt checkpoints at boundaries shared by concurrent prompts. Models whose
     /// partial-residency prompt path changes expert dispatch or kernel precision on short tails return false.
     virtual bool shares_prompt_prefixes() const { return true; }

@@ -1,5 +1,6 @@
 // tests/models/qwen4exp/serve/tp_prompt_coord_test.cpp - regression tests for TP=2 prompt cancel/abort coordination (#2765).
 #include "models/qwen4exp/serve/tp_prompt_coord.hpp"
+#include "models/qwen4exp/serve/fixed_prefix.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -10,6 +11,7 @@
 namespace {
 
 using basalt::models::qwen4exp::serve::run_tp_prompt_pair;
+using basalt::models::qwen4exp::serve::fixed_prefix_cut;
 
 int fails = 0;
 
@@ -27,6 +29,32 @@ struct FakeRunner {
         if (th.joinable()) th.join();
     }
 };
+
+void test_fixed_prefix_cut() {
+    check(fixed_prefix_cut(12288, 12288 + 246312, 16384, 16384, 64, true) == 258048,
+          "fixed prefix uses the actual span start after an existing stop");
+    check(fixed_prefix_cut(4096, 12288, 4096, 4096, 64, true) == 12288,
+          "an exact complete chunk can stop at the first media row");
+    check(fixed_prefix_cut(4096, 12287, 4096, 4096, 64, true) == std::nullopt,
+          "less than the minimum complete prefix is rejected");
+    check(fixed_prefix_cut(0, 8191, 4096, 4096, 64, true) == std::nullopt &&
+              fixed_prefix_cut(0, 8192, 4096, 4096, 64, true) == 8192,
+          "the 8192-row threshold is exact");
+    check(fixed_prefix_cut(100, 16484, 16384, 8192, 64, true) == std::nullopt &&
+              fixed_prefix_cut(100, 16484, 0, 0, 64, true) == std::nullopt,
+          "unequal or empty native TP widths are rejected");
+    check(fixed_prefix_cut(100, 16484, 16384, 16384, 20000, true) == std::nullopt &&
+              fixed_prefix_cut(0, 10000, 8192, 8192, 8192, true) == std::nullopt,
+          "a complete prefix at or below the model short read does not gain a checkpoint");
+    check(fixed_prefix_cut(0, 16384, 8192, 8192, 64, false) == 8192 &&
+              fixed_prefix_cut(0, 8256, 8192, 8192, 64, false) == std::nullopt &&
+              fixed_prefix_cut(0, 8257, 8192, 8192, 64, false) == 8192,
+          "ordinary prefill leaves a suffix above the short-read limit");
+    check(fixed_prefix_cut(-1, 20000, 8192, 8192, 64, true) == std::nullopt &&
+              fixed_prefix_cut(100, 100, 8192, 8192, 64, true) == std::nullopt &&
+              fixed_prefix_cut(101, 100, 8192, 8192, 64, true) == std::nullopt,
+          "invalid and empty spans are rejected without arithmetic wrap");
+}
 
 // Simulates a multi-chunk prompt read on one rank: polls `sync_stop` at each step and rejects an aborted link.
 bool sim_prefill(int steps, const std::atomic<bool>& link_aborted, const std::function<bool()>& sync_stop,
@@ -218,6 +246,7 @@ void test_rank1_drain_error_during_cancel_not_masked() {
 }  // namespace
 
 int main() {
+    test_fixed_prefix_cut();
     test_coordinated_cancel_and_reuse();
     test_coordinated_cancel_wakes_asymmetric_ple_wait();
     test_cancel_drain_failure_aborts_link();
