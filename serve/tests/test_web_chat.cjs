@@ -370,6 +370,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
             ".clog": makeNode("div"),
             "textarea": makeNode("textarea"),
             "[data-think]": makeNode("button"),
+            "[data-download]": makeNode("button"),
             "[data-send]": makeNode("button"),
             "[data-ctx]": makeNode("button"),
             ".cx": makeNode("span"),
@@ -423,6 +424,36 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
       getParseCount: () => parseCount, resetParseCount: () => { parseCount = 0; },
       html: () => aside.querySelector(".clog").children.map(c => c._outerHTML),
     };
+  }
+
+  {
+    const h = bootChat({ initialMsgs: [
+      { role: "system", content: "hidden" }, { role: "user", content: "<think>literal 🚀" },
+      { role: "assistant", content: "working", tool_calls: [call("c", "search", {})] },
+      { role: "tool", content: "private" }, { role: "assistant", content: "<think>hidden</think>**yes**" },
+      { role: "user", content: "again" }, { role: "assistant", reasoning: "hidden", content: "    code" },
+      { role: "assistant", content: "<think>unfinished" },
+    ] });
+    const before = h.ctx.sessionStorage.getItem("basalt.chat");
+    let file, cleanup, revoked, clicks = 0;
+    h.ctx.fetch = () => assert.fail("download must work offline");
+    h.ctx.Blob = Blob;
+    h.ctx.URL = { createObjectURL(blob) { file = blob; return "blob:test"; }, revokeObjectURL(url) { revoked = url; } };
+    h.ctx.setTimeout = fn => { cleanup = fn; };
+    const create = h.ctx.document.createElement;
+    h.ctx.document.createElement = tag => tag === "a" ? { click() {
+      clicks++; assert.equal(this.download, "basalt-chat.md"); assert.equal(this.href, "blob:test");
+    } } : create(tag);
+    assert.match(h.aside.innerHTML, /data-download/);
+    h.click(["data-download"]);
+    assert.equal(clicks, 1);
+    assert.equal(await file.text(), "## User\n\n<think>literal 🚀\n\n## Assistant\n\n**yes**\n\n## User\n\nagain\n\n## Assistant\n\n    code\n");
+    assert.equal(h.ctx.sessionStorage.getItem("basalt.chat"), before);
+    cleanup(); assert.equal(revoked, "blob:test");
+    h.click(["data-new"]);
+    assert.equal(h.aside.querySelector("[data-download]").disabled, true);
+    h.click(["data-download"]);
+    assert.equal(clicks, 1);
   }
 
   // a suggested change in the drawer: Apply opens it in the config editor and posts nothing; the editor's Save (BTChat.apply)

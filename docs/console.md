@@ -30,7 +30,8 @@ benchmark run as the way to help without money. It never opens by itself.
 Chat in the top bar opens a drawer on the right, a test bench for the loaded model: one conversation, streamed from
 `POST /v1/chat/completions`. Enter sends, Shift+Enter starts a new line, Stop ends a reply, `+` starts a new chat and Escape
 closes the drawer. The conversation and both toggles are kept for the browser tab, so a reload keeps them and a new tab starts
-fresh.
+fresh. Download in the chat header saves your messages and the assistant's answers as `basalt-chat.md` in the browser.
+The file leaves out thinking, tool calls and tool results.
 
 - **Thinking on or off:** sends `enable_thinking` to the chat template; off also sends `reasoning_effort: "none"`. A reply's
   thinking folds into a Thinking row above the answer.

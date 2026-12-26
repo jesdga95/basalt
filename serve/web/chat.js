@@ -687,6 +687,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const clock = () => { const d = new Date(), p = x => String(x).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
   const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("basalt.bench"), clock(), sending || target()));
   function chrome() {
+    root.querySelector("[data-download]").disabled = !S.msgs.length;
     buddy();                                          // Salty switched on or off: his tip comes and goes with it
     const th = root.querySelector("[data-think]"), tl = t(S.think ? "chat.thinkOn" : "chat.thinkOff");
     th.title = tl; th.setAttribute("aria-label", tl);
@@ -807,12 +808,28 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     if (typeof BTBar !== "undefined") BTBar.refresh();
     if (S.open) { probeDocs(); chrome(); draw(); setTimeout(() => ta.focus(), 0); } else buddy();
   }
+  function downloadChat() {
+    const sections = [];
+    for (const m of S.msgs) {
+      const user = m.role === "user";
+      if (!user && (m.role !== "assistant" || m.tool_calls?.length)) continue;
+      const text = user ? m.content : chatSplit(m).body;
+      if (text?.trim()) sections.push(`## ${user ? "User" : "Assistant"}\n\n${text}`);
+    }
+    if (!sections.length) return;
+    const a = document.createElement("a");
+    a.download = "basalt-chat.md";
+    a.href = URL.createObjectURL(new Blob([sections.join("\n\n"), "\n"], { type: "text/markdown;charset=utf-8" }));
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
   function newChat() { ctl?.abort(); ended = false; S.msgs = []; S.draft = ""; ta.value = ""; resize(); save(); chrome(); draw(); ta.focus(); }
 
   function build() {
     root = document.createElement("aside");
     root.id = "chat"; root.inert = true; root.setAttribute("data-i18n-aria-label", "chat.title");
     root.innerHTML = `<div class="chd"><span class="mw"><span class="mdl"></span><span class="pk" hidden></span><span class="cx" hidden></span></span><span class="grow"></span>`
+      + `<button type="button" class="x" data-download data-i18n-aria-label="topbar.download" data-i18n-title="topbar.download"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4 6l4 4 4-4M2 10v4h12v-4"/></svg></button>`
       + `<button type="button" class="x nw" data-new data-i18n-aria-label="chat.newChat" data-i18n-title="chat.newChat"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
       + `<button type="button" class="x" data-close data-i18n-aria-label="chat.close" data-i18n-title="chat.close"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
@@ -836,6 +853,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (b.hasAttribute("data-send")) send();
       else if (b.hasAttribute("data-buddy")) nextTip();
       else if (b.hasAttribute("data-close")) setOpen(false);
+      else if (b.hasAttribute("data-download")) downloadChat();
       else if (b.hasAttribute("data-new")) newChat();
       else if (b.hasAttribute("data-think")) { S.think = !S.think; save(); chrome(); }
       else if (b.hasAttribute("data-ctx")) { if (!docsErr) { S.ctx = !S.ctx; save(); chrome(); } }
