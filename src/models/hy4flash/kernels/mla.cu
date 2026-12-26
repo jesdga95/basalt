@@ -395,10 +395,10 @@ __global__ void __launch_bounds__(mqa::kThreads) attend_kernel(const float* __re
     for (int h = 0; h < HB; ++h) reinterpret_cast<float2*>(o_lat + ((size_t) t * heads + head0 + h) * mqa::kLatent)[tid] = o[h];
 }
 
-// ---- tensor-core attention over a BF16 or FP8 cache --------------------------------------------------------------------------
-// A block per row and 16 heads, 8 warps. The row's cells go through shared memory 32 at a time, as fp16 (a BF16 latent row is
-// exact in fp16 within its range); S = Q K^T and O += P V run on mma.m16n8k16 with the scaled query and the probabilities in
-// fp16, accumulated in fp32, as llama.cpp's flash attention does. The softmax is a running one, the sink its first element.
+// ---- tensor-core attention over an FP16 or packed cache ------------------------------------------------------------------------
+// One block per query row and one or two groups of 16 heads. Eight warps per group share the same 32 cells in FP16.
+// S = Q K^T and O += P V use mma.m16n8k16 with FP16 scaled queries and probabilities, accumulating in FP32.
+// Each warp maintains the running softmax for two heads, starting with their sinks.
 constexpr int kMmaCells = 32, kLd = 584, kPLd = 40;   // smem row strides in fp16 elements (avoid bank conflicts)
 
 // the FP16 MMA inlines and the BF16 / FP8 -> fp16 conversions Basalt's attention kernels share (the wider inputs
@@ -463,11 +463,10 @@ template <int G> constexpr size_t mma_smem() {
     return (size_t) (16 * G * kLd + kMmaCells * kLd + 16 * G * kPLd) * 2 + (2 * 16 * G * 32 + 2 * 16 * G) * sizeof(float);
 }
 template <typename C, int G>
-__global__ void __launch_bounds__(256) attend_mma_kernel(const float* __restrict__ qcur, const C* __restrict__ cache, const int32_t* __restrict__ firsts,
-                                                         const int32_t* __restrict__ counts, const int32_t* __restrict__ cells, int cells_stride,
-                                                         const int32_t* __restrict__ fill, const float* __restrict__ sinks, MlaArgs a, int ring,
-                                                         float* __restrict__ o_lat) {
-    extern __shared__ __align__(16) unsigned char smraw[];
+__device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char* smraw, const float* __restrict__ qcur,
+                                           const C* __restrict__ cache, const int32_t* __restrict__ firsts, const int32_t* __restrict__ counts,
+                                           const int32_t* __restrict__ cells, int cells_stride, const int32_t* __restrict__ fill,
+                                           const float* __restrict__ sinks, MlaArgs a, int ring, float* __restrict__ o_lat) {
     constexpr int W = 576, M = 16 * G;
     uint16_t* qh = (uint16_t*) smraw;
     uint16_t* ks = qh + M * kLd;
@@ -475,167 +474,14 @@ __global__ void __launch_bounds__(256) attend_mma_kernel(const float* __restrict
     float* sp = (float*) (ph + M * kPLd);   // [2][M][32]
     float* alpha_s = sp + 2 * M * 32;
     float* l_s = alpha_s + M;
-    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    const int t = blockIdx.y, h0 = blockIdx.x * M;
-    const int n = counts[t], first = firsts[t];
-    const int32_t* cl = cells && !(fill && fill[t] > 0) ? cells + (size_t) t * cells_stride : nullptr;
-    for (int i = tid; i < M * W; i += 256) {
-        const int h = i / W, e = i - h * W;
-        qh[h * kLd + e] = __half_as_ushort(__float2half_rn(qcur[((size_t) t * a.heads + h0) * W + i] * a.scale));
-    }
-    // the softmax: a warp keeps 2G heads
-    float m[2 * G], l[2 * G];
-#pragma unroll
-    for (int hh = 0; hh < 2 * G; ++hh) {
-        m[hh] = sinks[h0 + w * 2 * G + hh];
-        l[hh] = 1.f;
-    }
-    if (tid < M) l_s[tid] = 1.f;
-    // O: a warp keeps the 16 heads of group rg and 64G latent dimensions
-    float acc[8 * G][4];
-#pragma unroll
-    for (int j = 0; j < 8 * G; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
-    const int id = lane >> 3, r8 = lane & 7, rg = w % G, dq = w / G;
-    // S: a warp takes the heads of group rg, half kh of the 576 dimensions and G tiles of 8 cells from cell 8G cp
-    const int kh = (w / G) & 1, cp = w / (2 * G);
-    // a thread's share of a tile, loaded a tile ahead: the next tile's reads are in flight while this one computes
-    constexpr int kPer = kMmaCells * (W / 8) / 256;
-    uint4 pre[kPer];
-    auto fetch = [&](int j0) {
-        const int tn = min(kMmaCells, n - j0);
-#pragma unroll
-        for (int k = 0; k < kPer; ++k) {
-            const int i = tid + k * 256, c = i / (W / 8), ch = i - c * (W / 8);
-            pre[k] = make_uint4(0, 0, 0, 0);
-            if (c < tn) {
-                const int j = j0 + c;
-                const int cell = cl ? cl[j] : ring ? (first + j) % ring : first + j;
-                pre[k] = fetch8(cache, (size_t) cell, ch);
-            }
-        }
-    };
-    fetch(0);
-    for (int j0 = 0; j0 < n; j0 += kMmaCells) {
-        const int tn = min(kMmaCells, n - j0);
-        __syncthreads();
-#pragma unroll
-        for (int k = 0; k < kPer; ++k) {
-            const int i = tid + k * 256, c = i / (W / 8), ch = i - c * (W / 8);
-            *reinterpret_cast<uint4*>(ks + c * kLd + ch * 8) = half8(cache, pre[k], ch);
-        }
-        __syncthreads();
-        if (j0 + kMmaCells < n) fetch(j0 + kMmaCells);
-        {
-            float c[G][4];
-#pragma unroll
-            for (int nt = 0; nt < G; ++nt) c[nt][0] = c[nt][1] = c[nt][2] = c[nt][3] = 0.f;
-            for (int kk = 0; kk < 9; ++kk) {
-                const int kb = (kh * 18 + kk * 2) * 16;
-                uint32_t b[G][4];
-#pragma unroll
-                for (int nt = 0; nt < G; ++nt) ldsm4(b[nt], ks + ((cp * G + nt) * 8 + r8) * kLd + kb + id * 8);
-#pragma unroll
-                for (int s2 = 0; s2 < 2; ++s2) {
-                    const int kd = kb + s2 * 16;
-                    uint32_t ah[4];
-                    ldsm4(ah, qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kd + (id >> 1) * 8);
-#pragma unroll
-                    for (int nt = 0; nt < G; ++nt) mma16816h(c[nt], ah, b[nt][2 * s2], b[nt][2 * s2 + 1]);
-                }
-            }
-            const int row = rg * 16 + (lane >> 2);
-#pragma unroll
-            for (int nt = 0; nt < G; ++nt) {
-                const int col = (cp * G + nt) * 8 + (lane & 3) * 2;
-                sp[(kh * M + row) * 32 + col] = c[nt][0];
-                sp[(kh * M + row) * 32 + col + 1] = c[nt][1];
-                sp[(kh * M + row + 8) * 32 + col] = c[nt][2];
-                sp[(kh * M + row + 8) * 32 + col + 1] = c[nt][3];
-            }
-        }
-        __syncthreads();
-        // the running softmax: a lane a cell
-#pragma unroll
-        for (int hh = 0; hh < 2 * G; ++hh) {
-            const int h = w * 2 * G + hh;
-            const bool valid = lane < tn;
-            const float sc = valid ? sp[h * 32 + lane] + sp[(M + h) * 32 + lane] : -INFINITY;
-            float mx = sc;
-            for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-            const float nm = fmaxf(m[hh], mx);
-            const float alpha = expf(m[hh] - nm);
-            const float p = valid ? expf(sc - nm) : 0.f;
-            float sum = p;
-            for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            l[hh] = l[hh] * alpha + sum;
-            m[hh] = nm;
-            ph[h * kPLd + lane] = __half_as_ushort(__float2half_rn(p));
-            if (lane == 0) {
-                alpha_s[h] = alpha;
-                l_s[h] = l[hh];
-            }
-        }
-        __syncthreads();
-        // O = O * alpha + P V
-        {
-            const float a0 = alpha_s[rg * 16 + (lane >> 2)], a1 = alpha_s[rg * 16 + (lane >> 2) + 8];
-#pragma unroll
-            for (int j = 0; j < 8 * G; ++j) {
-                acc[j][0] *= a0; acc[j][1] *= a0;
-                acc[j][2] *= a1; acc[j][3] *= a1;
-            }
-#pragma unroll
-            for (int s2 = 0; s2 < 2; ++s2) {
-                uint32_t ah[4];
-                ldsm4(ah, ph + (rg * 16 + (id & 1) * 8 + r8) * kPLd + s2 * 16 + (id >> 1) * 8);
-#pragma unroll
-                for (int jj = 0; jj < 4 * G; ++jj) {
-                    uint32_t b[4];
-                    ldsm4t(b, ks + (s2 * 16 + (id & 1) * 8 + r8) * kLd + dq * 64 * G + jj * 16 + (id >> 1) * 8);
-                    mma16816h(acc[2 * jj], ah, b[0], b[1]);
-                    mma16816h(acc[2 * jj + 1], ah, b[2], b[3]);
-                }
-            }
-        }
-    }
-    __syncthreads();
-    const int row = rg * 16 + (lane >> 2);
-    const float i0 = 1.f / l_s[row], i1 = 1.f / l_s[row + 8];
-#pragma unroll
-    for (int j = 0; j < 8 * G; ++j) {
-        const int d = dq * 64 * G + j * 8 + (lane & 3) * 2;
-        float* o0 = o_lat + ((size_t) t * a.heads + h0 + row) * a.rank + d;
-        float* o1 = o_lat + ((size_t) t * a.heads + h0 + row + 8) * a.rank + d;
-        o0[0] = acc[j][0] * i0; o0[1] = acc[j][1] * i0;
-        o1[0] = acc[j][2] * i1; o1[1] = acc[j][3] * i1;
-    }
-}
-
-// 16-warp (512-thread) tensor-core attention for the FP8 cache, 32 heads a block (G = 2): a half-warp loads a cell's row
-// as 128-bit words and shares its scales by shuffle; QK and PV run on fp16 inputs with fp32 accumulation, as
-// attend_mma_kernel does, and each warp holds half the accumulators.
-__global__ void __launch_bounds__(512, 1) attend_mma_512_fp8_kernel(const float* __restrict__ qcur, const uint8_t* __restrict__ cache,
-                                                                    const int32_t* __restrict__ firsts, const int32_t* __restrict__ counts,
-                                                                    const int32_t* __restrict__ cells, int cells_stride,
-                                                                    const int32_t* __restrict__ fill, const float* __restrict__ sinks,
-                                                                    MlaArgs a, int ring, float* __restrict__ o_lat) {
-    extern __shared__ __align__(16) unsigned char smraw[];
-    constexpr int W = 576, M = 32;
-    uint16_t* qh = (uint16_t*) smraw;
-    uint16_t* ks = qh + M * kLd;
-    uint16_t* ph = ks + kMmaCells * kLd;
-    float* sp = (float*) (ph + M * kPLd);   // [2][M][32]
-    float* alpha_s = sp + 2 * M * 32;
-    float* l_s = alpha_s + M;
-    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    const int t = blockIdx.y, h0 = blockIdx.x * M;
+    const int w = tid >> 5, lane = tid & 31;
     const int n = counts[t], first = firsts[t];
     const int32_t* cl = cells && !(fill && fill[t] > 0) ? cells + (size_t) t * cells_stride : nullptr;
 
     const float4* qg4 = reinterpret_cast<const float4*>(qcur + ((size_t) t * a.heads + h0) * W);
     const float sc_q = a.scale;
 #pragma unroll
-    for (int i = tid; i < M * (W / 4); i += 512) {
+    for (int i = tid; i < M * (W / 4); i += 256 * G) {
         const float4 v = qg4[i];
         const __half2 h01 = __floats2half2_rn(v.x * sc_q, v.y * sc_q);
         const __half2 h23 = __floats2half2_rn(v.z * sc_q, v.w * sc_q);
@@ -656,52 +502,60 @@ __global__ void __launch_bounds__(512, 1) attend_mma_512_fp8_kernel(const float*
     for (int j = 0; j < 8; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
 
     const int id = lane >> 3, r8 = lane & 7;
-    const int rg = w & 1;
-    const int kh = (w >> 1) & 1;
-    const int cp = w >> 2;
-    const int dq = w >> 1;
+    const int rg = w % G;
+    const int kh = (w / G) & 1;
+    const int cp = w / (2 * G);
+    const int dq = w / G;
 
-    const int c_load = tid >> 4;
-    const int l16 = tid & 15;
-    const int hw_root = lane & 16;
-
-    uint4 pre0, pre1, pre_r;
+    // Eight lanes per cell for one group of heads, sixteen for two. Each cell's
+    // address is resolved once per lane, then reused for every part of the row.
+    constexpr int kLanes = 8 * G, kParts = 64 / kLanes;
+    constexpr bool kFp8Wide = G == 2 && std::is_same_v<C, uint8_t>;
+    const int c_load = tid / kLanes, part = tid % kLanes;
+    uint4 pre[kParts], pre_r;
     float4 pre_s;
     auto fetch = [&](int j0) {
-        const int tn = min(kMmaCells, n - j0);
-        const bool vc = c_load < tn;
+        const bool vc = j0 + c_load < n;
         const size_t cell = vc ? (size_t) (cl ? cl[j0 + c_load] : ring ? (first + j0 + c_load) % ring : first + j0 + c_load) : 0;
-        const uint8_t* row = cache + cell * kFp8RowBytes;
-        pre0 = vc ? reinterpret_cast<const uint4*>(row)[l16] : make_uint4(0, 0, 0, 0);
-        pre1 = vc ? reinterpret_cast<const uint4*>(row)[16 + l16] : make_uint4(0, 0, 0, 0);
-        pre_r = (vc && l16 < 8) ? reinterpret_cast<const uint4*>(row + kFp8RopeOff)[l16] : make_uint4(0, 0, 0, 0);
-        pre_s = (vc && l16 == 0) ? *reinterpret_cast<const float4*>(row + kFp8ScaleOff) : make_float4(0.f, 0.f, 0.f, 0.f);
+        if constexpr (kFp8Wide) {
+            const uint8_t* row = cache + cell * kFp8RowBytes;
+            pre[0] = vc ? reinterpret_cast<const uint4*>(row)[part] : make_uint4(0, 0, 0, 0);
+            pre[1] = vc ? reinterpret_cast<const uint4*>(row)[16 + part] : make_uint4(0, 0, 0, 0);
+            pre_r = (vc && part < 8) ? reinterpret_cast<const uint4*>(row + kFp8RopeOff)[part] : make_uint4(0, 0, 0, 0);
+            pre_s = (vc && part == 0) ? *reinterpret_cast<const float4*>(row + kFp8ScaleOff) : make_float4(0.f, 0.f, 0.f, 0.f);
+        } else {
+#pragma unroll
+            for (int i = 0; i < kParts; ++i)
+                pre[i] = vc ? fetch8(cache, cell, i * kLanes + part) : make_uint4(0, 0, 0, 0);
+            pre_r = vc && part < 8 ? fetch8(cache, cell, 64 + part) : make_uint4(0, 0, 0, 0);
+        }
     };
-
     auto store_ks = [&]() {
         uint16_t* dst = ks + c_load * kLd;
-        const float sx = __shfl_sync(0xffffffffu, pre_s.x, hw_root);
-        const float sy = __shfl_sync(0xffffffffu, pre_s.y, hw_root);
-        const float sz = __shfl_sync(0xffffffffu, pre_s.z, hw_root);
-        const float sw = __shfl_sync(0xffffffffu, pre_s.w, hw_root);
-        const __half2 hsc0 = __float2half2_rn((l16 < 8) ? sx : sy);
-        const __half2 hsc1 = __float2half2_rn((l16 < 8) ? sz : sw);
-        *reinterpret_cast<uint4*>(dst + l16 * 16) = make_uint4(
-            e4m3x2_to_h2(pre0.x & 0xffffu, hsc0), e4m3x2_to_h2(pre0.x >> 16, hsc0),
-            e4m3x2_to_h2(pre0.y & 0xffffu, hsc0), e4m3x2_to_h2(pre0.y >> 16, hsc0));
-        *reinterpret_cast<uint4*>(dst + l16 * 16 + 8) = make_uint4(
-            e4m3x2_to_h2(pre0.z & 0xffffu, hsc0), e4m3x2_to_h2(pre0.z >> 16, hsc0),
-            e4m3x2_to_h2(pre0.w & 0xffffu, hsc0), e4m3x2_to_h2(pre0.w >> 16, hsc0));
-        *reinterpret_cast<uint4*>(dst + 256 + l16 * 16) = make_uint4(
-            e4m3x2_to_h2(pre1.x & 0xffffu, hsc1), e4m3x2_to_h2(pre1.x >> 16, hsc1),
-            e4m3x2_to_h2(pre1.y & 0xffffu, hsc1), e4m3x2_to_h2(pre1.y >> 16, hsc1));
-        *reinterpret_cast<uint4*>(dst + 256 + l16 * 16 + 8) = make_uint4(
-            e4m3x2_to_h2(pre1.z & 0xffffu, hsc1), e4m3x2_to_h2(pre1.z >> 16, hsc1),
-            e4m3x2_to_h2(pre1.w & 0xffffu, hsc1), e4m3x2_to_h2(pre1.w >> 16, hsc1));
-        if (l16 < 8) {
-            *reinterpret_cast<uint4*>(dst + 512 + l16 * 8) = make_uint4(
-                bf2_to_h2(pre_r.x), bf2_to_h2(pre_r.y), bf2_to_h2(pre_r.z), bf2_to_h2(pre_r.w));
+        if constexpr (kFp8Wide) {
+            const int hw_root = lane & 16;
+            const float sx = __shfl_sync(0xffffffffu, pre_s.x, hw_root);
+            const float sy = __shfl_sync(0xffffffffu, pre_s.y, hw_root);
+            const float sz = __shfl_sync(0xffffffffu, pre_s.z, hw_root);
+            const float sw = __shfl_sync(0xffffffffu, pre_s.w, hw_root);
+            // Each half warp shares the four scales. Its two loads each cover two eight-code chunks per lane.
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float sc = j == 0 ? (part < 8 ? sx : sy) : (part < 8 ? sz : sw);
+                const int ch = 32 * j + 2 * part;
+                const uint4 lo = make_uint4(pre[j].x, pre[j].y, __float_as_uint(sc), 0);
+                const uint4 hi = make_uint4(pre[j].z, pre[j].w, __float_as_uint(sc), 0);
+                *reinterpret_cast<uint4*>(dst + ch * 8) = half8(cache, lo, ch);
+                *reinterpret_cast<uint4*>(dst + ch * 8 + 8) = half8(cache, hi, ch + 1);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < kParts; ++i) {
+                const int ch = i * kLanes + part;
+                *reinterpret_cast<uint4*>(dst + ch * 8) = half8(cache, pre[i], ch);
+            }
         }
+        if (part < 8) *reinterpret_cast<uint4*>(dst + 512 + part * 8) = half8(cache, pre_r, 64 + part);
     };
 
     fetch(0);
@@ -742,8 +596,12 @@ __global__ void __launch_bounds__(512, 1) attend_mma_512_fp8_kernel(const float*
 #pragma unroll
             for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
             const float nm = fmaxf(m[hh], mx);
-            const float alpha = __expf(m[hh] - nm);
-            const float p = valid ? __expf(sc - nm) : 0.f;
+            const auto exponential = [](float x) {
+                if constexpr (kFp8Wide) return __expf(x);
+                return expf(x);
+            };
+            const float alpha = exponential(m[hh] - nm);
+            const float p = valid ? exponential(sc - nm) : 0.f;
             float sum = p;
 #pragma unroll
             for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
@@ -789,6 +647,15 @@ __global__ void __launch_bounds__(512, 1) attend_mma_512_fp8_kernel(const float*
     }
 }
 
+
+template <typename C, int G>
+__global__ void __launch_bounds__(256 * G, 1) attend_mma_kernel(
+    const float* __restrict__ qcur, const C* __restrict__ cache, const int32_t* __restrict__ firsts, const int32_t* __restrict__ counts,
+    const int32_t* __restrict__ cells, int cells_stride, const int32_t* __restrict__ fill, const float* __restrict__ sinks,
+    MlaArgs a, int ring, float* __restrict__ o_lat) {
+    extern __shared__ __align__(16) unsigned char smraw[];
+    attend_mma<C, G>(blockIdx.y, blockIdx.x * (16 * G), threadIdx.x, smraw, qcur, cache, firsts, counts, cells, cells_stride, fill, sinks, a, ring, o_lat);
+}
 
 __global__ void head_major_ids_kernel(int32_t* ids, int32_t* bounds, int heads, int rows) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -845,18 +712,6 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
             static std::atomic<bool> raised[64][2];
             int dev = 0;
             const bool have_dev = cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64;
-            if constexpr (std::is_same_v<C, uint8_t>) {
-                if (g == 2) {
-                    if (!have_dev || !raised[dev][1].load(std::memory_order_acquire)) {
-                        const cudaError_t se = cudaFuncSetAttribute(attend_mma_512_fp8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<2>());
-                        if (have_dev && se == cudaSuccess) raised[dev][1].store(true, std::memory_order_release);
-                    }
-                    attend_mma_512_fp8_kernel<<<dim3(a.heads / 32, n_tok), 512, mma_smem<2>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
-                                                                                                     r.fill, sinks, a, ring, o_lat);
-                    if (!stream) cudaStreamSynchronize(nullptr);
-                    return;
-                }
-            }
             if (!have_dev || !raised[dev][g - 1].load(std::memory_order_acquire)) {
                 const cudaError_t se =
                     g == 2 ? cudaFuncSetAttribute(attend_mma_kernel<C, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<2>())
@@ -864,7 +719,7 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
                 if (have_dev && se == cudaSuccess) raised[dev][g - 1].store(true, std::memory_order_release);
             }
             if (g == 2)
-                attend_mma_kernel<C, 2><<<dim3(a.heads / 32, n_tok), 256, mma_smem<2>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
+                attend_mma_kernel<C, 2><<<dim3(a.heads / 32, n_tok), 512, mma_smem<2>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
                                                                                              r.fill, sinks, a, ring, o_lat);
             else
                 attend_mma_kernel<C, 1><<<dim3(a.heads / 16, n_tok), 256, mma_smem<1>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
