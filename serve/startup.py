@@ -81,7 +81,9 @@ class Registry:
 
     def failed(self, index: int, why: str) -> None:
         with self.cv:
-            self.slots[index].state, self.slots[index].error = FAILED, why
+            slot = self.slots[index]
+            slot.error = why
+            slot.state = FAILED                  # publish the reason before readers see a failed row
             self.cv.notify_all()
 
     def finish(self) -> None:
