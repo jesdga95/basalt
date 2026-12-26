@@ -125,6 +125,7 @@ int main(int argc, char** argv) {
         std::printf("FAIL no data/profiles folder given\n");
     } else {
         check_split(argv[1], "hy4flash-42x512.prof", 41, 512, 21);     // 41 MoE layers, no card runs none
+        check_split(argv[1], "hy41flash-42x512.prof", 41, 512, 21);
         check_split(argv[1], "deepseek41-40x384.prof", 40, 384, 20);
     }
 

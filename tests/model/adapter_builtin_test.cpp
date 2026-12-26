@@ -117,6 +117,18 @@ int main(int argc, char** argv) {
     expect("museglimmer", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
+    if (const model::ModelAdapter* hy4 = model::find_adapter("hy4flash")) {
+        check(hy4->shipped_profiles("hy4flash-42x512") == std::vector<std::string>{"hy4flash-42x512.prof"},
+              "hy4flash 42 x 512 ships its routing order");
+        check(hy4->shipped_profiles("hy41flash-42x512") == std::vector<std::string>{"hy41flash-42x512.prof"},
+              "hy41flash 42 x 512 ships its own routing order");
+        if (argc >= 2) {
+            check(core::missing_shipped_profile(argv[1], hy4->shipped_profiles("hy4flash-42x512")).empty(),
+                  "hy4flash: shipped profile is in data/profiles");
+            check(core::missing_shipped_profile(argv[1], hy4->shipped_profiles("hy41flash-42x512")).empty(),
+                  "hy41flash: shipped profile is in data/profiles");
+        }
+    }
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
