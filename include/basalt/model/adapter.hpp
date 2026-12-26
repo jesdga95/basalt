@@ -205,6 +205,9 @@ struct PrefillRequest : PrefillCallbacks {
     int n_images = 0;                    ///< count of image blocks in `images`
     /// Optional, at a settled interior pass boundary. The absolute position and running state are valid for this
     /// call only. A model may skip it and must keep its normal partition of the read.
+    /// With checkpoint_at set, for a model with checkpoints_inside(): instead once, with the state after that position, which
+    /// lies inside the tokens and not at their end; the read does not stop there.
+    int64_t checkpoint_at = -1;
     std::function<bool(int64_t, const core::RunningState&, std::string&)> checkpoint;
 };
 
@@ -390,6 +393,9 @@ public:
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
     virtual int64_t checkpoint_lag_rows() const { return 0; }
+    /// Whether prefill_chunk takes a checkpoint inside its tokens (PrefillRequest::checkpoint_at). The server asks for
+    /// it with one slot only, where no window runs beside a read.
+    virtual bool checkpoints_inside() const { return false; }
     /// Whether a solo prompt may stop after a repeated document to save an ordinary checkpoint.
     virtual bool document_checkpoints() const { return false; }
     /// With prompt folding on, the rows of one slot's forced prompt window inside a batch window (0: max_window(), the rows a

@@ -165,6 +165,8 @@ protected:
     /// not continue the conversation it found token for token (it resumed from a checkpoint, or read from the start).
     bool turn_anchor{};
     int64_t root_at{};
+    /// `root_at` where the model saves that checkpoint inside a read (checkpoints_inside) and the read does not stop there, or -1.
+    int64_t root_inside{-1};
     int64_t document_at{-1};
     int64_t media_at{};
     int64_t media_prefix_at{};

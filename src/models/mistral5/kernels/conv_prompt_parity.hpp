@@ -49,14 +49,23 @@ inline bool test_conv_prompt() {
         ok &= host(sr, sn) == host(st, sn) && host(yr, rn) == host(yt, rn);
         // Split away from a tile boundary and carry the raw convolution history across calls.
         const int cut = r / 2 + (r % 64 == 0);
+        // the recurrence split at that row, as a checkpoint inside a pass splits it: the same outputs and end state, bit for bit
+        float *sc = zeros<float>(sn), *yc = zeros<float>(rn);
+        if (cut > 0) gdp_scan_prompt(proj, p, at, a, sc, sc, cut, s, yc, nullptr);
+        gdp_scan_prompt(proj + (size_t) cut * p, p, at + (size_t) cut * a, a, sc, sc, r - cut, s, yc + (size_t) cut * s.out_cols(), nullptr);
+        ok &= host(sc, sn) == host(st, sn) && host(yc, rn) == host(yt, rn);
+        cudaFree(sc), cudaFree(yc);
         float *split = dev(x), *past = dev(h), *records = dev(ab);
+        float* mark = dev(h);   // the history at the cut from the raw inputs, as a checkpoint inside a prompt pass takes it
+        gdp_conv_commit(split, p, 0, mark, 1, cut, s, nullptr);
         gdp_conv_prompt(split, p, w, past, cut, s, hist, records, a, al, dt, nullptr);
+        ok &= host(mark, h.size()) == host(past, h.size());
         gdp_conv_prompt(split + cut * p, p, w, past, r - cut, s, hist, records + cut * a, a, al, dt, nullptr);
         const auto chunked = host(split, y.size());
         ok &= std::memcmp(chunked.data(), y.data(), y.size() * sizeof(float)) == 0 && host(past, h.size()) == tail;
         gdp_gram(split, p, records, a, r, s, nullptr);
         ok &= host(records, ab.size()) == host(at, ab.size());
-        cudaFree(split), cudaFree(past), cudaFree(records);
+        cudaFree(split), cudaFree(past), cudaFree(records), cudaFree(mark);
         if (taps == 4) {
             std::vector<double> expected(cv.size());
             for (int i = 0; i < r; ++i) {

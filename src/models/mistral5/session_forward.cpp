@@ -2,6 +2,7 @@
 // blocks' launches and the draw.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -160,6 +161,12 @@ void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K
     bk::bf16_gemv_fp32_mmvf_multi(x, K, w, y, ld_y, K, n_out, rows, stream_);
 }
 
+// A copy of the state at the mark: the read fails when it cannot be made, so no checkpoint is handed over without it.
+void Session::keep_marked(float* to, const float* from, size_t bytes) {
+    if (const cudaError_t e = cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToDevice, stream_); e != cudaSuccess)
+        throw std::runtime_error("cannot keep the state at the checkpoint: " + core::cuda_error_text(e));
+}
+
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
 // rows; a prompt slice's rows are kept as they go. A batch window's products run over every row, the recurrence over each
 // segment's rows on its session's state and records.
@@ -198,9 +205,22 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
+        const int cut = mark_.rows;
+        if (cut > 0) {   // the history at the mark, from the inputs before they are prepared in place
+            const size_t hist = (size_t) (s.conv - 1) * cc;
+            float* kept = rec_in_ + (size_t) b.state * hist;
+            keep_marked(kept, cst, hist * 4);
+            gdp_conv_commit(w.proj, P, 0, kept, 1, cut, s, stream_);
+        }
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
-        gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+        if (cut > 0) {
+            gdp_scan_prompt(w.proj, P, ab, lab, st, st, cut, s, w.go, stream_);
+            keep_marked(gs_win_ + (size_t) b.state * sf, st, sf * 4);
+        }
+        if (cut < rows)
+            gdp_scan_prompt(w.proj + (size_t) cut * P, P, ab + (size_t) cut * lab, lab, st, st, rows - cut, s,
+                            w.go + (size_t) cut * s.out_cols(), stream_);
     }
     const bool chunk = w.prompt_rows(rows);
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, touched(w, At::Out) ? w.go : nullptr,

@@ -473,6 +473,18 @@ Flow SessionRequest::read_to(int64_t to) {
                     return basalt::core::running_copy_out(st, pass->state_a.data(), error);
                 };
             }
+            std::optional<ConvCheckpoint> root;
+            if (at < root_inside && root_inside < end && !runtime_.touch_check(root_inside, ConvCheckpoint::kRoot)) {
+                pr.checkpoint_at = root_inside;
+                pr.checkpoint = [&](int64_t pos, const basalt::core::RunningState& st, std::string& error) {
+                    ConvCheckpoint& c = root.emplace();
+                    c.source = ConvCheckpoint::kRoot;
+                    c.ids.assign(ids32.begin(), ids32.begin() + pos);
+                    c.state_a.resize(st.bytes());
+                    std::copy(st.head.begin(), st.head.end(), c.state_a.begin());
+                    return basalt::core::running_copy_out(st, c.state_a.data(), error);
+                };
+            }
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
@@ -487,6 +499,10 @@ Flow SessionRequest::read_to(int64_t to) {
                 return park_prompt(give_way.chunk_rows);
             }
             if (beside && r.ok()) progress_line("PP", end);
+            if (r.ok() && root) {   // also of a read stopped past it: the cells before it are in
+                runtime_.ckd_finish();   // the save before this one lands first, as in checkpoint_at
+                runtime_.keep_check(std::move(*root));
+            }
             if (!runtime_.halted()) {
                 at = end;
                 resumed_chunk = 0;
