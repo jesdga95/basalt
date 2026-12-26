@@ -176,6 +176,13 @@ bool down_sub8(const NativeExpertLayout& L) {
     else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
 }
 
+// a down kernel that takes `dep`: as a programmatic dependent, or plain
+template<typename... KArgs, typename... Args>
+void launch_down_kernel(void (*kernel)(KArgs...), dim3 grid, cudaStream_t s, bool dep, Args... args) {
+    if (dep) launch_dependent(kernel, grid, s, args..., true);
+    else kernel<<<grid, 256, 0, s>>>(args..., false);
+}
+
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
@@ -186,13 +193,11 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
         if constexpr (TD == 40) {
             if (L.n_ff == 512) {   // 32 calls a row
-                if (dep) launch_dependent(native_down_sub8_kernel<40, true, 32>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-                else native_down_sub8_kernel<40, false, 32><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                launch_down_kernel(native_down_sub8_kernel<40, 32>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 return;
             }
         }
-        if (dep) launch_dependent(native_down_sub8_kernel<TD, true>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        launch_down_kernel(native_down_sub8_kernel<TD>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
     else if constexpr (TD == 39) {
         if (!g_grouped_v1 && mxfp4_cpasync && mxfp4_down_cpasync_usable(L)) {
@@ -207,8 +212,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
             return;
         }
         if (!g_grouped_v1 && L.n_ff == 2048) {
-            if (dep) launch_dependent(native_down_multi_kernel<39, true, 128>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else native_down_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            launch_down_kernel(native_down_multi_kernel<39, 128>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             return;
         }
         if (mxfp4_down_staged_usable(L)) {
@@ -216,11 +220,9 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
             else native_down_staged_kernel<false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             return;
         }
-        if (dep) launch_dependent(native_down_multi_kernel<39, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else native_down_multi_kernel<39><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        launch_down_kernel(native_down_multi_kernel<39>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
-    else if (dep) launch_dependent(native_down_multi_kernel<TD, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else native_down_multi_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    else launch_down_kernel(native_down_multi_kernel<TD>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 
 }  // namespace

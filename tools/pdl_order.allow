@@ -3,6 +3,7 @@
 # LDG*.CONSTANT addresses may come from: p+N (the kernel parameter bytes at offset N: the pointer or a field used in
 # the index), sym (a __device__ table), ? (an address the trace cannot follow).  A root here was audited: the data
 # is constant, or written before the chain's first plain launch.  Never list a buffer the kernel before writes.
+# `plain`: the kernel takes its launch mode as an argument, and a path on which no wait follows is its plain launch.
 
 # weights (the first blocks / rows of w, its index from n_in and the segment's rows)
 basalt::kernels::mx_mmvq_kernel p+0                                                # W: read-only weight rows. The producer writes X (p+8), read after the wait.
@@ -47,8 +48,9 @@ basalt::kernels::dm_combine4_kernel p+0,p+24,p+32,p+40,p+56,p+64,p+104
 basalt::kernels::dm_peer_kernel ?,sym,p+72,p+88,p+104,p+108,p+120                   # n_embd (p+104) feeds a weight address in the mixer variants (#1709)
 
 # the expert chain's plan words (group pointers, starts, count; the layout's fields in the index): written by the gate/up kernel before its launch_dependents; read early on purpose to prefetch
-basalt::kernels::native_down_sub8_kernel p+0,p+16,p+56,p+80
-basalt::kernels::native_down_multi_kernel p+0,p+16,p+56,p+80,p+104,?
+basalt::kernels::native_down_sub8_kernel plain,p+0,p+16,p+56,p+80
+basalt::kernels::native_down_multi_kernel plain,p+0,p+16,p+56,p+80,p+104,?
+basalt::kernels::moe::rows_kernel plain
 basalt::kernels::native_down_mxfp4_cpasync_kernel p+0,p+16
 basalt::kernels::swiglu_q8_1_entries_pdl_kernel p+16,p+24
 
