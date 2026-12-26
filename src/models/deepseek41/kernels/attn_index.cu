@@ -305,7 +305,8 @@ void gemm_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out,
     if (n_tokens < 1 || in % kGemmK) throw std::invalid_argument("gemm_bf16: bad shape");
     if (out == kIdxHeads) {
         static_assert(kIdxHeads == 32);
-        index_weights_kernel<<<dim3(2, (n_tokens + 15) / 16), 32, 0, as_stream(stream)>>>(w, x, n_tokens, in, y);
+        // Flatten both column tiles into grid.x so a million rows cannot overflow grid.y.
+        index_weights_kernel<<<2 * (1 + (n_tokens - 1) / 16), 32, 0, as_stream(stream)>>>(w, x, n_tokens, in, y);
         check_launch("index_weights");
         return;
     }
