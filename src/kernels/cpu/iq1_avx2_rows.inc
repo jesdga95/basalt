@@ -146,6 +146,45 @@ BASALT_FORCEINLINE __m256i decode_iq1s_q1b(const uint8_t* qs, uint16_t h) {
 #endif
 }
 
+#if !BASALT_IQ1_BMI2
+// The 32 grid indices of a superblock at once: sub-block ib's 12 low bits of qh[ib] hold the three high bits of its four
+// indices, moved to bits 8..10 by one 16-bit multiply a lane (the fourth from the high byte, which a left shift can reach).
+struct Iq1sHighSel {
+    alignas(32) int8_t v[2][32];
+    constexpr Iq1sHighSel() : v{} {
+        for (int half = 0; half < 2; ++half)
+            for (int k = 0; k < 16; ++k) {
+                const int ib = half * 4 + k / 4;
+                const bool high = k % 4 == 3;
+                v[half][2 * k] = (int8_t) (high ? 2 * ib + 1 : 2 * ib);
+                v[half][2 * k + 1] = (int8_t) (high ? -1 : 2 * ib + 1);
+            }
+    }
+};
+static constexpr Iq1sHighSel kIq1sHighSel{};
+
+BASALT_FORCEINLINE void iq1s_indices(const uint8_t* qs, __m128i qh16, uint64_t* idx) {
+    const __m256i h = _mm256_broadcastsi128_si256(qh16);
+    const __m256i mul = _mm256_set1_epi64x(0x0080000400200100LL);
+    const __m256i mask = _mm256_set1_epi16(0x700);
+    for (int half = 0; half < 2; ++half) {
+        const __m256i sel = _mm256_shuffle_epi8(h, _mm256_load_si256((const __m256i*) kIq1sHighSel.v[half]));
+        const __m256i lo = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) (qs + 16 * half)));
+        _mm256_store_si256((__m256i*) (idx + 4 * half),
+                           _mm256_or_si256(lo, _mm256_and_si256(_mm256_mullo_epi16(sel, mul), mask)));
+    }
+}
+
+BASALT_FORCEINLINE __m256i iq1s_grid4(uint64_t idx) {
+    const uint32_t lo = (uint32_t) idx, hi = (uint32_t) (idx >> 32);
+    const __m128i a = _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64((const __m128i*) &iq1s_grid[lo & 0xffff])),
+                                                    (const double*) &iq1s_grid[lo >> 16]));
+    const __m128i b = _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64((const __m128i*) &iq1s_grid[hi & 0xffff])),
+                                                    (const double*) &iq1s_grid[hi >> 16]));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1);
+}
+#endif
+
 // ---- IQ1_S x Q8_K (ggml_vec_dot_iq1_s_q8_K)
 template<int NT>
 BASALT_NOINLINE void iq1s_rows_nt(const uint8_t* w, size_t row_bytes, int nb, int nsub, const void* const* act,
@@ -205,8 +244,17 @@ BASALT_NOINLINE void iq1s_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
 #endif
             {
                 unroll_range<0, NT>([&]<int T>() { sumi[T] = _mm256_setzero_si256(); });
+#if !BASALT_IQ1_BMI2
+                alignas(32) uint64_t idx[QK_K / 32];
+                iq1s_indices(qs, qh16, idx);
+                (void) qh;
+#endif
                 for (int ib = 0; ib < nsub; ++ib) {
+#if BASALT_IQ1_BMI2
                     const __m256i q1b = decode_iq1s_q1b(qs, qh[ib]);
+#else
+                    const __m256i q1b = iq1s_grid4(idx[ib]);
+#endif
                     const __m256i vls = iq1s_vls(ls_vec, ib);
                     qs += 4;
                     const int q8_off = ib * 32;

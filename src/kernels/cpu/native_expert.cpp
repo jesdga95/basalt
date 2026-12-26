@@ -126,6 +126,12 @@ void iq_any_exact_256_rows(int type, const uint8_t* w, size_t row_bytes, int n, 
     }
 }
 
+// The formats whose AVX2 row kernels take a single token too. IQ2 leaves it to the ggml dot on AVX-VNNI.
+bool iq_one_row_256(int type, bool avxvnni) {
+    return iq1_256_supported(type) ||
+           (!avxvnni && (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S));
+}
+
 // Bit-exact AVX2 multi-token gate/up for IQ1/IQ2/IQ3/IQ4_XS layers (including mixed pairs and clamped/softcapped/GELU).
 void gu_rows_iq_exact_256(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                           int r0, int r1) {
@@ -427,7 +433,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         }
         if (!avx512 && avx2 && f.tail == 0 && f.n_embd > 0 && f.n_embd % 256 == 0 &&
             iq_any_exact_256_supported(f.gu_type) && iq_any_exact_256_supported(f.up_type) &&
-            (nt >= 2 || (avxvnni && iq1_256_supported(f.gu_type) && iq1_256_supported(f.up_type)))) {
+            (nt >= 2 || (iq_one_row_256(f.gu_type, avxvnni) && iq_one_row_256(f.up_type, avxvnni)))) {
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
@@ -455,7 +461,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             return;
         }
     }
-    if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && f.n_embd > 0 && f.n_embd % 256 == 0 && iq256_supported(f.gu_type)) {
+    if (!avx512 && avx2 && f.tail == 0 && (nt >= 2 || iq_one_row_256(f.gu_type, avxvnni)) && f.n_embd > 0 && f.n_embd % 256 == 0 &&
+        iq256_supported(f.gu_type)) {
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -463,7 +470,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (!avx512 && avx2 && f.tail == 0 && (nt >= 2 || avxvnni) && iq1_256_supported(f.gu_type) && iq1_256_fits((int) f.n_embd)) {
+    if (!avx512 && avx2 && f.tail == 0 && iq1_256_supported(f.gu_type) && iq1_256_fits((int) f.n_embd)) {
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -568,7 +575,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     float sd = 1.f;
     if (f.d_type == GGML_TYPE_NVFP4) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
-    if (!avx512 && avx2 && !f.tail && (nt >= 2 || avxvnni) && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
+    if (!avx512 && avx2 && !f.tail && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
         iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
@@ -606,7 +613,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
+    if (!avx512 && cpu_avx2_ok() && !f.tail && (nt >= 2 || iq_one_row_256(f.d_type, avxvnni)) && iq256_supported(f.d_type) && n > 0 &&
+        n % 256 == 0) {
         iq_exact_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
