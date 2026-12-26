@@ -111,6 +111,8 @@ private:
     // a reply of blocks, outside a thinking block: where it is before (and after) the answer
     enum class Phase { answer, between, opened, done };   // in the answer; a block may open; after a header; answered
 
+    enum class Draft { none, text, open, closed };   // outside the thinking, plain thinking, in a drafted call, just after it
+
     // Mutable parse state of the request (small and cheap to copy for speculative lookahead, separate from mask buffer).
     struct State {
         GrammarState st;
@@ -125,6 +127,7 @@ private:
         std::string said;
         bool opens = false;
         bool header = false;       // in a message's header, which has to name its recipient (call_head) before it ends
+        Draft draft = Draft::none;
     };
     enum class Hold { pass, refused, started };
 
@@ -137,6 +140,7 @@ private:
     void forbid_held(size_t n_words, const uint32_t*& bits);
     // In a header that names nobody so far: it may not end here.
     bool unnamed(const State& s) const;
+    bool tag_after_draft(const State& s, const std::string& b) const;
     bool is_framing(int32_t token) const;
     int propose_from(State& cur, int max_add, int32_t* out) const;
     void build_first_mask();

@@ -200,11 +200,16 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+        if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
     const bool chunk = w.prompt_rows(rows);
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, touched(w, At::Out) ? w.go : nullptr,
                   chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
+    if (join_pending_) {
+        cudaStreamWaitEvent(stream_, join_ev_, 0);
+        join_pending_ = false;
+    }
     mx8(w, b.gdp.out, nullptr, rows, w.upd);
     adapt(w, {{At::Out, w.upd}}, E, w.go, rows, w.ad_z);
     adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
@@ -263,11 +268,14 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     float* att = w.att;
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
         uint32_t* k_panels = nullptr;
+        uint32_t* k_panels_hi = nullptr;
+        int64_t k_split = 0;
         float* q_panels = nullptr;
         const int64_t pos_end = std::min(kb, backed_);
         float* scores = w.scores;
         bool screen = false;
-        if (!use_q8 && prompt_ && row0 == 0 && segs_.empty() && &w == &prompt_->work()) {
+        const bool panel_ctx = !use_q8 && prompt_ && row0 == 0 && segs_.empty() && &w == &prompt_->work();
+        if (panel_ctx) {
             // Only QKV remains live in the projection after idx_prepare. Lay out attention just past
             // QKV, followed by a whole score panel for retries, then the packed keys and queries.
             const int64_t width = g_.gdp.conv_cols() + g_.gdp.out_cols();
@@ -301,8 +309,80 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const int pass = screen ? 32 : !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
         // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
         // launch of one pass's rows (few of them deep into a long prompt) leaves most of the card idle.
+        const bool kc_eligible = !screen && panel_ctx && prompt_->began() && nr_panel >= 32 && pos_end > g_.top_k &&
+                                 pos_end <= INT32_MAX && H == 4 && g_.idx_dim == kIdxDim && w.scores == w.upd;
+        const int kc_g = kc_eligible ? idx_kchunk_rows(w.pass, stream_) : 0;
+        const int64_t k_chunk = kc_g >= 32 ? (((w.score_cap / kc_g) / 1024) * 1024) : 0;
+        const int kc_n = k_chunk >= g_.top_k && (k_chunk % 128 == 0) ? (int) ((pos_end + k_chunk - 1) / k_chunk) : 0;
+        const int kc_grps = kc_n > kIdxTopkMergeFan ? (kc_n + kIdxTopkMergeFan - 1) / kIdxTopkMergeFan : 0;
+        const size_t kc_item = (size_t) g_.top_k * sizeof(uint64_t) + sizeof(int);
+        const size_t kc_list = (((size_t) kc_g * kc_n * kc_item) + 255) & ~(size_t) 255;
+        const size_t kc_gbytes = kc_grps ? ((((size_t) kc_g * kc_grps * kc_item) + 255) & ~(size_t) 255) : 0;
+        const size_t kc_score_b = (size_t) w.score_cap * sizeof(float);
+        const size_t kc_upd_b = (size_t) w.R * (size_t) g_.n_embd * sizeof(float);
+        const bool kc_fit = kc_eligible && kc_g >= 32 && pass < kc_g && kc_n >= 2 &&
+                            kc_upd_b >= kc_score_b + kc_list + kc_gbytes;
+        if (!k_panels && kc_fit) {
+            // Above ~699K keys, all k_panels plus q_panels exceed w.go (96 MiB). Keep q_panels and the first
+            // <= 5 k_chunks in w.go, and spill the upper k_panels slice into the dead tail of w.upd past scores +
+            // kc_scr so K-chunking stays active through 1M with zero extra VRAM.
+            const auto align256_b = [](size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; };
+            const size_t q_aligned = align256_b(idx_panel_query_bytes(nr_panel));
+            const size_t go_bytes =
+                (size_t) w.R * (size_t) std::max<int64_t>(g_.gdp.out_cols(), (int64_t) H * g_.idx_dim) * 4u;
+            const int64_t split = std::min<int64_t>(kc_n - 1, 5) * k_chunk;
+            const size_t lo_bytes = idx_panel_key_bytes((int) split);
+            const size_t hi_off = align256_b(kc_score_b + kc_list + kc_gbytes);
+            const size_t hi_bytes = idx_panel_key_bytes((int) (pos_end - split));
+            const uintptr_t go0 = reinterpret_cast<uintptr_t>(w.go), go1 = go0 + go_bytes;
+            const uintptr_t qf0 = reinterpret_cast<uintptr_t>(w.qf);
+            const uintptr_t qf1 = qf0 + (size_t) nrows * (size_t) H * (size_t) g_.idx_dim * 4u;
+            const bool disjoint = !(qf0 < go1 && qf1 > go0);
+            auto* q_p = reinterpret_cast<float*>(w.go);
+            auto* lo_p = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(w.go) + q_aligned);
+            auto* hi_p = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(w.upd) + hi_off);
+            if (disjoint && q_aligned + lo_bytes <= go_bytes && hi_off + hi_bytes <= kc_upd_b &&
+                (((uintptr_t) q_p | (uintptr_t) lo_p | (uintptr_t) hi_p | (uintptr_t) w.qf) & 15u) == 0u) {
+                idx_panels_split(sc, (int) split, (int) pos_end, w.qf, nr_panel, q_p, lo_p, hi_p, stream_);
+                q_panels = q_p;
+                k_panels = lo_p;
+                k_panels_hi = hi_p;
+                k_split = split;
+            }
+        }
+        const bool use_kchunk = k_panels && q_panels && kc_fit;
+        int start_row = row0;
+        if (use_kchunk) {
+            // Flip the loop over key chunks so one L2-resident 64 MiB score buffer serves kc_g aligned rows at a time,
+            // removing unaligned fallback launches, cutting k_panels re-reads, and halving merge waves.
+            const int kgroup = std::max(kc_g, (w.pass / kc_g) * kc_g);
+            void* const kc_scr = reinterpret_cast<uint8_t*>(w.scores) + kc_score_b;
+            for (int g0 = 0; g0 < nr_panel; g0 += kgroup) {
+                const int gn = std::min(kgroup, nr_panel - g0);
+                for (int r0 = g0; r0 < g0 + gn; r0 += kc_g) {
+                    const int n = std::min(kc_g, g0 + gn - r0);
+                    for (int kc = 0; kc < kc_n; ++kc) {
+                        const int k0 = (int) ((int64_t) kc * k_chunk);
+                        const int kcnt = (int) std::min<int64_t>(k_chunk, pos_end - k0);
+                        const bool use_hi = k_panels_hi && k0 >= k_split;
+                        idx_panel_scores_kchunk(q_panels + (size_t) r0 * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0,
+                                                n, g_.top_k, use_hi ? k_panels_hi : k_panels, k0, kcnt, w.scores,
+                                                k_chunk, stream_, use_hi ? (int) k_split : 0);
+                        idx_topk_kchunk(w.scores, k_chunk, pos + r0, n, g_.top_k, (int) k_chunk, kc, kc_n, kc_scr,
+                                        stream_);
+                    }
+                    idx_topk_kchunk_merge(pos + r0, n, g_.top_k, (int) k_chunk, kc_n,
+                                          w.sel + (size_t) (r0 - g0) * g_.top_k, kc_scr, stream_);
+                }
+                prompt_->stage_kv_wait(stream_);
+                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
+                                 att + (size_t) g0 * qd, stream_);
+            }
+            if (k_panels_hi) { k_panels = nullptr; q_panels = nullptr; }   // tail rows fall back safely to idx_scores
+            start_row = nr_panel;
+        }
         const int group = use_q8 ? pass : std::max(pass, w.pass / pass * pass);
-        for (int g0 = row0; g0 < row0 + nrows; g0 += group) {
+        for (int g0 = start_row; g0 < row0 + nrows; g0 += group) {
             const int gn = std::min(group, row0 + nrows - g0);
             for (int r0 = g0, n = 0; r0 < g0 + gn; r0 += n) {
                 n = std::min(pass, g0 + gn - r0);
@@ -379,14 +459,30 @@ void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool 
     moe_finish(w, mw, rows, ring, out);
 }
 
-void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
+// A prompt chunk's routed experts of layer scan_fork_: forked to side_ from the start of gdp_scan_prompt and joined
+// before gdp.out (keeping w.upd aliased).
+void Session::experts_beside(Work& w, int rows) {
+    cudaEventRecord(fork_ev_, stream_);
+    cudaStreamWaitEvent(side_, fork_ev_, 0);
+    join_pending_ = true;
+    prompt_->experts(scan_fork_, nullptr, w.ids, rows, w.ex_rows, side_, true);
+    cudaEventRecord(join_ev_, side_);
+    scan_fork_ = -1;
+}
+
+void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside) {
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
         adapt(w, {{At::LatDown, w.lat}}, g_.n_latent, x, rows, w.ad_zr);
-        prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+        if (beside) {   // quantize after adapt(At::LatDown) before gdp_input reuses w.proj (which holds w.lat)
+            prompt_->quantize_latent(w.lat, rows, stream_);
+            scan_fork_ = mw.layer;
+        } else {
+            prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+        }
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
         decode_own(w, mw, rows, ids);
@@ -502,6 +598,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
+    scan_fork_ = -1;
+    join_pending_ = false;
     void* xq = w.prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !w.prompt_rows(rows);
     struct Write {
@@ -513,15 +611,17 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         pend = {};
     };
     // Both dense and shared MLPs consume the read in its product's activation format.
-    const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down) {
+    const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down, auto&& mid) {
         if (xq) {
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
             window_mlp(w, up, down, rows, true);
         } else if (touched(w, At::Up) || touched(w, At::Down)) {
             step({b.ffn.read, b.ffn_norm, w.xf}, {}, 1);
+            mid();
             adapted_mlp(w, up, down, rows);
         } else {
             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
+            mid();
             prompt_->mlp(up, down, rows, w.upd, stream_);
         }
         adapt(w, {{At::DownAfter, w.upd}}, E, w.upd, rows, w.ad_z);
@@ -544,7 +644,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const BlockWeights& b = blocks[bi];
         if (m_.adapters()) layer_ = b.b.mixer;
         if (b.b.kind == Kind::Mlp) {
-            ffn(b, b.up, b.down);
+            ffn(b, b.up, b.down, [] {});
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             steer(bi);
             continue;
@@ -569,6 +669,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
             attn.out_mx = attn.out_bf16 + (size_t) rows * E;
         }
+        // Keep synchronous when At::Up/At::Down adapters run: with inp_alias_, w.xf == w.xr == w.latn,
+        // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
+        const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
+                                 !touched(w, At::Up) && !touched(w, At::Down);
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
             if (fork) {
@@ -591,6 +695,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
+            } else if (scan_beside) {
+                moe_start(w, b.moe, w.xr, rows, true, true);
             } else {
                 moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
             }
@@ -604,7 +710,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             steer(bi);
             continue;
         }
-        ffn(b, b.moe.sh_up, b.moe.sh_down);
+        // In the prompt path, moe_finish uses act_ (w.upd), which is dead after the ffn step consumes the mixer update.
+        ffn(b, b.moe.sh_up, b.moe.sh_down, [&] {
+            if (scan_beside) finish();
+        });
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
@@ -612,6 +721,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
         steer(bi);
+    }
+    if (join_pending_) {
+        cudaStreamWaitEvent(stream_, join_ev_, 0);
+        join_pending_ = false;
     }
     if (only_block >= 0) {
         if (pend.write) step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch

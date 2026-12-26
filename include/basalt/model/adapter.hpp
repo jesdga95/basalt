@@ -169,6 +169,13 @@ struct ImageGrid {
     int w = 0, h = 0;
 };
 
+struct ImageEncoding {
+    std::vector<float> rows;
+    int n_rows = 0;
+    ImageGrid grid{};
+    int encoder_ms = -1;  ///< For concurrent pictures, measure each one's preparation and encoding without its peer's wait.
+};
+
 /// One encoded picture or video block embedded inside a mixed text + image PrefillRequest.
 struct PrefillImageSpan {
     int64_t pos = 0;                      ///< absolute token position where this image's rows start
@@ -246,6 +253,9 @@ public:
     virtual bool prefill_mixed_images() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
     virtual int prefill_mixed_chunk_rows() const { return 0; }
+    /// True when prefill_chunk takes pictures wherever they lie among its tokens, also part of one: the server then cuts,
+    /// paces and resumes a read with pictures as it does a text's, and never calls prefill_embeddings.
+    virtual bool prefill_pictures_as_text() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between
@@ -596,6 +606,15 @@ public:
         (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
+    /// Two independent pictures from one request. Implementations may encode them concurrently, but must leave `first`
+    /// and `second` in request order. NotImplemented means neither picture was started and the caller may encode serially.
+    virtual Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
+                                     size_t second_bytes, ImageEncoding& first, ImageEncoding& second) {
+        (void) first_data; (void) first_bytes; (void) second_data; (void) second_bytes; (void) first; (void) second;
+        return {Status::NotImplemented, "this model has no paired image encoder"};
+    }
+    /// Whether shared serving should read the next image before completing this one, to offer both to encode_image_pair.
+    virtual bool pairs_images() const { return false; }
     /// For a model whose encoder reads the shared preprocessor's patches (basalt/vision/preprocess.hpp and video.hpp):
     /// one picture's [n][768] or one two-frame video group's [n][1536] patch rows, in merge order, of a w x h canvas,
     /// to n / 4 embedding rows.  What lets the server send it video.

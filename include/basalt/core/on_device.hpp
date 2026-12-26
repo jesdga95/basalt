@@ -9,12 +9,16 @@ namespace basalt::core {
 
 struct OnDevice {
     int previous = -1;
+    bool selected = false;
     explicit OnDevice(int device) {
+        if (device < 0) { selected = true; return; }
         int cur = 0;
-        if (device >= 0 && cudaGetDevice(&cur) == cudaSuccess && cur != device && cudaSetDevice(device) == cudaSuccess)
-            previous = cur;
+        if (cudaGetDevice(&cur) != cudaSuccess) return;
+        if (cur == device) { selected = true; return; }
+        if (cudaSetDevice(device) == cudaSuccess) { previous = cur; selected = true; }
     }
     ~OnDevice() { if (previous >= 0) cudaSetDevice(previous); }
+    bool ok() const { return selected; }
     OnDevice(const OnDevice&) = delete;
     OnDevice& operator=(const OnDevice&) = delete;
 };

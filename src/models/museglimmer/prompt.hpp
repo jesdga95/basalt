@@ -45,8 +45,13 @@ public:
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight. `l1` (>= 0): only layers 0 .. l1 - 1 (a split's main card).
     /// `adapter`: the adapter its rows run with (an index into the model's bank, -1: none).
+    /// `pics`: rows of the chunk that are a picture's, in place of their tokens' embeddings (as picture() takes them).
+    struct PictureRows {
+        int at, n;
+        const float* rows;
+    };
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
-               int l1 = -1, int adapter = -1);
+               int l1 = -1, int adapter = -1, std::span<const PictureRows> pics = {});
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
@@ -58,7 +63,7 @@ public:
     std::span<uint8_t> vision_scratch() const;
     void park();
     bool unpark(std::string& err);
-    /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
+    /// The stream a chunk read beside decode windows runs on (the lowest priority: decode windows take the card first).
     cudaStream_t beside_stream() const { return beside_; }
     /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap), through its
     /// block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter.

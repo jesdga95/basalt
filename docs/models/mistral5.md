@@ -99,7 +99,7 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   per layer and window. Absolute lookup counts can therefore differ with drafting. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
-  For sustained drafting on one discrete GPU with a single slot and automatic placement, spare VRAM can
+  For sustained drafting on one discrete GPU with automatic placement, spare VRAM can
   temporarily hold the drafter's remaining RAM experts, then those of up to four early routed layers.
   Each layer switches over after its copies finish. Prompt staging, KV pressure and sleep return the space.
   Fixed expert placement, file-backed experts and `--reproducible` disable these copies.
@@ -141,10 +141,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card
-  or in tensor mode, automatic expert copies can use the space for cells beyond the default context until the conversation
-  needs it. The engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the
-  full amount.
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card,
+  beside a peer, or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
+  the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
+  engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
+  Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
 - **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
   RAM mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
   `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
@@ -261,8 +262,9 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
   three identify a unique next numeric token. For a table with several changing fields, three completed
   rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
-  agree with the start of any unfinished row. The model verifies every token and keeps only the matching
-  prefix. Sampling and grammars keep the ordinary window.
+  agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
+  copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
+  grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

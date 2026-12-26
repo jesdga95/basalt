@@ -156,6 +156,13 @@ class Render(unittest.TestCase):
 
 
 class Parse(unittest.TestCase):
+    def test_gap_before_call_is_trimmed_only_when_a_call_follows(self):
+        block = CALLS + invoke("run", x="ok") + CALLS_END
+        calls = [("run", {"x": "ok"})]
+        self.all_splits("OK \n\n\n" + block, False, ("", "OK ", calls))
+        self.all_splits("plan \t\n\n\n" + block, True, ("plan", "", calls))
+        self.all_splits("plan \t\n</think>OK\n\n\n", True, ("plan \t\n", "OK\n\n\n", []))
+
     def all_splits(self, text, thinking, want):
         """The same result for one piece, every single cut, one character at a time and random cuts."""
         n = len(text)
