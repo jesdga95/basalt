@@ -153,6 +153,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
 // y [rows][m.rows], its rows `ld_y` apart, = m times the bf16 rows of `act` (window_gemm.hpp's). An 8-bit pack's matrix
 // (`ld_y` is m.rows): the rows widened to fp32 (exact), rounded to Q8_1 and multiplied on the MXFP8 decode kernel, W8A8.
 void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
+    if (m.native) return native_product(m, act, y, ld_y, rows, st);
     if (m_.pack().mx8) {
         bk::to_f32(static_cast<const uint16_t*>(act), x.mx_in, (int64_t) rows * m.K, st);
         bk::native_quantize_q8_1(x.mx_in, x.mx_q, (int) m.K, rows, st);
@@ -188,8 +189,9 @@ void Session::adapt(const Shared& x, int l, std::initializer_list<std::pair<At, 
 }
 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
-// head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
+// head over the last `head` rows into `logits` ([head][V], scaled and softcapped). NVFP4 products use the release's
 // weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
+// Native GGUF products also consume Q8_1 activations.
 void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_prefix) {
     Shared& x = *x_;
     const int E = g_.n_embd;
@@ -310,7 +312,12 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+        if (w.q.native) {
+            product(x, w.q, x.qg, QG, rows, x.act, st);
+            product(x, w.qgate, x.qg + qd, QG, rows, nullptr, st);
+            product(x, w.k, x.qg + 2 * qd, QG, rows, nullptr, st);
+            product(x, w.v, x.qg + 2 * qd + kd, QG, rows, nullptr, st);
+        } else if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         adapt(x, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
         Prep p;
@@ -374,8 +381,11 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
-        // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
-        if (m_.pack().mx8) {
+        // The native and NVFP4 paths feed BF16 SwiGLU rows to the down product.
+        if (w.gate.native) {
+            native_glu(w.gate, w.up, x.act, x.act_h, rows, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        } else if (m_.pack().mx8) {
             mx8_mlp(x, w, rows, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob &&
                    (touched(l, At::MlpGate) || touched(l, At::MlpUp) || touched(l, At::Down))) {

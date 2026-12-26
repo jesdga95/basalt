@@ -589,11 +589,8 @@ def checkpoint_model_type(d: Path) -> str | None:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--sections-from", metavar="PACK.basalt",
-                    help="with --checkpoint or --gguf: the drafter and vision projector come from this .basalt; everything "
-                         "else from the checkpoint or the GGUF")
-    ap.add_argument("--gguf", action="append", metavar="FILE",
-                    help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
+    ap.add_argument("--sections-from", metavar="PACK.basalt", help="supply the drafter and vision projector for --checkpoint or --gguf")
+    ap.add_argument("--gguf", action="append", metavar="FILE", help="GGUF shard 1 (auto-find siblings) or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: checkpoint directory (with --dfly --into: BF16 drafter config)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
@@ -682,11 +679,8 @@ def main():
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
-    ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
-                    "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
-                    "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
-                    "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
-                         "that section in place of PACK's")
+    ap.add_argument("--drafter", metavar="PATH", help="Muse Glimmer --gguf: Q4_K DFlash 2 GGUF. --checkpoint: qwen35 DFlash2DraftModel or "
+                    "gemma4 assistant directory. qwen4exp: --into adds a Q8_0 DFlash 2 section, --splice PACK --out replaces it.")
     ap.add_argument("--drafter-hc-mean", action="store_true", help="with --drafter and --into: it was trained on the mean of the hyper-connection streams")
     ap.add_argument("--vision-from", metavar="DIR", help="with a BF16 Muse Glimmer --checkpoint: the NVFP4 release whose "
                     "vision tower the 8-bit pack carries, byte for byte")
@@ -822,6 +816,9 @@ def main():
     if a.verify:
         if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
             ap.error("--verify takes --gguf and nothing else")
+        if source_architecture(Path(a.gguf[0])) == "muse-glimmer":
+            import museglimmer_gguf
+            return museglimmer_gguf.convert(a, ap)
         import verify_pack
         try:
             ok = verify_pack.verify(a.verify, a.gguf, a.workers, hf_dir=a.hf_dir)
@@ -960,6 +957,9 @@ def main():
         return
     if a.dfly or a.experts_q5k is not None:
         ap.error("--dfly requires a Hy4.1-flash BF16 GGUF or --nvfp4, --experts-q5k a Hy4.1-flash BF16 GGUF")
+    if src_arch == "muse-glimmer":
+        import museglimmer_gguf
+        return museglimmer_gguf.convert(a, ap)
     if src_arch in ("inkling2_loop", "inkling2"):
         if a.dry_run:
             ap.error("--dry-run is not supported for inkling2 GGUF conversions")

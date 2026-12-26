@@ -170,6 +170,7 @@ struct DraftOps {
             c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
         } else {
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
+            if (m.native) return native_product(m, a, y, m.rows, R, s);
             c.fmt = kernels::wgemm::Format::Nvfp4;
             c.K = m.K;
             c.m[0] = mat(m, y, m.rows);
@@ -178,6 +179,11 @@ struct DraftOps {
     }
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.q.native) {
+            native_product(L.q, a, q, L.q.rows, R, s);
+            native_product(L.k, nullptr, k, L.k.rows, R, s);
+            return native_product(L.v, nullptr, v, L.v.rows, R, s);
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -189,6 +195,7 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float*, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.gate.native) return native_glu(L.gate, L.up, a, hbuf, R, s);
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -201,6 +208,10 @@ struct DraftOps {
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.k.native) {
+            native_product(L.k, a, k, L.k.rows, n, s);
+            return native_product(L.v, nullptr, v, L.v.rows, n, s);
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;

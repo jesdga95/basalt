@@ -91,6 +91,35 @@ vision tensor of the release is in the pack. A pack with the drafter takes `--dr
 everything agrees. `tools/convert/test_checkpoint_museglimmer.py` converts and verifies a small synthetic release and shows
 that a flipped byte is refused.
 
+## Text-only IQ3 GGUF
+
+Run one text slot on a single GPU. Native GGUF packs do not support `--adapter`. The converter checks
+shapes and types per tensor. The supported Muse Glimmer 1.5 30B targets are
+
+- AtomicChat IQ3_S with IQ3_S embeddings, Q4_K values and a Q6_K output head.
+- [Unsloth UD-IQ3_M and UD-IQ3_XXS](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
+  with Q4_K embeddings and output head. The projections mix Q4_K, Q5_K, IQ3_S and IQ3_XXS.
+  UD-IQ3_XXS also uses IQ2_S in some feed-forward layers.
+
+A matching DFlash 2 Q4_K drafter is optional. Set `target` to the local GGUF path.
+
+```sh
+target=Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf
+python tools/convert/convert.py --gguf "$target" --drafter dflash-Q4_K.gguf --out muse.basalt
+python tools/convert/convert.py --gguf "$target" --drafter dflash-Q4_K.gguf --verify muse.basalt
+```
+
+Omit both occurrences of `--drafter` for a target-only pack. Verification repeats the layout changes, compares
+the tensor bytes, metadata and tokenizer with the source and checks all section hashes.
+
+The converter marks the pack with `museglimmer.gguf_native`. It preserves the quantized blocks.
+For the target Q and K projections it moves whole rows from adjacent rotary pairs to split halves.
+DFlash already uses split halves. Its feature projection becomes five matrices split at block boundaries.
+The target's constant Q and K factors are checked during conversion. The remaining F32 norms are
+already centered in GGUF and are loaded directly. The native prompt path processes up to 512 rows
+at a time with MMQ. Verification uses MMVQ with Q8_1 activations. For up to seven draft tokens
+plus the anchor use `--spec 8`. Omit the drafter and use `--spec 0` for plain decoding.
+
 ## STQ packs
 
 A dense STQ-Trellis (`PAIR1`) pack replaces any or all of the 52 layers' five dense projections (`attn_qgkv`,

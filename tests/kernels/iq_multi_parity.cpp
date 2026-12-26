@@ -25,7 +25,7 @@
 //
 // Random bytes are valid codes for every format here (all grid indices are in range); only the fp16 block scales
 // are set, small enough that the grouped path's SwiGLU output keeps a finite fp16 q8_1 scale.
-#include "basalt/artifact/dequant.hpp"
+#include "iq_multi_reference.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -155,15 +155,6 @@ std::vector<float> random_x(size_t n, std::mt19937& rng) {
     return x;
 }
 
-// The MXFP4 down rows' weights for the double reference: basalt::dequantize_mxfp4 (the host port of ggml's
-// dequantize_row_mxfp4 the CPU tier uses), one 17-byte block at a time
-std::vector<float> mxfp4_dequant_host(const uint8_t* w, int64_t rows, int64_t n) {
-    std::vector<float> v((size_t) rows * n);
-    for (int64_t b = 0; b < rows * (n / 32); ++b)
-        basalt::dequantize_mxfp4(w + (size_t) b * 17, v.data() + (size_t) b * 32);
-    return v;
-}
-
 // The GPU MXFP4 dequantizer against the host port at the E8M0 exponent edges: blocks whose scale byte takes each
 // of 0, 1, 2, 3, 127, 128, 253, 254, 255 (the denormal codes, the unit scale and the top of the range, where 255
 // decodes to the largest finite fp32, 2^127, in both), several blocks each with random 4-bit codes, compared bitwise.
@@ -184,7 +175,7 @@ void check_mxfp4_edge_scales(cudaStream_t s, std::mt19937& rng) {
     ck(cudaStreamSynchronize(s), "edge dequant");
     std::vector<float> got((size_t) n);
     ck(cudaMemcpy(got.data(), dwf, got.size() * 4, cudaMemcpyDeviceToHost), "edge got");
-    const auto want = mxfp4_dequant_host(w.data(), 1, n);
+    const auto want = iq_reference::mxfp4_dequant_host(w.data(), 1, n);
     size_t diff = 0;
     for (size_t i = 0; i < got.size(); ++i) diff += std::memcmp(&got[i], &want[i], 4) != 0;
     std::printf("MXFP4    E8M0 edge exponents 0,1,2,3,127,128,253,254,255: GPU dequantizer vs host port: %zu of %zu "
@@ -192,18 +183,6 @@ void check_mxfp4_edge_scales(cudaStream_t s, std::mt19937& rng) {
     if (diff != 0) ++g_fail;
     cudaFree(dw);
     cudaFree(dwf);
-}
-
-// q8_1 blocks (fp16 scale, fp16 sum, 32 int8) back to floats
-std::vector<double> dequant_q8_1(const std::vector<uint8_t>& q, size_t n) {
-    std::vector<double> v(n);
-    for (size_t b = 0; b < n / 32; ++b) {
-        uint16_t dh;
-        std::memcpy(&dh, &q[b * 36], 2);
-        const double d = k::f32_from_f16(dh);
-        for (int i = 0; i < 32; ++i) v[b * 32 + i] = d * (int8_t) q[b * 36 + 4 + i];
-    }
-    return v;
 }
 
 // ------------------------------------------------------------------------------------------------ (1) iq_mmvq
@@ -225,7 +204,7 @@ void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
     k::quantize_q8_1_rows(dx, max_cols, n_in, dxq, s);
     std::vector<uint8_t> xq(xq_bytes);
     ck(cudaMemcpy(xq.data(), dxq, xq_bytes, cudaMemcpyDeviceToHost), "xq");
-    const auto xd = dequant_q8_1(xq, (size_t) max_cols * n_in);
+    const auto xd = iq_reference::dequant_q8_1(xq, (size_t) max_cols * n_in);
     float* dy_old = dalloc<float>((size_t) max_cols * n_out);
     float* dy_new = dalloc<float>((size_t) max_cols * n_out);
     std::vector<float> y_old((size_t) max_cols * n_out), y_new(y_old.size());
@@ -463,7 +442,7 @@ void check_grouped_ref(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, st
     const size_t xq_bytes = (size_t) G.n_tok * (H / 32) * 36;
     std::vector<uint8_t> xq(xq_bytes);
     ck(cudaMemcpy(xq.data(), G.dxq, xq_bytes, cudaMemcpyDeviceToHost), "xq");
-    const auto xd = dequant_q8_1(xq, (size_t) G.n_tok * H);
+    const auto xd = iq_reference::dequant_q8_1(xq, (size_t) G.n_tok * H);
     float* df = dalloc<float>((size_t) FF * H);   // one role matrix dequantized at a time
     std::vector<float> wg((size_t) FF * H), wu((size_t) FF * H), wd;
     std::vector<float> hf((size_t) FF);
@@ -483,7 +462,7 @@ void check_grouped_ref(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, st
         if (dt == 39) {
             std::vector<uint8_t> dw((size_t) H * G.L.d_row);
             ck(cudaMemcpy(dw.data(), blob + G.L.down_off, dw.size(), cudaMemcpyDeviceToHost), "down");
-            wd = mxfp4_dequant_host(dw.data(), H, FF);
+            wd = iq_reference::mxfp4_dequant_host(dw.data(), H, FF);
             k::iq_dequant_f32(dt, blob + G.L.down_off, H * FF, df, s);
             std::vector<float> wgpu((size_t) FF * H);
             ck(cudaMemcpy(wgpu.data(), df, wgpu.size() * 4, cudaMemcpyDeviceToHost), "down gpu");
@@ -568,6 +547,63 @@ float time_ms(cudaStream_t s, int it, const auto& fn) {
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
     return ms / it;
+}
+
+// Compare every column against a one-column call, including the last partial tile and untouched row padding.
+void check_aligned_iq3(int t, int K, int N, cudaStream_t s, std::mt19937& rng, bool profile) {
+    if (!k::iq_mmvq_mma_available()) return;
+    const int ld = N + 11, cols = 16;
+    auto w = random_rows(t, N, K, rng);
+    auto x = random_x(cols * K, rng);
+    std::copy_n(x.begin(), K, x.begin() + 9 * K);
+    auto* dw = dalloc<uint8_t>(w.size());
+    auto* dx = dalloc<float>(x.size());
+    const size_t stride = K / 32 * 36;
+    auto* q = dalloc<uint8_t>(stride * cols);
+    auto* dy = dalloc<float>(cols * ld);
+    ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "aligned weights");
+    ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "aligned inputs");
+    k::quantize_q8_1_rows(dx, cols, K, q, s);
+    std::vector<float> ref(cols * N), got(cols * ld);
+    for (int c = 0; c < cols; ++c) k::iq_mmvq(t, dw, q + c * stride, dy + c * N, K, N, 1, s);
+    ck(cudaStreamSynchronize(s), "aligned reference");
+    ck(cudaMemcpy(ref.data(), dy, ref.size() * 4, cudaMemcpyDeviceToHost), "aligned reference");
+    int bad = 0;
+    for (int nc : {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16}) {
+        ck(cudaMemsetAsync(dy, 0, got.size() * 4, s), "aligned clear");
+        const bool ran = k::iq3_mmvq_aligned(t, dw, q, dy, K, N, nc, ld, s);
+        bad += ran != (nc > 1);
+        ck(cudaStreamSynchronize(s), "aligned sync");
+        ck(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost), "aligned result");
+        for (int c = 0; c < cols; ++c)
+            for (int r = 0; r < ld; ++r) {
+                const float expected = ran && c < nc && r < N ? ref[c * N + r] : 0.f;
+                bad += std::memcmp(&expected, &got[c * ld + r], 4) != 0 || !std::isfinite(expected);
+            }
+    }
+    // Sample rows across the matrix against independently dequantized CPU weights.
+    std::vector<uint8_t> q8(stride * cols);
+    ck(cudaMemcpy(q8.data(), q, q8.size(), cudaMemcpyDeviceToHost), "aligned q8");
+    if (!iq_reference::check_iq3(name_of(t), t, K, N, cols, ld, w, q8, got)) ++bad;
+    bad += k::iq3_mmvq_aligned(t, dw + 2, q, dy, K, N, 8, ld, s);
+    bad += k::iq3_mmvq_aligned(t, dw, q + 4, dy, K, N, 8, ld, s);
+    bad += k::iq3_mmvq_aligned(t, dw, q, dy, K, N - 1, 8, ld, s);
+    bad += k::iq3_mmvq_aligned(t, dw, q, dy, K, N, 8, N - 1, s);
+    bad += k::iq3_mmvq_aligned(t, dw, q, dy, K - 256, N, 8, ld, s);
+    bad += k::iq3_mmvq_aligned(22, dw, q, dy, K, N, 8, ld, s);
+    std::printf("%s aligned %d x %d, strided vs single: %d discrepancies\n", name_of(t), N, K, bad);
+    if (bad) ++g_fail;
+    if (profile) {
+        for (int nc : {8, 16}) {
+            float base = 1e3f * time_ms(s, 100, [&] {
+                for (int c = 0; c < nc; c += 8) k::iq_mmvq(t, dw, q + c * stride, dy + c * N, K, N, 8, s);
+            });
+            float us = 1e3f * time_ms(s, 100, [&] { k::iq3_mmvq_aligned(t, dw, q, dy, K, N, nc, N, s); });
+            std::printf("%s %d x %d, %d columns: %.2f / %.2f us, %.1f GB/s (unique weights)\n",
+                        name_of(t), N, K, nc, base, us, w.size() / (1e3 * us));
+        }
+    }
+    cudaFree(dw); cudaFree(dx); cudaFree(q); cudaFree(dy);
 }
 
 void bench(cudaStream_t s, std::mt19937& rng) {
@@ -946,6 +982,12 @@ int main(int argc, char** argv) {
     auto staged_rng = rng;
     check_grouped(16, 39, 5120, 2304, s, staged_rng);   // IQ2_XXS gate/up with 160 Q8_1 blocks per row
     check_grouped(39, 39, 768, 4096, s, staged_rng);   // staged MXFP4 rows, including the aligned last eight bytes
+    for (int t : {18, 21}) {
+        check_aligned_iq3(t, 6656, 19968, s, rng, do_bench);
+        check_aligned_iq3(t, 6656, 32, s, rng, do_bench);
+    }
+    check_aligned_iq3(21, 19968, 6656, s, rng, do_bench);
+    check_aligned_iq3(21, 4096, 6656, s, rng, do_bench);
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);
