@@ -114,6 +114,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `thinking-max-codeblocks` | entry or engine | integer | `0` | End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`). |
 | `answer-room` | entry or engine | `auto` or integer | `auto` | Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking). |
 | `config` | command line | path | none | The config file. Command line only. |
+| `config-reload` | server | switch | off | Watch the `config` file and apply changes without restarting the server: live serving settings apply at once, engine settings apply when each model is idle, and server-level or model-list changes are reported as needing a restart. Off by default. |
 | `totals-file` | server | path, `none` or `off` | `<config>.totals.json` next to the config; with several models `<config>.totals.<model>.json` (the model's name lowercased, letters, digits and dots) | File that keeps the request and token counts across restarts. `none` or `off`: not kept. With no config file and no `totals-file`, the counts are not kept either. |
 | `totals-reset` | server | switch | off | Start the totals fresh: the current file moves to `.prev.json`. |
 | `cost-in`, `cost-out` | server | USD per million tokens, at least 0 | `0` | Price of a million input and output tokens, for the dollar figure in the totals. |

@@ -84,6 +84,9 @@ class ServiceLoad:
                 self.on_loaded()
             # A cold load can outlast the idle timeout. Refresh it before releasing the fifo.
             self.last_request_at = time.time()
+            on_reload_ok = getattr(self, "_on_reload_ok", None)
+            if on_reload_ok is not None:
+                on_reload_ok()
         except (EngineDied, EngineStuck, GpuBusy) as e:
             if self.booting:                            # the requests queued behind it get this, not a second try
                 self.boot_error = e if isinstance(e, EngineStartError) else EngineStartError(str(e))
@@ -126,7 +129,16 @@ class ServiceLoad:
                               " - it stays unloaded until that is free")
         if self._vision_down():                         # first: a GPU encoder takes its VRAM before the engine sizes its cache
             print("[server] restarting the vision encoder", flush=True)
-            self.vision.restart()
+            vis = getattr(self, "vision", None)
+            if vis is not None:
+                try:
+                    vis.restart()
+                except (EngineDied, EngineStartError, EngineStuck, RuntimeError, OSError) as e:
+                    rollback = getattr(self, "_reload_rollback", None)
+                    if rollback is not None and rollback(e):
+                        self._ensure_loaded()
+                        return
+                    raise
         if self.stopping.is_set():                      # shutdown began while the hook or the VRAM wait ran
             raise EngineDied("the server is stopping")
         again = bool(getattr(self.engine, "known_ctx", 0))   # a first load says nothing: the load bars do
@@ -143,12 +155,24 @@ class ServiceLoad:
             print(f"[server] warning: {note}, restarting it{', log ' + log if log else ''}", flush=True)
         try:
             tries = 1 if self.booting else self.start_tries   # the start-up load tries once
+            if getattr(self, "_reload_rollback", None) is not None and hasattr(getattr(self, "engine", None), "RESTART_RETRY_S"):
+                tries = 1
             self.engine.restart(tries=tries) if tries else self.engine.restart()
         except EngineStartError as e:                   # a line, not a traceback; the router does not print it again
+            rollback = getattr(self, "_reload_rollback", None)
+            if rollback is not None and rollback(e):
+                self._ensure_loaded()
+                return
             print(f"[server] error: {self.model} did not load: {e}", flush=True)
             if e.log:
                 print(f"[server] engine log: {e.log}", flush=True)
             e.shown = True
+            raise
+        except (EngineDied, EngineStuck, RuntimeError, OSError) as e:
+            rollback = getattr(self, "_reload_rollback", None)
+            if rollback is not None and rollback(e):
+                self._ensure_loaded()
+                return
             raise
         if again:
             print("[server] engine running again", flush=True)
@@ -517,20 +541,34 @@ class ServiceLoad:
 
     def start_idle_sleep(self, announce: bool = True, name: str | None = None):
         """Put the model to sleep after idle_sleep_s; `announce` prints the line, naming `name` when given."""
-        if not self.idle_sleep_s or not hasattr(self.engine, "sleep"):
+        self._idle_sleep_cfg = (announce, name)
+        eng = getattr(self, "engine", None)
+        if not self.idle_sleep_s or not hasattr(eng, "sleep") or getattr(self, "_idle_sleep_started", False):
             return
-        if not self.engine.can_sleep():
+        if not eng.can_sleep():
             print("[server] warning: idle sleep is not available here (the driver cannot suspend a process); "
                   "use idle_unload", flush=True)
             return
+        self._idle_sleep_started = True
         if announce:
             print(f"[server] {name or 'model'} sleeps after {self.idle_sleep_s:g} s idle", flush=True)
+        stopping = getattr(self, "stopping", None)
 
         def loop():
-            while True:
-                time.sleep(max(1.0, min(30.0, self.idle_sleep_s / 4)))
+            while stopping is None or not stopping.is_set():
+                secs = self.idle_sleep_s
+                wait_s = max(1.0, min(30.0, secs / 4)) if secs > 0 else 1.0
+                if stopping is not None:
+                    stopping.wait(wait_s)
+                    if stopping.is_set():
+                        return
+                else:
+                    time.sleep(wait_s)
+                secs = self.idle_sleep_s
+                if secs <= 0:
+                    continue
                 try:
-                    self.sleep(idle_for=self.idle_sleep_s)
+                    self.sleep(idle_for=secs)
                 except EngineDied as e:                 # the next request starts it again
                     print(f"[server] warning: idle sleep failed ({e})", flush=True)
         threading.Thread(target=loop, daemon=True).start()
@@ -568,18 +606,41 @@ class ServiceLoad:
 
     def start_idle_unload(self, unloader=None):
         """Unload the model after idle_unload_s; `unloader(idle_for=...)` defaults to `self.unload`."""
-        if not self.idle_unload_s or not hasattr(self.engine, "unload"):
+        self._idle_unload_fn = unloader or self.unload
+        eng = getattr(self, "engine", None)
+        if not self.idle_unload_s or not hasattr(eng, "unload") or getattr(self, "_idle_unload_started", False):
             return
+        self._idle_unload_started = True
         print(f"[server] model unloads after {self.idle_unload_s} s idle", flush=True)
-        unload = unloader or self.unload
+        stopping = getattr(self, "stopping", None)
 
         def loop():
-            while not self.stopping.is_set():
-                time.sleep(max(1.0, min(30.0, self.idle_unload_s / 4)))
-                if self.stopping.is_set():
-                    return
+            while stopping is None or not stopping.is_set():
+                secs = self.idle_unload_s
+                wait_s = max(1.0, min(30.0, secs / 4)) if secs > 0 else 1.0
+                if stopping is not None:
+                    stopping.wait(wait_s)
+                    if stopping.is_set():
+                        return
+                else:
+                    time.sleep(wait_s)
+                secs = self.idle_unload_s
+                if secs <= 0:
+                    continue
                 try:
-                    unload(idle_for=self.idle_unload_s)
+                    self._idle_unload_fn(idle_for=secs)
                 except EngineStuck as e:                # retried next turn
                     print(f"[server] warning: idle unload failed ({e})", flush=True)
         threading.Thread(target=loop, daemon=True).start()
+
+    def update_idle_timers(self, *, unload_s=None, sleep_s=None) -> None:
+        """Apply live changes to idle_unload_s / idle_sleep_s, starting a timer thread when enabled from 0."""
+        if unload_s is not None:
+            self.idle_unload_s = unload_s or 0
+            if self.idle_unload_s > 0:
+                self.start_idle_unload(unloader=getattr(self, "_idle_unload_fn", None))
+        if sleep_s is not None:
+            self.idle_sleep_s = sleep_s or 0
+            if self.idle_sleep_s > 0:
+                announce, name = getattr(self, "_idle_sleep_cfg", (True, None))
+                self.start_idle_sleep(announce=announce, name=name)

@@ -28,6 +28,9 @@ class UIState:
                    None if not router.swap else (id(router.swap["svc"]), router.swap["phase"])]
         if router.registry is not None:                  # the start-up checks' progress is part of the picture
             key.append(tuple(slot.state for slot in router.registry.slots) + (router.registry.done,))
+        reloader = getattr(getattr(router, "shared", None), "config_reloader", None)
+        if reloader is not None:
+            key.append(reloader.status_key())
         for svc in list(router.services):
             with svc.status_lock:
                 states = [svc.status] + [st for st, _ in svc.live_reqs.values()]

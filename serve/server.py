@@ -737,8 +737,17 @@ def main() -> int:
         """Check each model with the engine and put its Service on the router, in the config's order. A model that fails
         is named and left out; the others serve."""
         refused = (lambda path, group: flag_refused(engine_bin, path, group)) if engine_bin else None
+        initial_text = None
+        initial_bytes = None
+        if a.config:
+            try:
+                initial_bytes = Path(a.config).read_bytes()
+                initial_text = initial_bytes.decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError) as e:
+                why = e.strerror or str(e) if isinstance(e, OSError) else f"not valid UTF-8: {e.reason}"
+                return give_up(f"--config: cannot read: {why}")
         try:
-            checked = model_settings(ap, sys.argv[1:], refused)
+            checked = model_settings(ap, sys.argv[1:], refused, text=initial_text)
         except ValueError as e:
             return give_up(f"--config: {e}")
         try:
@@ -765,6 +774,7 @@ def main() -> int:
         from serve.totals import totals_path_of, totals_path_for_model, totals_reset_file
         pricing_cli = getattr(a, "pricing_cli", set())
         totals_owner: dict[str, str] = {}
+        replica_cfgs_by_name: dict[str, list[dict]] = {}
         for i in ok:
             if stopped.is_set():
                 return
@@ -774,6 +784,7 @@ def main() -> int:
                 configs = replica_configs(cfgs[i])
                 replicas = [build_model(m, cfg, logs, multi or len(configs) > 1, known) for cfg in configs]
                 s = replicas[0]
+                replica_cfgs_by_name[s.model] = configs
                 pool = replicas if len(replicas) > 1 else []
                 check_models([*router.services, s], {**router.pools, s: replicas})
                 try:
@@ -829,6 +840,20 @@ def main() -> int:
         if router.cache is not None:
             router.start_guard()
         registry.finish()
+        if a.config_reload:
+            if not a.config:
+                print(tagged("warning", "--config-reload has no effect without --config"), flush=True)
+            elif initial_text is not None:
+                from serve.config_reload import ConfigReloader
+                reloader = ConfigReloader(
+                    a.config, sys.argv[1:], router, engine_bin=engine_bin, known=known,
+                    initial_text=initial_text, initial_bytes=initial_bytes, initial_checked=checked,
+                    initial_cfgs=cfgs, initial_replica_cfgs=replica_cfgs_by_name, shared=shared,
+                )
+                shared.config_reloader = reloader
+                if shared.config_text is not None:
+                    shared.config_text.reloader = reloader
+                reloader.start()
         first = registry.slots[0].svc
         if a.mock_engine:
             for s in services:
@@ -893,7 +918,7 @@ def main() -> int:
         if not rc:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
         services = list(router.services)
-        closers = [router.stop, httpd.shutdown]
+        closers = [shared.config_reloader.stop if shared.config_reloader else None, router.stop, httpd.shutdown]
         for s in router.engines:
             closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]
         for close in filter(None, closers):
