@@ -204,6 +204,7 @@ void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y
 void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, const int* list, const int* count, int cap,
                             int ncols, float* y, void* stream);
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+void native_f16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 /// Most columns of the MXFP8 GEMV with a fused epilogue below (its blocks hold all columns of 32 output rows).
 inline constexpr int kMxEpiMaxCols = 16;
 /// native_mxfp8_mmvq, then the clamped ReLU^2 of every output (cap * tanh(y / cap) above 0, squared; 0 at or below 0)

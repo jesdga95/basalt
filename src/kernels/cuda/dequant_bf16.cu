@@ -152,6 +152,9 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             else q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
             put(out, l, d * (float) sc[is + 2 * qu] * (float) (q - 32));
         }
+    } else if constexpr (TYPE == 1) {                              // F16: 32 raw IEEE-754 half values
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 64;
+        for (int j = 0; j < 32; ++j) put(out, j, h2f(b + 2 * j));
     } else if constexpr (TYPE == 23) {                             // IQ4_XS: d scales_h scales_l[4] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 136;
         const int ib = gi_in_row % 8;
@@ -191,6 +194,7 @@ __global__ void dequant_kernel(const uint8_t* __restrict__ blocks, int64_t row_b
 
 bool geometry(int type, int& block_elems, int& block_bytes) {
     switch (type) {
+    case 1: block_elems = 32; block_bytes = 64; return true;    // F16: raw 16-bit values, no scale
     case 2: block_elems = 32; block_bytes = 18; return true;
     case 6: block_elems = 32; block_bytes = 22; return true;
     case 7: block_elems = 32; block_bytes = 24; return true;
@@ -224,6 +228,7 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     else dequant_kernel<TY, T, false><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out); \
     break
     switch (type) {
+    case 1: DEQUANT_CASE(1);
     case 2: DEQUANT_CASE(2);
     case 6: DEQUANT_CASE(6);
     case 7: DEQUANT_CASE(7);

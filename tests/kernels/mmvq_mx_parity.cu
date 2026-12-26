@@ -1,7 +1,8 @@
-// tests/kernels/mmvq_mx_parity.cu - the tensor-core products of MXFP8 (type 46) and BF16 (type 30) matrices, against
-// exact references on the host (synthetic, at DeepSeek-V4.1's projection and head shapes; GPU, no model):
+// tests/kernels/mmvq_mx_parity.cu - the tensor-core products of MXFP8 (type 46), BF16 (type 30), and F16 (type 1)
+// matrices, against exact references on the host (synthetic, at DeepSeek-V4.1's and Qwen4's projection shapes; GPU,
+// no model):
 //
-//   native_mmvq 46 / 30   every output against the double-precision sum of the exact weight values times the exact Q8_1
+//   native_mmvq 46/30/1   every output against the double-precision sum of the exact weight values times the exact Q8_1
 //                         values the GPU quantized (tolerance: fp32 accumulation, 2^-20 of the sum of magnitudes); every
 //                         column of a T-column call bitwise equal to its single-column call, T from 1 to 40
 //   prefill::mmq 46       MMQ's MXFP8 product (prefill/moe_mxfp8.hpp's GEMM) against the double-precision sum over the
@@ -109,6 +110,15 @@ Matrix make_matrix(int type, int rows, int cols, uint32_t seed) {
                     m.v[(size_t) r * cols + 128 * b + k] = e4m3(c) * ue8m0(blk[k / 32]);
                 }
             }
+    } else if (type == 1) {
+        std::normal_distribution<float> nd(0.0f, 0.02f);
+        m.bytes.resize((size_t) rows * cols * 2);
+        for (size_t i = 0; i < (size_t) rows * cols; ++i) {
+            const __half h = __float2half_rn(nd(rng));
+            const uint16_t b = __half_as_ushort(h);
+            std::memcpy(m.bytes.data() + 2 * i, &b, 2);
+            m.v[i] = (double) __half2float(h);
+        }
     } else {
         std::normal_distribution<float> nd(0.0f, 0.02f);
         m.bytes.resize((size_t) rows * cols * 2);
@@ -193,7 +203,7 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
             const double d = half_lo(blk);
             for (int k = 0; k < 32; ++k) xv[(size_t) c * n_in + 32 * b + k] = d * (int8_t) blk[4 + k];
         }
-    const char* tn = m.type == 46 ? "MXFP8" : "BF16";
+    const char* tn = m.type == 46 ? "MXFP8" : m.type == 1 ? "F16" : "BF16";
     // single columns: the references
     std::vector<std::vector<float>> single(max_cols);
     double worst = 0.0, worst_abs = 0.0;
@@ -256,7 +266,7 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
     if (m.type == 46) {
 #include "mmvq_mx_parity_packed.inc"
     }
-    if (m.type == 30) {
+    if (m.type == 30 || m.type == 1) {
         // 8-byte-aligned (non-16-byte-aligned) pointer fallback must match 16-byte-aligned path bit for bit
         uint8_t* d_w8 = nullptr;
         ck(cudaMalloc(&d_w8, m.bytes.size() + 8), "malloc w8");
@@ -270,8 +280,8 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
                 align_same = std::memcmp(y.data() + (size_t) c * n_out, single[c].data(), 4 * n_out) == 0;
         }
         cudaFree(d_w8);
-        std::snprintf(what, sizeof what, "BF16 [%d x %d]: 8-byte-aligned weights bitwise equal to 16-byte-aligned", n_out,
-                      n_in);
+        std::snprintf(what, sizeof what, "%s [%d x %d]: 8-byte-aligned weights bitwise equal to 16-byte-aligned", tn,
+                      n_out, n_in);
         check(align_same, what);
     }
     if (bench) {
@@ -922,7 +932,7 @@ int main(int argc, char** argv) {
         std::printf("mmvq_mx_parity: no GPU\n");
         return 77;
     }
-    std::printf("native_mmvq MXFP8 / BF16 (tensor cores, Q8_1 activations)\n");
+    std::printf("native_mmvq MXFP8 / BF16 / F16 (tensor cores, Q8_1 activations)\n");
     capture_case();
     // DeepSeek-V4.1's projections: q_a [1280 x 5120], kv [512 x 5120], sh_down [5120 x 2304], q_b [32768 x 1280],
     // o_b [5120 x 8192], and multi-wave long-K [6144 x 5120] covering 8/16/32-warp and 8/16-row dispatches.
@@ -953,6 +963,11 @@ int main(int argc, char** argv) {
     native_case(make_matrix(30, 1024, 5120, 4), 33, bench);
     native_case(make_matrix(30, 128, 160, 9), 17, false);        // short-K BF16 (nb < 128)
     native_case(make_matrix(30, 256, 4192, 10), 17, false);      // 32-warp BF16 with non-multiple-of-32 block tail
+    native_case(make_matrix(1, 1024, 5120, 24), 33, bench);      // 32-warp F16 (nb >= 128)
+    native_case(make_matrix(1, 128, 160, 25), 17, false);        // short-K F16 (nb < 128)
+    native_case(make_matrix(1, 256, 4192, 26), 17, false);       // 32-warp F16 with non-multiple-of-32 block tail
+    native_case(make_matrix(1, 8192, 2048, 27), 17, bench);      // Qwen4 GDN qkv / QSA q shape
+    native_case(make_matrix(1, 2048, 4096, 28), 17, bench);      // Qwen4 GDN out / QSA output shape
     pair_case(2304, 5120, 40, bench);                             // shared-expert gate + up (16-warp CT<=2, 8-warp CT=4)
     pair_case(512, 256, 33, false);                               // 8-warp pair path across CT=1,2,4
     grouped_case(3, 64, 256, 40, false);

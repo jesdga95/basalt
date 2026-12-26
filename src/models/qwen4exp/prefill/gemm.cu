@@ -668,6 +668,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         q8_multi(X, T, K, &o, 1, beta != 0.0f ? prefill::q8::Epilogue::Add : prefill::q8::Epilogue::Store);
         return;
     }
+    if (ggml_type == 1) {   // F16 rows: already in the FP16 tensor-core GEMM format
+        f16(X, static_cast<const uint16_t*>(W_blocks), Y, T, N, K, ldy, beta);
+        return;
+    }
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.
         const int64_t rows = scratch_elems_ / K;
@@ -800,11 +804,12 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
     }
     for (int64_t r0 = 0; r0 < N; r0 += rows) {
         const int64_t n = std::min<int64_t>(rows, N - r0);
-        basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+        const uint16_t* w_f16 = ggml_type == 1 ? static_cast<const uint16_t*>(W_blocks) + r0 * K : scratch_;
+        if (ggml_type != 1) basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
         const int64_t tb = nat_elems_ / n;
         for (int64_t t0 = 0; t0 < T; t0 += tb) {
             const int64_t m = std::min<int64_t>(tb, T - t0);
-            f16(X + t0 * K, scratch_, nat_, m, n, K, n);
+            f16(X + t0 * K, w_f16, nat_, m, n, K, n);
             uint16_t* dst = Y + t0 * ldy + r0;
             // A slice may start inside a row. All its rows must keep the vector alignment.
             if (n % 4 == 0 && ldy % 4 == 0 && ((uintptr_t) nat_ & 15) == 0 && ((uintptr_t) dst & 7) == 0)
