@@ -369,7 +369,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                     idx_topk_kchunk_merge(pos + r0, n, g_.top_k, (int) k_chunk, kc_n,
                                           w.sel + (size_t) (r0 - g0) * g_.top_k, kc_scr, stream_);
                 }
-                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, sc,
+                prompt_->stage_kv_wait(stream_);
+                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
                                  att + (size_t) g0 * qd, stream_);
             }
             if (k_panels_hi) { k_panels = nullptr; q_panels = nullptr; }   // tail rows fall back safely to idx_scores
