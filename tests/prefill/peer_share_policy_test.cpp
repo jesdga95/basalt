@@ -38,7 +38,8 @@ int main() {
     d.n_ff = 12288;
     d.max_tokens = 16384;
     d.max_rows = 16384 * 8;
-    d.n_expert = 384;
+    // est_grp_rows = n_tokens * 8 * 6 / 192 = n_tokens / 4: 16384->4096, 8192->2048, 2048->512 (<=1024).
+    d.n_expert = 192;
     d.launch_experts = 6;
     d.launch_rows = 4096;
     d.reduce_primary = true;
