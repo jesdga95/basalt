@@ -57,6 +57,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/models/qwen4exp/kernels/dec_moe.cu
     src/models/qwen4exp/kernels/dec_moe_peer.cu
     src/models/qwen4exp/kernels/dec_moe_peer_full.cu
+    tests/models/qwen4exp/kernels/dec_moe_peer_math.cu
     src/prefill/moe_mmq.cu
     src/prefill/mmq/mmq_host.cu
     src/prefill/mmq/mmq_fixup.cu

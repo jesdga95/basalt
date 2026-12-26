@@ -57,7 +57,6 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     float* gate = (float*) scratch;
     float* up = (float*) ((uint8_t*) scratch + fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
-    const int gy = g_dec_gy > 0 ? std::min(cap, g_dec_gy) : cap;
     const int ir = (L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14) ? GU_ROWS : GU2_ROWS;   // rows an item: dm_glue_gu1_kernel's, dm_glue_gu_kernel's
     const int items = (int) ((2 * L.n_ff + ir - 1) / ir) * cap;
     auto go = [&](auto kernel, int resident) {
@@ -88,19 +87,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     }
     check("dec_moe_glue/gu");
     const DmPlan* P = a.plan;
-    const long long nh = (long long) cap * L.n_ff;
-    launch_dependent(swiglu_q8_1_entries_pdl_kernel, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
-                     (const float*) up, (const int32_t*) P->start, (const int32_t*) P->counts, (int) L.n_ff, hq);
-    check("dec_moe_glue/swiglu");
-    const int d_rows = kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8);
-    const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
-    switch (L.d_type) {
-#define DM_DOWN(T) case T: launch_down<T>(gd, s, P->ptr, P->start, P->counts, P->dst, hq, L, out, true); break;
-        DM_D_FMTS(DM_DOWN)
-#undef DM_DOWN
-        default: basalt::log::error("basalt", "dec_moe_glue: down %d", L.d_type); std::exit(1);
-    }
-    check("dec_moe_glue/down");
+    native_expert_act_down(L, P->ptr, P->start, P->counts, P->dst, cap, gate, up, hq, out, stream);
 }
 
 void dec_moe_wait(const DmPlan* plan, const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m,
@@ -374,6 +361,7 @@ bool dec_moe_table_put(const DmTablePut& a, void* stream) {
 }
 
 bool dec_moe_table_load(void* stream) {
+    native_expert_load();   // the glued route's SwiGLU and down launches
     DmTablePut a;
     unsigned int* p = nullptr;
     int n = 0;
@@ -401,21 +389,6 @@ bool dec_moe_zero_words(unsigned int* p, int n, void* stream) {
         return false;
     }
     return true;
-}
-
-void dec_moe_peer_math_test(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* start,
-                            int n_groups, const int32_t* tok, const int32_t* dst, const void* xq, void* scratch,
-                            float* out, void* stream, bool gu2) {
-    float* gate = (float*) scratch;
-    float* up = gate + (size_t) kDmCap * L.n_ff;
-    unsigned int* sync = (unsigned int*) (up + (size_t) kDmCap * L.n_ff);   // zeroed by the caller, left zeroed
-    int dev = 0, sms = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    dm_test_kernel<<<(unsigned) sms, kDmThreads, 0, (cudaStream_t) stream>>>(L, grp_ptr, start, n_groups, tok, dst,
-                                                                              (const block_q8_1*) xq, gate, up, out, sync,
-                                                                              gu2);
-    check("dec_moe_peer_math_test");
 }
 
 }  // namespace basalt::kernels

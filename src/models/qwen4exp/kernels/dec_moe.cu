@@ -3,5 +3,5 @@
 // through dec_moe_peer.hpp).
 #include "dec_moe_prelude.cuh"
 #include "dec_moe_peer.hpp"
-#include "dec_moe_kernels.cuh"   // route, stage, wait and the tests
+#include "dec_moe_kernels.cuh"   // route, stage and wait
 #include "dec_moe_host.cuh"   // the launchers

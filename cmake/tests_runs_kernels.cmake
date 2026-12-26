@@ -514,7 +514,7 @@ set_tests_properties(native_grouped_parity_glue PROPERTIES TIMEOUT 300)
 # kernel vs grouped, the CPU tier vs its row kernels, all against a double reference
 add_executable(mixed_gu_parity tests/models/qwen4exp/kernels/mixed_gu_parity.cpp)
 target_include_directories(mixed_gu_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(mixed_gu_parity PRIVATE model_qwen4exp_kernels kernels_cpu ${_gpu_runtime_target})
+target_link_libraries(mixed_gu_parity PRIVATE dec_moe_peer_math kernels_cpu ${_gpu_runtime_target})
 basalt_gpu_test(NAME mixed_gu_parity COMMAND mixed_gu_parity)
 set_tests_properties(mixed_gu_parity PROPERTIES TIMEOUT 300)
 add_executable(shared_expert_parity tests/models/qwen4exp/kernels/shared_expert_parity.cpp)

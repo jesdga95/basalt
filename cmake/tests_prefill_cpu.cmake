@@ -229,6 +229,10 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME exl3_mul1_bp_parity COMMAND exl3_mul1_bp_parity)
   set_tests_properties(exl3_mul1_bp_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   if(BASALT_MODEL_QWEN4EXP)
+  # the peer window kernel's work items as a kernel of their own, for the tests that compare them with the grouped path
+  add_library(dec_moe_peer_math STATIC tests/models/qwen4exp/kernels/dec_moe_peer_math.cu)
+  target_include_directories(dec_moe_peer_math PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(dec_moe_peer_math PUBLIC model_qwen4exp_kernels)
   # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
   add_executable(dec_moe_parity
     tests/models/qwen4exp/kernels/dec_moe_parity.cpp
@@ -237,7 +241,7 @@ if(BUILD_TESTING)
     tests/models/qwen4exp/kernels/dec_moe_parity_window.cpp
     tests/models/qwen4exp/kernels/dec_moe_parity_exl3.cpp)
   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
+  target_link_libraries(dec_moe_parity PRIVATE dec_moe_peer_math artifact ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
   basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_a3b_mxfp8 COMMAND dec_moe_parity --a3b-mxfp8)   # MXFP8 experts at Qwen4-35B-A3B's widths, peer kernel included

@@ -569,6 +569,10 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
 }
 #endif  // !DM_REC_NO_CLUSTERS
 
+}  // namespace
+
+#ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
+namespace {
 // one warp per (token, value head): the head's four 32-value sums of squares in rank order, then norm_q8 per rank
 __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
     if (a.early_trigger) pdl_launch_dependents();   // the out projection may stage its weights
@@ -588,10 +592,8 @@ __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T
     for (int r = 0; r < 4; ++r)
         norm_q8(a, t, head, nvl, r, lane, oc[r], ss, a.gamma[32 * r + lane], a.z[base + 32 * r]);
 }
-
 }  // namespace
 
-#ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 // the launch's value heads under the head map; -1 when the map is out of range
 static int mapped_heads(const DecRecArgs& a) {
     if (a.nk == 0) return a.h_v;

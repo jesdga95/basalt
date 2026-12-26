@@ -48,7 +48,6 @@
 #include "iq_kernels_launch.cuh"
 #include "mxfp4_down_sparse.cuh"   // after the launch helpers: its launches are programmatic dependents too
 
-#ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
 #include "mxfp4_resident.cuh"
 #include "mx_mma.cuh"
 namespace basalt::kernels {
@@ -702,6 +701,30 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                                  out, stream, grid_groups, 0.0f);
 }
 
+void native_expert_act_down(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                            const int32_t* n_groups, const int32_t* ent_dst, int64_t cap_entries, const float* gate,
+                            const float* up, void* hq, float* out, void* stream) {
+    cudaStream_t s = (cudaStream_t) stream;
+    const long long nh = (long long) cap_entries * L.n_ff;
+    launch_dependent(swiglu_q8_1_entries_pdl_kernel, dim3((unsigned) ((nh + 255) / 256)), s, gate, up, grp_start, n_groups,
+                     (int) L.n_ff, (block_q8_1*) hq);
+    check("native_expert_act_down/swiglu");
+    const int d_rows = kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8);
+    const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) std::min<int64_t>(cap_entries, g_dec_gy));
+    switch (L.d_type) {
+#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, (const block_q8_1*) hq, L, out, true); break;
+        D_FMTS(DOWN_CASE)
+#undef DOWN_CASE
+        default: basalt::log::error("basalt", "native_expert_act_down: down type %d", L.d_type); std::exit(1);
+    }
+    check("native_expert_act_down/down");
+}
+
+void native_expert_load() {
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, swiglu_q8_1_entries_pdl_kernel) != cudaSuccess) (void) cudaGetLastError();
+}
+
 const float* native_expert_hidden(const NativeExpertLayout& L, void* scratch, int64_t cap_entries, void* stream) {
     if (exl3_family(L.gu_type) || L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.swiglu_limit > 0.0f || L.relu2_cap > 0.0f)
         return nullptr;
@@ -765,4 +788,3 @@ void gated_mlp_clamped(const NativeExpertLayout& L, float swiglu_limit, const vo
 }
 
 }  // namespace basalt::kernels
-#endif  // IQ_DEV_ONLY

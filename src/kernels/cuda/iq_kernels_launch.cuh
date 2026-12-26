@@ -2,6 +2,7 @@
 // and gate/up launches (with the tensor-core gate and the grid size) and the down launches.
 #pragma once
 
+#include "gu2.cuh"
 #include "iq_kernels_down.cuh"
 #include "iq_kernels_mma.cuh"
 #include "iq_kernels_quant.cuh"
@@ -182,7 +183,22 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
     }
 }
 
-#include "gu2.cuh"
+// swiglu_q8_1_entries_kernel's body after the wait
+__global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const float* __restrict__ gate,
+                                                                      const float* __restrict__ up,
+                                                                      const int32_t* __restrict__ grp_start,
+                                                                      const int32_t* __restrict__ n_groups, int n_ff,
+                                                                      block_q8_1* __restrict__ hq) {
+    pdl_trigger();
+    const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
+    pdl_wait();
+    for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
+         i += (long long) gridDim.x * blockDim.x) {
+        const float g = gate[i];
+        const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
+        q8_1_store(h, hq, i);
+    }
+}
 
 template<int TG>
 void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
