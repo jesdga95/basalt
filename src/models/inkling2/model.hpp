@@ -107,6 +107,8 @@ public:
     const core::SharedKvPool& kv_pool(int card) const { return kv_pool_[card]; }
     bool cache_int8() const { return int8_; }
     bool cache_nvfp4() const { return nvfp4_; }
+    /// The drafter's full layers keep int8 K/V beside every quantized target cache (fp16 only with --kv fp16).
+    bool drafter_int8() const { return fp8_ || int8_ || nvfp4_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests
     /// and windows, so nothing reads the experts while it holds their memory (lend_room).
     ImageEncoder& encoder() const { return vis_; }

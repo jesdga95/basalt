@@ -59,6 +59,7 @@ bool Session::run_rows_impl(const int32_t* tokens, int R, int64_t pos0, int head
         return false;
     }
     if (!ensure_positions(pos0 + R, err)) return false;   // before anything changes: a refusal leaves the state as it was
+    cells_valid_ = std::min(cells_valid_, pos0);
     hist_.resize((size_t) pos0);   // a position before the end drops the rows after it
     hist_.insert(hist_.end(), tokens, tokens + R);
     place_rope(pos0, R);   // [vision]
@@ -72,7 +73,7 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
         Session* s;
         ~Drain() { s->drain_prefetch(); }
     } drain{this};
-    if (bsegs_.empty()) prefetch_engram(pos0, R);   // every Engram layer's rows are asked for before the first layer runs
+    if (bsegs_.empty()) prefetch_engram(pos0, R);
     const int E = g_.n_embd;
     bk::HcPlainArgs hc;
     hc.n_embd = E;

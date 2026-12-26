@@ -343,6 +343,7 @@ bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
 
 void Session::kv_trim_tp2(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
+    cells_valid_ = std::min(cells_valid_, positions);
     if (positions >= backed_) return;
     m_.tp_worker().run_pair(
         [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); },
@@ -592,15 +593,15 @@ void Session::shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const f
     mx8_tp2(mw.sh_down, w, hq, rows, out, st);
 }
 
-void Session::moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st) {
+void Session::moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, const int32_t* ids, cudaStream_t st) {
     const int LT = g_.n_latent, k = g_.n_used;
     TpExpertStore& ex = *m_.tp_experts();
     if (rows <= kSoloRows && k == 10 && g_.n_expert == 512 && LT == 768) {   // moe_plan_q8 takes 1..32 rows
-        moe_plan_q8(w.ids, rows, ex.tab(rank, mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
+        moe_plan_q8(ids, rows, ex.tab(rank, mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
                     w.ex_tok, st);
     } else {
         bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, st);
-        bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(rank, mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
+        bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(rank, mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
                      w.ex_tok, st);
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
@@ -664,29 +665,30 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             bk::RouterArgs ra;
             ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
             ra.gate = bk::RouterGate::Sigmoid;
+            // With experts off the cards, rank 0's router writes the choice log itself: a copy on `side` would queue behind the
+            // mixer's projection on `st` and hold back the card's own experts.
+            int32_t* ids = rank == 0 && tp_ex->off_card() ? tp_ex->choices_r0(b.moe.layer) : w.ids;
             const auto xr_bits = reinterpret_cast<uintptr_t>(w.xr);
             if ((rows == 16 || rows == 32) && k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
                 !(xr_bits & 7u) && !(reinterpret_cast<uintptr_t>(b.moe.lat_down.w) & 3u)) {
                 // Wide windows: mmvf_multi(router) + fused router_select_latent matches mmvf_pair bits so 16/32-row
                 // verify stays bit-exact with 1-row decode while fusing top-10 selection with lat_down.
                 bk::bf16_gemv_fp32_mmvf_multi(w.xr, E, b.moe.router.w, w.rlog, g_.n_expert, E, g_.n_expert, rows, st);
-                bk::router_select_latent(w.rlog, b.moe.bias, rows, ra.weight_scale, w.ids, w.rw, w.xr, b.moe.lat_down.w,
+                bk::router_select_latent(w.rlog, b.moe.bias, rows, ra.weight_scale, ids, w.rw, w.xr, b.moe.lat_down.w,
                                          w.lat, st);
             } else {
                 // Fused x-stationary router + lat_down in one launch (reads w.xr once, removes fork/join overhead).
                 bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, b.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, b.moe.lat_down.w,
                                              w.lat, LT, LT, E, rows, st);
-                bk::router_select(w.rlog, b.moe.bias, rows, ra, w.ids, w.rw, st);
+                bk::router_select(w.rlog, b.moe.bias, rows, ra, ids, w.rw, st);
             }
             cudaEventRecord(fork_ev, st);
             cudaStreamWaitEvent(side, fork_ev, 0);
-            if (rank == 0 && tp_ex->off_card()) {
-                tp_ex->ring_r0(b.moe.layer, rows, w.lat, w.ids, side);
-                tp_ex->log_ids_r0(b.moe.layer, rows, w.ids, side);
-            }
+            if (rank == 0 && tp_ex->off_card())
+                tp_ex->ring_r0(b.moe.layer, rows, w.lat, ids, side);
             {
                 const bk::PdlScope pdl(true, true);
-                moe_local_tp2(rank, w, b.moe, rows, side);
+                moe_local_tp2(rank, w, b.moe, rows, ids, side);
             }
             // Record done_ev on side stream right after moe_local (before latent AR / lat_up, which do not read expert slots).
             if (tp_ex->off_card()) tp_ex->mark_done(rank, b.moe.layer, side);
@@ -698,7 +700,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
                 const bk::PdlScope pdl(false);
                 const auto db = (rank == 0 && tp_ex->off_card()) ? tp_ex->doorbell_r0() : TpExpertStore::DoorbellR0{};
                 const int half_lt = LT / 2;
-                tp_latent_merge_allreduce_norm(w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, b.moe.layer), rows, k, LT,
+                tp_latent_merge_allreduce_norm(w.ex_rows, w.rw, ids, tp_ex->own_mask(rank, b.moe.layer), rows, k, LT,
                                                b.moe.lat_norm, eps, w.latn,
                                                db.bell ? tp_ex->ring_tab_r0(b.moe.layer) : nullptr, db.host_rows,
                                                db.bell, db.seq, m_.tp_lat(rank), side);
@@ -767,7 +769,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
 }
 
 bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                          bool exact_logits, bool div) {
+                          bool exact_logits, bool div, const float* embeds) {
     TpExpertStore* ex = m_.tp_experts();
     div_win_ = div_ready_ = false;
     div = div && head == rows && div_fits(rows);
@@ -787,7 +789,6 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     keep_h_[slot] = keep_mode;
 
     const int64_t keys = keys_of(pos0 + rows - 1);
-    lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     // both ranks or neither: the split head's all-max is an epoch of the pair's ring
     const bool use_vhead = head > 0 && !exact_logits && m_.vproxy(0) && m_.vproxy(1) && vhead_scr_[0] &&
                            vhead_scr_[1] && bk::mx_vhead_supported(g_.n_embd, (int) m_.head(0).rows, head) &&
@@ -805,11 +806,11 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                               ((uint32_t) ((int64_t) rows * keys * 4 > (32ll << 20)) << 20);
     const bool skip_first = tp_warmed_.count(warm_key) != 0 && (head == 0 || (rows > m_.drafts() + 1 && rows < w_.R));
     enum class Mode { Replay, Direct, Capture };
-    Mode mode = Mode::Capture;
-    if (graphs_.count(key) && r1_.graphs.count(key)) {
+    Mode mode = embeds ? Mode::Direct : Mode::Capture;
+    if (!embeds && graphs_.count(key) && r1_.graphs.count(key)) {
         mode = Mode::Replay;
         graph_lru_[key] = ++graph_use_;
-    } else if (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second)) {
+    } else if (!embeds && (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second))) {
         mode = Mode::Direct;
     }
 
@@ -911,7 +912,10 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                 auto& gmap = rank == 0 ? graphs_ : r1_.graphs;
                 if (!gmap.at(key).launch(st, er)) { m_.tp_abort_all(); return false; }
             } else {
-                embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
+                if (embeds) {
+                    cudaMemcpyAsync(w.hn, embeds, (size_t) rows * g_.n_embd * 4, cudaMemcpyHostToDevice, st);
+                    replicate_streams(w.hn, rows, g_.n_embd, w.streams, st);
+                } else embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                 body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
                 if (div) div_rows_tp2(rank, w, rows, keys);
             }
@@ -958,15 +962,9 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
                 if (hs) bk::native_mxfp8_mmvq(m_.head(0).w, w_.xq, r0_logits_, E, r0, T, stream_);
                 else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w_.xq, logits_, E, r0, V, T, stream_);
             }
-            bk::tp_wait_logits(m_.tp_dec(0), stream_);
-            // striped (r0 == r1, V == 2 r0): row t's stripe b of rank k is at 256 (t r0 / 128 + b) + 128 k in logits_
+            bk::tp_wait_logits(m_.tp_dec(0), stream_, m_.tp_link() == bk::TpLink::Host ? r1_logits_dev0_ : nullptr,
+                               logits_, T, r0, r1, hs);
             const size_t sb = 128 * 4;
-            if (m_.tp_link() == bk::TpLink::Host && hs)
-                cudaMemcpy2DAsync(logits_ + 128, 2 * sb, r1_logits_dev0_, sb, sb, (size_t) T * r1 / 128,
-                                  cudaMemcpyDeviceToDevice, stream_);
-            else if (m_.tp_link() == bk::TpLink::Host)
-                cudaMemcpy2DAsync(logits_ + r0, (size_t) V * 4, r1_logits_dev0_, (size_t) r1 * 4,
-                                  (size_t) r1 * 4, (size_t) T, cudaMemcpyDeviceToDevice, stream_);
             if (hs)
                 cudaMemcpy2DAsync(logits_, 2 * sb, r0_logits_, sb, sb, (size_t) T * r0 / 128, cudaMemcpyDeviceToDevice,
                                   stream_);

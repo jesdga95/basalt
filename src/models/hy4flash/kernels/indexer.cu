@@ -362,6 +362,7 @@ __device__ __forceinline__ int block_excl_scan(int val, int* warp_sums, int t) {
         const int v = __shfl_up_sync(0xffffffffu, x, o);
         if (lane >= o) x += v;
     }
+    __syncthreads();   // the next warp may still read its base of the scan before this one
     if (lane == 31) warp_sums[warp] = x;
     __syncthreads();
     if (warp == 0) {
@@ -656,12 +657,11 @@ void idx_scores_rows(const float* q, const float* w, const uint16_t* pooled, con
     if (a.heads == 16 && a.dim == 128) {
         const __half* ph = reinterpret_cast<const __half*>(pooled);
         cudaStream_t st = (cudaStream_t) stream;
-        if (rows == 1) {
+        // Verify each window row with decode's FP32 accumulation order. The tiled prompt
+        // kernel rounds the residual separately, which can swap a pool at the top-k cutoff.
+        if (rows <= kMaxWindow) {
             const int p_blk = max_pool >= 65536 ? 512 : max_pool >= 16384 ? 256 : 128;
-            scores_mma_1row_kernel<<<dim3((max_pool + p_blk - 1) / p_blk, 1), 128, 0, st>>>(q, w, ph, meta, p_blk, stride, scores);
-        } else if (rows <= 4) {
-            const int p_blk = max_pool >= 65536 ? 256 : 128;
-            scores_mma_tiled_kernel<4, 32><<<dim3((max_pool + p_blk - 1) / p_blk, 1), 128, 0, st>>>(q, w, ph, meta, rows, p_blk, stride, scores);
+            scores_mma_1row_kernel<<<dim3((max_pool + p_blk - 1) / p_blk, rows), 128, 0, st>>>(q, w, ph, meta, p_blk, stride, scores);
         } else {
             const int gy = (rows + 7) / 8;
             const int p_blk = max_pool >= 65536 ? 512 : max_pool >= 16384 ? 256 : 128;

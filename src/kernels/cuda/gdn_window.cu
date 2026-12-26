@@ -13,6 +13,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
+#include "gdn_gates.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -21,6 +22,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 #include "basalt/log.hpp"
 
 namespace cg = cooperative_groups;
@@ -115,37 +117,6 @@ template<int NJ, int M>
 struct RecSmem<NJ, M, true> : RecSmemCore<M> {
     uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
 };
-
-// alpha and beta of `head` for token t: gdn_ab_multi_unrolled_kernel's two sums, one warp, side by side over one read
-// of the token's activations. The paired path reads weights directly and limits unrolling to bound register use.
-template<int NJ, bool Direct = false, class Weights>
-__device__ __forceinline__ void ab_pair(const DecRecArgs& a, const Weights& weights, int t, int lane, float dt,
-                                        float sa, float& alpha, float& beta) {
-    const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
-    float u = 0.0f, v = 0.0f;
-#pragma unroll (Direct ? 4 : NJ)
-    for (int q = 0; q < NJ; ++q) {
-        const int j = lane + 32 * q;
-        const float4 xa = xt[2 * j], xb = xt[2 * j + 1];
-        const uint4 w = weights[0][j], z = weights[1][j];
-        u = fmaf(__uint_as_float(w.x << 16), xa.x, u); u = fmaf(__uint_as_float(w.x & 0xffff0000u), xa.y, u);
-        u = fmaf(__uint_as_float(w.y << 16), xa.z, u); u = fmaf(__uint_as_float(w.y & 0xffff0000u), xa.w, u);
-        u = fmaf(__uint_as_float(w.z << 16), xb.x, u); u = fmaf(__uint_as_float(w.z & 0xffff0000u), xb.y, u);
-        u = fmaf(__uint_as_float(w.w << 16), xb.z, u); u = fmaf(__uint_as_float(w.w & 0xffff0000u), xb.w, u);
-        v = fmaf(__uint_as_float(z.x << 16), xa.x, v); v = fmaf(__uint_as_float(z.x & 0xffff0000u), xa.y, v);
-        v = fmaf(__uint_as_float(z.y << 16), xa.z, v); v = fmaf(__uint_as_float(z.y & 0xffff0000u), xa.w, v);
-        v = fmaf(__uint_as_float(z.z << 16), xb.x, v); v = fmaf(__uint_as_float(z.z & 0xffff0000u), xb.y, v);
-        v = fmaf(__uint_as_float(z.w << 16), xb.z, v); v = fmaf(__uint_as_float(z.w & 0xffff0000u), xb.w, v);
-    }
-    for (int o = 16; o > 0; o >>= 1) {
-        u += __shfl_xor_sync(0xffffffffu, u, o);
-        v += __shfl_xor_sync(0xffffffffu, v, o);
-    }
-    beta = 1.0f / (1.0f + __expf(-v));
-    const float g = u + dt;
-    const float sp = g > 20.0f ? g : log1pf(__expf(g));
-    alpha = sp * sa;
-}
 
 // The launch's value head `head` under the head map (gdn_window.hpp): gh the layer's value head, qh its key head, lq
 // the card's key head, nkl / nvl the card's key and value heads, cl the card's qkv channels.
@@ -813,7 +784,7 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
 }
 
 // alpha and beta of every (row, value head) of a window, ab_pair's sums: a block a head, a warp a row
-template<int NJ>
+template<int NJ, bool Add>
 __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_tok, float* gates) {
     __shared__ uint4 wab[2][32 * NJ];
     const int gh = blockIdx.x, lane = threadIdx.x % 32, t = blockIdx.y * 4 + threadIdx.x / 32;
@@ -826,7 +797,7 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
     __syncthreads();
     if (t >= n_tok) return;
     float al, be;
-    ab_pair<NJ>(a, wab, t, lane, dt, sa, al, be);
+    ab_pair<NJ, false, Add>(a, wab, t, lane, dt, sa, al, be, gh);
     if (lane == 0) { gates[(size_t) t * a.h_v + gh] = al; gates[((size_t) n_tok + t) * a.h_v + gh] = be; }
 }
 #endif  // !DM_REC_NO_CLUSTERS
@@ -861,8 +832,15 @@ static int mapped_heads(const DecRecArgs& a) {
     return a.nk * (a.h_v / a.h_k);
 }
 
-bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 5120; }
+bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 5120; }
 
+// launch(NJ) for a supported block width, NJ = n_embd / 256 as a constant
+template<class L> static void by_nj(int n_embd, L launch) {
+    if (n_embd == 5120) launch(std::integral_constant<int, 20>{});
+    else if (n_embd == 3072) launch(std::integral_constant<int, 12>{});
+    else if (n_embd == 2560) launch(std::integral_constant<int, 10>{});
+    else launch(std::integral_constant<int, 8>{});
+}
 // the kernel for a block width: NJ = n_embd / 256
 template<template<int, int> class K, int NJ, class L>
 static void by_rows(int max_t, L launch) {
@@ -870,11 +848,7 @@ static void by_rows(int max_t, L launch) {
     else launch(K<16, NJ>::f);
 }
 template<template<int, int> class K, class L>
-static void by_width(int n_embd, int max_t, L launch) {
-    if (n_embd == 5120) by_rows<K, 20>(max_t, launch);
-    else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
-    else by_rows<K, 10>(max_t, launch);
-}
+static void by_width(int n_embd, int max_t, L launch) { by_nj(n_embd, [&](auto nj) { by_rows<K, decltype(nj)::value>(max_t, launch); }); }
 static void check_gdn(cudaError_t status, const char* op) {
     if (status != cudaSuccess) { basalt::log::error("basalt", "%s: %s", op, cudaGetErrorString(status)); std::exit(1); }
 }
@@ -917,9 +891,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     if (n_tok > kSegMaxT) {
-        if (a.n_embd == 2048) launch_tree32<8>(a, n_tok, grid, block, s);
-        else if (a.n_embd == 2560) launch_tree32<10>(a, n_tok, grid, block, s);
-        else launch_tree32<20>(a, n_tok, grid, block, s);
+        by_nj(a.n_embd, [&](auto nj) { launch_tree32<decltype(nj)::value>(a, n_tok, grid, block, s); });
     } else if (a.n_embd == 5120 && mapped_heads(a) == 48 && !a.stamps && pair_heads()) {
         const auto launch = [&](auto k) { launch_pdl(k, dim3(grid.x / 2), dim3(2 * S), 0, s, a, n_tok); };
         if (a.tree_parent) by_rows<PairTreeK, 20>(n_tok, launch);
@@ -950,9 +922,10 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     }
     const dim3 grid((unsigned) a.h_v, (unsigned) ((n_tok + 3) / 4));
     const cudaStream_t s = (cudaStream_t) stream;
-    if (a.n_embd == 5120) launch_pdl(gates_kernel<20>, grid, dim3(128), 0, s, a, n_tok, gates);
-    else if (a.n_embd == 2048) launch_pdl(gates_kernel<8>, grid, dim3(128), 0, s, a, n_tok, gates);
-    else launch_pdl(gates_kernel<10>, grid, dim3(128), 0, s, a, n_tok, gates);
+    by_nj(a.n_embd, [&](auto nj) {
+        constexpr int NJ = decltype(nj)::value;
+        launch_pdl(a.ab_add != nullptr ? gates_kernel<NJ, true> : gates_kernel<NJ, false>, grid, dim3(128), 0, s, a, n_tok, gates);
+    });
     check_gdn(cudaGetLastError(), "dec_gdn_gates");
 }
 

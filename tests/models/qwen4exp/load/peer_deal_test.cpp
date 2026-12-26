@@ -4,6 +4,7 @@
 // adds, and a main card that holds every expert still gets copies dealt (the peer holds copies only).
 #include "basalt/model/multi_gpu.hpp"
 #include "models/qwen4exp/load/peer_deal.hpp"
+#include "models/qwen4exp/decode/verify/peer_coverage.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -90,6 +91,23 @@ void copies_take_only_the_room_left() {
     CHECK(pick.experts == hottest);
 }
 
+// Compare the dry run's per-slot costs to the loader's picks, including the reverse order of copies.
+void ranked_bytes_match_the_deal() {
+    const std::vector<LayerExpert> ranked{{1, 0}, {1, 1}, {0, 0}, {1, 2}, {0, 1}};
+    const auto bytes = [](LayerExpert pr) -> uint64_t { return pr.first ? 512 : 256; };
+    std::vector<uint64_t> sizes;
+    for (const auto& pr : ranked) sizes.push_back(bytes(pr));
+    for (size_t main = 0; main <= ranked.size(); ++main) {
+        const std::set<LayerExpert> held(ranked.begin(), ranked.begin() + main);
+        for (bool copies : {false, true}) {
+            const auto d = peer_deal_list(ranked, [&](int32_t l, int32_t e) { return held.count({l, e}); }, copies);
+            std::vector<uint64_t> want;
+            for (const auto& pr : d.experts) want.push_back(bytes(pr));
+            CHECK(basalt::models::qwen4exp::engine_local::peer_deal_bytes(sizes, main, copies) == want);
+        }
+    }
+}
+
 void each_card_counts_its_own_copies() {
     const PeerDealList d = peer_deal_list(profile(), main_holds, true);
     const std::vector<int> owner = basalt::model::deal_experts(unit_bytes(d, 10), {40, 40}, {0.5, 0.5});
@@ -102,14 +120,66 @@ void each_card_counts_its_own_copies() {
     CHECK(peer_pick(d, owner, 2).experts.empty());
 }
 
+void coverage_tracks_loans_and_duplicate_slots() {
+    using basalt::core::verify_detail::peer_coverage;
+    int32_t main[] = {0, 1, -1, -1};
+    std::vector<int32_t> peer = {-1, 0, 1, 2};
+    CHECK(peer_coverage(main, peer, 4));
+    main[1] = -1;   // lent to KV, but still on the peer
+    CHECK(peer_coverage(main, peer, 4));
+    main[0] = -1;
+    CHECK(!peer_coverage(main, peer, 4));
+    main[0] = 0;
+    CHECK(peer_coverage(main, peer, 4));
+    main[1] = 1;
+    peer[3] = -1;   // four slots for four experts, but one is a duplicate
+    CHECK(!peer_coverage(main, peer, 4));
+    CHECK(!peer_coverage(main, peer, 3));
+    CHECK(!peer_coverage(nullptr, peer, 4));
+    CHECK(!peer_coverage(main, {}, 0));
+}
+
+void settle_before_switching_peer_graphs() {
+    using basalt::core::verify_detail::refresh_peer_tail;
+    constexpr size_t n = 40 * 256;
+    std::vector<int32_t> main(n, -1), peer(n, -1);
+    for (size_t i = 0; i < n; ++i) (i % 2 ? peer : main)[i] = (int32_t) (i / 2);
+    bool off = false;
+    std::vector<bool> settled;
+    auto refresh = [&](bool succeed) {
+        return refresh_peer_tail(main.data(), peer, n, off, [&] {
+            settled.push_back(off);
+            return succeed;
+        });
+    };
+    CHECK(refresh(true) && !off && settled.empty());
+    for (size_t i : {size_t(0), n / 2, n - 1}) {
+        auto& slots = i % 2 ? peer : main;
+        const int32_t saved = slots[i];
+        slots[i] = -1;   // KV borrows one occupied slot
+        CHECK(!refresh(false) && !off);
+        CHECK(refresh(true) && off);
+        CHECK(refresh(true) && off);
+        slots[i] = saved;
+        CHECK(!refresh(false) && off);
+        CHECK(refresh(true) && !off);
+        CHECK(refresh(true) && !off);
+        CHECK(settled == std::vector<bool>({false, false, true, true}));
+        settled.clear();
+    }
+}
+
 }  // namespace
 
 int main() {
+    settle_before_switching_peer_graphs();
+    coverage_tracks_loans_and_duplicate_slots();
     own_lead_and_copies_follow_coldest_first();
     no_copies_when_exclusive();
     copies_alone_when_the_main_card_holds_every_expert();
     copies_take_only_the_room_left();
     each_card_counts_its_own_copies();
+    ranked_bytes_match_the_deal();
     if (failures) {
         std::fprintf(stderr, "peer_deal_test: %d check(s) failed\n", failures);
         return 1;

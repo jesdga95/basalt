@@ -1,9 +1,11 @@
 // src/core/checkpoint_transfer.cpp - a conversation checkpoint's running state between the device and the host.
 #include "basalt/core/checkpoint_transfer.hpp"
 
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/region_copy.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cstring>
 #include <limits>
@@ -62,10 +64,21 @@ bool host_range_pinned(const void* p) {
     return a.type == cudaMemoryTypeHost;
 }
 
+void map_copy_target(void* host, size_t bytes) {
+    if (host == nullptr || bytes == 0 || !any_integrated_device()) return;
+    cudaPointerAttributes a{};
+    if (cudaPointerGetAttributes(&a, host) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (a.type == cudaMemoryTypeUnregistered) platform::map_fresh(host, bytes);
+}
+
 bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t stream, std::string& error) {
     if (!validate_segments(segments, error)) return false;
     bool queued = false;
     for (const SaveSegment& s : segments) {
+        map_copy_target(s.host, s.bytes());
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
             if (r.bytes == 0) continue;
@@ -77,7 +90,8 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
             at += r.bytes;
         }
     }
-    if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
+    if (queued)
+        if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
     return true;
 }
 
@@ -97,13 +111,14 @@ bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_
         }
     }
     // the host bytes are free to move once the last copy has left them
-    if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
+    if (queued)
+        if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
     return true;
 }
 
 bool running_copy_out(const RunningState& rs, uint8_t* host, std::string& error) {
     uint8_t* at = host + rs.head.size();
-    if (!checkpoint_copy_out({{at, rs.regions}}, (cudaStream_t) rs.stream, error)) return false;
+    if (!rs.regions.empty() && !checkpoint_copy_out({{at, rs.regions}}, (cudaStream_t) rs.stream, error)) return false;
     size_t skip = rs.regions_bytes();
     if (!rs.peer_regions.empty()) {
         const OnDevice on(rs.peer_device);
@@ -121,7 +136,7 @@ bool running_copy_out(const RunningState& rs, uint8_t* host, std::string& error)
 
 bool running_copy_in(const RunningState& rs, const uint8_t* host, std::string& error) {
     const uint8_t* at = host + rs.head.size();
-    if (!checkpoint_copy_in({{at, rs.regions}}, (cudaStream_t) rs.stream, error)) return false;
+    if (!rs.regions.empty() && !checkpoint_copy_in({{at, rs.regions}}, (cudaStream_t) rs.stream, error)) return false;
     size_t skip = rs.regions_bytes();
     if (!rs.peer_regions.empty()) {
         const OnDevice on(rs.peer_device);
@@ -287,7 +302,8 @@ bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cu
         at += n;
     }
     // the host bytes are free to move once the copy has left them
-    if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
+    if (queued)
+        if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
     return true;
 }
 

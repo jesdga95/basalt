@@ -56,8 +56,18 @@ void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, 
     }
 }
 
+// Q6_K amortizes centering the unpacked codes across tokens. Keep its specialized one-token loop.
+static bool use_signed_dot(int type, int nt) {
+    static const bool vnni8 = cpu_avxvnni_int8_ok();
+    return vnni8 && (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0 || (type == GGML_TYPE_Q6_K && nt > 1));
+}
+
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
+    if (use_signed_dot(type, nt)) {
+        kq256_gu_rows_vnni_int8(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+        return;
+    }
     static const bool vnni = cpu_avxvnni_ok();
     if (vnni) kq256_gu_rows_vnni(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
     else kq256_gu_rows_base(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
@@ -65,6 +75,10 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
+    if (use_signed_dot(type, nt)) {
+        kq256_rows_vnni_int8(type, w, row_bytes, n, act, nt, out, r0, r1);
+        return;
+    }
     static const bool vnni = cpu_avxvnni_ok();
     if (vnni) kq256_rows_vnni(type, w, row_bytes, n, act, nt, out, r0, r1);
     else kq256_rows_base(type, w, row_bytes, n, act, nt, out, r0, r1);

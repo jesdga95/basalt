@@ -59,31 +59,34 @@ struct Writer {
     }
 };
 
-std::vector<uint8_t> png(int w, int h, const std::vector<uint8_t>& idat) {
+std::vector<uint8_t> png(int w, int h, const std::vector<uint8_t>& idat, uint8_t colour = 2) {
     Writer p;
     const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
     p.bytes.assign(sig, sig + 8);
     const std::vector<uint8_t> ihdr = {(uint8_t) (w >> 24), (uint8_t) (w >> 16), (uint8_t) (w >> 8), (uint8_t) w,
                                        (uint8_t) (h >> 24), (uint8_t) (h >> 16), (uint8_t) (h >> 8), (uint8_t) h,
-                                       8, 2, 0, 0, 0};
+                                       8, colour, 0, 0, 0};
     p.chunk("IHDR", ihdr);
     p.chunk("IDAT", idat);
     p.chunk("IEND", {});
     return p.bytes;
 }
 
-/// A 1x1 red RGB PNG: one filter-0 row in a stored deflate block, with its adler32.
-std::vector<uint8_t> one_pixel() {
-    const uint8_t row[4] = {0x00, 0xff, 0x00, 0x00};
-    std::vector<uint8_t> idat = {0x78, 0x01, 0x01, (uint8_t) sizeof row, 0x00, 0xfb, 0xff};
-    idat.insert(idat.end(), row, row + sizeof row);
-    const uint32_t sum = adler32(row, sizeof row);
+/// One filter-0 row in a stored deflate block, with its adler32.
+std::vector<uint8_t> stored(const std::vector<uint8_t>& row) {
+    const uint8_t n = (uint8_t) row.size();
+    std::vector<uint8_t> idat = {0x78, 0x01, 0x01, n, 0x00, (uint8_t) ~n, 0xff};
+    idat.insert(idat.end(), row.begin(), row.end());
+    const uint32_t sum = adler32(row.data(), row.size());
     idat.push_back((uint8_t) (sum >> 24));
     idat.push_back((uint8_t) (sum >> 16));
     idat.push_back((uint8_t) (sum >> 8));
     idat.push_back((uint8_t) sum);
-    return png(1, 1, idat);
+    return idat;
 }
+
+/// A 1x1 red RGB PNG.
+std::vector<uint8_t> one_pixel() { return png(1, 1, stored({0x00, 0xff, 0x00, 0x00})); }
 
 // A 9x1 progressive grayscale JPEG, eight black pixels and one white pixel in the next block.
 // The scan marker can be read ahead while the bit buffer still holds the second block.
@@ -121,6 +124,7 @@ void check(bool ok, const char* what) {
 
 int main() {
     Image img;
+    Size source_size;
     std::string err;
 
     // 100 MP is past the 64 MP default; the header is enough to refuse it.
@@ -152,6 +156,8 @@ int main() {
     // A real 1x1 image decodes: the guard does not refuse ordinary pictures.
     const std::vector<uint8_t> one = one_pixel();
     err.clear();
+    check(image_dimensions(one.data(), one.size(), source_size, err) && source_size == Size{1, 1},
+          "the header-only path reports validated source dimensions");
     check(decode_image(one.data(), one.size(), img, err), "a 1x1 image decodes");
     check(img.w == 1 && img.h == 1 && img.rgb.size() == 3 && img.rgb[0] == 255 && img.rgb[1] == 0,
           "the decoded pixels are the image's");
@@ -163,6 +169,19 @@ int main() {
     check(decode_image(kProgressiveJpeg, sizeof kProgressiveJpeg, img, err) &&
               img.w == 9 && img.h == 1 && img.rgb == expected,
           "a progressive JPEG keeps its last block after marker read-ahead");
+
+    // A 4x1 RGBA PNG: clear black, opaque black, a half-clear colour and clear white. Over white the clear pixels are
+    // white whatever colour the file stores in them, and the half-clear one is what Pillow's paste gives.
+    const std::vector<uint8_t> clear = png(4, 1, stored({0x00, 0, 0, 0, 0, 0, 0, 0, 255, 10, 20, 30, 128, 255, 255, 255, 0}), 6);
+    std::vector<uint8_t> alpha;
+    err.clear();
+    check(decode_image(clear.data(), clear.size(), img, err, kMaxImagePixels, &alpha) &&
+              alpha == std::vector<uint8_t>({0, 255, 128, 0}), "an RGBA image decodes with its alpha");
+    over_white(img, alpha);
+    check(img.rgb == std::vector<uint8_t>({255, 255, 255, 0, 0, 0, 132, 137, 142, 255, 255, 255}), "a transparent picture over white");
+    check(decode_image(one.data(), one.size(), img, err, kMaxImagePixels, &alpha) && alpha.empty(), "an RGB image has no alpha");
+    over_white(img, alpha);
+    check(img.rgb == std::vector<uint8_t>({255, 0, 0}), "a picture without alpha stays as it is");
 
     // Malformed GGUF projector files must be refused cleanly (no div-by-zero, wraparound OOB, or stack overflow).
     auto write_gguf = [](const std::string& path, const std::vector<uint8_t>& data) {
