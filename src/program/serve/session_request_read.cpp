@@ -116,6 +116,11 @@ int64_t SessionRequest::held_tokens(int* source) {
     }
     if (runtime_.conversations) runtime_.conversations->each_checkpoint(adapter, offer_parked);
     if (runtime_.disk.enabled()) runtime_.disk.each_checkpoint(adapter, offer_parked);
+    // The block index (--kv-block-index-mib): a state held at an absolute block boundary, which no stored length covers.
+    // An over-count is the safe direction here - it lets the refusal land after the restore has cost the conversation,
+    // where an under-count sends a spurious ERR and wastes the media round-trip. It does not change resume.
+    if (runtime_.blocks.enabled())
+        tiers = std::max(tiers, runtime_.blocks.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
     // The held ids replace the prompt's: what matched it by ids past them no longer does.
     if (spelled.respelled()) {
         if (source != nullptr) *source = spelled_from;
@@ -704,6 +709,18 @@ Flow SessionRequest::read_to(int64_t to) {
                                         ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic, ids)) {
         emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
         return Flow::error;
+    }
+    // The block index (--kv-block-index-mib) takes a running state at every stride stop of the read plan (stride_at,
+    // stride_stops): the checkpoint just saved is the same state for the chain, and this is the index's own copy, which
+    // the chains' retention never sees (--kv-block-index-mib keeps it). A stride stop is an absolute multiple of the
+    // stride and the read ended on it, so the extent is the state's own (session_write.cpp, block_checkpoint).
+    if (ck_to > 0 && stride_checkpoint(ck_to) && runtime_.blocks.enabled()) {
+        // The slot this read is filling, the same choice slot_bind binds to (request_restore.cpp, slot_b).
+        const int read_slot = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
+        if (!rt_.block_checkpoint(ck_to, ids, read_slot)) {
+            emit_engine_exit("saving a block index state failed: " + runtime_.err);
+            return Flow::error;
+        }
     }
     if (ck_to >= 0 && ck_to == turn_at && ck_to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, ck_to);
     mark_first_phase(FirstTokenTiming::Checkpoint);

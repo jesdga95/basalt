@@ -42,6 +42,11 @@ CASES = [
     ("museglimmer", ["--serve"], None, "late_edit_checkpoint=false"),
     ("museglimmer", ["--serve", "--late-edit-checkpoint"], None, "late_edit_checkpoint=true"),
     ("qwen4exp", ["--late-edit-checkpoint"], 2, "unknown argument: --late-edit-checkpoint"),
+    ("qwen4exp", ["--kv-block-index-mib", "1024"], None, "qwen4exp.kv_block_index_mib=1024"),   # MiB of index states
+    ("qwen4exp", ["--kv-block-index-mib", "0"], None, "qwen4exp.kv_block_index_mib=0"),         # 0: off
+    ("qwen4exp", ["--kv-block-index-mib", "-8"], None, "qwen4exp.kv_block_index_mib=0"),        # raised to the minimum
+    ("qwen4exp", ["--kv-block-index-mib", "1024x"], 2, "--kv-block-index-mib needs an integer within range"),
+    ("gemma4", ["--kv-block-index-mib", "1024"], 2, "unknown argument: --kv-block-index-mib"),   # one model's flag
     ("qwen4exp", ["--suffix-draft", "-3"], None, "suffix_draft=0"),                   # a minimum some models have
     ("gemma4", ["--suffix-draft", "-3"], None, "suffix_draft=-3"),
     ("-", ["--conversation-cache-slots", "7"], None, "conversation_cache_slots=7"),   # a count: digits only

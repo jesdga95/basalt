@@ -475,6 +475,10 @@ bool SessionRuntime::park_untiered(bool handoff) {
     image.recycle_segments = full_segments != 0;
     const size_t bytes = image.bytes();
     conversations->put_slot(std::move(image), park_slots());
+    // The block index keeps the solo session's states (slot 0's): the cells left VRAM, so the index cannot serve them
+    // while the conversation is parked, but they come back with it. cells_verified and cells_owner_key go with the
+    // cells - they say what they hold and whose, and there is nothing left to hold.
+    if (bs.size() == 1) { bs[0].cells_verified = 0; bs[0].cells_owner_key = 0; }
     basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                       live.size(), (double) bytes / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (reused) basalt::log::info("basalt serve", "park KV: reused %zu MiB", reused >> 20);
@@ -506,6 +510,97 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
         return true;
     }
     keep_check(std::move(c));
+    return true;
+}
+
+/// The running state at a stride checkpoint, into the block index (--kv-block-index-mib). NOT a chain checkpoint: it
+/// never enters runtime_.checks, a slot's chain or the solo book, so keep_check and trim_check_pool never see it and
+/// the chains' retention is untouched.
+///
+/// The index is the carrier: the state is registered in the call that captures it, and a second conversation over the
+/// same prefix finds the key already held and only joins its refs - N agents over one shared prefix pay one capture,
+/// not N.
+///
+/// `to` must be the read's own end, and a stride stop of the read plan (stride_stops): the Request stops the read at a
+/// multiple of the stride and calls this after the checkpoint there. A GDN state cannot be rewound and
+/// Engine::slot_running_state takes `pos` only for the pictures in the head, so the regions are the slot's state as it
+/// stands (slots.cpp); storing it under a shorter extent would put a longer prefix's state under a shorter label. The
+/// stop is an absolute multiple of the stride, so the key depends only on the tokens and not on where a read happened to
+/// start.
+bool SessionRuntime::block_checkpoint(int64_t to, const std::vector<int64_t>& prompt, int read_slot) {
+    // An index that stores nothing and one that is never asked look alike from outside, so a store, a join and a
+    // refusal each say where they happened. The skips say which condition stopped the capture: they hold at most once
+    // per boundary, and a boundary is a multiple of --prompt-cache-every, so the line is rare in a running engine.
+    const auto skip = [&](const char* why) {
+        basalt::log::info("basalt serve", "block index: no state at %lld cells (%s)", (long long) to, why);
+    };
+    if (!blocks.enabled()) { skip("the index is closed"); return true; }
+    if (o.prompt_cache <= 0 || to < 1 || session().running_bytes() == 0) { skip("nothing to checkpoint here"); return true; }
+    // The cells must belong to a slot: an indexed hit is served by copying that slot's cells, and a record whose slot
+    // is gone cannot be served. While this read runs, read_slot's cells are in VRAM even though neither `cached` nor
+    // `active` is set - both are set when the read ends or gives way (request_finish.cpp). read_slot names it on every
+    // path; active_slot() carries it only where a read bound a slot (slot_bind).
+    const int slot = read_slot >= 0 ? read_slot : active_slot();
+    if (slot < 0 || slot >= (int) bs.size()) { skip("no slot to bind the cells to"); return true; }
+    const BSlot& src = bs[(size_t) slot];
+    if (!src.cached && !src.active && slot != read_slot) { skip("the slot holds no cells"); return true; }
+    ckd_finish();   // capture_check's precondition: nothing but this checkpoint's own part may be in flight
+    const uint64_t adapter = adapter_cached;
+    const uint32_t rec = blocks.record_for(slot, adapter);
+    if (rec == 0) { skip("the index has no record for this adapter"); return true; }
+    const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
+    const std::vector<ImgKey> imgs = imgs_below(req_imgs, to);
+    const uint64_t key = basalt::core::conversation_store_format::key_of(ids, imgs, adapter);
+    // What this stop proves about the cells, whether or not a state was made here: the read has just written this
+    // prompt's tokens into them up to `to`.  Another conversation that shares the prefix asks the index for that
+    // boundary while this read is still filling the slot, and then `ids` is the conversation this slot served before -
+    // so the proof, not `ids`, is what lets it be served; request_restore.cpp's indexed_ok() accepts it in place of
+    // the ids compare.  The KEY is recorded with the extent: the record is per (slot, adapter) and accumulates a key
+    // from every conversation read into this slot, so an extent alone would let a later conversation's proof certify
+    // an earlier one's boundary.  The proof only moves deeper; restore() drops it when a new read takes the slot.
+    const auto prove = [&] {
+        if (to >= bs[(size_t) slot].cells_verified) {
+            bs[(size_t) slot].cells_verified = to;
+            bs[(size_t) slot].cells_owner_key = key;
+        }
+    };
+    if (blocks.holds_key(key)) {   // another conversation already holds this prefix: its state is this one's
+        // Joins through put(): the record takes a ref on the entry, lists the key, and the entry's slot becomes the
+        // one that holds the cells now; the state already held is kept and none is captured.
+        if (blocks.put(rec, key, to, slot, adapter, nullptr) == 0) { skip("the index would not take the join"); return true; }
+        blocks.note_joined();
+        prove();
+        basalt::log::info("basalt serve", "block index: joined a state another conversation holds at %lld cells (slot %d)",
+                          (long long) to, slot);
+        report_block_index();
+        return true;
+    }
+    ConvCheckpoint c;
+    if (!capture_check(session(), to, ConvCheckpoint::kBlock, ids.data(), imgs, c)) {
+        if (!state_refused) return false;
+        basalt::log::warn("basalt serve", "block index: refused a state at %lld cells (slot %d)", (long long) to, slot);
+        note_state_refused("a block index state", err);
+        err.clear();
+        report_block_index();
+        return true;
+    }
+    // The save lands before the bytes leave this frame: the index may free or mount them at any time afterwards.
+    ckd_finish();
+    // A move, not a copy - the vector's move ctor steals the buffer for a stateless allocator (PooledAlloc has none).
+    const uint32_t made = blocks.put(rec, key, to, slot, adapter,
+                                     std::make_shared<basalt::core::CheckpointBytes>(std::move(c.state_a)));
+    if (made == 0) {
+        basalt::log::warn("basalt serve", "block index: the index would not take a state at %lld cells (slot %d)",
+                          (long long) to, slot);
+    } else {
+        blocks.note_stored();
+        // The captured state came out of these cells: they hold this prompt up to `to` (see `prove` above).
+        prove();
+        basalt::log::info("basalt serve", "block index: stored a state at %lld cells (slot %d)", (long long) to, slot);
+    }
+    blocks.touch(rec);
+    trim_block_index();
+    report_block_index();
     return true;
 }
 

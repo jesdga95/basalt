@@ -98,4 +98,35 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
     return true;
 }
 
+/// The cells of slot `b` up to `pos`, with NO running state: the caller mounts one of its own afterwards - the block
+/// index's, which is not a chain checkpoint (--kv-block-index-mib).
+bool SessionRuntime::copy_cells_to(int b, int64_t pos, std::string& e) {
+    ckd_finish();
+    if (b < 0 || b >= (int) bs.size()) { e = "no slot holds those cells"; return false; }
+    const BSlot& src = bs[(size_t) b];
+    // The slot this request is already running in holds its cells in session() itself, and a slot copies no cells into
+    // itself (can_copy_cells_from), so slot_copy_possible is false for it. Nothing to copy: the caller proved the prefix
+    // (request_restore.cpp's indexed_ok, which accepts this slot on that proof alone) and the index's state mounts over
+    // what is already in place. `ids` is not a bound here either - while a read fills the slot it is still the
+    // conversation this slot served before, which is the case this branch exists for.
+    if (b == active_) {
+        if (pos < 1) { e = "the indexed prefix is empty"; return false; }
+        return true;
+    }
+    // `ids` bounds the copy only where nothing proved the cells. request_restore.cpp's indexed_ok accepts a source on
+    // the cells' proof alone - a read still filling this slot leaves `ids` the conversation it served before - so a
+    // source whose cells are proved to this extent but whose `ids` are shorter must copy here too, or indexed_ok says
+    // yes and this says no and the request falls back to reading its prompt from the start.
+    const bool proved = src.cells_verified >= pos;
+    if (pos == 0 || (!proved && pos > (int64_t) src.ids.size()) || !slot_copy_possible(b, pos)) {
+        e = "the indexed prefix is no longer available";
+        return false;
+    }
+    if (const basalt::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos); !r.ok()) {
+        e = r.message;
+        return false;
+    }
+    return true;
+}
+
 }  // namespace basalt::program::serve

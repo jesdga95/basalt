@@ -8,6 +8,16 @@
 
 namespace basalt::program::serve {
 
+/// A running state and the extent it belongs to. `key` and `epoch` are non-zero when it came from the block index
+/// (--kv-block-index-mib) and the mount then checks the index still holds that exact state; zero for an ordinary
+/// chain checkpoint, which mounts exactly as before.
+struct MountedState {
+    std::shared_ptr<const basalt::core::CheckpointBytes> state;
+    int64_t pos{};
+    uint64_t key{};
+    uint64_t epoch{};
+};
+
 class Request {
 public:
     explicit Request(Runtime& runtime) : runtime_(runtime) {}
@@ -110,6 +120,10 @@ protected:
     const std::vector<ConvCheckpoint>* slot_chain{};   ///< the chain slot_ck (or the slot's root) comes from
     int own_slot{};
     basalt::core::ConversationCache::Match parked{};
+    /// The block index's match: a running state held at an absolute multiple of the block stride. Servable only while
+    /// some slot still holds those cells (the entry's slot, or any other slot proved to hold the prefix); restore()
+    /// checks each candidate (`indexed_ok`).
+    basalt::core::BlockMatch indexed{};
     std::optional<basalt::core::SavedConversation> incoming{};
     bool incoming_lent{};   ///< the incoming RAM image remains available to other requests
     uint64_t incoming_since{};   ///< when the incoming image left its tier: what is parked after it stays while room is made for it
@@ -259,7 +273,7 @@ protected:
     virtual bool slot_draft_in(int) { return true; }
     virtual void drop_stale_reuse() {}
     virtual bool release_room() = 0;
-    virtual bool checkpoint_mount(const ConvCheckpoint& c) = 0;
+    virtual bool checkpoint_mount(const MountedState& s) = 0;
     virtual bool restore_begin() { return true; }
     virtual void slot_draft_out() {}
     virtual Flow slot_bind() { return Flow::proceed; }

@@ -339,8 +339,15 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
     session().kv_trim(0);
     set_active(active);
     clear_park_refusal(b);
-    if (b >= 0) bs[(size_t) b].cached = false;
-    else live_ok = false;
+    // The proof goes with the cells on BOTH branches. With b >= 0 the cells trimmed are slot b's; with b < 0 this is
+    // the solo session and `active` was settled on slot 0 above (set_active(b >= 0 ? b : 0)), so the cells trimmed are
+    // slot 0's - and the else branch clears only `live_ok`, which would leave bs[0] proved while its cells were gone.
+    // The block index keeps this conversation's states (the solo session is slot 0's, which set_active above settled
+    // on): the cells left VRAM, so the index cannot serve them while the conversation is parked, but the states are
+    // page-locked here and a conversation that comes back to its slot can be served from them again. cells_verified
+    // and cells_owner_key go with the cells - they say what they hold and whose, and there is nothing left to hold.
+    if (b >= 0) { bs[(size_t) b].cached = false; bs[(size_t) b].cells_verified = 0; bs[(size_t) b].cells_owner_key = 0; }
+    else { live_ok = false; if (!bs.empty()) { bs[0].cells_verified = 0; bs[0].cells_owner_key = 0; } }
     ids.clear();
     imgs.clear();
     cks.clear();
@@ -617,6 +624,11 @@ bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
 /// True when one left.
 bool SessionRuntime::expire_idle_conversations() {
     if (o.conversation_idle_seconds <= 0) return false;
+    // The block index's own age rule, on the same deadline and with the same 0-means-never (state.hpp,
+    // index_idle_seconds). A record whose slot has left VRAM keeps its states across the park; this is for one whose
+    // conversation has had no turn - the index must not outlive the conversations it names, whatever route their cells
+    // took out.
+    if (blocks.trim_idle(Clock::now(), index_idle_seconds())) report_block_index();
     int left = 0;
     for (const auto& it : pool_idle(-1, true)) {
         const int b = it.second;

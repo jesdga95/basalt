@@ -137,6 +137,38 @@ std::string SessionRuntime::identity_words() const {
 
 int SessionRuntime::init_after_input() {
     if (!reserve_checkpoints()) return 1;
+    // The block index (--kv-block-index-mib), AFTER the checkpoint pool: reserve_checkpoints() counts the blocks already
+    // reserved as held (session_pool.cpp:57), so an index that reserved first would shrink the checkpoint pool to make
+    // room instead of adding to it. A failed reserve is not fatal - the states then come from ordinary memory.
+    if (session().block_index_mib() > 0) {
+        std::string de;
+        // The index's stride is the model's stride-checkpoint spacing (prompt_checkpoint_rows, behind the same gate a
+        // request's stops use: a prompt cache and a checkpoint pool, session_runtime.hpp, SessionRequest): the index
+        // takes a state at the stride checkpoints a read makes, and at no stride there are none to take.
+        const int64_t stride = check_pool > 0 ? session().prompt_checkpoint_rows() : 0;
+        if (o.prompt_cache <= 0) {
+            de = "--prompt-cache 0 keeps no checkpoints to index";
+        } else if (bs.empty()) {
+            // Without a running slot there are no cells to bind a state to (block_checkpoint) and none to serve a hit
+            // from (indexed_ok): a layout with no slots would reserve the states and never store one.
+            de = "no running slot to bind the cells to (a layout with --max-running 0 has none)";
+        } else if (!blocks.open(session().block_index_mib(), stride, o.prompt_cache, de)) {
+            if (de.empty())
+                de = "--prompt-cache-every 0, or an expert cache that does not hold every expert, gives the index no block stride";
+        }
+        if (!de.empty()) {
+            basalt::log::warn("basalt serve", "block index off: %s", de.c_str());
+        } else {
+            const size_t per = session().running_bytes();
+            const size_t want = per > 0 ? (size_t) (((uint64_t) session().block_index_mib() << 20) / per) : 0;
+            if (want > 0 && !blocks.reserve_states(per, want))
+                basalt::log::warn("basalt serve", "block index states not reserved: out of host memory; they stay "
+                                   "ordinary memory and every indexed mount pays a staged copy");
+            basalt::log::info("basalt serve", "block index: %lld MiB of running states, one block every %lld cells, "
+                              "%zu of them reserved", (long long) session().block_index_mib(),
+                              (long long) blocks.stride(), want);
+        }
+    }
     for (auto& s : sessions_)
         if (const basalt::model::Result r = s->prepare(); !r.ok()) {
             basalt::log::error("basalt serve", "%s", r.message.c_str());

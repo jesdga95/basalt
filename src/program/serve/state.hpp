@@ -9,6 +9,7 @@
 #include "idle_expiry.hpp"
 #include "park_route.hpp"
 #include "stay_awake_sync.hpp"
+#include "basalt/core/block_index.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_prefault.hpp"
@@ -208,6 +209,9 @@ public:
                        uint64_t snapshot_bytes, bool shed = false);
     virtual bool park_current(size_t held, int64_t kept) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
+    /// The cells of slot `b` up to `pos`, with NO running state: the caller mounts one of its own afterwards (the block
+    /// index's, which is not a chain checkpoint). False by default - a model without an indexed path.
+    virtual bool copy_cells_to(int b, int64_t pos, std::string& e) { (void) b; (void) pos; (void) e; return false; }
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.
     void ckd_finish();
@@ -216,6 +220,10 @@ public:
     /// Writes the `CONV` line with the RAM tier's figures (a restore adds the tokens it returned and its ms), for
     /// every model after it parks or restores a conversation.
     void report_conversations(long long restored = -1, double restored_ms = 0);
+    /// The block index's figures on their own line: occupancy, records and boundaries, and the store, join, match,
+    /// refusal and drop counters. Called whenever the index changes (a state stored, joined or dropped), not only on
+    /// the conversation tiers' events - a server with both tiers off never reaches report_conversations().
+    void report_block_index();
     /// Once per drop below the RAM guard's floor, between steps: the parked conversations leave RAM (to the disk tier
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
@@ -368,6 +376,9 @@ public:
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes, the strides first.  `strides_only`: after a chain was copied, only those.
     void trim_check_pool(bool strides_only = false, uint64_t saved_turn = 0);
+    /// The block index's byte budget and its count cap, after a capture put a state in it. Its age rule is not here:
+    /// this is not called from a timer, so expire_idle_conversations runs that one (blocks.trim_idle).
+    void trim_block_index();
     /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
     bool checks_read = false;
     /// RAM a disk-tier read on a worker is filling: capture_admit counts it as taken.
@@ -381,6 +392,17 @@ public:
     uint64_t check_clock{};
     uint64_t adapter_cached{};
     std::optional<basalt::core::ConversationCache> conversations;
+    /// The RAM block index (--kv-block-index-mib): a conversation's token prefix to the running state held at an
+    /// absolute block boundary of it. Closed unless the flag says so; see include/basalt/core/block_index.hpp.
+    basalt::core::BlockIndex blocks;
+    /// The block index's age deadline: --conversation-idle-seconds, 0 meaning never, exactly as it does for the VRAM
+    /// park (state.hpp, idle_expired_at). The settled thirty minutes therefore comes from the deployment setting that
+    /// flag, not from a fallback here that would mean one thing to the park and another to the index.
+    int index_idle_seconds() const { return o.conversation_idle_seconds; }
+    /// The epoch of the boundary the last "not taken" line reported (request_restore.cpp). The index reports its
+    /// occupancy and its stores, but a request that matched and took nothing left no trace at all, so which condition
+    /// stopped it could not be read out of a run. One line per stored state, not per request.
+    uint64_t bound_index_reported_ = 0;
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
     std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
     std::atomic<std::shared_ptr<basalt::core::ConversationPrefault>> park_prefault_job_;
@@ -537,6 +559,28 @@ public:
         // instead of reading its history again (see `slot_source` in the request path).
         std::vector<int32_t> ids;
         bool cached = false;           ///< idle, and its sessions still hold `ids`
+        // How far the block index (--kv-block-index-mib) has proved this slot's cells hold the conversation its
+        // records name.  `ids` cannot say what the cells hold on two paths: while a prompt read is filling this slot
+        // `ids` is still the conversation it served before (it is set when the request ends, request_finish.cpp), and
+        // a parked conversation clears it (session_park.cpp, session_pool.cpp).  Both leave the cells in VRAM and the
+        // index's states held, so the boundary is servable - this is what says so.  It is written by block_checkpoint
+        // at each stride stop of a read filling the slot (stored or joined), by restore() when an indexed boundary was
+        // copied into the slot from another, and when a parked image was restored into it (restored_ext); and it is
+        // cleared by restore() for every other request that reads into the slot, when the slot is reset (`sl = BSlot{}`),
+        // when drop_slot trims the cells, when a park releases them, and when a read that gave way is taken on
+        // (`end_partial`), so it never outlives what it described. request_restore.cpp's `indexed_ok()` reads it.
+        int64_t cells_verified = 0;
+        // WHICH conversation the proof above belongs to: the key of its tokens over the WHOLE proved extent, i.e.
+        // key_of(the cells' conversation, cells_verified).  An extent alone cannot name a conversation - the index keeps
+        // one record per (slot, adapter) accumulating a key from every conversation that has ever read into the slot,
+        // and a park no longer drops it, so an earlier conversation's boundary stays reachable after a later one has
+        // overwritten the cells.  Without this, two conversations diverging through this slot let the later one's
+        // extent certify the earlier one's boundary and mount the wrong K/V with nothing to show it.
+        // request_restore.cpp's `indexed_ok()` re-hashes THIS prompt over the same extent and compares: agreement there
+        // means these cells hold this prompt's prefix as far as they are proved, which is exactly what serving the
+        // boundary needs.  A prompt shorter than the proved extent cannot be checked and is refused.
+        // Same lifetime as `cells_verified`.
+        uint64_t cells_owner_key = 0;
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double idle_decode_busy = 0;   ///< decode_busy_s when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged

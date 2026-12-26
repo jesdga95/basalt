@@ -326,7 +326,7 @@ private:
     Flow set_sampling() override { return Flow::proceed; }
     Flow read_to(int64_t) override { return Flow::proceed; }
     bool release_room() override { return true; }
-    bool checkpoint_mount(const ConvCheckpoint&) override { return true; }
+    bool checkpoint_mount(const MountedState&) override { return true; }
 };
 
 struct SlotRunResult {

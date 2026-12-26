@@ -74,6 +74,11 @@ struct Options : CommonOptions {
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
     int64_t vram_segment_mib = model::flag_default::vram_segment_mib;
+    /// --kv-block-index-mib: the MiB a RAM index of per-block running states may hold, so a request whose token prefix
+    /// matches another conversation's can resume at a block boundary of it instead of reading from the start. One state
+    /// per stride checkpoint of a prompt read (prompt_checkpoint_rows), about 63 MiB each, least used and oldest first
+    /// out. 0: off, and the index is never consulted. This is the same figure on both sides: the switch and the budget.
+    int64_t kv_block_index_mib = model::flag_default::kv_block_index_mib;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
     /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  Every expert a chunk

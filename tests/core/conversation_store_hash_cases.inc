@@ -119,7 +119,9 @@ void xxh64_and_parallel_hash_parity() {
         CHECK(s.digest() == want);
     }
 
-    // Incremental prefix key_from_ids_hash parity against key_of (with empty, sorted, and unsorted images).
+    // Incremental prefix key_from_ids_hash parity against key_of (with empty, sorted, and unsorted images). The second
+    // stride is the block index's, 4 * kBlockCells: --kv-block-index-mib probes at --prompt-cache-every multiples, not
+    // at the store's block size, and its keys must match key_of there too.
     {
         std::vector<int32_t> ids(fmt::kBlockCells * 8);
         for (size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int32_t>(i * 37 - 11);
@@ -128,14 +130,18 @@ void xxh64_and_parallel_hash_parity() {
             {{100, 0xaaa1ull}, {4096, 0xbbb2ull}, {12287, 0xccc3ull}, {20000, 0xddd4ull}},
             {{20000, 0xddd4ull}, {100, 0xaaa1ull}, {12288, 0xeee5ull}, {4095, 0xfff6ull}},
         };
-        for (uint64_t adapter : {uint64_t{0}, uint64_t{1}, uint64_t{0xfeedfacecafe1234}}) {
-            for (const auto& imgs : img_sets) {
-                fmt::Xxh64Stream stream(fmt::adapter_seed(adapter));
-                for (int64_t b = 0; b < 8; ++b) {
-                    const size_t c0 = static_cast<size_t>(b * fmt::kBlockCells);
-                    stream.update(ids.data() + c0, static_cast<size_t>(fmt::kBlockCells) * sizeof(int32_t));
-                    const size_t len = c0 + static_cast<size_t>(fmt::kBlockCells);
-                    CHECK(fmt::key_from_ids_hash(stream.digest(), len, imgs) == fmt::key_of(ids.data(), len, imgs, adapter));
+        const int64_t strides[] = {fmt::kBlockCells, 4 * fmt::kBlockCells};
+        for (const int64_t stride : strides) {
+            for (uint64_t adapter : {uint64_t{0}, uint64_t{1}, uint64_t{0xfeedfacecafe1234}}) {
+                for (const auto& imgs : img_sets) {
+                    fmt::Xxh64Stream stream(fmt::adapter_seed(adapter));
+                    size_t fed = 0;
+                    while (fed < ids.size()) {
+                        const size_t take = (size_t) std::min<int64_t>(stride, (int64_t) (ids.size() - fed));
+                        stream.update(ids.data() + fed, take * sizeof(int32_t));
+                        fed += take;
+                        CHECK(fmt::key_from_ids_hash(stream.digest(), fed, imgs) == fmt::key_of(ids.data(), fed, imgs, adapter));
+                    }
                 }
             }
         }
