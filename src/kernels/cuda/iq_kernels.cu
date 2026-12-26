@@ -39,7 +39,6 @@
 #include "iq_kernels_vecdot.cuh"
 #include "iq_kernels_formats.cuh"
 #include "iq_kernels_multi.cuh"
-#include "iq_kernels_mma.cuh"
 #include "iq_kernels_down.cuh"
 #include "mxfp4_cpasync.cuh"
 #include "mxfp4_expert_staged.cuh"
@@ -156,10 +155,6 @@ bool native_grouped_set_dependents(bool on) {
     return prev;
 }
 bool iq_old_kernels() { return g_old_kernels; }
-void iq_set_mmvq_mma(bool on) { g_mmvq_mma = on; g_mmvq_mma_min_t = 1; }   // tests: every column count
-bool iq_mmvq_mma() { return g_mmvq_mma; }
-bool iq_mmvq_mma_available() { return mmvq_mma_sms() > 0; }
-long iq_mmvq_mma_launches() { return g_mmvq_mma_launches.load(std::memory_order_relaxed); }
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
 bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 14 || t == 30; }   // Q6_K: the embedding and the expert gate/up
@@ -367,9 +362,6 @@ void native_expert_set_mode(int mode, int phase) {
 void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 bool native_grouped_v1() { return g_grouped_v1; }
 int native_expert_phase() { return g_exp_phase; }
-void native_grouped_set_mma_hint(bool on) {
-    t_gu_mma_hint = on ? 1 : 0;
-}
 
 namespace {
 
