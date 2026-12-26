@@ -206,6 +206,72 @@ void test_peer_exclusive_and_cpu_share() {
           "positive cpu_share must lower main RAM streaming cost and take no more peer experts");
 }
 
+void test_peer_reduce_joint_optimization() {
+    // 1) Reduction must NEVER worsen the raw optimum (counterexample where a forced 2*T cutoff hurt 35B NVFP4).
+    const PeerRates r35 = analytical_peer_rates(27.9e9, 4.0e11, 1.8e12, 26.3e9, 3.2e11, 1.0e12, true, true, 2048, 512, 1'730'000);
+    for (int64_t T : {512, 1024, 2048, 4096, 6118}) {
+        std::vector<PeerCand> c_raw, c_opt;
+        for (int i = 0; i < 100; ++i) {
+            c_raw.push_back({i, 32, 1'730'000});
+            c_opt.push_back({i, 32, 1'730'000});
+        }
+        const uint64_t act = (uint64_t) T * 2304ull;
+        const PeerDecision dr = balance_peer_layer(r35, T >= 1024, false, T * 8, 128, 128 * 64, 0, 8192, act, c_raw, 0.0, 0);
+        const PeerDecision do_ = balance_peer_layer(r35, T >= 1024, false, T * 8, 128, 128 * 64, 0, 8192, act, c_opt, 0.0, T);
+        check(do_.best_s <= dr.best_s + 1e-15, "joint optimization must never exceed raw best_s");
+        if (!do_.reduce) {
+            check(do_.take == dr.take && do_.best_s == dr.best_s,
+                  "when reduction does not win, take and best_s must match raw exactly");
+        }
+    }
+
+    // 2) peer_rows == T is ineligible; peer_rows between T and 2*T CAN win when main link is saturated.
+    const PeerRates rfn = analytical_peer_rates(27.9e9, 4.0e11, 1.8e12, 26.3e9, 3.2e11, 1.0e12, true, true, 2560, 640, 2'750'000);
+    {
+        std::vector<PeerCand> eq_cands{{0, 256, 2'750'000}, {1, 256, 2'750'000}};
+        const PeerDecision d_eq = balance_peer_layer(rfn, false, false, 4096, 100, 1000, 150'000'000, 10240, 512ull * 2880ull,
+                                                     eq_cands, 0.0, 512);
+        check(!d_eq.reduce, "peer_rows == T must never activate reduction");
+    }
+    {
+        // T = 4096, 100 peer experts x 70 rows = 7000 rows (strictly between T and 2*T) with heavy RAM spill.
+        std::vector<PeerCand> mid_raw, mid_red;
+        for (int i = 0; i < 100; ++i) {
+            mid_raw.push_back({i, 70, 2'750'000});
+            mid_red.push_back({i, 70, 2'750'000});
+        }
+        const uint64_t act = 4096ull * 2880ull;
+        const PeerDecision d_raw = balance_peer_layer(rfn, true, false, 40960, 180, 180 * 128, 160'000'000, 10240, act, mid_raw, 0.0, 0);
+        const PeerDecision d_red = balance_peer_layer(rfn, true, false, 40960, 180, 180 * 128, 160'000'000, 10240, act, mid_red, 0.0, 4096);
+        check(d_red.reduce && d_red.best_s < d_raw.best_s,
+              "reduction must be able to win in (T, 2*T) when main PCIe is saturated");
+    }
+
+    // 3) Strict tie stays raw (reduce == false) and exclusive spill keeps domination invariant.
+    // Choose main_comp_rows=5050 so main compute dominates both raw and reduced at k=20 (exact cost tie).
+    PeerRates r_tie = rfn;
+    r_tie.link0 = 1e12;
+    r_tie.link1 = 1e12;
+    std::vector<PeerCand> tie_raw, tie_red;
+    for (int i = 0; i < 20; ++i) {
+        tie_raw.push_back({i, 50, 1'000'000});
+        tie_red.push_back({i, 50, 1'000'000});
+    }
+    const PeerDecision d_tie_raw = balance_peer_layer(r_tie, false, false, 10000, 50, 5050, 0, 10240, 0, tie_raw, 0.0, 0);
+    const PeerDecision d_tie_red = balance_peer_layer(r_tie, false, false, 10000, 50, 5050, 0, 10240, 0, tie_red, 0.0, 512);
+    check(d_tie_raw.take == 20 && d_tie_red.take == 20 && d_tie_red.best_s == d_tie_raw.best_s && !d_tie_red.reduce,
+          "exact equal raw and reduced costs at k=20 must stay raw");
+
+    std::vector<PeerCand> ex_raw, ex_red;
+    for (int i = 0; i < 60; ++i) {
+        ex_raw.push_back({i, 60, 2'500'000});
+        ex_red.push_back({i, 60, 2'500'000});
+    }
+    const PeerDecision de_raw = balance_peer_layer(rfn, true, true, 32768, 128, 128 * 64, 150'000'000, 10240, 1024ull * 2880ull, ex_raw, 0.6, 0);
+    const PeerDecision de_red = balance_peer_layer(rfn, true, true, 32768, 128, 128 * 64, 150'000'000, 10240, 1024ull * 2880ull, ex_red, 0.6, 1024);
+    check(de_red.best_s <= de_raw.best_s + 1e-15, "peer-exclusive joint optimization must never exceed raw best_s");
+}
+
 }  // namespace
 
 int main() {
@@ -218,6 +284,7 @@ int main() {
     test_cap_rows_and_determinism();
     test_non_fp4_main_mmq_path();
     test_peer_exclusive_and_cpu_share();
+    test_peer_reduce_joint_optimization();
     if (g_fail > 0) {
         std::fprintf(stderr, "prefill_peer_balance_test: %d failure(s)\n", g_fail);
         return 1;

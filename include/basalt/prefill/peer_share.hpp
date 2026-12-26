@@ -37,6 +37,7 @@ public:
         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
         bool fused_act = false;        ///< omit pre-allocated FP32 `h` buffer (allocate lazily only if `!Layer::act_quant`)
         bool reduce_primary = false;   ///< pre-allocate only `out[0]` on peer (allocate `out[1..]` lazily only when `!use_reduce`)
+        int reduce_tokens = 0;         ///< pre-allocate [reduce_tokens, n_embd] FP32 reduction buffer in `open` (fixed; off with `reduce_primary`)
         size_t peer_reserve_bytes = 0; ///< peer VRAM kept free during dynamic staging and optional fallback growth
     };
     /// Device bytes on each card, and pinned host bytes, `open` takes.

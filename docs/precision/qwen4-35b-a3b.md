@@ -170,8 +170,29 @@ and 3 higher, within the 95% interval), so the suite cannot show a small effect 
 Rates are derived from hardware properties and startup host-link measurements (driver-only link facts under `--reproducible`),
 with no startup kernel micro-probing, so the per-layer split is deterministic across starts.
 
+When a layer's peer-side FP32 reduction (`PeerShare::Reduce`) beats raw row return, the peer deterministically accumulates its
+weighted expert outputs into a `[T, N]` FP32 buffer before returning them, and `moe_combine_peer` folds the remaining main/CPU
+experts into that partial sum. That changes FP32 summation order (peer experts first, then router order for the rest) and can shift
+experts between main W4A4 and peer W4A8 at `>= 1,024` tokens; layers where raw return wins stay bitwise identical. Scored over the
+full quality suite (`417` conversations, `205,459` assistant rows, `--kv fp16`, `--expert-cache 2048 --prefill 2048`, RTX 5090 600 W
++ RTX 4090 450 W, identical `2,048` main / `10,240` peer expert placement, `11` conversations changed including all `7` long
+conversations):
+
+| Prompt peer return (20/80, `--prefill 2048`) | Scope | KLD mean | Top-1 | PPL ratio |
+| --- | --- | ---: | ---: | ---: |
+| raw rows (`9c1559b8d`) | all 417 convs (205,459 rows) | 0.07163 ± 0.00379 | 93.607 ± 0.255% | 1.04735 ± 0.00271 |
+| peer-side FP32 reduction | all 417 convs (205,459 rows) | 0.07159 ± 0.00379 | 93.601 ± 0.255% | 1.04743 ± 0.00271 |
+| raw rows (`9c1559b8d`) | 7 long convs (4,011 rows) | 0.05674 ± 0.00276 | 94.216 ± 0.318% | 1.03413 ± 0.00682 |
+| peer-side FP32 reduction | 7 long convs (4,011 rows) | 0.05595 ± 0.00200 | 93.992 ± 0.395% | 1.03800 ± 0.00434 |
+
+Paired on the same rows (2,000 conversation-bootstrap resamples, 1 SE), peer-side reduction changes KLD by `-0.000034 ± 0.000044`,
+top-1 by `-0.0063 ± 0.0059` points (`+85` / `-98` matches over `205,459` rows, within the 95% CI of zero), and PPL ratio by
+`+0.000079 ± 0.000080` across all 417 conversations (`-0.00079 ± 0.00198` KLD and `-0.224 ± 0.277` points on the 7 long
+conversations, 4 lower and 3 higher, within the 95% interval); the other 406 short conversations are bit-identical.
+
 ```sh
 basalt-bench --model Qwen4-35B-A3B-NVFP4.basalt --quality ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 -o json -- --gpu 0,1 --gpu-mode peer --expert-cache 5120 --prefill 2048 --adapt-swaps 0 --peer-adapt-swaps 0
+basalt-bench --model Qwen4-35B-A3B-NVFP4.basalt --quality ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 -o json -- --gpu 0,1 --gpu-mode peer --expert-cache 2048 --prefill 2048 --adapt-swaps 0 --peer-adapt-swaps 0
 ```
 
 ### KV cache

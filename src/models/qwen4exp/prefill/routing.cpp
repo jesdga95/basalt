@@ -134,13 +134,15 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
                 if (!in_ahead) ram_bytes += eb;
             }
         }
+        const int64_t red_cap = (ppc->share && ppc->share->can_reduce((int) T)) ? T : 0;
         const PeerDecision dec = balance_peer_layer(
             ppc->rates, fp4_l, peer_excl, ppc->cap_rows, n_main_exp, main_comp_rows, ram_bytes,
-            N * (int64_t) sizeof(float), peer_act_payload_bytes(T, N), cands, cpu_share);
+            N * (int64_t) sizeof(float), peer_act_payload_bytes(T, N), cands, cpu_share, red_cap);
         for (int i = 0; i < dec.take; ++i) {
             on_peer[(size_t) cands[(size_t) i].expert] = 1;
             rows_peer += cands[(size_t) i].rows;
         }
+        peer_reduce = dec.reduce;
         rows_local = T * K - rows_peer;
     }
     cpu_select();
@@ -164,6 +166,15 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         const int32_t p = fill[(size_t) e]++;
         slot_h[(size_t) i] = p;
         src_h[(size_t) p] = (int32_t) (i / K);
+    }
+    // Reuse dead m.ids_host to hold routing-weight indices for peer slots only when PeerShare::Reduce won.
+    if (peer_reduce) {
+        const int32_t lo = (int32_t) rows_local;
+        const int32_t hi = (int32_t) (rows_local + rows_peer);
+        for (int64_t i = 0; i < T * K; ++i) {
+            const int32_t p = slot_h[(size_t) i];
+            if (p >= lo && p < hi) m.ids_host[(size_t) p] = (int32_t) i;
+        }
     }
     if (grp_mapped) {
         copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);

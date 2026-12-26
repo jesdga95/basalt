@@ -121,17 +121,41 @@ __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32
     const int64_t r = i / per, j = i % per;
     reinterpret_cast<uint4*>(dst)[r * per + j] = reinterpret_cast<const uint4*>(x)[(int64_t) src[r] * per + j];
 }
+template <int KT, bool PEER_ACC>
+__device__ __forceinline__ void moe_combine_stage(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                                  const float* __restrict__ w, const uint16_t* __restrict__ shared,
+                                                  const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t i,
+                                                  int k_dyn, const float* __restrict__ peer_acc, int32_t peer_lo,
+                                                  int32_t peer_hi) {
+    const int64_t t = i / N, d = i % N;
+    float s = PEER_ACC ? peer_acc[i] : 0.0f;
+    if constexpr (KT > 0) {
+#pragma unroll
+        for (int k = 0; k < KT; ++k) {
+            const int32_t sl = slot[t * KT + k];
+            if constexpr (PEER_ACC) {
+                if (sl >= peer_lo && sl < peer_hi) continue;
+            }
+            s = fmaf(w[t * KT + k], Dm[(int64_t) sl * N + d], s);
+        }
+    } else {
+        for (int j = 0; j < k_dyn; ++j) {
+            const int32_t sl = slot[t * k_dyn + j];
+            if constexpr (PEER_ACC) {
+                if (sl >= peer_lo && sl < peer_hi) continue;
+            }
+            s = fmaf(w[t * k_dyn + j], Dm[(int64_t) sl * N + d], s);
+        }
+    }
+    bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+}
 template <int KT>
 __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                    const float* __restrict__ w, const uint16_t* __restrict__ shared,
                                    const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
-    const int64_t t = i / N, d = i % N;
-    float s = 0.0f;
-#pragma unroll
-    for (int k = 0; k < KT; ++k) s = fmaf(w[t * KT + k], Dm[(int64_t) slot[t * KT + k] * N + d], s);
-    bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+    moe_combine_stage<KT, false>(Dm, slot, w, shared, sg, bo, i, KT, nullptr, 0, 0);
 }
 // moe_combine_kernel for a pick count it is not built for
 __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
@@ -139,10 +163,24 @@ __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32
                                        const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T, int k) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
-    const int64_t t = i / N, d = i % N;
-    float s = 0.0f;
-    for (int j = 0; j < k; ++j) s = fmaf(w[t * k + j], Dm[(int64_t) slot[t * k + j] * N + d], s);
-    bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+    moe_combine_stage<0, false>(Dm, slot, w, shared, sg, bo, i, k, nullptr, 0, 0);
+}
+template <int KT>
+__global__ void moe_combine_peer_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                        const float* __restrict__ w, const uint16_t* __restrict__ shared,
+                                        const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T,
+                                        const float* __restrict__ peer_acc, int32_t peer_lo, int32_t peer_hi) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    moe_combine_stage<KT, true>(Dm, slot, w, shared, sg, bo, i, KT, peer_acc, peer_lo, peer_hi);
+}
+__global__ void moe_combine_peer_dyn_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                            const float* __restrict__ w, const uint16_t* __restrict__ shared,
+                                            const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T, int k,
+                                            const float* __restrict__ peer_acc, int32_t peer_lo, int32_t peer_hi) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    moe_combine_stage<0, true>(Dm, slot, w, shared, sg, bo, i, k, peer_acc, peer_lo, peer_hi);
 }
 
 // moe_combine_kernel over BF16 slot rows
