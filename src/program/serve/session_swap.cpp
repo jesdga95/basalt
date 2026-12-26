@@ -420,15 +420,18 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                               (handle.empty() ? "" : " media=" + handle));
         };
         for (size_t i = 0; i + 1 < words.size() && fail.empty();) {
+            std::vector<uint8_t> first_bytes;
+            if (!read_image(i, first_bytes)) { fail = "cannot read the image " + words[i]; break; }
             if (i + 3 < words.size() && session().batches_images()) {
                 // A picture is read ahead while the output before it does not exist yet, so its file cannot be that output.
                 std::vector<std::vector<uint8_t>> files;
+                files.push_back(std::move(first_bytes));
                 std::error_code ec;
-                for (size_t j = i; j + 1 < words.size() && files.size() < kImagesAhead; j += 2) {
-                    if (j > i) {
-                        const std::string& out = words[j - 1];
-                        if (std::filesystem::exists(std::filesystem::path{std::u8string(out.begin(), out.end())}, ec) || ec) break;
-                    }
+                for (size_t j = i + 2; j + 1 < words.size() && files.size() < kImagesAhead; j += 2) {
+                    const std::string& out = words[j - 1];
+                    if (std::filesystem::exists(std::filesystem::path{std::u8string(out.begin(), out.end())}, ec) || ec) break;
+                    const std::string& in = words[j];
+                    if (!std::filesystem::is_regular_file(std::filesystem::path{std::u8string(in.begin(), in.end())}, ec)) break;
                     std::vector<uint8_t> bytes;
                     if (!read_image(j, bytes)) break;   // reported when its turn comes, after the pictures before it
                     files.push_back(std::move(bytes));
@@ -444,9 +447,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                     i += files.size() * 2;
                     continue;
                 }
+                first_bytes = std::move(files.front());
             }
-            std::vector<uint8_t> first_bytes;
-            if (!read_image(i, first_bytes)) { fail = "cannot read the image " + words[i]; break; }
             const auto te = Clock::now();
             basalt::model::ImageEncoding first;
             // An output reused as the next input must be written before that input is read.
