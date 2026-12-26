@@ -35,7 +35,7 @@ Protocol (one line each):
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it, and a read of it that gave way stays in its slot as an idle
     conversation unless the same prompt is held again under another handle.
-    With `INFO left=1`, `LEFT <handle>` -> `LEFT <handle> <tokens of it held>` between two chunks of a read too, no one waits
+    With `INFO left=1`, `LEFT <handle> [adapter=<name>]` -> `LEFT <handle> <tokens of it held>` between two chunks of a read too, no one waits
     for it. With `INFO prefix_min=N`, `PHEAD <handle> <other,...>` replies at once with `PHEAD <handle> <other>:<shared> ...`:
     exact token starts of held prompts, independent of slots and control lines.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`

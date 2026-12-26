@@ -129,8 +129,8 @@ class ParallelSlots(test_parallel.ParallelCase):
         self.assertEqual(self.engine.pick_slot(meet, n), covered[0])
 
     def test_a_match_names_the_adapter_its_run_names(self):
-        """Every PMATCH of a request asks for the adapter that all its GEN lines ask for, those after it gave way too."""
-        self.start(3)
+        """LEFT and PMATCH ask for the same adapter as GEN, including after a yield."""
+        self.start(3, left=True)
         sent, send = [], self.engine._send
         self.engine._send = lambda line, **kw: (sent.append(line), send(line, **kw))[1]
         cancel = threading.Event()
@@ -153,6 +153,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         matches = [line.split() for line in sent if line.startswith("PMATCH ")]
         named = [m for m in matches if runs.get(int(m[1])) == {True}]
         self.assertTrue(named, sent)
+        self.assertIn(f"LEFT {named[0][1]} adapter=Qwen4%20pi", sent)
         for m in matches:
             self.assertEqual(m[2:], ["adapter=Qwen4%20pi"] if runs.get(int(m[1])) == {True} else [], (m, sent))
 
