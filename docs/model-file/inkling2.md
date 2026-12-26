@@ -34,3 +34,23 @@ python3 tools/convert/convert.py --checkpoint Inkling-2-Mini --out Inkling-2-Min
   ranges, the loop's passes, the experts) and its license; the pretokenizer is the checkpoint's o200k split.
 - Every rounding is deterministic and runs once, in pieces by
   worker processes. How each tensor rounds and what it costs in quality: [precision](../precision/inkling2.md).
+
+## Community 2-bit pack
+
+A text-only pack converted from Unsloth's UD-IQ2_XXS GGUF, for 16 GB cards the release pack does not fit whole. The DSpark
+drafter is in it. It is an opt-in, not a default: it agrees less with the reference than the release pack
+([precision](../precision/inkling2.md)).
+
+| Pack | Disk | Top-1 against the reference | Needs |
+|---|---:|---:|---|
+| [`Inkling-2-Mini-UD-IQ2_XXS-dNVFP4.basalt`](https://huggingface.co/DACSBR/Inkling-2-Mini-UD-IQ2_XXS-Basalt) | 10.6 GB | 87.84% (release pack: 97.83%) | a build of `main` at `9705eb4e` or later; 0.11.0 refuses it |
+
+On a 12 GB card part of the experts run from RAM. Simulated on a 16 GB card with about 9.3 GiB free, one `basalt-bench` run
+decoded 98 (conv), 240 (struct) and 106 (prose) tokens/s and read 16K at 2,769 tokens/s.
+
+SHA-256: `82b37203810f450133158f8327ead618f3e36a6b9e13dad5da7231f394684e3f`
+
+```sh
+hf download DACSBR/Inkling-2-Mini-UD-IQ2_XXS-Basalt Inkling-2-Mini-UD-IQ2_XXS-dNVFP4.basalt --local-dir models
+bin/basalt serve models/Inkling-2-Mini-UD-IQ2_XXS-dNVFP4.basalt
+```
