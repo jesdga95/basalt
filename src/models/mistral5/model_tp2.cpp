@@ -540,7 +540,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     std::string err;
     const Geometry& g = pack_.geo;
-    if (req.gpus.cards.size() != 2) return fail("--gpu-mode tensor requires exactly 2 GPUs");
+    if (req.gpus.cards.size() < 2) return fail("--gpu-mode tensor requires at least 2 GPUs");
     if (req.sessions > 1) return fail("--gpu-mode tensor supports --max-running 1 only");
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
@@ -803,6 +803,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     TpExpertStore::Config ecfg;
     ecfg.dev0 = device_;
     ecfg.dev1 = dev1_;
+    for (size_t i = 2; i < req.gpus.cards.size(); ++i) ecfg.peer_devs.push_back(req.gpus.cards[i].device);
     ecfg.n_layers = (int) pack_.experts.size();
     ecfg.n_moe = g.n_moe;
     ecfg.n_expert = g.n_expert;
