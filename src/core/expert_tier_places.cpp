@@ -14,6 +14,12 @@ uint8_t* ExpertTier::place_ptr(int layer, int place) const {
     return ram_[(size_t) layer] + (size_t) off;
 }
 
+const uint8_t* ExpertTier::pinned_device(int layer, int e) const {
+    const uint8_t* at = (size_t) layer < ram_device_.size() ? ram_device_[(size_t) layer] : nullptr;
+    const uint8_t* blob = at ? pinned_blob(layer, e) : nullptr;
+    return blob ? at + (blob - ram_[(size_t) layer]) : nullptr;
+}
+
 uint64_t ExpertTier::held_bytes(int layer) const {
     if (!exact_places(layer)) return s_.layers[(size_t) layer].blob_bytes * (uint64_t) cover_;
     uint64_t n = 0;

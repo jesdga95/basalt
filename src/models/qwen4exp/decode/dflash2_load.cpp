@@ -135,7 +135,9 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     const uint64_t solo = (uint64_t) (c.block - 1) * N * 4 + kernels::candidate_path_pair_floats(c.block - 1, c.top_k) * 4;
     const uint64_t att = kernels::gqa_decode_scratch_floats(cap + c.block, (int) rows, c.n_head, c.head_dim) * 4;
     // the head's top-k scratch (rows of an int8 head of these bytes, at most)
-    const uint64_t topk = kernels::head_topk::scratch_bytes((int64_t) (head_bytes / (uint64_t) g.n_embd), (int) rows);
+    const int64_t head_rows = (int64_t) (head_bytes / (uint64_t) g.n_embd);
+    const uint64_t topk = std::max(kernels::head_topk::scratch_bytes(head_rows, (int) rows),
+                                   kernels::head_topk::screen_scratch_bytes(head_rows, (int) rows));
     return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + (64ull << 20);
 }
 
@@ -162,6 +164,27 @@ bool Dflash2Drafter::map_selector_codebooks(const uint16_t* pred, const uint16_t
     succ_host_ = succ_host;
     pred_all_ = static_cast<const uint16_t*>(pred_device);
     succ_all_ = static_cast<const uint16_t*>(succ_device);
+    return true;
+}
+
+bool Dflash2Drafter::release_selector_pins() {
+    if (!pred_host_ || !succ_host_) return false;
+    const size_t bytes = (size_t) sel_rows_ * c_.rank * sizeof(uint16_t);
+    bool ok = true;
+    auto* tables = static_cast<uint16_t*>(dev(2 * bytes, ok));
+    if (!tables) return false;
+    auto* next = tables + bytes / sizeof(uint16_t);
+    if (cudaMemcpy(tables, pred_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(next, succ_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    // Keep the listed rows. No graph has captured the unlisted rows' addresses yet.
+    pred_all_ = tables;
+    succ_all_ = next;
+    if (cudaFreeHost(pred_host_) != cudaSuccess) return false;
+    pred_host_ = nullptr;
+    if (cudaFreeHost(succ_host_) != cudaSuccess) return false;
+    succ_host_ = nullptr;
+    basalt::log::warn("basalt dflash2", "moved selector codebooks to the device to release %.1f MiB for verify staging",
+                      (double) (2 * bytes) / 1048576.0);
     return true;
 }
 

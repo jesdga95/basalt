@@ -232,6 +232,7 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     first_mask_.clear();
     state_.after_header = n_prompt > 0 && prompt[n_prompt - 1] == pv_.block_header;
     has_grammar_ = (bool) rg.grammar;
+    unique_keys_ = has_grammar_ && rg.unique_json_keys;
     hold_calls_ = has_grammar_ && !tool_form().call_start.empty() && pv_.header_end >= 0 && !call_names_.empty();
     header_open_ = -1;
     role_.clear();
@@ -491,16 +492,22 @@ bool Guard::feed_state(State& s, int32_t token) const {
             return accept_ok();
         }
     }
-    if (s.st.accept(b, token)) {
+    const bool accepted = unique_keys_ ? accept_with_keys(s, token, b) : s.st.accept(b, token);
+    if (accepted) {
         if (hold_calls_) note_said(s, token, b);
         if (s.blocks) s.phase = Phase::answer;
         s.can_open_think = false;
         return accept_ok();
     }
     if (s.blocks && s.phase == Phase::opened && s.header_starts_call) {
-        GrammarState cs = s.st.clone();
-        if (cs.accept(pv_.vocab->bytes(pv_.block_header), pv_.block_header) && cs.accept(b, token)) {
-            s.st = std::move(cs);
+        if (unique_keys_ ? accept_header_call_with_keys(s, token, b) : [&] {
+                GrammarState cs = s.st.clone();
+                if (cs.accept(pv_.vocab->bytes(pv_.block_header), pv_.block_header) && cs.accept(b, token)) {
+                    s.st = std::move(cs);
+                    return true;
+                }
+                return false;
+            }()) {
             s.blocks = false;
             s.header_starts_call = false;
             s.phase = Phase::answer;
@@ -725,6 +732,11 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
     }
 
     if (hold_calls_) forbid_held(n_words, bits);
+
+    if (unique_keys_ && has_grammar_ && !state_.thinking &&
+        (!state_.blocks || (state_.phase != Phase::between && state_.phase != Phase::done))) {
+        forbid_dup_keys(n_words, bits);
+    }
 
     if (user_bias.size() == n) {
         for (size_t w = 0; w < n_words; ++w) {

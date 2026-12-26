@@ -4,6 +4,7 @@
 // do not depend on the tile shape or the pairs beside it (expert_tile.cuh), so the shapes below serve every window.
 #include "basalt/kernels/moe_ffn.hpp"
 
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -29,7 +30,6 @@ namespace xt = basalt::kernels::xt;
 // Ornith-1.5-122B's 3072 x 1024
 constexpr int kHidden = 2048, kFf = 512;
 constexpr int kOrnWidth = 3072, kOrnFf = 1024;
-constexpr int kMaxTileDevs = 64;
 
 void check_err(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -153,18 +153,6 @@ NativeExpertLayout layout_of(const Experts& e) {
     return L;
 }
 
-void ensure_smem(const void* kern, size_t smem) {
-    if (smem <= 44 * 1024) return;
-    static thread_local std::vector<std::pair<const void*, int>> set_kerns;
-    int dev = 0;
-    check_err(cudaGetDevice(&dev), "moe tile device");
-    for (const auto& kd : set_kerns) {
-        if (kd.first == kern && kd.second == dev) return;
-    }
-    check_err(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem), "moe tile smem");
-    set_kerns.emplace_back(kern, dev);
-}
-
 // Launches a kernel in the mode matching the PDL launch state: only the PDL instantiation emits griddepcontrol.wait /
 // launch_dependents, while the plain instantiation avoids wait overhead when PDL is off.
 template<typename KT, typename KF, typename... Args>
@@ -177,98 +165,43 @@ void launch_kernel_mode(bool pdl, KT kt, KF kf, dim3 grid, dim3 block, size_t sm
     }
 }
 
-template<typename KT, typename KF, typename... Args>
-void launch_tile(KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
-    const bool pdl = pdl_will_launch((const void*) kt);
-    ensure_smem(pdl ? (const void*) kt : (const void*) kf, smem);
-    launch_kernel_mode(pdl, kt, kf, grid, block, smem, s, args...);
+template<auto KT, auto KF, typename... Args>
+void launch_tile(dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
+    const bool pdl = pdl_will_launch((const void*) KT);
+    check_err(pdl ? cuda_launch::ensure_dynamic_smem<KT>(smem) : cuda_launch::ensure_dynamic_smem<KF>(smem), "moe tile smem");
+    launch_kernel_mode(pdl, KT, KF, grid, block, smem, s, args...);
 }
 
 void launch_rows_f16(const float* x, int rows, int hidden, uint16_t* xh, cudaStream_t s) {
     const int words = rows * hidden / 2;
     if (words <= 0) return;
-    launch_tile(rows_kernel<true>, rows_kernel<false>, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x,
-                words, reinterpret_cast<uint32_t*>(xh));
+    launch_tile<rows_kernel<true>, rows_kernel<false>>(dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x,
+                                                       words, reinterpret_cast<uint32_t*>(xh));
 }
 
-bool compact_sm() {
-    static thread_local int cached_dev = -1;
-    static thread_local bool cached = false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        cached_dev = -1;
-        cached = false;
-        return false;
-    }
-    if (cached_dev != dev) {
-        int integrated = 0, sms = 0;
-        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess
-            && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
-            cached = integrated != 0 && sms > 0 && sms <= kCompactSmMax;
-            cached_dev = dev;
-        } else {
-            (void) cudaGetLastError();
-            cached_dev = -1;
-            cached = false;
-        }
-    }
-    return cached;
-}
+bool compact_sm() { return cuda_launch::is_compact_integrated(-1, kCompactSmMax); }
 
 template<class C>
 void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS);
-    launch_tile(xt::gate_up_kernel<xt::kMxfp8, kHidden, C, true>, xt::gate_up_kernel<xt::kMxfp8, kHidden, C, false>,
-                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+    launch_tile<xt::gate_up_kernel<xt::kMxfp8, kHidden, C, true>, xt::gate_up_kernel<xt::kMxfp8, kHidden, C, false>>(
+        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
 }
 
 template<int K, class C>
 void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
-    launch_tile(xt::down_kernel<xt::kMxfp8, K, C, NoFinish, true>, xt::down_kernel<xt::kMxfp8, K, C, NoFinish, false>,
-                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
+    launch_tile<xt::down_kernel<xt::kMxfp8, K, C, NoFinish, true>, xt::down_kernel<xt::kMxfp8, K, C, NoFinish, false>>(
+        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
 }
 
 // Persistent kernel shared-memory attribute and occupancy cache, per (kernel, device).
 template<class C, auto KT, auto KF>
 int persistent_grid(int items, bool pdl) {
-    static std::mutex mu;
-    static std::atomic<bool> ready[kMaxTileDevs] = {};
-    static int res_pdl[kMaxTileDevs] = {};
-    static int res_plain[kMaxTileDevs] = {};
-    int dev = 0;
-    check_err(cudaGetDevice(&dev), "moe tile device");
-    int resident = 0;
-    if (dev >= 0 && dev < kMaxTileDevs && ready[dev].load(std::memory_order_acquire)) {
-        resident = pdl ? res_pdl[dev] : res_plain[dev];
-    } else {
-        std::lock_guard<std::mutex> lock(mu);
-        if (dev >= 0 && dev < kMaxTileDevs && ready[dev].load(std::memory_order_relaxed)) {
-            resident = pdl ? res_pdl[dev] : res_plain[dev];
-        } else {
-            if (C::SMEM > 44 * 1024) {
-                check_err(cudaFuncSetAttribute((const void*) KT, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::SMEM),
-                          "moe tile smem");
-                check_err(cudaFuncSetAttribute((const void*) KF, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::SMEM),
-                          "moe tile smem");
-            }
-            int sms = 0, per_t = 0, per_f = 0;
-            check_err(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "moe tile sms");
-            check_err(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_t, (const void*) KT, C::NT, C::SMEM),
-                      "moe tile occ");
-            check_err(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_f, (const void*) KF, C::NT, C::SMEM),
-                      "moe tile occ");
-            const int rt = sms * (per_t > 0 ? per_t : 1);
-            const int rf = sms * (per_f > 0 ? per_f : 1);
-            if (dev >= 0 && dev < kMaxTileDevs) {
-                res_pdl[dev] = rt;
-                res_plain[dev] = rf;
-                ready[dev].store(true, std::memory_order_release);
-            }
-            resident = pdl ? rt : rf;
-        }
-    }
+    cudaError_t err = cudaSuccess;
+    const int resident = pdl ? cuda_launch::persistent_blocks<KT, C::NT, C::SMEM>(-1, &err)
+                             : cuda_launch::persistent_blocks<KF, C::NT, C::SMEM>(-1, &err);
+    check_err(err, "moe tile persistent");
     return items < resident ? items : resident;
 }
 
@@ -428,15 +361,15 @@ template<int TY, int KH, int KF, class C>
 void layout_gate_up_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h,
                         cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (2 * KF / C::ROWS);
-    launch_tile(xt::gate_up_kernel<TY, KH, C, true>, xt::gate_up_kernel<TY, KH, C, false>, dim3((unsigned) items),
-                dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, xh, h);
+    launch_tile<xt::gate_up_kernel<TY, KH, C, true>, xt::gate_up_kernel<TY, KH, C, false>>(
+        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, xh, h);
 }
 
 template<int TY, int KH, int KF, class C>
 void layout_down_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (KH / C::ROWS);
-    launch_tile(xt::down_kernel<TY, KF, C, NoFinish, true>, xt::down_kernel<TY, KF, C, NoFinish, false>,
-                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, h, y, NoFinish{}, false);
+    launch_tile<xt::down_kernel<TY, KF, C, NoFinish, true>, xt::down_kernel<TY, KF, C, NoFinish, false>>(
+        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, h, y, NoFinish{}, false);
 }
 
 template<int TY, int KH, int KF>

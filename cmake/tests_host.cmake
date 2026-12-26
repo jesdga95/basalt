@@ -20,6 +20,11 @@ set_tests_properties(ram_table_shared_processes_test PROPERTIES TIMEOUT 900)
 add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
 target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})
 basalt_cpu_test(NAME gpu_mem_info_test COMMAND gpu_mem_info_test)
+# a window's work captured as a graph, or run direct when the graph finds no device memory (CPU only).
+add_executable(capture_or_direct_test tests/core/capture_or_direct_test.cpp)
+target_link_libraries(capture_or_direct_test PRIVATE core ${_gpu_runtime_target})
+basalt_embed_manifest(capture_or_direct_test)
+basalt_cpu_test(NAME capture_or_direct_test COMMAND capture_or_direct_test)
 
 # A path carried as UTF-8 reaching the OS intact: the seam in both directions, and a path past 260 chars
 # (longPathAware). The program also runs itself as a child with a non-ASCII name as one argument, which is how a
@@ -321,6 +326,12 @@ target_include_directories(idle_expiry_test PRIVATE src/program/serve)
 target_link_libraries(idle_expiry_test PRIVATE warnings)
 basalt_cpu_test(NAME idle_expiry_test COMMAND idle_expiry_test)
 set_tests_properties(idle_expiry_test PROPERTIES TIMEOUT 60)
+# idle-conversation ordering for KV pool yields: idle_yield_policy.hpp (CPU only)
+add_executable(idle_yield_policy_test tests/program/idle_yield_policy_test.cpp)
+target_include_directories(idle_yield_policy_test PRIVATE src/program/serve)
+target_link_libraries(idle_yield_policy_test PRIVATE warnings)
+basalt_cpu_test(NAME idle_yield_policy_test COMMAND idle_yield_policy_test)
+set_tests_properties(idle_yield_policy_test PROPERTIES TIMEOUT 60)
 # the stay-awake guard's sync decisions: release on SLEEP, re-acquire on WAKE, the no-op and refused paths
 # (stay_awake_sync.hpp over recording steps, CPU only)
 add_executable(stay_awake_sync_test tests/program/stay_awake_sync_test.cpp)
@@ -560,6 +571,13 @@ target_link_libraries(sfx_sync_task_test PRIVATE Threads::Threads warnings)
 basalt_embed_manifest(sfx_sync_task_test)
 basalt_cpu_test(NAME sfx_sync_task_test COMMAND sfx_sync_task_test)
 set_tests_properties(sfx_sync_task_test PROPERTIES TIMEOUT 60)
+# preemptive idle-slot eviction before cold prefill while preserving warm grace (CPU only)
+add_executable(preempt_idle_evict_test tests/program/preempt_idle_evict_test.cpp)
+target_include_directories(preempt_idle_evict_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(preempt_idle_evict_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(preempt_idle_evict_test)
+basalt_cpu_test(NAME preempt_idle_evict_test COMMAND preempt_idle_evict_test)
+set_tests_properties(preempt_idle_evict_test PROPERTIES TIMEOUT 60)
 set_tests_properties(protocol_lines_test PROPERTIES TIMEOUT 60)
 add_executable(auto_plan_test tests/program/auto_plan_test.cpp)
 target_link_libraries(auto_plan_test PRIVATE engine_session warnings)
@@ -577,6 +595,7 @@ add_executable(grammar_tests
   tests/program/grammar_guard_drafts_test.cpp
   tests/program/grammar_guard_calls_test.cpp
   tests/program/grammar_guard_replies_test.cpp
+  tests/program/grammar_guard_keys_test.cpp
   tests/program/grammar_schema_test.cpp
   tests/program/grammar_schema_forms_test.cpp
   tests/program/grammar_schema_pattern_test.cpp
