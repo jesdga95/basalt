@@ -472,9 +472,10 @@ void bench_mla() {
         MlaArgs a;
         a.heads = heads;
         const int W = a.rank + a.rope, cap = ring ? ring : n, stride = 2056;
-        float *qc = dev(randn((size_t) 8 * heads * W, 0.3f)), *sk = dev(randn(heads)), *lat = devf((size_t) 8 * heads * a.rank);
-        std::vector<int32_t> firsts(8), counts(8, n), cl((size_t) 8 * stride);
-        for (int t = 0; t < 8; ++t) {
+        const int rows = 256;
+        float *qc = dev(randn((size_t) rows * heads * W, 0.3f)), *sk = dev(randn(heads)), *lat = devf((size_t) rows * heads * a.rank);
+        std::vector<int32_t> firsts(rows), counts(rows, n), cl((size_t) rows * stride);
+        for (int t = 0; t < rows; ++t) {
             firsts[t] = ring ? 7 : 0;
             for (int j = 0; j < stride; ++j) cl[(size_t) t * stride + j] = (j * 9 + t) % cap;
         }
@@ -495,19 +496,25 @@ void bench_mla() {
             a.row = row;
             const size_t span = (size_t) cap * kv_row_bytes(row);
             const size_t ncopies = pool / span;
-            for (int T : {1, 2, 6}) {
-                const double u = timed(200, [&](int i) {
+            for (int T : {1, 2, 6, rows}) {
+                const double u = timed(T == rows ? 20 : 200, [&](int i) {
                     const uint8_t* cache = wp + (i % ncopies) * span;
                     if (kv_packed(row)) mla_attend(qc, cache, rs, T, sk, a, ring, maxc, work, lat, st);
                     else mla_attend(qc, (const uint16_t*) cache, rs, T, sk, a, ring, maxc, work, lat, st);
                 });
+                if (T == rows) {
+                    const double flops = 2.0 * T * heads * n * (W + a.rank);
+                    std::printf("bench: attend %s %d heads, %d cells, %d rows: %.2f us (%.1f TFLOP/s of QK and PV)\n",
+                                kv_row_name(row), heads, n, T, u, flops / u / 1e6);
+                    continue;
+                }
                 // Count unique cache bytes once across all heads and rows, excluding indices and workspace.
                 const double bytes = (double) n * kv_row_bytes(row);
                 std::printf("bench: attend %s %d heads, %d cells, %d rows: %.2f us (%.0f GB/s of the cells)\n",
                             kv_row_name(row), heads, n, T, u, bytes / u / 1e3);
             }
         }
-        cudaFree(work);
+        cudaFree(qc); cudaFree(sk); cudaFree(lat); cudaFree(df); cudaFree(dc); cudaFree(dl); cudaFree(work);
     }
     cudaFree(wp);
     cudaEventDestroy(e0);
@@ -559,12 +566,12 @@ static bool check_latent(KvRow format, const uint8_t* row, float* dec, const flo
 // A chunk of rows over compressed rows: against the plain reference over the decoded rows, against the window
 // kernel row by row, and a row's output alone among 9 rows. Every decode window: against the reference, and the same bits
 // as its rows alone.
-static void test_cache_chunk(KvRow format) {
+static void test_cache_chunk(KvRow format, int heads = 32) {
     MlaArgs a;
     a.row = format;
     const char* name = kv_row_name(format);
     const int rb = kv_row_bytes(format);
-    a.heads = 32;
+    a.heads = heads;
     const int W = a.rank + a.rope, Q = a.nope + a.rope, N = 1200, T = 12, stride = 1300;
     std::vector<float> q = randn((size_t) N * a.heads * Q), qabs = randn((size_t) N * a.heads * a.rank, 0.3f), kvraw = randn((size_t) N * W, 2.f),
                        norm = randn(a.rank, 0.5f), sinks = randn(a.heads);
@@ -646,6 +653,21 @@ static void test_cache_chunk(KvRow format) {
         }
         char label[64];
         std::snprintf(label, sizeof label, "mla_attend %s chunk, %s", name, use_cells ? "cells" : "spans");
+        std::printf("%-30s %016llx\n", "  output hash", (unsigned long long) fnv(got));
+        if (format == KvRow::Int8) {
+            // The tensor cores should see the same values as the independently decoded cache rounded to FP16.
+            std::vector<uint16_t> converted(dec.size());
+            std::transform(dec.begin(), dec.end(), converted.begin(), to_f16);
+            uint16_t* dh = dev(converted);
+            MlaArgs half = a;
+            half.row = KvRow::Fp16;
+            mla_attend(dqcur, dh, rs, T, ds, half, 0, N, work, dlat, nullptr);
+            const auto unpacked = host(dlat, got.size());
+            const bool same = std::memcmp(got.data(), unpacked.data(), got.size() * sizeof(float)) == 0;
+            std::printf("%-30s %s\n", "  CPU unpack to FP16", same ? "bitwise" : "FAIL");
+            failures += !same;
+            cudaFree(dh);
+        }
         report(label, got, ref, 1e-3);
         if (format != KvRow::Fp8) {
             report("  window against CPU", std::vector<float>(win.begin(), win.end()), ref, 1e-4);
@@ -662,10 +684,11 @@ static void test_cache_chunk(KvRow format) {
             std::printf("%-30s %s\n", "  window width", same ? "bitwise" : "FAIL");
             failures += !same;
         }
-        if (!use_cells) {
-            RowSpans r9;
+        {
+            RowSpans r9 = rs;
             r9.firsts = df + 1;
             r9.counts = dcnt + 1;
+            if (use_cells) r9.cells = dcl + stride;
             mla_attend(dqcur + (size_t) a.heads * W, dc, r9, 9, ds, a, 0, N, work, d1, nullptr);
             const bool same = std::memcmp(host(d1, (size_t) a.heads * a.rank).data(), got.data() + (size_t) a.heads * a.rank, (size_t) a.heads * a.rank * 4) == 0;
             std::printf("%-30s %s\n", "  row independence", same ? "bitwise" : "FAIL");
@@ -682,6 +705,8 @@ void test_fp8_chunk() {
     test_cache_chunk(KvRow::Int8);
     rng = saved;
     test_cache_chunk(KvRow::Nvfp4);
+    rng = saved;
+    test_cache_chunk(KvRow::Int8, 16);   // one group of heads
     rng = saved;
 }
 

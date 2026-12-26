@@ -11,6 +11,7 @@
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/models/context_room.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -124,8 +125,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     p.host.available = ask.host_available;
     if (req.sessions > 1) {
         p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
-    } else if (req.vision) {
-        p.why = "mistral5: --gpu-mode tensor does not support --vision";
+    } else if (req.vision && !g.vision) {
+        p.why = "mistral5: --vision: the pack has no image encoder";
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full is not supported with mistral5";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
@@ -251,7 +252,12 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
     p.host.pinned += TpPromptPath::host_bytes(vr);
     platform::HostMemory hm;
-    const uint64_t pin = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
+    const bool have_hm = platform::host_available_memory(hm);
+    const uint64_t pin = have_hm ? hm.pinnable : ask.host_available;
+    // plan_tp2 stages the encoder before opening the expert store. The dry run has not paid for it yet.
+    if (req.vision && g.vision)
+        p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, hm, platform::ram_reserve())
+                                 : ImageEncoder::staged_bytes_ring(g);
     const bool store_mtp = layers == g.n_moe + 1;
     TpSlotSplit sp, sp_full;
     std::string reason;
@@ -434,8 +440,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
     } else if (sz.need + c.reserve > available) {
-        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(available >> 20) +
-                " MiB available; lower --max-context or use --kv int8";
+        p.why = models::context_room_refusal(want, sz.need + c.reserve, c.reserve, available);
     }
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
