@@ -702,10 +702,6 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.lead_copies = true;
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
-    if (const char* pw = std::getenv("BASALT_PLACE_SCALE")) {   // placement sensitivity experiment (fixed total copies)
-        const double sc = std::atof(pw);
-        for (float& w : s.layer_weights) w = (float) (1.0 + (w - 1.0) * sc);
-    }
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;

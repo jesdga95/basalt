@@ -17,7 +17,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -210,18 +209,11 @@ struct SyncArgs {
     uint32_t* timeout_flag;
     uint64_t* my_words;
     uint64_t* peer_words;
-    unsigned long long* tpseg = nullptr;
-    unsigned long long* tpseg_n = nullptr;
 };
 
-static unsigned long long* g_tpseg_mapped = nullptr;
-static unsigned long long* g_tpseg_n_mapped = nullptr;
 SyncArgs sync_args(const TpSync& s) {
-    SyncArgs sa{s.my_recv_f32, s.peer_recv_f32, s.max_f32_elems, s.rank, s.my_epoch, s.my_sig, s.peer_sig,
-                s.arrive_cnt, s.local_ready, s.d_abort, s.d_timeout, s.my_words, s.peer_words};
-    static const bool tpseg_on = std::getenv("BASALT_TP_TIMING") != nullptr;
-    if (tpseg_on) { sa.tpseg = g_tpseg_mapped; sa.tpseg_n = g_tpseg_n_mapped; }
-    return sa;
+    return SyncArgs{s.my_recv_f32, s.peer_recv_f32, s.max_f32_elems, s.rank, s.my_epoch, s.my_sig, s.peer_sig,
+                    s.arrive_cnt, s.local_ready, s.d_abort, s.d_timeout, s.my_words, s.peer_words};
 }
 
 }  // namespace

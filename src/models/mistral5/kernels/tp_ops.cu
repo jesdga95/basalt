@@ -9,7 +9,6 @@
 // own, then `rank 0 + rank 1` in that order on both ranks (IEEE addition commutes, so both ranks hold the same bits).
 // Every kernel launched through launch_pdl calls pdl_wait() before its first global load (tools/check_pdl_order.py).
 #include "tp_exchange.cuh"
-#include "basalt/log.hpp"
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -61,22 +60,37 @@ latent_masked_sum_kernel(const float* e, const float* w, const int32_t* ids, con
 
 // A block per row (width <= 4096, so a thread holds at most 4 float4 of it).
 // Wait on host doorbell while also exiting early on a TP pair abort.
-#include "tp_latent_ar_norm_helpers.cuh"
+__device__ __forceinline__ bool doorbell_spin_tp(const uint32_t* flag, uint32_t want, const uint32_t* bell_abort,
+                                                 const uint32_t* tp_abort, uint32_t* timeout_flag, int abort_every) {
+    int until_abort = abort_every;
+    for (;;) {
+        if (--until_abort == 0) {
+            if (bell_abort && bk::doorbell_load_relaxed(bell_abort)) {
+                if (tp_abort && timeout_flag) give_up(tp_abort, timeout_flag);
+                return false;
+            }
+            if (tp_abort && bk::doorbell_load_relaxed(tp_abort)) return false;
+            until_abort = abort_every;
+        }
+        if (bk::doorbell_load_relaxed(flag) == want) {
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+            return true;
+        }
+        spin_pause();
+    }
+}
 
 template <bool kMulti, bool kP2P, bool kMerge>
 __global__ void __launch_bounds__(kRowThreads)
 tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask, int k, int width,
                          const float* norm, float eps, float* out, const unsigned long long* ring_tab,
                          const float* host_rows, MoeBell* bell, const uint32_t* seq, SyncArgs sa) {
-    const uint64_t tp_t0 = sa.tpseg != nullptr ? clock64() : 0;
     bk::pdl_wait();
     __shared__ uint64_t s_ep;
     __shared__ uint32_t s_host_ok;
-    __shared__ uint64_t s_tp1, s_tp2, s_tp3;
     const int tid = threadIdx.x;
     const int64_t r = blockIdx.x;
     if (tid == 0) {
-        s_tp1 = tp_t0;  // non-CPU rows: no doorbell wait, bell segment = 0
         s_ep = next_epoch<kMulti>(sa.my_epoch);
         s_host_ok = 1u;
     }
@@ -93,7 +107,6 @@ tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, con
         if (row_cpu) {
             if (tid == 0) s_host_ok = doorbell_spin_tp(&bell->done, *seq, &bell->abort, sa.abort_flag, sa.timeout_flag, 8);
             __syncthreads();
-            if (tid == 0) s_tp1 = clock64();
         }
     }
     const bool host_ok = kMerge ? (s_host_ok != 0u) : false;
@@ -107,13 +120,11 @@ tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, con
         }
     }
     __syncthreads();
-    if (tid == 0) s_tp2 = clock64();
     bk::pdl_launch_dependents();
     const bool failed = tid == 0 &&
         !exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
                                sa.timeout_flag);
     if (__syncthreads_or(failed)) return;
-    if (tid == 0) s_tp3 = clock64();
 
     float ss = 0.f;
 #pragma unroll
@@ -135,8 +146,6 @@ tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, con
             o[v] = make_float4(reg[i].x * inv * g.x, reg[i].y * inv * g.y, reg[i].z * inv * g.z, reg[i].w * inv * g.w);
         }
     }
-    if (sa.tpseg != nullptr && blockIdx.x == 0 && tid == 0)
-        tpseg_accumulate(sa.tpseg, sa.tpseg_n, tp_t0, s_tp1, s_tp2, s_tp3);
 }
 
 // One warp: lane l carries val[4 l .. 4 l + 3] (n <= 128).
@@ -524,12 +533,9 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
     cudaStream_t cs = (cudaStream_t) stream;
     if (!norm || !aligned16(e) || !aligned16(out) || !aligned16(norm) || (bell != nullptr && !aligned16(host_rows)))
         throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: non-null norm and 16-byte alignment required");
-    tpseg_note_launch();
     const bool fast = k >= 1 && (width & 3) == 0 && width <= 4096 && rows <= kBatchCap &&
                       (int64_t) rows * width <= sync.max_f32_elems;
     if (!fast) {
-        static bool tp_slow_reported = false;
-        if (!tp_slow_reported) { tp_slow_reported = true; basalt::log::info("basalt mistral5", "TPSEG slow-path first hit rows=%d width=%d k=%d cap=%d maxelems=%lld", rows, width, k, (int) kBatchCap, (long long) sync.max_f32_elems); }
         if (bell != nullptr) moe_merge(ids, rows, k, ring_tab, host_rows, const_cast<float*>(e), width, bell, seq, stream);
         latent_masked_sum(e, w, ids, own_mask, rows, k, width, out, stream);
         bk::tp_allreduce_f32(out, out, rows * width, sync, stream);
