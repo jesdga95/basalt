@@ -35,5 +35,10 @@ int main() {
     check(usage_counts_wanted(1, 1, false, 0), "one card, experts not all resident: usage counted (upstream)");
     check(!usage_counts_wanted(1, 0, true, 64), "elastic KV, no adaptive swaps: no usage counts");
     check(!usage_counts_wanted(0, 1, false, 64), "no adaptation rounds: no usage counts");
+    using basalt::models::qwen4exp::serve::surprise_weight;
+    check(surprise_weight(1.0) == 1.0f, "full acceptance: neutral weight");
+    check(surprise_weight(0.0) == 2.0f, "no acceptance: clamped at the ceiling");
+    check(surprise_weight(0.5) == 1.5f, "half acceptance: 1.5x");
+    check(surprise_weight(-1.0) == 2.0f && surprise_weight(2.0) == 0.5f, "out-of-range acceptance: clamped both ways");
     return failures ? 1 : 0;
 }

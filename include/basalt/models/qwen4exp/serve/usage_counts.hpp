@@ -13,4 +13,12 @@ inline bool usage_counts_wanted(int64_t adapt_every, int64_t adapt_swaps, bool a
     return adapt_every > 0 && adapt_swaps > 0 && (!all_resident || kv_floor > 0);
 }
 
+/// Surprisal-style modulation of the routing-count weight from a session's draft-acceptance EMA: low
+/// acceptance means the model is surprised by the content, so the experts firing in such windows earn
+/// retention credit faster. Clamped so it modulates retention, never dominates it.
+inline float surprise_weight(double acceptance_ema, float beta = 1.0f, float lo = 0.5f, float hi = 2.0f) {
+    const float x = 1.0f + beta * (float) (1.0 - acceptance_ema);
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
 }  // namespace basalt::models::qwen4exp::serve
