@@ -253,6 +253,7 @@ public:
     // a short prompt reads as windows of kRows rows beside other requests (the rows of a session window)
     int prompt_fold_window() const override { return kRows; }
     int prompt_fold_rows() const override { return kRows; }
+    int64_t prompt_fold_turn_limit() const override { return m_.tp2() ? chunk_from() : 0; }
     bool prompt_fold_with_company() const override { return true; }
     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
@@ -612,6 +613,7 @@ private:
     bool batch_any_paged_ = false;           // tensor mode: any segment in the batch exceeds kv-resident
     bool batch_all_head_ = false;            // tensor mode: every segment has sg.head == sg.rows (H == rows)
     bool batch_no_head_ = false;             // tensor mode: every segment has sg.head == 0 (H == 0)
+    bool batch_mix_full_fold_ = false;       // tensor mode: every headless segment in a mixed batch is a full kRows fold
     bool batch_div_ = false;                 // tensor mode: batch draft-in-verify active for this window
 };
 

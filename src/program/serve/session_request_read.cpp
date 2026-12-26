@@ -232,7 +232,7 @@ Flow SessionRequest::read_to(int64_t to) {
     int fw = rt_.session().prompt_fold_window();
     const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
     if (fw > 1 && rt_.session().prompt_fold_with_company()) {   // alone, the prompt reads in one go: sharing windows pays beside other requests
-        bool company = runtime_.admit_hold;   // BGEN more=1: the server has another request waiting for admission
+        bool company = runtime_.admit_hold || rt_.batch_running();
         for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
         if (!company || !batch) fw = 1;   // only a request that reads in a batch slot folds
     }
@@ -244,12 +244,18 @@ Flow SessionRequest::read_to(int64_t to) {
         at = to;
         return Flow::proceed;
     }
-    const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
+    const int64_t model_fold_limit = rt_.session().prompt_fold_read_limit();
+    const int64_t fold_max = model_fold_limit < INT64_MAX ? model_fold_limit : kWindowReadMax;
     if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
+        const bool other_req = runtime_.admit_hold || rt_.batch_running();
+        const int64_t turn_lim = rt_.session().prompt_fold_turn_limit();
+        const bool other_ck = to == root_at || to == document_at || to == media_at || to == media_prefix_at ||
+                              stride_checkpoint(to) ||
+                              std::any_of(shared_at.begin(), shared_at.end(), [&](int64_t s) { return s > at && s < n - 1; });
         if (batch && !req_decode_only &&
-            (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
-                                             runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
+            (to == n - 1 || fold_turn_prefix(at, to, turn_at, turn_lim, runtime_.bs.size(), other_req) ||
+             fold_turn_followup(at, to, turn_at, turn_lim, runtime_.bs.size(), other_req, other_ck))) {
             batch_first = true;
             defer_read = at;
             fold_p0 = at;

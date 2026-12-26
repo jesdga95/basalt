@@ -60,6 +60,14 @@ int run_prompt_parts_test() {
               "a prefill part or disabled prefix folding stays on the admission path");
         check(!fold_turn_prefix(0, 10, cut, 64, 8, true) && !fold_turn_prefix(10, cut, cut, 64, 8, true),
               "an earlier checkpoint or a restored prefix keeps the turn on the admission path");
+        using basalt::program::serve::fold_turn_followup;
+        check(fold_turn_followup(100, 600, 600, 1024, 4, true, false),
+              "resumed multi-turn follow-up folds beside another request when turn is the only stop");
+        check(!fold_turn_followup(0, 600, 600, 1024, 4, true, false) &&
+                  !fold_turn_followup(100, 600, 600, 400, 4, true, false) &&
+                  !fold_turn_followup(100, 600, 600, 1024, 4, true, true) &&
+                  !fold_turn_followup(100, 600, 600, 1024, 4, false, false),
+              "follow-up folding respects fresh prompts, limit, other checkpoints, and company");
         const auto stops = [&](int64_t checkpoint) {
             std::vector<int64_t> ends;
             for (int64_t p = 0; p < last;) {

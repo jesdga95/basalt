@@ -332,7 +332,7 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
     std::vector<Seg> segs;
     int heads = 0;
     bool all_greedy = true, all_topk = true, all_depth = true;
-    bool all_head = true, no_head = true;
+    bool all_head = true, no_head = true, mix_full_fold = true;
     int max_topk = 0;
     bool any_paged = false;
     int64_t most_keys = 1;
@@ -345,6 +345,7 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
         if (s->caches_[0].pages && keys > s->caches_[0].resident) any_paged = true;
         all_head = all_head && seg.head == seg.rows;
         no_head = no_head && seg.head == 0;
+        if (seg.head == 0 && seg.rows != kRows) mix_full_fold = false;
         if (seg.head > 0) {
             const bool bias = s->draws_.bias() != nullptr;
             const bool g = greedy_only(v.reqs[i], bias);
@@ -367,6 +368,7 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
     batch_any_paged_ = any_paged;
     batch_all_head_ = all_head && heads > 0;
     batch_no_head_ = no_head;
+    batch_mix_full_fold_ = mix_full_fold;
     batch_heads_ = heads;
     batch_n_sseg_ = 0;
     for (const Seg& sg : segs) batch_n_sseg_ += (sg.rows + 3) / 4;
@@ -473,9 +475,10 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
                                                 [](const Seg& a, const Seg& b) { return a.keys < b.keys; })
                                    ->keys;
     // Composition-agnostic dual-GPU CUDA graphs: every kernel inside embed+body+head reads per-segment/per-row state
-    // through staged device tables (gseg, row_kv, sseg, tp_head_idx), so all-head, no-head, and mixed-head (folded
-    // prompt + decoding slots) batches share graphs keyed only on (keys, div, any_paged, heads, vhead, n_sseg, nseg, rows).
-    const bool can_cap = batch_n_sseg_ > 0 && (int64_t) rows * keys <= w_.score_cap && rows <= 32 && nseg <= 8 &&
+    // through staged device tables (gseg, row_kv, sseg, tp_head_idx). Mixed-head graphs capture full kRows folded
+    // chunks (which repeat across a prompt) and run 1-off odd remainder tails direct to avoid cold capture spikes.
+    const bool can_cap = (batch_all_head_ || batch_no_head_ || batch_mix_full_fold_) && batch_n_sseg_ > 0 &&
+                         (int64_t) rows * keys <= w_.score_cap && rows <= 32 && nseg <= 8 &&
                          batch_n_sseg_ <= 32 && batch_heads_ <= 31;
     const uint64_t bkey = can_cap
                               ? (((uint64_t) keys << 25) | ((uint64_t) (batch_div_ ? 1 : 0) << 24) |

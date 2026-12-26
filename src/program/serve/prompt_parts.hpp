@@ -21,6 +21,13 @@ inline bool fold_turn_prefix(int64_t at, int64_t to, int64_t turn, int64_t limit
     return slots > 1 && another_request && at == 0 && to == turn && to > 0 && to <= limit;
 }
 
+/// Defer a resumed multi-turn follow-up into active batch windows when `turn` is the only remaining checkpoint
+/// before the reply header and the unread span fits within the model's short-read limit.
+inline bool fold_turn_followup(int64_t at, int64_t to, int64_t turn, int64_t limit, size_t slots, bool another_request,
+                               bool other_checkpoint) {
+    return slots > 1 && another_request && at > 0 && to == turn && to > at && to - at <= limit && !other_checkpoint;
+}
+
 /// Whether a part that would stop at `turn` reads on to the prompt's last token `last` with the checkpoint saved at `turn`
 /// afterwards: the model's running state stays valid at `turn` up to `lag` rows past it, so the rows after it need no part
 /// of their own (a short one runs the prompt path on its own).
