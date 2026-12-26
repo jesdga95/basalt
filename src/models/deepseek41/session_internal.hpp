@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -186,6 +187,8 @@ public:
         return t;
     }
     ExpertCounts expert_counts() const override;
+    void between_requests() override;
+    void end_serving() override;
     std::vector<CardExperts> experts_by_card() const override;
     double off_card_expert_share() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
@@ -267,6 +270,9 @@ protected:
     bool batch_end(std::optional<cudaError_t> synced) override;
 public:
 private:
+    void save_profile(const char* why);
+    std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
+    int64_t saved_lookups_ = 0;
     // session_prompt.cpp
     bool make_prefill_fit(int tokens, std::string& err);
     uint64_t prefill_lend_bytes(int tokens) const;
@@ -313,6 +319,10 @@ private:
     // Captures `body` once into a graph and launches it; later calls launch the instance.
     template <class F>
     bool run_graph(cudaGraphExec_t& exec, F&& body) {
+        if (!exec && graph_pause_ > 0) {
+            --graph_pause_;
+            return body();
+        }
         if (!exec) {
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
                 return fail("cannot begin a graph capture");
@@ -325,11 +335,20 @@ private:
             }
             const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
             cudaGraphDestroy(g);
+            if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
+                (void) cudaGetLastError();
+                exec = nullptr;
+                graph_pause_ = kGraphPause;
+                basalt::log::warn("basalt deepseek41", "no device memory for a window's graph: its kernels are launched one by one");
+                return body();
+            }
             if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
     }
+    static constexpr int kGraphPause = 4096;   ///< launches without a graph before a full card is asked for one again
+    int graph_pause_ = 0;
 
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);

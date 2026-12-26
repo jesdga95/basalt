@@ -32,7 +32,8 @@ bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next) {
         bool first = false;
         for (size_t b = 0; b < slots.size(); ++b) {
             const auto& s = slots[b];
-            first = first || (newly_admitted[b] && s.active && s.produced < std::min<int64_t>(s.max_new, 16));
+            // a slot preempted for KV room cannot take its turn: it does not hold the read back
+            first = first || (newly_admitted[b] && s.active && !s.swapped && s.produced < std::min<int64_t>(s.max_new, 16));
         }
         if (!first || !ready()) return true;
         if (!next()) return false;
@@ -47,6 +48,19 @@ inline bool prompt_first_windows_before_read(bool batch_running, int64_t remaini
     const int64_t floor = between_min_rows > 0 ? between_min_rows : (int64_t) window_rows;
     return remaining >= floor;
 }
+
+/// True when a read that gave way resumes and the slots admitted meanwhile should take a bounded first turn before it. A model that
+/// yields inside a chunk always gives it. Any other model parks only at a chunk's end (BYIELD); its resumed read is then like a
+/// fresh one: the turn pays off on the same terms (prompt_first_windows_before_read), not beside a read or before a short rest.
+inline bool prompt_first_windows_before_resume(bool at_start, bool resumed_partial, bool yieldable, bool batch_running,
+                                               int64_t remaining, int window_rows, int64_t between_min_rows, int beside_rows) {
+    if (!at_start || !resumed_partial) return false;
+    return yieldable || prompt_first_windows_before_read(batch_running, remaining, window_rows, between_min_rows, beside_rows);
+}
+
+/// True when a first turn takes control lines as they come (prompt_window_ready): only before a read that yields inside a chunk,
+/// which takes them between its chunks anyway. Any other turn lets them wait for it (read_window_ready), as a fresh read does.
+inline bool prompt_first_turn_takes_lines(bool resumed, bool yieldable) { return resumed && yieldable; }
 
 /// Apply leading stops for active slots. Lines that change nothing a window runs are passed over and stay in the queue
 /// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), and a stop for a slot

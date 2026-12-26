@@ -62,6 +62,20 @@ def conf(obj) -> str:
     return write(json.dumps(obj))
 
 
+def shell_words(command: str) -> list[str]:
+    """The words after `python3` as the system's own shell passes them on; on Windows cmd and PowerShell must agree."""
+    program, rest = command.split(" ", 1)
+    assert program == "python3", command
+    echo = f'"{sys.executable}" -c "import json,sys; print(json.dumps(sys.argv[1:]))" {rest}'
+    runs = [subprocess.run(echo, shell=True, capture_output=True, text=True, timeout=60)]
+    if os.name == "nt":
+        runs.append(subprocess.run(["powershell", "-NoProfile", "-Command", f"& {echo}"], capture_output=True, text=True,
+                                   timeout=60))
+    for run in runs:
+        assert run.returncode == 0 and run.stdout == runs[0].stdout, (command, runs)
+    return json.loads(runs[0].stdout)
+
+
 def v2(cfg: dict) -> dict:
     """`cfg`'s settings as one model entry and the blocks they belong in: {"server": ..., "engine": ...} by kind."""
     server, entry, shared = {}, {"model": "m.basalt"}, dict(cfg.get("engine", {}))
@@ -314,15 +328,48 @@ class ConfigFile(unittest.TestCase):
         p = conf({"server": {"model": "m.basalt"}})
         with self.assertRaises(ValueError) as cm:
             load_config_file(p, ap)
-        words = str(cm.exception).split("upgrade: ", 1)[1].split()       # a command that runs as printed
-        self.assertEqual((words[0], words[2], words[3]), ("python3", str(Path(os.path.abspath(p))), "-o"))
-        self.assertTrue(Path(words[1]).is_file())
-        self.assertTrue(words[4].endswith(".v2.json"))
+        script, old, flag, new = shell_words(str(cm.exception).split("upgrade: ", 1)[1])       # a command that runs as printed
+        self.assertEqual((old, flag), (str(Path(os.path.abspath(p))), "-o"))
+        self.assertTrue(Path(script).is_file())
+        self.assertTrue(new.endswith(".v2.json"))
         with self.assertRaisesRegex(ValueError, "this is a v3 config; this Basalt reads v2"):
             load_config_file(conf({"version": 3, "models": entry}), ap)
         for bad in ("2", True, 2.5):
             with self.assertRaisesRegex(ValueError, "whole number"):
                 load_config_file(conf({"version": bad, "models": entry}), ap)
+
+    def upgrade_command(self, root: Path, config: Path, text: str | None = None) -> str:
+        with mock.patch("serve.config.ROOT", root), self.assertRaises(ValueError) as cm:
+            load_config_file(str(config), build_parser(), text=text)
+        return str(cm.exception).split("upgrade: ", 1)[1]
+
+    def test_upgrade_command_quotes_the_paths_that_need_it(self):
+        for root_name, configs_name in (("my basalt", "my configs"), ("R&D-basalt", "R&D-configs")):
+            with self.subTest(root=root_name), tempfile.TemporaryDirectory() as tmp:
+                root, configs = Path(tmp) / root_name, Path(tmp) / configs_name
+                script = root / "tools/migrations/config_v1_to_v2.py"
+                script.parent.mkdir(parents=True)
+                script.touch()
+                configs.mkdir()
+                old = configs / "basalt_config.json"
+                old.write_text("{}")
+                self.assertEqual(shell_words(self.upgrade_command(root, old)),
+                                 [str(script), str(old), "-o", str(configs / "basalt_config.v2.json")])
+
+    def test_upgrade_command_quotes_each_shell_character(self):
+        q = '"' if os.name == "nt" else "'"
+        for char in "|<>*?#~\u2018\u2019\u201a\u201b":
+            with self.subTest(char=char):
+                root = Path(os.path.abspath(f"/srv/a{char}b"))      # not created: Windows allows no file some of these names
+                script, old, new = root / "tools/migrations/config_v1_to_v2.py", root / "old.json", root / "old.v2.json"
+                command = self.upgrade_command(root, old, "{}")
+                self.assertEqual(command, f"python3 {q}{script}{q} {q}{old}{q} -o {q}{new}{q}")
+                self.assertEqual(shell_words(command), [str(script), str(old), "-o", str(new)])
+
+    def test_upgrade_command_leaves_plain_paths_bare(self):
+        root = Path(os.path.abspath("/srv/basalt"))
+        script, old, new = root / "tools/migrations/config_v1_to_v2.py", root / "old.json", root / "old.v2.json"
+        self.assertEqual(self.upgrade_command(root, old, "{}"), f"python3 {script} {old} -o {new}")
 
     def test_top_level_settings_a_model_lacks_are_left_out_for_it(self):
         p = conf({"engine": {"kv": "int8", "spec": 7, "pool-workers": 8},
@@ -403,7 +450,7 @@ class ConfigFile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "command line: --kvv is not an engine flag"):
             check_engine_flags(["--kv", "int8", "--kvv", "1"], known, "command line")
         # a flag of a model the binary was built without (BASALT_MODELS) is named as such, not as unknown
-        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, museglimmer, which this engine "
+        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, mistral5, museglimmer, which this engine "
                                                 "build left out"):
             check_engine_flags(["--kv-resident", "40960"], known, "x")
 

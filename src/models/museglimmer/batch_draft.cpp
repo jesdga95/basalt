@@ -28,7 +28,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const DraftGeometry& dg = w.g;
     const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
-    const bool tree = count == 1 && !m_.cut().split();
+    const bool tree = count == 1;
     // A batch's blocks have the rows its longest ask needs, an even number: eight slots that verify 4 drafts each take one pass
     // of 48 rows, not two of 64. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on
     // (DFlash, arXiv 2602.06036, table 8); the drafts change, never the output.
@@ -40,11 +40,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     };
     std::vector<Block> act;
     int total = 0;
+    for (int i = 0; i < count; ++i) ss[i]->ds_->clear_offer();
     for (int i = 0; i < count; ++i) {
         Session& x = *ss[i];
         DraftState& ds = *x.ds_;
-        ds.pending = 0;
-        ds.tree_ready = false;
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
         if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {
             if (b.status == model::Status::Refused) continue;
@@ -54,6 +53,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         int drafts = (int) std::min<int64_t>({B - 1, x.max_window() - 1, m_.context() - pos[i] - 1});
         if (count > 1) drafts = std::min(drafts, n[i]);
         act.push_back({i, drafts, total});
+        note_written(ds, pos[i] + B);   // the block's own keys go into the ring
         total += tree ? B - 1 : drafts;
     }
     if (act.empty()) return {};
@@ -131,7 +131,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
                              d.lp_scratch, s, m_.head().rows);
             if (tree) {
-                // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
+                // draft_end offers the tree's nodes directly. Only a batch needs the separate path.
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
                                    std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
@@ -141,8 +141,6 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
                 cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
             }
-            ds.pending = b.drafts;
-            ds.tree_ready = tree;
         }
     }
     cudaEventRecord(sh.draft_done, s);
@@ -150,6 +148,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (size_t a = 1; a < act.size(); ++a) cudaStreamWaitEvent(ss[act[a].slot]->stream_, sh.draft_done, 0);
     std::string err;
     if (!check(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
+    for (const Block& b : act) {
+        DraftState& ds = *ss[b.slot]->ds_;
+        ds.pending = b.drafts;
+        ds.tree_ready = tree;
+    }
     return {};
 }
 

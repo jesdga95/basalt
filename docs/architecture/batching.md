@@ -163,9 +163,9 @@ private VRAM is allocated for the shared span, `conversation_kv_copy` copies onl
 subsequent rewind or reset into the shared range privatizes affected granules copy-on-write (flipping sole-owner granules back
 to read-write in place). Only shareable ranges and reservoir-backed arrays map per granule; ordinary arrays keep one
 mapping per grow. If teardown cannot establish that a mapping is idle and unmapped, its physical page stays pinned
-rather than becoming available for another slot. A start whose sessions
-hold their whole K/V anyway (KV streaming, `--vram-elastic`, a dense pack, a context the base cells cover) says the floor is
-held already.
+rather than becoming available for another slot. A start with eager KV (tensor parallelism, disk streaming, `--vram-elastic`, a dense
+pack, a context the base cells cover or a card without CUDA VMM) reports the floor already held. For `--kv-resident` with elastic KV,
+see [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#memory).
 
 ### Adding batching to a model
 

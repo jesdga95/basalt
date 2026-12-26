@@ -74,6 +74,7 @@ class ScriptEngine(MockEngine):
     def __init__(self, case, reply):
         super().__init__(case.tok, "x", max_context=32768)
         self.case, self.reply = case, reply
+        self.thought = THOUGHT
         self.prompts, self.caps = [], []
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
@@ -81,12 +82,13 @@ class ScriptEngine(MockEngine):
         self.caps.append(max_new)
         c, text = self.case, self.tok.decode(ids)
         if text.endswith(c.dialect.reasoning_close):
-            out = self.reply
+            out = self.tok.encode(self.reply)
         else:
-            full = THOUGHT + c.close + self.reply
-            said = text[text.rfind(c.opener) + len(c.opener):]
-            out = full[len(said):] if full.startswith(said) else full
-        for t in (self.tok.encode(out) + self.tok.encode(c.end, parse_special=True))[:max_new]:
+            # A capped prompt can end partway through a character. Resume from the exact token offset.
+            full = self.tok.encode(self.thought + c.close + self.reply)
+            said = ids[len(self.prompts[0]):]
+            out = full[len(said):] if full[:len(said)] == list(said) else full
+        for t in (out + self.tok.encode(c.end, parse_special=True))[:max_new]:
             if cancel.is_set():
                 return
             yield t
@@ -127,6 +129,55 @@ class Budget:
         # the next pass extends the first with what the engine wrote and the dialect's close, nothing else
         self.assertEqual(second, first + self.case.tok.encode(THOUGHT[:20]) +
                          self.case.tok.encode(close, parse_special=True))
+
+    def test_tools_do_not_delay_a_budget_cut_on_a_space(self):
+        self.start(ANSWER)
+        self.engine.thought = "plan " * 50
+        code, b = self.chat(tools=TOOLS, reasoning_budget_tokens=20)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        close = self.case.dialect.reasoning_wrap_up or self.case.dialect.reasoning_close
+        self.assertEqual(msg["reasoning_content"], self.engine.thought[:20] + close.split(self.case.close.strip())[0])
+        self.assertEqual(msg["content"], ANSWER)
+        self.assertEqual(len(self.engine.prompts), 2)
+
+    def test_tools_do_not_block_the_repeated_token_guard(self):
+        for space in (" ", "\n"):
+            with self.subTest(space=space):
+                self.start(ANSWER)
+                self.svc.thinking_loop_tokens = 16
+                self.engine.thought = "plan" + space * 300
+                code, b = self.chat(tools=TOOLS, max_tokens=160)
+                self.assertEqual(code, 200, b)
+                self.assertEqual(b["choices"][0]["message"]["content"], ANSWER)
+                self.assertEqual(len(self.engine.prompts), 2)
+
+    def test_a_cut_inside_a_character_finishes_it_before_forcing_the_close(self):
+        self.start(ANSWER)
+        prefix = "plan this carefully"   # 19 bytes
+        self.engine.thought = prefix + "🌏" + "keep thinking"
+        code, b = self.chat(reasoning_budget_tokens=20, tools=TOOLS)
+        self.assertEqual(code, 200, b)
+        first, *resumed, answer = self.engine.prompts
+        close = self.case.dialect.reasoning_wrap_up or self.case.dialect.reasoning_close
+        written = self.case.tok.encode(prefix + "🌏")
+        self.assertEqual(resumed, [first + written[:n] for n in range(20, len(written))])
+        self.assertEqual(answer, first + written + self.case.tok.encode(close, parse_special=True))
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], prefix + "🌏" + close.split(self.case.close.strip())[0])
+        self.assertEqual(msg["content"], ANSWER)
+
+    def test_a_cut_inside_the_closing_tag_resumes_without_a_second_close(self):
+        self.start(ANSWER)
+        self.engine.thought = "plan this carefully"
+        code, b = self.chat(reasoning_budget_tokens=21, tools=TOOLS)
+        self.assertEqual(code, 200, b)
+        first, *resumed = self.engine.prompts
+        written = self.case.tok.encode(self.engine.thought + self.case.close.strip())
+        self.assertEqual(resumed, [first + written[:n] for n in range(21, len(written) + 1)])
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], self.engine.thought)
+        self.assertEqual(msg["content"], ANSWER)
 
     def test_a_call_the_capped_pass_cuts_goes_on_with_nothing_inserted(self):
         self.start(self.case.call)

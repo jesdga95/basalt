@@ -31,6 +31,10 @@ void put_words(const void* src, void* dst, int n_words, void* stream);
 /// per thread.
 void copy_rows(const float* src, float* dst, int n, void* stream);
 
+/// Copies n_tokens x n_embd floats from `x` to mapped host memory `dst_host` and quantizes `x` to Q8_1 blocks at
+/// `dst_q8_1` in a single pass (bitwise identical to copy_rows + quantize_q8_1_rows).
+void stage_rows_q8_1(const float* x, float* dst_host, void* dst_q8_1, int n_tokens, int n_embd, void* stream);
+
 /// Replicates each token row src[t][0..n_embd) into all kHcMult streams dst[t][s][0..n_embd) (n_embd a multiple of 4).
 void broadcast_streams(const float* src, float* dst, int n_tokens, int n_embd, void* stream);
 

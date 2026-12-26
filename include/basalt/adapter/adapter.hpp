@@ -84,9 +84,9 @@ struct Cost {
     uint64_t dense = 0, experts = 0;   ///< bytes: the routed experts' factors apart, which a card holds for what it runs
     int rank = 0;                      ///< the highest at one place that is no routed expert's
 };
-/// The most bytes the factors of `files` take, from their headers alone: what a plan and a start both charge (a fused
-/// tensor's ranks that are another place's are dropped as they are read). False with one
-/// line naming the file and what is wrong.
+/// The most raw payload bytes the factors of `files` take, from their headers alone (a fused tensor's ranks that are
+/// another place's are dropped as they are read). `cost()` adds slab alignment, device-table and allocation granularity
+/// for memory planning. False with one line naming the file and what is wrong.
 bool measure(const std::vector<File>& files, const Places& places, Cost& cost, std::string& err);
 
 /// Reads `files` and sums them at each place; no files: the base model, id 0, nothing read or logged. `max_bytes`: the most memory the factors may take.

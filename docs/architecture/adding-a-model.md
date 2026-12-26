@@ -102,9 +102,14 @@ floor is held already, and `--kv-pool full|N` changes nothing.
 
 `src/models/registry_table.cpp` is the one list of every supported model, and `src/program/model_registry.cpp` matches a pack against it and reads its quant. The pack's display name is read nowhere. The table sits under `src/models/` because shared code may not name a model; it is data only and lists every model whether or not the build has it, so a build of one model reads another's pack the same way. A new model needs:
 
-- A line in the table: the model's name as community rows write it, its architecture (`general.architecture`, and a second spelling when a converted pack keeps the source file's), the key prefix of its `gguf_kv`, and the shape fingerprint (layer count, width and routed expert count, `0` for none), taken from the release as its adapter and loader check it. Two models of one architecture differ by shape. A pack that matches no line is "Unknown": nothing is guessed.
-- The KV format a community row passes when the model does not take int8, in the same line, if any.
-- Nothing for the quant. It is read from the pack's tensor formats: the routed experts' gate/up type with the most bytes in `experts.layout`, else the quantized dense type with the most bytes. A new tensor type needs its label in `format_label` only when its ggml name is not how the format is written.
+- A line in the table with the community name, architecture (`general.architecture` and an optional second spelling),
+  `gguf_kv` prefix and shape fingerprint (layer count, width and routed expert count, `0` for none).
+  Use the dimensions the adapter and loader check. A pack that matches no line is "Unknown".
+- If releases share those dimensions, put the more specific entry first and give it an additional
+  integer dimension from the pack's `hf_config`. Hy4.1-flash uses the logit correction rank.
+  Test both the specific entry and the fallback with the same backbone shape.
+- The KV format a community row passes when the model does not take int8 or marks it experimental, in the same line, if any.
+- Nothing for the quant. It is read from the pack's tensor formats: the routed experts' gate/up type with the most bytes in `experts.layout`, else the quantized dense type with the most bytes. A converter that mixes expert types by layer records the main one in `meta.quantized_from.expert_variant`, and the label names them all (`Q6_K-Q5_K`). A new tensor type needs its label in `format_label` only when its ggml name is not how the format is written.
 - A test entry in `tests/program/model_registry_test.cpp` (the shape, and a case for any new quant rule).
 - The name in `MODELS` of `tools/check_benchmarks.py` and in [models.json](../models/models.json); `tools/test_model_registry.py` and `tools/test_model_metadata.py` fail when either differs from the table.
 
