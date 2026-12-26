@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <algorithm>
@@ -8,6 +9,15 @@
 namespace basalt::core::verify_detail {
 
 double card_bandwidth(int dev);
+
+// The peer's compute capability, and whether the GDN commit kernels can run on it.
+bool gdn_peer_supported(int dev, int* major = nullptr, int* minor = nullptr);
+
+// Pure CPU predicate shared by the host planner and the device probe: the GDN commit kernels are
+// compiled for this build's architecture, so a peer only carries the split when it matches.
+inline constexpr bool gdn_peer_cc_supported(int major, int minor) {
+    return basalt::core::cuda_cc_is_ours(major, minor);
+}
 
 // The main card's key heads when the peer's bandwidth warrants a split; zero means no split.
 inline int gdn_keep_heads(const ModelGeometry& g, double main_bw, double peer_bw) {

@@ -317,7 +317,7 @@ __global__ void __launch_bounds__(WPB * WARP) q5k_head_top1_kernel(const Q5KBloc
         part[3 * blockIdx.x + 1] = __int_as_float(b.idx);
         part[3 * blockIdx.x + 2] = b.s;
         __threadfence();
-        last = atomicAdd(count, 1u) == gridDim.x - 1;
+        last = atomicInc(count, gridDim.x - 1) == gridDim.x - 1;
     }
     __syncthreads();
     if (!last) return;
@@ -346,7 +346,6 @@ __global__ void __launch_bounds__(WPB * WARP) q5k_head_top1_kernel(const Q5KBloc
         const int id = b.idx < n_out ? b.idx : 0;
         *out_id = map != nullptr ? map[id] : id;
         *out_prob = 1.0f / b.s;
-        *count = 0u;
     }
 }
 

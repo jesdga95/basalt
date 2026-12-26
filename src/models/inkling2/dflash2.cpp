@@ -1,7 +1,6 @@
 // src/models/inkling2/dflash2.cpp - Inkling 2's embedded DFlash 2 block-diffusion drafter (see dflash2.hpp).
 #include "models/inkling2/dflash2.hpp"
 #include "models/inkling2/dflash2_internal.hpp"
-#include "models/inkling2/draft_vocab.hpp"
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device_take.hpp"
@@ -19,6 +18,7 @@
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/spec/draft_vocab.hpp"
 
 #include <cuda_runtime.h>
 
@@ -91,7 +91,7 @@ model::Result load_draft_vocab(int n_vocab, std::vector<int32_t>& ids) {
     if (path == "none") return {};
     if (!given) path = basalt::platform::install_root() + "/data/draft-vocab/inkling2-dflash2.txt";
     std::string note;
-    const std::string err = inkling2::read_draft_vocab(path, given, n_vocab, kDf2TopChunk, kDf2Rescore, ids, note);
+    const std::string err = basalt::spec::read_draft_vocab(path, given, n_vocab, kDf2TopChunk, kDf2Rescore, ids, note);
     if (!err.empty()) return {model::Status::Error, "inkling2: dflash2 drafter: --draft-vocab " + path + ": " + err};
     if (!note.empty())
         basalt::log::info("basalt inkling2", "drafter head: whole vocabulary (%s is %s)", path.c_str(), note.c_str());

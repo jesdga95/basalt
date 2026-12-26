@@ -9,9 +9,18 @@ used experts into VRAM. The defaults are the fastest the project measured.
 Routing counts rank the experts not in VRAM. A round swaps the most-routed ones in for the least-routed resident ones. A server round
 takes three windows: copy out, copy in on a side stream, then use. Counts decay after each round. On the main card every layer ranks
 together; on a peer card the main card takes its share first. Moving experts changes rounding, so a token's output depends on where the experts were when it ran. Rounds count windows and the window sizes follow the
-drafts' outcomes, never the clock, so greedy output is the same run to run for the same session history (the same requests in the same order). A
+drafts' outcomes, never the clock, so greedy replay depends on both the [starting expert placement](diagnostics.md#timing-and-profiles)
+and the session history (the same requests in the same order). A
 different history, or a different `adapt-every`, places the experts differently and can change it. Requests running at the same time in several
 slots still depend on when each arrives.
+
+On a single-slot Qwen4-35B-A3B server, a long prompt can borrow expert cache slots for its buffers. When the copies back to
+VRAM overlap decode and adaptive routing counts are available, each window gives priority to the experts it just used
+among the copies still waiting to start.
+An expert can run on the CPU until its batch of copies lands. This makes the first windows' hit rate and rounding depend
+on copy timing. `--reproducible` and `--adapt-swaps 0` make the prompt return the slots before decode.
+
+[Frozen tier and reproducible mode](placement.md) compares the two flags that make runs repeatable, their limits and their cost.
 
 ## Settings
 

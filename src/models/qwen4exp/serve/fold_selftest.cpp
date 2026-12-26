@@ -1,4 +1,4 @@
-// src/models/qwen4exp/serve/fold_selftest.cpp - --exp gdn_fold_selftest: the GDN fold's lifecycle through the engine's and
+// src/models/qwen4exp/serve/fold_selftest.cpp - the GDN fold's lifecycle through the engine's and
 // the verifier's own entry points (batch windows, keeps, settles, restores, zeros) on check mode's two sampled slots, the
 // shadow as the reference for their states.  One line a case on stdout; nonzero when any case fails.
 #include "session.hpp"
@@ -10,8 +10,13 @@
 namespace basalt::models::qwen4exp::serve {
 
 int Engine::fold_selftest(const std::vector<Session*>& ss) {
-    if (!ver.fold_on() || ss.size() < 2 || basalt::core::exp_flag("gdn_fold_check", 0) == 0) {
-        basalt::log::error("basalt batch", "the fold self-test needs --exp gdn_fold_check=1 and two or more slots");
+    const auto zero_slot = [this](int slot, std::string& err) {
+        const auto result = this->zero_slot(slot);
+        if (!result.ok()) err = result.message;
+        return result.ok();
+    };
+    if (!ver.fold_on() || ss.size() < 2) {
+        basalt::log::error("basalt batch", "the fold self-test needs two or more slots");
         return 1;
     }
     Session* const pair[2] = {ss.front(), ss.back()};   // check mode samples the first and the last slot

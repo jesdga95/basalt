@@ -78,7 +78,7 @@ class RestartRaces(unittest.TestCase):
         e._send = sent.append
         e.alive = lambda: True
         e.eos_ids = lambda: set()
-        e._hold_prompt = lambda ids, emb: (1, len(ids))
+        e._hold_prompt = lambda ids, emb, expected_gen=None: (1, len(ids), e.gen)
         e._meet = lambda handle, born: ([0, 0], set())
 
         calls = [0]
@@ -106,7 +106,7 @@ class RestartRaces(unittest.TestCase):
         # force first pick_slot to wait once (releasing ctl -> holding=False), then pick slot 0 on gen 1
         picks = [None, 0, 1]
 
-        def fake_pick(meet, size, session=None, pin_session=False, turns=()):
+        def fake_pick(meet, size, session=None, pin_session=False, turns=(), prefer=None):
             if picks:
                 val = picks.pop(0)
                 if val is None:
@@ -156,7 +156,7 @@ class RestartRaces(unittest.TestCase):
         e._send = sent.append
         e.alive = lambda: True
         e.eos_ids = lambda: set()
-        e._hold_prompt = lambda ids, emb: (1, len(ids))
+        e._hold_prompt = lambda ids, emb, expected_gen=None: (1, len(ids), e.gen)
 
         def fake_meet(handle, born):
             meet_calls[0] += 1

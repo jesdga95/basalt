@@ -34,7 +34,7 @@ from checkpoint_draft import (CheckpointMtp, PleFloat, PleNvfp4, _round_bf16, _p
 from checkpoint_experts import (MXFP8, STATS_PRIOR, CheckpointExperts, ExpertsMxfp8, _expert_job,  # noqa: F401
                                 csf_decode, expert_stats, mxfp8_expert_bytes, mxfp8_matrix, mxfp8_rows,
                                 nvfp4_quantize, nvfp4_rows)
-from checkpoint_file import (CSF_EXC, CSF_FIXED, E2M1, E4M3, FP8_BLOCK, NVFP4, SKIP, TYPE_ID,  # noqa: F401
+from checkpoint_file import (CSF_EXC, CSF_FIXED, E2M1, E4M3, FP8_BLOCK, HCSIDE, NVFP4, SKIP, TYPE_ID,  # noqa: F401
                              VALUES_PER_JOB, Checkpoint, bounded_imap, f32, fp8_block_dequant)
 from checkpoint_tensors import (GLOBAL, I8_ALIGN, I8_SCALE_TYPES, INDEXER_QK, LAYER, METHODS,  # noqa: F401
                                 QUANT_SIDE, CheckpointDense, DenseInt8, F16_MIN_NORMAL, HcFp8, HeadInt8, Tensor,
@@ -44,6 +44,9 @@ UNUSED, NORMAL, CONTROL, USER_DEFINED = 5, 1, 3, 4
 # The pre-tokenizer split of the qwen35 vocabulary as Hugging Face tokenizers writes it.
 QWEN35_HF_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
                    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+# The split transformers' Qwen2Tokenizer saves in place of the checkpoint's own: the same without the marks.
+QWEN2_HF_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}"
+                  r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 
 
 # ------------------------------------------------------------------ metadata and tokenizer
@@ -72,7 +75,8 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     """The tokenizer as GGUF metadata (llama.cpp's gpt2 conversion): ids without a token become `[PADn]` (unused),
     added tokens are control tokens when marked special or written `<|...|>`, other added tokens user-defined.
     `pre_name` is the pre-tokenizer the engine runs, `split` the one regex the checkpoint's tokenizer.json must carry
-    for it; `n_vocab` the ids kept (default the config's vocab_size)."""
+    for it, or, where transformers saved QWEN2_HF_SPLIT over it, tokenizer_config.json's pretokenize_regex (qwen3_5
+    only: that save also drops Qwen4's ignore_merges); `n_vocab` the ids kept (default the config's vocab_size)."""
     d = ck.dir
     n_vocab = int(ck.text["vocab_size"]) if n_vocab is None else int(n_vocab)
     if (d / "tokenizer.json").is_file() or not (d / "tiktoken.model").is_file():
@@ -91,7 +95,12 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
         raise S.ConvertError(f"tokenizer.json: a {model.get('type')} model; only byte-level BPE is converted")
     pre = tj.get("pre_tokenizer") or {}
     splits = [p.get("pattern", {}).get("Regex") for p in pre.get("pretokenizers", []) if p.get("type") == "Split"]
-    if splits != [split]:
+    # the whole sequence, since add_prefix_space or a second regex would change the ids; trim_offsets moves offsets only
+    steps = [{k: v for k, v in p.items() if k != "trim_offsets"} for p in pre.get("pretokenizers", [])]
+    resaved = (str(ck.text.get("model_type")).startswith("qwen3_5") and tcfg.get("pretokenize_regex") == split
+               and steps == [{"type": "Split", "pattern": {"Regex": QWEN2_HF_SPLIT}, "behavior": "Isolated", "invert": False},
+                             {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False}])
+    if splits != [split] and not resaved:
         raise S.ConvertError(f"tokenizer.json: the pre-tokenizer is not the {pre_name} split")
     rev = {int(i): t for t, i in model["vocab"].items()}
     added = {int(a["id"]): a for a in tj.get("added_tokens", [])}

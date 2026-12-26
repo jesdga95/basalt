@@ -2,9 +2,11 @@
 
 DIR holds the drafter's model.safetensors (a DFlash2DraftModel's BF16 tensors: fc, hidden_norm, norm, five layers with
 their two grouped convolutions, the candidate selector) and its config.json.  The section holds the tensors the engine
-reads, rounded for its decode windows as NInfer's Qwen4 recipe rounds them: fc, q, k, v, o and the MLP's projections to
-Q8_0 (one FP16 scale per 32 values), the convolutions' kernel projections, the selector's projection and the rest BF16 as
-stored.  The drafter only shapes drafts (each is verified exactly), so its rounding changes speed, never output.
+reads, rounded for its decode windows as NInfer's Qwen4 recipe rounds them: fc, q, k, v, o and the MLP's projections as
+NVFP4 planes where their dimensions fit (the matrix's FP32 scale in its record), a layer's q, k and v, and its gate and
+up, only together since the engine runs one product's matrices in one format, else Q8_0 (one FP16 scale per 32 values);
+the convolutions' kernel projections, the selector's projection and the rest BF16 as stored.  The drafter only shapes
+drafts (each is verified exactly), so its rounding changes speed, never output.
 meta.dflash2 records each tensor's type, where it lies (offsets from the start of the section), and the settings the engine runs it by: the
 block width, the mask token, the target layers whose completed outputs it reads, the sliding window, the attention's
 causality and the selector's rank and candidates.  The embedding and the head are the target's.  No other section moves,
@@ -15,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import re
 import tempfile
 from pathlib import Path
 
@@ -71,6 +74,11 @@ def wanted(layers: int) -> set[str]:
 Q8 = ("fc.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight",
       "self_attn.o_proj.weight", "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight")
 
+# the engine runs one product's matrices in one format (dflash2_load.cpp refuses a mix): a layer's q, k and v share one
+# stored type, and its gate and up share one
+Q8_GROUPS = (("self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"),
+             ("mlp.gate_proj.weight", "mlp.up_proj.weight"))
+
 
 def stored_type(name: str, shape: list[int]) -> str:
     """The type a drafter tensor is stored as: Q8_0 needs columns in 32s."""
@@ -79,23 +87,60 @@ def stored_type(name: str, shape: list[int]) -> str:
     return "BF16"
 
 
-def round_tensor(name: str, raw: np.ndarray, shape: list[int]) -> tuple[bytes, str, float | None]:
-    """A BF16 tensor's bytes as stored in the section and its type."""
+def nvfp4_fits(shape: list[int]) -> bool:
+    """A 2-D shape the NVFP4 planes run: rows a multiple of 128, K a multiple of 64 (nvfp4_planes.hpp's fits)."""
+    return len(shape) == 2 and min(shape) > 0 and shape[0] % 128 == 0 and shape[1] % 64 == 0
+
+
+def section_types(tensors: dict) -> dict[str, str]:
+    """Each tensor's stored type: the NVFP4 planes where a projection fits, else stored_type's Q8_0 or BF16.  A group
+    ({q, k, v} and {gate, up}) takes the planes only when every member fits and falls back as a whole otherwise; fc, o
+    and down are decided on their own."""
+    def one(name: str, shape: list[int]) -> str:
+        kind = stored_type(name, shape)
+        return "NVFP4_PLANES" if kind == "Q8_0" and nvfp4_fits(shape) else kind
+
+    types = {name: one(name, t["shape"]) for name, t in tensors.items()}
+    groups = {}
+    for name in tensors:
+        m = re.fullmatch(r"layers\.\d+\.(.+)", name)
+        if m is None:
+            continue
+        for gi, group in enumerate(Q8_GROUPS):
+            if m.group(1) in group:
+                groups.setdefault((name[:m.start(1)], gi), []).append(name)
+    for members in groups.values():
+        kinds = {types[n] for n in members}
+        kind = "BF16" if "BF16" in kinds else "Q8_0" if "Q8_0" in kinds else "NVFP4_PLANES"
+        for n in members:
+            types[n] = kind
+    return types
+
+
+def round_tensor(name: str, raw: np.ndarray, shape: list[int], kind: str | None = None) -> tuple[bytes, str, float | None]:
+    """A BF16 tensor's bytes as stored in the section and its type; `kind` None asks stored_type.  The NVFP4 planes carry
+    the matrix's FP32 scale as the record's scale."""
     import model_sections as S
-    kind = stored_type(name, shape)
+    kind = stored_type(name, shape) if kind is None else kind
     if kind == "BF16":
         return raw.tobytes(), kind, None
+    if kind == "NVFP4_PLANES":
+        import checkpoint_experts
+        import checkpoint_qwen35 as Q35
+        codes, sc, gs = checkpoint_experts.nvfp4_quantize(S._bf16_to_f32(raw).reshape(shape))
+        return codes.tobytes() + Q35.nvfp4_scale_tiles(sc).tobytes(), kind, float(np.float32(gs))
     return S.q8_0(S._bf16_to_f32(raw).reshape(shape)), kind, None
 
 
 def write_section(path: Path, tensors: dict, out) -> None:
-    """The section's bytes into `out` (a binary file), each tensor rounded (round_tensor) at a 256-byte boundary; fills in
-    each record's type, offset, bytes and scale."""
+    """The section's bytes into `out` (a binary file), each tensor rounded (round_tensor, at the type section_types
+    decided) at a 256-byte boundary; fills in each record's type, offset, bytes and scale."""
     data = np.memmap(path, dtype=np.uint8, mode="r")
+    types = section_types(tensors)
     at = 0
     for name, t in tensors.items():
         raw = np.asarray(data[t["offset"]:t["offset"] + t["bytes"]]).view(np.uint16)
-        blob, kind, scale = round_tensor(name, raw, t["shape"])
+        blob, kind, scale = round_tensor(name, raw, t["shape"], types[name])
         pad = -at % 256
         out.write(b"\0" * pad)
         at += pad
@@ -106,8 +151,9 @@ def write_section(path: Path, tensors: dict, out) -> None:
         at += len(blob)
 
 
-def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int) -> dict:
-    """meta.dflash2 for the drafter's file and config, checked against the target's widths."""
+def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int, hc_mean: bool = False) -> dict:
+    """meta.dflash2 for the drafter's file and config, checked against the target's widths.  `hc_mean`: it was trained on the
+    mean of a target layer's hyper-connection streams, which config.json does not say."""
     if cfg.get("architectures") != ["DFlash2DraftModel"]:
         die(f"{path.parent}: config.json is not a DFlash2DraftModel's")
     dc = cfg.get("dflash_config") or {}
@@ -134,7 +180,7 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
         die("the engine runs sliding-window layers only")
     theta = rope_theta(cfg)
     targets = [int(x) for x in dc["target_layer_ids"]]
-    if not targets or any(not 0 <= t < n_layers - 1 for t in targets):
+    if not targets or any(not hc_mean <= t < n_layers - 1 for t in targets):   # layer 0 has no mean tap
         die(f"target layers {targets} do not fit the target's {n_layers} layers")
     head, base = read_header(path)
     tensors = {}
@@ -153,7 +199,7 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
     return {
         "section": SECTION, "format": "tensors", "layers": layers,
         "block": int(dc.get("block_size") or cfg["block_size"]), "mask_token_id": int(dc["mask_token_id"]),
-        "target_layers": targets, "window": int(cfg["sliding_window"]), "causal": bool(cfg.get("is_causal", False)),
+        "mean_layers" if hc_mean else "target_layers": targets, "window": int(cfg["sliding_window"]), "causal": bool(cfg.get("is_causal", False)),
         "heads": int(cfg["num_attention_heads"]), "kv_heads": int(cfg["num_key_value_heads"]),
         "head_dim": int(cfg["head_dim"]), "ff": int(cfg["intermediate_size"]),
         "rope_theta": theta, "eps": float(cfg.get("rms_norm_eps", 1e-6)),
@@ -181,7 +227,7 @@ def add_dflash2(a, source_record=None) -> None:
         die(f"{pack} has a block drafter already")
     vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else int(kv.get("qwen4exp.vocab_size", 0))
     rec = dflash2_record(src, json.loads(cfg_path.read_text()), int(kv["qwen4exp.embedding_length"]), vocab,
-                         int(kv["qwen4exp.block_count"]))
+                         int(kv["qwen4exp.block_count"]), a.drafter_hc_mean)
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
     with staged_file(pack.parent, ".dflash2-") as tmp:

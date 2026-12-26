@@ -1,0 +1,48 @@
+{
+  "submitter": "kolianik",
+  "date": "2026-12-23",
+  "commit": "c9724bfbc9",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 525,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 25.9,
+      "sm_mhz": 2962,
+      "mem_mhz": 15051
+    },
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 525,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 24.7,
+      "sm_mhz": 3030,
+      "mem_mhz": 15051
+    }
+  ],
+  "ram_gib": 125,
+  "cpu": "Intel Core i7-14700K, 20 cores",
+  "ram_gbps": 80.8,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 8662.4,
+  "prefill_64k_tps": 15487.1,
+  "decode_tps": 906.8,
+  "decode_conv_tps": 423.4,
+  "decode_struct_tps": 1483.2,
+  "decode_prose_tps": 397.5,
+  "accept_conv_pct": 48.2,
+  "accept_struct_pct": 96.7,
+  "accept_prose_pct": 47.4,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 11.0,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 59375 --kv int8",
+  "notes": "Best decode of 10. With 2 GPUs vs 1 on v0.11.0 (10 runs each), median decode fell 11.6%, JSON fell 24.8% and 64K prefill fell 18.4%. GPU J/1k tokens +42.8%. Peer via host RAM, 80 GiB RAM limit."
+}

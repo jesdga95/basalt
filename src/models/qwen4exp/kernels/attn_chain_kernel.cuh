@@ -18,7 +18,10 @@ static_assert(XT <= 2 * RXT, "the recurrence stages at most two halves");
 // ---- pair
 // the projections' types are per layer: Q8_0 8, Q4_K 12, Q5_K 13, Q6_K 14, IQ3_S 21, IQ4_XS 23, the int8-row form
 // kNativeI8Row (sb_bytes: a 256-value super-block's bytes; Q8_0 is eight 34-byte blocks, the int8-row form 256 codes)
-constexpr int R_HV = MID_HV, R_HK = 16;
+#ifndef MID_HK
+#define MID_HK 16
+#endif
+constexpr int R_HV = MID_HV, R_HK = MID_HK;
 constexpr int P_NIN = MID_N, P_NQ = 2 * R_HK * S + R_HV * S, P_NZ = R_HV * S, P_NTQ = P_NQ / 16, P_NT = P_NTQ + P_NZ / 16;
 constexpr int P_SLOTS = 4, OFF_PRED = 87040;   // the ring: up to 4 slots of the layer's larger tile below OFF_PRED
 // ---- rec

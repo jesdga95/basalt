@@ -2,6 +2,7 @@
 #include "basalt/vision/video.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -10,8 +11,10 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <iomanip>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <thread>
 
 #include "basalt/vision/ffmpeg_api.hpp"
@@ -93,6 +96,12 @@ std::vector<double> group_times(const std::vector<int64_t>& indices, double src_
     return out;
 }
 
+Turn turn_of(const int32_t m[9]) {
+    const auto size = [](int32_t v) { return std::llabs((long long) v); };
+    if (size(m[1]) + size(m[3]) > size(m[0]) + size(m[4])) return {true, m[1] < 0, m[3] < 0};
+    return {false, m[0] < 0, m[4] < 0};
+}
+
 void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, const Geometry& g, std::vector<float>& out) {
     const int P = g.patch, m = g.merge, gx = canvas.w / P, gy = canvas.h / P, groups = (n + 1) / 2;
     const size_t frame = (size_t) canvas.w * canvas.h * 3, row = (size_t) 3 * 2 * P * P;
@@ -143,26 +152,27 @@ int64_t video_nvdec_bytes(const std::string& path) {
 }
 
 bool parse_encv(const std::string& line, std::string& video, std::string& output, VideoOptions& o, std::string& err) {
-    std::vector<std::string> words;
-    size_t at = 0;
-    while ((at = line.find_first_not_of(' ', at)) != std::string::npos) {
-        const size_t end = std::min(line.find(' ', at), line.size());
-        words.push_back(line.substr(at, end - at));
-        at = end;
+    std::istringstream in(line);
+    std::string word;
+    const auto path = [&in](std::string& p) {   // a quoted path ends its field, as an unquoted one does
+        if (!(in >> std::quoted(p)) || p.empty()) return false;
+        const int next = in.peek();
+        return next == std::char_traits<char>::eof() || std::isspace(static_cast<unsigned char>(next));
+    };
+    if (!(in >> word) || word != "ENCV" || !path(video) || !path(output)) {
+        err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]";
+        return false;
     }
-    if (words.size() < 3 || words[0] != "ENCV") { err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]"; return false; }
-    video = words[1];
-    output = words[2];
-    for (size_t i = 3; i < words.size(); ++i) {
-        const size_t eq = words[i].find('=');
-        const std::string k = words[i].substr(0, eq), v = eq == std::string::npos ? "" : words[i].substr(eq + 1);
+    while (in >> word) {
+        const size_t eq = word.find('=');
+        const std::string k = word.substr(0, eq), v = eq == std::string::npos ? "" : word.substr(eq + 1);
         char* end = nullptr;
         const double x = std::strtod(v.c_str(), &end);
-        if (v.empty() || end == nullptr || *end != 0 || !(x > 0)) { err = "ENCV: " + words[i] + " is not a positive number"; return false; }
+        if (v.empty() || end == nullptr || *end != 0 || !(x > 0)) { err = "ENCV: " + word + " is not a positive number"; return false; }
         if (k == "fps" && x <= 60) o.fps = x;
         else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 768) o.max_frames = (int) x;
         else if (k == "max_tokens" && x == std::floor(x) && x >= 16 && x <= 1 << 20) o.max_tokens = (int) x;
-        else { err = "ENCV: " + words[i] + " is not a known option in range"; return false; }
+        else { err = "ENCV: " + word + " is not a known option in range"; return false; }
     }
     return true;
 }
@@ -223,6 +233,8 @@ struct Reader {
     ff::AVStream* st = nullptr;
     int index = -1;
     bool eof = false;
+    int64_t first_pts = ff::kNoPts, last_pts = ff::kNoPts;   // over the video packets read so far
+    Turn turn;                                               // of the frame in `frm`
 
     explicit Reader(const Ffmpeg& f) : F(f) {}
     Reader(const Reader&) = delete;
@@ -245,6 +257,8 @@ struct Reader {
                                        : "FFmpeg cannot open the video: " + F.error_text(r);
             return false;
         }
+        // FFmpeg 6.0 gives a stream's display matrix to its frames only when asked, and later releases always
+        if (F.av_format_inject_global_side_data != nullptr) F.av_format_inject_global_side_data(fmt);
         if ((r = F.avformat_find_stream_info(fmt, nullptr)) < 0) { err = "FFmpeg cannot read the video: " + F.error_text(r); return false; }
         const ff::AVCodec* dec = nullptr;
         index = F.av_find_best_stream(fmt, ff::kMediaTypeVideo, -1, -1, &dec, 0);
@@ -291,12 +305,28 @@ struct Reader {
         return true;
     }
 
+    /// The seconds between the first and the last video packet read so far; 0 when they carry no times.
+    double span(ff::AVRational tb) const {
+        // Packet times may straddle zero. Their positive difference can exceed INT64_MAX.
+        if (last_pts <= first_pts) return 0.0;
+        return (double) ((uint64_t) last_pts - (uint64_t) first_pts) * ff::q2d(tb);
+    }
+
     /// The next decoded frame in `frm` (1), the end of the stream (0) or an error (-1, `err`).
     int next(std::string& err) {
         F.av_frame_unref(frm);
         for (;;) {
             const int r = F.avcodec_receive_frame(ctx, frm);
-            if (r >= 0) return 1;
+            if (r >= 0) {
+                // a frame without a matrix is turned as the one before it: FFmpeg 6.0 gives it to the first frame alone
+                const ff::AVFrameSideData* sd = F.av_frame_get_side_data(frm, ff::kDisplayMatrix);
+                int32_t m[9];
+                if (sd != nullptr && ff::field<size_t>(sd, ff::kSideDataSize) >= sizeof m) {
+                    std::memcpy(m, ff::field<const uint8_t*>(sd, ff::kSideDataData), sizeof m);
+                    turn = turn_of(m);
+                }
+                return 1;
+            }
             if (r == ff::kErrorEof) return 0;
             if (r != ff::kErrorEagain) { err = "FFmpeg cannot decode the video: " + F.error_text(r); return -1; }
             if (eof) return 0;
@@ -306,18 +336,41 @@ struct Reader {
                 F.avcodec_send_packet(ctx, nullptr);
                 continue;
             }
-            if (ff::field<int>(pkt, ff::kPacketStreamIndex) == index) F.avcodec_send_packet(ctx, pkt);   // a damaged packet is skipped
+            if (ff::field<int>(pkt, ff::kPacketStreamIndex) == index) {
+                const int64_t pts = ff::field<int64_t>(pkt, ff::kPacketPts);
+                if (pts != ff::kNoPts) {
+                    first_pts = first_pts == ff::kNoPts ? pts : std::min(first_pts, pts);
+                    last_pts = last_pts == ff::kNoPts ? pts : std::max(last_pts, pts);
+                }
+                F.avcodec_send_packet(ctx, pkt);   // a damaged packet is skipped
+            }
             F.av_packet_unref(pkt);
         }
     }
 };
 
+// The stored frame `c`, turned to be upright.
+Image upright(Image c, const Turn& t) {
+    if (!t.transpose && !t.flip_x && !t.flip_y) return c;
+    Image u;
+    u.w = t.transpose ? c.h : c.w;
+    u.h = t.transpose ? c.w : c.h;
+    u.rgb.resize(c.rgb.size());
+    uint8_t* up = u.rgb.data();
+    for (int y = 0; y < u.h; ++y)
+        for (int x = 0; x < u.w; ++x, up += 3) {
+            const int cx = t.transpose ? y : x, cy = t.transpose ? x : y;
+            std::memcpy(up, &c.rgb[((size_t) (t.flip_y ? c.h - 1 - cy : cy) * c.w + (t.flip_x ? c.w - 1 - cx : cx)) * 3], 3);
+        }
+    return u;
+}
+
 // The sampled frames' conversion: worker threads, each with its own swscale context, take (frame, slot) jobs from a
 // short queue (a few frames in flight bound the memory), convert to RGB with the frame's colour matrix and range as
-// PyAV does, resize to the canvas and write the slot. The first error stops the rest.
+// PyAV does, resize to the canvas and write the slot, upright. The first error stops the rest.
 class Converters {
 public:
-    Converters(const Ffmpeg& f, const ff::AbiRow& a, Video& v, int n) : F(f), A(a), V(v), n_(n) {}
+    Converters(const Ffmpeg& f, const ff::AbiRow& a, const VideoOptions& o, Video& v, int n) : F(f), A(a), O(o), V(v), n_(n) {}
     Converters(const Converters&) = delete;
     Converters& operator=(const Converters&) = delete;
     ~Converters() { finish(); }
@@ -329,11 +382,11 @@ public:
         for (int t = 0; t < std::min(workers, n_); ++t) threads_.emplace_back([this] { run(); });
     }
 
-    void push(ff::AVFrame* f, size_t slot, int cs, int range) {
+    void push(ff::AVFrame* f, size_t slot, int cs, int range, Turn turn) {
         std::unique_lock<std::mutex> l(m_);
         room_.wait(l, [&] { return q_.size() < cap_ || !error_.empty(); });
         if (!error_.empty()) { F.av_frame_free(&f); return; }
-        q_.push_back({f, slot, cs, range});
+        q_.push_back({f, slot, cs, range, turn});
         ready_.notify_one();
     }
 
@@ -354,7 +407,7 @@ public:
     }
 
 private:
-    struct Job { ff::AVFrame* f; size_t slot; int cs, range; };
+    struct Job { ff::AVFrame* f; size_t slot; int cs, range; Turn turn; };
 
     void run() {
         ff::SwsContext* sws = nullptr;
@@ -471,13 +524,16 @@ private:
             for (int r = 1; r < h; ++r)   // row 0 is in place; a row's source and destination can overlap
                 std::memmove(img.rgb.data() + (size_t) r * w * 3, img.rgb.data() + (size_t) r * stride, (size_t) w * 3);
         img.rgb.resize((size_t) w * h * 3);
-        const Image c = video_frame_to_canvas(img, V.canvas);
-        std::memcpy(&V.frames[j.slot * c.rgb.size()], c.rgb.data(), c.rgb.size());
+        const Turn t = j.turn;
+        if (O.resize) img = O.resize(upright(std::move(img), t), V.canvas);
+        else img = upright(video_frame_to_canvas(img, t.transpose ? Size{V.canvas.h, V.canvas.w} : V.canvas), t);
+        std::memcpy(&V.frames[j.slot * img.rgb.size()], img.rgb.data(), img.rgb.size());
         return "";
     }
 
     const Ffmpeg& F;
     const ff::AbiRow& A;
+    const VideoOptions& O;
     Video& V;
     int n_;
     size_t cap_ = 2;
@@ -497,6 +553,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
 }
 
 bool read_video(const std::string& path, const VideoOptions& o, Video& out, std::string& err) {
+    err.clear();   // an empty `err` is how the decode below knows that nothing failed
     if (read_video_once(path, o, out, err)) return true;
     // only a failure of the decode itself is tried again: a guard or an unreadable file fails the same way twice
     const bool decoding = err.rfind("FFmpeg cannot decode", 0) == 0 || err.rfind("copying a decoded frame", 0) == 0;
@@ -538,16 +595,23 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     const int64_t sdur = ff::field<int64_t>(rd.st, a.st_duration), fdur = ff::field<int64_t>(rd.fmt, a.fmt_duration);
     const double avg = ff::q2d(ff::field<ff::AVRational>(rd.st, a.st_avg_frame_rate));
     const double rfr = ff::q2d(ff::field<ff::AVRational>(rd.st, a.st_r_frame_rate));
-    const double fps = avg > 0 ? avg : rfr > 0 ? rfr : 24.0;
-    const double seconds = sdur > 0 && sdur != ff::kNoPts ? (double) sdur * ff::q2d(tb)
-                         : fdur > 0 && fdur != ff::kNoPts ? (double) fdur / ff::kTimeBase
-                         : nb_frames > 0 ? (double) nb_frames / fps : 0.0;
-    if (seconds > o.max_seconds) {
-        err = "the video is " + std::to_string((int64_t) std::ceil(seconds)) + " s long; the limit is " +
-              std::to_string((int64_t) o.max_seconds) + " s";
-        return false;
-    }
-    int64_t total = nb_frames > 0 ? nb_frames : seconds > 0 ? (int64_t) std::llround(seconds * fps) : 0;
+    const double length = sdur > 0 && sdur != ff::kNoPts ? (double) sdur * ff::q2d(tb)
+                        : fdur > 0 && fdur != ff::kNoPts ? (double) fdur / ff::kTimeBase : 0.0;
+    // A browser's recording names no frame rate: FFmpeg then gives none, or the time base's one frame a tick. Neither
+    // says how many frames there are, so they are counted and the rate is measured.
+    const bool rated = avg > 0 && (nb_frames > 0 || avg * ff::q2d(tb) < 1.0);
+    double fps = rated ? avg : nb_frames > 0 && length > 0 ? (double) nb_frames / length : rfr > 0 ? rfr : 24.0;
+    const double seconds = length > 0 ? length : nb_frames > 0 ? (double) nb_frames / fps : 0.0;
+    const auto too_long = [&](double s) {
+        if (s <= o.max_seconds) return false;
+        std::ostringstream msg;
+        msg << "the video is " << std::fixed << std::setprecision(0) << std::ceil(s)
+            << " s long; the limit is " << (int64_t) o.max_seconds << " s";
+        err = msg.str();
+        return true;
+    };
+    if (too_long(seconds)) return false;
+    int64_t total = nb_frames > 0 ? nb_frames : seconds > 0 && rated ? (int64_t) std::llround(seconds * fps) : 0;
     if (total <= 0) {   // neither the container nor the length gives a count: decode once to count
         Reader count(*F);
         if (!count.open(path, err)) return false;
@@ -556,8 +620,13 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
             const int cw = ff::field<int>(count.frm, ff::kFrameWidth), ch = ff::field<int>(count.frm, ff::kFrameHeight);
             if (frame_over_limit(cw, ch)) return false;
             if (++total > o.max_source_frames) break;
+            if (!rated && seconds <= 0 && too_long(count.span(tb))) return false;
         }
         if (r < 0) return false;
+        if (!rated && total > 1) {
+            const double span = count.span(tb);
+            fps = span > 0 ? (double) (total - 1) / span : seconds > 0 ? (double) total / seconds : fps;
+        }
     }
     if (total <= 0) { err = "the video has no frames"; return false; }
     if (total > o.max_source_frames) {
@@ -567,60 +636,95 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     out = Video{};
     out.total = total;
     out.fps = fps;
-    out.indices = sample_indices(total, fps, o);
+    out.indices = o.sample ? o.sample(total, fps) : sample_indices(total, fps, o);
+    if (out.indices.empty()) { err = "the video has no frames to sample"; return false; }
     const int64_t n = (int64_t) out.indices.size();
     // Sampled frames go to converters on worker threads (to RGB with the frame's own colour matrix, then resized
     // to the canvas); a frame NVDEC decoded is copied to the host first, the others never leave the device.
-    Converters conv(*F, a, out, (int) n);
+    Converters conv(*F, a, o, out, (int) n);
     size_t k = 0;
-    int64_t i = 0;
-    int r;
-    while (k < (size_t) n && (r = rd.next(err)) == 1) {
-        if (i++ != out.indices[k]) continue;
-        const int fw = ff::field<int>(rd.frm, ff::kFrameWidth), fh = ff::field<int>(rd.frm, ff::kFrameHeight);
-        if (k == 0 && pw > 0 && (fw != pw || fh != ph)) { err = F->version + ": layout check failed"; break; }
-        if (frame_over_limit(fw, fh)) break;
-        F->av_frame_apply_cropping(rd.frm, 0);
-        const int w = ff::field<int>(rd.frm, ff::kFrameWidth), h = ff::field<int>(rd.frm, ff::kFrameHeight);
-        if (w <= 0 || h <= 0 || ff::field<int>(rd.frm, ff::kFrameFormat) < 0) { err = "FFmpeg returned an empty frame"; break; }
-        if (frame_over_limit(w, h)) break;
+    // The next sample's slot takes frame `f`, turned by `turn`; false with `err` when it cannot.
+    const auto place = [&](ff::AVFrame* f, Turn turn) {
+        const int fw = ff::field<int>(f, ff::kFrameWidth), fh = ff::field<int>(f, ff::kFrameHeight);
+        if (k == 0 && pw > 0 && (fw != pw || fh != ph)) { err = F->version + ": layout check failed"; return false; }
+        if (frame_over_limit(fw, fh)) return false;
+        F->av_frame_apply_cropping(f, 0);
+        int w = ff::field<int>(f, ff::kFrameWidth), h = ff::field<int>(f, ff::kFrameHeight);
+        if (turn.transpose) std::swap(w, h);
+        if (w <= 0 || h <= 0 || ff::field<int>(f, ff::kFrameFormat) < 0) { err = "FFmpeg returned an empty frame"; return false; }
+        if (frame_over_limit(w, h)) return false;
         if (k == 0) {
             out.src_w = w;
             out.src_h = h;
-            out.decoder = ff::field<int>(rd.frm, ff::kFrameFormat) == a.pix_fmt_cuda ? "nvdec"
+            out.decoder = ff::field<int>(f, ff::kFrameFormat) == a.pix_fmt_cuda ? "nvdec"
                         : o.gpu < 0 ? "cpu"
                         : "cpu, " + (rd.nvdec_why.empty() ? std::string("NVDEC refused the stream") : rd.nvdec_why);
-            out.canvas = fit_video((int) n, w, h, o);
-            if (out.canvas.w == 0) { err = "the video's frames are " + std::to_string(w) + "x" + std::to_string(h) + ", too narrow"; break; }
+            out.canvas = o.canvas ? o.canvas(w, h) : fit_video((int) n, w, h, o);
+            if (out.canvas.w == 0) { err = "the video's frames are " + std::to_string(w) + "x" + std::to_string(h) + ", too narrow"; return false; }
             if (n * out.canvas.w * (int64_t) out.canvas.h > o.max_held_pixels) {
                 err = "the video's sampled frames would hold " + std::to_string((long long) (n * out.canvas.w * (int64_t) out.canvas.h >> 20)) +
                       " megapixels; the limit is " + std::to_string((long long) (o.max_held_pixels >> 20));
-                break;
+                return false;
             }
             out.frames.assign((size_t) n * out.canvas.w * out.canvas.h * 3, 0);
             conv.start();
         }
         // the colour fields stay the decoded frame's: a copy to the host does not carry them
-        const int cs = ff::field<int>(rd.frm, a.fr_colorspace), range = ff::field<int>(rd.frm, a.fr_color_range);
+        const int cs = ff::field<int>(f, a.fr_colorspace), range = ff::field<int>(f, a.fr_color_range);
         ff::AVFrame* job = nullptr;
-        if (ff::field<int>(rd.frm, ff::kFrameFormat) == a.pix_fmt_cuda) {
+        if (ff::field<int>(f, ff::kFrameFormat) == a.pix_fmt_cuda) {
             const auto t0 = std::chrono::steady_clock::now();
             job = F->av_frame_alloc();
-            const int tr = job != nullptr ? F->av_hwframe_transfer_data(job, rd.frm, 0) : -1;
+            const int tr = job != nullptr ? F->av_hwframe_transfer_data(job, f, 0) : -1;
             out.ms_copy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            if (tr < 0) { if (job) F->av_frame_free(&job); err = "copying a decoded frame from the GPU failed: " + F->error_text(tr); break; }
+            if (tr < 0) { if (job) F->av_frame_free(&job); err = "copying a decoded frame from the GPU failed: " + F->error_text(tr); return false; }
         } else {
-            job = F->av_frame_clone(rd.frm);
-            if (job == nullptr) { err = "FFmpeg is out of memory"; break; }
+            job = F->av_frame_clone(f);
+            if (job == nullptr) { err = "FFmpeg is out of memory"; return false; }
         }
-        conv.push(job, k, cs, range);
+        conv.push(job, k, cs, range, turn);
         ++k;
+        return true;
+    };
+    // A sampled index stands for a time, index / fps after the first frame, and its slot takes the frame on screen then:
+    // the last one whose own time has come. Evenly spaced frames are on screen at their indices' times, so they are the
+    // frames taken. A recording that writes a frame only when its picture changes is read by its frames' times, which
+    // makes the times of the sampled frames the times they were shown at. A frame that carries no time counts as evenly
+    // spaced. Times are rounded to the time base, so a frame up to half a frame interval late is on time.
+    struct Held {
+        const Ffmpeg& F;
+        ff::AVFrame* f;
+        Turn turn;
+        ~Held() { if (f != nullptr) F.av_frame_free(&f); }
+    } shown{*F, F->av_frame_alloc(), {}};   // the frame on screen: the one decoded before the frame in `rd.frm`
+    if (shown.f == nullptr) { err = "FFmpeg is out of memory"; return false; }
+    const double tick = ff::q2d(tb), late = std::max(0.5 * tick, 0.5 / std::max(fps, rfr));
+    const auto slot_time = [&](size_t s) { return (double) out.indices[s] / fps; };
+    bool on_screen = false;
+    double last = 0;
+    int64_t i = 0, first = ff::kNoPts;
+    int r = 1;
+    while (k < (size_t) n && err.empty() && (r = rd.next(err)) == 1) {
+        const int64_t pts = ff::field<int64_t>(rd.frm, ff::kFramePts);
+        if (i == 0) first = pts;
+        const double t = first != ff::kNoPts && pts != ff::kNoPts ? ((double) pts - (double) first) * tick : (double) i / fps;
+        ++i;
+        while (on_screen && k < (size_t) n && slot_time(k) + late < t && place(shown.f, shown.turn)) {}
+        std::swap(rd.frm, shown.f);
+        shown.turn = rd.turn;
+        on_screen = true;
+        last = t;
+    }
+    // the stream's end: its last frame stays on screen for as long as the stream says it lasts
+    if (err.empty() && r == 0 && on_screen) {
+        const double end = std::max(last, sdur > 0 && sdur != ff::kNoPts ? (double) sdur * tick : 0.0) + late;
+        while (k < (size_t) n && slot_time(k) <= end && place(shown.f, shown.turn)) {}
     }
     const std::string cerr = conv.finish();
     if (err.empty()) err = cerr;
     if (!err.empty()) return false;
     if (k == 0) { err = "no frame of the video could be decoded"; return false; }
-    out.indices.resize(k);   // a container that claims more frames than it holds: the tail is gone
+    out.indices.resize(k);   // a container that claims more frames than it holds: the samples past its last are gone
     out.frames.resize(k * (size_t) out.canvas.w * out.canvas.h * 3);
     out.ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
     return true;

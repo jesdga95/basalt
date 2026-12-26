@@ -64,6 +64,19 @@ class SleepyEngine(ProcessEngine):
 
 
 class IdleSleep(unittest.TestCase):
+    def test_idle_ram_refusal_leaves_the_unload_deadline_intact(self):
+        self.svc.idle_unload_s = 600
+        self.svc.last_request_at = time.time() - 330
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            result = self.svc.sleep(idle_for=300, fits=lambda: "not enough RAM")
+        self.assertEqual(result, "no ram")
+        self.assertIn("600 s of inactivity", said.getvalue())
+        self.assertEqual(self.svc.unload(idle_for=600), "busy")
+        self.svc.last_request_at -= 300
+        self.assertEqual(self.svc.unload(idle_for=600), "unloaded")
+        self.assertTrue(self.engine.unloaded)
+
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = SleepyEngine(tok)
@@ -242,6 +255,7 @@ class IdleSleepRefusal(unittest.TestCase):
         tok = ByteTokenizer()
         engine = RefusingEngine(tok)
         svc = Service(engine, tok, ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja"))
+        svc.started_at -= 1.0                                                 # stay distinct from a same-tick time.time()
         said = io.StringIO()
         with contextlib.redirect_stdout(said):
             self.assertEqual(svc.sleep(idle_for=0), "unsupported")            # asked the engine, refused

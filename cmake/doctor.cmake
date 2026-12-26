@@ -12,6 +12,10 @@ if(BUILD_TESTING)
   target_include_directories(doctor_test PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../src/program/cli)
   target_link_libraries(doctor_test PRIVATE warnings)
   basalt_cpu_test(NAME doctor_test COMMAND doctor_test)
+  add_executable(platform_cublas_library_test ${CMAKE_CURRENT_LIST_DIR}/../tests/platform/cublas_library_test.cpp)
+  target_link_libraries(platform_cublas_library_test PRIVATE cublas_library)
+  basalt_embed_manifest(platform_cublas_library_test)
+  basalt_cpu_test(NAME platform_cublas_library_test COMMAND platform_cublas_library_test)
   # The program itself on a path that names no file: it starts whatever the machine has (no cuBLAS, no driver), and its
   # Python half (the interpreter `basalt serve` would use) names the path with its fix; the exit code is 1.
   basalt_cpu_test(NAME doctor_missing_model_test COMMAND basalt doctor --model ${CMAKE_BINARY_DIR}/no-such.basalt)

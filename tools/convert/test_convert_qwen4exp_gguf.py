@@ -103,6 +103,7 @@ class NextnTest(unittest.TestCase):
         self.assertEqual(md["qwen4exp.attention.compress_ratios"], [0, 4])
         # lists that are not per layer keep their length, even one as long as the layer count
         self.assertEqual(md["qwen4exp.ple.layers"], [1])
+        self.assertEqual(md["qwen4exp.ple.head_offsets"], [0, 7, 14])
         self.assertEqual(m.files[1].metadata, {"split.no": 1})
 
     def test_the_kept_layers_still_split_their_merged_weights(self):
@@ -118,6 +119,12 @@ class NextnTest(unittest.TestCase):
         A.for_architecture("qwen4exp").split_source(m, dict(md))
         self.assertIn("blk.2.ffn_gate_exps.weight", m.where)
         self.assertEqual(m.files[0].metadata, md)
+
+    def test_nextn_marker_in_a_main_block_is_refused_before_mutation(self):
+        m = self.model(self.tensors() + [TensorInfo("blk.1.nextn.eh_proj.weight", [128, 64], 8, "Q8_0", 800)])
+        with self.assertRaisesRegex(S.ConvertError, "blk.1"):
+            A.for_architecture("qwen4exp").split_source(m, dict(self.MD))
+        self.assertIn("blk.2.nextn.eh_proj.weight", m.where)
 
     def test_a_last_block_without_nextn_tensors_is_refused(self):
         with self.assertRaises(S.ConvertError):

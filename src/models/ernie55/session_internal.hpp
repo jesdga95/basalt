@@ -380,6 +380,9 @@ public:
 
     int64_t disk_row_cells() const override { return hca_ratio(); }
     size_t cells_bytes(int64_t positions) const override;
+    bool copies_cells() const override { return true; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     bool hold_kv_floor(std::string& err);
@@ -428,6 +431,7 @@ public:
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
 private:
+    int64_t cells_valid_ = 0;
     const DevTensor* req_t(const std::string& name, std::string& err) const;
     const DevTensor* req_t(int l, const char* suf, std::string& err) const {
         return req_t("blk." + std::to_string(l) + "." + suf, err);

@@ -3,6 +3,7 @@ import json
 import unittest
 import urllib.error
 import urllib.request
+from html.parser import HTMLParser
 from pathlib import Path
 
 from serve.api import openapi
@@ -19,8 +20,8 @@ TEMPLATE = ROOT / "serve/chat_template.jinja"
 # server's own figures and the controls. A route added without a word in the document fails the drift check.
 COVERED = set(POST_ONLY_PATHS) | {
     "/v1/models", "/v1/models/{model}", "/health", "/metrics", "/props", "/slots", "/status", "/v1/status",
-    "/v1/load", "/v1/unload", "/sleep", "/wake", "/v1/vram", "/v1/trace", "/v1/cache/clear", "/v1/answer_now",
-    "/apply-template",
+    "/v1/load", "/v1/unload", "/sleep", "/wake", "/pause", "/v1/vram", "/v1/trace", "/v1/cache/clear",
+    "/v1/answer_now", "/apply-template",
 }
 
 
@@ -68,6 +69,30 @@ class Spec(unittest.TestCase):
             self.assertIn(marker, html)
             self.assertNotIn("http://127.0.0.1", html)          # a proxy prefix keeps working
 
+    def test_the_pages_pin_cdn_assets_with_sri(self):
+        class Assets(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                values = dict(attrs)
+                if (tag == "link" and values.get("rel") == "stylesheet") or (tag == "script" and "src" in values):
+                    assets.append(values)
+
+        for kind, count in (("/docs", 2), ("/redoc", 1)):
+            assets = []
+            Assets().feed(openapi.docs_page(kind))
+            self.assertEqual(len(assets), count)
+            for tag in assets:
+                url = tag.get("href") or tag.get("src", "")
+                self.assertRegex(url, r"^https://unpkg\.com/[a-z0-9-]+@\d+\.\d+\.\d+/\S+$")
+                self.assertEqual(tag.get("crossorigin"), "anonymous")
+                self.assertRegex(tag.get("integrity", ""), r"^sha384-[A-Za-z0-9+/]{64}$")
+
+    def test_chat_reasoning_budget_has_no_request_default(self):
+        chat = openapi.spec()["components"]["schemas"]["ChatRequest"]
+        budget = chat["properties"]["reasoning_budget_tokens"]
+        self.assertEqual(budget["type"], "integer")
+        self.assertNotIn("reasoning_budget_tokens", chat["required"])
+        self.assertNotIn("default", budget)  # sending zero would opt out of the answer reserve
+
     def test_the_schemas_hold_what_the_server_accepts(self):
         # #2613's review: a text part matches two of ContentPart's branches, a completion names its prompt, and a
         # chat tool names its function inside "function"
@@ -99,8 +124,8 @@ class OverHttp(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = MockEngine(tok, "Hi.", max_context=4096)
-        self.engine.info = {"version": "1.2.3"}
         self.svc = Service(self.engine, tok, ChatTemplate.from_file(TEMPLATE))
+        self.svc.build = {"version": "1.2.3", "commit": "4503d9a78a"}     # the binary's --version, read once at start
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -127,7 +152,7 @@ class OverHttp(unittest.TestCase):
         self.assertEqual(status, 200)
         s = json.loads(body)
         self.assertEqual(s["openapi"], "3.1.0")
-        self.assertEqual(s["info"]["version"], "1.2.3")          # the engine's build, when it knows one
+        self.assertEqual(s["info"]["version"], "1.2.3")          # the binary's build, when the server read one
         self.assertIn("/v1/chat/completions", s["paths"])
         for path, marker in (("/docs", "swagger-ui-bundle"), ("/redoc", "redoc.standalone")):
             status, body = self.get(path)

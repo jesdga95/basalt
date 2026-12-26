@@ -23,6 +23,7 @@ namespace {
 constexpr int kSortSpan = 32;                         // entries per sorted list (one per lane)
 constexpr int kSortPer = 8;                           // logits per lane
 constexpr int kSortWarps = 16;
+static_assert(kSortWarps * 4 == kSplitMaxBlocks, "sampler_sort merge tree expects four split blocks per sort warp");
 constexpr int kSortBlockSpan = kSortWarps * 32 * kSortPer;   // 4,096: the split's block span
 
 struct Cand {
@@ -226,6 +227,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
         double sum = 0.0;
         if (lane == 0) ordered_scan(ts.e1, n_keep, [&](int, double acc) { sum = acc; return false; });
         sum = __shfl_sync(kFullMask, sum, 0);
+        __syncwarp();
         if (mine) ts.e1[lane] = ts.e1[lane] / sum;
         __syncwarp();
         int cut = k;
@@ -237,6 +239,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
         cut = __shfl_sync(kFullMask, cut, 0);
         if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut < n_keep ? cut : n_keep;
+        __syncwarp();                            // ts.e1 is written again below
     }
     if (p.min_p > 0.0f) {
         const float thresh = ts.x[0] + logf(p.min_p);
@@ -276,9 +279,9 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
 }
 
 /// **THE SORTED SPLIT IN ONE LAUNCH.**  Grid (blocks per row, rows), 16 warps.  Each warp finds the first k of its
-/// 256 penalised logits (`warp_first_k`), warp 0 merges the 16 warp lists into the block's and writes it to `cand`
+/// 256 penalised logits (`warp_first_k`), warps 0-3 merge subgroups and warp 0 merges the result and writes it to `cand`
 /// (32 entries per block).  The row's last block (counted in `done[t]`, reset by it) merges the row's lists, 16 warps
-/// four lists each and then warp 0 the 16 results, and runs the tail on two warps: the first k that
+/// four lists each then four warps and warp 0 the 16 results, and runs the tail on two warps: the first k that
 /// `sampler_split_merge_kernel` finds, so the same token and probabilities, bit for bit.
 __global__ void __launch_bounds__(kSortWarps * 32)
 sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history, int history_len,
@@ -333,46 +336,62 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
         c[j] = s > __int_as_float(0xff800000) ? Cand{s, v} : Cand{__int_as_float(0xff800000), n_vocab};
     }
     __shared__ Cand wl[kSortWarps][kSortSpan];
-    __shared__ Cand lists[kSplitMaxBlocks * kSortSpan];
     __shared__ TailShared ts;
     __shared__ int last;
     wl[warp][lane] = warp_first_k(c, k, n_vocab, wl[warp]);
     __syncthreads();
-    if (warp == 0) {
-        Cand w[kSortWarps];
+    // Preserve the two low levels of the original merge tree, assigning each
+    // group its own warp. Its output overwrites only its own first input list.
+    if (warp < 4) {
+        Cand m[4];
 #pragma unroll
-        for (int i = 0; i < kSortWarps; ++i) w[i] = wl[i][lane];
+        for (int i = 0; i < 4; ++i) m[i] = wl[4 * warp + i][lane];
+        wl[4 * warp][lane] = warp_merge_tree(m);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        Cand w[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) w[i] = wl[4 * i][lane];
         const Cand b = warp_merge_tree(w);
         cand[((size_t) t * n_blocks + blockIdx.x) * kSortSpan + lane] = make_int2(b.id, __float_as_int(b.v));
         __threadfence();                     // the list is visible device-wide before the count that publishes it
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        const unsigned prior = atomicAdd(&done[t], 1u);
-        last = prior == (unsigned) (n_blocks - 1);
-        if (last) done[t] = 0u;              // every block of the row has counted: ready for the next launch
+        // Wrap in the arrival itself. The winner fences before reading the lists.
+        const unsigned limit = (unsigned) n_blocks - 1;
+        last = atomicInc(&done[t], limit) == limit;
     }
     __syncthreads();
     if (!last) return;
     __threadfence();
     const int2* src = cand + (size_t) t * n_blocks * kSortSpan;
-    for (int e = threadIdx.x; e < kSplitMaxBlocks * kSortSpan; e += blockDim.x) {
-        const int2 x = e < n_blocks * kSortSpan ? __ldcg(src + e) : make_int2(n_vocab, (int) 0xff800000u);
-        lists[e] = Cand{__int_as_float(x.y), x.x};
-    }
-    __syncthreads();
-    {   // 64 lists: warp w merges lists 4w .. 4w + 3 into wl[w]
+    {   // Each candidate has one consumer. Load in lane order into registers.
         Cand m[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) m[i] = lists[(warp * 4 + i) * kSortSpan + lane];
+        for (int i = 0; i < 4; ++i) {
+            const int e = (warp * 4 + i) * kSortSpan + lane;
+            const int2 x = e < n_blocks * kSortSpan ? __ldcg(src + e) : make_int2(n_vocab, (int) 0xff800000u);
+            m[i] = Cand{__int_as_float(x.y), x.x};
+        }
         wl[warp][lane] = warp_merge_tree(m);
+    }
+    __syncthreads();
+    // Preserve the two low levels of the original merge tree, assigning each
+    // group its own warp. Its output overwrites only its own first input list.
+    if (warp < 4) {
+        Cand m[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) m[i] = wl[4 * warp + i][lane];
+        wl[4 * warp][lane] = warp_merge_tree(m);
     }
     __syncthreads();
     if (warp > 1) return;
     if (warp == 0) {
-        Cand w[kSortWarps];
+        Cand w[4];
 #pragma unroll
-        for (int i = 0; i < kSortWarps; ++i) w[i] = wl[i][lane];
+        for (int i = 0; i < 4; ++i) w[i] = wl[4 * i][lane];
         const Cand r = warp_merge_tree(w);
         ts.x[lane] = r.v;
         ts.id[lane] = r.id < n_vocab ? r.id : 0;

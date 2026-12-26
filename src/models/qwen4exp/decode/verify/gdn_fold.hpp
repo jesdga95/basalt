@@ -1,7 +1,7 @@
 // src/models/qwen4exp/decode/verify/gdn_fold.hpp - the verifier's GDN fold (Verifier::fold_rule): its books (fold_book.hpp),
 // each slot's pending rows (P), the fold table staged beside the segment table, and check mode's shadow.
 //
-// Check mode (--exp gdn_fold_check=1) keeps up to kShadow sampled slots' GDN states a second time and advances them the
+// Check mode keeps up to kShadow sampled slots' GDN states a second time and advances them the
 // unfused way only.  Inside each window graph, right after a layer's fold recurrence, today's recurrence runs on the
 // shadow from the same layer's inputs (its rows' h, gates, betas and raw qkv go to the shadow's own rows), and the live
 // state, o and yq are compared with the shadow's.  At each keep the shadow commits its own rows with the unchanged
@@ -22,7 +22,6 @@ inline constexpr int kFoldShadow = 2;   // the slots check mode samples
 
 struct Verifier::GdnFold {
     int mode = 0;    // 1 on, 2 checked against the shadow
-    int fault = 0;   // --exp gdn_fold_fault: a planted fault (gdn_fold.cpp)
     FoldBook book;
     int n_gdn = 0;
     size_t gdn_floats = 0, p_layer = 0, p_slot = 0, vd = 0, yq_row = 0;
@@ -31,7 +30,6 @@ struct Verifier::GdnFold {
     basalt::kernels::GdnFoldSeg *h_tab = nullptr, *m_tab = nullptr, *d_tab = nullptr;   // [segf_cap_], beside segf_
     basalt::kernels::GdnFoldSettle *h_set = nullptr, *m_set = nullptr;                 // [slots]
     int seg_len[FoldBook::kMaxSeg] = {};   // the staged window's segment lengths (1 each without a length table)
-    std::vector<int> last_k;   // the rows the slot's last keep stashed
     bool commit_open = false;  // a commit graph launched and not yet confirmed
     bool fail_stage = false;   // the next staging fails after its ticket died (fold_fail_next_stage)
     uint64_t windows = 0, folded = 0, stashed = 0, settles = 0, settled = 0;
@@ -54,9 +52,7 @@ struct Verifier::GdnFold {
     unsigned int cnt_seen[kShadow][4] = {};   // the device counters at the last read (they wrap; the totals do not)
     uint64_t cnt[kShadow][4] = {};            // the totals, each sampled slot's
     uint64_t win_checked[kShadow] = {};   // confirmed windows whose every layer each sampled slot compared
-    uint64_t fault_staged = 0;            // the staged window's planted changes (fault_hits once it is launched)
-    uint64_t fault_hits = 0;              // the times the planted fault changed what ran
-    std::string mismatch;    // the first difference found: fatal unless a fault is planted
+    std::string mismatch;    // the first difference found
     std::string check_err;   // a check that could not run or be read: always fatal
 };
 

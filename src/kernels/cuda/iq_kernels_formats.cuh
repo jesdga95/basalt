@@ -427,22 +427,15 @@ template<> struct Split<39> {   // MXFP4
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_mxfp4* bq4 = (const block_mxfp4*) vbq + kbx;
-        const uintptr_t p = reinterpret_cast<uintptr_t>(bq4->qs + 4 * iqs);
-        const unsigned rem = (unsigned) (p & 3u);
-        const uint32_t* wp = reinterpret_cast<const uint32_t*>(p & ~(uintptr_t) 3u);
-        int q0, q1;
-        uint8_t e;
-        if (rem == 0u) {
-            q0 = (int) wp[0];
-            q1 = (int) wp[1];
-            e = bq4->e;
-        } else {
-            const uint32_t sh = rem * 8u;
-            const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
-            q0 = (int) __funnelshift_r(w0, w1, sh);
-            q1 = (int) __funnelshift_r(w1, w2, sh);
-            e = (iqs == 0 && rem == 1u) ? (uint8_t) (w0 & 0xffu) : bq4->e;
-        }
+        // Align the byte before this half's eight payload bytes. They always fit in three words,
+        // at offset 1..4. Even the aligned last half ends at the last byte of the third word.
+        const uintptr_t p = reinterpret_cast<uintptr_t>(bq4) + 4 * iqs;
+        const uint32_t* wp = reinterpret_cast<const uint32_t*>(p & ~uintptr_t{3});
+        const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+        const uint8_t e = bq4->e;
+        const unsigned sh = 8 * (1 + (p & 3));
+        const int q0 = (int) __funnelshift_rc(w0, w1, sh);
+        const int q1 = (int) __funnelshift_rc(w1, w2, sh);
         W r;
         r.v[0] = get_int_from_table_16(q0, kvalues_mxfp4);
         r.v[1] = get_int_from_table_16(q1, kvalues_mxfp4);

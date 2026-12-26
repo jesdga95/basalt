@@ -1,6 +1,7 @@
 // src/kernels/cuda/nvfp4_planes.cu - see include/basalt/kernels/nvfp4_planes.hpp.
 #include "basalt/kernels/nvfp4_planes.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -61,6 +62,30 @@ __global__ void to_blocks_kernel(const uint8_t* __restrict__ src, int64_t rows, 
     for (int s = 0; s < 4; ++s)
 #pragma unroll
         for (int j = 0; j < 8; ++j) blk[4 + 8 * s + j] = (uint8_t) (value(16 * s + j) | (value(16 * s + j + 8) << 4));
+}
+
+// one thread per 16-value group: its UE4M3 scale times each E2M1 code, exact in bf16 (a code has at most 2 significant
+// bits, a scale 4), 16 bf16 values out as two 16-byte stores
+__global__ void to_bf16_kernel(const uint8_t* __restrict__ src, int64_t rows, int64_t K, uint16_t* __restrict__ dst) {
+    const int64_t ng = K / 16;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * ng) return;
+    const int64_t r = i / ng, gi = i - r * ng;
+    const float s = float(*reinterpret_cast<const __nv_fp8_e4m3*>(src + scale_offset(rows, K) + scale_index(r, gi, K)));
+    const uint2 c = *reinterpret_cast<const uint2*>(src + r * (K / 2) + gi * 8);
+    const unsigned w[2] = {c.x, c.y};
+    unsigned out[8];
+    constexpr float kE2m1[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned q = (w[j >> 2] >> (8 * (j & 3))) & 0xffu;
+        const float lo = (q & 8u ? -1.f : 1.f) * kE2m1[q & 7u] * s, hi = (q & 128u ? -1.f : 1.f) * kE2m1[(q >> 4) & 7u] * s;
+        const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+        out[j] = *reinterpret_cast<const unsigned*>(&v);
+    }
+    uint4* d = reinterpret_cast<uint4*>(dst + r * K + gi * 16);
+    d[0] = make_uint4(out[0], out[1], out[2], out[3]);
+    d[1] = make_uint4(out[4], out[5], out[6], out[7]);
 }
 
 
@@ -135,6 +160,20 @@ void round_planes(V val, int64_t rows, int64_t K, void* planes, float* scale, cu
     to_planes_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(val, rows, K, scale, (uint8_t*) planes);
 }
 }  // namespace
+
+void to_bf16(const void* planes, int64_t rows, int64_t K, uint16_t* out, void* stream) {
+    if (!fits(rows, K)) {
+        basalt::log::error("basalt", "nvfp4 planes: a [%lld x %lld] matrix", (long long) rows, (long long) K);
+        std::exit(1);
+    }
+    const int64_t n = rows * (K / 16);
+    to_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) planes, rows, K, out);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "nvfp4 planes: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
 
 void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* stream) {
     if (!fits(rows, K)) {

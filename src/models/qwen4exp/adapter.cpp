@@ -1,6 +1,8 @@
 // Flash-Next adapter. Decode, prefill and the drafter stay on the engine's own paths (core/verify, prefill,
 // mtp); this adapter owns the architecture guard, the geometry and the side-table/tokenizer descriptions.
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/engine_local.hpp"
@@ -34,6 +36,38 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
     std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
+        if (o.gpus.mode == program::GpuMode::Tensor && o.batch > 1 && o.gpus.cards.size() == 2 &&
+            !o.gpus.cards[0].tensor_keep) {
+            // Choose the largest viable prefix that leaves both cards room for every expert half.
+            // Do this before engine_run reloads the full expert layout for the weight reader.
+            o.plan_spec = planned_spec(o);
+            model::MemoryAsk ask;
+            ask.o = &o;
+            ask.req.paths = {o.model};
+            ask.req.ple_io = o.ple_io;
+            ask.kv = o.kv;
+            ask.context = o.max_context;
+            ask.host_available = platform::available_memory();
+            ask.host_pinnable = platform::known_pinnable_memory();
+            for (const auto& c : o.gpus.cards) ask.cards.push_back({c.device, c.index, c.free, c.info.vram});
+            const int requested = o.batch;
+            std::string why;
+            for (; o.batch > 1; --o.batch) {
+                model::MemoryPlan plan;
+                plan_memory(ask, plan);
+                if (!plan.reason.empty()) {
+                    log::error("basalt generate", "tensor slot plan: %s", plan.reason.c_str());
+                    return 1;
+                }
+                if (plan.cards.size() == 2 && plan.fits_full()) {
+                    for (size_t i = 0; i < 2; ++i) o.gpus.cards[i].tensor_keep = plan.cards[i].tensor_keep;
+                    break;
+                }
+                why = plan.why;
+            }
+            if (requested != o.batch)
+                log::warn("basalt generate", "tensor: %d of %d slots admitted before load: %s", o.batch, requested, why.c_str());
+        }
         return run_engine(static_cast<Options&>(o), cards);
     }
 
@@ -48,7 +82,9 @@ public:
     // or a context the elastic base covers) holds every slot's cells whole.
     bool pooled_slots(const program::CommonOptions& o) const override {
         const size_t gb = o.gpu_mode.find_first_not_of(" \t"), ge = o.gpu_mode.find_last_not_of(" \t");
-        const bool split = gb != std::string::npos && o.gpu_mode.compare(gb, ge - gb + 1, "split") == 0;   // (--gpu-mode, as given)
+        const bool split = gb != std::string::npos &&
+                           (o.gpu_mode.compare(gb, ge - gb + 1, "split") == 0 ||
+                            o.gpu_mode.compare(gb, ge - gb + 1, "tensor") == 0);   // (--gpu-mode, as given)
         const bool elastic = !split && o.kv_resident == 0 && !static_cast<const Options&>(o).vram_elastic &&
                              o.max_context > core::kElasticKvBaseBatch;
         return elastic;
@@ -61,8 +97,9 @@ public:
     size_t kernel_stack_limit_bytes() const override { return kKernelStackLimitBytes; }
 #endif
 
-    // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive)
-    program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 0, true}; }
+    // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive);
+    // tensor: two cards, each with half of every layer (experts split along their ff rows)
+    program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 2, true}; }
 
     // pinned tiers; without --resident-experts a pack larger than free RAM is refused
     const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts"; }

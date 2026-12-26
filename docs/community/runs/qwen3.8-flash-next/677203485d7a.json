@@ -1,0 +1,35 @@
+{
+  "submitter": "afif-muiz",
+  "date": "2026-12-18",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "GB10",
+      "vram_gib": 122,
+      "power_w": 140,
+      "h2d_gbps": 59.6
+    }
+  ],
+  "ram_gib": 122,
+  "cpu": "10x Cortex-A725 + 10x Cortex-X925, 20 cores",
+  "ram_gbps": 86.2,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2513.3,
+  "prefill_64k_tps": 2720.2,
+  "decode_tps": 95.2,
+  "decode_conv_tps": 65.2,
+  "decode_struct_tps": 114.3,
+  "decode_prose_tps": 58.9,
+  "accept_conv_pct": 67.6,
+  "accept_struct_pct": 98.2,
+  "accept_prose_pct": 64.0,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

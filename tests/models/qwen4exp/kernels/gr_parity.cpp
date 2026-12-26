@@ -647,6 +647,34 @@ int main(int argc, char** argv) {
                 streams_ok ? "yes" : "*** NO ***", worst_stream);
     if (!streams_ok) ++bad;
 
+    {   // a window's rows in place, each with its own block output and gates
+        constexpr int kRows = 5;
+        const size_t rd = (size_t) hc_dim;
+        std::vector<float> wR, wb, wi, got((size_t) kRows * rd);
+        for (size_t i = 0; i < kRows * rd; ++i) wR.push_back(gauss(rng));
+        for (size_t i = 0; i < (size_t) (kRows * n_embd); ++i) wb.push_back(gauss(rng));
+        for (size_t i = 0; i < (size_t) (kRows * hc); ++i) wi.push_back(gauss(rng) * 3.0f);
+        float *dR = nullptr, *db = nullptr, *di = nullptr;
+        check(cudaMalloc(&dR, wR.size() * 4), "rows R");
+        check(cudaMalloc(&db, wb.size() * 4), "rows block");
+        check(cudaMalloc(&di, wi.size() * 4), "rows inject");
+        check(cudaMemcpy(dR, wR.data(), wR.size() * 4, cudaMemcpyHostToDevice), "c rows R");
+        check(cudaMemcpy(db, wb.data(), wb.size() * 4, cudaMemcpyHostToDevice), "c rows block");
+        check(cudaMemcpy(di, wi.data(), wi.size() * 4, cudaMemcpyHostToDevice), "c rows inject");
+        basalt::kernels::gr_write_rows(dR, db, di, kRows, sh, nullptr);
+        check(cudaMemcpy(got.data(), dR, got.size() * 4, cudaMemcpyDeviceToHost), "c rows got");
+        double worst_row = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const size_t t = i / rd, c = i % rd / (size_t) n_embd, d = i % (size_t) n_embd;
+            const double add = (double) wb[t * (size_t) n_embd + d] * 2.0 / (1.0 + std::exp(-(double) wi[t * (size_t) hc + c] / (double) hc));
+            worst_row = std::fmax(worst_row, rel_terms((double) wR[i] + add, (double) got[i], (double) wR[i], add));
+        }
+        const bool rows_ok = worst_row < 1e-6;
+        std::printf("  %-40s %s (worst rel %.3e)\n", "a window's rows, written in one launch", rows_ok ? "yes" : "*** NO ***", worst_row);
+        if (!rows_ok) ++bad;
+        cudaFree(dR); cudaFree(db); cudaFree(di);
+    }
+
     // ---- THE REAL DIMENSIONS. Exercise the projections at n_embd=2560, hc=4, hc_lr=320.
     // Workspace sizing and every full weight row must agree with the model geometry.
     {
