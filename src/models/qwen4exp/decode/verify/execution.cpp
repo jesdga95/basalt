@@ -611,10 +611,12 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // or a wake, and past SpinWait's budget the loop sleeps between its checks - the core is free for the expert
     // workers and every other runnable thread, and a prompt sleep notices the GPU's finish within a few microseconds.
     if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_end(cs_);
-    if (basalt::core::wait_stats::enabled()) basalt::core::wait_stats::set_window_hints(T, pos0);
+    basalt::core::wait_stats::set_window_hints(T, pos0);   // always set: the per-size predictor reads it whether or not the collector is on
     const cudaError_t se = basalt::core::sync_yield::stream_sync_window(cs_);
     gm.mark(-1);
-    if (basalt::core::send_stats::enabled()) {   // send side: this window's GPU execution and expert send volume
+    // On a failed drain the terminal event never completes, so resolving would block on it (hang until the
+    // stall watchdog) and record a bogus sample: only a successful drain closes the send-stats window.
+    if (se == cudaSuccess && basalt::core::send_stats::enabled()) {   // send side: this window's GPU execution and expert send volume
         basalt::core::send_stats::exec_resolve();
         basalt::core::send_stats::window_end();
     }

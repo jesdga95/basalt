@@ -24,10 +24,12 @@
 // yielded on every check, and the check rate matches the sleeping phase's.
 //
 // Past the spin budget the wait predicts instead of merely sleeping: once a kind's drains have been observed
-// enough times (wait_stats.hpp), the predictive sleep wakes at a low-quantile point between the fastest drain and
-// the mean and spins the tail, so a millisecond drain costs one wake plus that spin instead of hundreds.  Both
-// sides stay adaptive - the drain's duration and this machine's wake delay are each folded into the prediction as
-// waits complete - and the wait never parks: a misprediction degrades to the prompt slivers, not to a blocked core.
+// enough times (wait_stats.hpp), the predictive sleep wakes at the quantile its recent drain history points to and
+// spins the tail, so a millisecond drain costs one wake plus that spin instead of hundreds.  The estimator is fully
+// live (v3): fixed-size rings of recent drain durations and wake costs, gradient-adapted wake and cap quantiles,
+// and a variance regime guard that declines to predict while wake timing is no more precise than drain timing.
+// The wait never parks: a miss stretches the catch window instead of collapsing it, and every wait the predictive
+// path does not handle degrades to the prompt slivers, not to a blocked core.
 //
 // This wait is the fast path, not an option: every guarded drain is this loop, on every platform.
 //
@@ -60,6 +62,15 @@ static constexpr int kQueryBackoff = 64;
 /// (platform::short_sleeps_are_prompt); elsewhere the fallback phase spends the same interval between its checks.
 static constexpr int kSleepPhaseUs = 5;
 
+/// How much later than the intended wake a predictive sleep may return before its first probe is treated as a LATE
+/// wake rather than a genuine overshoot (detail::predictive_sleep).  The sleep aims to wake at t_start + wake_ns (the
+/// wake margin compensates the core's idle-exit cost); a first-probe success at or near that point means the drain
+/// really was faster than the wake target.  A first-probe success well past it means the wake itself ran late - the
+/// drain may have landed during the sleep, not because it was fast - so the estimate is left alone and the lateness
+/// feeds the wake-margin monitor instead.  250us sits above timer-slack jitter (tens of us) and below a deep C-state
+/// exit (~1 ms on this class of machine), separating the two cases cleanly.
+static constexpr int64_t kLateWakeToleranceNs = 250 * 1000;
+
 namespace detail {
 
 /// One interval of the fallback phase: where a short sleep is not prompt the phase cannot sleep, and a bare yield
@@ -75,46 +86,79 @@ inline void fallback_interval() {
     } while (std::chrono::steady_clock::now() < deadline);
 }
 
-/// One sleep-phase check's prompt sliver: sleep kSleepPhaseUs and hand the platform's excess (timer slack plus the
-/// core's idle-exit cost) to the wake-delay monitor, which the predictive wait reads as its wake margin.  Always
-/// on - the monitor feeds the predictor - so the check pays two vDSO clock reads and no syscall beyond the sleep.
+/// One sleep-phase check's prompt sliver: sleep kSleepPhaseUs and return.  The sliver is far too short to enter a
+/// deep C-state, so it carries no idle-exit cost worth measuring; the wake-margin monitor is fed by the predictive
+/// sleep's long sleeps instead (detail::predictive_sleep), where the deep-idle wake latency actually shows up.
 inline void prompt_sleep() {
-    const auto sleep_start = std::chrono::steady_clock::now();
     std::this_thread::sleep_for(std::chrono::microseconds(kSleepPhaseUs));
-    const auto slept_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::steady_clock::now() - sleep_start).count();
-    wait_stats::note_wake_delay(slept_ns - kSleepPhaseUs * 1000);
 }
 
 /// The predictive sleep (wait_stats.hpp's kPredictMinSamples): once a kind's drain predictor is ready, sleep until
-/// just before a low-quantile wake target between the fastest drain and the mean, then spin - pausing to ramp the core and
-/// querying every kQueryBackoff - until the data actually lands, so the completion is caught at full speed the
-/// instant it arrives instead of after another wake.  Returns how the wait ended: Caught (the spin saw the drain
-/// land), Overshot (the drain had already landed by the wake, faster than the wake target), or Mispredicted
-/// (the catch-spin hit kCatchSpinCapNs short - the caller falls back to prompt slivers for the rest of the wait,
-/// so the core burn stays bounded and the wait never parks).
-enum class PredictResult { Caught, Overshot, Mispredicted };
+/// just before the wake target the drain ring's live q_wake quantile points to, then spin - pausing to ramp the
+/// core and querying every kQueryBackoff - until the data actually lands, so the completion is caught at full
+/// speed the instant it arrives instead of after another wake.  Returns how the wait ended: RegimeSkip (the live
+/// variance check says wake timing is no more precise than drain timing - prediction would not pay; the caller
+/// falls back to prompt slivers without treating it as a mispredict), Caught (the spin saw the drain land, or no
+/// sleep ran and the drain was already there), Overshot (the wake landed on target and the drain had already
+/// beaten it - a genuinely fast drain), LateWake (the sleep woke materially past its intended point, so a drain
+/// found at the first probe may have landed during the late wake rather than beaten an on-time one - the estimate
+/// is left alone and the lateness feeds the wake-margin monitor), or Mispredicted (the catch-spin hit the live
+/// q_cap quantile cap short - the caller falls back to prompt slivers for the rest of the wait, so the core burn
+/// stays bounded and the wait never parks).
+enum class PredictResult { Caught, Overshot, LateWake, RegimeSkip, Mispredicted };
 
 template <class Query>
 PredictResult predictive_sleep(std::chrono::steady_clock::time_point t_start, wait_stats::WaitKind kind, Query query) {
     using namespace std::chrono;
-    // Wake a low-quantile proxy between the fastest drain and the running mean (predict_wake_target_ns), then
-    // spin until the data actually lands.  Waking above the absolute min cuts the spin a typical drain would
-    // otherwise burn; the fastest few drains land during the sleep and are caught on the spin's first probe.
-    // The spin is bounded by kCatchSpinCapNs so a runaway drain cannot burn the core without limit.
+    // Live regime guard (regime_skip): predict only while wake timing is more precise than drain timing - when the
+    // wake-cost ring's spread is as wide as the drain ring's, the sleep's own wake jitter swamps the prediction.
+    // Declining is not a mispredict: the caller slivers the wait and nothing adapts.
+    if (wait_stats::regime_skip(kind)) return PredictResult::RegimeSkip;
+    // Wake at the drain ring's live q_wake quantile (predict_wake_target_ns), then spin until the data actually
+    // lands.  The quantile is the ring's own - a bad stretch moves the target with the distribution instead of
+    // dragging a lifetime average - and the fastest few drains land during the sleep, caught on the spin's first
+    // probe.  The spin is bounded by the live catch cap (catch_spin_cap_ns: the drain ring's q_cap quantile past
+    // the spin's own start) so a runaway drain cannot burn the core without limit; a miss widens q_cap, so a bad
+    // stretch stretches the window instead of collapsing it.
+    //
+    // The wake margin is this sleep's OWN measured idle-exit cost, fed back below: the target is pulled earlier by
+    // the margin so the sleep - which the kernel holds for its duration PLUS the core's idle-exit cost - returns at
+    // the intended wake point, t_start + wake_ns, instead of a wake late enough that the drain lands during the
+    // sleep and a first-probe success is a wake artifact rather than a fast drain.  The overrun past the target is
+    // exactly that idle-exit cost, so it is what the monitor accumulates; the 5us phase slivers never enter deep
+    // idle and would dilute the margin toward zero, leaving the wake late.
     const int64_t wake_ns = wait_stats::predict_wake_target_ns(kind);
-    const auto target = t_start + nanoseconds(wake_ns - wait_stats::wake_margin_ns());
+    const auto intended_wake = t_start + nanoseconds(wake_ns);
+    const auto target = intended_wake - nanoseconds(wait_stats::wake_margin_ns());
     const auto now = steady_clock::now();
-    if (target > now) std::this_thread::sleep_for(target - now);
+    const bool slept = target > now;
+    if (slept) std::this_thread::sleep_for(target - now);
     const auto spin_start = steady_clock::now();
-    const auto spin_end = spin_start + nanoseconds(wait_stats::kCatchSpinCapNs);
+    if (slept) {
+        // Feed the wake-margin monitor this sleep's idle-exit cost (the overrun past the target).  Always on, like
+        // the rest of the predictor: the margin is what keeps the next predictive wake on target.
+        wait_stats::note_wake_delay(duration_cast<nanoseconds>(spin_start - target).count());
+    }
+    // Did the wake land materially past the intended point?  Only then is a first-probe success suspect: the drain
+    // may have landed during the late sleep rather than beaten a wake that arrived on time.  With an accurate
+    // margin the wake lands on the intended point and a first-probe success is a genuine fast drain.
+    const bool woke_late =
+        slept && duration_cast<nanoseconds>(spin_start - intended_wake).count() > kLateWakeToleranceNs;
+    // The cap is measured from the spin's start: the drain ring's q_cap quantile is a point on the drain's
+    // timeline, and the wait has already spent spin_offset of it by the time the spin begins.
+    const auto spin_end = spin_start + nanoseconds(wait_stats::catch_spin_cap_ns(
+        kind, duration_cast<nanoseconds>(spin_start - t_start).count()));
     bool first = true;
     for (;;) {
-        // The first probe after the sleep: if the drain already landed, it finished faster than the fastest drain
-        // seen so far (an overshoot).  Later probes are the spin catching the drain as it lands.
+        // The first probe after the sleep: if the drain already landed and the wake arrived on target, it finished
+        // faster than the wake target (a genuine overshoot); if the wake ran late, it may merely have landed during
+        // the sleep (LateWake).  With no sleep at all - the target was already past - the first probe is just the
+        // spin meeting a drain that landed before it started, a plain catch.  Later probes are the spin catching the
+        // drain as it lands.
         if (query() == cudaSuccess) {
             wait_stats::note_predict_spin(duration_cast<nanoseconds>(steady_clock::now() - spin_start).count());
-            return first ? PredictResult::Overshot : PredictResult::Caught;
+            if (!first || !slept) return PredictResult::Caught;
+            return woke_late ? PredictResult::LateWake : PredictResult::Overshot;
         }
         first = false;
         for (int k = 0; k < kQueryBackoff; ++k) basalt::platform::cpu_relax();
@@ -141,6 +185,8 @@ inline cudaError_t stream_sync(cudaStream_t s, wait_stats::WaitKind kind = wait_
     int64_t spin_queries = 0, sleep_checks = 0;
     bool mispredicted = false;   // one failed predictive tail: the rest of this wait uses prompt slivers
     bool predictive_overshot = false;   // the predictive sleep ran long: correct the estimate down, not up
+    bool predictive_late_wake = false;   // the predictive sleep woke past its target: a first-probe drain is a wake artifact, not a fast one
+    bool predictive_handled = false;   // the predictive sleep decided this wait's length (caught, overshot, or late wake)
     cudaError_t queried = cudaErrorNotReady;
     for (;;) {
         queried = cudaStreamQuery(s);
@@ -156,13 +202,21 @@ inline cudaError_t stream_sync(cudaStream_t s, wait_stats::WaitKind kind = wait_
             // completion and spin the tail so the core is at full speed to catch it (detail::predictive_sleep).  A
             // tail that runs short degrades to the prompt slivers below for the rest of the wait - mispredicted
             // bounds the core burn, and the wait never parks.
-            if (!mispredicted && wait_stats::predictor_ready(kind)) {
+            if (!mispredicted && wait_stats::predictor_ready(kind) && wait_stats::predictor_past_warmup()) {
                 auto outcome = detail::predictive_sleep(t_start, kind, [s]() { return cudaStreamQuery(s); });
-                if (outcome == detail::PredictResult::Overshot) predictive_overshot = true;
-                else if (outcome == detail::PredictResult::Caught) wait_stats::note_predict_caught(kind);
-                if (outcome != detail::PredictResult::Mispredicted) continue;   // Caught or Overshot: drain landed
-                mispredicted = true;
-                wait_stats::note_predict_mispredict(kind);
+                if (outcome == detail::PredictResult::RegimeSkip) {
+                    // Wake timing is no more precise than drain timing: stop predictive attempts for this wait and
+                    // sliver.  Not a mispredict - no counter, no gradient step - and the wait still feeds the drain
+                    // ring below when it completes, like any other slivered wait.
+                    mispredicted = true;
+                } else {
+                    if (outcome == detail::PredictResult::Overshot) { predictive_overshot = true; predictive_handled = true; }
+                    else if (outcome == detail::PredictResult::Caught) { wait_stats::note_predict_caught(kind); predictive_handled = true; }
+                    else if (outcome == detail::PredictResult::LateWake) { predictive_late_wake = true; predictive_handled = true; }
+                    if (outcome != detail::PredictResult::Mispredicted) continue;   // Caught, Overshot, or LateWake: drain landed
+                    mispredicted = true;
+                    wait_stats::note_predict_mispredict(kind);
+                }
             }
             if (basalt::platform::short_sleeps_are_prompt()) {
                 detail::prompt_sleep();   // sleeps kSleepPhaseUs and feeds the wake-delay monitor
@@ -174,14 +228,22 @@ inline cudaError_t stream_sync(cudaStream_t s, wait_stats::WaitKind kind = wait_
     const int64_t dur = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - t_start).count();
     // Feed the drain predictor only when the wait actually slept (see observe_drain); always on, while record()
-    // below stays stats-gated.  An overshoot corrects the estimate down instead of feeding the sleep target.
-    if (sleep_checks > 0) {
+    // below stays stats-gated.  An overshoot corrects the estimate down instead of feeding the sleep target.  A
+    // wait that exited on a real query error (queried neither cudaSuccess nor cudaErrorNotReady) is dropped: its
+    // duration is not a completed drain, and feeding it would poison the estimate.
+    if (sleep_checks > 0 && queried == cudaSuccess) {
         if (predictive_overshot) wait_stats::observe_overshoot(kind);
-        else wait_stats::observe_drain(dur, kind);
+        else if (!predictive_late_wake) wait_stats::observe_drain(dur, kind);   // a late wake's dur is inflated by the lateness, not a drain observation
     }
+    // The predictor's warmup gate is always on (note_wait_observed), unlike record()'s collector-gated count, so the
+    // predictor trains whether or not the collector is set.  A window-terminal drain clears its hint handoff after
+    // record() has had its chance to consume it, so with the collector off a hint never leaks into the next drain
+    // that set no hint of its own.
+    wait_stats::note_wait_observed();
     if (stats && spin_queries + sleep_checks > 0) {   // an already-done stream ran no check: it is no wait to record
-        wait_stats::record(dur, spin_queries, sleep_checks, kind);
+        wait_stats::record(dur, spin_queries, sleep_checks, kind, predictive_handled);
     }
+    if (kind == wait_stats::WaitKind::kWindowTerminal) wait_stats::clear_window_hints();
     return queried;
 }
 
@@ -200,6 +262,8 @@ inline cudaError_t event_sync(cudaEvent_t e) {
     int64_t spin_queries = 0, sleep_checks = 0;
     bool mispredicted = false;
     bool predictive_overshot = false;
+    bool predictive_late_wake = false;
+    bool predictive_handled = false;
     cudaError_t queried = cudaErrorNotReady;
     for (;;) {
         queried = cudaEventQuery(e);
@@ -212,14 +276,21 @@ inline cudaError_t event_sync(cudaEvent_t e) {
         } else {
             ++sleep_checks;
             // The predictive wait, as in stream_sync; the boundary waits are tagged kGeneric.
-            if (!mispredicted && wait_stats::predictor_ready(wait_stats::WaitKind::kGeneric)) {
+            if (!mispredicted && wait_stats::predictor_ready(wait_stats::WaitKind::kGeneric)
+                && wait_stats::predictor_past_warmup()) {
                 auto outcome = detail::predictive_sleep(t_start, wait_stats::WaitKind::kGeneric,
                                                         [e]() { return cudaEventQuery(e); });
-                if (outcome == detail::PredictResult::Overshot) predictive_overshot = true;
-                else if (outcome == detail::PredictResult::Caught) wait_stats::note_predict_caught(wait_stats::WaitKind::kGeneric);
-                if (outcome != detail::PredictResult::Mispredicted) continue;
-                mispredicted = true;
-                wait_stats::note_predict_mispredict(wait_stats::WaitKind::kGeneric);
+                if (outcome == detail::PredictResult::RegimeSkip) {
+                    // Not a mispredict - no counter, no gradient step; sliver the rest of this wait (as in stream_sync).
+                    mispredicted = true;
+                } else {
+                    if (outcome == detail::PredictResult::Overshot) { predictive_overshot = true; predictive_handled = true; }
+                    else if (outcome == detail::PredictResult::Caught) { wait_stats::note_predict_caught(wait_stats::WaitKind::kGeneric); predictive_handled = true; }
+                    else if (outcome == detail::PredictResult::LateWake) { predictive_late_wake = true; predictive_handled = true; }
+                    if (outcome != detail::PredictResult::Mispredicted) continue;
+                    mispredicted = true;
+                    wait_stats::note_predict_mispredict(wait_stats::WaitKind::kGeneric);
+                }
             }
             if (basalt::platform::short_sleeps_are_prompt()) {
                 detail::prompt_sleep();
@@ -230,12 +301,15 @@ inline cudaError_t event_sync(cudaEvent_t e) {
     }
     const int64_t dur = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - t_start).count();
-    if (sleep_checks > 0) {
+    // A wait that exited on a real query error is dropped from the predictor, as in stream_sync: its duration is
+    // not a completed drain.
+    if (sleep_checks > 0 && queried == cudaSuccess) {
         if (predictive_overshot) wait_stats::observe_overshoot(wait_stats::WaitKind::kGeneric);
-        else wait_stats::observe_drain(dur, wait_stats::WaitKind::kGeneric);
+        else if (!predictive_late_wake) wait_stats::observe_drain(dur, wait_stats::WaitKind::kGeneric);   // a late wake's dur is inflated by the lateness, not a drain observation
     }
+    wait_stats::note_wait_observed();   // the predictor's always-on warmup gate, as in stream_sync
     if (stats && spin_queries + sleep_checks > 0) {   // an already-done event ran no check: it is no wait to record
-        wait_stats::record(dur, spin_queries, sleep_checks);
+        wait_stats::record(dur, spin_queries, sleep_checks, wait_stats::WaitKind::kGeneric, predictive_handled);
     }
     return queried;
 }

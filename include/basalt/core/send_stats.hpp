@@ -162,8 +162,11 @@ inline void exec_resolve() {
 /// Record one layer's published expert-plan send volume: the VRAM-resident group count, the total expert-entry
 /// count, and the PCIe-staged group count (the sink's counts).  Summed over the window and reported as means.  Call
 /// sites gate it on enabled() and read sink_.counts after the plan is published.
+/// The opening windows are dropped, as in exec/feed: window_end divides by windows - kWarmup, so accumulating
+/// from window 1 would inflate the means by the warmup windows' send volume.
 inline void expert_plan(int64_t vram_groups, int64_t entries, int64_t pcie_groups) {
     using namespace detail;
+    if (windows < kWarmup) return;   // drop the opening windows, matching window_end's denominator (windows - kWarmup)
     expert_vram_sum += vram_groups;
     expert_entries_sum += entries;
     expert_pcie_sum += pcie_groups;

@@ -185,7 +185,7 @@ public:
         cudaError_t synced = cudaSuccess;
         {
             core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the window's one sync
-            if (core::wait_stats::enabled()) core::wait_stats::set_window_hints(w.rows, 0);
+            core::wait_stats::set_window_hints(w.rows, 0);   // always set: the per-size predictor reads it whether or not the collector is on
             synced = core::sync_yield::stream_sync_window(st);   // spin-then-sleep wait (sync_yield.hpp)
         }
         end.open = false;

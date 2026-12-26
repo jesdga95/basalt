@@ -380,10 +380,12 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_end(cs_);
     // spin-then-sleep wait (sync_yield.hpp): the batch window's terminal drain, as in solo Verifier::run_end.
-    if (basalt::core::wait_stats::enabled()) basalt::core::wait_stats::set_window_hints(R, 0);
+    basalt::core::wait_stats::set_window_hints(R, 0);   // always set: the per-size predictor reads it whether or not the collector is on
     const cudaError_t se = basalt::core::sync_yield::stream_sync_window(cs_);
     ms_stage_run += ms_since(run0);
-    if (basalt::core::send_stats::enabled()) {   // send side: this window's GPU execution and expert send volume
+    // On a failed drain the terminal event never completes, so resolving would block on it (hang until the
+    // stall watchdog) and record a bogus sample: only a successful drain closes the send-stats window.
+    if (se == cudaSuccess && basalt::core::send_stats::enabled()) {   // send side: this window's GPU execution and expert send volume
         basalt::core::send_stats::exec_resolve();
         basalt::core::send_stats::window_end();
     }

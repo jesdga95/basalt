@@ -16,8 +16,10 @@
 // interleave, so several threads' lines stay readable).
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -64,66 +66,70 @@ inline constexpr int64_t kSpinBudgetDefault = 50 * 1000;  // ns - starting budge
 inline constexpr int64_t kSpinBudgetFloor   = 5 * 1000;   // ns - the wake sliver: the shortest spin a wait keeps, to wake the core out of idle
 inline constexpr int64_t kSpinBudgetStep    = 20 * 1000;  // ns - each delayed wait steps the budget down toward the floor by this much
 
-// --- predictive wait: sleep through most of a drain, spin the tail to catch its end ---------------------------
+// --- predictive wait (v3, fully live): sleep through most of a drain, spin the tail to catch its end -------------
 //
 // The spin budget above only decides WHEN a wait stops spinning; it does not know when the drain will end, so the
 // sleep phase below it wakes every kSleepPhaseUs and re-checks - hundreds of wakes for a millisecond drain, each
-// paying the platform's idle-exit cost (see note_wake_delay).  The predictive wait uses the drain's own history to
-// sleep past most of it: once a kind has been observed enough times, a wait predicts the drain's duration, wakes
-// just before a low-quantile point between the fastest drain and the running mean, then spins the tail so the core
-// is at full speed when the data lands.  Both sides stay adaptive: observe_drain folds each finished drain into the
-// duration estimate, and note_wake_delay feeds wake_margin_ns() so the sleep accounts for this machine's wake delay.
+// paying the platform's idle-exit cost (see note_wake_delay).  The predictive wait uses the drain's own recent
+// history to sleep past most of it: fixed-size rings of the last kPredictRingN true drain durations (per kind, and
+// per window size for window-terminal drains) and of the last wake costs ARE the estimator - there is no lifetime
+// EWMA to absorb a regime shift, because a ring's quantiles, spread and mean are recomputed over its live contents
+// on every wait.  The wake point is the drain ring's q_wake quantile minus the mean wake margin, and both
+// quantiles are gradient-adapted from observed outcomes: an overshoot steps q_wake down (wake earlier), a catch
+// nudges q_wake up and trims q_cap, a mispredict steps q_cap up (extend the catch window).  Because the catch cap
+// is a live ring quantile that MISSES widen, a bad stretch stretches the window instead of collapsing it - the
+// one-way mispredict lock a fixed-divisor cap suffers cannot form.  A variance regime guard (regime_skip) declines
+// to predict while wake timing is no more precise than drain timing, and every wait the predictive path does not
+// handle degrades to prompt slivers, never to a parked core.
 
 /// The minimum number of observed drains of a kind before the wait predicts its duration.  Below it the estimate
 /// is noise and the wait keeps sleeping in prompt slivers; at it, the predictive sleep takes over.
 inline constexpr int64_t kPredictMinSamples = 4;
 
-/// The catch-spin cap (the fastest-drain wake): the predictive wait wakes just before the shortest drain the kind /
-/// window size has ever run, then spins until the data actually lands.  The cap bounds that spin so a drain running
-/// far past the shortest one cannot burn the core without limit; a wait that hits the cap falls back to prompt
-/// slivers (Mispredicted) exactly as a short tail did.
-inline constexpr int64_t kCatchSpinCapNs = 5000 * 1000;  // 5 ms
+/// The estimator ring depth: fixed-size circular buffers of recent true drain durations (per kind, and per
+/// window-size bucket for window-terminal drains) and of recent wake costs.  A ring is a window, not a decision
+/// threshold: every quantile, spread and mean is computed over its live contents, so the estimator follows a
+/// regime shift within one window and cannot absorb a level change the way a lifetime average does.
+inline constexpr int kPredictRingN = 32;
 
-/// The wake point sits this far between the fastest drain and the running mean: wake = min + (mean - min) /
-/// kWakeQuantileDiv, a low-quantile proxy.  The absolute min is what one unusually fast drain pins the predictor
-/// to forever (it ratchets down only from caught waits, and a caught wait is never faster than the min), so
-/// waking at it makes every typical drain spin the whole gap from min to its own duration.  Waking a fixed
-/// fraction of the way toward the mean keeps the core hot before most drains land while cutting that spin; the
-/// fastest few drains then land during the sleep and overshoot, which the spin catches on its first probe.
-inline constexpr int64_t kWakeQuantileDiv = 4;
+/// The minimum samples in both rings before the variance regime check (regime_skip) is trusted: below it the
+/// spreads are noise and the wait predicts rather than declines.
+inline constexpr int64_t kRegimeMinN = 8;
 
-/// The drain-duration predictor's smoothing divisor: ewma += (sample - ewma) / kPredictEwmaDiv.  Larger is
-/// smoother, smaller more responsive; 8 tracks a drain through state changes without chasing every jitter.
-inline constexpr int64_t kPredictEwmaDiv = 8;
+/// The wake-quantile estimator: its starting point, its bounds, and its gradient.  The wake point is the drain
+/// ring's q_wake quantile; an overshoot (the drain beat the wake) steps q_wake DOWN hard - wake earlier next
+/// time - while a catch nudges it UP gently (the wake landed a touch early, so it may land a touch later).  The
+/// bounds keep the wake inside the observed distribution at every gradient state.
+inline constexpr double kWakeQuantileInit = 0.50;
+inline constexpr double kWakeQuantileMin  = 0.05;
+inline constexpr double kWakeQuantileMax  = 0.95;
+inline constexpr double kWakeQuantileDown = 0.05;
+inline constexpr double kWakeQuantileUp   = 0.01;
 
-/// The overshoot correction's pull-down divisor: ewma -= ewma / kPredictOvershootDiv.  Kept separate from the
-/// drain-side smoothing because the two serve different goals: kPredictEwmaDiv sets how fast the estimate tracks
-/// drain durations, kPredictOvershootDiv sets how hard an overshoot biases it down.  Overshoot is the
-/// high-latency outcome - the drain landed during the sleep, so the wait notices it only after waking - while a
-/// mispredict is caught within one sliver (<5us) at the cost of extra wakes.  The pull-down stays stronger than
-/// the smoothing but gentler than a halving: 4 biases the estimate down per overshoot without collapsing it
-/// below the running mean, keeping the wake near typical drains; the min-drain floor in predict_drain_ns caps
-/// the worst case.
-inline constexpr int64_t kPredictOvershootDiv = 4;
+/// The cap-quantile estimator: its starting point, its bounds, and its gradient.  The catch-spin cap is the
+/// drain ring's q_cap quantile past the spin's own start.  A mispredict (the drain outran the cap) steps q_cap UP
+/// - a miss widens the window that missed - while a catch trims it back down.  This is the lock-breaker: under
+/// the old fixed-divisor cap a bad streak shrank the window toward ~0, no drain could be caught, and the streak
+/// could never reset; here a burst of misses stretches the window instead, so later drains get caught again.
+inline constexpr double kCapQuantileInit = 0.90;
+inline constexpr double kCapQuantileMin  = 0.30;
+inline constexpr double kCapQuantileMax  = 0.97;
+inline constexpr double kCapQuantileUp   = 0.06;
+inline constexpr double kCapQuantileDown = 0.005;
 
-/// How hard an overshoot steps the fastest-drain estimate down: min -= min / kOvershootMinDiv.  An overshoot is
-/// proof a drain ran faster than the current min, but observe_drain never sees that drain (it landed during the
-/// sleep), so without this the min stays pinned at its first value and every fast drain keeps overshooting it -
-/// the fast tail is noticed only after a full wake.  Stepping the min down lets the next wake probe closer to the
-/// true fastest drain; as the min falls the overshoot rate falls with it, so this self-stabilizes.
-inline constexpr int64_t kOvershootMinDiv = 8;
-
-/// How far below the shortest OBSERVED drain the overshoot min-ratchet may push: the ratchet is floored at
-/// shortest_seen / kOvershootMinFloorDiv.  An overshoot proves a drain ran fast, but that drain landed during the
-/// sleep and is never observed, so ratcheting the min arbitrarily far below the shortest real span is pointless
-/// guessing - the fastest few drains overshoot by design and the spin catches them on its first probe.  The floor
-/// lets the min chase a bounded step below the shortest observed drain without decaying toward zero.
-inline constexpr int64_t kOvershootMinFloorDiv = 2;
+/// How far past the reference ring's median a drain may run before observe_drain treats it as a stall, not a
+/// drain (see observe_drain).  A drain wildly longer than the ring's median is a stalled wait - the stream wedged,
+/// a watchdog fired - and folding its wall time in drags the ring's quantiles, and every wake target built on
+/// them, toward the stall.  Clip such a sample to this many times the median so one stalled wait cannot move the
+/// estimator arbitrarily, while a genuine drain a few times its usual length is not clipped and still adapts.
+/// Generous enough that ordinary drain-to-drain growth is never mistaken for a stall.
+inline constexpr int64_t kPredictOutlierDiv = 8;
 
 namespace detail {
 
 inline thread_local int64_t waits_seen = 0;       // every completed guarded wait, warmup included
 inline thread_local int64_t recorded = 0;         // waits counted after the warmup drop
+inline thread_local int64_t waits_observed = 0;   // every completed guarded wait, ALWAYS on (the predictor's warmup gate)
 inline thread_local int64_t spin_only = 0;        // recorded waits that never reached the sleep phase
 inline thread_local int64_t sleep_phase = 0;      // recorded waits that ran at least one sleep-phase check
 inline thread_local int64_t dur_sum_ns = 0;
@@ -164,48 +170,128 @@ inline int64_t wall_seconds() {
 inline std::atomic<int64_t> spin_budget{kSpinBudgetDefault};
 inline thread_local int64_t spin_budget_drain_ns{0};    // longest observed drain of this thread's waits (margin report)
 
-// Wake-delay monitor state (see note_wake_delay): the sleep-phase check intervals, accumulated thread-local.
+// Wake-delay monitor state (see note_wake_delay): the sleep-phase check intervals, accumulated thread-local.  The
+// wake ring (below) is the v3 predictor's view of the same measurements - its mean is the wake margin.
 inline thread_local int64_t wake_delay_sum_ns = 0;
 inline thread_local int64_t wake_delay_max_ns = 0;
 inline thread_local int64_t wake_delay_count = 0;
 
-// Predictive-wait drain estimate: a per-kind running mean of drain duration and the number of drains folded into
-// it (see observe_drain / kPredictMinSamples).  Indexed by static_cast<int>(WaitKind); kNumPredictKinds spans the
-// enumerator set.  Thread-local like the rest of the collector state: concurrent waiters adapt independently.
-inline constexpr int kNumPredictKinds = static_cast<int>(WaitKind::kWindowTerminal) + 1;
-inline thread_local int64_t predict_ewma_ns[kNumPredictKinds] = {};
-inline thread_local int64_t predict_samples[kNumPredictKinds] = {};
-// Per-window-size win estimate (see observe_drain / observe_overshoot / predict_drain_ns).  Window-terminal drain
-// time scales with the window's row count, so one estimate across all sizes is a compromise: it wakes a large
-// window far too early and a small window not early enough.  A running mean per hint0 bucket; predict_drain_ns
-// uses a bucket only once it holds kPredictMinSamples drains, else the global predict_ewma_ns[kWindowTerminal] is
-// the fallback.  Indexed by hint0 in [0, kMaxHint); a drain with no usable hint never reaches these.
-inline thread_local int64_t predict_ewma_win_hint[kMaxHint] = {};
-inline thread_local int64_t predict_samples_win_hint[kMaxHint] = {};
-// The fastest drain each kind / window size has run (see observe_drain / predict_min_drain_ns).  The predictive
-// wait wakes just before this shortest drain and spins until the data lands, so the core is hot before the earliest
-// possible return.  Indexed by kind / hint0 like the estimates above; a drain with no usable hint feeds only the
-// global.  Always on, like the rest of the predictor.
-inline thread_local int64_t predict_min_ns[kNumPredictKinds] = {};
-inline thread_local int64_t predict_min_win_hint[kMaxHint] = {};
+// --- the v3 estimator rings ------------------------------------------------------------------------
+//
+// Fixed-size circular buffers, thread-local like the rest of the predictor state (concurrent waiters adapt
+// independently).  A push overwrites the oldest sample once the buffer is full; the live contents are the first
+// min(count, kPredictRingN) slots (values occupy slots [0, count) until the buffer wraps, after which every slot
+// is a live sample).  No allocation: every statistic is computed over a stack copy.
 
-// The shortest drain each kind / window size has actually OBSERVED.  Written only by observe_drain, never ratcheted
-// by overshoot (an overshooting drain lands during the sleep and is never seen).  This is the floor the overshoot
-// min-ratchet may not drop below (kOvershootMinFloorDiv): ratcheting further guesses at drains with no observation
-// behind them.  Indexed by kind / hint0 like the estimates above.
-inline thread_local int64_t predict_min_seen_ns[kNumPredictKinds] = {};
-inline thread_local int64_t predict_min_seen_win_hint[kMaxHint] = {};
+struct PredictRing {
+    int64_t vals[kPredictRingN] = {};
+    int64_t head = 0;    // next write slot
+    int64_t count = 0;   // samples pushed so far, saturating at kPredictRingN
+};
+
+/// How many drain kinds there are (index 0 = kGeneric, 1 = kWindowTerminal): the ring/quantile/counter arrays are
+/// sized by it.
+inline constexpr int kNumPredictKinds = static_cast<int>(WaitKind::kWindowTerminal) + 1;
+
+/// True drain durations: the global ring per kind, plus one ring per window-size bucket for window-terminal
+/// drains (a window drain scales with its row count, so one ring across all sizes is a compromise: it wakes a
+/// large window far too early and a small window not early enough).  A drain with no usable hint feeds only the
+/// global ring.  Indexed by static_cast<int>(WaitKind) / hint0 in [0, kMaxHint); always on, like the predictor.
+inline thread_local PredictRing drain_ring[kNumPredictKinds];
+inline thread_local PredictRing drain_ring_win_hint[kMaxHint];
+/// Recent wake costs (the predictive sleep's measured idle-exit cost, see note_wake_delay): one ring, its mean is
+/// the wake margin and its spread is one side of the regime check.
+inline thread_local PredictRing wake_ring;
+
+/// How many drains each kind / window size has folded into its ring (the predictor's readiness gate, as in
+/// kPredictMinSamples).  Indexed like the rings above.
+inline thread_local int64_t predict_samples[kNumPredictKinds] = {};
+inline thread_local int64_t predict_samples_win_hint[kMaxHint] = {};
+
+/// The gradient-adapted quantiles, per kind (see kWakeQuantile* / kCapQuantile*).  Seeded lazily on the kind's
+/// first predictor interaction (a thread_local array cannot carry kind-dependent starting values without a
+/// dynamic-initialization guard on the hot path).
+inline thread_local bool predict_q_seeded[kNumPredictKinds] = {};
+inline thread_local double predict_q_wake[kNumPredictKinds] = {};
+inline thread_local double predict_q_cap[kNumPredictKinds] = {};
+
+inline void ensure_predict_quantiles(int k) {
+    if (!predict_q_seeded[k]) {
+        predict_q_seeded[k] = true;
+        predict_q_wake[k] = kWakeQuantileInit;
+        predict_q_cap[k] = kCapQuantileInit;
+    }
+}
+
+inline void ring_push(PredictRing& r, int64_t val) {
+    r.vals[r.head] = val;
+    r.head = (r.head + 1 == kPredictRingN) ? 0 : r.head + 1;
+    if (r.count < kPredictRingN) ++r.count;
+}
+
+/// Linear-interpolation quantile of a non-empty sorted slice (the validated sim's quantile(), faithfully).
+inline double quantile_sorted(const int64_t* sorted_vals, int64_t n, double q) {
+    if (n <= 0) return 0.0;
+    if (n == 1) return static_cast<double>(sorted_vals[0]);
+    const double pos = q * static_cast<double>(n - 1);
+    const int64_t lo = static_cast<int64_t>(std::floor(pos));
+    const int64_t hi = (lo + 1 < n) ? lo + 1 : n - 1;
+    const double frac = pos - static_cast<double>(lo);
+    return static_cast<double>(sorted_vals[lo]) * (1.0 - frac)
+         + static_cast<double>(sorted_vals[hi]) * frac;
+}
+
+/// The ring's q quantile: a stack copy sorted in place (std::sort on a fixed array allocates nothing), so the
+/// hot path stays allocation-free.
+inline double ring_quantile(const PredictRing& r, double q) {
+    const int64_t n = r.count;
+    if (n <= 0) return 0.0;
+    int64_t sorted[kPredictRingN];
+    for (int64_t i = 0; i < n; ++i) sorted[i] = r.vals[i];
+    std::sort(sorted, sorted + n);
+    return quantile_sorted(sorted, n, q);
+}
+
+inline double ring_mean(const PredictRing& r) {
+    const int64_t n = r.count;
+    if (n <= 0) return 0.0;
+    double sum = 0.0;
+    for (int64_t i = 0; i < n; ++i) sum += static_cast<double>(r.vals[i]);
+    return sum / static_cast<double>(n);
+}
+
+/// The population standard deviation of the ring's live contents (the regime check's spread measure).
+inline double ring_pstdev(const PredictRing& r) {
+    const int64_t n = r.count;
+    if (n <= 0) return 0.0;
+    const double mean = ring_mean(r);
+    double acc = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        const double d = static_cast<double>(r.vals[i]) - mean;
+        acc += d * d;
+    }
+    return std::sqrt(acc / static_cast<double>(n));
+}
+
+/// The drain ring a prediction is read against: the window-size bucket once it holds kPredictMinSamples drains,
+/// else the kind's global ring.
+inline const PredictRing& ref_drain_ring(WaitKind kind) {
+    if (kind == WaitKind::kWindowTerminal) {
+        const int h = win_hint_index();
+        if (h >= 0 && predict_samples_win_hint[h] >= kPredictMinSamples) return drain_ring_win_hint[h];
+    }
+    return drain_ring[static_cast<int>(kind)];
+}
 
 // Predictive-wait outcome counters (see note_predict_caught / note_predict_mispredict / observe_overshoot): how each
-// kind's predictive sleeps ended - caught (the spin tail met the drain), overshot (the estimate ran long and was
-// corrected down), mispredicted (the tail expired short).  Purely for monitoring: they never feed the predictor or
-// change a wait, and the wait-stats-predict dump is their only reader, so they cost one thread-local add per
-// predictive outcome.  Indexed like predict_ewma_ns.
+// kind's predictive sleeps ended - caught (the spin tail met the drain), overshot (the wake landed after a faster
+// drain), mispredicted (the tail expired short).  They monitor the predictor; the gradient state they sit beside
+// (predict_q_wake / predict_q_cap) is what they adapt.  Indexed like predict_samples.
 inline thread_local int64_t predict_caught[kNumPredictKinds] = {};
 inline thread_local int64_t predict_overshoot[kNumPredictKinds] = {};
 inline thread_local int64_t predict_mispredict[kNumPredictKinds] = {};
 // Catch-spin burn: how long the predictive wait spun after waking before the drain landed (or the cap expired).
-// Accumulated across kinds - it measures the core time the wake-before-the-fastest-drain strategy spends spinning.
+// Accumulated across kinds - it measures the core time the wake-before-the-drain strategy spends spinning.
 inline thread_local int64_t predict_spin_sum_ns = 0;
 inline thread_local int64_t predict_spin_max_ns = 0;
 inline thread_local int64_t predict_spin_count = 0;
@@ -214,11 +300,24 @@ inline thread_local int64_t predict_spin_count = 0;
 
 /// Stash the two predictor values for the window about to be drained (hint0 = its token/row count, hint1 = e.g.
 /// context length).  The call sites set this right before the terminal drain; record() consumes it for that drain
-/// (kWindowTerminal) and resets it, so the core never has to know what the hints mean.  Two thread-local stores;
-/// callers gate it on enabled() so the collector-off path pays nothing.
+/// (kWindowTerminal) and resets it, so the core never has to know what the hints mean.  Two thread-local stores,
+/// set unconditionally: the per-size drain predictor (observe_drain / ref_drain_ring) reads them on every
+/// window-terminal wait whether or not the collector is on, so gating the set on enabled() would starve the
+/// always-on predictor of its window size whenever the collector was off.
 inline void set_window_hints(int64_t hint0, int64_t hint1) {
     detail::win_hint0 = hint0;
     detail::win_hint1 = hint1;
+}
+
+/// Clear the window-hint handoff without consuming it.  record() resets the hints after it buckets a window drain,
+/// but record() only runs when the collector is on; with the collector off - or during the warmup drop, when
+/// record() returns early - the hints a call site set would persist, and the NEXT window-terminal wait (one that
+/// set no hint of its own, e.g. a stage-1 drain) would inherit them and be bucketed / predicted against the wrong
+/// window size.  The wait loop clears them after every window-terminal drain regardless of the collector
+/// (sync_yield.hpp), so a hint never leaks into a drain that did not set it.
+inline void clear_window_hints() {
+    detail::win_hint0 = -1;
+    detail::win_hint1 = -1;
 }
 
 /// The shared spin budget (ns): how long a guarded wait spins before it yields its core. Shrink-only from
@@ -228,165 +327,105 @@ inline int64_t spin_budget_ns() {
     return detail::spin_budget.load(std::memory_order_relaxed);
 }
 
-/// Note one sleep-phase check's wake delay: the wall time the check's sleep actually took minus the requested
-/// kSleepPhaseUs.  The excess is the platform's timer slack plus the core's idle-exit cost - a deep C-state wake
-/// (this machine's C3 exit is ~1 ms) shows up here.  Monitored so the spin-budget floor can be judged per machine:
-/// C-state exit latencies and CPU wakeup speed vary, and a floor tuned on one box may be wrong on another.  Stats-
-/// gated at the call site (sync_yield.hpp) like the rest of the collector; the value is clamped at zero.
+/// Note one sleep's wake overrun: the wall time the sleep actually took past the point it aimed to wake at.  The
+/// predictive sleep feeds this with its own idle-exit cost - the excess of an actual wake over the target it slept
+/// to - so the margin tracks the deep C-state exit latency (~1 ms on this class of machine) that a long predictive
+/// sleep really pays.  The 5us phase slivers are too short to enter a deep C-state and no longer feed it: folded in
+/// they would dilute the margin toward zero and leave the predictive wake late.  Monitored so the spin-budget floor
+/// can be judged per machine: C-state exit latencies and CPU wakeup speed vary, and a floor tuned on one box may be
+/// wrong on another.  Always on, like the rest of the predictor (not stats-gated); the value is clamped at zero
+/// and pushed into the wake ring, whose mean is the wake margin (wake_margin_ns) and whose spread is one side of
+/// the regime check (regime_skip).
 inline void note_wake_delay(int64_t delay_ns) {
     if (delay_ns < 0) delay_ns = 0;
     detail::wake_delay_sum_ns += delay_ns;
     detail::wake_delay_count += 1;
     if (delay_ns > detail::wake_delay_max_ns) detail::wake_delay_max_ns = delay_ns;
+    detail::ring_push(detail::wake_ring, delay_ns);
 }
 
-/// The wake-side margin: the mean excess a sleep-phase check paid over its requested interval (the platform's
-/// timer slack plus the core's idle-exit cost), as accumulated by note_wake_delay.  The predictive sleep subtracts
-/// it from its target so the wake - not the sleep's overshoot - lands the spin on the predicted completion.  This
-/// is the adaptive "both sides" wake side: a machine with slow wakes gets a larger margin, so its predictive sleep
-/// still finishes on time.
+/// The wake-side margin: the MEAN idle-exit cost over the wake ring's recent samples (was: an all-time lifetime
+/// sum / count).  The predictive sleep subtracts it from its target so the wake - the sleep's duration plus this
+/// idle-exit cost - lands at the intended point rather than late, and a first-probe success is a genuine fast
+/// drain rather than a wake artifact.  This is the adaptive "both sides" wake side: a machine with slow wakes
+/// gets a larger margin, so its predictive sleep still finishes on time, and a machine whose wake cost shifts
+/// follows it within one ring window instead of being diluted by a lifetime average.
 inline int64_t wake_margin_ns() {
-    return detail::wake_delay_count > 0 ? detail::wake_delay_sum_ns / detail::wake_delay_count : 0;
+    if (detail::wake_ring.count <= 0) return 0;
+    return static_cast<int64_t>(detail::ring_mean(detail::wake_ring));
 }
 
-/// The drain-side predictor.  observe_drain folds one observed drain duration into a kind's running mean; the
-/// caller gates it, feeding only waits that actually slept, so a wait that finished inside the spin phase (bounded
-/// by the spin budget, silent about a long drain's duration) does not skew the estimate.  predictor_ready says
-/// whether a kind has seen kPredictMinSamples drains; predict_drain_ns is its running-mean estimate.  Always on -
-/// the predictor IS the adaptive wait, not the opt-in collector - but it costs a thread-local add per slept wait.
+/// Note one completed guarded wait for the predictor's warmup gate.  Always on, unlike record() (which is
+/// collector-gated): the predictor trains whether or not the collector is set, so its warmup cannot hang off the
+/// collector's waits_seen.  The wait loop calls this once per completed wait.
+inline void note_wait_observed() { ++detail::waits_observed; }
+
+/// Whether the predictor's warmup has passed: enough completed waits that the opening ones - first touches and
+/// pipeline fill, the same warmup record() drops - are no longer being folded into the drain rings.  Seeding the
+/// estimate on a pipeline-fill duration pins it wrong for the kind's first kPredictMinSamples wakes.
+inline bool predictor_past_warmup() { return detail::waits_observed > kWarmup; }
+
+/// The drain-side estimator.  observe_drain folds one observed drain duration into the kind's ring (and, for a
+/// window-terminal drain with a usable hint, its window-size bucket's ring); the caller gates it, feeding only
+/// waits that actually slept, so a wait that finished inside the spin phase (bounded by the spin budget, silent
+/// about a long drain's duration) does not skew the estimate.  predictor_ready says whether a kind has seen
+/// kPredictMinSamples drains.  Always on - the predictor IS the adaptive wait, not the opt-in collector.
 inline void observe_drain(int64_t dur_ns, WaitKind kind) {
     const int k = static_cast<int>(kind);
-    if (detail::predict_samples[k] == 0) {
-        detail::predict_ewma_ns[k] = dur_ns;   // the first observation seeds the estimate
-        detail::predict_min_ns[k] = dur_ns;    // ... and the fastest drain seen so far
-        detail::predict_min_seen_ns[k] = dur_ns;
-    } else {
-        detail::predict_ewma_ns[k] += (dur_ns - detail::predict_ewma_ns[k]) / kPredictEwmaDiv;
-        if (dur_ns < detail::predict_min_ns[k]) detail::predict_min_ns[k] = dur_ns;
-        if (dur_ns < detail::predict_min_seen_ns[k]) detail::predict_min_seen_ns[k] = dur_ns;
-    }
-    ++detail::predict_samples[k];
-    // A window-terminal drain also folds into its window-size bucket, so predict_drain_ns can wake a wait against
-    // the duration its own window size actually takes.  The hint is still set here - record() consumes it after
-    // this call - and a drain with no usable hint feeds only the global estimate.
-    if (kind == WaitKind::kWindowTerminal) {
-        const int h = detail::win_hint_index();
-        if (h >= 0) {
-            if (detail::predict_samples_win_hint[h] == 0) {
-                detail::predict_ewma_win_hint[h] = dur_ns;
-                detail::predict_min_win_hint[h] = dur_ns;
-                detail::predict_min_seen_win_hint[h] = dur_ns;
-            } else {
-                detail::predict_ewma_win_hint[h] += (dur_ns - detail::predict_ewma_win_hint[h]) / kPredictEwmaDiv;
-                if (dur_ns < detail::predict_min_win_hint[h]) detail::predict_min_win_hint[h] = dur_ns;
-                if (dur_ns < detail::predict_min_seen_win_hint[h]) detail::predict_min_seen_win_hint[h] = dur_ns;
-            }
-            ++detail::predict_samples_win_hint[h];
+    // Outlier guard, adapted to the ring (kPredictOutlierDiv): a drain wildly longer than the ring's median is a
+    // stalled wait, not a drain duration.  Clip it to a generous multiple of the median so one stall cannot drag
+    // the ring - and every wake target built on it - arbitrarily.  The reference is the ring this drain actually
+    // folds into: its window-size bucket for a window drain (the global ring mixes window sizes, so clipping a
+    // legitimately large window against it would under-state it), else the global ring.  A ring holding fewer
+    // than two samples has no distribution to compare against yet - the opening waits seed unclipped, exactly
+    // as the old guard left an unseeded estimate alone.
+    const int h = (kind == WaitKind::kWindowTerminal) ? detail::win_hint_index() : -1;
+    const detail::PredictRing* ref = nullptr;
+    if (h >= 0 && detail::drain_ring_win_hint[h].count >= 2) ref = &detail::drain_ring_win_hint[h];
+    else if (detail::drain_ring[k].count >= 2) ref = &detail::drain_ring[k];
+    if (ref != nullptr) {
+        const double med_ns = detail::ring_quantile(*ref, 0.5);
+        if (med_ns > 0.0 && static_cast<double>(dur_ns) > med_ns * static_cast<double>(kPredictOutlierDiv)) {
+            dur_ns = static_cast<int64_t>(med_ns * static_cast<double>(kPredictOutlierDiv));
         }
+    }
+    detail::ring_push(detail::drain_ring[k], dur_ns);
+    ++detail::predict_samples[k];
+    // A window-terminal drain also folds into its window-size bucket, so ref_drain_ring can wake a wait against
+    // the duration its own window size actually takes.  The hint is still set here - record() consumes it after
+    // this call - and a drain with no usable hint feeds only the global ring.
+    if (kind == WaitKind::kWindowTerminal && h >= 0) {
+        detail::ring_push(detail::drain_ring_win_hint[h], dur_ns);
+        ++detail::predict_samples_win_hint[h];
     }
 }
 
-/// The predictive sleep overshot: the drain finished before the wake target, so the true drain was SHORTER than
-/// the running estimate.  observe_drain cannot learn this - the wait's own duration is the sleep target (about the
-/// estimate), not the drain - so without this the estimate only ever moves up (mispredicts feed the true, longer
-/// drain) and ratchets toward the longest drain, overshooting every short one.  Overshoot is also the
-/// high-latency outcome: the drain landed during the sleep, so the wait notices only after waking, while a
-/// mispredict is caught within one sliver (<5us).  Pull the estimate down harder than the drain-side smoothing
-/// (kPredictOvershootDiv), biasing it below the running mean: short drains pull it back and the wait trades
-/// mispredict wakes for shorter overshoot latency.
+/// The predictive sleep overshot: the drain finished before the wake, so the true drain was SHORTER than the
+/// wake target.  The overshooting drain's true duration is unobservable in C++ - it landed during the sleep, and
+/// the wait's own duration is the wake target, not the drain - so the ring is NOT fed (the call-site behavior
+/// the validated sim shares).  The correction rides the gradient instead: q_wake steps down hard (wake earlier
+/// next time), which is exactly the sim's _adapt_q(kind, 'overshoot').  The outcome is counted even when the
+/// kind has no ring yet - the gradient seeds on first interaction either way.
 inline void observe_overshoot(WaitKind kind) {
     const int k = static_cast<int>(kind);
-    ++detail::predict_overshoot[k];   // count the outcome even when there is no estimate yet to correct
-    if (detail::predict_samples[k] == 0) return;   // no estimate yet: nothing to correct
-    detail::predict_ewma_ns[k] -= detail::predict_ewma_ns[k] / kPredictOvershootDiv;
-    if (detail::predict_ewma_ns[k] < 0) detail::predict_ewma_ns[k] = 0;
-    // Step the fastest drain down too: the overshoot proves a drain ran faster than the current min, but
-    // observe_drain never sees that drain (it landed during the sleep), so the min would stay pinned at its
-    // first value and the fast tail would keep overshooting it.  The step lets the next wake probe closer to
-    // the true fastest drain; as the min falls, so does the overshoot rate, so this self-stabilizes.
-    if (detail::predict_min_ns[k] > 0) {
-        detail::predict_min_ns[k] -= detail::predict_min_ns[k] / kOvershootMinDiv;
-        // Floor the ratchet at a bounded step below the shortest OBSERVED drain: the overshooting drain was never
-        // seen, so ratcheting the min arbitrarily far below the shortest real span is pointless guessing.
-        if (detail::predict_min_seen_ns[k] > 0) {
-            const int64_t floor_ns = detail::predict_min_seen_ns[k] / kOvershootMinFloorDiv;
-            if (detail::predict_min_ns[k] < floor_ns) detail::predict_min_ns[k] = floor_ns;
-        }
-    }
-    // Correct the window-size bucket's estimate too: an overshoot means this window size finished sooner than its
-    // own estimate predicted, so it is the bucket's estimate that ran long.  record() has not consumed the hint.
-    if (kind == WaitKind::kWindowTerminal) {
-        const int h = detail::win_hint_index();
-        if (h >= 0 && detail::predict_samples_win_hint[h] > 0) {
-            detail::predict_ewma_win_hint[h] -= detail::predict_ewma_win_hint[h] / kPredictOvershootDiv;
-            if (detail::predict_ewma_win_hint[h] < 0) detail::predict_ewma_win_hint[h] = 0;
-            if (detail::predict_min_win_hint[h] > 0) {
-                detail::predict_min_win_hint[h] -= detail::predict_min_win_hint[h] / kOvershootMinDiv;
-                if (detail::predict_min_seen_win_hint[h] > 0) {
-                    const int64_t floor_ns = detail::predict_min_seen_win_hint[h] / kOvershootMinFloorDiv;
-                    if (detail::predict_min_win_hint[h] < floor_ns) detail::predict_min_win_hint[h] = floor_ns;
-                }
-            }
-        }
-    }
+    ++detail::predict_overshoot[k];
+    detail::ensure_predict_quantiles(k);
+    detail::predict_q_wake[k] = std::max(kWakeQuantileMin, detail::predict_q_wake[k] - kWakeQuantileDown);
 }
 
 inline bool predictor_ready(WaitKind kind) {
     return detail::predict_samples[static_cast<int>(kind)] >= kPredictMinSamples;
 }
 
-inline int64_t predict_drain_ns(WaitKind kind) {
-    // A window-terminal wait wakes against its own window size's estimate once that bucket holds more than noise
-    // worth of drains; otherwise it falls back to the global window estimate.  Other kinds have one estimate.
-    if (kind == WaitKind::kWindowTerminal) {
-        const int h = detail::win_hint_index();
-        if (h >= 0 && detail::predict_samples_win_hint[h] >= kPredictMinSamples) {
-            // Floor the wake at the shortest drain this size has ever run.  The running mean dips below the
-            // shortest observed drain after every overshoot (the deliberate kPredictOvershootDiv pull-down),
-            // and an under-floor wake makes the predictor miss a short return and slip into the sliver loop -
-            // looping is the latency the predictive path exists to cut.  The floor is a prediction-only guard:
-            // the stored estimate still free-runs so a genuinely long stretch of short drains keeps pulling it
-            // down.  Floors a real observed drain, never a synthetic one, so it cannot chase an artefact.
-            const int64_t floor_ns = detail::win_hint_dur_min_ns[h];
-            const int64_t est = detail::predict_ewma_win_hint[h];
-            return floor_ns > 0 && est < floor_ns ? floor_ns : est;
-        }
-    }
-    return detail::predict_ewma_ns[static_cast<int>(kind)];
-}
-
-/// The fastest drain a kind - or, for a window-terminal wait, its window size - has run.  The predictive wait wakes
-/// just before this and spins until the data lands, so the core is hot before the earliest return can arrive.
-/// Falls back to the global fastest drain while a window-size bucket has not seen enough drains yet.
-inline int64_t predict_min_drain_ns(WaitKind kind) {
-    if (kind == WaitKind::kWindowTerminal) {
-        const int h = detail::win_hint_index();
-        if (h >= 0 && detail::predict_samples_win_hint[h] >= kPredictMinSamples) {
-            return detail::predict_min_win_hint[h];
-        }
-    }
-    return detail::predict_min_ns[static_cast<int>(kind)];
-}
-
-/// The predictive sleep's wake target: a low-quantile proxy between the fastest drain and the running mean (see
-/// kWakeQuantileDiv).  Waking at the absolute min makes every typical drain spin the whole gap from min to its
-/// own duration; waking a fixed fraction of the way toward the mean cuts that spin while keeping the core hot
-/// before most drains land.  The fastest few drains then land during the sleep and overshoot, caught on the
-/// spin's first probe.  Falls back to the min when the mean is at or below it (the estimate was pulled down by
-/// overshoots), so the wake is never earlier than the fastest drain seen.
+/// The predictive sleep's wake target: the reference drain ring's q_wake quantile (see kWakeQuantile*).  The
+/// reference ring is the window-size bucket once it holds enough drains, else the kind's global ring.  The wake
+/// margin (wake_margin_ns) is subtracted by the caller, so the sleep - which the kernel holds for its duration
+/// PLUS the core's idle-exit cost - returns at the intended point rather than late.
 inline int64_t predict_wake_target_ns(WaitKind kind) {
-    const int64_t min_ns = predict_min_drain_ns(kind);
-    int64_t mean_ns;
-    if (kind == WaitKind::kWindowTerminal) {
-        const int h = detail::win_hint_index();
-        mean_ns = (h >= 0 && detail::predict_samples_win_hint[h] >= kPredictMinSamples)
-                      ? detail::predict_ewma_win_hint[h]
-                      : detail::predict_ewma_ns[static_cast<int>(kind)];
-    } else {
-        mean_ns = detail::predict_ewma_ns[static_cast<int>(kind)];
-    }
-    if (mean_ns <= min_ns) return min_ns;
-    return min_ns + (mean_ns - min_ns) / kWakeQuantileDiv;
+    const int k = static_cast<int>(kind);
+    detail::ensure_predict_quantiles(k);
+    const double target_ns = detail::ring_quantile(detail::ref_drain_ring(kind), detail::predict_q_wake[k]);
+    return target_ns > 0.0 ? static_cast<int64_t>(std::llround(target_ns)) : 0;
 }
 
 /// Note one predictive catch-spin's burn: how long the wait spun after waking before the drain landed (or the cap
@@ -398,11 +437,49 @@ inline void note_predict_spin(int64_t spin_ns) {
     if (spin_ns > detail::predict_spin_max_ns) detail::predict_spin_max_ns = spin_ns;
 }
 
-/// Note a predictive sleep's outcome for the monitor (the predict_* outcome counters): Caught means the spin tail
-/// met the drain, Mispredicted means the tail expired short.  Overshoot is counted inside observe_overshoot.  These
-/// never feed the predictor or change the wait - they only accumulate for the wait-stats-predict dump.
-inline void note_predict_caught(WaitKind kind) { ++detail::predict_caught[static_cast<int>(kind)]; }
-inline void note_predict_mispredict(WaitKind kind) { ++detail::predict_mispredict[static_cast<int>(kind)]; }
+/// Note a predictive sleep's outcome and adapt the gradient (the validated sim's _adapt_q / _adapt_qcap):
+/// Caught means the spin tail met the drain - nudge q_wake up (the wake landed a touch early, so it may land a
+/// touch later) and trim q_cap back; Mispredicted means the tail expired short - step q_cap up, widening the
+/// window that missed.  Overshoot is counted and adapted inside observe_overshoot.
+inline void note_predict_caught(WaitKind kind) {
+    const int k = static_cast<int>(kind);
+    ++detail::predict_caught[k];
+    detail::ensure_predict_quantiles(k);
+    detail::predict_q_wake[k] = std::min(kWakeQuantileMax, detail::predict_q_wake[k] + kWakeQuantileUp);
+    detail::predict_q_cap[k] = std::max(kCapQuantileMin, detail::predict_q_cap[k] - kCapQuantileDown);
+}
+inline void note_predict_mispredict(WaitKind kind) {
+    const int k = static_cast<int>(kind);
+    ++detail::predict_mispredict[k];
+    detail::ensure_predict_quantiles(k);
+    detail::predict_q_cap[k] = std::min(kCapQuantileMax, detail::predict_q_cap[k] + kCapQuantileUp);
+}
+
+/// The live regime check (the validated sim's regime_skip): predict only while wake timing is MORE precise than
+/// drain timing - when the wake costs spread as wide as or wider than the drain durations, the predictive sleep's
+/// own wake jitter swamps the prediction and a sliver is the better wait.  Both spreads come from the live rings
+/// (no fixed divisor): too few samples in either ring (< kRegimeMinN) and the check is not trusted - the wait
+/// predicts rather than declines.  The caller (detail::predictive_sleep) turns a true into PredictResult::
+/// RegimeSkip, which degrades to prompt slivers WITHOUT the mispredict adaptation - declining is not missing.
+inline bool regime_skip(WaitKind kind) {
+    if (detail::wake_ring.count < kRegimeMinN) return false;
+    const detail::PredictRing& dr = detail::ref_drain_ring(kind);
+    if (dr.count < kRegimeMinN) return false;
+    return detail::ring_pstdev(detail::wake_ring) >= detail::ring_pstdev(dr);
+}
+
+/// The predictive wait's catch-spin cap: max(0, the reference drain ring's q_cap quantile - spin_offset_ns),
+/// where spin_offset_ns is the time from the wait's start to the spin's start (see sync_yield.hpp's
+/// detail::predictive_sleep).  The quantile is a point on the drain's timeline; the wait has already spent the
+/// offset by the time the spin begins, so the cap is what is left of it - and a miss widens q_cap, stretching
+/// the window instead of collapsing it (see kCapQuantile*).
+inline int64_t catch_spin_cap_ns(WaitKind kind, int64_t spin_offset_ns) {
+    const int k = static_cast<int>(kind);
+    detail::ensure_predict_quantiles(k);
+    const double cap_ns = detail::ring_quantile(detail::ref_drain_ring(kind), detail::predict_q_cap[k])
+                          - static_cast<double>(spin_offset_ns);
+    return cap_ns > 0.0 ? static_cast<int64_t>(std::llround(cap_ns)) : 0;
+}
 
 /// One thread's accumulated record, for on-demand reading.
 struct Snapshot {
@@ -417,7 +494,17 @@ struct Snapshot {
     int64_t win_hint_dur_min_ns[kMaxHint + 1];
     int64_t win_hint_dur_max_ns[kMaxHint + 1];
     int64_t wake_delay_sum_ns, wake_delay_max_ns, wake_delay_count;
-    int64_t predict_ewma_ns[detail::kNumPredictKinds], predict_samples[detail::kNumPredictKinds];
+    int64_t wake_ring_n;
+    // The v3 predictor's per-kind state (index 0 = kGeneric, 1 = kWindowTerminal), read against the kind's
+    // GLOBAL drain ring (the per-window-bucket rings are dumped per hint by wait-stats-hint): how full the ring
+    // is, its median, the wake target its q_wake quantile gives (0 until the kind has interacted with the
+    // predictor), the live gradient state, and the outcome counters.
+    int64_t predict_samples[detail::kNumPredictKinds];
+    int64_t predict_ring_n[detail::kNumPredictKinds];
+    int64_t predict_ring_median_ns[detail::kNumPredictKinds];
+    int64_t predict_wake_target_ns[detail::kNumPredictKinds];
+    double predict_q_wake[detail::kNumPredictKinds];
+    double predict_q_cap[detail::kNumPredictKinds];
     int64_t predict_caught[detail::kNumPredictKinds], predict_overshoot[detail::kNumPredictKinds];
     int64_t predict_mispredict[detail::kNumPredictKinds];
     int64_t wall_s;
@@ -450,9 +537,16 @@ inline Snapshot read() {
     s.wake_delay_sum_ns = wake_delay_sum_ns;
     s.wake_delay_max_ns = wake_delay_max_ns;
     s.wake_delay_count = wake_delay_count;
+    s.wake_ring_n = wake_ring.count;
     for (int i = 0; i < kNumPredictKinds; ++i) {
-        s.predict_ewma_ns[i] = predict_ewma_ns[i];
         s.predict_samples[i] = predict_samples[i];
+        s.predict_ring_n[i] = drain_ring[i].count;
+        s.predict_ring_median_ns[i] = static_cast<int64_t>(std::llround(ring_quantile(drain_ring[i], 0.5)));
+        s.predict_q_wake[i] = predict_q_wake[i];
+        s.predict_q_cap[i] = predict_q_cap[i];
+        s.predict_wake_target_ns[i] = predict_q_seeded[i]
+            ? static_cast<int64_t>(std::llround(ring_quantile(drain_ring[i], predict_q_wake[i])))
+            : 0;
         s.predict_caught[i] = predict_caught[i];
         s.predict_overshoot[i] = predict_overshoot[i];
         s.predict_mispredict[i] = predict_mispredict[i];
@@ -464,9 +558,12 @@ inline Snapshot read() {
 /// Accumulate one completed guarded wait.  dur_ns is the whole wait; spin_queries is the count of spin-phase driver
 /// queries; sleep_checks is the count of sleep-phase checks (0 when the wait never left the spin phase).  kind tags
 /// the drain: the window-terminal waits (WaitKind::kWindowTerminal) accumulate alongside the global ones so the long
-/// window drains can be read apart from the rest; everything else stays generic.
+/// window drains can be read apart from the rest; everything else stays generic.  predictive_handled says the
+/// predictive sleep caught or overshot this wait (the sleep phase, not the spin budget, decided its length); it only
+/// gates the spin-budget tuner (see below), so a predictive catch is not mistaken for proof the spin budget is too
+/// high.
 inline void record(int64_t dur_ns, int64_t spin_queries, int64_t sleep_checks,
-                   WaitKind kind = WaitKind::kGeneric) {
+                   WaitKind kind = WaitKind::kGeneric, bool predictive_handled = false) {
     using namespace detail;
     if (++waits_seen <= kWarmup) return;   // drop the opening waits
     ++recorded;
@@ -483,15 +580,23 @@ inline void record(int64_t dur_ns, int64_t spin_queries, int64_t sleep_checks,
 
     // Adapt the shared spin budget ("don't spin until the budget is no longer impossible", shrink-only). record()
     // only runs when stats are on, so this is the observation path for the tuner. A wait that crossed into the yield
-    // phase (sleep_checks > 0) was delayed past the budget: spinning could not have caught that drain, so step the
-    // budget down toward the wake-sliver floor, one step at a time. Never below the floor (the wake sliver stays),
-    // never above the starting default. A spin-only wait (the drain finished within the budget) leaves it alone.
+    // phase (sleep_checks > 0) AND was not handled by the predictive sleep was delayed past the budget without the
+    // predictor saving it: spinning could not have caught that drain, so step the budget down toward the
+    // wake-sliver floor, one step at a time. A predictive catch/overshot wait (predictive_handled) is excluded - the
+    // sleep phase, not the spin budget, decided its length, so shrinking on it is the circular ratchet where the
+    // predictor's own successes drag the budget to the floor. Never below the floor (the wake sliver stays), never
+    // above the starting default. A spin-only wait (the drain finished within the budget) leaves it alone.
     if (dur_ns > spin_budget_drain_ns) spin_budget_drain_ns = dur_ns;
-    if (sleep_checks > 0) {
+    if (sleep_checks > 0 && !predictive_handled) {
+        // Compare-exchange so two threads tuning concurrently cannot lose a step to a stale read (M4): reload on
+        // failure and retry, so each thread's step is applied to a value another thread has not already changed.
         int64_t cur = spin_budget.load(std::memory_order_relaxed);
-        int64_t next = cur - kSpinBudgetStep;
-        if (next < kSpinBudgetFloor) next = kSpinBudgetFloor;
-        if (next < cur) spin_budget.store(next, std::memory_order_relaxed);
+        while (true) {
+            int64_t next = cur - kSpinBudgetStep;
+            if (next < kSpinBudgetFloor) next = kSpinBudgetFloor;
+            if (next >= cur) break;   // already at the floor: nothing to shrink
+            if (spin_budget.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
+        }
     }
 
     const int64_t us = dur_ns / 1000;
@@ -539,8 +644,9 @@ inline void record(int64_t dur_ns, int64_t spin_queries, int64_t sleep_checks,
                          + " mean_us=" + std::to_string(static_cast<double>(win_hint_dur_sum_ns[i]) / static_cast<double>(win_hint_n[i]) / 1e3)
                          + " min_us=" + std::to_string(static_cast<double>(win_hint_dur_min_ns[i]) / 1e3)
                          + " max_us=" + std::to_string(static_cast<double>(win_hint_dur_max_ns[i]) / 1e3);
-                if (i < kMaxHint) {   // the predictor's per-size estimate for this bucket (bucket kMaxHint has none)
-                    by_hint += " est_us=" + std::to_string(static_cast<double>(detail::predict_ewma_win_hint[i]) / 1e3);
+                if (i < kMaxHint) {   // the predictor's per-size ring for this bucket (bucket kMaxHint has none)
+                    by_hint += " ring_n=" + std::to_string(static_cast<long long>(drain_ring_win_hint[i].count))
+                             + " ring_med_us=" + std::to_string(ring_quantile(drain_ring_win_hint[i], 0.5) / 1e3);
                 }
             }
             log::info("basalt wait-stats-hint", "wall=%lld %s",
@@ -568,31 +674,38 @@ inline void record(int64_t dur_ns, int64_t spin_queries, int64_t sleep_checks,
                   wake_delay_count > 0 ? static_cast<double>(wake_delay_sum_ns) / static_cast<double>(wake_delay_count) / 1e3 : 0.0,
                   static_cast<double>(wake_delay_max_ns) / 1e3,
                   static_cast<long long>(wake_delay_count));
-        // The drain predictor's state, per kind (index 0 = kGeneric, 1 = kWindowTerminal): the running-mean estimate
-        // (ewma_us), how many drains folded into it (samples), and how its predictive sleeps ended (caught /
-        // overshoot / mispredict).  A healthy predictor holds ewma_us near the mean drain with overshoot and
-        // mispredict both modest; an ewma_us that only climbs toward the max drain is the ratchet observe_overshoot
-        // exists to correct.
+        // The v3 predictor's state, per kind (index 0 = kGeneric, 1 = kWindowTerminal), read against the kind's
+        // global drain ring: how full the ring is (ring_n), its median (ring_med_us - the ring IS the estimate, so
+        // this is what the wakes are built from), the live gradient state (q_wake sets the wake point's quantile,
+        // q_cap the catch window's), how many drains folded in (samples), and how the predictive sleeps ended
+        // (caught / overshoot / mispredict).  A healthy predictor holds ring_med_us near the mean drain with
+        // overshoot and mispredict both modest; q_wake drifting to its floor with a high overshoot count means the
+        // wakes keep landing after fast drains, and q_cap pinned at its ceiling with a high mispredict count means
+        // the drains keep outrunning the window - which stretches, never collapses (the lock is gone).
         log::info("basalt wait-stats-predict",
-                  "wall=%lld gen_ewma_us=%.1f gen_min_us=%.1f gen_samples=%lld gen_caught=%lld gen_overshoot=%lld gen_mispredict=%lld "
-                  "win_ewma_us=%.1f win_min_us=%.1f win_samples=%lld win_caught=%lld win_overshoot=%lld win_mispredict=%lld "
+                  "wall=%lld gen_ring_n=%lld gen_ring_med_us=%.1f gen_q_wake=%.3f gen_q_cap=%.3f "
+                  "gen_samples=%lld gen_caught=%lld gen_overshoot=%lld gen_mispredict=%lld "
+                  "win_ring_n=%lld win_ring_med_us=%.1f win_q_wake=%.3f win_q_cap=%.3f "
+                  "win_samples=%lld win_caught=%lld win_overshoot=%lld win_mispredict=%lld "
                   "spin_us mean=%.1f max=%.1f n=%lld",
                   static_cast<long long>(wall_seconds()),
-                  static_cast<double>(detail::predict_ewma_ns[0]) / 1e3,
-                  static_cast<double>(detail::predict_min_ns[0]) / 1e3,
-                  static_cast<long long>(detail::predict_samples[0]),
-                  static_cast<long long>(detail::predict_caught[0]), static_cast<long long>(detail::predict_overshoot[0]),
-                  static_cast<long long>(detail::predict_mispredict[0]),
-                  static_cast<double>(detail::predict_ewma_ns[1]) / 1e3,
-                  static_cast<double>(detail::predict_min_ns[1]) / 1e3,
-                  static_cast<long long>(detail::predict_samples[1]),
-                  static_cast<long long>(detail::predict_caught[1]), static_cast<long long>(detail::predict_overshoot[1]),
-                  static_cast<long long>(detail::predict_mispredict[1]),
-                  detail::predict_spin_count > 0
-                      ? static_cast<double>(detail::predict_spin_sum_ns) / static_cast<double>(detail::predict_spin_count) / 1e3
+                  static_cast<long long>(drain_ring[0].count),
+                  ring_quantile(drain_ring[0], 0.5) / 1e3,
+                  predict_q_wake[0], predict_q_cap[0],
+                  static_cast<long long>(predict_samples[0]),
+                  static_cast<long long>(predict_caught[0]), static_cast<long long>(predict_overshoot[0]),
+                  static_cast<long long>(predict_mispredict[0]),
+                  static_cast<long long>(drain_ring[1].count),
+                  ring_quantile(drain_ring[1], 0.5) / 1e3,
+                  predict_q_wake[1], predict_q_cap[1],
+                  static_cast<long long>(predict_samples[1]),
+                  static_cast<long long>(predict_caught[1]), static_cast<long long>(predict_overshoot[1]),
+                  static_cast<long long>(predict_mispredict[1]),
+                  predict_spin_count > 0
+                      ? static_cast<double>(predict_spin_sum_ns) / static_cast<double>(predict_spin_count) / 1e3
                       : 0.0,
-                  static_cast<double>(detail::predict_spin_max_ns) / 1e3,
-                  static_cast<long long>(detail::predict_spin_count));
+                  static_cast<double>(predict_spin_max_ns) / 1e3,
+                  static_cast<long long>(predict_spin_count));
     }
 }
 

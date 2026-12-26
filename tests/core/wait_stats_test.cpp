@@ -1,9 +1,13 @@
-// tests/core/wait_stats_test.cpp - the wait collector's accumulator: the warm-up drop, the spin/sleep split,
-// duration min/max/sum and the microsecond histogram buckets, and the window-terminal kind's isolation from the
-// generic accumulators.  CPU only; record() is driven directly (the caller - sync_yield - is what gates on
-// enabled(), the accumulator itself is always available).
+// tests/core/wait_stats_test.cpp - the wait collector's accumulator (the warm-up drop, the spin/sleep split,
+// duration min/max/sum and the microsecond histogram buckets, the window-terminal kind's isolation, the window-hint
+// handoff, the shrink-only spin-budget tuner, the wake-delay monitor) AND the v3 fully-live predictive wait: the
+// fixed-size estimator rings and their quantile wake targets, the gradient-adapted q_wake / q_cap, the variance
+// regime guard, the live catch-spin cap, and the no-lock scenario (a burst of misses widens the catch window
+// instead of collapsing it).  CPU only; record() and the predictor entry points are driven directly (the caller -
+// sync_yield - is what gates on enabled(), the accumulator and the predictor themselves are always available).
 #include "basalt/core/wait_stats.hpp"
 
+#include <cmath>
 #include <cstdio>
 
 static int g_fail = 0;
@@ -18,6 +22,17 @@ static int g_fail = 0;
             ++g_fail;                                                              \
         }                                                                          \
     } while (0)
+// For the gradient-adapted quantiles (doubles): the assertions are on the gradient's direction and bounds, whose
+// drift over a few hundred steps stays far below 1e-9.
+#define CHECK_NEAR(a, b, eps)                                                       \
+    do {                                                                           \
+        double _va = (double)(a), _vb = (double)(b);                                \
+        if (std::fabs(_va - _vb) > (double)(eps)) {                                 \
+            std::printf("FAIL %s:%d: %s ~= %s (%.17g vs %.17g)\n", __FILE__,        \
+                        __LINE__, #a, #b, _va, _vb);                                \
+            ++g_fail;                                                              \
+        }                                                                          \
+    } while (0)
 
 namespace ws = basalt::core::wait_stats;
 
@@ -28,6 +43,11 @@ int main() {
     CHECK_EQ(s0.recorded, 0);
     CHECK_EQ(s0.dur_max_ns, 0);
     CHECK_EQ(s0.dur_min_ns, -1);  // sentinel: nothing recorded yet
+    // The predictor's gradient state is unseeded until a kind's first predictor interaction (lazy seeding).
+    CHECK_NEAR(s0.predict_q_wake[0], 0.0, 1e-12);
+    CHECK_NEAR(s0.predict_q_cap[0], 0.0, 1e-12);
+    CHECK_EQ(s0.predict_wake_target_ns[0], 0);
+    CHECK_EQ(s0.wake_ring_n, 0);
     // The spin budget starts at the shared default (== SpinWait::kYieldAfter): the most a wait will ever burn.
     CHECK_EQ(ws::spin_budget_ns(), ws::kSpinBudgetDefault);
 
@@ -145,13 +165,22 @@ int main() {
     CHECK_EQ(wk.wake_delay_count, 3);
     CHECK_EQ(wk.wake_delay_sum_ns, 3000 + 0 + 9000);
     CHECK_EQ(wk.wake_delay_max_ns, 9000);
+    // The wake cost also lands in the predictor's wake ring: the v3 wake margin is the ring's MEAN over its recent
+    // samples (not the monitor's all-time sum/count, not the max).  While the ring holds every sample the two agree.
+    CHECK_EQ(wk.wake_ring_n, 3);
+    CHECK_EQ(ws::wake_margin_ns(), 4000);
+    ws::note_wake_delay(100000);
+    CHECK_EQ(ws::wake_margin_ns(), 28000);   // (3000 + 0 + 9000 + 100000) / 4
 
-    // Drain predictor: the per-kind running-mean estimate, its sample count, the predictive-sleep outcome counters,
-    // and the overshoot correction.  record() above never touched these (only observe_drain / observe_overshoot /
-    // note_predict_* do), so kGeneric starts fresh here.  Index 0 = kGeneric, 1 = kWindowTerminal.
+    // --- v3 predictor: kGeneric (ring push + quantile wake target, gradient direction, clamps, outlier clip,
+    // regime guard).  record() above never touched the predictor state (only observe_drain / observe_overshoot /
+    // note_predict_* / note_wake_delay / regime_skip do), so kGeneric starts fresh here.  Index 0 = kGeneric,
+    // 1 = kWindowTerminal.
+
+    // A kind the predictor has never touched: empty ring, no samples, no outcomes, unseeded quantiles.
     {
         ws::Snapshot p0 = ws::read();
-        CHECK_EQ(p0.predict_ewma_ns[0], 0);
+        CHECK_EQ(p0.predict_ring_n[0], 0);
         CHECK_EQ(p0.predict_samples[0], 0);
         CHECK_EQ(p0.predict_caught[0], 0);
         CHECK_EQ(p0.predict_overshoot[0], 0);
@@ -159,85 +188,190 @@ int main() {
         CHECK(!ws::predictor_ready(ws::WaitKind::kGeneric));
     }
 
-    // observe_drain seeds the first observation, then folds each drain into a running mean: ewma += (sample-ewma)/8.
-    ws::observe_drain(1000000, ws::WaitKind::kGeneric);   // seed: ewma = 1000000, samples = 1
-    CHECK_EQ(ws::read().predict_ewma_ns[0], 1000000);
+    // Ring push + quantile wake target.  Four drains of 1..4 ms fill the ring; q_wake starts at 0.50, so the wake
+    // target is the ring's median-ish point: pos = 0.50*(4-1) = 1.5 -> 2ms + 0.5*(3ms-2ms) = 2.5 ms.  (The ring IS
+    // the estimate - there is no running mean to seed; readiness is the sample count.)
+    ws::observe_drain(1000000, ws::WaitKind::kGeneric);
+    CHECK_EQ(ws::read().predict_ring_n[0], 1);
     CHECK_EQ(ws::read().predict_samples[0], 1);
     CHECK(!ws::predictor_ready(ws::WaitKind::kGeneric));   // 1 < kPredictMinSamples (4)
-    ws::observe_drain(1000000, ws::WaitKind::kGeneric);   // ewma += (1000000-1000000)/8 = +0 -> 1000000, samples = 2
-    CHECK_EQ(ws::read().predict_ewma_ns[0], 1000000);
-    CHECK_EQ(ws::read().predict_samples[0], 2);
-    ws::observe_drain(2000000, ws::WaitKind::kGeneric);   // ewma += (2000000-1000000)/8 = +125000 -> 1125000, samples = 3
-    CHECK_EQ(ws::read().predict_ewma_ns[0], 1125000);
-    CHECK_EQ(ws::read().predict_samples[0], 3);
+    ws::observe_drain(2000000, ws::WaitKind::kGeneric);
+    CHECK_EQ(ws::read().predict_ring_n[0], 2);
+    ws::observe_drain(3000000, ws::WaitKind::kGeneric);
+    CHECK_EQ(ws::read().predict_ring_n[0], 3);
     CHECK(!ws::predictor_ready(ws::WaitKind::kGeneric));   // 3 < 4
-    ws::observe_drain(2000000, ws::WaitKind::kGeneric);   // ewma += (2000000-1125000)/8 = +109375 -> 1234375, samples = 4
-    CHECK_EQ(ws::read().predict_ewma_ns[0], 1234375);
-    CHECK_EQ(ws::read().predict_samples[0], 4);
-    CHECK(ws::predictor_ready(ws::WaitKind::kGeneric));   // 4 >= 4: the predictive sleep takes over
-    CHECK_EQ(ws::predict_drain_ns(ws::WaitKind::kGeneric), 1234375);
+    ws::observe_drain(4000000, ws::WaitKind::kGeneric);
+    CHECK(ws::predictor_ready(ws::WaitKind::kGeneric));    // 4 >= 4: the predictive sleep takes over
+    CHECK_EQ(ws::read().predict_ring_n[0], 4);
+    CHECK_EQ(ws::predict_wake_target_ns(ws::WaitKind::kGeneric), 2500000);
+    {
+        ws::Snapshot p = ws::read();
+        CHECK_EQ(p.predict_ring_median_ns[0], 2500000);   // the ring's median: the estimate's anchor point
+        CHECK_EQ(p.predict_wake_target_ns[0], 2500000);   // q_wake 0.50 over [1,2,3,4]ms
+        CHECK_NEAR(p.predict_q_wake[0], ws::kWakeQuantileInit, 1e-12);   // seeded on first interaction
+        CHECK_NEAR(p.predict_q_cap[0], ws::kCapQuantileInit, 1e-12);
+    }
 
-    // observe_overshoot: the predictive sleep ran long (the true drain was shorter than the estimate).  It counts the
-    // outcome and pulls the estimate DOWN by one overshoot step (ewma -= ewma/kPredictOvershootDiv) - the
-    // ratchet fix: without this the estimate only ever climbs toward the longest drain.  It is not a true sample,
-    // so predict_samples does not move.
-    const int64_t ewma_before_overshoot = ws::read().predict_ewma_ns[0];
-    const int64_t min_before_overshoot = ws::predict_min_drain_ns(ws::WaitKind::kGeneric);
+    // Gradient direction.  Overshoot (the drain beat the wake): q_wake steps DOWN hard (0.50 -> 0.45), the outcome
+    // is counted, and the ring is NOT fed - the overshooting drain's true duration is unobservable in C++ (it
+    // landed during the sleep), exactly as in the validated sim.
     ws::observe_overshoot(ws::WaitKind::kGeneric);
-    CHECK_EQ(ws::read().predict_overshoot[0], 1);          // outcome counted
-    CHECK_EQ(ws::read().predict_samples[0], 4);            // unchanged: an overshoot is not a sample
-    CHECK_EQ(ws::read().predict_ewma_ns[0], ewma_before_overshoot - ewma_before_overshoot / ws::kPredictOvershootDiv);
-    CHECK(ws::read().predict_ewma_ns[0] < ewma_before_overshoot);   // moved down, not up: the ratchet is broken
-    // The overshoot also steps the fastest drain down (the min ratchet): it proves a drain faster than the current
-    // min exists, so the min probes toward it instead of staying pinned at the first observed drain forever.
-    CHECK_EQ(ws::predict_min_drain_ns(ws::WaitKind::kGeneric),
-             min_before_overshoot - min_before_overshoot / ws::kOvershootMinDiv);
-    CHECK(ws::predict_min_drain_ns(ws::WaitKind::kGeneric) < min_before_overshoot);   // stepped down
+    CHECK_EQ(ws::read().predict_overshoot[0], 1);
+    CHECK_EQ(ws::read().predict_ring_n[0], 4);            // ring untouched: an overshoot is not a sample
+    CHECK_NEAR(ws::read().predict_q_wake[0], 0.45, 1e-9);
+    // The wake target follows the gradient: q_wake 0.45 over [1,2,3,4]ms -> pos 1.35 -> 2ms + 0.35*(3-2)ms = 2.35 ms.
+    CHECK_EQ(ws::predict_wake_target_ns(ws::WaitKind::kGeneric), 2350000);
 
-    // note_predict_caught / note_predict_mispredict count the predictive sleep's outcome; they never feed the
-    // predictor (ewma / samples are untouched by them).
-    const int64_t ewma_at_note = ws::read().predict_ewma_ns[0];
+    // Caught: the spin tail met the drain - nudge q_wake UP gently (0.45 -> 0.46) and trim q_cap (0.90 -> 0.895).
     ws::note_predict_caught(ws::WaitKind::kGeneric);
-    ws::note_predict_caught(ws::WaitKind::kGeneric);
+    CHECK_EQ(ws::read().predict_caught[0], 1);
+    CHECK_NEAR(ws::read().predict_q_wake[0], 0.46, 1e-9);
+    CHECK_NEAR(ws::read().predict_q_cap[0], 0.895, 1e-9);
+
+    // Mispredicted: the drain outran the cap - step q_cap UP (0.895 -> 0.955): a miss WIDENS the window that missed.
     ws::note_predict_mispredict(ws::WaitKind::kGeneric);
-    CHECK_EQ(ws::read().predict_caught[0], 2);
     CHECK_EQ(ws::read().predict_mispredict[0], 1);
-    CHECK_EQ(ws::read().predict_ewma_ns[0], ewma_at_note);   // noting an outcome does not move the estimate
+    CHECK_NEAR(ws::read().predict_q_cap[0], 0.955, 1e-9);
 
-    // An overshoot before any estimate exists: nothing to correct (ewma stays 0, no sample), but the outcome is
-    // still counted.  kWindowTerminal is fresh here.
+    // Gradient bounds: q_wake floors at 0.05 and ceilings at 0.95; q_cap floors at 0.30 and ceilings at 0.97.
+    for (int i = 0; i < 20; ++i) ws::observe_overshoot(ws::WaitKind::kGeneric);        // 0.46 - 1.0 -> 0.05
+    CHECK_NEAR(ws::read().predict_q_wake[0], 0.05, 1e-9);
+    for (int i = 0; i < 20; ++i) ws::note_predict_mispredict(ws::WaitKind::kGeneric);  // 0.955 + 1.2 -> 0.97
+    CHECK_NEAR(ws::read().predict_q_cap[0], 0.97, 1e-9);
+    for (int i = 0; i < 200; ++i) ws::note_predict_caught(ws::WaitKind::kGeneric);     // q_wake -> 0.95, q_cap -> 0.30
+    CHECK_NEAR(ws::read().predict_q_wake[0], 0.95, 1e-9);
+    CHECK_NEAR(ws::read().predict_q_cap[0], 0.30, 1e-9);
+    CHECK_EQ(ws::read().predict_caught[0], 201);
+    CHECK_EQ(ws::read().predict_overshoot[0], 21);
+    CHECK_EQ(ws::read().predict_mispredict[0], 21);
+
+    // Outlier clip, adapted to the ring: a drain wildly longer than the ring's median is a stalled wait, not a
+    // drain.  The ring holds [1,2,3,4]ms (median 2.5ms), so a 100ms drain is clipped to 8 * 2.5ms = 20ms before
+    // insertion - one stall cannot drag the ring (and every wake target built on it) arbitrarily.  With q_wake at
+    // 0.95 the target over [1,2,3,4,20]ms is pos 3.8 -> 4ms + 0.8*(20ms-4ms) = 16.8ms; unclipped it would be
+    // 4ms + 0.8*(100ms-4ms) = 80.8ms - the clip is what keeps the two apart.
+    ws::observe_drain(100000000, ws::WaitKind::kGeneric);
+    CHECK_EQ(ws::read().predict_ring_n[0], 5);
+    CHECK_EQ(ws::read().predict_ring_median_ns[0], 3000000);   // [1,2,3,4,20]ms: the clipped sample is in the ring
+    CHECK_EQ(ws::predict_wake_target_ns(ws::WaitKind::kGeneric), 16800000);
+
+    // Regime guard (regime_skip): predict only while wake timing is MORE precise than drain timing - decline when
+    // the wake-cost ring's spread is as wide as or wider than the drain ring's.  Both rings need kRegimeMinN (8)
+    // samples before the check is trusted.
+    // (a) The wake ring is too young (4 samples): never skip, however wild the drains are.
+    for (int i = 0; i < 8; ++i) ws::observe_drain(i % 2 ? 8000000 : 1000000, ws::WaitKind::kGeneric);
+    CHECK(!ws::regime_skip(ws::WaitKind::kGeneric));
+    // (b) Both rings trusted, but the drains are the wilder side (wake spread 1000ns flat vs drains 1/8ms): no skip.
+    for (int i = 0; i < 8; ++i) ws::note_wake_delay(1000);
+    CHECK(!ws::regime_skip(ws::WaitKind::kGeneric));
+    // (c) The wake ring turns wild (1ms/1000000ns alternating, 32 samples fill it) while the drains turn uniform
+    // (32 x 5ms): wake jitter now swamps the prediction -> skip.
+    for (int i = 0; i < 32; ++i) ws::note_wake_delay(i % 2 ? 1000000 : 1000);
+    for (int i = 0; i < 32; ++i) ws::observe_drain(5000000, ws::WaitKind::kGeneric);
+    CHECK(ws::regime_skip(ws::WaitKind::kGeneric));
+
+    // --- v3 predictor: kWindowTerminal (ring eviction + quantile, per-window-bucket rings, the live catch cap,
+    // the no-lock scenario, ref-ring fallback, gradients).  The hints were consumed by the record() tests above,
+    // so the global ring is the reference here until a bucket becomes ready.
+
+    // Ring eviction + quantile.  Thirty-three drains of 1..33 ms push the ring (depth kPredictRingN = 32): the
+    // oldest sample is evicted, the ring holds [2..33]ms, and q_wake 0.50 over it is pos 15.5 ->
+    // 17ms + 0.5*(18ms-17ms) = 17.5 ms.  The outlier guard never binds at these spreads (8 * the running median
+    // always exceeds the next drain).
+    for (int i = 1; i <= 33; ++i) ws::observe_drain(i * 1000000, ws::WaitKind::kWindowTerminal);
+    {
+        ws::Snapshot p = ws::read();
+        CHECK_EQ(p.predict_ring_n[1], 32);   // ring depth saturated: the oldest drain was evicted
+        CHECK_EQ(p.predict_samples[1], 33);  // ... while every drain still counted toward readiness
+    }
+    CHECK(ws::predictor_ready(ws::WaitKind::kWindowTerminal));
+    CHECK_EQ(ws::predict_wake_target_ns(ws::WaitKind::kWindowTerminal), 17500000);
+
+    // Per-window-size ring + reference selection.  A window-terminal bucket predicts against its OWN ring once it
+    // holds kPredictMinSamples drains.  Bucket 7 gets 10/20/30/40 ms: ready at 4, and q_wake 0.50 over it is
+    // pos 1.5 -> 20ms + 0.5*(30ms-20ms) = 25 ms - the bucket's number, not the global ring's (whose median at
+    // this point is 20ms).
+    ws::set_window_hints(7, 0);
+    ws::observe_drain(10000000, ws::WaitKind::kWindowTerminal);
+    ws::observe_drain(20000000, ws::WaitKind::kWindowTerminal);
+    ws::observe_drain(30000000, ws::WaitKind::kWindowTerminal);
+    ws::observe_drain(40000000, ws::WaitKind::kWindowTerminal);
+    CHECK_EQ(ws::predict_wake_target_ns(ws::WaitKind::kWindowTerminal), 25000000);
+
+    // Catch cap: max(0, ring quantile at q_cap - spin offset).  Bucket 7's ring [10,20,30,40]ms at q_cap 0.90:
+    // pos = 0.9*3 = 2.7 -> 30ms + 0.7*(40ms-30ms) = 37 ms.  The spin starts 5ms into the drain, so 32ms of it is
+    // left to spin; a spin starting 40ms in finds the cap exhausted (never negative).
+    CHECK_EQ(ws::catch_spin_cap_ns(ws::WaitKind::kWindowTerminal, 0), 37000000);
+    CHECK_EQ(ws::catch_spin_cap_ns(ws::WaitKind::kWindowTerminal, 5000000), 32000000);
+    CHECK_EQ(ws::catch_spin_cap_ns(ws::WaitKind::kWindowTerminal, 40000000), 0);
+
+    // NO-LOCK scenario: the failure mode v3 exists to remove.  Under the old fixed-divisor cap a burst of misses
+    // shrank the window toward ~0, no drain could be caught, and the streak could never reset.  Here a miss
+    // WIDENS q_cap, stretching the window: bucket 11's ring is eight drains of 1..8 ms; at q_cap 0.90 (spin
+    // offset 0) the cap is pos 6.3 -> 7.3 ms, so a 7.4 ms drain misses.  One mispredict lifts q_cap to 0.96 ->
+    // cap 7.72 ms, which covers it; a longer burst lifts q_cap to its 0.97 ceiling -> 7.79 ms, covering a 7.75 ms
+    // drain the 0.96 window would still have missed; a catch trims q_cap back (recovery without a lock), and the
+    // window still covers the drain.
+    ws::set_window_hints(11, 0);
+    for (int i = 1; i <= 8; ++i) ws::observe_drain(i * 1000000, ws::WaitKind::kWindowTerminal);
+    const int64_t cap_q90 = ws::catch_spin_cap_ns(ws::WaitKind::kWindowTerminal, 0);
+    CHECK_EQ(cap_q90, 7300000);
+    const int64_t d_miss = 7400000;
+    CHECK(cap_q90 < d_miss);                       // the drain outruns the initial window: a miss
+    ws::note_predict_mispredict(ws::WaitKind::kWindowTerminal);
+    const int64_t cap_q96 = ws::catch_spin_cap_ns(ws::WaitKind::kWindowTerminal, 0);
+    CHECK_EQ(cap_q96, 7720000);                    // q_cap 0.96: pos 6.72 -> 7.72ms
+    CHECK(cap_q96 > cap_q90);                      // the miss WIDENED the window
+    CHECK(cap_q96 >= d_miss);                      // ... wide enough to catch the drain that missed before
+    // A longer burst drives q_cap to its 0.97 ceiling: the window stretches to 7.79ms and a 7.75ms drain - which
+    // the 0.96 window (7.72ms) would have missed - is now covered.
+    for (int i = 0; i < 20; ++i) ws::note_predict_mispredict(ws::WaitKind::kWindowTerminal);
+    CHECK_NEAR(ws::read().predict_q_cap[1], 0.97, 1e-9);
+    const int64_t cap_q97 = ws::catch_spin_cap_ns(ws::WaitKind::kWindowTerminal, 0);
+    CHECK_EQ(cap_q97, 7790000);                    // pos 0.97*7 = 6.79 -> 7ms + 0.79*(8-7)ms
+    const int64_t d2 = 7750000;
+    CHECK(cap_q96 < d2 && cap_q97 >= d2);          // the stretch is what catches d2
+    // A catch trims q_cap back down - recovery without a lock: the window narrows but still covers the drain.
+    ws::note_predict_caught(ws::WaitKind::kWindowTerminal);
+    const int64_t cap_q965 = ws::catch_spin_cap_ns(ws::WaitKind::kWindowTerminal, 0);
+    CHECK(cap_q965 < cap_q97);
+    CHECK(cap_q965 >= d2);
+    CHECK_EQ(cap_q965, 7755000);                    // q_cap 0.965: pos 6.755 -> 7.755ms
+    CHECK_EQ(ws::read().predict_mispredict[1], 21);
+    CHECK_EQ(ws::read().predict_caught[1], 1);
+
+    // Reference-ring fallback: a window drain with no usable hint, or a bucket below kPredictMinSamples, predicts
+    // against the kind's GLOBAL ring.  Bucket 9 holds 2 drains (not ready) and the handoff is then cleared: both
+    // reads must agree (both read the global ring).
+    ws::set_window_hints(9, 0);
+    ws::observe_drain(10000000, ws::WaitKind::kWindowTerminal);
+    ws::observe_drain(20000000, ws::WaitKind::kWindowTerminal);
+    const int64_t via_global_a = ws::predict_wake_target_ns(ws::WaitKind::kWindowTerminal);
+    ws::clear_window_hints();
+    const int64_t via_global_b = ws::predict_wake_target_ns(ws::WaitKind::kWindowTerminal);
+    CHECK_EQ(via_global_a, via_global_b);
+
+    // Gradient direction on the window kind, LAST: it moves the quantiles the value tests above relied on.
+    // q_wake here is 0.51 (0.50 + the scenario catch's nudge), q_cap 0.965 (0.97 - 0.005).
     ws::observe_overshoot(ws::WaitKind::kWindowTerminal);
     CHECK_EQ(ws::read().predict_overshoot[1], 1);
-    CHECK_EQ(ws::read().predict_ewma_ns[1], 0);
-    CHECK_EQ(ws::read().predict_samples[1], 0);
-
-    // The ratchet the fix addresses, end to end on kWindowTerminal: a run of long drains (what mispredictions feed)
-    // alone only ever climbs the estimate toward the longest drain; an overshoot (a short drain the sleep ran past)
-    // must pull it back down.
-    ws::observe_drain(5000000, ws::WaitKind::kWindowTerminal);   // seed ewma = 5000000, samples = 1
-    ws::observe_drain(5000000, ws::WaitKind::kWindowTerminal);   // ewma += 0 -> 5000000, samples = 2
-    CHECK_EQ(ws::read().predict_ewma_ns[1], 5000000);
-    const int64_t win_ewma_before = ws::read().predict_ewma_ns[1];
-    ws::observe_overshoot(ws::WaitKind::kWindowTerminal);        // a short drain: pull the estimate back down
-    CHECK(ws::read().predict_ewma_ns[1] < win_ewma_before);      // 5000000 - 2500000 = 2500000 < 5000000
-    CHECK_EQ(ws::read().predict_overshoot[1], 2);                // counted (the no-estimate one above + this)
+    CHECK_NEAR(ws::read().predict_q_wake[1], 0.46, 1e-9);   // 0.51 - 0.05
     ws::note_predict_caught(ws::WaitKind::kWindowTerminal);
-    CHECK_EQ(ws::read().predict_caught[1], 1);
-    CHECK_EQ(ws::read().predict_mispredict[1], 0);
-    CHECK(!ws::predictor_ready(ws::WaitKind::kWindowTerminal));   // samples = 2 < 4
-
-    // The overshoot min-ratchet is FLOORED at a bounded step below the shortest OBSERVED drain: an overshooting
-    // drain lands during the sleep and is never observed, so ratcheting the min arbitrarily far below the shortest
-    // real span is pointless guessing.  kGeneric's shortest observed drain is 1000000 (the observe_drain calls
-    // above), so the floor is 1000000 / kOvershootMinFloorDiv.  A run of overshoots steps the min down until it
-    // hits the floor and stays there - it never decays toward zero.
-    {
-        const int64_t seen_min_ns = 1000000;
-        const int64_t floor_ns = seen_min_ns / ws::kOvershootMinFloorDiv;
-        for (int i = 0; i < 40; ++i) ws::observe_overshoot(ws::WaitKind::kGeneric);
-        CHECK_EQ(ws::predict_min_drain_ns(ws::WaitKind::kGeneric), floor_ns);   // clamped at the floor
-        CHECK(ws::predict_min_drain_ns(ws::WaitKind::kGeneric) >= floor_ns);    // and never below it
-    }
+    CHECK_NEAR(ws::read().predict_q_wake[1], 0.47, 1e-9);
+    CHECK_NEAR(ws::read().predict_q_cap[1], 0.96, 1e-9);    // 0.965 - 0.005
+    ws::note_predict_mispredict(ws::WaitKind::kWindowTerminal);
+    CHECK_NEAR(ws::read().predict_q_cap[1], 0.97, 1e-9);    // 0.96 + 0.06 = 1.02 -> ceiling 0.97
+    // Bounds on the window kind too.
+    for (int i = 0; i < 20; ++i) ws::observe_overshoot(ws::WaitKind::kWindowTerminal);        // 0.47 - 1.0 -> 0.05
+    CHECK_NEAR(ws::read().predict_q_wake[1], 0.05, 1e-9);
+    for (int i = 0; i < 20; ++i) ws::note_predict_mispredict(ws::WaitKind::kWindowTerminal);  // pinned at 0.97
+    CHECK_NEAR(ws::read().predict_q_cap[1], 0.97, 1e-9);
+    for (int i = 0; i < 200; ++i) ws::note_predict_caught(ws::WaitKind::kWindowTerminal);
+    CHECK_NEAR(ws::read().predict_q_wake[1], 0.95, 1e-9);
+    CHECK_NEAR(ws::read().predict_q_cap[1], 0.30, 1e-9);
+    CHECK_EQ(ws::read().predict_caught[1], 202);
+    CHECK_EQ(ws::read().predict_overshoot[1], 21);
+    CHECK_EQ(ws::read().predict_mispredict[1], 42);
 
     if (g_fail) return 1;
     std::printf("wait_stats_test: all passed\n");
