@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/dec_moe_peer.cuh - the peer window kernel, on dec_moe.cuh's device code.  One TU a build (dec_moe_peer.cu, _full.cu, _tile.cu): it is by far the slowest kernel to compile.
+// src/models/qwen4exp/kernels/dec_moe_peer.cuh - the peer window kernel, on dec_moe.cuh's device code.  One TU a build (dec_moe_peer.cu, _mix.cu, _exl3.cu, _tile.cu): it is by far the slowest kernel to compile.
 #pragma once
 
 #include <type_traits>
@@ -303,7 +303,7 @@ __global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : ((TILE || E
                     unsigned long long* ss = a.stage_stamps_m != nullptr ? a.stage_stamps_m + (size_t) s * 16 : nullptr;
                     if (!dm_peer_exl3_ring(sm, Lr, xf, xscr, a.rows_m, (float*) sm.grid, w, bar, bars, &s_ok, exl_wsmem, ss)) return;
                 } else {
-                    dm_experts_any(sm, (const block_q8_1*) xq, Lr, gate, up, a.rows_m, done, blockIdx.x, nb, a.gu2 != 0, &w);
+                    dm_experts_any<true>(sm, (const block_q8_1*) xq, Lr, gate, up, a.rows_m, done, blockIdx.x, nb, a.gu2 != 0, &w);
                 }
             } else
 #endif

@@ -5,8 +5,10 @@
 namespace basalt::kernels {
 /// The experts over q8_1 rows, nothing else: four blocks a multiprocessor.
 const void* dm_peer_fn_rings();
-/// The same with the GDN mixer split's item and the EXL3/STQ experts over float rows: two blocks a multiprocessor.
-const void* dm_peer_fn_full();
+/// The same with the GDN mixer split's item: two blocks a multiprocessor.
+const void* dm_peer_fn_mix();
+/// The EXL3/STQ experts over float rows as well, for a pack that has them: two blocks a multiprocessor.
+const void* dm_peer_fn_exl3();
 /// The experts on the tensor-core tiles (the a-variant architecture; no Q2_0), without and with the mixer split's item.
 const void* dm_peer_fn_tile(bool mix);
 /// Dynamic shared memory the tile builds' items take.

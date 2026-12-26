@@ -297,7 +297,7 @@ bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
 }
 
 static const void* dm_peer_kernel_for(bool mix, bool tile, bool exl) {
-    return tile ? dm_peer_fn_tile(mix) : mix || exl ? dm_peer_fn_full() : dm_peer_fn_rings();
+    return tile ? dm_peer_fn_tile(mix) : exl ? dm_peer_fn_exl3() : mix ? dm_peer_fn_mix() : dm_peer_fn_rings();
 }
 
 // the tile kernels' dynamic shared memory, set on the current device before an occupancy query or a launch
