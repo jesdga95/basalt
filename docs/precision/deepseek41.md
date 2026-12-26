@@ -106,6 +106,9 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
 - The math is the same: an 8K read matches a full read bit for bit in the layer outputs, the last prompt token and 60 generated tokens.
 - In a real read the rounding moves. The last prompt row against a full read: KL 2.4e-6, 1.7e-4 and 7.7e-5 at 8K, 32K and 64K. Another
   chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
+- Which chunks a read takes depends on the slots and on the free memory: up to 16,384 tokens each with one slot; with several, a
+  prompt that reads alone takes them up to the next multiple of 8,192 first and in chunks of up to 16,384 from there.
+  `--reproducible` ends a slot's chunks at every multiple of 8,192, whatever the memory holds.
 - State is saved or resumed only at a read's end.
 
 ## Verify windows

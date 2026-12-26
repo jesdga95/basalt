@@ -54,6 +54,8 @@ What it changes depends on the model:
   rate the driver reports instead of a probe, the prompt split's stage cut is not retuned, and the elastic KV plans from the
   free VRAM at startup.
 - Mistral 5 skips temporary decode copies because each layer becomes available when its transfers finish.
+- DeepSeek V4.1 reads a slot's lone prompt in parts of 8,192 tokens; without the flag the parts behind the first are as long as the
+  cards' free memory allows, and other chunks round differently.
 - Other models: no further effect.
 
 Limits:

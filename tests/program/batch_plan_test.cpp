@@ -144,6 +144,31 @@ void prompt_windows() {
         check(b.end == 16384 && b.between, "the least chunk leaves a read beside running slots on its grid");
     }
     {
+        // A first part on a finer grid (8192) before wider ones (16384): a waiting request's first turn stays where one grid of 8192
+        // has it, and the parts behind it are as long as the model's chunk.
+        const auto plan = [](int64_t at, int64_t end, bool first, int alone_rows = 16384) {
+            return plan_prompt_grid(at, end, true, false, 4096, alone_rows, kInf, false, 0, 8192, first);
+        };
+        const PromptGridSlice a = plan(0, 40000, true), b = plan(8192, 40000, false), c = plan(24576, 40000, false);
+        check(a.end == 8192 && a.next_n == 16384, "the first part ends on the finer grid and looks ahead a whole wide part");
+        check(b.end == 24576 && b.next_n == 40000 - 24576, "a part behind the first holds the model's chunk");
+        check(c.end == 40000 && c.next_n == 0, "the last part ends with the text");
+        check(plan(0, 15435, true).end == 8192 && plan(8192, 15435, false).end == 15435, "a prompt under two chunks keeps its two parts");
+        check(plan(7148, 40000, true).end == 8192, "a read behind a cached prefix ends its first part at the next line");
+        check(plan(10000, 40000, false).end == 24576, "a part that starts off the grid ends on it, within the model's chunk");
+        const PromptGridSlice r = plan_prompt_grid(0, 40000, true, true, 4096, 16384, kInf, false, 0, 8192, true);
+        check(r.end == 4096 && r.between, "beside running slots the parts stay on the window grid");
+        // with both grids equal (--reproducible) every read is cut as on the one grid, wherever it starts
+        bool same = true;
+        for (int64_t at = 0; at < 40000; at += 509)
+            for (int64_t end : {at + 1, at + 8192, at + 16384, int64_t{40000 + 8192}})
+                for (bool first : {false, true}) {
+                    const PromptGridSlice x = plan_prompt_grid(at, end, true, false, 4096, 8192, kInf), y = plan(at, end, first, 8192);
+                    same = same && x.grid == y.grid && x.end == y.end && x.next_n == y.next_n;
+                }
+        check(same, "a finer grid equal to the wide one changes no part");
+    }
+    {
         // Peer between-chunks model (window_rows=4096, alone_rows=0): chunks only when another slot decodes and span >= 2*4096.
         const PromptGridSlice bp = plan_prompt_grid(0, 20000, true, true, 4096, 0, kInf, false);
         check(bp.grid == 4096 && bp.end == 4096 && bp.between && !bp.beside && bp.next_n == 0,

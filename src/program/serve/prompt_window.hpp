@@ -135,12 +135,16 @@ inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, in
 
 /// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.
 /// `alone_min_rows`: the fewest rows a chunk holds with no slot running (prefill_alone_min_rows).
+/// `alone_first_rows`: the finer grid of a read alone (prefill_alone_first_rows; 0: none). Its `first` part ends at that grid's next
+/// line, the parts behind it at the last line within `alone_rows`.
 inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridded, bool batch_running,
                                         int window_rows, int alone_rows, int beside_rows, bool one_part = false,
-                                        int alone_min_rows = 0) {
+                                        int alone_min_rows = 0, int alone_first_rows = 0, bool first = false) {
     PromptGridSlice s;
     s.grid = gridded ? (batch_running ? (one_part ? 0 : window_rows) : alone_rows) : 0;
-    s.end = s.grid > 0 ? std::min(text_end, (at / s.grid + 1) * s.grid) : text_end;
+    const int64_t line = !batch_running && alone_first_rows > 0 ? std::min(alone_first_rows, s.grid) : s.grid;
+    const auto part_end = [&](int64_t from, int64_t rows) { return std::min(text_end, (from + rows) / line * line); };
+    s.end = s.grid > 0 ? part_end(at, first ? line : s.grid) : text_end;
     if (s.grid > 0 && !batch_running) {
         if (s.end - at < alone_min_rows) s.end = std::min(text_end, s.end + s.grid);
         if (text_end - s.end < alone_min_rows) s.end = text_end;
@@ -148,8 +152,7 @@ inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridd
     s.beside = s.grid > 0 && batch_running && s.end - at >= beside_rows;
     s.between = s.grid > 0 && batch_running && !s.beside;
     if (s.grid > 0 && s.end < text_end && !s.between && !s.beside) {
-        const int64_t next_end = std::min(text_end, (s.end / s.grid + 1) * s.grid);
-        s.next_n = (int) (next_end - s.end);
+        s.next_n = (int) (part_end(s.end, s.grid) - s.end);
     }
     return s;
 }
