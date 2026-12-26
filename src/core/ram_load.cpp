@@ -652,6 +652,13 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
         if (device) *device = allocation.data();
         return p;
     }
+    if (!allocation.needs_registration()) {
+        RamPin p;
+        p.capped = true;
+        p.cap_why = "host VMM limit";
+        p.lock_note = "none (kept pageable)";
+        return p;
+    }
     return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device);
 }
 
@@ -660,20 +667,13 @@ std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations,
     std::vector<uint64_t> bytes;
     bool has_ordinary = false;
     for (const auto& a : allocations) {
-        const bool skip_reg = a.allocation_pinned() || (platform::kBoundHostRegistration && a.vmm_capped());
-        ordinary.push_back(skip_reg ? nullptr : a.data());
+        ordinary.push_back(a.needs_registration() ? a.data() : nullptr);
         bytes.push_back(a.bytes());
         has_ordinary = has_ordinary || ordinary.back() != nullptr;
     }
     auto pins = has_ordinary ? pin_ram_spans(ordinary, bytes, mapped) : std::vector<RamPin>(allocations.size());
     for (size_t i = 0; i < allocations.size(); ++i) {
-        if (allocations[i].allocation_pinned()) {
-            pins[i] = pin_ram(allocations[i], {}, mapped);
-        } else if (platform::kBoundHostRegistration && allocations[i].vmm_capped()) {
-            pins[i].capped = true;
-            pins[i].refused = "over the pin budget";
-            pins[i].lock_note = "none (kept pageable)";
-        }
+        if (!ordinary[i]) pins[i] = pin_ram(allocations[i], {}, mapped);
     }
     return pins;
 }

@@ -63,8 +63,11 @@ public:
     uint64_t bytes() const { return bytes_; }
     uint64_t capacity() const { return capacity_; }
     bool allocation_pinned() const { return allocation_pinned_; }
-    bool vmm_capped() const { return vmm_capped_; }
+    bool needs_registration() const {
+        return data_ && !allocation_pinned_ && !(platform::kBoundHostRegistration && vmm_capped_);
+    }
 private:
+    friend struct RamAllocationFixture;
     uint8_t* data_ = nullptr;
     uint64_t bytes_ = 0, capacity_ = 0;
     bool allocation_pinned_ = false;
