@@ -1,4 +1,5 @@
 // src/program/serve/request_prefill.cpp - request read_prompt operations.
+#include "err_line.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
@@ -9,7 +10,7 @@ Flow Request::read_prompt() {
     yielded_slot = -1;
 
     if (!prompt_begin()) {
-        std::printf("ERR an adaptive refill failed\n");
+        emit_err("an adaptive refill failed");
         return Flow::error;
     }
 

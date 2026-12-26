@@ -152,16 +152,17 @@ __global__ void __launch_bounds__(128) attn_merge_kernel(Attn a, int rows) {
     }
 }
 
-// grid (key, kv head), a thread two rotary pairs: V widened, K = rope(V * k_norm), both rounded to fp16.
+// grid (key - key0, kv head), a thread two rotary pairs: V widened, K = rope(V * k_norm), both rounded to fp16.
 template <int HD>
 __global__ void __launch_bounds__(HD / 4) derive_keys_kernel(SegKv kv, const float* __restrict__ k_norm, RopeTab rope, int n_kv,
-                                                             int rot, bool f8, __half* __restrict__ k16, __half* __restrict__ v16) {
+                                                             int rot, bool f8, __half* __restrict__ k16, __half* __restrict__ v16,
+                                                             int key0) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     constexpr int H = HD / 2;
-    const int key = blockIdx.x, h = blockIdx.y, i = threadIdx.x * 2;
+    const int key = key0 + (int) blockIdx.x, h = blockIdx.y, i = threadIdx.x * 2;
     const size_t off = (size_t) kv_elem(kv.cs, key % kv.cap, n_kv, h, HD, f8 ? 1 : 2);   // the cache's cell
-    const size_t od = ((size_t) (key % kv.cap) * n_kv + h) * HD;                          // k16's and v16's, end to end
+    const size_t od = ((size_t) blockIdx.x * n_kv + h) * HD;                              // k16's and v16's, end to end
     const float2* lo = reinterpret_cast<const float2*>(rope.lo) + (size_t) (key & 255) * H;
     const float2* hi = reinterpret_cast<const float2*>(rope.hi) + (size_t) (key >> 8) * H;
     float x[2], y[2];
@@ -232,18 +233,19 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
 size_t attn_scratch_floats(int rows, int n_head, int hd) { return (size_t) rows * n_head * kMaxChunks * (hd + 2); }
 
 void derive_keys(const SegKv& kv, const float* k_norm, RopeTab rope, const LayerShape& sh, KvType kv_type, int64_t n,
-                 void* k16, void* v16, void* stream) {
+                 void* k16, void* v16, void* stream, int64_t key0) {
     if (n <= 0) return;
     check_shape(sh);
     if (!sh.one || (kv_type == KvType::F8) != (v16 != nullptr)) throw std::invalid_argument("gemma4 derive_keys: not a layer whose keys are its values, or v16 against the cache type");
+    if (key0 < 0 || n > kv.cap) throw std::invalid_argument("gemma4 derive_keys: keys the cache does not hold");
     const dim3 grid((unsigned) n, (unsigned) sh.n_kv);
     const bool f8 = kv_type == KvType::F8;
     if (sh.hd == 256)
         bk::launch_pdl(derive_keys_kernel<256>, grid, dim3(64), 0, (cudaStream_t) stream, kv, k_norm, rope, sh.n_kv, sh.rot, f8,
-                       (__half*) k16, (__half*) v16);
+                       (__half*) k16, (__half*) v16, (int) key0);
     else
         bk::launch_pdl(derive_keys_kernel<512>, grid, dim3(128), 0, (cudaStream_t) stream, kv, k_norm, rope, sh.n_kv, sh.rot, f8,
-                       (__half*) k16, (__half*) v16);
+                       (__half*) k16, (__half*) v16, (int) key0);
     check("derive_keys");
 }
 

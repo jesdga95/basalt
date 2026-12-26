@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
+#include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -25,7 +26,7 @@ bool Verifier::WindowRecorder::ple_fork() {
         if (v_.ple_dev_ != nullptr) {
             ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, v_.ple_s_);
         } else {
-            wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_);
+            wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_, wait_abort_device_word());
             copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, v_.ple_s_);
         }
         // the value projection on its own branch beside the key's: both stream beside layer 0's experts at once
@@ -92,7 +93,7 @@ bool Verifier::WindowRecorder::inputs() {
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
     // residual, pending write and inject (see set_stage)
     if (v_.lb_ > 0) {
-        if (!v_.batch_rec_) wait_flag_ge(v_.m_flag_ + 12, 1, cs);   // the previous stage's graph raised it after its hand-off
+        if (!v_.batch_rec_) wait_flag_ge(v_.m_flag_ + 12, 1, cs, wait_abort_device_word());   // the previous stage's graph raised it after its hand-off
         const float* hin = v_.hand_in_;   // the window's rows: [R][bo][inj] contiguous
         copy_from_mapped(v_.R_, hin, (int64_t) T * HC * N, cs);
         copy_from_mapped(v_.bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);

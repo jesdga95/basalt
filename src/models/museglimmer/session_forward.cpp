@@ -58,17 +58,49 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
-    if (direct_.insert(key).second) {   // a shape's first window runs direct
+    if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
         body(rows, head, logits_, tree, dma_prefix);
         return check(err);
     }
+    auto sync_before_eviction = [&] {
+        const cudaError_t status = cudaStreamSynchronize(stream_);
+        if (status == cudaSuccess) return true;
+        err = std::string("museglimmer: graph eviction failed: ") + cudaGetErrorString(status);
+        return false;
+    };
+    // Keep only the active 16K DMA bucket's graphs when global KV is spilled so past buckets never pin VRAM.
+    if (m_.kv_host_vmm()) {
+        const uint64_t bucket = (uint64_t) (dma_prefix >> 14) & 0x3fffffull;
+        bool stale_bucket = false;
+        for (const auto& kv : graphs_)
+            if (((kv.first >> 40) & 0x3fffffull) != bucket) { stale_bucket = true; break; }
+        if (stale_bucket) {
+            if (!sync_before_eviction()) return false;
+            evict_graphs(bucket);
+        }
+    }
     core::CapturedGraph gr;
-    if (!gr.begin(stream_, err)) return false;
-    body(rows, head, logits_, tree, dma_prefix);
-    if (!gr.end(stream_, err)) return false;
-    if (!gr.launch(stream_, err)) return false;
-    graphs_.emplace(key, std::move(gr));
-    return check(err);
+    bool ok = gr.begin(stream_, err);
+    if (ok) {
+        body(rows, head, logits_, tree, dma_prefix);
+        ok = gr.end(stream_, err) && gr.launch(stream_, err);
+    }
+    if (ok) {
+        graphs_.emplace(key, std::move(gr));
+        return check(err);
+    }
+    if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
+        (void) cudaGetLastError();
+        if (!sync_before_eviction()) return false;
+        err.clear();
+        // Only single-card graphs can be live here. Keep all failed shapes direct for this request.
+        graphs_.clear();
+        direct_.clear();
+        nocapture_.insert(key);
+        body(rows, head, logits_, tree, dma_prefix);
+        return check(err);
+    }
+    return false;
 }
 
 bool Session::check(std::string& err) {

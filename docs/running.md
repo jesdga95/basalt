@@ -51,8 +51,9 @@ with a 400 that names the length.
 Each slot normally keeps up to three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
 from the turn before it. The slots share a pool of page-locked RAM. One block is set aside for a save. If the remaining
-blocks hold at most one checkpoint per slot, the server warns at startup. The first checkpoint of each chain
-is evicted last. Together they can fill the pool and leave no room for even the newest turn.
+blocks hold at most one checkpoint per slot, the server warns at startup. The pool normally evicts roots last.
+If that would discard a turn as soon as it is saved, the pool drops the oldest lone root of an idle slot
+instead, if one is available. Returning to that idle conversation may then require a longer read.
 Use fewer slots, or raise `--checkpoint-pool-mib` if the pool limit is binding and host RAM permits.
 
 On one card, `--prompt-cache-every N` (off by default) keeps up to four checkpoints inside a long message at multiples of N.
@@ -83,7 +84,7 @@ images and checkpoints. It becomes the newest park; restoring it uses the older 
 not be bitwise identical to the outgoing state.
 
 The engine tokenizes every prompt and matches it against what each slot holds, its checkpoints and the parked conversations. A reply
-the client sends back unchanged continues them even when the model wrote it in other pieces than the tokenizer cuts (not with images).
+the client sends back unchanged continues them even when the model wrote it in other pieces than the tokenizer cuts.
 
 ### Session affinity
 
@@ -92,10 +93,13 @@ the K/V already there. A text turn that omits the previous reply's thinking stil
 keeps the latest turn checkpoint. Sharing only the system prompt does not suffice.
 The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
 `x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`. A request with none picks a
-slot by the longest shared prefix, then the least recently used. A session may hold several slots: a client may send one session id for a
+slot by the longest shared prefix, then the least recently used; an empty slot can take precedence over a short shared prefix. A session may hold several slots: a client may send one session id for a
 session and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id` and `x-session-affinity`, which
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
 takes an unowned one first, then an empty idle slot before displacing one of its own conversations.
+If a parallel agent would replace a long conversation for only a short shared prefix, it can take a shorter
+slot from an older session first. That session must be entirely idle and have another slot left. Returning
+to its displaced conversation can require a restore or reread.
 
 ### Prompts beside decoding slots
 

@@ -24,7 +24,10 @@ bool MemoryPlan::fits_full() const {
     // A peer can hold copies of experts on another card while others still run on the CPU.
     if (!why.empty() || host.experts > 0) return false;
     int64_t held = 0;
-    for (const CardMemory& c : cards) held += c.experts_full;
+    for (const CardMemory& c : cards) {
+        if (c.sessions > 0 && (cards.size() != 2 || c.experts_full != experts_total)) return false;
+        held += c.experts_full;
+    }
     return held >= experts_total;
 }
 

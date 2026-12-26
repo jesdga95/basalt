@@ -107,7 +107,7 @@ class TestCommunityCalibrate(unittest.TestCase):
 
 
 class TestServeSoak(unittest.TestCase):
-    def _start_server(self, hang_chat=False):
+    def _start_server(self, hang_chat=False, truncated=False):
         unblock = threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
@@ -145,13 +145,16 @@ class TestServeSoak(unittest.TestCase):
                     payload = (
                         'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
                         'data: {"usage":{"completion_tokens":1},"choices":[]}\n\n'
-                        'data: [DONE]\n\n'
                     ).encode()
+                    ending = b"data: [DONE]\n\n"
                 else:
                     payload = (
                         'data: {"type":"content_block_delta","delta":{"text":"ok"}}\n\n'
                         'data: {"type":"message_delta","usage":{"output_tokens":1}}\n\n'
                     ).encode()
+                    ending = b'data: {"type":"message_stop"}\n\n'
+                if not truncated:
+                    payload += ending
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(payload)))
@@ -185,6 +188,27 @@ class TestServeSoak(unittest.TestCase):
         q400.err = "too long"
         q400.done = True
         self.assertFalse(soak.is_bad(q400))
+
+    def test_stream_requires_a_terminal_event_unless_cancelled(self):
+        for truncated in (False, True):
+            srv, _, base = self._start_server(truncated=truncated)
+            try:
+                for kind in ("openai", "anthropic"):
+                    with self.subTest(kind=kind, truncated=truncated):
+                        q = soak.Req(kind, "normal")
+                        soak.stream(base, q, "hello", 16)
+                        self.assertEqual(q.tokens, 1)
+                        self.assertEqual(soak.is_bad(q), truncated)
+                        cancelled = soak.Req(kind, "cancel")
+                        soak.stream(base, cancelled, "hello", 16, cancel_after=1)
+                        self.assertTrue(cancelled.cancelled)
+                        self.assertFalse(soak.is_bad(cancelled))
+                        self.assertEqual(cancelled.tokens, 1)
+                        self.assertEqual(soak.series([cancelled], cancelled.last, cancelled.last + 1, 1), [1.0])
+            finally:
+                soak._SERVED.pop(base, None)
+                srv.shutdown()
+                srv.server_close()
 
     def test_run_topics_returns_nonzero_on_hang_and_zero_on_ok(self):
         srv_ok, _, base_ok = self._start_server(hang_chat=False)

@@ -51,6 +51,13 @@ Vocab::Vocab(std::vector<std::string> bytes, std::vector<int32_t> end_ids)
     for (size_t t = 0; t < bytes_.size(); ++t) {
         if (bytes_[t].empty() || is_end[t]) continue;
         const std::string& s = bytes_[t];
+        bool has_comma = false, has_key_ch = false;
+        for (char c : s) {
+            if (c == ',') { has_comma = true; has_key_ch = true; break; }
+            if (c == '"' || c == '\\') has_key_ch = true;
+        }
+        if (has_comma) json_comma_tokens_.push_back((int32_t) t);
+        if (has_key_ch) json_key_tokens_.push_back((int32_t) t);
         const uint8_t b0 = (uint8_t) s[0];
         uint64_t pfx = 0;
         const size_t rem = s.size() - 1;

@@ -68,4 +68,56 @@ inline uint64_t staging_need(uint64_t need, uint64_t avail, uint64_t loan, uint6
     return beside + floor >= staging ? need : std::max(need, beside + staging);
 }
 
+/// The bytes above the floor to ask of the tier for a prompt. When `direct_staging` is true (direct peer DMA into
+/// cudaMalloc staging, no external loan), count the shared buffer layout's `savings` against `own`, and check the
+/// single-block staging fallback against the free memory strictly above `floor` (`beside >= stage_room`).
+inline uint64_t prompt_need(uint64_t own, uint64_t savings, uint64_t extra, uint64_t staging, uint64_t stage_room,
+                            uint64_t avail, uint64_t loan, uint64_t floor, bool direct_staging) {
+    if (direct_staging) {
+        const uint64_t base = (own > savings ? own - savings : 0) + extra + staging;
+        return staging_need(base, avail, loan, 0, stage_room);
+    }
+    return staging_need(own + extra + staging, avail, loan, floor, stage_room);
+}
+
+/// Whether to protect every slot in `loan` (keeping `bufs_.left = 0`) because sharing covers the loan. With
+/// `direct_staging`, also require the free VRAM outside the loan to cover `need_outside`.
+inline bool protect_loan(uint64_t loan, uint64_t savings, uint64_t free_out, uint64_t need_outside, bool direct_staging) {
+    return loan > 0 && loan <= savings && (!direct_staging || free_out >= need_outside);
+}
+
+/// Device-byte shortfall for opening prompt work buffers (`own_bytes`, margin included) and one contiguous staging
+/// block (`staging_bytes`, plus `stage_room` when `staging_bytes` > 0), after reserving `kv_grow_bytes` of new KV
+/// backing. `free_above`: free memory above `floor` (including any active loan); `ext_bytes`: droppable extension
+/// slots returned to free memory by a shrink; `arena_bytes`: lendable contiguous base arena (partial_lend).
+/// Zero when both the total room and a single contiguous block for staging fit.
+inline uint64_t prompt_room_shortfall(uint64_t own_bytes, uint64_t staging_bytes, uint64_t stage_room,
+                                      uint64_t free_above, uint64_t floor, uint64_t ext_bytes,
+                                      uint64_t arena_bytes, uint64_t kv_grow_bytes = 0,
+                                      bool direct_staging = false, uint64_t savings = 0) {
+    // Match prompt_need: only direct copies credit sharing and keep the floor out of staging.
+    const uint64_t total_need = prompt_need(own_bytes, savings, 0, staging_bytes, 0, 0, 0, floor, direct_staging);
+    if (direct_staging) floor = 0;
+    const uint64_t stage_block = staging_bytes > 0 ? staging_bytes + stage_room : 0;
+    uint64_t rem_grow = kv_grow_bytes;
+    auto take = [&](uint64_t& bucket) {
+        const uint64_t used = std::min(bucket, rem_grow);
+        bucket -= used;
+        rem_grow -= used;
+    };
+    take(free_above);
+    take(ext_bytes);
+    take(arena_bytes);
+    const uint64_t free_with_ext = free_above + ext_bytes;
+    const uint64_t total_avail = free_with_ext + arena_bytes;
+    uint64_t shortfall = rem_grow;
+    if (total_avail < total_need) shortfall = std::max(shortfall, total_need - total_avail);
+    if (stage_block > 0 && free_with_ext + floor < stage_block && arena_bytes < stage_block) {
+        const uint64_t need_free = stage_block - (free_with_ext + floor);
+        const uint64_t need_arena = stage_block - arena_bytes;
+        shortfall = std::max(shortfall, std::min(need_free, need_arena));
+    }
+    return shortfall;
+}
+
 }  // namespace basalt::models::mistral5
