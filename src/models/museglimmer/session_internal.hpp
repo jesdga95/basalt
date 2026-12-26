@@ -318,7 +318,8 @@ private:
     bool tried_heads_ = false;
     int64_t mirrored_ = 0;   ///< [0, mirrored_) agrees with the ordinary cache
     void split_head_body(int rows, int head, float* logits);
-    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
+    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only,
+                      bool staged = false, int next = 0, bool next_taps = false);
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
