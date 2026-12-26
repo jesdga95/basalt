@@ -330,7 +330,52 @@ class RequestLines(unittest.TestCase):
             "333.3 tok/s decode 100.0 tok/s"
         ])
 
-    def test_restart_during_solo_continuation_keeps_tokens_before_done(self):
+    def test_close_during_control_on_another_thread_keeps_the_request_log(self):
+        for admit in (False, True):
+            with self.subTest(admit=admit):
+                e = self._mem_batch_engine(continuous=admit)
+                cancel = threading.Event()
+
+                def send(cmd, **kw):
+                    if cmd.startswith(("GEN ", "BGEN ")):
+                        e.lines.put("T 65")
+                    elif cmd == "STOP":
+                        e.lines.put("DONE 1 3000 9.0 5.0 cancel 0 0 0 0 0 0 0 0.0 3000 0 1 8.0")
+                        if admit:
+                            e.lines.put("BADM 0 1")
+                    elif cmd == "BSTOP 0":
+                        e.slot_q[0].put("BDONE 0 1 cancel 12.0 0 0 1")
+
+                def stream():
+                    with e.request_lines():
+                        yield from e._generate_batched([1] * 3000, {"handle": 1, "gen": 1}, 3000, 20, {},
+                                                       cancel, None, None, None)
+
+                def close():
+                    e.last, e.read_ms, e.read_tokens, e.net_read = {"generated": 7}, 100.0, 11, (99.0, 10)
+                    gen.close()
+                    return e.last, e.read_ms, e.read_tokens, e.net_read
+
+                e._send = send
+                out = io.StringIO()
+                with mock.patch.object(process, "REQUEST_LINES", True), contextlib.redirect_stdout(out):
+                    gen = stream()
+                    self.assertEqual(next(gen), 65)
+                    cancel.set()
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        self.assertEqual(pool.submit(close).result(timeout=3), ({"generated": 7}, 100.0, 11, (99.0, 10)))
+                self.assertEqual(out.getvalue().count("[server] request "), 1)
+                self.assertIn("output 1 prompt_read 9 ms total %d ms" % (26 if admit else 14), out.getvalue())
+                self.assertEqual((e.read_ms, e.read_tokens, e.net_read), (9.0, 3000, (8.0, 3000)))
+                self.assertIsNone(e._tl.request_passes)
+                self.assertFalse(any(e.slot_busy))
+
+    def test_restart_during_continuation_keeps_tokens_before_done(self):
+        for admit in (False, True):
+            with self.subTest(admit=admit):
+                self._restart_before_done(admit)
+
+    def _restart_before_done(self, admit):
         e = self._mem_batch_engine()
         e._may_go_solo = lambda *args: True
         cancel = threading.Event()
@@ -342,6 +387,8 @@ class RequestLines(unittest.TestCase):
                 else:
                     e.lines.put("T 65")
                     e.lines.put("DONE 1 3000 1500.0 50.0 cancel 1 2 0 0 0 0 0 0.0 3000 0 1")
+            elif cmd.startswith("BGEN ") and admit:
+                e.lines.put("T 66")
             elif cmd.startswith("BGEN "):
                 e.lines.put("DONE 0 3001 5.0 0.0 length 0 0 3000 0 0 0 0 0.0 1 0 0")
                 e.lines.put("BADM 0 2")
@@ -354,13 +401,15 @@ class RequestLines(unittest.TestCase):
         with mock.patch.object(process, "REQUEST_LINES", True), contextlib.redirect_stdout(out), e.request_lines():
             gen = e._generate_batched([1] * 3000, {"handle": 1, "gen": 1}, 3000, 20, {}, cancel,
                                       None, None, None)
-            self.assertEqual([next(gen) for _ in range(4)], [65, 66, 67, 68])
+            expected = [65, 66] if admit else [65, 66, 67, 68]
+            self.assertEqual([next(gen) for _ in expected], expected)
             e.gen += 1
             cancel.set()
             gen.close()
         self.assertEqual(out.getvalue().count("[server] request "), 1)
-        self.assertIn("output 4 prompt_read 1505 ms total 1567 ms", out.getvalue())
-        self.assertEqual(e.last["windows"], 2)
+        self.assertIn("output 2 prompt_read 1500 ms total 1550 ms" if admit else
+                      "output 4 prompt_read 1505 ms total 1567 ms", out.getvalue())
+        self.assertEqual(e.last["windows"], 1 if admit else 2)
 
     def test_yielded_read_uses_total_prompt_read(self):
         e = self._mem_batch_engine(continuous=True)
