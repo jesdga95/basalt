@@ -235,8 +235,11 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
                                                std::max(req.sessions, 1));
         res.copies = attach_b + floor_bytes_ + kSessionOwn + kSessionGraphs;
         res.homes = need > pool_spare_ ? need - pool_spare_ : 0;
-        res.beside_homes = 128ull << 20;
         res.modules = 128ull << 20;
+        // When ExpertTier keeps card homes (not all experts fit in RAM), gemma4 does not lend or shrink ext slots
+        // beside homes, so plan_ext() must leave res.homes intact for attach() and the KV pool. In copies-only mode
+        // (main_card_homes == 0), reclaim() clamps to std::min(beside_homes, modules) = 128 MiB.
+        res.beside_homes = res.homes > res.modules ? res.homes - res.modules : 0;
     }
     res.per_off = 2 * (uint64_t) room.slot;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
