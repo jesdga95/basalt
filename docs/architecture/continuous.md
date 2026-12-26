@@ -74,7 +74,7 @@ newest-first preemption with preempted requests resuming before new ones) with t
   read: the server asks the engine what an idle slot or a conversation in RAM holds of it (`LEFT`), also between two
   chunks of a read, and counts it in full until the answer comes. A read gives way until the reads that passed it, each
   counted as at least 2048 tokens, add up to its own length, and not in its last two chunks. Longer requests wait for a
-  read that gave way to finish.
+  read that gave way to finish, leaving free slots available to shorter requests.
   When the pool cannot hold the shorter request beside it, the read keeps the cells of the part it read and backs the rest
   again when it goes on; with no slot running that part too can leave VRAM, as an idle conversation does.
   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle

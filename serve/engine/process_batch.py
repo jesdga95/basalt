@@ -99,6 +99,10 @@ class EngineBatch:
         def to_read() -> int:
             return max(1, size() - (max(meets(), default=0) or self._held_of(held)))
 
+        def behind_read() -> bool:
+            # LEFT can arrive or a slot can change while this request waits in the slot line.
+            return held["gen"] != self.gen or self._behind_read(to_read())
+
         def pass_room() -> int | None:       # what may still pass this read (None: nothing has)
             return whole - passed if passed else None
 
@@ -312,7 +316,7 @@ class EngineBatch:
                                     # a request not yet entitled to ask for room holds no place in the slot line
                                     if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         if ticket is None:
-                                            ticket = self.admission.join(session if pin_session else None)
+                                            ticket = self.admission.join(session if pin_session else None, behind_read)
                                     elif ticket is not None:
                                         self.admission.leave(ticket)
                                         ticket = None

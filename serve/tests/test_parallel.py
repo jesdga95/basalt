@@ -515,6 +515,44 @@ class ParallelService(ParallelCase):
         self.assertLessEqual(len(yields), max(1, len(long_q) // ProcessEngine.PASS_MIN), yields)
         self.assertFalse(any(self.engine.slot_busy))
 
+    def test_a_long_request_waiting_its_turn_does_not_block_the_free_slot(self):
+        """Two long requests wait for a slot. The first reads; the second is next in the slot line and may not read before
+        the first has ended. A short request takes the slot that is free meanwhile."""
+        self.start(2, multi=1, ready=8192)
+        first, second = "aaaa " * 1200, "bbbb " * 1300
+        done, errors, threads = {}, [], []
+
+        def go(t, n):
+            try:
+                self.assertTrue(self.chat(t, max_tokens=n)["choices"][0]["message"]["content"])
+                done[t] = time.time()
+            except Exception as e:   # noqa: BLE001 - reported below
+                errors.append(e)
+
+        def send(t, n, until):
+            threads.append(threading.Thread(target=go, args=(t, n)))
+            threads[-1].start()
+            deadline = time.time() + 5
+            while not until() and time.time() < deadline:
+                time.sleep(0.005)
+            self.assertTrue(until(), t)
+        e = self.engine
+        send("one LONGREPLY", 64, lambda: self.log.exists() and "GEN" in self.log.read_text())
+        send("two LONGREPLY", 40, lambda: sum(e.slot_busy) == 2)
+        send(first, 64, lambda: len(e.admission) == 1)
+        send(second, 64, lambda: len(e.admission) == 2)
+        deadline = time.time() + 20
+        while not (len(done) == 2 and sum(e.slot_busy) == 1) and time.time() < deadline:
+            time.sleep(0.005)
+        send("short", 64, lambda: "short" in done or first in done)
+        for th in threads:
+            th.join(30)
+        self.assertEqual(errors, [])
+        log = self.log.read_text().splitlines()
+        self.assertLess(done["short"], done[first], log)
+        self.assertLess(done[first], done[second], log)
+        self.assertFalse(any(e.slot_busy))
+
     def test_a_read_that_gave_way_finishes_before_another_long_one_starts(self):
         """Two long prompts and short ones: each short one interrupts the read that runs, and the second long read
         starts once the first has ended."""

@@ -326,12 +326,14 @@ class EngineSlots:
             return any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
 
         def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
-            return not entry[1] and any(e[1] and e[0] < entry[0] * 2 for e in self.wait_lens)
+            return not entry[1] and self._behind_read(entry[0])
         with self.slot_cv:
             self.waiting += 1
             if asked is not None:
                 entry[0] = max(1, plen - (getattr(self, "held_tokens", {}).get(asked) or 0))
             self.wait_lens.append(entry)
+            if entry[1]:            # a shorter request may now pass the longer ones in the slot line
+                self.slot_cv.notify_all()
         beat = time.monotonic()
         acquired = False
         try:
@@ -391,6 +393,10 @@ class EngineSlots:
                     and getattr(self, "prompt_waiting", 0) == 0
                     and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
                     and not getattr(self.admission, "room", None))
+
+    def _behind_read(self, plen: int) -> bool:
+        """Whether a prompt of this length waits for a read that gave way (slot_cv held)."""
+        return any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
 
     def _unread(self, plen: int) -> int:
         """What the read of `plen` tokens under way still has to go, by its last progress line (a resumed one's own, not the
