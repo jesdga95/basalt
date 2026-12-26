@@ -87,6 +87,13 @@ class ConfigCheck(unittest.TestCase):
         self.assertEqual(self.check({"version": 2, "engine": {"ram-reserve-mib": 0, "conversation-cache-slots": 4},
                                      "models": [{"model": "m"}]}), [])
 
+    def test_the_untiered_choice_is_known_and_an_entries_own_word_is_accepted(self):
+        # an on|off choice of the engine: "--conversation-cache-untiered" counts as an engine flag and the entries'
+        # own "on" passes the check, however the engine block says "off"
+        doc = {"version": 2, "engine": {"conversation-cache-untiered": "off"},
+               "models": [{"model": "m", "conversation-cache-untiered": "on"}]}
+        self.assertEqual(self.check(doc, {"--conversation-cache-untiered"}), [])
+
     def pack(self, arch):
         path = self.here / f"{arch}.basalt"
         writer = ModelWriter(str(path))

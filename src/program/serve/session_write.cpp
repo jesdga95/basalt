@@ -77,7 +77,7 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
 bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit,
                                     std::optional<size_t>* tier_charge) {
     if (tier_charge) tier_charge->reset();
-    if (!conversations->enabled()) return true;
+    if (!conversations->enabled()) return o.conversation_cache_untiered;
     // Charge the checkpoints before moving them out of a still-live conversation. The solo prefix merge can
     // retain at most all its checkpoints; reserve their metadata so capture cannot exceed this bound on append.
     if (merge_solo) {
@@ -243,6 +243,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
     const bool ram_on = conversations->enabled();
+    if (!ram_on && !disk.enabled() && !o.conversation_cache_untiered) return true;   // no untiered RAM park
     const bool handoff = bs.size() == 1 && !disk.enabled() && live_imgs.empty() && req_imgs.empty() &&
                          can_handoff_checkpoints(checks, kept);
     if (!ram_on && !disk.enabled()) return park_untiered(handoff);
@@ -418,7 +419,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
 // outside the RAM tier's budget, one at a time, while RAM stays above its floor. The turn after a request on another
 // prefix then resumes from it instead of reading it again.
 bool SessionRuntime::park_untiered(bool handoff) {
-    if (bs.size() != 1) return true;
+    if (!o.conversation_cache_untiered || bs.size() != 1) return true;
     const auto t0 = Clock::now();
     size_t full_segments = 0;
     const size_t cells = session().park_cells_bytes((int64_t) live.size(), full_segments);

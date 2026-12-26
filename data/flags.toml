@@ -180,6 +180,9 @@ conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM bud
 conversation-cache-page-lock.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "on", error = "--conversation-cache-page-lock: on or off"}
 conversation-cache-page-lock.help = "--serve: page-lock parked conversations while they stay\nparked (default {default}). Off keeps the RAM cache pageable"
 conversation-cache-page-lock.doc = {type = "`\"on\"` or `\"off\"`", default = "on", text = "Page-lock the parked conversation RAM tier. With `\"off\"` the tier still works and the OS can swap its pages out."}
+conversation-cache-untiered.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "on", error = "--conversation-cache-untiered: on or off"}
+conversation-cache-untiered.help = "--serve: keep parks that no tier takes in untiered RAM: one displaced\nconversation of a one-slot server and idle-slot parks when conversation-cache-mib\nis 0 (default {default}). Off parks in no untiered RAM"
+conversation-cache-untiered.doc = {type = "`\"on\"` or `\"off\"`", default = "on", text = "Park conversations no tier takes in untiered RAM: the one displaced conversation of a one-slot server, and idle-slot parks when `conversation-cache-mib` is 0, and prepare their host buffers in the background. With `\"off\"` neither the untiered RAM parking nor its background park-KV prefaulting runs; the configured RAM and disk tiers are unchanged."}
 conversation-cache-prefault-mib.flag = {value = "N", type = "count", limit = "mib", default = 0}
 conversation-cache-prefault-mib.help = "--serve: background RAM buffer budget for parking (default {default})"
 conversation-cache-prefault-mib.doc = {type = "MiB", default = "0 (off)", text = "Optional background preparation of host buffers for Qwen4 and Mistral 5 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled."}
