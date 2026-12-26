@@ -275,10 +275,13 @@ struct HostMemory {
 /// `<root>/memory/<path>` (memory.limit_in_bytes - memory.usage_in_bytes, clean inactive file cache counted as free),
 /// v2 reads `<root>/<path>` (memory.max, memory.current, memory.stat).  A group not visible here is read at the mount's
 /// root (a container's own namespace); groups without a readable limit add none; no cgroup file or line is MemAvailable
-/// alone.  A ZFS cache's evictable part counts as available: `arcstats`, or the system's own file when `meminfo` is the
-/// system's too.  False when MemAvailable is missing or a visible v2 limit or its memory.stat is malformed.
+/// alone.  A ZFS cache's evictable part counts as available when `meminfo` is the system's own.  False when MemAvailable
+/// is missing or a visible v2 limit or its memory.stat is malformed.
 bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const std::string& self_cgroup = "",
-                           const std::string& cgroup_root = "", const std::string& arcstats = "");
+                           const std::string& cgroup_root = "");
+/// The same with the ZFS cache's counters from `arcstats`; "" reads none beside a given `meminfo`.
+bool host_available_memory(HostMemory& m, const std::string& meminfo, const std::string& self_cgroup,
+                           const std::string& cgroup_root, const std::string& arcstats);
 
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.

@@ -331,6 +331,10 @@ HostMemory sample_memory(LoadMemorySample* sample = nullptr) {
 }  // namespace
 
 bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
+                           const std::string& cgroup_root_arg) {
+    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg, "");
+}
+bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
                            const std::string& cgroup_root_arg, const std::string& arcstats_arg) {
     return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg, arcstats_arg);
 }
