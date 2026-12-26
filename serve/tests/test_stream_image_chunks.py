@@ -4,17 +4,22 @@ encoder's token count, and hands the engine the embeddings file - so prompt_toke
 the session's prefix continues exactly. The refusals are the request's own (400 before the answer starts,
 an error event after), as the route's other bad chunks are."""
 import base64
+import hashlib
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from serve.engine import image_source
+from serve.engine.errors import EngineError
 from serve.engine.image_source import load_image
+from serve.engine.media_file import Media, MediaFile, ReadMedia
 from serve.engine.mock import MockEngine
 from serve.prompt import PromptText
+from serve.protocol import InputStream, StreamingInput
 from serve.tests import test_completions_stream as base
 from serve.util.text import IM_END
 
@@ -49,13 +54,79 @@ class FakeVision:
         return Path(name), [self.rows] * len(datas)
 
 
+class MediaFileVision(FakeVision):
+    """A real MediaFile encoder stand-in, including the rows-supply path used after a media miss."""
+
+    def __init__(self, rows=3):
+        super().__init__(rows)
+        self.tempdir = tempfile.TemporaryDirectory(prefix="basalt-stream-media-")
+        self.dir = Path(self.tempdir.name)
+        self.lock = threading.Lock()
+        self.raw_keys = {}
+        self.seen = ReadMedia()
+        self.blobs = {}
+
+    def _ensure_workdir(self):
+        return self.dir
+
+    def encode(self, datas):
+        self.encodes.append(list(datas))
+        jobs = [("image", data, None) for data in datas]
+        media = []
+        for data in datas:
+            key = hashlib.sha256(data).hexdigest()[:32]
+            known = self.seen.get(key)
+            if known is None:
+                blob = b"\x00" * (8 * self.rows)
+                self.blobs[key] = blob
+                name = key
+            else:
+                blob, name = None, known.name       # an already-read image can be named by its head
+            media.append(Media(key, name, self.rows, blob))
+        result = MediaFile(self, jobs, media)
+        self.paths.append(Path(result.path))
+        return result, [self.rows] * len(datas)
+
+    def _gather(self, jobs, pins, need):
+        # supply() asks for the missing places; cached verified bytes stand in for another encoder call.
+        media = []
+        for i, (_, data, _) in enumerate(jobs):
+            key = hashlib.sha256(data).hexdigest()[:32]
+            media.append(Media(key, key, self.rows, self.blobs[key] if i in need else None))
+        return media
+
+    def _unpin(self, pins):
+        pass
+
+
+class RetryMediaEngine(MockEngine):
+    """Refuse the second image's first media row once, then let the session's MediaFile supply it."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.missed = False
+        self.supplied_bytes = None
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stamps=None):
+        if embeddings is not None and len(getattr(embeddings, "jobs", ())) > 1 and not self.missed:
+            self.missed = True
+            error = "media rows needed 0"
+            if not embeddings.supply(error):
+                raise EngineError(error)
+            self.supplied_bytes = Path(embeddings).read_bytes()
+        yield from super().generate(ids, max_new, sampling, cancel, embeddings=embeddings, session=session,
+                                    stamps=stamps)
+        if embeddings is not None and hasattr(embeddings, "read"):
+            embeddings.read()                       # the next chunk may name this image instead of resending rows
+
+
 class StreamImageChunks(base.StreamSession):
     def setUp(self):
         super().setUp()
         self.vision = FakeVision(rows=3)
         self.svc.vision = self.vision
         self.wrap = self.tok.encode("<|vision_start|><|image_pad|><|vision_end|>", parse_special=True)
-        self.seen = []                              # (prompt ids, embeddings path, file existed) per request
+        self.seen = []                              # (prompt ids, media, live, bytes) per engine request
         self._track(self.engine)
 
     def _track(self, engine):
@@ -67,7 +138,8 @@ class StreamImageChunks(base.StreamSession):
 
         def gen(ids, max_new, sampling, cancel, embeddings=None, **kw):
             prompt = ids.ids() if isinstance(ids, PromptText) else list(ids)
-            self.seen.append((prompt, embeddings, bool(embeddings) and Path(embeddings).exists()))
+            media_bytes = Path(embeddings).read_bytes() if embeddings and Path(embeddings).exists() else None
+            self.seen.append((prompt, embeddings, bool(embeddings) and Path(embeddings).exists(), media_bytes))
             return orig(ids, max_new, sampling, cancel, embeddings=embeddings, **kw)
 
         engine.generate = gen
@@ -89,12 +161,15 @@ class StreamImageChunks(base.StreamSession):
         self.assertEqual(self.seen[0][0], [65])
         self.assertEqual(self.seen[1][0], first + expanded)
         self.assertEqual(self.seen[2][0], first + expanded + list(self.tok.encode("two")) + [68])
-        # the embeddings file reached the engine for the image chunk alone, and was removed after
+        # The complete media file reaches the image chunk and is reused by the plain continuation.
+        # It remains alive between chunks and is removed when the session ends.
         self.assertIsNone(self.seen[0][1])
         self.assertIsNotNone(self.seen[1][1])
         self.assertTrue(self.seen[1][2])
-        self.assertFalse(Path(self.seen[1][1]).exists())
-        self.assertIsNone(self.seen[2][1])
+        self.assertEqual(self.seen[2][1], self.seen[1][1])
+        self.assertTrue(self.seen[2][2])
+        self.assertEqual(self.seen[2][3], self.seen[1][3])
+        self.assertFalse(any(p.exists() for p in self.vision.paths))
         self.assertEqual(self.vision.reads, [[DATA]])
         self.assertEqual(self.vision.encodes, [[b"RIFFfake-webp-pixels"]])
         # accounting: each chunk's done and the session's done count the expanded ids
@@ -117,7 +192,7 @@ class StreamImageChunks(base.StreamSession):
     def test_two_image_chunks_live_in_one_session(self):
         uri2 = "data:image/png;base64," + base64.b64encode(b"png-pixels").decode()
         body = ndjson(REQUEST, self.image_chunk([65, *self.wrap, 66]),
-                      self.image_chunk([67, *self.wrap, 68], uri2))
+                      self.image_chunk([67, *self.wrap, 68], uri2), {"prompt_tokens": [69]})
         status, _, rest = self.post(body)
         self.assertEqual(status, 200)
         evs, _, done = self.events(rest)
@@ -126,8 +201,16 @@ class StreamImageChunks(base.StreamSession):
         first = [65, *run, 66] + list(self.tok.encode("one"))
         self.assertEqual(self.seen[0][0], [65, *run, 66])
         self.assertEqual(self.seen[1][0], first + [67, *run, 68])
-        self.assertTrue(self.seen[0][2] and self.seen[1][2])       # each image chunk handed its own file
-        self.assertEqual(len(self.vision.encodes), 2)
+        self.assertTrue(self.seen[0][2] and self.seen[1][2])       # both requests had a live media file
+        self.assertNotEqual(self.seen[0][1], self.seen[1][1])      # the second file contains both images
+        self.assertEqual(self.vision.encodes,
+                         [[b"RIFFfake-webp-pixels"], [b"RIFFfake-webp-pixels", b"png-pixels"]])
+        self.assertEqual(len(self.seen[1][3]), 2 * 3 * 8)
+        self.assertEqual(self.seen[2][1], self.seen[1][1])         # plain continuation reuses both images
+        self.assertTrue(self.seen[2][2])
+        self.assertEqual(self.seen[2][3], self.seen[1][3])
+        self.assertEqual(len(self.vision.encodes), 2)              # no re-encode for the plain chunk
+        self.assertFalse(any(p.exists() for p in self.vision.paths))
         session = [e["done"] for e in evs if "done" in e and "chunk" not in e][0]
         self.assertEqual(session["prompt_tokens"], len(self.seen[-1][0]))
 
@@ -191,6 +274,8 @@ class StreamImageChunks(base.StreamSession):
                 self.assertEqual(status, 400)
                 self.assertIn("do not match", json.loads(rest)["error"]["message"])
         self.assertEqual(self.engine.requests, [])
+        self.assertEqual(self.vision.reads, [])                    # wrapper refusal precedes image I/O
+        self.assertEqual(self.vision.encodes, [])
 
     def test_vision_off_is_a_clear_error(self):
         self.svc.vision = None
@@ -222,6 +307,57 @@ class StreamImageChunks(base.StreamSession):
         # the embeddings file the encode left behind was removed with the refusal
         self.assertTrue(self.vision.paths)
         self.assertFalse(any(p.exists() for p in self.vision.paths))
+
+    def test_direct_stream_validates_multi_modal_data(self):
+        for mm in ("data:image/png;base64,AAAA", {"image": 123}, {"image": DATA, "extra": 1}, {}):
+            with self.subTest(mm=mm):
+                stream = InputStream()
+                stream.push(StreamingInput([65, *self.wrap], multi_modal_data=mm))
+                stream.close()
+                with self.assertRaises(ValueError):
+                    list(self.svc.run_stream(stream, 8, None, threading.Event()))
+                self.assertIsNone(self.svc.embeddings.path)
+        self.assertEqual(self.engine.requests, [])
+        self.assertEqual(self.vision.reads, [])
+        self.assertEqual(self.vision.encodes, [])
+
+    def test_a_missing_prior_image_is_supplied_and_kept_for_the_next_chunk(self):
+        self.vision = MediaFileVision(rows=3)
+        self.svc.vision = self.vision
+        self.addCleanup(self.vision.tempdir.cleanup)
+        engine = RetryMediaEngine(self.tok, "aaaaaaaaaa", max_context=4096)
+        self._track(engine)
+        uri2 = "data:image/png;base64," + base64.b64encode(b"png-pixels").decode()
+        stream = InputStream()
+        stream.push(StreamingInput([65, *self.wrap], multi_modal_data={"image": DATA}))
+        stream.push(StreamingInput([67, *self.wrap, 68], multi_modal_data={"image": uri2}))
+        stream.push(StreamingInput([69]))
+        stream.close()
+
+        list(self.svc.run_stream(stream, 8, None, threading.Event()))
+
+        self.assertTrue(engine.missed)                         # the second request asked for old rows
+        self.assertIsNotNone(engine.supplied_bytes)
+        self.assertEqual(len(self.seen), 3)
+        self.assertEqual(self.seen[2][1], self.seen[1][1])     # the same complete media object continues
+        self.assertEqual(self.seen[2][3], engine.supplied_bytes)
+        self.assertFalse(any(p.exists() for p in self.vision.paths))
+        self.assertIsNone(self.svc.embeddings.path)
+
+    def test_direct_stream_cleans_media_when_override_fails(self):
+        stream = InputStream()
+        stream.push(StreamingInput([65, *self.wrap], {"temperature": 0.2}, {"image": DATA}))
+        stream.close()
+
+        def bad_override(_):
+            raise ValueError("bad override")
+
+        with self.assertRaisesRegex(ValueError, "bad override"):
+            list(self.svc.run_stream(stream, 8, None, threading.Event(), check_override=bad_override))
+        self.assertTrue(self.vision.paths)
+        self.assertFalse(any(p.exists() for p in self.vision.paths))
+        self.assertIsNone(self.svc.embeddings.path)
+        self.assertEqual(self.engine.requests, [])
 
 
 if __name__ == "__main__":

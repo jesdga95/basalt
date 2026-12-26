@@ -15,10 +15,13 @@ like any request; the session's place is held by its KV, not by the FIFO.
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 from typing import Iterator
 
+from serve.engine.media_file import _unlink_quietly
 from serve.prompt import CTX_SLACK, PromptText
-from serve.protocol import InputStream, StreamingInput, StreamCancelled, StreamTimeout
+from serve.protocol import (InputStream, StreamingInput, StreamCancelled, StreamTimeout,
+                            validate_multi_modal_data)
 from serve.service_core import QUEUE_BEAT_S, _refuse_images
 from serve.util.text import stop_strings
 
@@ -40,121 +43,179 @@ class ServiceStream:
         stream carried no chunks or mixed the two. If the producer raises StreamTimeout,
         propagate it instead of sending keep-alives for a failed input stream. A token-id chunk may
         carry `multi_modal_data` ({"image": "data:..."}): the session encodes the image and expands
-        the caller's one vision pad to the encoder's token count, so prompt_tokens includes the image."""
+        the caller's one vision pad to the encoder's token count, so prompt_tokens includes the image.
+        The complete media file is retained between chunks and reused by plain continuations."""
         mode = None                       # "text" or "ids": the session's chunks are one or the other
         context = ""                      # everything fed so far and everything the model wrote (text mode)
         ids_so_far: list[int] = []        # ... and the session's tokens so far (ids mode)
+        image_sources: list[str] = []     # every image in prompt order, for rebuilding a full media file
+        session_media = None              # the complete MediaFile/MediaManifest for ids_so_far's images
+        retired_media = []                # replaced files, also cleaned if unlinking one failed earlier
         index, total, reused = 0, 0, 0
         finish = "stop"
         prompt_tokens = 0
         stopped = None                    # why the session ended, once it does
-        for kind, x in self._session_chunks(stream, cancel):
-            if kind == "ping":
-                yield "ping", None
-                continue
-            if kind == "end":
-                stopped = x
-                break
-            chunk = x
-            prompt = chunk.prompt
-            if isinstance(prompt, PromptText):
-                prompt = prompt.text
-            if mode is None:
-                if not isinstance(prompt, (str, list)):
-                    raise ValueError("a streaming input's prompt is text or a list of token ids")
-                mode = "ids" if isinstance(prompt, list) else "text"
-            elif (mode == "ids") != isinstance(prompt, list):
-                raise ValueError("a streaming session's chunks are text or token ids, not both")
-            if chunk.multi_modal_data is not None and mode != "ids":
-                raise ValueError("an image rides a token-id chunk; a text session takes images on the chat route")
-            if mode == "ids":
-                # a string stop cuts the visible text at a character boundary that need not fall on a token
-                # boundary; the ids that continue the session cannot represent that prefix exactly, so an ids
-                # session does not take string stops. the terminal stop ids still end each chunk.
-                if stop_strings(sampling) or stop_strings(chunk.sampling):
-                    raise ValueError("a token-id session does not take string stops: a stop can cut a token, "
-                                     "and the session continues with token ids")
-            cap = max_new
-            own = chunk.sampling
-            if own is not None:
-                if own.get("max_new") is not None:
-                    cap = int(own["max_new"])
-                    own = {k: v for k, v in own.items() if k != "max_new"}
-            if mode == "ids":
-                try:
+        try:
+            for kind, x in self._session_chunks(stream, cancel):
+                if kind == "ping":
+                    yield "ping", None
+                    continue
+                if kind == "end":
+                    stopped = x
+                    break
+                chunk = x
+                prompt = chunk.prompt
+                if isinstance(prompt, PromptText):
+                    prompt = prompt.text
+                if mode is None:
+                    if not isinstance(prompt, (str, list)):
+                        raise ValueError("a streaming input's prompt is text or a list of token ids")
+                    mode = "ids" if isinstance(prompt, list) else "text"
+                elif (mode == "ids") != isinstance(prompt, list):
+                    raise ValueError("a streaming session's chunks are text or token ids, not both")
+                if chunk.multi_modal_data is not None and mode != "ids":
+                    raise ValueError("an image rides a token-id chunk; a text session takes images on the chat route")
+                if mode == "ids":
+                    # a string stop cuts the visible text at a character boundary that need not fall on a token
+                    # boundary; the ids that continue the session cannot represent that prefix exactly, so an ids
+                    # session does not take string stops. the terminal stop ids still end each chunk.
+                    if stop_strings(sampling) or stop_strings(chunk.sampling):
+                        raise ValueError("a token-id session does not take string stops: a stop can cut a token, "
+                                         "and the session continues with token ids")
+                cap = max_new
+                own = chunk.sampling
+                if own is not None:
+                    if own.get("max_new") is not None:
+                        cap = int(own["max_new"])
+                        own = {k: v for k, v in own.items() if k != "max_new"}
+                if mode == "ids":
                     if chunk.multi_modal_data is not None:
-                        prompt = self._image_chunk_ids(prompt, chunk.multi_modal_data)
+                        old_media = session_media
+                        prompt = self._image_chunk_ids(prompt, chunk.multi_modal_data, image_sources)
+                        new_media = self.embeddings.path
+                        # Commit only after encoding and wrapper validation have succeeded. The new file
+                        # contains every prior image as well as this one, in prompt order.
+                        image_sources.append(chunk.multi_modal_data["image"])
+                        session_media = new_media
+                        if old_media is not None and old_media is not new_media:
+                            retired_media.append(old_media)
+                            if Path(old_media) != Path(new_media):
+                                _unlink_quietly(Path(old_media))
+                    elif image_sources:
+                        if session_media is None:
+                            # Do not silently send an image-bearing prompt without media. This is only a
+                            # recovery path for an encoder that returned no file; normal chunks retain it.
+                            self._encode_image_sources(image_sources)
+                            session_media = self.embeddings.path
+                        self.embeddings.path = session_media
+                    else:
+                        self.embeddings.path = None
                     ids_so_far = list(prompt) if not index else [*ids_so_far, *prompt]
                     prompt_obj, _, cap = self._fit(ids_so_far, {}, cap)
-                except BaseException:
-                    self.drop_embeddings()        # an encoded image whose chunk never ran
-                    raise
-            else:
-                context = prompt if not index else context + prompt
-                # Only the engine knows the length of the accumulated text after tokenization.
-                unset = cap <= 0
-                if unset:
-                    ctx = self.engine.max_context
-                    if ctx <= 0:
-                        ctx = getattr(self.engine, "known_ctx", 0)
-                    cap = max(1, ctx - CTX_SLACK) if ctx > 0 else 4096
-                prompt_obj = PromptText(self.tok, context, (), clip=unset or self.fit_max_tokens)
-            chunk_sampling = {**(sampling or {}), **own} if own else sampling
-            if own and check_override is not None:
-                check_override(chunk_sampling)
-            reply: list[str] = []
-            gen_ids: list[int] = []
-            chunk_done = None
-            for rkind, rx in self.run_raw(prompt_obj, cap, chunk_sampling, cancel, session=session, live=live,
-                                          pin_session=pin_session, generated=gen_ids):
-                if rkind == "done":
-                    chunk_done = rx
-                    yield "chunk", (index, rx)
                 else:
-                    if rkind == "piece":
-                        reply.append(rx)
-                    yield rkind, rx
-            self.drop_embeddings()                # run_raw removed the chunk's embeddings file; the next chunk
-                                                  # must not hand the engine a stale path
-            if mode == "text":
-                context += "".join(reply)      # the session's context holds what the model wrote, as in
-                                               # vLLM's resumable request: the next chunk reads after it
-            else:
-                ids_so_far += gen_ids          # ... and in ids mode the reply's own token ids; retokenizing the
-                                               # decoded pieces could shift the sequence, so the ids are carried
-            index += 1
-            total += (chunk_done or {}).get("completion_tokens", 0) or 0
-            reused += (chunk_done or {}).get("reused", 0) or 0
-            prompt_tokens = (chunk_done or {}).get("prompt_tokens", prompt_tokens)
-            finish = (chunk_done or {}).get("finish", "stop")
-            if finish in ENDED:
-                stopped = finish
-                break
-        if index == 0:
+                    context = prompt if not index else context + prompt
+                    # Only the engine knows the length of the accumulated text after tokenization.
+                    unset = cap <= 0
+                    if unset:
+                        ctx = self.engine.max_context
+                        if ctx <= 0:
+                            ctx = getattr(self.engine, "known_ctx", 0)
+                        cap = max(1, ctx - CTX_SLACK) if ctx > 0 else 4096
+                    prompt_obj = PromptText(self.tok, context, (), clip=unset or self.fit_max_tokens)
+                chunk_sampling = {**(sampling or {}), **own} if own else sampling
+                if own and check_override is not None:
+                    check_override(chunk_sampling)
+                reply: list[str] = []
+                gen_ids: list[int] = []
+                chunk_done = None
+                keep_embeddings = session_media is not None
+                if keep_embeddings:
+                    self.embeddings.path = session_media
+                raw_kwargs = {"session": session, "live": live, "pin_session": pin_session, "generated": gen_ids}
+                if keep_embeddings:
+                    raw_kwargs["keep_embeddings"] = True
+                try:
+                    for rkind, rx in self.run_raw(prompt_obj, cap, chunk_sampling, cancel, **raw_kwargs):
+                        if rkind == "done":
+                            chunk_done = rx
+                            yield "chunk", (index, rx)
+                        else:
+                            if rkind == "piece":
+                                reply.append(rx)
+                            yield rkind, rx
+                finally:
+                    if not keep_embeddings:
+                        self.drop_embeddings()
+                    # With session media, run_raw deliberately leaves the file alive and its path attached.
+                if mode == "text":
+                    context += "".join(reply)      # the session's context holds what the model wrote, as in
+                                                   # vLLM's resumable request: the next chunk reads after it
+                else:
+                    ids_so_far += gen_ids          # ... and in ids mode the reply's own token ids; retokenizing the
+                                                   # decoded pieces could shift the sequence, so the ids are carried
+                index += 1
+                total += (chunk_done or {}).get("completion_tokens", 0) or 0
+                reused += (chunk_done or {}).get("reused", 0) or 0
+                prompt_tokens = (chunk_done or {}).get("prompt_tokens", prompt_tokens)
+                finish = (chunk_done or {}).get("finish", "stop")
+                if finish in ENDED:
+                    stopped = finish
+                    break
+            if index == 0:
+                if stopped == "cancel":
+                    yield "done", {"finish": "cancel", "completion_tokens": 0, "prompt_tokens": 0,
+                                   "chunks": 0, "reused": 0}
+                    return
+                raise ValueError("the input stream carried no chunks")
             if stopped == "cancel":
-                yield "done", {"finish": "cancel", "completion_tokens": 0, "prompt_tokens": 0,
-                               "chunks": 0, "reused": 0}
-                return
-            raise ValueError("the input stream carried no chunks")
-        if stopped == "cancel":
-            finish = "cancel"
-        yield "done", {"finish": finish, "completion_tokens": total, "prompt_tokens": prompt_tokens,
-                       "chunks": index, "reused": reused}
+                finish = "cancel"
+            yield "done", {"finish": finish, "completion_tokens": total, "prompt_tokens": prompt_tokens,
+                           "chunks": index, "reused": reused}
+        finally:
+            # The session owns the complete media file, including when the consumer closes the generator
+            # early or a later chunk fails. run_raw only removes per-request files when keep_embeddings=False.
+            current = getattr(self.embeddings, "path", None)
+            self.embeddings.path = None
+            for media in (current, session_media, *retired_media):
+                if media is not None:
+                    _unlink_quietly(Path(media))
 
-    def _image_chunk_ids(self, prompt: list[int], mm: dict) -> list[int]:
-        """The chunk's ids with its image's pad expanded to the encoder's token count. The caller places the
-        model's vision wrapper with one pad where the image belongs (vLLM's TokensPrompt: the prompt carries
-        the placeholder, the processor expands it); the image is a data URI, read and encoded through the chat
-        path's machinery - the byte budget, the FIFO, the hash cache - and its embeddings file left in
-        self.embeddings.path for run_raw to hand the engine. A wrapper that does not match the one image is
-        refused, as on the chat path."""
+    def _encode_image_sources(self, sources: list[str]) -> list:
+        """Encode all of a session's images in prompt order and leave their complete media file attached."""
+        results, _ = self._encode_media([{"type": "image", "source": source} for source in sources],
+                                        sources, [], None)
+        if len(results) != len(sources):
+            _refuse_images("the prompt and its images do not match")
+        if self.embeddings.path is None:
+            _refuse_images("the vision encoder returned no embeddings")
+        return results
+
+    def _validate_image_wrapper(self, prompt: list[int]) -> None:
+        """Check the caller's one image placeholder before doing any image I/O or encoder work."""
+        pad = self.tok.encode(self.dialect.image_pad, parse_special=True)[0]
+        start = self.tok.encode(self.dialect.image_start, parse_special=True)[0] if self.dialect.image_start else None
+        count = sum(1 for j, token in enumerate(prompt)
+                    if token == pad and (start is None or (j > 0 and prompt[j - 1] == start)))
+        if count != 1:
+            _refuse_images("the prompt and its images do not match")
+
+    def _image_chunk_ids(self, prompt: list[int], mm: dict, prior_sources=()) -> list[int]:
+        """Validate and expand one caller-supplied image wrapper.
+
+        The complete session media file is rebuilt through the existing chat-path encoder/cache when a new
+        image arrives. Only the new chunk's pad is expanded; earlier pads in ``ids_so_far`` are already
+        expanded and must not be expanded again.
+        """
+        try:
+            validate_multi_modal_data(mm)
+        except ValueError as exc:
+            _refuse_images(str(exc))
         source = mm["image"]
-        if not isinstance(source, str) or not source.startswith("data:"):
-            _refuse_images("multi_modal_data: this route reads data: URIs only")
         if self.vision is None:
             _refuse_images("this server was started without image input (--vision), so it cannot read images")
-        results, _ = self._encode_media([{"type": "image", "source": source}], [source], [], None)
-        return self._expand_images(list(prompt), list(results))
+        self._validate_image_wrapper(prompt)
+        results = self._encode_image_sources([*prior_sources, source])
+        return self._expand_images(list(prompt), [results[-1]])
 
     def _session_chunks(self, stream: InputStream, cancel: threading.Event) -> Iterator[tuple[str, object]]:
         """The session's chunks as ("chunk", StreamingInput), with ("ping", None) keep-alives while the
