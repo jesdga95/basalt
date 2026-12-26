@@ -155,10 +155,10 @@ __global__ void native_kq_rows_kernel(const typename F::Block* __restrict__ w, c
     } else {
         for (int i = warp * WARP + lane; i < S * NC * WARP; i += NW * WARP) {
             const int L = i % WARP, j = (i / WARP) % NC, s = i / (WARP * NC), k = 2 * s + L / 16;
-            if (k >= NB) continue;
             int4 u;
             float2 d;
-            words(j, k, L % 16, u, d);
+            // Both half-warps read the tile before the odd tail is masked out.
+            words(j, min(k, NB - 1), L % 16, u, d);
             su[s][j][L] = u;
             if (L % 4 == 0) sd[s][j][L / 4] = d;
         }
@@ -251,7 +251,8 @@ bool launch_kq_rows(const void* weights, const void* x_q8_1, float* y, int n_in,
                 launch_pdl(native_kq_rows_kernel<F, NCOLS, 5, 3, NW, true, 2>, dim3(unsigned((n_out + kRows * NW - 1) / (kRows * NW))),
                            dim3(WARP, NW), 0, s, w, x, y, n_out, kRows);
             } else {
-                constexpr int kFold = NCOLS >= 7 ? 3 : 4;   // rows folded together: with 8 columns a fourth row's sums leave the registers
+                // Fold fewer rows at wide windows to keep the partial sums in registers.
+                constexpr int kFold = NCOLS == 8 ? 2 : NCOLS == 7 ? 3 : 4;
                 const dim3 g = grid(4, 4, rows);
                 launch_pdl(native_kq_rows_kernel<F, NCOLS, 5, 3, 4, false, kFold>, g, dim3(WARP, 4), 0, s, w, x, y, n_out, rows);
             }
@@ -264,7 +265,7 @@ bool launch_kq_rows(const void* weights, const void* x_q8_1, float* y, int n_in,
             }
             return false;
         case 24:   // 12 steps of 6 columns fill the block's shared memory: more columns take the exact layout
-            if constexpr (std::is_same_v<F, Q5KTraits> && NCOLS >= 4 && NCOLS <= 6) {
+            if constexpr (std::is_same_v<F, Q5KTraits> && NCOLS >= 5 && NCOLS <= 6) {
                 const dim3 g = grid(4, 4, rows);
                 launch_pdl(native_kq_rows_kernel<F, NCOLS, 24, 6, 4, false, 1>, g, dim3(WARP, 4), 0, s, w, x, y, n_out, rows);
                 return true;
