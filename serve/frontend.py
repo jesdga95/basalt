@@ -25,8 +25,8 @@ from serve.output_parser import CodeTracker, JsonPrefix, OutputParser, ends_in_a
 from serve.tool_calls import (CALL_END, CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START,  # noqa: F401
                               THINK_END, THINK_QUOTE_WINDOW, Event, ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS,
                               _QUOTED_OPEN, _closes_again, _decode_param, _deref, _full_close_end, _hold_prefixes,
-                              _is_string_choice_union, _param_end_info, _string_object_union, _tail, _text_kinds, _tool_properties,
-                              _union_variants, call_end, forced_call, hold_back, param_end, parse_tool_call,
+                              _is_string_choice_union, _param_end_info, _starts_json_object, _string_object_union, _tail, _text_kinds,
+                              _tool_properties, _union_variants, call_end, forced_call, hold_back, param_end, parse_tool_call,
                               tool_choice_of)
 
 
@@ -110,7 +110,8 @@ def _text_of(content) -> str:
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
 VIDEO_PARTS = ("video_url", "input_video", "video")
-VIDEO_OPTIONS = ("fps", "max_frames")         # a video part's own sampling, as vLLM takes them
+VIDEO_SAMPLING = ("fps", "max_frames")
+VIDEO_OPTIONS = (*VIDEO_SAMPLING, "timestamp_offset")
 
 # client spellings of a thinking level -> minimal, low, medium, high, max or none; a dialect says what its template takes
 # for each (minimal is thinking off for a template with no such level: Service.thinking_kwargs)
@@ -211,7 +212,7 @@ def _video_source(part: dict) -> str:
 
 
 def _video_item(part: dict) -> dict:
-    """The template's video item: its source and the sampling the part asks for (on the part or in video_url)."""
+    """The template's video item: its source, sampling and time offset (on the part or in the URL object)."""
     item = {"type": "video", "source": _video_source(part)}
     holders = [part] + [part[k] for k in ("video_url", "input_video") if isinstance(part.get(k), dict)]
     for key in VIDEO_OPTIONS:

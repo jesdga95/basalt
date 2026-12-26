@@ -124,9 +124,9 @@ public:
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer: experts by layer block; split: the layer split; peer_ada: ops.cu builds for sm_89
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { Hy4Model::plan_memory(ask, out); }
 
-    // --kv (the sparse layers' latent rows, fp16 by default, fp8 or f32), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
+    // --kv (the sparse layers' latent rows, fp16 by default), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
 
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"f32"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8", true}, {"nvfp4", true}, {"f32"}}; }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt hy4flash")) return code;

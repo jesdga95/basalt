@@ -5,7 +5,9 @@
 #include "../serve/session_engine.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/shipped_profiles.hpp"
@@ -13,6 +15,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/model/gpu_check.hpp"
+#include "basalt/model/session_check.hpp"
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/core/on_device.hpp"
@@ -315,6 +318,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         dr.tokens = window.data();
         dr.n_tokens = T;
         dr.pos = pos;
+        dr.output_remaining = max_new - made;
         dr.sampling = &window_sp;
         window_sp.counter = (uint64_t) made;   // row 0 draws token number `made`, so a seed gives one text at any window
         (T > 1 ? dr.row_tokens : dr.next_token) = rows.data();
@@ -410,11 +414,19 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
+    if (o.serve && !o.expert_profile_save.empty()) {
+        if (!basalt::core::check_profile_save_path(o.expert_profile_save, o.model, err)) return false;
+        lreq.expert_profile_save = o.expert_profile_save;
+        lreq.expert_profile_save_min = o.expert_profile_save_min;
+        uint64_t bytes = 0;
+        if (lreq.expert_profile.empty() && basalt::platform::file_size(o.expert_profile_save, bytes) && bytes > 0)
+            lreq.expert_profile = o.expert_profile_save;
+    }
     const std::string key = profile_key(model_file.meta());
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
         std::vector<std::string> need;
         for (const std::string& name : adapter.shipped_profiles(key)) {
-            if (!(name == key + ".prof" && !o.expert_profile.empty())) need.push_back(name);
+            if (!(name == key + ".prof" && !lreq.expert_profile.empty())) need.push_back(name);
         }
         const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", need);
         if (!miss.empty()) {
@@ -436,6 +448,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.peer_reserve_given = o.peer_reserve_given;
     lreq.peer_reserves_mib = o.peer_reserves_mib;
     lreq.prompt_skip = !o.no_prompt_skip;
+    lreq.prompt_cache_every = o.prompt_cache_every;
     lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
     lreq.vram_reserve_given = o.vram_reserve_given;
     lreq.spec = o.spec;
@@ -444,7 +457,12 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
+    lreq.reproducible = o.reproducible;
+    lreq.kv_host_vmm = o.kv_host_vmm;
+    lreq.kv_host_vmm_auto = o.kv_host_vmm_auto;
+    lreq.mmap_experts = o.mmap_experts;
     lreq.kv = o.kv;
+    lreq.adapters = o.adapters;
     lreq.ple_io = o.ple_io;
     lreq.ple_row_cache = o.engram_cache_rows;
     lreq.rope = o.rope;
@@ -467,6 +485,7 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
     ask.kv = o.kv.empty() ? basalt::model::kv_default(adapter.kv_formats()) : o.kv;
     ask.context = o.max_context;
     ask.host_available = basalt::platform::available_memory();
+    ask.host_pinnable = basalt::platform::known_pinnable_memory();
     for (const basalt::model::GpuCards::Card& c : o.gpus.cards) {
         basalt::model::CardRoom r;
         r.device = c.device;
@@ -543,6 +562,13 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             if (!r.ok()) return fatal_start_error(r.message);
             std::printf("%s", bc.summary().c_str());
             if (bc.failed()) return 1;
+            basalt::model::SessionCopyCheck copy;
+            const basalt::model::Result cr = basalt::model::check_session_copy(
+                ss.data(), (int) ss.size(), prompt, (int) std::max<int64_t>(o.max_new, 4), started.model->desc().n_vocab,
+                {basalt::core::running_copy_out, basalt::core::running_copy_in}, copy);
+            std::printf("%s", copy.report.c_str());
+            if (!cr.ok()) return fatal_start_error(cr.message);
+            std::printf("%s", copy.summary().c_str());
             // a prompt read beside decode windows: neither changes the other's bits (a model whose grid chunks read between the
             // rounds, not beside them, has no such step)
             if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;

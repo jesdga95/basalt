@@ -82,6 +82,11 @@ promotions from peers) and evictions back to RAM, not refills of the peer cache.
 shared verify timings and the engine's adaptive totals while the slot was active. These may include
 other slots' work and must not be summed across slots.
 
+When a decoding slot makes room for its KV by moving idle conversations out of VRAM, its timing report
+also gives the count and total wall time of completed parks. The time includes any overlapping work and
+is already part of the requesting slot's elapsed decode time. Parks during prompt admission and refused
+moves are excluded.
+
 Each request pass also prints `basalt serve: to the first token`, ahead of its `prompt` line: the time from the
 engine taking the request to the first token it writes, from the request's own loop or the batch slot it moves to.
 The phases sum to the total: `wait` (a save the previous request left), `match` (prefix matching), `ram` (the RAM
@@ -97,6 +102,15 @@ candidates it examined and the eligible history length. An exact match uses the 
 match can keep different token cuts of the same rendered text. Markers without bytes must match by ID.
 A changed reply, an image boundary or insufficient context can rule out a continuation. The prompt read
 line gives actual reuse, which can still include a shorter shared prefix. The check logs counts only.
+
+For a final turn without tool calls, keep sending the same `tools` list and set `tool_choice` to
+`"none"`. Basalt keeps the tool declarations in the prompt and adds a short instruction at the end
+of the history. The reply parser treats tool markup as text. Omitting the list instead can change
+the start of the prompt and leave very little to reuse.
+
+For chat completions, send the same `messages` and `tools` to `POST /apply-template` twice, once with
+`"tool_choice": "auto"` and once with `"tool_choice": "none"`. Compare the returned `prompt` strings
+to find the first difference. The engine's prompt read line reports how many tokens it reused.
 
 ## Dumps and speculation tests
 
@@ -177,10 +191,10 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 | `--set "FLAG VALUE"` | | Replace or add engine arguments (repeatable). |
 | `--engine PATH`, `--fixtures DIR` | `basalt` beside the bench, `data/bench` | Binary and fixtures. |
 | `-o md` or `json` | md | Output format. |
-| `--power-label W` | read from the GPU | The power limit to print. |
+| `--power-label W` | read from the GPU | The power limit to print. With `--community`, supply the system limit in watts for an [integrated GPU](../arm64.md). Discrete cards require the limit read by NVML. |
 | `--logs DIR`, `--no-windows`, `--print-command` | | Logs, window stats, command printing. |
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
-| `--community`, `--submitter NAME`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
+| `--community`, `--submitter NAME`, `--notes TEXT`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
 
 `basalt-device` (the build folder, or an unpacked release's `bin/`): `--max-context N`, `--list-devices`, `--link-rates`, `--integrated`, `--selftest`.
 
@@ -216,7 +230,7 @@ Pass `--log-colors {auto,on,off}` (CLI or config) or set `BASALT_LOG_COLORS` (`a
 | Variable | What it does |
 | --- | --- |
 | `CUDA_VISIBLE_DEVICES` | Narrows the cards the engine sees; `gpu` numbers count within its list ([GPUs](gpus.md)). |
-| `CUBLAS_WORKSPACE_CONFIG` | When unset, adapters that supply their own cuBLAS workspaces (currently `qwen4exp`) set `:16:8` for the default pool. An explicit value takes precedence; other adapters leave it unchanged. |
+| `CUBLAS_WORKSPACE_CONFIG` | When unset, adapters that supply their own cuBLAS workspaces (currently `qwen4exp` and `mistral5`) set `:16:8` for the default pool. An explicit value takes precedence; other adapters leave it unchanged. |
 | `NO_COLOR` | Set to any nonempty value (such as `1`) to disable [console colors](#console-colors) in the server when using `auto` mode. |
 | `BASALT_LOG_COLORS` | [Console color](#console-colors) mode when `--log-colors` is not passed: `auto` (default, also when unset or empty), `on`, or `off`. Any other nonempty value fails at startup when selected. |
 | `BASALT_I8_RASTER` | The int8 prompt GEMM's raster group in token tiles: `0` tokens fastest, N that many tiles a group. Unset: tokens fastest below 64 MB of L2, 4 tiles above. |

@@ -16,11 +16,12 @@
 // `sampler_greedy_kernel` is the plain argmax, one block per token over the vocabulary (with thread-block clusters and without penalties,
 // `sampler_greedy_cluster_kernel`: the same token from a cluster of 8 CTAs per row).  The sampled chain has these
 // implementations, which pick the same token, bit for bit:
-//   - the SORTED SPLIT (top_k <= 32, the engine's): `sampler_sort_kernel` cuts each row into 4,096-logit blocks over
+//   - the SORTED SPLIT (the engine's): `sampler_sort_kernel` (top_k <= 32) cuts each row into 4,096-logit blocks over
 //     the whole GPU, each finds its first k with bitonic networks, and the row's last block merges the lists and runs
-//     the tail (`sampled_tail_pair`), all in one launch;
-//   - the ROUNDS SPLIT (a wider top_k): `sampler_fused_kernel`, the same blocks with k warp-argmax rounds each, also in
-//     one launch, and `sampled_tail_warp`;
+//     the tail (`sampled_tail_pair`), all in one launch; `sampler_sort64_kernel` (a wider top_k) keeps 64 a warp and
+//     runs `sampled_tail_warp`;
+//   - the ROUNDS SPLIT (the parity test's): `sampler_fused_kernel`, the same blocks with k warp-argmax rounds each, also
+//     in one launch, and `sampled_tail_warp`;
 //   - the two-launch split (the parity test's reference): `sampler_split_part_kernel` keeps each block's top_k and
 //     `sampler_split_merge_kernel` merges the lists and runs `sampled_tail_warp`;
 //   - `sampler_one_block_kernel` (the fallback when no split can run): one block per token, `top_k` block-argmax
@@ -166,8 +167,8 @@ namespace {
 
 // The sampled path's split: 0 the two launches (block lists, then one warp per row), 1 the one launch with k argmax
 // rounds per warp (`sampler_fused_kernel`), 2 the one launch with bitonic networks (`sampler_sort_kernel`, top_k <= 32;
-// a wider top_k takes 1), 3 the wide path at any length.  Every one picks the same token.  A list longer than 64
-// takes the wide path whatever the split.
+// `sampler_sort64_kernel` a wider one), 3 the wide path at any length.  Every one picks the same token.  A list longer
+// than 64 takes the wide path whatever the split.
 constexpr int kEngineSplit = 2;
 
 void ensure_dynamic_smem(const void* func, int slot, unsigned shmem) {
@@ -340,6 +341,25 @@ void sample_tokens_split(int split, const float* logits, int n_tokens, int n_voc
                          int history_len, const SamplerParams& p, int* out, const int* query, int n_query, float* qprob,
                          void* stream) {
     sample_tokens_impl(split, logits, n_tokens, n_vocab, history, history_len, p, out, query, n_query, qprob, stream);
+}
+
+void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
+    row_top_prob_kernel<<<(unsigned) n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "row_top_prob launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
+    if (n <= 0) return;
+    map_ids_kernel<<<(unsigned) ((n + 63) / 64), 64, 0, (cudaStream_t) stream>>>(ids, table, n);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "map_ids launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 

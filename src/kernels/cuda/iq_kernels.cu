@@ -4,6 +4,7 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at llama.cpp commit
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -88,30 +89,25 @@ __global__ void __launch_bounds__(256, 2) native_down_stream_kernel(const unsign
 }
 
 // The SMs of the current device: the persistent grids take as many blocks as fit on every one.
-int sm_count() {
-    static int sms[64] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (sms[dev] == 0) cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
-    return sms[dev];
-}
+int sm_count() { return cuda_launch::device_sms(); }
 
 // The shared memory the stream grids take beyond 48 KB, set once a device for every instantiation.
 template<int TY, int CT>
-bool stream_smem_one() {
-    return cudaFuncSetAttribute(native_gu_stream_kernel<TY, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, 2304, true, CT>) == cudaSuccess &&
-           cudaFuncSetAttribute(native_down_stream_kernel<TY, true, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, 1152, false, CT>) == cudaSuccess &&
-           cudaFuncSetAttribute(native_down_stream_kernel<TY, false, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, 1152, false, CT>) == cudaSuccess;
+bool stream_smem_one(int dev) {
+    return cuda_launch::ensure_dynamic_smem<native_gu_stream_kernel<TY, CT>>(kNvSmemBytes<TY, 2304, true, CT>, dev) ==
+               cudaSuccess &&
+           cuda_launch::ensure_dynamic_smem<native_down_stream_kernel<TY, true, CT>>(kNvSmemBytes<TY, 1152, false, CT>,
+                                                                                     dev) == cudaSuccess &&
+           cuda_launch::ensure_dynamic_smem<native_down_stream_kernel<TY, false, CT>>(
+               kNvSmemBytes<TY, 1152, false, CT>, dev) == cudaSuccess;
 }
 void stream_smem() {
-    static bool set[64] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (set[dev]) return;
-    set[dev] = stream_smem_one<40, 1>() && stream_smem_one<40, 2>() && stream_smem_one<46, 1>() && stream_smem_one<46, 2>();
+    static std::atomic<bool> set[cuda_launch::kMaxDevices];
+    const int dev = cuda_launch::current_device();
+    if (dev >= 0 && set[dev].load(std::memory_order_acquire)) return;
+    const bool ok = stream_smem_one<40, 1>(dev) && stream_smem_one<40, 2>(dev) && stream_smem_one<46, 1>(dev) &&
+                    stream_smem_one<46, 2>(dev);
+    if (ok && dev >= 0) set[dev].store(true, std::memory_order_release);
 }
 
 template<int TY, int CT>
@@ -704,6 +700,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     else
         grouped_impl<Act::Plain>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
                                  out, stream, grid_groups, 0.0f);
+}
+
+const float* native_expert_hidden(const NativeExpertLayout& L, void* scratch, int64_t cap_entries, void* stream) {
+    if (exl3_family(L.gu_type) || L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.swiglu_limit > 0.0f || L.relu2_cap > 0.0f)
+        return nullptr;
+    const long long n = (long long) cap_entries * L.n_ff;
+    const size_t fa = ((size_t) n * sizeof(float) + 255) & ~(size_t) 255;   // grouped_impl's rows
+    const float* gate = (const float*) scratch;
+    const float* up = (const float*) ((const uint8_t*) scratch + fa);
+    float* h = (float*) ((uint8_t*) scratch + 2 * fa);
+    swiglu_entries_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gate, up, h, n);
+    check("native_expert_hidden");
+    return h;
 }
 
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,

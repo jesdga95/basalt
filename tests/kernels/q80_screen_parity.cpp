@@ -329,6 +329,20 @@ int main(int argc, char** argv) {
             std::printf("topk %d columns, cold: %.1f us (median of 9)\n", TMAX, ms[4] * 1000.0f);
             cudaFree(fl);
         }
+        // More tied rows than the radix cutoff. Every column must return the lowest IDs in order.
+        ck(cudaMemsetAsync(xq40, 0, TMAX * xbytes, s), "zero columns");
+        k::q80_screen_topk(h.screen, h.w, xq40, n_in, h.rows, TMAX, KK, tscratch, o40, STRIDE, s);
+        ck(cudaStreamSynchronize(s), "tied topk");
+        ck(cudaMemcpy(got.data(), o40, got.size() * 4, cudaMemcpyDeviceToHost), "tied rows");
+        int tied_bad = 0;
+        for (int c = 0; c < TMAX; ++c)
+            for (int j = 0; j < KK; ++j) {
+                int id;
+                std::memcpy(&id, &got[c * STRIDE + 2 + 2 * j], sizeof(id));
+                tied_bad += id != j || got[c * STRIDE + 3 + 2 * j] != 0.f;
+            }
+        std::printf("topk tied rows: %d wrong IDs or scores\n", tied_bad);
+        if (tied_bad) fail = 1;
         cudaFree(x40); cudaFree(xq40); cudaFree(tscratch); cudaFree(o40); cudaFree(o1);
     }
     // 5. cold microbench: the screen against native_mmvq + the greedy sampler, on a flat activation (every tile near the

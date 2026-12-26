@@ -10,7 +10,10 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "models/qwen4exp/load/elastic_plan.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
+#include "models/qwen4exp/load/split.hpp"
+#include "models/qwen4exp/load/tensor_budget.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
 #include "models/qwen4exp/serve/runtime_figures.hpp"
@@ -176,6 +179,32 @@ int main() {
     check(generate::batch_first_bytes(false, 32, 0, 4, (10ull << 20) + 1, gran) == 3 * (12ull << 20),
           "the other slots' block-drafter rings, in whole granules");
 
+    // A graph budget below the floor is topped up on first use. Above it only
+    // the excess can go back to the expert cache. The extra ring is charged once.
+    {
+        constexpr uint64_t mib = 1ull << 20;
+        auto tp = la;
+        tp.window_slots = 2;
+        const auto bare = generate::late_bytes(tp, 16, 0, false);
+        const uint64_t base = bare.held() + bare.first;
+        const auto runtime = [&](uint64_t graphs, int64_t room) {
+            return generate::tensor_runtime_bytes(tp, 16, graphs, 2, 10 * mib + 1, gran, room);
+        };
+        const uint64_t floor = base + (128 + 12) * mib;
+        check(runtime(0, 0) == floor && runtime(64 * mib, 0) == floor, "TP: top up graphs and round the ring once");
+        constexpr uint64_t raw = 884752ull * 10240, aligned = 884992ull * 10240;
+        const uint64_t room = floor + 30 * mib;
+        const uint64_t available = aligned + room;
+        const uint64_t capture = generate::batch_graph_budget(16, (int64_t) (available - raw - base + bare.pin_map), true);
+        check(runtime(capture, room) == room, "TP: refund only the cache shortfall");
+        check(runtime(capture, 0) == floor, "TP: keep the graph floor even when the cache does not fit");
+        check(runtime(capture, 1ll << 40) == base + capture + 12 * mib, "TP: retain the full capture budget with room");
+        check(generate::tensor_slots(available, 0, 0, floor, 884752, 10240) == 10240 &&
+              generate::tensor_slots(available, 0, 0, runtime(capture, room), 884752, 10240) == 10239,
+              "TP: the refunded graph budget leaves aligned slots but not the last cache page");
+        check(generate::tensor_runtime_bytes(tp, 16, 0, 1, 10 * mib, gran, 0) == base, "TP: no extra ring for one slot");
+    }
+
     // ---- KV streaming's page-locked copies and the drafter's stores: the bytes the start's allocators take
     core::qsa_set_kv_int8(true);
     core::qsa_set_kv_resident(65536);
@@ -242,6 +271,171 @@ int main() {
               core::MtpDrafter::host_bytes(g, 262144, 8, 8192, 0) > 0,
           "NVFP4 draft K/V allocates a smaller GPU ring without target streaming");
     core::qsa_set_kv_fp4(false);
+
+    // Elastic MTP drafter accounting (elastic_plan.hpp): startup maps only main_store when batch > 0 (slot stores
+    // stay 0 until admission), while full-context and unbacked sizing include both main_store and slot stores.
+    {
+        core::qsa_set_kv_int8(true);
+        core::qsa_set_kv_resident(24576);
+        const int64_t want = 65536, floor = 4096;
+        const int spec = 8;
+        const uint64_t gran_mtp = core::KvArena::map_granularity();
+
+        // The cut must see the resident window before assigning the layers, even at a small floor.
+        // A stage with no QSA layer still keeps one state. Session sizing rounds the range once.
+        for (int end : {1, (int) g.n_layers / 2}) {
+            model::GpuCards cards;
+            cards.cards.resize(2);
+            cards.diag_cut = end;
+            model::SplitSpec cut;
+            cut.fixed.assign(2, 0);
+            cut.layer.assign((size_t) g.n_layers, 0);
+            cut.room.assign(2, GiB * 8);
+            const auto kv = engine_local::add_split_sessions(cut, cards, g, g.n_expert_used, want, floor);
+            const auto fit = model::split_cut(cards, cut);
+            const uint64_t start = core::session_bytes(g, want, g.n_expert_used, 0, end, true) +
+                                   core::session_kv_floor_bytes(g, want, 0, end, true, gran_mtp, floor);
+            check(fit.error.empty() && fit.need[0] + 256 > start && fit.need[0] < start + 256 &&
+                      kv.layer == cut.layer && kv.fixed == cut.fixed, "split and startup count the same resident state");
+            cut.room[0] = start - gran;
+            check(!model::split_cut(cards, cut).error.empty(), "split refuses a stage one page short of the resident window");
+        }
+
+        // 3-card split with a short GDN-only stage: add_split_sessions charges each stage's actual
+        // QSA state count (1 minimum for a 0-QSA stage, no double-count on stages with QSA layers).
+        {
+            model::GpuCards cards;
+            cards.cards.resize(3);
+            cards.main_first = true;
+            const uint64_t dense_l = 128ull << 20;
+            const uint64_t stage0_start = core::session_bytes(g, want, g.n_expert_used, 0, 2, true) +
+                                          core::session_kv_floor_bytes(g, want, 0, 2, true, gran_mtp, floor);
+            model::SplitSpec cut;
+            cut.fixed.assign(3, 0);
+            cut.layer.assign((size_t) g.n_layers, dense_l);
+            cut.room = {stage0_start + 2 * dense_l + 4096, GiB * 4, GiB * 8};
+            const auto kv = engine_local::add_split_sessions(cut, cards, g, g.n_expert_used, want, floor);
+            const auto fit = model::split_cut(cards, cut);
+            check(fit.error.empty() && fit.first.size() == 3 && fit.need.size() == 3 &&
+                      fit.first[1] / g.qsa_interval == 0 && kv.fixed == cut.fixed,
+                  "3-card streamed split with a 0-QSA stage converges cleanly");
+            if (fit.error.empty() && fit.need.size() == 3) {
+                for (size_t i = 0; i < fit.first.size(); ++i) {
+                    const int lo = fit.first[i];
+                    const int hi = i + 1 < fit.first.size() ? fit.first[i + 1] : (int) g.n_layers;
+                    const uint64_t expect = (uint64_t) (hi - lo) * dense_l +
+                                            core::session_bytes(g, want, g.n_expert_used, lo, hi, true) +
+                                            core::session_kv_floor_bytes(g, want, lo, hi, true, gran_mtp, floor);
+                    check(fit.need[i] + 256 > expect && fit.need[i] < expect + 256,
+                          "3-card streamed split matches each stage's startup resident state");
+                }
+            }
+        }
+
+        // An extra slot costs no pages at startup. The entire slot must still fit in the reclaimable tail.
+        const uint64_t extra = core::session_kv_floor_bytes(g, want, 0, g.n_layers, false, gran_mtp, want);
+        const uint64_t startup = core::session_bytes(g, want, g.n_expert_used, 0, g.n_layers, true) +
+                                 core::session_kv_floor_bytes(g, want, 0, g.n_layers, true, gran_mtp, floor);
+        for (const int window : {0, 8192}) {
+            const uint64_t main_base = core::MtpDrafter::store_floor_bytes(g, want, -1, spec, window, gran_mtp, floor);
+            const uint64_t main_full = core::MtpDrafter::store_floor_bytes(g, want, -1, spec, window, gran_mtp, want);
+            if (window > 0)
+                check(main_full < core::MtpDrafter::store_floor_bytes(g, want, -1, spec, 0, gran_mtp, want),
+                      "a finite window bounds the main draft store");
+            for (const int batch : {1, 4, 8}) {
+                Options o;
+                o.serve = true;
+                o.batch = batch;
+                o.mtp_window = window;
+                o.kv_resident = 24576;
+                const bool view = core::MtpDrafter::view_stores_possible(want, window, batch);
+                if (window > 0 || batch == 1) check(!view, "ringed and single-slot stores cannot use views");
+                const uint64_t slot = core::MtpDrafter::store_floor_bytes(g, want, want, spec, window, gran_mtp, want, view);
+                model::CardMemory with_mtp, no_mtp;
+                const uint64_t u_mtp = generate::size_sessions(with_mtp, o, g, &g, spec, want, floor, batch - 1);
+                const uint64_t u_none = generate::size_sessions(no_mtp, o, g, nullptr, spec, want, floor, batch - 1);
+                check(no_mtp.kv == startup && no_mtp.kv + u_none == no_mtp.kv_full + (batch - 1) * extra,
+                      "idle target slots start empty and can grow to full context");
+                const generate::SessionPages pages{o, g, &g, spec, want, 0, g.n_layers};
+                const uint64_t target = core::session_kv_floor_bytes(g, want, 0, g.n_layers, true, gran_mtp, floor);
+                check(pages.bytes(generate::SessionPages::Startup, floor) == target + main_base &&
+                          pages.bytes(generate::SessionPages::Extra, want) == extra + slot,
+                      "only the main draft store is mapped before admission");
+                check(with_mtp.kv == no_mtp.kv + main_base && with_mtp.kv_full == no_mtp.kv_full + slot + main_full,
+                      "one full conversation accounts for the main and first draft stores");
+                check(u_mtp - u_none == batch * slot + main_full - main_base,
+                      "the draft tail includes every slot and the unmapped part of the main store");
+            }
+        }
+
+        // batch == 0 (solo elastic MTP working state): unbounded working state omits K/V pools from fixed workspace
+        // and prices them in c.kv / c.kv_full without double-counting; a finite window keeps the ring fixed.
+        {
+            Options o;
+            o.serve = true;
+            o.batch = 0;
+            o.mtp_window = 0;
+            o.kv_resident = 24576;
+            const uint64_t work_eager = generate::mtp_working_bytes(g, g.n_expert_used, want, spec, 0, 0, 0);
+            const uint64_t work_elastic = generate::mtp_working_bytes(g, g.n_expert_used, want, spec, 0, 0, floor);
+            const uint64_t wf_base = core::MtpDrafter::working_floor_bytes(g, want, spec, 0, gran_mtp, floor);
+            const uint64_t wf_full = core::MtpDrafter::working_floor_bytes(g, want, spec, 0, gran_mtp, want);
+            check(work_elastic < work_eager && wf_base > 0 && wf_full > wf_base,
+                  "solo elastic unbounded MTP drops working K/V pools from fixed workspace");
+            model::CardMemory with_mtp, no_mtp;
+            const uint64_t u_mtp = generate::size_sessions(with_mtp, o, g, &g, spec, want, floor, 0);
+            const uint64_t u_none = generate::size_sessions(no_mtp, o, g, nullptr, spec, want, floor, 0);
+            check(with_mtp.kv == no_mtp.kv + wf_base && with_mtp.kv_full == no_mtp.kv_full + wf_full,
+                  "solo elastic unbounded MTP charges working_floor_bytes at startup and full context");
+            check(u_mtp - u_none == wf_full - wf_base,
+                  "solo elastic unbounded MTP unbacked tail equals working_floor_bytes(want) - working_floor_bytes(base)");
+
+            o.mtp_window = 8192;
+            const uint64_t u_ring = generate::size_sessions(with_mtp, o, g, &g, spec, want, floor, 0);
+            check(generate::mtp_working_bytes(g, g.n_expert_used, want, spec, 8192, 0, floor) ==
+                      generate::mtp_working_bytes(g, g.n_expert_used, want, spec, 8192, 0, 0) &&
+                      with_mtp.kv == no_mtp.kv && with_mtp.kv_full == no_mtp.kv_full && u_ring == u_none,
+                  "solo elastic ringed MTP keeps its ring in fixed workspace with zero elastic draft bytes");
+        }
+
+        // Split streamed FP16 floor order: batching is disabled before choosing kElasticKvBase vs kElasticKvBaseBatch,
+        // matching memory_plan and runtime sessions/layer_plan 1-to-1.
+        {
+            Options o;
+            o.serve = true;
+            o.batch = 2;
+            o.kv = "fp16";
+            o.kv_resident = 24576;
+            Options planner_o = o;
+            if (basalt::models::qwen4exp::cli::batch_slots_off_reason(planner_o.serve, planner_o.batch, false, true, planner_o.kv,
+                                                                    (int) planner_o.kv_resident) != nullptr)
+                planner_o.batch = 0;
+            check(planner_o.batch == 0, "split streamed fp16 disables batching");
+            const int64_t rt_32k = generate::elastic_kv_floor_cells(o, 32768, true, true);
+            const int64_t pl_32k = generate::elastic_kv_floor_cells(planner_o, 32768, true, true);
+            check(rt_32k == 0 && pl_32k == 0,
+                  "split streamed fp16 at 32768 selects eager floor (0) in both runtime and planner");
+            const int64_t rt_64k = generate::elastic_kv_floor_cells(o, 65536, true, true);
+            const int64_t pl_64k = generate::elastic_kv_floor_cells(planner_o, 65536, true, true);
+            check(rt_64k == core::kElasticKvBase && pl_64k == core::kElasticKvBase,
+                  "split streamed fp16 at 65536 selects solo elastic floor (32768) in both runtime and planner");
+            check(generate::elastic_kv_floor_cells(o, 32768, false, true) == core::kElasticKvBaseBatch,
+                  "single-GPU streamed fp16 keeps batch elastic floor (4096)");
+            Options split_int8 = o;
+            split_int8.kv = "int8";
+            check(generate::elastic_kv_floor_cells(split_int8, 32768, true, true) ==
+                      core::kElasticKvBaseBatch,
+                  "split streamed int8 keeps batch elastic floor (4096)");
+            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, false) == 0, "missing VMM forces eager KV");
+            split_int8.kv_disk = "cache";
+            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == 0, "disk KV stays eager");
+            split_int8.kv_disk.clear();
+            split_int8.gpus.mode = program::GpuMode::Tensor;
+            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == 0, "TP forces eager KV");
+        }
+        core::qsa_set_kv_resident(0);
+        core::qsa_set_kv_int8(false);
+    }
     if (failures) std::printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

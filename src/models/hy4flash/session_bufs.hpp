@@ -3,6 +3,8 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -30,6 +32,12 @@ constexpr int kMaxUsed = 16;                   // routed experts of a row at mos
 constexpr int kSoloK = kMaxWindow * kMaxUsed;  // entries of a session's own decode window (its rows times their experts)
 constexpr int kLookupK = kBatchRows * kMaxUsed;   // entries of the widest batch window
 constexpr int kTypeNvfp4 = 40;                 // ggml's NVFP4: blobs end in the FP32 scales {s_gate, s_up, s_down, 0}
+constexpr int kStqChunkRows = 2048;            // row sub-chunk for the STQ prompt's FP16 GEMMs (fits the FP16 activation buffers and stq_gu_)
+constexpr int kStqFusedRows = 24;              // experts with at most this many rows run fused exl3_expert_grouped (no FP16 materialization)
+constexpr int kStqMaxBuckets = kernels::cpu::kExl3MaxRateBuckets; // rate buckets of one v8 grouped dispatch (covers all EXL3 + 36 W16/sub-24/W18 PAIR1 types)
+static_assert(kLaunchRows >= kStqChunkRows, "STQ prompt sub-chunk fits stage.tok");
+// The most words a v8 grouped dispatch packs: [ptr(2*ng) | start(ng+1) | ng(1) | dst(ne) | tok(ne) | vec(ng) | dn(ng) | gui(ng) | di(ng)]
+constexpr int kMaxV8Words = 7 * core::ExpertTier::kMaxK + 2 * kLookupK + 4;
 
 // What a card's expert tier leaves free beside its slots: the kernel modules still to load, and beside the homes the
 // prompt path's workspaces.
@@ -65,6 +73,13 @@ using WidePut = PutOf<core::ExpertTier::kMaxK, kLookupK>;
 static_assert(sizeof(WindowPut) <= 4 * kPutWords, "a window's plan fits put_words");
 static_assert(sizeof(WidePut) <= 4 * 4 * kPutWordsWide, "a batch window's plan fits a few wide put_words launches");
 
+// One expert's GPU plan for the fused prompt path (a single group), uploaded beside its rows' bounds.
+struct alignas(32) StqFusedPlan {
+    unsigned long long ptr;
+    int32_t start[2];
+    int32_t ng;
+};
+
 // The buffers that scale with the rows of a call: a decode window's, or a prompt chunk's (opened while a prompt runs, with the tier's
 // slots lent to them).
 struct Bufs {
@@ -86,6 +101,12 @@ struct Bufs {
     int32_t *h_tok[2] = {nullptr, nullptr}, *h_bnd[2] = {nullptr, nullptr}, *h_map[2] = {nullptr, nullptr};
     const void **h_w_gu[2] = {nullptr, nullptr}, **h_w_dn[2] = {nullptr, nullptr};
     size_t gu_bytes = 0, h_bytes = 0, pair_rows_bytes = 0;
+    // the STQ prompt (has_stq_layers() and R > kMaxWindow): the chunk's latent rows in FP16, the per-parity pinned
+    // staging of the launches' token rows and of the v8 plans, and the largest Phase-1 batch rows
+    uint16_t* stq_x_f16 = nullptr;
+    int32_t* stq_tok_h[2] = {nullptr, nullptr};
+    uint32_t* stq_v8_h[2] = {nullptr, nullptr};
+    int64_t stq_v8_max_rows = 0;
     int32_t *fp4_bounds = nullptr, *fp4_tile_off = nullptr, *fp4_blk_off = nullptr;
     int32_t *fp4_tok = nullptr, *fp4_dst = nullptr, *fp4_exp = nullptr;
     void* fp4_sort_scr = nullptr;
@@ -121,6 +142,16 @@ struct Scratch {
     int32_t *iidx_meta = nullptr, *pos_d = nullptr, *pos_h = nullptr, *heads_ids = nullptr, *heads_bounds = nullptr, *bounds_tab = nullptr;
     void *attw = nullptr, *q8 = nullptr, *xq_n = nullptr, *ex_xq = nullptr, *ex_scr = nullptr, *ex_plan = nullptr, *ex_plan2 = nullptr;
     void *xq1 = nullptr, *xq2 = nullptr;
+    // STQ / EXL3 layers (the pack has any): the prompt path's FP16 dequant ring (two experts in flight: the gate/up rows
+    // and the down rows, per slot), its fused-path scratch and plans, its gate/up intermediate, one expert staged per
+    // slot, and the stream and events that overlap the dequant with the GEMMs (build_scratch)
+    void *stq_dq_gu[2] = {nullptr, nullptr}, *stq_dq_dn[2] = {nullptr, nullptr};
+    void *stq_gu = nullptr, *stq_fused_scr = nullptr;
+    uint8_t *stq_stage_dev[2] = {nullptr, nullptr}, *stq_stage_host[2] = {nullptr, nullptr};
+    StqFusedPlan *stq_fused_plan = nullptr;    // device: [layer parity][expert] plans of the fused prompt path
+    StqFusedPlan *h_stq_fused_plan = nullptr;  // pinned host twin
+    cudaStream_t stq_dq_stream = nullptr;
+    cudaEvent_t stq_dq_done[2] = {nullptr, nullptr}, stq_dq_free[2] = {nullptr, nullptr};
     struct Staged {
         uint8_t* blobs = nullptr;
         int32_t *tok = nullptr, *bounds = nullptr;
@@ -133,6 +164,11 @@ struct Scratch {
         const core::OnDevice on(device);
         for (cudaGraphExec_t& g : gbx)
             if (g) cudaGraphExecDestroy(g);
+        for (int i = 0; i < 2; ++i) {
+            if (stq_dq_done[i]) cudaEventDestroy(stq_dq_done[i]);
+            if (stq_dq_free[i]) cudaEventDestroy(stq_dq_free[i]);
+        }
+        if (stq_dq_stream) cudaStreamDestroy(stq_dq_stream);
         dec.release();
         wide.release();
         for (void* p : dev) cudaFree(p);

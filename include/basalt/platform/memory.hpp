@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace basalt::platform {
 
@@ -153,11 +154,14 @@ std::string arena_source_version(const std::string& path);
 uint64_t shared_region_fill_id(const void* mapping_base, uint64_t shared_hash);
 void mark_shared_region_filled(void* mapping_base, uint64_t shared_hash, uint64_t fill_id);
 
+/// SettledVmm: a SingleVmm mapping whose allocations are all in, for a small buffer beside it.
+enum class PinMapping { Portable, SingleVmm, SettledVmm, Shared };
+
 /// The most host memory the GPU may map page-locked before its shared-memory segment is full, when the OS limits it
 /// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's
 /// refusal is the limit.
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
-                uint32_t node_mask = 0, bool shared_mapping = false);
+                uint32_t node_mask = 0, PinMapping mapping = PinMapping::Portable);
 
 // Portable registrations consume each WDDM adapter's host-side non-local budget where it has one; an adapter with no
 // dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM instead backs the
@@ -170,7 +174,14 @@ inline constexpr bool kBoundHostRegistration = false;
 inline constexpr bool kPreferHostVmm = false;
 #endif
 uint64_t system_page_size();
-inline uint64_t pin_reserve(uint64_t budget) { return budget / 20 > (1ull << 30) ? budget / 20 : (1ull << 30); }
+/// The part of a single host VMM mapping's reserve that covers delayed usage updates while the mapping grows.
+inline constexpr uint64_t kPinCushion = 512ull << 20;
+inline uint64_t pin_reserve(uint64_t budget, PinMapping mapping = PinMapping::Portable) {
+    // A single host VMM mapping consumes one adapter's allowance.
+    const bool single = mapping == PinMapping::SingleVmm || mapping == PinMapping::SettledVmm;
+    const uint64_t proportional = budget / (single ? 50 : 20);
+    return (proportional > (1ull << 30) ? proportional : (1ull << 30)) + (mapping == PinMapping::SingleVmm ? kPinCushion : 0);
+}
 
 /// The machine's physical RAM in bytes (0 when unknown).
 uint64_t total_physical_memory();
@@ -269,6 +280,9 @@ uint64_t available_memory();
 /// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
 /// fails.
 uint64_t pinnable_memory();
+/// Page-locked host memory available right now, or nullopt when the OS gives no reading.
+/// Distinguishes a known zero (e.g. all free RAM in CMA pageblocks) from an unknown reading.
+std::optional<uint64_t> known_pinnable_memory();
 /// What the OS could still commit, as a note for a failed allocation's message: "; <free> of commit charge free out of
 /// <limit> (RAM plus page file), <ram> of RAM".  Windows charges GPU allocations and page-locked RAM to that limit, so
 /// the note tells a full commit charge from a lack of RAM.  Empty where allocations are not charged to a commit limit.
@@ -585,6 +599,17 @@ inline bool file_cache_keeps(uint64_t avail, uint64_t arena_bytes, uint64_t read
     return room >= read_bytes;
 }
 
+/// Whether every page of [p, p + bytes) of a mapped file view is in memory now.  Linux asks the page cache, and says yes
+/// for a file this process neither owns nor may write; Windows sees only this process's working set, so there a page the
+/// system still caches can count as absent.
+bool in_memory(const void* p, uint64_t bytes);
+struct ViewRange { const void* p; uint64_t bytes; };
+/// Returns with the pages of these ranges of mapped file views in memory: those that were not are faulted in side by
+/// side, with read-ahead, on threads that end with the call.  A range already in memory costs one query.
+void bring_in(const std::vector<ViewRange>& ranges);
+/// Writes a zero into every page of [p, p + bytes), so that each exists and is mapped into this process.  For memory whose
+/// every byte is written next.
+void map_fresh(void* p, uint64_t bytes);
 /// Whether `advise_willneed` asks the OS for anything: it does on both platforms.
 bool read_ahead_enabled();
 /// Asks the OS to start bringing [p, p + bytes) of a mapped file view into memory, without waiting for the access.

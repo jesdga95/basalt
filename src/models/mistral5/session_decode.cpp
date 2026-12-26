@@ -17,6 +17,16 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
+void Session::between_requests() {
+    if (!m_.tp2() && m_.experts()) m_.experts()->new_request();
+}
+
+void Session::end_prompt() {
+    if (m_.tp2() || !m_.experts()) return;
+    if (m_.slots() == 1) m_.experts()->new_request();
+    else m_.experts()->rearm_copies();
+}
+
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
     if (stale_ && r.pos > 0) return stale();
@@ -27,6 +37,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     window_cold_ = false;
     capture_ms_ = 0.0;
     stale_ = true;   // until the window is in
+    cells_valid_ = std::min(cells_valid_, r.pos);
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;
@@ -167,6 +178,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         return {model::Status::Error, "mistral5: the window failed"};
     }
     stale_ = false;
+    cells_valid_ = r.pos + r.n_tokens;
     return {};
 }
 
@@ -212,9 +224,10 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 }
 
 std::string Session::info_words() const {
-    if (m_.tp2()) return m_.tp_experts()->info_words(m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
+    const std::string kv = std::string("kv=") + kv_name(m_.kv_fmt());
+    if (m_.tp2()) return m_.tp_experts()->info_words(kv.c_str());
     core::ExpertTier* t = m_.tier();
-    return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8") +
+    return core::tier_info_words({&t, 1}, kv) +
            (can_resize() ? " vram_elastic=1" : "");
 }
 
@@ -224,14 +237,16 @@ Session::ExpertCounts Session::expert_counts() const {
         return {t->hits(), t->lookups(), t->offloaded(), 0};
     }
     const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
-    return {lookups_, lookups_, 0, 0};
+    if (!t) return {};
+    return {t->hits() + m_.experts()->copy_hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {
     if (m_.tp2()) return m_.tp_experts()->experts_by_card();
     core::ExpertTier* const t = m_.tier();
-    return core::tier_cards({&t, 1});
+    auto cards = core::tier_cards({&t, 1});
+    if (cards.size() == 1) m_.experts()->report_copies(cards[0].slots, cards[0].bytes);
+    return cards;
 }
 
 bool Session::can_resize() const {
@@ -310,6 +325,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     if (m_.tp2()) return set_low_memory_tp2(low, expert_slots);
     std::string e;
     core::ExpertTier* t = m_.tier();
+    if (!low) m_.experts()->set_parked(false);
     if (!sync_experts(e)) return {model::Status::Error, "mistral5: " + e};
     if (low) {
         t->lend_all();
@@ -319,6 +335,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     }
     if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "mistral5: " + e};
+    if (low) m_.experts()->set_parked(true);
     expert_slots = t->gpu_slots();
     return {};
 }

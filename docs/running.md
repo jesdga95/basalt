@@ -7,8 +7,9 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 The page is up at once and the model loads behind it. The model has finished loading when its outline in the top bar turns green. The top bar reads the model name and its state in one line (`· Ready`, `· 42%` while it loads, `· Offline`); choosing a model in the picker loads it, and each model's row there has a power icon to load or unload it and a sleep icon to sleep or wake it; a refused load or unload shows its error in the bar. `/health` and `/metrics`
 show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM, an n-gram table kept in RAM with `ple-io ram`). With [`--health-loading 503`](configuration/index.md), `/health` answers 503 with `progress`, `message` and `Retry-After` while a load runs, for a proxy in front that takes any 200 as ready. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
-A start refused for its settings (a KV floor, the context or the slots do not fit) exits with code 78, and the server does not
-retry it: the same flags would be refused again. Any other failed start of a later load (a load from the picker, a swap, a
+A start refused for its settings (a KV floor, the context or the slots do not fit) exits with code 78. The same applies
+when a required Qwen4-exp native projection is incompatible with the pack's weight index. The server skips retries in
+these cases. Any other failed start of a later load (a load from the picker, a swap, a
 restart after the engine died) is retried after 15 s: once with several models configured, twice with one.
 
 ## External GPU ownership through unloading
@@ -51,14 +52,19 @@ with a 400 that names the length.
 Each slot normally keeps up to three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
 from the turn before it. The slots share a pool of page-locked RAM. One block is set aside for a save. If the remaining
-blocks hold at most one checkpoint per slot, the server warns at startup. The first checkpoint of each chain
-is evicted last. Together they can fill the pool and leave no room for even the newest turn.
+blocks hold at most one checkpoint per slot, the server warns at startup. The pool normally evicts roots last.
+If that would discard a turn as soon as it is saved, the pool drops the oldest lone root of an idle slot
+instead, if one is available. Returning to that idle conversation may then require a longer read.
 Use fewer slots, or raise `--checkpoint-pool-mib` if the pool limit is binding and host RAM permits.
 
-With `--prompt-cache-every N` (off by default) and an expert cache that holds every expert, qwen4exp packs (Flash-Next, Qwen4-35B-A3B)
-also keep up to four checkpoints inside a long message, at multiples of N: the same document with another question or a changed line is read again only from the checkpoint
-before the change. They take what the checkpoint pool has left (none with `--prompt-cache 0`) and are the first to leave it. A message read in parts cut at them rounds differently
-from one read whole, so a reply can differ where two tokens are nearly tied. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another prefix
+On one card, `--prompt-cache-every N` (off by default) keeps up to four checkpoints inside a long message at multiples of N.
+If a client shortens an earlier tool result or changes a question after a long document, the next read can resume at the last
+checkpoint before the edit. These checkpoints use spare space in the pool, are evicted first and require `--prompt-cache` above zero.
+Muse Glimmer accepts multiples of 2048, such as `--prompt-cache-every 4096`, so each checkpoint falls between prompt chunks.
+Qwen4-exp packs (Flash-Next, Qwen4-35B-A3B) require an expert cache that holds every expert. Cutting a Qwen4-exp read into parts
+can change rounding and the reply when two tokens are nearly tied.
+
+With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another prefix
 moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of `--conversation-cache-min-free-mib`
 (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
@@ -79,7 +85,7 @@ images and checkpoints. It becomes the newest park; restoring it uses the older 
 not be bitwise identical to the outgoing state.
 
 The engine tokenizes every prompt and matches it against what each slot holds, its checkpoints and the parked conversations. A reply
-the client sends back unchanged continues them even when the model wrote it in other pieces than the tokenizer cuts (not with images).
+the client sends back unchanged continues them even when the model wrote it in other pieces than the tokenizer cuts.
 
 ### Session affinity
 
@@ -88,10 +94,14 @@ the K/V already there. A text turn that omits the previous reply's thinking stil
 keeps the latest turn checkpoint. Sharing only the system prompt does not suffice.
 The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
 `x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`. A request with none picks a
-slot by the longest shared prefix, then the least recently used. A session may hold several slots: a client may send one session id for a
+slot by the longest shared prefix, then the least recently used; an empty slot can take precedence over a short shared prefix. A session may hold several slots: a client may send one session id for a
 session and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id` and `x-session-affinity`, which
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
 takes an unowned one first, then an empty idle slot before displacing one of its own conversations.
+A request without a session that takes an owned slot clears its previous session binding.
+If a parallel agent would replace a long conversation for only a short shared prefix, it can take a shorter
+slot from an older session first. That session must be entirely idle and have another slot left. Returning
+to its displaced conversation can require a restore or reread.
 
 ### Prompts beside decoding slots
 
@@ -135,6 +145,8 @@ Each request ends with one `done` line:
 ```
 
 - `pp=<prompt tokens>/<cached>c`: the rate counts newly read tokens only.
+  On an error without engine timings, `input` gives the request length and `pp=?/?c` means the server cannot
+  confirm how many tokens the engine processed or reused.
 - `acc` divides `timings.draft_n_accepted` by `timings.draft_n`. Both counts cover every completed pass, including thinking and answering. A reported zero counts. If any pass omits either count, the pair is unavailable. `dl` gives tokens per window across solo and batch runs. With several slots a window serves every busy slot in a fixed number of rows, so `dl` falls toward 1.0 as the slots fill. The log shows both rates only when drafts were offered.
 - `end`: `stop`, `length`, `cancelled`, `disconnect` or `error`.
 - `hit` gives the expert cache hit rate and `pcie` the share of routed experts read over PCIe. The log and request history compute each rate from the totals across passes and omit it if a required count is missing.
@@ -271,7 +283,7 @@ queue and in free RAM above the guard. The writer releases that RAM after the wr
 Qwen4-35B-A3B tokens with int8 KV take about 12 GiB. A queue of 16384 MiB can hold one such snapshot if enough
 RAM and disk space are available. The limit reserves no memory.
 
-Zero disables queueing. A supported session can still write directly under memory pressure as described below.
+Zero disables queueing; a supported session still writes directly over the queue cap unless `image` mode is forced ([configuration](configuration/index.md#conversation-cache)).
 To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
 Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit, or whose image is more than the RAM tier's whole
@@ -323,7 +335,8 @@ With several configured models the hold covers the router, and wake returns to t
 ### One model: `POST /sleep` and `POST /wake` with `{"model": NAME}`
 
 Naming a model sleeps or wakes that model alone, as `--idle-sleep` does it: its VRAM is freed, its process, RAM and
-conversations stay, and its next request wakes it. There is no hold: the other models keep serving, and inference,
+conversations stay, and its next request wakes it. An adapter entry shares its base model's engine: sleeping either sleeps
+both. There is no hold: the other models keep serving, and inference,
 swaps and `/load` go on as usual. Every replica of a pooled model sleeps or wakes. The router runs it between that
 model's requests, never during a swap, an unload, a load or another sleep. The answers are those above: `200` with
 `asleep` or `awake`, `409 busy` while the model has a request running or queued (or another model is swapping or
@@ -412,7 +425,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.
-- `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value.
+- `--resident-budget-gib` is an upper limit. Qwen4-35B-A3B caps the page-locked copy at the room above the floor.
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.
@@ -431,6 +444,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
 identical embeddings. All of them read the projector in place from the model file's `vision/mmproj` section. The text can still
 differ between modes: the sidecar's VRAM cost shrinks the expert cache, and which experts run on the GPU or the CPU shifts the
 last bits of the logits, so a greedy answer can fork after some tokens (`dynamic` does the same with a different cache size).
+The Qwen models read a picture's transparent pixels over white.
 
 | Mode | Encoder runs | VRAM cost | Fresh-image latency |
 | --- | --- | --- | --- |
@@ -453,8 +467,8 @@ images a request may name: [image sources](configuration/image-sources.md). An i
 
 ## Video
 
-With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 30B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and Mistral 5 Nano do not). A user message names a video as it names an image, from
-the same [sources](configuration/image-sources.md):
+With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 30B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and Mistral 5 Nano do not). A user message or a tool result names a video as it names an
+image, from the same [sources](configuration/image-sources.md):
 
 | API | Part |
 | --- | --- |
@@ -462,13 +476,13 @@ the same [sources](configuration/image-sources.md):
 | Responses | `{"type": "input_video", "video_url": "..."}` |
 | Anthropic | `{"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "..."}}`, or a `url` source |
 
-Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced. A part may set `fps` (up to 60)
+Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced, each the frame on screen at its time. A part may set `fps` (up to 60)
 and `max_frames` (4 to 768). All frames are scaled to one size so the whole video fits `video-max-tokens` (default the model's own
 video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair of frames is read as one picture with its time in the prompt.
 Muse Glimmer reads video as Meta's vLLM port does: 2 frames a second (at most 600), each frame scaled to at most 256 cells of
 56 pixels, and each 2 x 2 square of a frame pair's patches averaged (the release's video compression ratio of 4), so a pair is
-at most 256 tokens; `video-max-tokens` does not apply to it. Audio and rotation metadata are not read: a
-phone's portrait clip arrives sideways.
+at most 256 tokens; `video-max-tokens` does not apply to it. A clip that is stored turned, as a
+phone's portrait clip is, is read upright. Audio is not read.
 
 Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffmpeg-for-video)). At start the server prints
 `video  on, FFmpeg 8 (...)`, or `video  off` with the reason, and then a video is refused with that reason. A video may be 1 GiB, in a container that holds the whole video (MP4/MOV,

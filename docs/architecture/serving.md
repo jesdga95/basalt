@@ -33,13 +33,57 @@ Each launch gets an `EngineRun` with its own pipes, write lock, reply queues and
 Readers and outstanding solo requests stay attached to that run through shutdown. If a pipe
 is still blocked when shutdown stops waiting, the last reader closes the streams when it exits.
 
+## Shared prompt admission
+
+An engine with several slots, at least two prompt checkpoints, and a transferable slot-copy path (either direct adapter `copies_cells()` or an enabled RAM tier via `--conversation-cache-mib`) advertises `INFO prefix_min=N`; otherwise it advertises `INFO prefix_min=0` so followers do not wait.
+The minimum is the larger of the configured root boundary and its default. Shorter prompts retain ordinary admission.
+`PHEAD` compares immutable held token arrays on the input thread, independently of the model's control lines.
+`PFREE` also frees the held prompt handle there so freeing precedes the next hold even while the model reads a prompt; slot partial-owner release still runs on the main loop.
+
+The Python scheduler records pending prefixes in handle order. A request waits only for an earlier compatible request
+with a longer reusable prefix than any already ready one. Compatibility includes the session and pinning boundary,
+control-vector and thinking keys, and the immutable media bytes. A request at most half its leader's length keeps the
+ordinary shorter-prompt yield priority, and one that already holds the start itself waits for no one's. Waiting followers own no control lock, busy slot or admission ticket, emit
+keepalive heartbeats, and wake on cancellation, failure, readiness or a new engine generation. A yielded leader keeps
+its prefix claim while unrelated work runs. A shared start is ready once the leader's read has passed it, all of the
+prompt at the first output token; deferred prompt windows can still be pending at admission. Restarting registers fresh
+leaders before acquiring control again.
+
+Held-prompt permits use the engine's existing handle-table bound. They last until the owning process receives `PFREE`,
+including retries and restarts. A request waiting for a permit remains cancellable without holding control or a slot.
+
+Long prompt reads keep the exact common boundaries of other prompts already held when the read starts, leaving lone requests
+unsplit so ordinary prompt chunking stays unchanged. Periodic sharing cuts use the stride checkpoint budget without displacing a declared system root or turn ends.
+Folded tails restored from a shared prefix stay within `round_rows(1)` when that width is below `batch_rows()`. Boundaries never split an
+image. A late arrival may therefore reuse a shorter checkpoint than its full common prefix, but never an approximate
+token or media match. Checkpoint eviction and insufficient memory remain ordinary cache misses.
+
+Session adapters copy positional cells through `ModelSession::copy_cells_from`; the matching running checkpoint then
+restores rings, recurrences, position metadata and draft context, followed by token history. Eligibility is a pure check
+of owner, geometry, devices, valid extents and mode. A shared copy plan drains both owners, backs the destination before
+writing, and drains every queued transfer before returning. Host-authoritative streamed cells use the RAM path.
+
+The existing `--diag-batch-check` also checks native session copies. One source reads the prompt; every other slot copies
+its current checkpoint and then the same checkpoint after the source continues. Each copy must reproduce the running
+checkpoint, greedy picks, full float logits and native logprob bits. Outputs are read before the next session can replace
+shared head buffers. The report names both cases and the maximum logprob difference; an unavailable native logprob hook
+fails this phase. A mode without positional copies reports that the phase did not run.
+
+Adapters implementing `copies_cells()` share prefixes directly across slots with no extra flag. For adapters or modes that cannot copy directly (for example host-streamed cells or models without direct slot copy), enabling `--conversation-cache-mib` lets the RAM tier capture an active checkpoint once and share that image.
+Parallel restores return borrowed RAM images, including deepest-checkpoint and live matches. The return uses the usual
+global byte budget and slot accounting; an existing image replaces the loan only if it covers every restorable boundary.
+Returning a loan preserves displaced branches sharing only a shallow root. New captures still remove superseded turns.
+Borrowed buffers never become a receiver's retained capture buffers. A sole slot keeps its existing
+exchange policy. Disk readers retain their existing ownership and lifetime, and incompatible running-state layouts are
+discarded before use.
+
 A prompt with multiple media blocks also checkpoints immediately before the final block, alongside the existing
 checkpoint after it. Changing that block can resume from the earlier boundary; changing only the following question
 can resume from the later one. Image keys include both content and token position. The checkpoint uses the model's
 ordinary running-state save/restore, while positional KV cells below it remain unchanged.
 A batch slot may retain this one extra media boundary through turn rotation. It shares the existing checkpoint pool
 and count limit; neither reservation grows. Pool pressure can evict it, and restoration then uses a shorter valid prefix.
-Text-only slot retention is unchanged. An image block is never split by either boundary.
+Media boundaries do not change text-only retention. An image block is never split by either boundary.
 
 `ModelSession::prefill_yieldable()` opts an adapter into cooperative prompt reads. `PrefillRequest::yield`
 asks for a return before another chunk is queued. The adapter fills its committed token count only after all queued
@@ -51,15 +95,17 @@ to completion before a yield, including a checkpoint that ends at its boundary. 
 keys for committed rows, and the chunk partition is reused only when all image keys and token IDs match.
 Batch slots retain the checkpoint at the final media block's end alongside the root and recent turn ends, so a
 changed text suffix can reuse the projected rows. This anchor shares the ordinary checkpoint pool and may be evicted
-under pressure. Text-only requests retain their existing checkpoint policy.
+under pressure. Text-only requests use the shared-prefix policy above.
 `INFO prefill_yield_media=1` allows the Python scheduler to request a yield for a prompt with embeddings.
 A resumed image admission can yield again if the first turn went to the image encoder.
 Before the parked read continues, newly admitted slots with zero or one output token get a turn of up to sixteen tokens, so framing tokens
 can pass through the server's stream parser too. A parked partition belongs to the exact
 prompt; a changed suffix can reuse its valid prefix but does not inherit the partition. The extra turn runs at most
-sixty-four batch rounds, applies leading active-slot stops, and gives pending control commands their place. It is
-best-effort when a slot waits for KV room. Only single-GPU Inkling reads opt in; other adapters keep their
-existing prompt scheduling.
+sixty-four batch rounds and applies leading active-slot stops; a slot preempted for KV room does not hold it. Before a read that
+yields inside a chunk (single-GPU Inkling) the turn gives pending control commands their place. A read can also park at a
+chunk's end (BYIELD), on any adapter with a chunk grid, more than one slot and the prompt cache on. On a model without
+cooperative reads such a read gets the turn on the terms of a fresh read (slots running, a model that reads between rounds,
+at least `prefill_between_min_rows` or a window of rows left), and like a fresh read's turn it lets control commands wait.
 
 ## Restored conversation buffers
 
@@ -85,6 +131,10 @@ for the rows in the conversation's picture keys, so a picture the engine has rea
 alone: the server neither encodes, reads nor writes its rows, and the engine allocates none. A turn then costs its new
 pictures, however many the history holds.
 
+If the engine rejects a named media file with `bad embeddings file`, check the engine version in `/props`
+(`build_info`). Releases before 0.11.0 cannot read the `SVI1` header. Install the matching release binaries
+or rebuild the engine when updating the Python server.
+
 The engine looks for the longest start of the prompt it holds before anything moves. When a picture past it came without its
 rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
 and the server sends the request again with those rows, from its cache or encoded again.
@@ -97,6 +147,12 @@ verified SVE output as `ENC` and adds an opaque `media=<handle>` to each reply.
 `GENI` also accepts an `SVM1` file: its first line is `SVM1`, followed by one
 handle per image in prompt order. The engine retains up to 256 MiB in an LRU.
 Active requests share ownership of the rows independently of that budget.
+When `INFO media_references=1` is advertised, a mixed embeddings file can contain `SVH1` image references
+(two little-endian uint32 fields for magic and handle length, followed by 1–256 handle bytes) beside video
+identity records. Images keep their canonical hashes across image-only and mixed requests. A video already
+held by KV needs only its identity header; a missing image handle or video prefix asks for the verified rows
+before generating output. The server retains the ordinary image manifest path for image-only requests.
+
 
 A missing handle returns `ERR media cache miss` before prompt evaluation. The
 server retries once from the immutable bytes verified when the encoder published

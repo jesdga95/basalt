@@ -32,7 +32,7 @@
   --err: var(--garnet);
   --ok: var(--olivine);
   --t-vram: #C2CAD0; --t-peer: #9A86E0; --t-bus: #6FA8B8; --t-cpu: #5E6A75;   /* expert tiers */
-  --gut: 40px; --head: 64px; --foot: 36px;
+  --gut: 40px; --head: 64px; --foot: 36px; --bar: 60px;   /* --bar: the top bar, under which the chat starts */
   color-scheme: dark;
 }
 
@@ -55,7 +55,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 * { scrollbar-width: thin; scrollbar-color: var(--raised) transparent; }
 
 /* ---------- the top bar (topbar.js): mark, wordmark, build, Console / Requests n | model and its status, then the icons ---------- */
-.top { flex: none; position: relative; z-index: 20; display: flex; align-items: center; gap: 20px; height: 60px; padding: 0 28px;
+.top { flex: none; position: relative; z-index: 20; display: flex; align-items: center; gap: 20px; height: var(--bar); padding: 0 28px;
   background: rgba(9, 11, 13, .97); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line-soft); }
 .top a { color: inherit; text-decoration: none; }
 .brand { display: flex; align-items: center; gap: 11px; flex: none; }
@@ -141,8 +141,9 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.lng { min-height: 32px; padding-left: 34px; }
 .pp .mi.lng[aria-checked="true"] { color: var(--fg); }
 /* the model menu: a model a row, the rows divided; the name over its facts (context | cards | size | inputs, divided by
-   short rules), then the row's power and sleep icons at the right */
+   short rules), then the row's power and sleep icons (or an adapter label) at the right */
 .pp.mdl { width: 290px; padding: 4px 0; max-height: min(460px, calc(100 * var(--vh) - 90px)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--basalt-700) transparent; }   /* past about 8 models the list scrolls */
+@media (min-width: 761px) { .pp.mdl { width: max-content; min-width: 290px; max-width: 520px; } }
 .pp .mi.md { min-height: 50px; padding-top: 8px; padding-bottom: 8px; align-items: center; gap: 10px; color: var(--fg-2); }
 .pp .mi.md + .mi.md { position: relative; }
 .pp .mi.md + .mi.md::before { content: ""; position: absolute; left: 8px; right: 8px; top: -1px; height: 1px; background: var(--line-soft); }
@@ -151,7 +152,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.md button.tx:focus-visible { outline: none; }
 .pp .mi.md button.tx:focus-visible .nm { color: var(--accent); }
 .pp .mi.md .nm { display: flex; align-items: center; gap: 6px; font-size: var(--fs-body); color: var(--fg); }
-.pp .mi.md .nm > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pp .mi.md .nm > span { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 .pp .mi.md .nm .ci { display: inline-flex; flex: none; opacity: 0; color: var(--fg-3); transition: opacity .12s; }
 .pp .mi.md .nm .ci svg { width: 13px; height: 13px; }
 .pp .mi.md button.tx:hover .nm .ci, .pp .mi.md button.tx:focus-visible .nm .ci { opacity: 1; }
@@ -166,6 +167,9 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.md .fx .mo { display: inline-flex; gap: 6px; align-items: center; }
 .pp .mi.md .fx .mo i { display: inline-flex; font-style: normal; }
 .pp .mi.md .fx .mo svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.pp .mi.md .ad { flex: none; display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 4px; font: 400 var(--fs-label)/1 var(--font-mono); color: var(--fg-3); background: var(--basalt-800); }
+.pp .mi.md .ad.on { color: var(--accent); }
+.pp .mi.md.sub .tx { padding-inline-start: 12px; border-inline-start: 1px solid var(--line); }
 
 /* ---------- the locked screen (lock.js): the page body is one centred panel over the Share card's terrain ---------- */
 body.locked > main, body.locked > .tail { display: none; }
@@ -179,8 +183,8 @@ body.locked .top { background: #090B0D; border-bottom-color: var(--line-soft); }
 .lock h1 { margin: 18px 0 14px; font: 600 44px/1.1 var(--font-sans); letter-spacing: -.035em; color: var(--fg); }
 .lock p { max-width: 520px; margin: 0 auto 36px; font-size: 16px; line-height: 1.55; color: var(--fg-2); }
 .lock p code { font: 13px var(--font-mono); color: var(--fg); }
-.lock .field { display: flex; align-items: center; gap: 12px; }
-.lock .inp { flex: 1; display: flex; align-items: center; height: 60px; padding: 0 8px 0 18px; background: #0C0F12; border: 1px solid #1A2026; border-radius: 6px; }
+.lock .field { display: flex; flex-wrap: wrap; align-items: center; column-gap: 12px; row-gap: 14px; }
+.lock .inp { flex: 1 1 260px; min-width: 0; display: flex; align-items: center; height: 60px; padding: 0 8px 0 18px; background: #0C0F12; border: 1px solid #1A2026; border-radius: 6px; }
 .lock .inp:focus-within { border-color: var(--accent-line); }
 .lock .inp.bad { border-color: rgba(217, 58, 91, .6); }
 .lock .inp input { flex: 1; min-width: 0; height: 100%; background: none; border: 0; outline: 0; font: 20px var(--font-mono); letter-spacing: .08em; color: var(--fg); }
@@ -188,7 +192,7 @@ body.locked .top { background: #090B0D; border-bottom-color: var(--line-soft); }
 .lock .inp button { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 4px; color: var(--fg-3); }
 .lock .inp button:hover { color: var(--fg); }
 .lock .inp button svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; }
-.lock .btn { height: 60px; padding: 0 28px; border-radius: 8px; font-size: 17px; }
+.lock .btn { flex: 0 0 auto; margin-inline: auto; height: 60px; padding: 0 28px; border-radius: 8px; font-size: 17px; }
 .lock .note { min-height: 18px; margin-top: 16px; font: 14px var(--font-mono); color: var(--garnet); }
 .lock .foot { flex: none; height: var(--foot); display: flex; align-items: center; padding: 0 var(--gut); background: #090B0D; border-top: 1px solid #14191E; font: 12px var(--font-mono); color: var(--fg-3); }
 
@@ -580,7 +584,7 @@ a.tot { color: inherit; text-decoration: none; }
   .scards.n3, .scards.n4 { grid-template-rows: none; }
 }
 @media (max-width: 760px) {
-  :root { --gut: 16px; --head: 56px; }
+  :root { --gut: 16px; --head: 56px; --bar: 89px; }
   /* two rows: the name, the build and the icons, then the pages and the model */
   .top { flex-wrap: wrap; height: auto; gap: 4px 12px; padding-top: 8px; padding-bottom: 8px; }
   .top::after { content: ""; order: 1; flex: 0 0 100%; }
@@ -800,11 +804,10 @@ a.tot { color: inherit; text-decoration: none; }
 
 /* ---------- the Share dialog (share.js): the card over a dimmed, blurred page; its controls are DOM over the canvas ---------- */
 .scrim { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 20px; background: rgba(8, 10, 12, .82); backdrop-filter: blur(6px); }
-.shr { width: min(860px, calc(62 * var(--vw))); outline: none; }
+.shr { position: relative; outline: none; }   /* share.js sets its width */
 .shr .cv { position: relative; }
 .shr canvas { display: block; width: 100%; height: auto; outline: 1px solid rgba(255, 255, 255, .07); }
-.shr .sc1 { position: absolute; top: 0; right: 0; width: 22%; height: 20%; background: radial-gradient(ellipse at 100% 0, rgba(8, 10, 12, .85), rgba(8, 10, 12, 0) 70%); pointer-events: none; }
-.shr .xb { position: absolute; top: 14px; right: 14px; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--fg-3); }
+.shr .xb { display: grid; margin: 0 -8px 6px auto; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--fg-3); }
 .shr .xb:hover { color: var(--fg); }
 /* the buttons rest on a shade that fades out to the left and upward, so they stay clear of the card's footer text */
 .shr .bs { position: absolute; right: 0; bottom: 0; z-index: 1; display: flex; gap: 10px; padding: 34px 16px 10px 96px; }
@@ -812,11 +815,11 @@ a.tot { color: inherit; text-decoration: none; }
   -webkit-mask-image: linear-gradient(to top, #000 60%, transparent); mask-image: linear-gradient(to top, #000 60%, transparent); }
 .shr .bs .btn { background: #090B0D; }
 .shr .note { margin: 12px 0 0; min-height: 18px; text-align: center; font: 400 12.5px/1.4 var(--font-sans); color: var(--fg-3); }
-@media (max-width: 900px) { .shr { width: min(860px, calc(calc(100 * var(--vw)) - 40px)); } .shr .bs { padding: 28px 8px 8px 56px; gap: 6px; } .shr .bs .btn { padding: 0 10px; } }
+@media (max-width: 900px) { .scrim:has(> .shr) { padding-inline: 4px; } .shr .xb { margin-right: 0; } .shr .bs { position: static; flex-wrap: wrap; justify-content: center; gap: 8px; padding: 14px 0 0; } .shr .bs::before { display: none; } .shr .bs .btn { padding: 0 12px; } }   /* no room on the card: under it */
 .mon-tb { display: flex; align-items: baseline; gap: 12px; }
 
 /* ---- the chat drawer (chat.js): a right sidebar under the top bar, over the page ---- */
-#chat { position: fixed; z-index: 15; top: 60px; right: 0; bottom: var(--foot); width: 420px; max-width: calc(100 * var(--vw)); display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--line); box-shadow: -18px 0 36px -14px rgba(0, 0, 0, .85); }
+#chat { position: fixed; z-index: 15; top: var(--bar); right: 0; bottom: var(--foot); width: 420px; max-width: calc(100 * var(--vw)); display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--line); box-shadow: -18px 0 36px -14px rgba(0, 0, 0, .85); }
 #chat { transform: translateX(100%); visibility: hidden; transition: transform .2s ease, visibility 0s linear .2s; }
 #chat.open { transform: none; visibility: visible; transition: transform .2s ease; }
 @media (prefers-reduced-motion: reduce) { #chat, #chat.open { transition: none; } }
@@ -855,12 +858,6 @@ a.tot { color: inherit; text-decoration: none; }
 #chat .pk .mi[aria-checked="true"] { color: var(--fg); }
 #chat .pk .mi .ic.zz { color: var(--accent); }
 #chat .clog { flex: 1; min-height: 0; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
-/* Salty the ninja at the drawer's foot, with a speech bubble, in an empty chat; he fades out when the first message goes */
-#chat .buddy { position: absolute; right: 12px; bottom: 74px; z-index: 2; display: flex; align-items: flex-end; gap: 6px; transition: opacity .35s ease, transform .35s ease; }
-#chat .buddy.gone { opacity: 0; transform: translateY(12px); pointer-events: none; visibility: hidden; transition: opacity .35s ease, transform .35s ease, visibility 0s linear .35s; }
-#chat .buddy .nin { flex: none; width: 72px; height: 72px; padding: 0; border: 0; background: none; cursor: pointer; filter: drop-shadow(0 6px 10px rgba(0, 0, 0, .6)); }
-#chat .buddy .nin img { display: block; width: 100%; height: 100%; }
-#chat .buddy .bub { max-width: 230px; margin-bottom: 44px; padding: 10px 12px; background: var(--basalt-800); border: 1px solid var(--line); border-radius: 10px 10px 2px 10px; font: 400 var(--fs-meta)/1.45 var(--font-sans); color: var(--fg-2); box-shadow: 0 10px 24px -10px rgba(0, 0, 0, .8); }
 #chat.buddy-on .nil { display: none; }
 #chat .nil { margin: auto; max-width: 240px; text-align: center; font: 400 13px/1.5 var(--font-sans); color: var(--fg-3); }
 #chat .cm { display: flex; flex-direction: column; max-width: 88%; min-width: 0; }

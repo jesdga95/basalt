@@ -5,7 +5,13 @@
 // whose sides are multiples of 32 and whose frames x height x width volume fits the budget; frames are paired in time
 // order (the last repeated for an odd count) and each pair becomes one group of 16x16x2 patches. A group is encoded as
 // its own two-frame picture and carries the mean time of its two frames. Decoding goes through the FFmpeg loaded at
-// run time (ffmpeg_api.hpp), from the first frame on, with no seeking.
+// run time (ffmpeg_api.hpp), from the first frame on, with no seeking. A clip that is stored turned (a phone's portrait
+// clip lies on its side, with a matrix that says so) is read upright.
+//
+// An index is a time, index / fps, and its sample is the frame on screen then. A source whose frames are evenly spaced
+// gives the frames at the indices, as the reference does; one whose frames are not (a recording that writes a frame
+// only when its picture changes) gives the frame each sample time shows, so a group's time is when its frames were
+// on screen.
 #pragma once
 
 #include <cstdint>
@@ -31,9 +37,11 @@ struct VideoOptions {
     void* cuda_context = nullptr;      ///< the caller's CUDA context on `gpu` (a CUcontext) for FFmpeg to share
     int64_t gpu_spare = -1;            ///< device bytes NVDEC may take (-1: no limit); a larger stream decodes on the CPU
     /// A model with its own processor: its source indices for `total` frames at `src_fps` (in place of sample_indices),
-    /// and the frames kept at their decoded size (it resizes them itself; max_held_pixels still holds).
+    /// its canvas for upright frames of w x h (in place of fit_video), and its resize of an upright frame to that canvas
+    /// (in place of video_frame_to_canvas; several threads call it at once).
     std::function<std::vector<int64_t>(int64_t total, double src_fps)> sample;
-    bool source_size = false;
+    std::function<Size(int w, int h)> canvas;
+    std::function<Image(Image frame, Size canvas)> resize;
 };
 
 /// The source indices to sample from a video of `total` frames at `src_fps` (no fps: 24).
@@ -52,12 +60,22 @@ std::vector<double> group_times(const std::vector<int64_t>& indices, double src_
 /// itself.
 void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, const Geometry& g, std::vector<float>& out);
 
+/// How a stored frame is turned to be upright, to the nearest quarter turn, mirrored or not: its pixel at (x, y) upright is
+/// the stored one at (x, y), or at (y, x) with `transpose`, counted from the right edge with `flip_x` and from the bottom
+/// with `flip_y`.
+struct Turn {
+    bool transpose = false, flip_x = false, flip_y = false;
+};
+
+/// The turn a display matrix asks for: nine numbers that place the stored pixel (x, y) at (m[0] x + m[3] y, m[1] x + m[4] y).
+Turn turn_of(const int32_t m[9]);
+
 struct Video {
     Size canvas;                       ///< every sampled frame's size after the resize
-    int src_w = 0, src_h = 0;          ///< the decoded frames' size
+    int src_w = 0, src_h = 0;          ///< the decoded frames' size, upright
     int64_t total = 0;                 ///< the source's frame count
     double fps = 0;                    ///< the source's frame rate
-    std::vector<int64_t> indices;      ///< the sampled source frames
+    std::vector<int64_t> indices;      ///< the samples: each the frame on screen at index / fps
     std::vector<uint8_t> frames;       ///< indices.size() frames of the canvas, RGB
     std::string decoder;               ///< "nvdec" or "cpu" (with why NVDEC did not, when it was asked)
     double ms_total = 0, ms_copy = 0, ms_convert = 0;   ///< all of read_video; GPU-to-host copies; the busiest converter

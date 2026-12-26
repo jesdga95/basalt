@@ -68,7 +68,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
   and merges them, so a row's result does not depend on the rows beside it.
-- **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece that ends within its chunk's
+- **Prompt:** chunks of up to 4,096 positions, ending on a 4,096-token grid (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
   part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
@@ -92,7 +92,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 ## Memory
 
 Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of
-4,096 positions (the window and a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with
+6,144 positions (the window and a chunk, 234 MiB with fp16 keys and values), and the 13 global layers grow with
 `--max-context`, up to 1,048,576:
 
 | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
@@ -111,6 +111,18 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 quantized) and a tree window's kept path. A conversation on disk belongs to the cut that saved it: under another one its rings would lie
 in another order, so it is not used there and the prompt is read again.
 
+For late corrections to a long tool result, `--late-edit-checkpoint` (off by default) saves the last complete
+4,096-token chunk boundary before the turn when it is still in the sliding rings. The boundary must cover at least
+8,192 new tokens and lie at most 4,096 tokens behind the completed read. The extra save copies the window state
+and prefix IDs using spare checkpoint capacity. It adds no prompt stop. An edit can reuse it only when the
+whole saved prefix matches. The ordinary turn and root checkpoints have priority.
+
+This applies to single-slot text on one card with `--kv-resident host`, prompt caching enabled and no RAM or
+disk conversation tier. Automatic KV placement keeps the normal checkpoint schedule.
+A nonzero `--prompt-cache-every` takes precedence. Intervals that fall between full chunks use a 2,048-token grid. At 2,048 that interval can stop the
+read up to four times and covers earlier edits, but skips boundaries within 1,024 tokens of the turn.
+For example, with a turn at position 66,558, the single late save can keep 65,536 and the interval ends at 63,488.
+
 ## Slots
 
 One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A
@@ -119,20 +131,32 @@ while it holds a conversation, beside one conversation of the whole `--max-conte
 small buffers; the batch windows' scratch is sized for N slots' rows. `--kv-pool N` and `--kv-pool full` hold a floor as
 for every pooled model, and a start whose `--max-context` or floor does not fit is refused with the numbers.
 
+With one slot, one card, `--kv-resident host --kv int8` and a RAM conversation cache, a restored conversation
+can keep its original global keys and values in the cache budget. On the next switch only new or rewritten
+positions need copying. The sliding-window state is still saved in full. If the retained buffers no longer
+fit, the server can drop them and save the full conversation as usual. `--kv-resident auto` always saves
+the full global KV, even when all global layers end up in host memory.
+
 The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
 log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
-its share of the window's rows, and the slots' drafter blocks run together in passes of four; from 16 slots a round takes
-one row a slot without drafts, which is faster there, and those rounds skip the drafter's view of the rows: once fewer
-slots run, a slot's drafter reads its context from its first drafted round on.
+its share of the window's rows, and the slots' drafter blocks run together in passes of up to 64 rows. A round's blocks
+have the rows its longest ask needs, an even number up to 16. From 16 slots a round takes one row a slot without drafts,
+which is faster there, and those rounds skip the drafter's view of the rows: once fewer slots run, a slot's drafter reads
+its context from its first drafted round on.
 
 ## Drafter
 
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at
-`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies stay
-within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
+so greedy output is the target's token for token. With one slot and the NVFP4 pack, a greedy request at
+`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. This works on a
+single card and on a two-card split when both cards have room for the wider windows at the same layer cut.
+An STQ pack on one card checks up to 32 rows of either.
+These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
+leaves the choice between a repeated passage and the neural drafts to the usual policy.
+Where a repeated passage and the neural drafts differ, the drafts keep a window while their last one was accepted to its end.
+When a whole series window matches and the series fills
 another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
 grammars keep the regular window.
 
@@ -140,8 +164,9 @@ grammars keep the regular window.
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
 second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
-stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
-model keeps free beside its caches, so the tower holds no VRAM between requests. What staging its kernels leaves on the
+stream in two layers at a time. The text model reads a picture's rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
+For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
+beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
 are sized and cut as Meta's processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
@@ -156,6 +181,18 @@ room for at the context and the later cards the rest, so a model that nearly fit
 `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
 with fp16 cells), or two 16 GB cards for the pack.
 
+For one slot on two cards with NVFP4 weights and device-resident INT8 KV, a long linear verification window can
+split each global layer's attention between both cards. Each card computes one of the two KV groups. The first
+eligible window copies the missing history for the second group. Later windows send only new cells and queries
+and return the attention output. A rewind invalidates the affected part of the copy.
+
+The split keeps its layer placement and the full KV reservation. A second copy of one group costs 288 bytes
+per position per shared layer. Only layers whose copies fit in spare memory use both cards. The rest run on the
+card that owns the layer. This applies from position 65,536 for 5–16 rows and 262,144 for 2–4 rows.
+Copying a full prefix needs at least 512 reply tokens left in the request budget. With half the prefix
+already present, 256 suffice. A current copy or one behind by at most 16 positions stays usable even
+at the end of a reply. Rewinding discards the copy from the first rewritten position onward.
+
 ## Chat
 
 The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included, except that
@@ -163,18 +200,31 @@ The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, i
 is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` an update,
 and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:invoke name="...">` and
 `<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
-other than a string read as JSON. The schema of a `json_schema` response format is stated in the system message, as the template
+other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
+request's tools, read as the parser reads it, or from a message that opens with `<atem`. So a tag cannot break off into `<|message|>` or
+lose its colon, a value's closing tag included, a framing token cannot stand in a parameter's value, and a message to a tool cannot end
+without its call. With tools offered every message names its recipient, as in training: the model may leave it out, and then tends to
+make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+With tools offered, a call drafted after prose in a `to=self` message stays plain text. To keep tags from repeating after
+`</atem:function_calls>`, the guard rules out `<` as the next nonblank character. The message can still end, and the
+answer can quote a call.
 
 A JSON response format holds the answer's message: the model reasons before it as always, with tools offered it may call one
 instead, and an update it writes first is returned with the reasoning, so the content is the JSON value alone.
 
-The server uses its local date on each render by default. To keep the same prompt prefix across midnight, send
-`"chat_template_kwargs": {"current_date": "2026-01-02"}` with the conversation's start date on each request to
-`/v1/chat/completions` or `/apply-template`. An omitted or null date uses the server clock. A supplied date must be
-a calendar date in `YYYY-MM-DD` form. The server stores no date between turns. If the conversation crosses midnight,
-include the new date in a later message when the answer depends on it.
+When a request names a session (a session header such as `x-opencode-session-id`, or `session_id`), the server pins
+the date of its first render for that session and writes the pinned date on every later render, so the prompt prefix
+and its cached KV survive midnight. A request with no session identity uses the server's date on each render. An
+explicit `"chat_template_kwargs": {"current_date": "2026-01-02"}` wins over the pin and becomes the pin for later
+requests without one; an omitted or null date uses the pinned or current date. A supplied date must be a calendar
+date in `YYYY-MM-DD` form. Pins are held in memory only (at most 1024 sessions): a restart or an eviction costs one
+re-read, and separate server processes may pin different dates around midnight. A request that never gets an
+answer pins nothing: a refusal, or an engine that died before it answered. `/apply-template` and
+`/v1/messages/count_tokens` show the pinned date when the session has one but never create a pin. If the
+conversation crosses midnight, include the new date in a later message when the answer depends on it.
 
 ## Quality
 

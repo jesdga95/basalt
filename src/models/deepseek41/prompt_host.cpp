@@ -1,12 +1,14 @@
 // src/models/deepseek41/prompt_host.cpp - see prompt_host.hpp.
 #include "models/deepseek41/prompt_host.hpp"
 
+#include "basalt/core/device_copy.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/platform/memory.hpp"
+#include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
@@ -62,15 +64,18 @@ PromptHost::~PromptHost() {
 bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std::string& err) {
     const Geometry& g = m.geo();
     const size_t n = (size_t) g.n_embd;
+    bool has_stq = false;
     bool all_stq = !m.pack().experts.empty();
     for (const ExpertLayer& e : m.pack().experts) {
         slot = std::max<size_t>(slot, (size_t) staged_stride(e));
-        const bool is_stq = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
-        all_stq = all_stq && is_stq;
+        const bool stq = layer_is_exl3(e);
+        has_stq |= stq;
+        all_stq &= stq;
     }
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
-    // The CPU takes at most as many rows as there are pinned experts. Each distinct input serves at least one row.
-    share_rows = std::min(g.n_expert, prefillp::kShareRows);
+    const bool wide_cpu = prefillp::adaptive_cpu_allowed(m.cards(), m.tiers().gpus.cards.size() > 1, has_stq,
+                                                        m.tiers().reproducible, m.tiers().pool_workers) &&
+                          !core::any_integrated_device();
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
         void* v = nullptr;
@@ -79,13 +84,28 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         pinned_ += bytes;
         return true;
     };
-    constexpr unsigned kPortable = cudaHostAllocPortable, kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
+    constexpr unsigned kPortable = cudaHostAllocPortable;
     ring_pieces = pieces;
     bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
               pin(stage[0], stage_cap * slot, kPortable) &&
-              pin(stage[1], stage_cap * slot, kPortable) &&
-              pin(hrows, (size_t) share_rows * n * sizeof(float), kMapped);
-    act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
+              pin(stage[1], stage_cap * slot, kPortable);
+    // Each distinct input serves at least one pair. Quantize all inputs before overwriting them with outputs.
+    auto cpu_buffers = [&](int rows) {
+        if (pin(hrows, (size_t) rows * n * sizeof(float), kPortable)) {
+            act = (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) rows, 64);
+            if (act) {
+                share_rows = rows;
+                return true;
+            }
+            cudaFreeHost(hrows);
+            hrows = nullptr;
+            pinned_ -= (size_t) rows * n * sizeof(float);
+        }
+        cudaGetLastError();
+        return false;
+    };
+    if (ok) ok = (wide_cpu && cpu_buffers(prefillp::kCpuShareRows)) ||
+                 cpu_buffers(std::min(g.n_expert, prefillp::kShareRows));
     if (!ok || !act) {
         cudaGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";

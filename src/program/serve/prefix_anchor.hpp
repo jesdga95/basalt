@@ -22,11 +22,6 @@ struct HeldMeet {
     bool respelled() const { return held > 0 && !exact; }
 };
 
-/// Whether a respelled held prefix ends before the first image (`-1` means no image).
-inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
-    return meet.respelled() && (media_start < 0 || meet.resume <= media_start);
-}
-
 /// Whether `id` is a configured image or video pad token (`< 0` disables that pad).
 inline bool is_media_pad(int64_t id, int64_t image_pad, int64_t video_pad) {
     return (image_pad >= 0 && id == image_pad) || (video_pad >= 0 && id == video_pad);
@@ -59,20 +54,17 @@ HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_
     size_t ioff = 0, joff = 0;
     while (i < h) {
         if (j >= n) return {};
+        // Past a word in other pieces the two go on with the same ids, turn markers without bytes among them, up to the
+        // next such word: compared in one run, or each turn would look up the bytes of the whole conversation.
+        if (ioff == 0 && joff == 0 && held[i] == prompt[j]) {
+            const int64_t same = std::mismatch(held + i, held + i + std::min(h - i, n - j), prompt + j).first - (held + i);
+            i += same;
+            j += same;
+            continue;
+        }
         const std::string_view hb = bytes(held[i]);
         const std::string_view pb = bytes(prompt[j]);
-        if (ioff == 0 && joff == 0) {
-            // An id without bytes (e.g. a chat-template turn marker): match by exact id so a respelled reply
-            // from an earlier turn stays matched across subsequent turns.
-            if (hb.empty() || pb.empty()) {
-                if (!hb.empty() || !pb.empty() || prompt[j] != held[i]) return {};
-                ++i;
-                ++j;
-                continue;
-            }
-        } else if (hb.empty() || pb.empty()) {
-            return {};
-        }
+        if (hb.empty() || pb.empty()) return {};   // an id without bytes meets only itself
         const size_t take = std::min(hb.size() - ioff, pb.size() - joff);
         if (hb.compare(ioff, take, pb.data() + joff, take) != 0) return {};
         ioff += take;
@@ -105,15 +97,13 @@ inline int64_t respell_cap(int64_t grown, int64_t n, int64_t want, int64_t ctx, 
 inline int64_t respell_grown(const HeldMeet& candidate, int64_t n) { return candidate.held + n - candidate.resume; }
 
 /// Why a candidate cannot stand as the respell: `Shorter` - a longer or equal spelling already stands;
-/// `PastMedia` - the media starts inside the span; `NoRoom` - the context leaves the answer no room; `PastCells` -
-/// the cells run out. The cells are judged last, so `PastCells` is the cells alone - the read writes K/V up to the
-/// grown length and backs nothing of its own.
-enum class RespellRefusal { Eligible, Shorter, PastMedia, NoRoom, PastCells };
+/// `NoRoom` - the context leaves the answer no room; `PastCells` - the cells run out. The cells are judged last, so
+/// `PastCells` is the cells alone - the read writes K/V up to the grown length and backs nothing of its own.
+enum class RespellRefusal { Eligible, Shorter, NoRoom, PastCells };
 
 inline RespellRefusal respell_refusal(const HeldMeet& candidate, const HeldMeet& best, int64_t n, int64_t want,
-                                      int64_t ctx, bool clip, int64_t first_image, int64_t backed) {
+                                      int64_t ctx, bool clip, int64_t backed) {
     if (candidate.held <= best.held) return RespellRefusal::Shorter;
-    if (first_image >= 0 && candidate.resume > first_image) return RespellRefusal::PastMedia;
     const int64_t grown = respell_grown(candidate, n);
     if (!respell_cap(grown, n, want, ctx, clip)) return RespellRefusal::NoRoom;
     if (grown > backed) return RespellRefusal::PastCells;
@@ -122,9 +112,8 @@ inline RespellRefusal respell_refusal(const HeldMeet& candidate, const HeldMeet&
 
 // Keep the longest eligible spelling and its answer cap together. An ineligible longer prefix cannot hide a shorter one.
 inline bool respell_offer(const HeldMeet& candidate, int64_t n, int64_t want, int64_t ctx, bool clip,
-                         int64_t first_image, int64_t backed, HeldMeet& best, int64_t& best_cap) {
-    if (respell_refusal(candidate, best, n, want, ctx, clip, first_image, backed) != RespellRefusal::Eligible)
-        return false;
+                         int64_t backed, HeldMeet& best, int64_t& best_cap) {
+    if (respell_refusal(candidate, best, n, want, ctx, clip, backed) != RespellRefusal::Eligible) return false;
     best = candidate;
     best_cap = respell_cap(respell_grown(candidate, n), n, want, ctx, clip);
     return true;
@@ -136,13 +125,22 @@ inline int64_t shared_start(const int32_t* a, int64_t an, const int32_t* b, int6
     return lim > 0 ? std::mismatch(a, a + lim, b).first - a : 0;
 }
 
-/// Whether a respelled held prefix introduces a configured media pad token past the shared prefix.
-inline bool respell_introduces_pad(const int32_t* held, int64_t shared, const HeldMeet& meet,
-                                   int64_t image_pad, int64_t video_pad) {
-    if (!meet.respelled() || (image_pad < 0 && video_pad < 0)) return false;
-    for (int64_t i = shared; i < meet.held; ++i)
-        if (is_media_pad((int64_t) held[i], image_pad, video_pad)) return true;
-    return false;
+/// Whether the pictures a held conversation read are the first of a prompt's, in their order. Their places may differ:
+/// a reply in other pieces moves what comes after it.
+template <class Image>
+bool leads_pictures(const std::vector<Image>& held, const std::vector<Image>& prompt) {
+    return held.size() <= prompt.size() &&
+           std::equal(held.begin(), held.end(), prompt.begin(), [](const Image& a, const Image& b) { return a.hash == b.hash; });
+}
+
+/// Whether the media pad tokens of a respelled held prefix are pictures of both: as many as in the prompt's tokens it
+/// stands for, and none when the held conversation read no picture (`pictures`).
+inline bool respell_keeps_pads(const int32_t* prompt, const int32_t* held, const HeldMeet& meet, bool pictures,
+                               int64_t image_pad, int64_t video_pad) {
+    if (!meet.respelled() || (image_pad < 0 && video_pad < 0)) return true;
+    const auto pad = [&](int32_t id) { return is_media_pad(id, image_pad, video_pad); };
+    const auto of_held = std::count_if(held, held + meet.held, pad);
+    return (pictures || of_held == 0) && of_held == std::count_if(prompt, prompt + meet.resume, pad);
 }
 
 /// Whether the held ids from `k` on spell the bytes of the prompt's tokens from `k` on: the model wrote the start of

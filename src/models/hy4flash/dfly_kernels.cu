@@ -1,12 +1,14 @@
 // src/models/hy4flash/dfly_kernels.cu - kernels of the DFly2 drafter (include/basalt/models/hy4flash/dfly_kernels.hpp).
 #include "basalt/models/hy4flash/dfly_kernels.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "kernels/kv_latent.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <stdexcept>
+#include <type_traits>
 
 namespace basalt::models::hy4flash {
 namespace {
@@ -90,27 +92,33 @@ __global__ void expand_v_kernel(const uint16_t* __restrict__ kvb, const float* _
     }
 }
 
-__global__ void gather_kernel(const uint16_t* __restrict__ cache, const int32_t* __restrict__ cells, int width, uint16_t* __restrict__ out) {
+template <typename T>
+__global__ void gather_kernel(const T* __restrict__ cache, const int32_t* __restrict__ cells, int width, uint16_t* __restrict__ out) {
     const int j = blockIdx.x;
-    const uint16_t* src = cache + (size_t) (cells ? cells[j] : j) * width;
-    for (int c = threadIdx.x; c < width; c += blockDim.x) out[(size_t) j * width + c] = src[c];
+    const T* src = cache + (size_t) (cells ? cells[j] : j) * width;
+    uint16_t* dst = out + (size_t) j * width;
+    for (int c = threadIdx.x; c < width; c += blockDim.x) {
+        if constexpr (std::is_same_v<T, float>) dst[c] = __half_as_ushort(__float2half_rn(src[c]));
+        else dst[c] = src[c];
+    }
 }
 
-// An FP8 row: 512 E4M3 codes, four fp32 scales (one per 128 codes), 64 BF16 rope values.
-__global__ void gather_fp8_kernel(const uint8_t* __restrict__ cache, const int32_t* __restrict__ cells, uint16_t* __restrict__ out) {
+template <KvRow F>
+__global__ void gather_packed_kernel(const uint8_t* __restrict__ cache, const int32_t* __restrict__ cells, uint16_t* __restrict__ out) {
     const int j = blockIdx.x;
-    const uint8_t* src = cache + (size_t) (cells ? cells[j] : j) * kFp8RowBytes;
-    const float* scale = reinterpret_cast<const float*>(src + kDflyRank);
-    const uint16_t* rope = reinterpret_cast<const uint16_t*>(src + kDflyRank + 16);
+    constexpr int stride = kv_row_bytes(F);
+    const uint8_t* src = cache + (size_t) (cells ? cells[j] : j) * stride;
     for (int c = threadIdx.x; c < kDflyRowWidth; c += blockDim.x) {
-        uint16_t v;
-        if (c < kDflyRank) {
-            const float f = __half2float(__half(__nv_cvt_fp8_to_halfraw(src[c], __NV_E4M3))) * scale[c >> 7];
-            v = __half_as_ushort(__float2half_rn(f));   // exact: the value is an fp16 one
+        float f;
+        if constexpr (F == KvRow::Fp8) {
+            const float* scale = reinterpret_cast<const float*>(src + kDflyRank);
+            const uint16_t* rope = reinterpret_cast<const uint16_t*>(src + kDflyRank + 16);
+            f = c < kDflyRank ? __half2float(__half(__nv_cvt_fp8_to_halfraw(src[c], __NV_E4M3))) * scale[c >> 7]
+                              : __uint_as_float((uint32_t) rope[c - kDflyRank] << 16);
         } else {
-            v = __half_as_ushort(__float2half_rn(__uint_as_float((uint32_t) rope[c - kDflyRank] << 16)));
+            f = kv_latent_value<F>(src, c);
         }
-        out[(size_t) j * kDflyRowWidth + c] = v;
+        out[(size_t) j * kDflyRowWidth + c] = __half_as_ushort(__float2half_rn(f));
     }
 }
 
@@ -140,9 +148,21 @@ void dfly_gather_rows(const uint16_t* cache, const int32_t* cells, int n, int wi
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
-void dfly_gather_rows_fp8(const uint8_t* cache, const int32_t* cells, int n, uint16_t* out, void* stream) {
+void dfly_gather_rows(const float* cache, const int32_t* cells, int n, int width, uint16_t* out, void* stream) {
     if (n < 1) return;
-    gather_fp8_kernel<<<n, 192, 0, (cudaStream_t) stream>>>(cache, cells, out);
+    gather_kernel<<<n, 192, 0, (cudaStream_t) stream>>>(cache, cells, width, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void dfly_gather_packed(const uint8_t* cache, const int32_t* cells, int n, KvRow row, uint16_t* out, void* stream) {
+    if (n < 1) return;
+    const auto st = (cudaStream_t) stream;
+    switch (row) {
+        case KvRow::Fp8: gather_packed_kernel<KvRow::Fp8><<<n, 192, 0, st>>>(cache, cells, out); break;
+        case KvRow::Int8: gather_packed_kernel<KvRow::Int8><<<n, 192, 0, st>>>(cache, cells, out); break;
+        case KvRow::Nvfp4: gather_packed_kernel<KvRow::Nvfp4><<<n, 192, 0, st>>>(cache, cells, out); break;
+        default: throw std::invalid_argument("dfly_gather_packed: expected a packed sparse cache");
+    }
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

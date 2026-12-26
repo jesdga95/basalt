@@ -53,10 +53,15 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax), k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
     g_ = c.take<float>(C * (size_t) F), u_ = c.take<float>(C * (size_t) F);
     act_ = c.take<uint8_t>(fp8::act_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F})));
+    // A dense model's E4M3 caches take no context-wide fp16 buffers: a full layer's attention derives its keys in passes
+    // (AttnPrompt::planes) over the run from k_ to act_'s end. While it runs the preparation has read the projections k_
+    // and v_ hold, the products have read act_, and g_ and u_ are not written yet; its own rows, q_ and qp_, lie before k_.
+    if (c.base) planes_ = k_, plane_bytes_ = (size_t) (c.base + c.at - reinterpret_cast<uint8_t*>(k_));
     if (mlp_nvfp4) a4m_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, (size_t) F))), gsm_ = c.take<float>(C);
-    size_t one = 0;   // a full layer's cache cell whose keys are its values
-    for (int l = 0; l < g.n_layers; ++l)
-        if (g.shape(l).one) one = std::max(one, (size_t) g.shape(l).n_kv * g.shape(l).hd);
+    size_t one = 0;   // a full layer's cache cell whose keys are its values, where they take context-wide buffers
+    if (g.moe() || kv != KvType::F8)
+        for (int l = 0; l < g.n_layers; ++l)
+            if (g.shape(l).one) one = std::max(one, (size_t) g.shape(l).n_kv * g.shape(l).hd);
     k16_ = one ? c.take<uint16_t>((size_t) context * one) : nullptr;
     v16_ = one && kv == KvType::F8 ? c.take<uint16_t>((size_t) context * one) : nullptr;
     if (!g.moe()) return;
@@ -99,9 +104,11 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::init(const Gemma4Model& m, std::string& err) {
     m_ = &m;
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&copy_, cudaStreamNonBlocking, lo) != cudaSuccess ||
         cudaEventCreateWithFlags(&copied_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&copied_[1], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&done_[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -112,15 +119,13 @@ bool PromptPath::init(const Gemma4Model& m, std::string& err) {
         err = "out of memory for the prompt path\x27s staging";
         return false;
     }
-    int lo = 0, hi = 0;
-    cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, hi) != cudaSuccess) {
+    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, lo) != cudaSuccess) {
         cudaGetLastError();
         err = "cannot create the prompt path\x27s stream";
         return false;
     }
     if (m.geo().moe() &&
-        (cudaStreamCreateWithFlags(&moe_, cudaStreamNonBlocking) != cudaSuccess ||
+        (cudaStreamCreateWithPriority(&moe_, cudaStreamNonBlocking, lo) != cudaSuccess ||
          cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
          cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess)) {
         cudaGetLastError();
@@ -160,33 +165,46 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
     if (!tier) return true;
     if (!m.experts()->prompt_begin(st, err)) return false;
     // every copy lands (the promotions the last window queued too); with experts off the card, the copies beside the
-    // homes give the staging its room
+    // homes give the staging its room (and when copies are lendable, lend if KV took VRAM)
     if (m.stage_experts() > 0) tier->shrink();
     tier->settle();
     const int NE = g.n_expert;
-    ram_.assign((size_t) g.n_layers, {});
     int most = 0;
-    for (int l = 0; l < g.n_layers; ++l) {
-        int n = 0;
-        for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
-        most = std::max(most, n);
-    }
-    if (most > m.stage_experts()) {
-        if (m.stage_experts() > 0) tier->grow();
-        err = "the prompt's staging holds " + std::to_string(m.stage_experts()) + " experts a layer, a layer has " +
-              std::to_string(most) + " off the card";
-        return false;
-    }
-    if (most > 0) {
+    for (int attempt = 0;; ++attempt) {
+        ram_.assign((size_t) g.n_layers, {});
+        most = 0;
+        for (int l = 0; l < g.n_layers; ++l) {
+            int n = 0;
+            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            most = std::max(most, n);
+        }
+        if (most > m.stage_experts()) {
+            if (lent_) { std::string e; tier->reclaim(e, /*restore=*/true); lent_ = false; }
+            if (m.stage_experts() > 0) tier->grow();
+            err = "the prompt's staging holds " + std::to_string(m.stage_experts()) + " experts a layer, a layer has " +
+                  std::to_string(most) + " off the card";
+            return false;
+        }
+        if (most == 0) break;
         stage_n_ = most;
         // zeroed bytes after the last blob: the products' last loads read past it
         const size_t bytes = 2 * (size_t) most * m.stage_slot() + 4096;
-        if (cudaMalloc((void**) &staging_, bytes) != cudaSuccess || cudaMemset(staging_, 0, bytes) != cudaSuccess) {
-            cudaGetLastError();
-            staging_ = nullptr;
+        if (cudaMalloc((void**) &staging_, bytes) == cudaSuccess && cudaMemset(staging_, 0, bytes) == cudaSuccess) break;
+        cudaGetLastError();
+        if (staging_) { cudaFree(staging_); staging_ = nullptr; }
+        stage_n_ = 0;
+        if (attempt >= 2 || tier->frozen() || tier->main_card_homes() > 0) {
+            if (lent_) { std::string e; tier->reclaim(e, /*restore=*/true); lent_ = false; }
             if (m.stage_experts() > 0) tier->grow();
             err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
             return false;
+        }
+        const size_t max_bytes = 2 * (size_t) m.stage_experts() * m.stage_slot() + 4096;
+        if (attempt == 0 && tier->partial_lend() && tier->lend(max_bytes)) {
+            lent_ = true;
+        } else {
+            tier->lend_all();
+            lent_ = true;
         }
     }
     began_ = true;
@@ -221,7 +239,13 @@ void PromptPath::end() {
         staging_ = nullptr;
         stage_n_ = 0;
     }
-    if (m_->stage_experts() > 0) m_->tier()->grow();
+    if (lent_ && m_->tier()) {
+        std::string e;
+        if (!m_->tier()->reclaim(e, /*restore=*/true))
+            basalt::log::warn("basalt gemma4", "the expert tier stays small after prompt: %s", e.c_str());
+        lent_ = false;
+    }
+    if (m_->stage_experts() > 0 && m_->tier()) m_->tier()->grow();
 }
 
 void PromptPath::issue(int l) {
@@ -265,12 +289,12 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     const int32_t* pos = io_ + kChunk;
     if (staging_)
         for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l);
-    constexpr int kSlice = 4;   // layers a paced slice launches
+    constexpr int kSlice = 2;   // layers a paced slice launches
     for (int l = 0; l < g.n_layers; ++l) {
         if (paced && l % kSlice == 0) {   // the slice's share of the step budget: its rows times its part of the layers
             const int i = l / kSlice;
             if (i >= 2) cudaEventSynchronize(pace_[i % 2]);   // the slice before the last has run
-            model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
+            model::beside_take(model::beside_slice_cost(rows, std::min(kSlice, g.n_layers - l), g.n_layers, pos0));
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
@@ -289,12 +313,14 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.span = span, a.k_norm = w.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m.kv_type();
         a.kv = caches[(size_t) l];
-        if (s.one) {   // its keys rotated once into fp16, read in place with the values
+        if (s.one && k16_) {   // its keys rotated once into fp16, read in place with the values
             const bool f8 = m.kv_type() == KvType::F8;
             derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
             a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
             a.sh.one = false;
             a.kv_type = KvType::F16;
+        } else if (s.one) {   // the same, as many keys at a time as the chunk's spent buffers hold
+            a.planes = planes_, a.plane_bytes = plane_bytes_;
         }
         a.out = q_;   // the projections are spent
         attn_prompt(a, rows, st);
@@ -357,15 +383,23 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             fp4d::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, a4m_, gsm_, nullptr, st);
             fp4d::product(w.gate.w, w.gate.scale, F, E, a4m_, gsm_, rows, g_, F, false, st);
             fp4d::product(w.up.w, w.up.scale, F, E, a4m_, gsm_, rows, u_, F, false, st);
-            gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
-            fp4d::quantize(g_, rows, F, F, a4m_, gsm_, st);
+            if (gelu_quantize_fits(F, true)) {   // both products have read a4m_ and gsm_
+                gelu_quantize(g_, u_, rows, g.n_ff, F, a4m_, gsm_, st);
+            } else {
+                gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
+                fp4d::quantize(g_, rows, F, F, a4m_, gsm_, st);
+            }
             fp4d::product(w.down.w, w.down.scale, E, F, a4m_, gsm_, rows, mlp_, E, false, st);
         } else {
             fp8::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, act_, nullptr, st);
             const fp8::Segment gu[2] = {{w.gate.w, w.gate.rows, w.gate.scale, g_, F}, {w.up.w, w.up.rows, w.up.scale, u_, F}};
             fp8::gemm_segmented(gu, 2, E, act_, rows, fp8::Epilogue::Store, st);
-            gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
-            fp8::quantize(g_, rows, F, F, act_, st);
+            if (gelu_quantize_fits(F, false)) {   // the product has read act_
+                gelu_quantize(g_, u_, rows, g.n_ff, F, act_, nullptr, st);
+            } else {
+                gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
+                fp8::quantize(g_, rows, F, F, act_, st);
+            }
             fp8::gemm(w.down.w, E, F, w.down.scale, act_, rows, mlp_, E, fp8::Epilogue::Store, st);
         }
         if (g.moe()) cudaStreamWaitEvent(st, join_ev_, 0);

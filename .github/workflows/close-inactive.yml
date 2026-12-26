@@ -46,7 +46,7 @@ jobs:
             github.hook.before('request', (options) => { options.headers['x-github-api-version'] = '2026-03-10'; });
             const MAINTAINERS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
             const SKIP_LABEL = 'keep-open';
-            const MESSAGE = "This issue was closed because of inactivity. If it's still happening, reply here with the details and we'll reopen it.";
+            const MESSAGE = "This issue was closed because of inactivity. If it's still happening, reply here with the details and it can be reopened.";
             const days = Number(process.env.INACTIVE_DAYS);
             const staleDays = Number(process.env.STALE_DAYS);
             for (const [name, value] of [['INACTIVE_DAYS', days], ['STALE_DAYS', staleDays]]) {
