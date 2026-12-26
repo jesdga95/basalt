@@ -34,6 +34,7 @@ struct Prefill::Run {
     Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err)
         : owner(owner), tokens(tokens), n(n), pos0(pos0), err(err) {}
     bool execute();
+    bool execute_grouped(bool& handled);
     bool finish();
     const uint8_t* remote_blob(int64_t l, int32_t e);
     int64_t chunk_len(int64_t at) { return std::min(at == 0 && head > 0 ? head : m.T, n - at); }
@@ -75,7 +76,9 @@ struct Prefill::Run {
 
 struct Prefill::Run::Chunk {
     struct Experts;
-    Chunk(Run& run, int64_t c0) : run(run), c0(c0), T(run.chunk_len(c0)), p0(run.pos0 + c0) {}
+    Chunk(Run& run, int64_t c0, int64_t lb, int64_t le)
+        : run(run), c0(c0), T(run.chunk_len(c0)), p0(run.pos0 + c0), c_lb(lb), c_le(le) {}
+    Chunk(Run& run, int64_t c0) : Chunk(run, c0, run.LB, run.LE) {}
     bool execute();
     bool inputs();
     /// `side`: the upload goes on the copy stream, after this stream's work so far (the last chunk's reads of the buffer), and
@@ -111,6 +114,7 @@ struct Prefill::Run::Chunk {
     void adapt_experts(int64_t l, const int32_t* experts, int n, int64_t rows, const int32_t* bounds, const void* h, basalt::adapter::Num h_num,
                        int64_t h_start, void* down, basalt::adapter::Num down_num, const float* const* down_scale = nullptr);
     int finish();
+    bool finish_grouped_step(uint16_t* rb_dst);
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     bool copy_ahead(int64_t L);
     bool stage(int sl, const StreamEntry& en, size_t bytes, bool skip, std::string& error);
@@ -156,6 +160,12 @@ struct Prefill::Run::Chunk {
     const bool expert_steps = owner.adapted_experts();
     int64_t c0;
     const int64_t T, p0;
+    const int64_t c_lb, c_le;
+    bool grouped = false;
+    bool grouped_first = false;
+    bool grouped_last = false;
+    bool grouped_stage_live = false;
+    uint16_t* grouped_rb_host = nullptr;
     bool ple_pending = ple_on;
     cudaEvent_t ple_wait = nullptr;          // the side upload's event the compute stream still has to wait for
     enum class HistoryStage : uint8_t { Undecided, InlineFull, AsyncFull, Sparse };

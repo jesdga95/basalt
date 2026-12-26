@@ -26,6 +26,15 @@ bool Prefill::Run::Chunk::inputs() {
     for (int64_t t = 0; t < T; ++t) basalt::kernels::qsa_step_fill(m.steps_host.data() + t * basalt::kernels::kStepCount, p0 + t, s);
     cudaMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4,
                     cudaMemcpyHostToDevice, m.cs);
+    if (grouped && !grouped_first) {
+        if (cudaMemcpyAsync(m.Rb, grouped_rb_host, (size_t) T * D * sizeof(uint16_t), cudaMemcpyHostToDevice, m.cs) !=
+            cudaSuccess) {
+            err = "prefill: uploading grouped BF16 residual rows failed";
+            return false;
+        }
+        for (int64_t l = 0; l < c_lb; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        return true;
+    }
     // a chunk whose PLE gather is done (read ahead during the previous chunk) lands its rows here too, ahead of the expert
     // stream's copies: queued after them on the one H2D engine, the rows' upload would wait for all the experts they
     // started (the first chunk's gather is still running: its rows land before layer 1)
@@ -125,7 +134,7 @@ bool Prefill::Run::Chunk::inputs() {
             return run.ple_gather(c0, b, run.ple_next_err);
         });
     for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
-    for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+    for (int64_t l = 0; l < c_lb; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
     return true;
 }
 

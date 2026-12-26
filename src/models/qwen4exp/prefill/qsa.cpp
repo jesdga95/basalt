@@ -78,7 +78,7 @@ bool Prefill::Run::Chunk::use_sparse_history(const core::QsaState& st, int64_t g
 
 // Decide staging mode once per upcoming QSA layer and launch full-history H2D behind intervening GDN layers.
 bool Prefill::Run::Chunk::stage_history(int64_t l) {
-    if (p0 == 0 || !m.history_copy || history_stage != HistoryStage::Undecided) return true;
+    if (grouped_stage_live || p0 == 0 || !m.history_copy || history_stage != HistoryStage::Undecided) return true;
     int64_t qsa_l = l;
     while (qsa_l < LE && !core::is_qsa_layer(g, qsa_l)) ++qsa_l;
     if (qsa_l == LE) return true;
@@ -184,16 +184,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // it.  --exp kv_stage_mode=1 reads all.
     static const bool disk_full = basalt::core::exp_flag("kv_stage_mode", 0) == 1;
     const int64_t disk_blocks = disk_kv ? p0 / s.page_size : 0;
-    const bool disk_selected = disk_blocks >= 3 * T && !disk_full &&
+    const bool disk_selected = !grouped_stage_live && disk_blocks >= 3 * T && !disk_full &&
                                (uint64_t) ((disk_blocks + 31) / 32) * sizeof(uint32_t) <= m.attn_bytes;
-    if (staged && m.history_busy) {
+    if (staged && !grouped_stage_live && m.history_busy) {
         if (cudaStreamWaitEvent(m.cs, m.history_done, 0) != cudaSuccess) {
             err = "prefill: waiting for history stream";
             return false;
         }
         m.history_busy = false;
     }
-    if (staged && mode != HistoryStage::AsyncFull && !sparse_history) {
+    if (staged && !grouped_stage_live && mode != HistoryStage::AsyncFull && !sparse_history) {
         if (disk_kv) {
             if (!st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(m.stage, m.ident_table),
                                              (p0 + s.page_size - 1) / s.page_size, m.cs, err,
@@ -247,31 +247,56 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (disk_kv) {
         const int64_t b0 = p0 / s.page_size;
         const int64_t b_complete = (p0 + T) / s.page_size;
-        if (b0 < st.kv_disk->flushed_blocks(st.kv_disk_layer))
-            st.kv_disk->rewind_blocks(st.kv_disk_layer, b0);
-        else if (b0 > st.kv_disk->flushed_blocks(st.kv_disk_layer)) {
-            if (!st.kv_disk->flush_committed(st.kv_disk_layer, b0, err)) return false;
-        }
-        if (b_complete > b0) {
-            // flush the blocks this chunk completed, [b0, b_complete), from the stage
-            basalt::kernels::QsaAttnPools src = pools_of(m.stage, m.ident_table);
-            const int64_t row_off = b0 * s.n_head_kv * s.page_size;
-            if (st.kv_int8) {
-                src.k_q += row_off * s.head_dim;
-                src.v_q += row_off * s.head_dim;
-                src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
-                src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
-            } else {
-                // unquantized FP16 KV: the staging pools are raw fp16, no scales
-                src.k_pool += row_off * s.head_dim;
-                src.v_pool += row_off * s.head_dim;
+        if (grouped_stage_live) {
+            if (b_complete > b0) {
+                const basalt::kernels::QsaAttnPools full_stage = pools_of(m.stage, m.ident_table);
+                if (m.history_copy != nullptr && m.stage_append_done != nullptr && m.history_done != nullptr) {
+                    if (!st.kv_disk->begin_flush_from_stage(st.kv_disk_layer, full_stage, b0, b_complete - b0, m.cs,
+                                                            m.history_copy, m.stage_append_done, m.history_done, err))
+                        return false;
+                } else {
+                    basalt::kernels::QsaAttnPools src = full_stage;
+                    const int64_t row_off = b0 * s.n_head_kv * s.page_size;
+                    if (st.kv_int8) {
+                        src.k_q += row_off * s.head_dim;
+                        src.v_q += row_off * s.head_dim;
+                        src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                        src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                    } else {
+                        src.k_pool += row_off * s.head_dim;
+                        src.v_pool += row_off * s.head_dim;
+                    }
+                    if (!st.kv_disk->flush_from_stage(st.kv_disk_layer, src, b0, b_complete - b0, m.cs, err))
+                        return false;
+                }
             }
-            if (!st.kv_disk->flush_from_stage(st.kv_disk_layer, src, b0, b_complete - b0, m.cs, err)) return false;
-        }
-        if ((p0 + T) % s.page_size != 0) {
-            if (!st.kv_disk->copy_tail_block_to_ring(st.kv_disk_layer, pools_of(m.stage, m.ident_table), b_complete,
-                                                     m.cs, err))
-                return false;
+        } else {
+            if (b0 < st.kv_disk->flushed_blocks(st.kv_disk_layer))
+                st.kv_disk->rewind_blocks(st.kv_disk_layer, b0);
+            else if (b0 > st.kv_disk->flushed_blocks(st.kv_disk_layer)) {
+                if (!st.kv_disk->flush_committed(st.kv_disk_layer, b0, err)) return false;
+            }
+            if (b_complete > b0) {
+                // flush the blocks this chunk completed, [b0, b_complete), from the stage
+                basalt::kernels::QsaAttnPools src = pools_of(m.stage, m.ident_table);
+                const int64_t row_off = b0 * s.n_head_kv * s.page_size;
+                if (st.kv_int8) {
+                    src.k_q += row_off * s.head_dim;
+                    src.v_q += row_off * s.head_dim;
+                    src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                    src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                } else {
+                    // unquantized FP16 KV: the staging pools are raw fp16, no scales
+                    src.k_pool += row_off * s.head_dim;
+                    src.v_pool += row_off * s.head_dim;
+                }
+                if (!st.kv_disk->flush_from_stage(st.kv_disk_layer, src, b0, b_complete - b0, m.cs, err)) return false;
+            }
+            if ((p0 + T) % s.page_size != 0) {
+                if (!st.kv_disk->copy_tail_block_to_ring(st.kv_disk_layer, pools_of(m.stage, m.ident_table), b_complete,
+                                                         m.cs, err))
+                    return false;
+            }
         }
     } else if (bulk_d2h) {
         if (cudaEventRecord(m.stage_append_done, m.cs) != cudaSuccess ||
