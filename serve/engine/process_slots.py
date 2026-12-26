@@ -11,8 +11,8 @@ from serve.engine.process_lines import request_err
 
 
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
-# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds - unless the
-# shared start is short beside the prompt and that conversation (`pick_slot`).
+# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds - unless
+# that conversation is more than twice as long as the shared start (`pick_slot`).
 SHARED_HEAD_MIN = 1024
 
 
@@ -532,6 +532,9 @@ class EngineSlots:
         that slot is busy and reuses it on a new conversation rather than taking an unowned slot.
         A session may also continue its own latest turn checkpoint when the client omits the reply's thinking.
         A shared system prompt alone does not continue a conversation.
+        A shared start does not take the slot of a conversation more than twice as long while a slot the
+        prompt may take (the session's own included) is empty, or holds next to nothing else and costs far
+        less to take.
         `prefer` (see `slot_hint`): the slot this request's last pass ended in. Where no free slot holds a start of the
         prompt, it is taken instead of the least recently used one (that would wipe another conversation), when it covers
         some of the prompt and is this session's or unowned.
@@ -571,16 +574,26 @@ class EngineSlots:
                 return prefer
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
-        def place(pool: list[int]) -> int:
-            # a short shared start is not worth the longer conversation it would overwrite while a slot is empty
-            # (the slot this request's last pass ended in stays its choice)
+        def place(pool: list[int], own=()) -> int:
+            # a shared start is not worth a conversation more than twice as long, which would be read again when it goes on
+            # (a slot whose latest turn the prompt continues, or where this request's last pass ended, stays its choice
+            # unless another session owns it)
             top = best(pool)
-            own_pass = top == prefer and self.slot_owner.get(top) in (None, session)
-            head = 0 if own_pass or held_prefix(top) > 0 or is_cancelled(top) else shared_head(top)
+            own_turn = (top == prefer or top in turns) and self.slot_owner.get(top) in (None, session)
+            head = 0 if own_turn or held_prefix(top) > 0 or is_cancelled(top) else shared_head(top)
+            if not 0 < head * 2 < self.slot_held[top]:
+                return top
+            pool = [*pool, *own]
             empty = [b for b in pool if self.slot_held[b] == 0]
-            if empty and 0 < head * 2 < min(self.slot_held[top], size):
+            if empty:
                 return min(empty, key=lambda b: self.slot_used[b])
-            return top
+
+            def cost(b):   # tokens to read again: the slot's own beyond the shared start, and the start this slot lacks
+                return self.slot_held[b] + head - 2 * shared_head(b)
+            # else one with next to nothing of its own: short chats may take turns in it, and part once they have grown
+            low = min((b for b in pool if b == top or self.slot_held[b] - shared_head(b) < SHARED_HEAD_MIN),
+                      key=lambda b: (cost(b), self.slot_used[b]))
+            return low if cost(low) * 8 < cost(top) else top
 
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
@@ -593,7 +606,7 @@ class EngineSlots:
                     or hinted:
                 return top
         if unowned:
-            return place(unowned)
+            return place(unowned, mine)
         if mine:
             # An idle slot holding no tokens has no conversation to protect.
             empty = [b for b in free if self.slot_held[b] == 0]
