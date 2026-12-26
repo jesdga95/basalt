@@ -742,11 +742,11 @@ int main() {
         check(agrees(full, fit) && agrees(full - 1, tight), "--gpu-plan agrees with both MXFP8 embedding placements");
 
         ask.req.kv_host_vmm = ask.req.kv_host_vmm_auto = true;
-        const uint64_t free = full + kAutoUncounted;   // the window graphs still need room
+        const uint64_t free = full;   // the window graphs still need room
         const auto automatic = plan_auto_placement(p8, ask.req, ctx, kv, free, true, te_bytes, 0);
         const auto dev = kv_floor_shape(p8, kv, ctx, 1, false, kRows, 2 * kMiB);
         const auto fits = [&](uint64_t weights) {
-            return device_kv_fits(dev, 0, automatic.workspace, automatic.reserve + kAutoUncounted, automatic.conv, free - weights);
+            return device_kv_fits(dev, 0, automatic.workspace, automatic.reserve, automatic.conv, free - weights);
         };
         check(automatic.map_embd_host && automatic.host_embedding == te_bytes && !fits(all_weights) && fits(automatic.gpu_weights),
               "auto moves the MXFP8 embedding before spilling global KV");
