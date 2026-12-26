@@ -1,4 +1,4 @@
-// src/kernels/cuda/window_gemm.cuh - the decode window products' kernel for NVFP4, BF16 and Q8 matrices (see
+// src/kernels/cuda/window_gemm.cuh - the decode window products' kernel for NVFP4, BF16, Q8 and MXFP8 matrices (see
 // include/basalt/kernels/window_gemm.hpp; FP8 runs window_gemm_sliced.cuh).  No kernel is instantiated here.
 //
 // A work item is RS rows of each of NM matrices over one slice of K. Each warp owns MW tiles of 16 rows.
@@ -69,9 +69,13 @@ __device__ __forceinline__ const WMap* maps_of(const TmArgs& p) { return p.wmap;
 template <int F, int RS, int NM, int CH, int ST>
 struct Cfg {
     static constexpr int kThreads = 32 * NM * RS / 16;   // with one 16-row tile per warp
-    static constexpr int CB = F == (int) Format::Q8 ? CH : F == (int) Format::Bf16 ? 2 * CH : CH / 2;   // weight bytes per row per chunk
+    static constexpr int CB = F == (int) Format::Q8 || F == (int) Format::Mxfp8 ? CH
+                              : F == (int) Format::Bf16                              ? 2 * CH
+                                                                                     : CH / 2;   // weight bytes per row per chunk
     static constexpr int P = CB / 16;                                        // 16-byte pieces per row per chunk
-    static constexpr int SB = F == (int) Format::Nvfp4 ? (CH / 64) * RS * 4 : F == (int) Format::Q8 ? RS * (CH / 16) : 0;   // scale bytes per matrix per chunk
+    static constexpr int SB = F == (int) Format::Nvfp4 ? (CH / 64) * RS * 4
+                              : F == (int) Format::Q8 || F == (int) Format::Mxfp8 ? RS * (CH / 16)
+                                                                                  : 0;   // scale bytes per matrix per chunk
     static constexpr int MB = RS * CB + SB;                                  // bytes per matrix per stage
     static constexpr int kStage = NM * MB;
     static constexpr int kSmem = ST * kStage;
@@ -82,7 +86,7 @@ struct Cfg {
 
 // the piece a row's 16-byte piece q lands on in shared memory (bank spread for the reads below)
 template <int F, int P> __device__ __forceinline__ int swz(int r) {
-    if constexpr (F == (int) Format::Q8) return P >= 8 ? (r & 1) << 2 : 0;
+    if constexpr (F == (int) Format::Q8 || F == (int) Format::Mxfp8) return P >= 8 ? (r & 1) << 2 : 0;
     else if constexpr (F == (int) Format::Bf16) return P >= 16 ? (r & 1) << 3 : 0;
     else if constexpr (P >= 8) return (r & 3) << 1;
     else if constexpr (P == 4) return ((r >> 1) & 1) << 1;
@@ -132,6 +136,11 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(f1), "f"(f0));
     return h;
 }
+// two codes of a Q8 (int8) or MXFP8 (E4M3) matrix as bf16x2, exact
+template <bool kMx> __device__ __forceinline__ unsigned code_bf16x2(unsigned x) {
+    if constexpr (kMx) return e4m3x2_bf16x2(x & 0xffffu);
+    else return s8x2_bf16(x);
+}
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     unsigned d;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
@@ -167,7 +176,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     const Args& a = arg_of(p);
     const WMap* const wmap = maps_of(p);
     using C = Cfg<F, RS, NM, CH, ST>;
-    constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
+    constexpr bool kBf16 = F == (int) Format::Bf16, kMx = F == (int) Format::Mxfp8;
+    constexpr bool kQ8 = F == (int) Format::Q8 || kMx;   // MXFP8 shares Q8's planes and copies
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
     static_assert(!TM || (F == (int) Format::Nvfp4 && RS % 32 == 0 && RS <= 128), "window gemm: tensor-copied stages");
     constexpr int MBP = RS * C::CB + (TM ? KB * 512 : C::SB);   // a matrix's bytes in a stage (TM: whole 128-row scale lines)
@@ -328,9 +338,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             for (int t = 0; t < NT; ++t) acc[mt][t][0] = acc[mt][t][1] = acc[mt][t][2] = acc[mt][t][3] = 0.0f;
 
         // Narrow windows can hold the current and next activations. At NT == 3 and 4 the tensor-copy
-        // kernels recycle each slice as it is consumed, keeping just one chunk live.
+        // and MXFP8 kernels recycle each slice as it is consumed, keeping just one chunk live.
         constexpr bool kAhead = NT <= 2;
-        constexpr bool kSlide = TM && (NT == 3 || NT == 4);
+        constexpr bool kSlide = (TM || kMx) && (NT == 3 || NT == 4);
         constexpr int kHoldB = NT <= 4 ? KB : 1;
         uint4 na[kHoldB][NT], nb[kHoldB][NT];
         auto load_x = [&](int i) {
@@ -400,18 +410,29 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         const int pc = 4 * b + c;
                         const uint4 w0 = *(const uint4*) (q0 + ((pc ^ swz<F, C::P>(r0l)) << 4));
                         const uint4 w1 = *(const uint4*) (q1 + ((pc ^ swz<F, C::P>(r1l)) << 4));
-                        const __half* ss = (const __half*) (sm + RS * C::CB);
                         const int jb = 2 * b + (c >> 1);
-                        const unsigned short s0 = __bfloat16_as_ushort(__float2bfloat16_rn(__half2float(ss[r0l * (CH / 32) + jb])));
-                        const unsigned short s1 = __bfloat16_as_ushort(__float2bfloat16_rn(__half2float(ss[r1l * (CH / 32) + jb])));
-                        const unsigned sc0 = s0 | ((unsigned) s0 << 16), sc1 = s1 | ((unsigned) s1 << 16);
+                        unsigned sc0, sc1;
+                        if constexpr (kMx) {   // MXFP8: the scale's bf16 bits as they are
+                            const unsigned short* ss = (const unsigned short*) (sm + RS * C::CB);
+                            const unsigned t0 = ss[r0l * (CH / 32) + jb], t1 = ss[r1l * (CH / 32) + jb];
+                            sc0 = t0 | (t0 << 16);
+                            sc1 = t1 | (t1 << 16);
+                        } else {
+                            const __half* ss = (const __half*) (sm + RS * C::CB);
+                            const unsigned short s0 =
+                                __bfloat16_as_ushort(__float2bfloat16_rn(__half2float(ss[r0l * (CH / 32) + jb])));
+                            const unsigned short s1 =
+                                __bfloat16_as_ushort(__float2bfloat16_rn(__half2float(ss[r1l * (CH / 32) + jb])));
+                            sc0 = s0 | ((unsigned) s0 << 16);
+                            sc1 = s1 | ((unsigned) s1 << 16);
+                        }
                         const unsigned u0[4] = {w0.x, w0.y, w0.z, w0.w}, u1[4] = {w1.x, w1.y, w1.z, w1.w};
 #pragma unroll
                         for (int s = 0; s < 4; ++s) {
-                            a0[s] = bf16x2_mul(s8x2_bf16(u0[s]), sc0);
-                            a1[s] = bf16x2_mul(s8x2_bf16(u1[s]), sc1);
-                            a2[s] = bf16x2_mul(s8x2_bf16(u0[s] >> 16), sc0);
-                            a3[s] = bf16x2_mul(s8x2_bf16(u1[s] >> 16), sc1);
+                            a0[s] = bf16x2_mul(code_bf16x2<kMx>(u0[s]), sc0);
+                            a1[s] = bf16x2_mul(code_bf16x2<kMx>(u1[s]), sc1);
+                            a2[s] = bf16x2_mul(code_bf16x2<kMx>(u0[s] >> 16), sc0);
+                            a3[s] = bf16x2_mul(code_bf16x2<kMx>(u1[s] >> 16), sc1);
                         }
                     } else {
                         const int pc = 2 * b + (c >> 1), half = (c & 1) * 8;
@@ -600,9 +621,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             }
                             float* dst = y + cg * ld + r;
                             // Add, pinned as the compiler contracted it: one tile of columns rounds the product, then
-                            // adds; wider tiles fuse the two (a row's bits differ between the widths)
+                            // adds; wider tiles fuse the two (a row's bits differ between the widths).
+                            // MXFP8 rounds the product at every width: a row's bits are the same in any window
                             if (epi == (int) Epilogue::Add)
-                                *dst = NT == 1 ? __fadd_rn(*dst, __fmul_rn(acc[mt][t][j], sc)) : __fmaf_rn(acc[mt][t][j], sc, *dst);
+                                *dst = NT == 1 || kMx ? __fadd_rn(*dst, __fmul_rn(acc[mt][t][j], sc)) : __fmaf_rn(acc[mt][t][j], sc, *dst);
                             else *dst = v;
                         }
             };

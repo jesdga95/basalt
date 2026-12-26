@@ -242,6 +242,8 @@ void parity_q8(int64_t rows, int64_t K) {
     cudaFree(d_blk); cudaFree(d_pl); cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
 }
 
+#include "window_gemm_parity_mxfp8.inc"
+
 // q, k, v as one call: each matrix against the reference
 void parity_multi(wg::Format fmt) {
     const int64_t K = 5120;
@@ -625,7 +627,7 @@ void parity_drafter_ffn(int64_t N, int64_t ff) {
 void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool swiglu, bool random = false,
                 std::initializer_list<int> Ts = {1, 8, 16, 32, 48, 64}) {
     const size_t wb = fmt == wg::Format::F8 ? (size_t) rows * K : fmt == wg::Format::Bf16 ? (size_t) rows * K * 2
-                      : fmt == wg::Format::Q8 ? (size_t) rows * K / 32 * 34 : np::bytes(rows, K);
+                      : fmt == wg::Format::Q8 || fmt == wg::Format::Mxfp8 ? (size_t) rows * K / 32 * 34 : np::bytes(rows, K);
     const size_t per = swiglu ? 2 * wb : wb;
     const int copies = (int) std::max<size_t>(2, (512u << 20) / per + 1);
     std::vector<uint8_t*> d_w((size_t) copies * (swiglu ? 2 : 1));
@@ -899,6 +901,7 @@ int main(int argc, char** argv) {
         bench_call("FP4 head 248320x5120", wg::Format::Nvfp4, 248320, 5120, false);
         bench_call("F8 head 248320x5120", wg::Format::F8, 248320, 5120, false);
         bench_call("Q8 gate 17408x5120", wg::Format::Q8, 17408, 5120, false);
+        bench_call("MXFP8 gate 17408x5120", wg::Format::Mxfp8, 17408, 5120, false);
         return 0;
     }
     for (const Shape& sh : kShapes) parity(sh);
@@ -907,6 +910,12 @@ int main(int argc, char** argv) {
     parity_multi(wg::Format::F8);
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);
+    parity_mxfp8(5120, 5120);
+    parity_mxfp8(9216, 3072);
+    parity_mxfp8(96, 3072);
+    parity_mxfp8(3072, 256);
+    parity_mxfp8(12288, 3072);
+    parity_mxfp8(3072, 3072);
     parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
     parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
     parity_drafter_ffn(2048, 6144);

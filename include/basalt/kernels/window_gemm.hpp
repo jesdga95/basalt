@@ -25,10 +25,17 @@ enum class Format {
     Bf16,    // [rows][K]
     Q8,      // Q8_0 in planes: int8 codes [rows][K], then fp16 scales [rows][K / 32] (q8_planes); a code times its scale
              // rounds to bf16
+    Mxfp8,   // MXFP8 in planes: E4M3 codes [rows][K], then bf16 scales [rows][K / 32] (mxfp8_planes), 2^(d - 127) per block
 };
 
 /// Q8_0 blocks (rows x K, ggml's 34-byte blocks) into Q8 planes, the same bytes, `planes` distinct from `blocks`.
 void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream);
+
+/// MXFP8 blocks (rows x K, 132 bytes per 128 values: 4 exponent bytes d[0..3], then 128 E4M3 codes, code v using d[v / 32])
+/// into MXFP8 planes, `planes` distinct from `blocks`.  Adds to *inexact (device int32, the caller clears it) the nonzero
+/// codes whose d is outside 10..246: there the product might leave bf16's normal range.  A block with d 255 (scale inf)
+/// counts all 32 of its codes, since even zero codes give NaN.
+void mxfp8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, int32_t* inexact, void* stream);
 
 /// Bytes of a window's activations for K values per row: [16][K] bf16.
 std::size_t act_bytes(int64_t K);
