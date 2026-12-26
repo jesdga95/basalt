@@ -47,6 +47,55 @@ class PureTest(unittest.TestCase):
                     isolate.check(rows, size, paths)
                 self.assertIsInstance(caught.exception.code, str)
 
+    def test_check_rejects_more_than_eight_drives(self):
+        paths = [f"/dev/sd{c}" for c in "abcdefghi"]
+        with self.assertRaises(SystemExit) as caught:
+            isolate.check([[0, 512, 0, 0]], 512, paths)
+        self.assertIn("1 to 8 drives", caught.exception.code)
+
+    def test_parse_rejects_bad_path_rows(self):
+        base = pack_map([[0, 1024, 0, 4096], [1024, 100, 1, 8192]])
+        bad = []
+
+        zero = bytearray(base)
+        struct.pack_into("<Q", zero, 24, 0)
+        bad.append(("zero drives", bytes(zero), "size does not match"))
+
+        nine = pack_map([[0, 512, 0, 0]], size=512, paths=tuple(f"/dev/sd{c}" for c in "abcdefghi"))
+        bad.append(("nine drives", nine, "size does not match"))
+
+        tail = bytearray(base)
+        nul = tail.index(b"\0", 32, 96)
+        tail[nul + 1] = ord("x")
+        bad.append(("bytes after NUL", bytes(tail), "after its terminator"))
+
+        unterminated = bytearray(base)
+        unterminated[32:96] = b"A" * 64
+        bad.append(("unterminated path", bytes(unterminated), "not terminated"))
+
+        nonprintable = bytearray(base)
+        nonprintable[37] = 0x01
+        bad.append(("non-printable path", bytes(nonprintable), "non-printable"))
+
+        for name, data, message in bad:
+            with self.subTest(name):
+                with self.assertRaises(SystemExit) as caught:
+                    isolate.parse(data)
+                self.assertIn(message, caught.exception.code)
+
+    def test_parse_rejects_unsafe_drive_paths(self):
+        rows = [[0, 512, 0, 0]]
+        for path in ("/dev/.", "/dev/..", "/dev/../sda", "/dev//sda", "/dev/mapper/foo", "/dev/", "/dev/./sda"):
+            with self.subTest(path):
+                with self.assertRaises(SystemExit) as caught:
+                    isolate.parse(pack_map(rows, size=512, paths=(path,)))
+                self.assertIn("not a raw", caught.exception.code)
+
+    def test_parse_accepts_a_strict_view_map(self):
+        view = "/dev/mapper/basalt-0123456789abcdef-0"
+        size, paths, rows = isolate.parse(pack_map([[0, 512, 0, 0]], size=512, paths=(view,)))
+        self.assertEqual((size, paths, rows), (512, [view], [[0, 512, 0, 0]]))
+
     def test_plan_coalesces_and_compacts_views(self):
         rows = [[0, 1024, 0, 4096], [1024, 1024, 0, 5120], [2048, 100, 1, 8192]]
         views, offsets = isolate.plan(rows, ["/dev/sda", "/dev/sdb"], [1 << 30, 1 << 30])
@@ -108,7 +157,9 @@ class ApplyTest(unittest.TestCase):
         stat_mode = stat.S_IFBLK if stat_mode is None else stat_mode
 
         def fake_exists(path):
-            return path in exists or real_exists(path)
+            if path in set(self.view_paths):
+                return path in exists
+            return real_exists(path)
 
         def fake_stat(path):
             if path in set(self.view_paths):
@@ -157,6 +208,75 @@ class ApplyTest(unittest.TestCase):
         self.assertIsInstance(caught.exception.code, str)
         removes = [r for r in self.runs if r[:2] == ["dmsetup", "remove"]]
         self.assertEqual(removes, [["dmsetup", "remove", self.view_names[0]]])
+        with open(self.map, "rb") as f:
+            self.assertEqual(f.read(), self.original)
+        self.assertEqual(os.listdir(self.tmp.name), ["pack.map"])
+
+    def test_apply_rejects_a_map_that_already_names_views(self):
+        view = "/dev/mapper/basalt-0123456789abcdef-0"
+        original = pack_map([[0, 1024, 0, 0]], size=1024, paths=(view,))
+        with open(self.map, "wb") as f:
+            f.write(original)
+        with self.assertRaises(SystemExit) as caught:
+            isolate.apply(self.map, self.pack, "alice")
+        self.assertIn("read-only views", caught.exception.code)
+        with open(self.map, "rb") as f:
+            self.assertEqual(f.read(), original)
+        self.assertEqual(os.listdir(self.tmp.name), ["pack.map"])
+
+    def test_failed_create_restores_the_view_it_replaced(self):
+        old_table = "0 4 linear /dev/sda 8\n"
+        present = {self.view_names[0]: old_table}
+        tables = {self.view_names[0]: old_table}
+        created = []
+
+        def fake_run(argv, **kw):
+            self.runs.append(list(argv))
+            if argv[:2] == ["dmsetup", "info"]:
+                return SimpleNamespace(returncode=0 if argv[2] in present else 1, stderr="")
+            if argv[:2] == ["dmsetup", "table"]:
+                if argv[2] in tables:
+                    return SimpleNamespace(returncode=0, stderr="", stdout=tables[argv[2]])
+                return SimpleNamespace(returncode=1, stderr="no table", stdout="")
+            if argv[:2] == ["dmsetup", "remove"]:
+                if argv[2] in present:
+                    del present[argv[2]]
+                    del tables[argv[2]]
+                    return SimpleNamespace(returncode=0, stderr="")
+                return SimpleNamespace(returncode=1, stderr="")
+            if argv[:2] == ["dmsetup", "create"]:
+                if argv[2] == self.view_names[1]:
+                    return SimpleNamespace(returncode=1, stderr="no free minor")
+                table = kw.get("input", "")
+                created.append((argv[2], table))
+                present[argv[2]] = table
+                tables[argv[2]] = table.rstrip("\n")
+                return SimpleNamespace(returncode=0, stderr="")
+            return SimpleNamespace(returncode=0, stderr="")
+
+        p_run, p_exists, p_stat, p_sleep = self.patch_fs()
+        p_run_override = mock.patch.object(isolate, "run", fake_run)
+        with p_run, p_run_override, p_exists, p_stat, p_sleep:
+            with self.assertRaises(SystemExit) as caught:
+                isolate.apply(self.map, self.pack, "alice")
+        self.assertIn("no free minor", caught.exception.code)
+        self.assertEqual(present, {self.view_names[0]: old_table})
+        self.assertNotIn(self.view_names[1], tables)
+        self.assertEqual(created[-1], (self.view_names[0], old_table))
+        self.assertTrue(all("--readonly" in call and "--addnodeoncreate" in call
+                            for call in self.runs if call[:2] == ["dmsetup", "create"]))
+        with open(self.map, "rb") as f:
+            self.assertEqual(f.read(), self.original)
+        self.assertEqual(os.listdir(self.tmp.name), ["pack.map"])
+
+    def test_missing_view_node_rolls_back_the_created_view(self):
+        p_run, p_exists, p_stat, p_sleep = self.patch_fs(exists=set())
+        with p_run, p_exists, p_stat, p_sleep:
+            with self.assertRaises(SystemExit) as caught:
+                isolate.apply(self.map, self.pack, "alice")
+        self.assertIn("did not appear", caught.exception.code)
+        self.assertEqual([r for r in self.runs if r[:2] == ["dmsetup", "remove"]],
+                         [["dmsetup", "remove", self.view_names[0]]])
         with open(self.map, "rb") as f:
             self.assertEqual(f.read(), self.original)
         self.assertEqual(os.listdir(self.tmp.name), ["pack.map"])

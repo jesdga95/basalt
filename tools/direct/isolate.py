@@ -9,6 +9,7 @@ Refused: an inconsistent map, overlaps, unknown drives, or a view that dmsetup c
 """
 import hashlib
 import os
+import re
 import stat
 import struct
 import subprocess
@@ -39,21 +40,35 @@ def device_bytes(path):
         os.close(fd)
 
 
+def path_kind(path):
+    """Return "view", "raw", or None for a path a map may name."""
+    if re.fullmatch(r"/dev/mapper/basalt-[0-9a-f]{16}-[0-7]", path):
+        return "view"
+    if re.fullmatch(r"/dev/[A-Za-z0-9._-]+", path) and path not in ("/dev/.", "/dev/.."):
+        return "raw"
+    return None
+
+
 def parse(data):
     if len(data) < 32 or data[:8] != MAGIC:
         fail("the map is not a PUMICE01 map")
     pieces, size, ndrives = struct.unpack_from("<QQQ", data, 8)
-    if not ndrives or ndrives > 64 or len(data) != 32 + 64 * ndrives + 32 * pieces:
+    if not 1 <= ndrives <= 8 or len(data) != 32 + 64 * ndrives + 32 * pieces:
         fail("the map's size does not match its piece and drive counts")
     paths = []
     for i in range(ndrives):
-        raw = data[32 + 64 * i: 96 + 64 * i].split(b"\0", 1)[0]
-        try:
-            path = raw.decode("ascii")
-        except UnicodeDecodeError:
-            fail("the map names a drive with non-ASCII bytes")
-        if not path.startswith("/dev/") or any(c.isspace() for c in path):
-            fail(f"the map's drive path {path!r} is not an absolute device path")
+        row = data[32 + 64 * i: 96 + 64 * i]
+        nul = row.find(b"\0")
+        if nul < 1:
+            fail(f"the map's drive path {i} is empty or not terminated")
+        if any(row[nul + 1:]):
+            fail(f"the map's drive path {i} has bytes after its terminator")
+        raw = row[:nul]
+        if any(c < 0x20 or c > 0x7e for c in raw):
+            fail(f"the map's drive path {i} has non-printable bytes")
+        path = raw.decode("ascii")
+        if path_kind(path) is None:
+            fail(f"the map's drive path {path!r} is not a raw /dev/ drive or a basalt read-only view")
         paths.append(path)
     rows = []
     base = 32 + 64 * ndrives
@@ -66,6 +81,10 @@ def parse(data):
 def check(rows, size, paths):
     if size <= 0:
         fail("the pack is empty")
+    if not 1 <= len(paths) <= 8:
+        fail("the map must name 1 to 8 drives")
+    if len(rows) > size // SECTOR + 1:
+        fail(f"{len(rows)} pieces would exceed the reader's limit of {size // SECTOR + 1}")
     at, used = 0, set()
     for i, (file, length, d, raw) in enumerate(rows):
         if file != at:
@@ -79,8 +98,6 @@ def check(rows, size, paths):
         if length % SECTOR and (i != len(rows) - 1 or file + length != size):
             fail(f"map piece at byte {file} ends at {file + length}, inside a sector")
         at, used = file + length, used | {d}
-        if len(rows) > size // SECTOR + 1:
-            fail(f"{len(rows)} pieces would exceed the reader's limit of {size // SECTOR + 1}")
     if at != size:
         fail(f"the map covers {at} of the pack's {size} bytes")
     if used != set(range(len(paths))):
@@ -89,6 +106,8 @@ def check(rows, size, paths):
 
 def plan(rows, paths, sizes):
     """Return (intervals per drive, each row's view offset); every interval is exact bytes, sectors rounded up."""
+    if not 1 <= len(paths) <= 8:
+        fail("the map must name 1 to 8 drives")
     by_drive = [[] for _ in paths]
     row_iv = [None] * len(rows)
     for i, (file, length, d, raw) in enumerate(rows):
@@ -132,8 +151,9 @@ def names(pack, user, count):
 
 
 def run(argv, **kw):
+    kw.setdefault("stdout", subprocess.DEVNULL)
     try:
-        return subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, **kw)
+        return subprocess.run(argv, stderr=subprocess.PIPE, text=True, **kw)
     except OSError as e:
         fail(f"cannot run {argv[0]}: {e.strerror}")
 
@@ -142,12 +162,61 @@ def remove(name):
     res = run(["dmsetup", "remove", name])
     if res.returncode:
         print(f"setup: could not remove view {name}", file=sys.stderr)
+        return False
+    return True
+
+
+def view_table(name):
+    res = run(["dmsetup", "table", name], stdout=subprocess.PIPE)
+    if res.returncode:
+        fail(f"cannot read the table of the existing view {name}: {res.stderr.strip()}")
+    table = (res.stdout or "").strip()
+    if not table:
+        fail(f"the existing view {name} has an empty table")
+    return table + "\n"
+
+
+def wait_view(name, path):
+    def ready():
+        try:
+            return os.path.exists(path) and stat.S_ISBLK(os.stat(path).st_mode)
+        except OSError:
+            return False
+
+    for _ in range(30):
+        if ready():
+            return True
+        time.sleep(0.1)
+    run(["dmsetup", "mknodes", name])
+    for _ in range(20):
+        if ready():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def restore_view(name, table, path):
+    """Put an old view back after a failed replacement; best effort, reporting what it could not restore."""
+    if run(["dmsetup", "info", name]).returncode == 0:
+        if not remove(name):
+            print(f"setup: rollback could not remove view {name} to restore it", file=sys.stderr)
+            return False
+    res = run(["dmsetup", "create", name, "--readonly", "--addnodeoncreate"], input=table)
+    if res.returncode:
+        print(f"setup: rollback could not recreate old view {name}: {res.stderr.strip()}", file=sys.stderr)
+        return False
+    if not wait_view(name, path):
+        print(f"setup: rollback recreated {name}, but its node did not appear at {path}", file=sys.stderr)
+        return False
+    return True
 
 
 def apply(map_path, pack, user):
     with open(map_path, "rb") as f:
         data = f.read()
     size, paths, rows = parse(data)
+    if any(path_kind(p) != "raw" for p in paths):
+        fail("the map already names read-only views; isolate needs a map of raw drives")
     check(rows, size, paths)
     views, offsets = plan(rows, paths, [device_bytes(p) for p in paths])
     count = len(paths)
@@ -156,30 +225,25 @@ def apply(map_path, pack, user):
     if any(len(p.encode()) > 63 for p in view_paths):
         fail("a view path is longer than the map's 63-byte drive paths")
     created = []
+    replaced = []
     tmp = None
+    done = False
     try:
         for name, table, view_path, (sectors, _) in zip(view_names, tables(paths, views), view_paths, views):
             existing = run(["dmsetup", "info", name]).returncode == 0
+            old_table = None
             if existing:
+                old_table = view_table(name)
                 gone = run(["dmsetup", "remove", name]).returncode == 0
                 if not gone or run(["dmsetup", "info", name]).returncode == 0:
                     fail(f"the view {name} is in use or cannot be removed; stop programs using the old map")
+                replaced.append((name, old_table))
             res = run(["dmsetup", "create", name, "--readonly", "--addnodeoncreate"], input=table)
             if res.returncode:
                 fail(f"cannot make the read-only view {name}: {res.stderr.strip()}")
             created.append(name)
-            for _ in range(30):
-                if os.path.exists(view_path) and os.stat(view_path).st_mode & 0o170000 == 0o060000:
-                    break
-                time.sleep(0.1)
-            else:
-                run(["dmsetup", "mknodes", name])
-                for _ in range(20):
-                    if os.path.exists(view_path) and os.stat(view_path).st_mode & 0o170000 == 0o060000:
-                        break
-                    time.sleep(0.1)
-                else:
-                    fail(f"the view {name} did not appear at {view_path}")
+            if not wait_view(name, view_path):
+                fail(f"the view {name} did not appear at {view_path}")
             if device_bytes(view_path) != sectors * SECTOR:
                 fail(f"the view {name} is not the size of the pack's extents on {view_path}")
         out = bytearray(MAGIC)
@@ -194,8 +258,9 @@ def apply(map_path, pack, user):
             f.write(out)
         os.replace(tmp, map_path)
         tmp = None
+        done = True
     finally:
-        if sys.exc_info()[0] is not None:
+        if not done:
             if tmp is not None:
                 try:
                     os.unlink(tmp)
@@ -203,6 +268,8 @@ def apply(map_path, pack, user):
                     pass
             for name in reversed(created):
                 remove(name)
+            for name, old_table in reversed(replaced):
+                restore_view(name, old_table, f"/dev/mapper/{name}")
 
 
 if __name__ == "__main__":

@@ -43,9 +43,9 @@ public:
     /// Starts a batch; the last one was waited for. The region's destinations are idle on the card.
     void start(const Blob* blobs, int n);
     /// The drives are done with blob `i` of the batch: work behind `order` sees it.
-    bool landed(int i) const { return state_[i].load(std::memory_order_acquire) == 1; }
+    bool landed(int i) const { return i >= 0 && i < kMost && state_[i].load(std::memory_order_acquire) == 1; }
     bool failed() const { return failed_.load(std::memory_order_acquire); }
-    bool busy() const { return busy_; }
+    bool busy() const { return busy_.load(std::memory_order_acquire); }
     /// wait() would not block.
     bool idle() { std::lock_guard<std::mutex> g(mu_); return done_; }
     /// The whole batch ended; false when a read failed.
@@ -62,10 +62,11 @@ private:
     Impl* p_ = nullptr;
     uint8_t* data_ = nullptr;
     uint64_t bytes_ = 0;
+    uint64_t pack_bytes_ = 0;
     std::vector<Blob> batch_;
     std::atomic<int> state_[kMost]{};
     std::atomic<bool> failed_{false};
-    bool busy_ = false;
+    std::atomic<bool> busy_{false};
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
