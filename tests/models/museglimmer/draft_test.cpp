@@ -39,6 +39,30 @@ void need(const model::Result& e, const char* what) {
     }
 }
 
+// A picture's rows are the next draft's context as text is, so the draft after one may not depend on what an earlier chunk
+// left in the scratch: the text in front of the picture, then text that the picture replaces.
+void check_picture(model::ModelSession& s, int n_embd) {
+    constexpr int kText = 64, kPicture = 64;
+    int32_t text[kText], ids[2][16] = {};
+    for (int i = 0; i < kText; ++i) text[i] = 1000 + i * 37;
+    std::vector<float> picture((size_t) kPicture * n_embd);
+    for (size_t i = 0; i < picture.size(); ++i) picture[i] = (float) ((int) (i % 17) - 8) / 4;
+    float conf[2][16] = {};
+    int n[2] = {};
+    for (int k = 0; k < 2; ++k) {
+        model::PrefillRequest p;
+        p.tokens = text, p.n_tokens = p.total_tokens = kText;
+        need(s.prefill_chunk(p), "text before the picture");
+        p.pos = kText;
+        if (k == 1) need(s.prefill_chunk(p), "text the picture replaces");
+        need(s.prefill_embeddings(picture.data(), kPicture, kText, {}, {}), "picture");
+        need(s.draft_begin(text[0], kText + kPicture, 15), "draft after the picture");
+        need(s.draft_end(ids[k], conf[k], 15, n[k], {}), "draft_end after the picture");
+    }
+    check(n[0] == 15 && n[1] == 15 && std::memcmp(ids[0], ids[1], sizeof ids[0]) == 0 &&
+          std::memcmp(conf[0], conf[1], sizeof conf[0]) == 0, "the draft after a picture comes from the picture's own rows");
+}
+
 // With the same causal prefix each row must have exactly the same logits in either width, across the attention groups.
 // `widest`: 64 rows on an NVFP4 pack, 32 on an STQ one.
 void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req, int widest) {
@@ -81,6 +105,7 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req, int wide
         }
         check(exact, "every logit matches the regular blocks at lookup width " + std::to_string(n));
     }
+    check_picture(s, solo.model->desc().n_embd);
 }
 
 }  // namespace

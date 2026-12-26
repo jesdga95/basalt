@@ -594,7 +594,7 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
     constexpr int kTile = 256;   // tokens of a product's tile
     const int part = (n + PromptLane::kParts * kTile - 1) / (PromptLane::kParts * kTile) * kTile;
     const size_t row = bk::tp_row10_bytes(E);
-    const bool drafted = ds_ && tokens;
+    const bool drafted = ds_ != nullptr;   // a picture's rows are the drafter's context too
     for (int l = 0; l < g_.n_layers; ++l) {
         for (int r = 0; r < kTensorCards; ++r) {
             const core::OnDevice on(ts.devs[r]);
