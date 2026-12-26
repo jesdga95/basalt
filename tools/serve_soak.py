@@ -112,7 +112,7 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
             if not line.startswith("data:"):
                 continue
             d = line[5:].strip()
-            if d == "[DONE]":
+            if req.kind == "openai" and d == "[DONE]":
                 break
             try:
                 j = json.loads(d)
@@ -127,6 +127,8 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
                 for c in j.get("choices", []):
                     piece = (c.get("delta") or {}).get("content") or (c.get("delta") or {}).get("reasoning_content")
             else:
+                if j.get("type") == "message_stop":
+                    break
                 if j.get("type") == "error":
                     req.err = str(j)[:200]
                 if j.get("type") == "content_block_delta":
@@ -140,6 +142,9 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
                 if cancel_after and len(req.chunks) >= cancel_after:
                     req.cancelled = True
                     return
+        else:
+            if not req.err:
+                req.err = "stream ended before " + ("[DONE]" if req.kind == "openai" else "message_stop")
         req.tokens = usage if usage is not None else len(req.chunks)
     except Exception as e:  # noqa: BLE001
         req.err = f"{type(e).__name__}: {e}"

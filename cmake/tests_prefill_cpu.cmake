@@ -286,6 +286,9 @@ if(BUILD_TESTING)
   # NVFP4 on the CPU tier: AVX2/AVX-512 dots vs plain C, the expert with its tail scales vs a double reference
   basalt_gpu_test(NAME native_expert_parity_nvfp4 COMMAND native_expert_parity --synthetic nvfp4/nvfp4 nvfp4/nvfp4)
   set_tests_properties(native_expert_parity_nvfp4 PROPERTIES TIMEOUT 120)
+  # A different shape exercises the requested row strides in the generator and the reference paths.
+  basalt_gpu_test(NAME native_expert_parity_nvfp4_1536 COMMAND native_expert_parity --synthetic nvfp4/nvfp4@1536:1536)
+  set_tests_properties(native_expert_parity_nvfp4_1536 PROPERTIES TIMEOUT 120)
   add_executable(exl3_rows_parity tests/kernels/exl3_rows_parity.cpp)
   target_include_directories(exl3_rows_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(exl3_rows_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})

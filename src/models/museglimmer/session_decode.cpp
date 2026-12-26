@@ -190,7 +190,10 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const int64_t V = g_.n_vocab;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
-    if (ds_ && !no_context(v)) note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
+    if (ds_) {
+        if (no_context(v)) draft_reset(r.pos + r.n_tokens);   // a rewind can put these missing rows inside the old ring
+        else note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
+    }
     head_rows_ = h;
     if (h == 0) return;
     cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);

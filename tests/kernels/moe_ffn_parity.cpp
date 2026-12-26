@@ -630,12 +630,16 @@ int main(int argc, char** argv) {
         std::printf("  %-10s %2d rows  %8.1f us   %s%7.1f GB/s\n", name, rows, us, bytes > 0 ? "" : "(not weight bound) ", bytes > 0 ? bytes / us * 1e-3 : 0.0);
     };
     for (int rows : {1, 8, 32}) {
+        std::vector<float> xb((size_t) rows * H);
+        for (int r = 0; r < rows; ++r)
+            std::memcpy(&xb[(size_t) r * H], &x[(size_t) (r % T) * H], (size_t) H * sizeof(float));
+        float* x2 = up(xb);
         float* l2; int32_t* i2; float* w2;
         CK(cudaMalloc(&l2, (size_t) rows * RR * 4)); CK(cudaMemset(l2, 0, (size_t) rows * RR * 4));
         CK(cudaMalloc(&i2, (size_t) rows * K * 4)); CK(cudaMalloc(&w2, (size_t) rows * K * 4));
-        bench("router", rows, [&] { moe::router(dx, dw, rows, H, RR, l2, RR, nullptr); }, 0);
+        bench("router", rows, [&] { moe::router(x2, dw, rows, H, RR, l2, RR, nullptr); }, 0);
         bench("top_k", rows, [&] { moe::top_k(l2, RR, rows, E, K, i2, w2, nullptr); }, 0);
-        cudaFree(l2); cudaFree(i2); cudaFree(w2);
+        cudaFree(x2); cudaFree(l2); cudaFree(i2); cudaFree(w2);
     }
     // An always-on shared expert is equivalent to a saturated positive gate.
     {
