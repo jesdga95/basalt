@@ -17,6 +17,10 @@ namespace basalt::kernels {
 
 constexpr unsigned long long kHostWaitNs = 600000000000ull;
 
+static __device__ __noinline__ bool host_wait_give_up(unsigned long long* word, unsigned long long waited, unsigned long long code) {
+    return wait_give_up_inline(word, waited, kHostWaitNs, code);
+}
+
 /// Until `ready()`: polls it every `nap` ns. `word`: wait_abort_device_word().
 template <class Ready>
 __device__ __forceinline__ void host_wait(Ready&& ready, unsigned long long* word, unsigned kind, unsigned nap = 64) {
@@ -28,7 +32,7 @@ __device__ __forceinline__ void host_wait(Ready&& ready, unsigned long long* wor
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
         if (t0 == 0) t0 = now;
         const unsigned long long waited = now - t0;
-        if (word != nullptr && waited >= kWaitPollNs && wait_give_up(word, waited, kHostWaitNs, wait_abort_code_of(kWaitHostAnswer, kind, 0u, 0u))) return;
+        if (word != nullptr && waited >= kWaitPollNs && host_wait_give_up(word, waited, wait_abort_code_of(kWaitHostAnswer, kind, 0u, 0u))) return;
     }
 }
 

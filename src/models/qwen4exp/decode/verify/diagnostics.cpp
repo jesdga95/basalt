@@ -55,7 +55,7 @@ std::string released_note(bool drained) {
 
 bool Verifier::release_gpu_waits(int timeout_ms) {
     released_.store(true);
-    // the bounded device waits (mid chain, commit finisher) fall through; set before the flags, which let the plan's copy go on
+    // the bounded device waits (mid chain, commit finisher, the host's answers) fall through; set before the flags, which let the plan's copy go on
     basalt::kernels::wait_abort_release();
     basalt::platform::store_fence();
     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here reaches
