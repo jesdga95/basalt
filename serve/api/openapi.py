@@ -41,10 +41,15 @@ def _schemas() -> dict:
     image_url = {"oneOf": [{"type": "string", "minLength": 1},
                           {"type": "object", "properties": {"url": {"type": "string", "minLength": 1},
                                                            "detail": {"type": "string"}}, "required": ["url"]}]}
+    image_region = {"type": "array", "minItems": 4, "maxItems": 4,
+                    "items": {"type": "integer", "minimum": 0},
+                    "description": "Upright pixel edges [left, top, right, bottom]. Right and bottom are exclusive. "
+                                   "The UUID retains the whole image."}
     image_types = ["image_url", "input_image", "image"]
     uuid_images = [_ref(name) for name in ("ImageUploadPart", "ImageReferencePart",
                                          "MessagesImageUploadPart", "MessagesImageReferencePart")]
     without_uuid_images = {"not": {"anyOf": [
+        {"properties": {"type": {"enum": image_types}}, "required": ["type", "uuid_crop"]},
         {"properties": {"type": {"enum": image_types}}, "required": ["type", "uuid"]},
         {"properties": {"type": {"enum": ["image_url", "input_image"]}, "image_url": {"type": "null"}},
          "required": ["type", "image_url"]}]}}
@@ -63,16 +68,19 @@ def _schemas() -> dict:
                                                                        "reasoning_wrap_up": _WRAP_UP}}}},
         "TextPart": text_part,
         "ImagePart": image_part,
-        "ImageUploadPart": {"type": "object", "properties": {
+        "ImageUploadPart": {"type": "object",
+            "dependentRequired": {"uuid_crop": ["uuid"]}, "properties": {"uuid_crop": image_region,
             "type": {"enum": ["image_url", "input_image"]}, "image_url": image_url, "uuid": image_uuid},
             "required": ["type", "image_url"],
             "examples": [{"type": "image_url", "uuid": "frame-1",
                           "image_url": {"url": "https://example.com/frame.png"}}]},
-        "ImageReferencePart": {"type": "object", "properties": {
+        "ImageReferencePart": {"type": "object",
+            "dependentRequired": {"uuid_crop": ["uuid"]}, "properties": {"uuid_crop": image_region,
             "type": {"enum": ["image_url", "input_image"]}, "image_url": {"type": "null"}, "uuid": image_uuid},
             "required": ["type", "image_url", "uuid"],
             "examples": [{"type": "image_url", "uuid": "frame-1", "image_url": None}]},
-        "MessagesImageUploadPart": {"type": "object", "properties": {
+        "MessagesImageUploadPart": {"type": "object",
+            "dependentRequired": {"uuid_crop": ["uuid"]}, "properties": {"uuid_crop": image_region,
             "type": {"const": "image"}, "uuid": image_uuid, "source": {"oneOf": [
                 {"type": "object", "properties": {"type": {"const": "base64"}, "data": {"type": "string"},
                                                   "media_type": {"type": "string"}}, "required": ["type", "data"]},
@@ -81,7 +89,8 @@ def _schemas() -> dict:
             "required": ["type", "source"],
             "examples": [{"type": "image", "uuid": "frame-1",
                           "source": {"type": "url", "url": "https://example.com/frame.png"}}]},
-        "MessagesImageReferencePart": {"type": "object", "properties": {
+        "MessagesImageReferencePart": {"type": "object",
+            "dependentRequired": {"uuid_crop": ["uuid"]}, "properties": {"uuid_crop": image_region,
             "type": {"const": "image"}, "uuid": image_uuid, "source": {"type": "null"}},
             "required": ["type", "uuid"], "examples": [{"type": "image", "uuid": "frame-1"}]},
         # anyOf, not oneOf: a text part matches the text variant and the permissive object alike, and oneOf would
