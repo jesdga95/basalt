@@ -332,7 +332,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
-    if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
+    if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, the experts on the card, staged or the CPU's
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
         if (!choose) prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
@@ -344,6 +344,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    if (w.prompt_rows(rows)) prompt_->cpu_merge(w.ex_rows, stream_);   // the CPU's rows of a routed-only chunk
     if (!w.prompt_rows(rows) && ring && m_.experts()->off_card())
         m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);

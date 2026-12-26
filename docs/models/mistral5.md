@@ -80,6 +80,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   not MXFP4) it stages one layer at a time, and keeps to that where it fits even if making room for it takes a layer past
   64. Where slices apply (the first case) only they are tried: a read whose slices do not fit runs as windows. The flag has
   no effect with `--gpu-mode tensor`.
+  A read of at most 2,048 rows, one chunk a pass, on one card with MXFP4 experts stages only what it uses: once a layer's
+  rows have chosen their experts, the ones off the card that more than eight pairs chose are copied in, and the CPU computes
+  the others.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
@@ -102,8 +105,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
-- **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
-  ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
+- **Prompt:** a chunk's experts run on the card. Each layer's off-card experts are copied to staging on the card
+  ahead of the products; a short read copies only those its rows chose and leaves the least chosen to the CPU
+  ([Prompt and decode](#prompt-and-decode)). Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine

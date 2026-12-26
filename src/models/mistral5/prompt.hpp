@@ -21,6 +21,9 @@
 #include <vector>
 
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+
+#include <future>
 
 namespace basalt::kernels {
 struct RouterArgs;
@@ -111,6 +114,25 @@ public:
     void use(int s);
     /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
     void hold(bool h) { hold_ = h; }
+    // Routed-only staging: a read of at most kRoutedOnlyRows rows copies in only the experts off the card its rows route to,
+    // once each layer's routing is known, instead of every expert off the card ahead of it.
+    static constexpr int kRoutedOnlyRows = 2048;
+    /// The CPU's share of a routed-only read, after experts() and before the rows are combined, into `out` (row r * k + slot).
+    void cpu_merge(float* out, cudaStream_t st);
+    /// While one lives, a routed-only read's CPU share runs on at most kReadWorkers workers: more slow the copies out of the
+    /// same RAM by more than they gain.
+    class ReadWorkers {
+    public:
+        explicit ReadWorkers(PromptPath& p);
+        ~ReadWorkers();
+        ReadWorkers(const ReadWorkers&) = delete;
+        ReadWorkers& operator=(const ReadWorkers&) = delete;
+
+    private:
+        static constexpr int kReadWorkers = 4;
+        PromptPath* p_ = nullptr;
+        int before_ = 0;
+    };
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
@@ -159,6 +181,7 @@ private:
     size_t staging_bytes() const { return (size_t) stage_rings_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     void iq_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     bool selective_ = false;   // native text layers, without peer homes
+    bool mxfp4_card_ = false;  // one card, MXFP4 experts in every prompt layer
     uint8_t* file_buf_ = nullptr;   // pinned [2][stage_n_] for the settled tier's SSD reader
     int64_t used_ = 0, transfers_ = 0, file_count_ = 0;
     cudaError_t alloc_all(int n);   // for passes of n sliced chunks (1: any other)
@@ -257,6 +280,27 @@ private:
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+    // routed-only staging: an expert off the card that at most kCpuRows of the layer's pairs route to is computed by the CPU
+    // pool from its RAM copy; the card leaves those pairs out (negative ids) and cpu_merge() lays their rows in.
+    static constexpr int kCpuRows = basalt::kernels::cpu::MAXT;
+    bool routed_only_ = false;                    // in this read
+    bool no_routed_ = false;                      // its buffers did not allocate: such reads stage every expert
+    void routed_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    bool routed_buffers();
+    bool routed_read(int rows) const;
+    void routed_end();
+    void cpu_wait();
+    std::vector<std::vector<int32_t>> off_k_;     // [moe layer][expert] its index in ram_, -1 when on the card
+    int32_t *ids_h_ = nullptr, *ids_d_ = nullptr; // [kRoutedOnlyRows * n_used] pinned: the choices; device: the card's share
+    float *lat_h_ = nullptr, *cpu_out_ = nullptr; // pinned [kRoutedOnlyRows][n_latent]; [n_expert * kCpuRows][n_latent] the CPU's rows
+    uint8_t* acts_ = nullptr;                     // [kRoutedOnlyRows][kNativeActBytes] the rows' CPU activations
+    std::vector<int32_t> cnt_, job_of_, cpu_dst_;
+    std::vector<char> quant_;
+    std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_;
+    std::future<void> cpu_fut_;
+    bool cpu_pending_ = false;
+    int cpu_n_ = 0;
+    uint64_t ro_reads_ = 0, ro_copies_ = 0, ro_layers_ = 0, ro_cpu_pairs_ = 0, ro_cpu_experts_ = 0;
 };
 
 }  // namespace basalt::models::mistral5

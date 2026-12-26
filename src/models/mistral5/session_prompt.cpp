@@ -42,6 +42,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     // (a window-sized tail uses the window kernels; after slices, any rest that a read leaves to them)
     const int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), prompt_->sliced() ? chunk_from() : kRows);
     rows = std::min(rows, S * R);
+    const PromptPath::ReadWorkers workers(*prompt_);
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
@@ -136,8 +137,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+// The rows from which a read runs as a chunk rather than windows: a chunk copies in experts the card lacks before their
+// products (every one of them in a long read or beside a second card), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
     return m_.experts_off() ? kCopiedFrom : 2 * kRows;

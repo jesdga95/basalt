@@ -13,6 +13,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -71,6 +72,11 @@ PromptPath::~PromptPath() {
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
+    cpu_wait();
+    for (void* p : {(void*) ids_h_, (void*) lat_h_, (void*) cpu_out_})
+        if (p) cudaFreeHost(p);
+    if (ids_d_) cudaFree(ids_d_);
+    platform::free_aligned(acts_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
     const auto& peers = m_.tier()->peers();
@@ -149,9 +155,9 @@ bool PromptPath::init(std::string& err) {
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
     // The MTP layer runs on the window path. Its MXFP4 weights do not require full-layer prompt staging.
     const auto& layers = m_.pack().experts;
-    selective_ = !m_.tier()->peer() && std::none_of(layers.begin(), layers.begin() + m_.geo().n_moe, [](const ExpertLayer& e) {
-        return e.gu_type == kTypeMxfp4 && e.d_type == kTypeMxfp4;
-    });
+    const auto mxfp4 = [](const ExpertLayer& e) { return e.gu_type == kTypeMxfp4 && e.d_type == kTypeMxfp4; };
+    selective_ = !m_.tier()->peer() && std::none_of(layers.begin(), layers.begin() + m_.geo().n_moe, mxfp4);
+    mxfp4_card_ = m_.tier()->peers().empty() && std::all_of(layers.begin(), layers.begin() + m_.geo().n_moe, mxfp4);
     return open_bounce(err);
 }
 
@@ -301,7 +307,8 @@ bool PromptPath::open_pass(int n) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::string& err) {
-    if (aged_ && !end(st, err)) return false;   // the open tables may point at slots that hold other experts by now
+    // the open tables may point at slots that hold other experts by now; a short read's buffers are too narrow for a long one
+    if ((aged_ || (began_ && routed_only_ && rows > kRoutedOnlyRows)) && !end(st, err)) return false;
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) {   // a fresh read tries the widest buffers and two staging rings again
         fit_ = cap_;
@@ -357,10 +364,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
     // buffers as laid out. Otherwise the full budget is kept, as at the start's placement.
     const auto own_bytes = [&] { return work_bytes(rows_) + kMargin - (sliced_ ? savings() : 0); };
     uint64_t own = own_bytes();
-    const bool can_slice = prompt_tight_staging() && !selective_ && tier->peers().empty() &&
-                           std::all_of(m_.pack().experts.begin(), m_.pack().experts.begin() + NL, [](const ExpertLayer& e) {
-                               return e.gu_type == kTypeMxfp4 && e.d_type == kTypeMxfp4;
-                           });
+    const bool can_slice = prompt_tight_staging() && mxfp4_card_;
     // the layers whose displaced copies go into the staging before the read starts: two a ring, none in the smaller stagings
     const auto staged_layers = [&] { return sliced_ || stage_rings_ < 2 ? 0 : tier->peers().empty() ? 4 : 2; };
     const auto ring_n = [&] { return sliced_ ? std::min(most, slice_) : most; };
@@ -619,6 +623,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
     const uint64_t untouched = protect ? loan : bufs_.left;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
+    off_k_.assign((size_t) NL, std::vector<int32_t>((size_t) NE, -1));
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     units_.clear();
     first_unit_.assign((size_t) NL + 1, 0);
@@ -672,6 +677,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
                     x.ready = true;
                     ++ready;
                 }
+                off_k_[(size_t) l][(size_t) e] = (int32_t) ram_[(size_t) l].size();
                 ram_[(size_t) l].push_back(x);
             }
             up[(size_t) l * NE + e] = dev;
@@ -703,6 +709,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
     planned_ = std::max(rows, left);
     limit_ = kSlicedChunks;
     fit_ = std::min(fit_, cap_), cap_ = kMaxChunk;   // (a retry's width holds for this read)
+    // a routed-only read copies on the session stream: the staging's clear on copy_ comes first
+    routed_only_ = routed_read(std::max(rows, left)) && routed_buffers();
+    if (routed_only_ && cudaStreamSynchronize(copy_) != cudaSuccess) {
+        free_all();
+        err = "cannot clear the prompt's staging";
+        return false;
+    }
     began_ = true;
     return true;
 }
@@ -710,6 +723,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = aged_ = false;
+    routed_end();
     cudaStreamSynchronize(st);
     free_all();
     if (used_) {
@@ -849,7 +863,7 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 }
 
 void PromptPath::start(cudaStream_t st) {
-    first_pending_ = staging_ && !selective_ && m_.geo().n_moe > 0;
+    first_pending_ = staging_ && !selective_ && m_.geo().n_moe > 0 && !routed_only_;
     if (!first_pending_) return;
     for (int b = 0; b < stage_rings_; ++b) cudaEventRecord(done_[b], st);   // the previous pass has finished reading the rings
 }
@@ -1031,6 +1045,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     if (selective_) return iq_experts(l, lat, ids, rows, out, st);
+    if (routed_only_) return routed_experts(l, lat, ids, rows, out, st);
     const ExpertLayer& layer = m_.pack().experts[(size_t) l];
     const int NE = g.n_expert, LT = g.n_latent;
     const auto* up = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
