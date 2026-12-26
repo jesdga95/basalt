@@ -80,6 +80,9 @@ struct CommonOptions {
     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
     /// frequency instead of by first use.
     std::string expert_profile;
+    /// Where to save learned expert placement between requests and at server shutdown.
+    std::string expert_profile_save;
+    double expert_profile_save_min = model::flag_default::expert_profile_save_every;
     /// --vram-reserve-mib: the VRAM the main card leaves free, read once --vram-reserve-mib is given; unset, each model
     /// takes its own default (models/vram_reserve.hpp).
     int vram_reserve_mib = model::flag_default::vram_reserve_mib;
@@ -185,7 +188,7 @@ struct CommonOptions {
     int prompt_cache = model::flag_default::prompt_cache;
     /// --serve: also checkpoint a long prompt part at multiples of N tokens, its deepest ones (0 = turn boundaries only)
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
-    /// --serve: keep a completed prompt pass for edits near the end of a long document.
+    /// --serve: keep an earlier boundary for edits near the end of a long text read.
     bool late_edit_checkpoint = false;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
