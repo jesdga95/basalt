@@ -29,12 +29,19 @@ inline bool pair_decode_fits(basalt::vision::Size a, basalt::vision::Size b) {
     return (int64_t) a.w * a.h + (int64_t) b.w * b.h <= basalt::vision::kMaxImagePixels;
 }
 
+/// Free bytes plus a command-scoped arena that can be released before growing it, while preserving the reserve.
+inline bool pair_arena_fits(size_t free_bytes, size_t held_bytes, size_t need_bytes, size_t reserve_bytes) {
+    if (need_bytes > SIZE_MAX - reserve_bytes) return false;
+    const size_t required = need_bytes + reserve_bytes;
+    return free_bytes >= required || held_bytes >= required - free_bytes;
+}
+
 /// Two uploads cost more than serial reuse for small views. In ascending order the serial path can instead pay
 /// twice, first for a and again to grow the arena for b. Keep that case eligible when the second view is large.
-inline bool pair_worth_staging(int a, int b, int64_t attached) {
+inline bool pair_worth_staging(int a, int b, int64_t attached, int64_t auxiliary_attached = 0) {
     constexpr int min_tokens = 240;
     const int smaller = std::min(a, b), larger = std::max(a, b);
-    if (smaller <= 0 || larger > 8ll * smaller || attached >= larger) return false;
+    if (smaller <= 0 || larger > 8ll * smaller || (attached >= larger && auxiliary_attached < smaller)) return false;
     return smaller >= min_tokens || (a > attached && b > a && b >= min_tokens);
 }
 

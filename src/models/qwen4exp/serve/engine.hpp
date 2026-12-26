@@ -392,11 +392,18 @@ private:
     void size_tp_vision();   ///< tensor mode: vis_max_tokens from the second card's free VRAM
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
+    bool aux_vis_attach(int64_t tokens, std::string& e);
+    void aux_vis_detach();
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
     int vis_max_tokens = 0;   ///< tensor mode: the merged tokens an image is scaled down to (0: the model's own limit)
     void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: on-demand arena on tp.dev, freed on vis_detach()
+    void* aux_vis_buf = nullptr;  // CUDA0's paired encoder arena, retained only across one ENC command
+    size_t aux_vis_bytes = 0;
+    int64_t aux_vis_attached_tokens = 0;
+    bool aux_vis_command = false;
+    bool aux_vis_failed = false;   // do not reuse or retry a pointer after an indeterminate CUDA release
     std::vector<basalt::model::ModelSession::ImageKvHold> vis_kv_holds;
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
     // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized in init_verify (kv_side() guards it)

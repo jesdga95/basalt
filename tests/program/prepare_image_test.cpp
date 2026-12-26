@@ -36,6 +36,8 @@ struct RecordedEmbed {
     float first = 0.0f;
 };
 
+struct ImageError {};
+
 struct FakeSession final : basalt::model::ModelSession {
     bool mixed = false, as_text = false;
     std::vector<RecordedEmbed> embeds;
@@ -44,6 +46,8 @@ struct FakeSession final : basalt::model::ModelSession {
     int decode_calls = 0;
     std::vector<int> text_parts;
     int pass_callbacks = 0;
+    int image_begins = 0, image_dones = 0, image_encodes = 0;
+    bool throw_image = false, throw_image_begin = false;
 
     int grid = 0;
     int64_t lag = 0, interval = 0;
@@ -89,6 +93,21 @@ struct FakeSession final : basalt::model::ModelSession {
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& req) override {
         ++decode_calls;
         if (req.next_token) *req.next_token = kEos;
+        return {};
+    }
+
+    void images_begin(const std::vector<ImageKvHold>&) override {
+        ++image_begins;
+        if (throw_image_begin) throw ImageError{};
+    }
+    void images_done() override { ++image_dones; }
+    basalt::model::Result encode_image(const uint8_t*, size_t, std::vector<float>& rows, int& n_rows,
+                                       basalt::model::ImageGrid& grid) override {
+        ++image_encodes;
+        if (throw_image) throw ImageError{};
+        rows.assign(kEmbd, 3.0f);
+        n_rows = 1;
+        grid = {1, 1};
         return {};
     }
 };
@@ -694,6 +713,29 @@ int main() {
         out.close();
         CHECK(h.run_geni(path, {1, 10, 10, 4}) == Flow::next);
         CHECK(h.sess->prefill_calls == 0 && h.sess->decode_calls == 0);
+    }
+
+    // Every encoder command closes its model-owned memory scope, including malformed input and an escaping exception.
+    {
+        const auto image = dir / "scope-image.bin";
+        const auto output = dir / "scope-output.sve";
+        std::ofstream(image, std::ios::binary).put('x');
+        Harness h;
+        h.rt->enc_command("ENC \"" + image.string() + "\" \"" + output.string() + "\"");
+        CHECK(h.sess->image_begins == 1 && h.sess->image_dones == 1 && h.sess->image_encodes == 1);
+        h.rt->enc_command("ENC");
+        CHECK(h.sess->image_begins == 2 && h.sess->image_dones == 2 && h.sess->image_encodes == 1);
+        h.sess->throw_image = true;
+        bool threw = false;
+        try { h.rt->enc_command("ENC \"" + image.string() + "\" \"" + output.string() + "\""); }
+        catch (const ImageError&) { threw = true; }
+        CHECK(threw && h.sess->image_begins == 3 && h.sess->image_dones == 3 && h.sess->image_encodes == 2);
+        h.sess->throw_image = false;
+        h.sess->throw_image_begin = true;
+        threw = false;
+        try { h.rt->enc_command("ENC"); }
+        catch (const ImageError&) { threw = true; }
+        CHECK(threw && h.sess->image_begins == 4 && h.sess->image_dones == 4 && h.sess->image_encodes == 2);
     }
 
     if (g_fail) {

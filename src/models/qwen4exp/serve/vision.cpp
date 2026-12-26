@@ -28,6 +28,7 @@ using basalt::model::Result;
 using basalt::model::Status;
 
 constexpr size_t kTensorVisionSpare = (size_t) 128 << 20;
+constexpr size_t kPairVisionSpare = (size_t) 192 << 20;
 
 // ---- the table's rows
 
@@ -469,6 +470,82 @@ void Engine::vis_detach() {
     res_upload();
 }
 
+bool Engine::aux_vis_attach(int64_t tokens, std::string& e) {
+    if (aux_vis_enc == nullptr || tokens <= 0) { e = "the independent image encoder is unavailable"; return false; }
+    if (aux_vis_attached_tokens >= tokens) return true;
+    aux_vis_detach();
+    if (aux_vis_failed || aux_vis_buf != nullptr) {
+        e = "qwen4exp: independent image encoder cleanup failed";
+        return false;
+    }
+    const basalt::core::OnDevice on_aux(0);
+    if (!on_aux.ok()) {
+        (void) cudaGetLastError();
+        e = "qwen4exp: cannot select CUDA0 for paired image setup";
+        return false;
+    }
+    if (!aux_vis_enc->create(e)) {
+        if (e.empty()) e = "qwen4exp: independent image encoder handle setup failed";
+        return false;
+    }
+    int selected = -1;
+    if (cudaGetDevice(&selected) != cudaSuccess || selected != 0) {
+        (void) cudaGetLastError();
+        e = "qwen4exp: CUDA0 was lost after paired image handle setup";
+        return false;
+    }
+    const size_t bytes = aux_vis_enc->arena_bytes((int) tokens);
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+        !pair_arena_fits(free_b, 0, bytes, kPairVisionSpare)) {
+        (void) cudaGetLastError();
+        e = "qwen4exp: insufficient CUDA0 room after paired image handle setup";
+        return false;
+    }
+    (void) total_b;
+    void* buffer = nullptr;
+    if (cudaMalloc(&buffer, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        e = "qwen4exp: independent image encoder allocation failed";
+        return false;
+    }
+    // The command owns the buffer before attach, so even an exception unwinds through images_done().
+    aux_vis_buf = buffer;
+    aux_vis_bytes = bytes;
+    if (!aux_vis_enc->attach(buffer, bytes, (int) tokens, e)) {
+        aux_vis_detach();
+        if (e.empty()) e = "qwen4exp: independent image encoder attach failed";
+        return false;
+    }
+    aux_vis_attached_tokens = tokens;
+    return true;
+}
+
+void Engine::aux_vis_detach() {
+    if (aux_vis_buf == nullptr || aux_vis_failed) return;
+    const basalt::core::OnDevice on_aux(0);
+    if (!on_aux.ok()) {
+        (void) cudaGetLastError();
+        aux_vis_command = false;
+        basalt::log::error("basalt serve", "paired image encoder cleanup could not select CUDA0");
+        return;
+    }
+    aux_vis_enc->detach();
+    const cudaError_t prior = cudaGetLastError();
+    const cudaError_t released = cudaFree(aux_vis_buf);
+    if (prior != cudaSuccess || released != cudaSuccess) {
+        // A free can surface an earlier asynchronous error. Never retry or credit uncertain room.
+        aux_vis_command = false;
+        aux_vis_failed = true;
+        basalt::log::error("basalt serve", "paired image encoder cleanup failed (stream: %s, release: %s)",
+                           cudaGetErrorString(prior), cudaGetErrorString(released));
+        (void) cudaGetLastError();
+    }
+    aux_vis_buf = nullptr;
+    aux_vis_bytes = 0;
+    aux_vis_attached_tokens = 0;
+}
+
 bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
     if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
     const basalt::core::OnDevice on_vis(tp.active ? tp.dev : 0);
@@ -522,10 +599,9 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
 Result Session::encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
                                   size_t second_bytes, basalt::model::ImageEncoding& first_out,
                                   basalt::model::ImageEncoding& second_out) {
-    if (!e_.o.vision_in_engine || !e_.tp.active || e_.aux_vis_enc == nullptr)
+    if (!e_.o.vision_in_engine || !e_.tp.active || e_.aux_vis_enc == nullptr || !e_.aux_vis_command)
         return {Status::NotImplemented, "qwen4exp: no independent image encoder"};
 
-    constexpr size_t kFreeReserve = 192ull << 20;
     // Reject an obviously impossible pair before either full image decode. The exact fitted arena is checked again below.
     try {
         const basalt::core::OnDevice on_aux(0);
@@ -535,7 +611,9 @@ Result Session::encode_image_pair(const uint8_t* first_data, size_t first_bytes,
         }
         size_t free_b = 0, total_b = 0;
         const size_t minimum = e_.aux_vis_enc->arena_bytes(1);
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || free_b < minimum + kFreeReserve) {
+        if (e_.aux_vis_attached_tokens < 1 &&
+            (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+             !pair_arena_fits(free_b, e_.aux_vis_bytes, minimum, kPairVisionSpare))) {
             (void) cudaGetLastError();
             return {Status::NotImplemented, "qwen4exp: insufficient CUDA0 room for the minimum paired image arena"};
         }
@@ -558,7 +636,7 @@ Result Session::encode_image_pair(const uint8_t* first_data, size_t first_bytes,
     const int side = geo.patch * geo.merge;
     int main_tokens = (int) (area(main_size) / (side * side));
     int aux_tokens = (int) (area(aux_size) / (side * side));
-    if (!pair_worth_staging(main_tokens, aux_tokens, e_.vis_attached_tokens))
+    if (!pair_worth_staging(main_tokens, aux_tokens, e_.vis_attached_tokens, e_.aux_vis_attached_tokens))
         return {Status::NotImplemented, "qwen4exp: prefer serial image reuse"};
 
     // Put the larger view on the primary, whose budget determined the fit. Bind outputs in input order, including
@@ -580,7 +658,9 @@ Result Session::encode_image_pair(const uint8_t* first_data, size_t first_bytes,
             return {Status::NotImplemented, "qwen4exp: cannot select CUDA0 for fitted pair admission"};
         }
         size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || free_b < arena_bytes + kFreeReserve) {
+        if (e_.aux_vis_attached_tokens < aux_tokens &&
+            (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+             !pair_arena_fits(free_b, e_.aux_vis_bytes, arena_bytes, kPairVisionSpare))) {
             (void) cudaGetLastError();
             return {Status::NotImplemented, "qwen4exp: insufficient CUDA0 room for the fitted paired image arena"};
         }
@@ -616,72 +696,36 @@ Result Session::encode_image_pair(const uint8_t* first_data, size_t first_bytes,
         return {Status::NotImplemented, "qwen4exp: paired preprocessing failed"};
     }
 
-    struct AuxiliaryArena {
-        basalt::vision::CudaEncoder& encoder;
-        void* memory = nullptr;
-        bool attach_attempted = false;
-        ~AuxiliaryArena() noexcept {
-            const basalt::core::OnDevice on_aux(0);
-            if (!on_aux.ok()) {
-                (void) cudaGetLastError();
-                basalt::log::error("basalt serve", "paired image encoder cleanup could not select CUDA0");
-                return;
-            }
-            if (attach_attempted) encoder.detach();
-            if (memory != nullptr) (void) cudaFree(memory);
-        }
-    } auxiliary_arena{*e_.aux_vis_enc};
     std::string upload_error;
     std::future<bool> upload;
-    try {
-        const basalt::core::OnDevice on_aux(0);
-        if (!on_aux.ok()) {
-            (void) cudaGetLastError();
-            return {Status::NotImplemented, "qwen4exp: cannot select CUDA0 for paired image setup"};
+    const bool reused_auxiliary = e_.aux_vis_attached_tokens >= aux_tokens;
+    if (!reused_auxiliary) {
+        try {
+            // Stage the same immutable weights on both devices concurrently. Neither encoder runs until both uploads join.
+            upload = std::async(std::launch::async, [&]() {
+                const bool attached = e_.aux_vis_attach(aux_tokens, upload_error);
+                second_upload = Timer::now() - auxiliary_setup;
+                return attached;
+            });
+        } catch (...) {
+            return {Status::NotImplemented, "qwen4exp: independent image encoder setup failed"};
         }
-        std::string err;
-        if (!e_.aux_vis_enc->create(err))
-            return {Status::NotImplemented, err.empty() ? "qwen4exp: independent image encoder handle setup failed" : err};
-        int selected = -1;
-        if (cudaGetDevice(&selected) != cudaSuccess || selected != 0) {
-            (void) cudaGetLastError();
-            return {Status::NotImplemented, "qwen4exp: CUDA0 was lost after paired image handle setup"};
-        }
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || free_b < arena_bytes + kFreeReserve) {
-            (void) cudaGetLastError();
-            return {Status::NotImplemented, "qwen4exp: insufficient CUDA0 room after paired image handle setup"};
-        }
-        (void) total_b;
-        if (cudaMalloc(&auxiliary_arena.memory, arena_bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return {Status::NotImplemented, "qwen4exp: independent image encoder allocation failed"};
-        }
-
-        // Stage the same immutable weights on both devices concurrently. Neither encoder runs until both uploads join.
-        upload = std::async(std::launch::async, [&]() {
-            const basalt::core::OnDevice on_worker(0);
-            if (!on_worker.ok()) {
-                (void) cudaGetLastError();
-                return false;
-            }
-            auxiliary_arena.attach_attempted = true;
-            const bool attached = e_.aux_vis_enc->attach(auxiliary_arena.memory, arena_bytes, aux_tokens, upload_error);
-            second_upload = Timer::now() - auxiliary_setup;
-            return attached;
-        });
-    } catch (...) {
-        return {Status::NotImplemented, "qwen4exp: independent image encoder setup failed"};
     }
 
     // Attaching the primary may settle a deferred commit. Preserve its failure, including if the other upload throws.
-    // The upload future joins before its error string and arena are destroyed on every early return.
+    // The upload future joins before the command can release its arena on every early return.
     std::string primary_error;
     const auto attach_start = Timer::now();
     if (!e_.vis_attach(main_tokens, primary_error)) return {Status::Error, primary_error};
     const auto first_upload = Timer::now() - attach_start;
-    if (!upload.get())
-        return {Status::NotImplemented, upload_error.empty() ? "qwen4exp: independent image encoder attach failed" : upload_error};
+    if (upload.valid()) {
+        bool attached = false;
+        try { attached = upload.get(); }
+        catch (...) { return {Status::Error, "qwen4exp: independent image encoder setup failed"}; }
+        if (!attached)
+            return {Status::NotImplemented,
+                    upload_error.empty() ? "qwen4exp: independent image encoder attach failed" : upload_error};
+    }
 
     std::future<Result> auxiliary;
     try {
@@ -712,9 +756,12 @@ Result Session::encode_image_pair(const uint8_t* first_data, size_t first_bytes,
         if (!secondary.ok()) return secondary;
         first.n_rows = (int) (first.rows.size() / (size_t) e_.g.n_embd);
         first.grid = a.grid;
+        if (reused_auxiliary && basalt::core::diagnostics().decode_timing)
+            basalt::log::info("basalt serve", "paired image encoder: reused a %lld-token auxiliary arena for %d tokens",
+                              (long long) e_.aux_vis_attached_tokens, aux_tokens);
         return {};
     } catch (...) {
-        // Future destruction waits before auxiliary_arena detaches and frees on CUDA0.
+        // Future destruction waits before the command-scoped auxiliary arena can be detached.
         return {Status::Error, "qwen4exp: paired image worker failed"};
     }
 }
@@ -725,7 +772,15 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
     return {};
 }
 
+void Session::images_begin(const std::vector<ImageKvHold>& holds) {
+    e_.aux_vis_detach();
+    e_.aux_vis_command = !e_.aux_vis_failed && e_.aux_vis_buf == nullptr;
+    e_.vis_kv_holds = holds;
+}
+
 void Session::images_done() {
+    e_.aux_vis_command = false;
+    e_.aux_vis_detach();
     e_.vis_detach();
     e_.vis_kv_holds.clear();
 }
