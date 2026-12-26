@@ -42,7 +42,7 @@ public:
                      const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
     /// lab: several conversations' tokens in the same chunks: an expert that more than one of them needs is read once. Of the conversation at the head of a chunk, the longest, the rows
     /// far from its end stop where they would in a read of its own; every other row runs through all layers.
-    virtual bool run_parts(std::vector<PrefillPart>& parts, std::string& err, const model::PrefillCallbacks& callbacks) = 0;
+    virtual bool run_parts(std::vector<PrefillPart>&, std::string&, const model::PrefillCallbacks&) { return false; }
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;
     /// The same for n rows of input embeddings [n][n_embd] (an encoded picture) in place of token embeddings. The
