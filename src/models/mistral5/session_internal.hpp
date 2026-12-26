@@ -249,6 +249,9 @@ public:
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
+    bool copies_cells() const override;
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;

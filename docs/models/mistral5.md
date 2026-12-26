@@ -184,6 +184,10 @@ length. `tools/mistral5_long_gate.py` runs it against a server. The DeltaProduct
 context, and each sparse attention layer reads its best 2,048 keys, so a long read costs the cells above and a prompt-read
 rate that falls with the length.
 
+With two or more slots on one card, a request can start from another slot's checkpoint: the slot copies the cells before it
+card to card and restores its state, even while the other slot decodes. `tools/mistral5_slot_gate.py` hides passphrases in
+one long start and asks a chat in every slot for a different one.
+
 ## Two cards
 
 `--gpu-mode peer` puts the experts on up to five peer cards beside the main one; the speed tables below use one peer. With

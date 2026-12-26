@@ -392,4 +392,27 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     return {};
 }
 
+// A slot takes the start of another slot's conversation: its cells card to card, then the caller restores the checkpoint
+// at `positions`. Cells below a checkpoint never change, so the source may be decoding.
+bool Session::copies_cells() const { return m_.slots() > 1 && !m_.tp2(); }
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* f = dynamic_cast<const Session*>(&from);
+    return f != nullptr && f != this && &f->m_ == &m_ && copies_cells() && positions > 0 && positions <= f->backed_;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions)) return {model::Status::Error, "mistral5: that slot's cells cannot be copied"};
+    Session& f = static_cast<Session&>(from);
+    if (model::Result r = ensured(positions); !r.ok()) return r;
+    if (positions > f.backed_) return {model::Status::Error, "mistral5: the other slot gave its cells up"};   // to make the room above
+    if (cudaStreamSynchronize(f.stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "mistral5: the session stream failed"};
+    // on the session's stream and waited for: a plain card-to-card copy returns before it is done
+    if (cudaMemcpyAsync(cells_, f.cells_, (size_t) positions * (size_t) cs_, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "mistral5: copying another slot's cells failed"};
+    return {};
+}
+
 }  // namespace basalt::models::mistral5
