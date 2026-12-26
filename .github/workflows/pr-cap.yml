@@ -1,0 +1,37 @@
+name: pr cap
+
+# Closes a pull request that is opened, reopened or marked ready while its author already has 5 or more other open pull
+# requests (drafts count). PRs that are already open are never touched. People with write access (read from the API),
+# bots and community benchmark PRs are exempt (tools/pr_policy.py). Runs from the base commit and reads the pull request
+# only as data through the API: nothing from the head is checked out or run.
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review]
+
+permissions: {}
+
+# One run at a time per author, so two PRs opened together are counted one after the other.
+concurrency:
+  group: pr-cap-${{ github.event.pull_request.user.login }}
+  cancel-in-progress: false
+
+jobs:
+  cap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: tools/pr_policy.py
+          sparse-checkout-cone-mode: false
+
+      - name: Apply the per-author cap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 tools/pr_policy.py cap --repo "${GITHUB_REPOSITORY}" --pr "${PR}"

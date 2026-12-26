@@ -57,6 +57,12 @@ namespace {
 // Ctrl+C reaches the replacement too. Keep the launcher and its job alive while the child shuts down.
 BOOL WINAPI replacement_interrupt(DWORD event) { return event == CTRL_C_EVENT; }
 
+std::atomic<void (*)()> console_end_fn{nullptr};
+BOOL WINAPI console_end(DWORD) {
+    if (auto fn = console_end_fn.exchange(nullptr)) fn();
+    return FALSE;   // the default follows: the process ends
+}
+
 /// The command line CreateProcessW wants: UTF-16, in a buffer it is allowed to write into.
 std::vector<wchar_t> command_line(const std::vector<std::string>& argv) {
     std::string cmd;
@@ -701,14 +707,26 @@ int spawn_and_wait(const std::vector<std::string>& argv) {
 #endif
 }
 
+void on_console_end(void (*fn)()) {
+#if defined(_WIN32)
+    console_end_fn.store(fn);
+    (void) SetConsoleCtrlHandler(console_end, TRUE);
+#else
+    (void) fn;
+#endif
+}
+
 int exec_replacing(const std::vector<std::string>& argv) {
     if (argv.empty()) { errno = EINVAL; return -1; }
 #if defined(_WIN32)
     // No exec here. The child runs in the process's place as far as the caller and its supervisor can see: this
     // process stays until the child ends, then ends with the child's exit code.
     const BOOL installed = SetConsoleCtrlHandler(replacement_interrupt, TRUE);
-    const int code = spawn_and_wait(argv);
-    if (code >= 0) std::exit(code);
+    // Only a missing handle means "not started": every int, -1 included, is an exit code a child can end with.
+    if (const HANDLE h = start(argv)) {
+        Child c{(int64_t) GetProcessId(h), h};
+        std::exit(child_wait(c, -1));
+    }
     if (installed) SetConsoleCtrlHandler(replacement_interrupt, FALSE);
     return -1;
 #else

@@ -1,0 +1,38 @@
+{
+  "submitter": "ubuntus",
+  "date": "2026-12-20",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX PRO 5000 Blackwell",
+      "vram_gib": 48,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.8,
+      "sm_mhz": 2572,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 93,
+  "cpu": "AMD Ryzen 9 7950X, 16 cores",
+  "ram_gbps": 66.6,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 11427.7,
+  "prefill_64k_tps": 11081.6,
+  "decode_tps": 337.3,
+  "decode_conv_tps": 252.4,
+  "decode_struct_tps": 383.9,
+  "decode_prose_tps": 237.8,
+  "accept_conv_pct": 47.0,
+  "accept_struct_pct": 85.2,
+  "accept_prose_pct": 49.9,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 2.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

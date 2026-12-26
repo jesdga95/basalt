@@ -85,6 +85,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
         prev_v = sel_logit[i];
         prev_i = sel_ids[i];
     }
+    __syncthreads();   // every warp must finish reading the last pick before warp 0 transforms the list
     if (warp != 0) return;
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, nullptr, query, nq, qprob);
 }
@@ -343,9 +344,9 @@ sampler_fused_kernel(const float* __restrict__ logits, int n_vocab, const int* _
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        const unsigned prior = atomicAdd(&done[t], 1u);
-        last = prior == (unsigned) (n_blocks - 1);
-        if (last) done[t] = 0u;              // every block of the row has counted: ready for the next launch
+        // Wrap in the arrival itself. The winner fences before reading the lists.
+        const unsigned limit = (unsigned) n_blocks - 1;
+        last = atomicInc(&done[t], limit) == limit;
     }
     __syncthreads();
     if (!last) return;

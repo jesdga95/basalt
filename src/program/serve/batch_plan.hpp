@@ -9,8 +9,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <string>
 #include <functional>
+#include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -123,6 +124,18 @@ inline int full_window_rows(int cap, int slots) {
     return even >= 2 && cap % n != 0 ? even + 1 : even;
 }
 
+/// Cuts every group that holds windows of the base model and windows with an adapter in two: a window's graph is one or the
+/// other. Different adapters share a window.
+inline void part_adapted_groups(std::vector<std::vector<size_t>>& groups, const std::vector<bool>& adapted) {
+    for (size_t k = 0; k < groups.size(); ++k) {
+        std::vector<size_t> base, rest;
+        for (const size_t i : groups[k]) (adapted[i] ? rest : base).push_back(i);
+        if (base.empty() || rest.empty()) continue;
+        groups[k] = std::move(base);
+        groups.insert(groups.begin() + (std::ptrdiff_t) ++k, std::move(rest));
+    }
+}
+
 /// The row cap of one job of a split pipeline's continuation (`job_slots` of `total_slots` in flight). A full draft model
 /// gives its job the whole batch: its windows are split over the job's own slots (pipeline_share_slots), not over the
 /// round's. Other models share the batch's rows over the round's slots.
@@ -199,9 +212,19 @@ public:
         for (const int r : rows) total += r;
         const int key = klass(total), kmax = (int) std::min<size_t>(rows.size(), kArms);
         int k = 1;
+        // With one row per slot, rounding the per-group cap can alias two
+        // probes. Four rows requested as three groups pack as 2+2, so
+        // observe_round can never give the three-group arm a sample.
+        const bool single_rows = std::all_of(rows.begin(), rows.end(), [](int n) { return n == 1; });
+        const auto reachable = [&](int a) {
+            if (a < 1 || a > kmax) return false;
+            if (!single_rows) return true;
+            const int per_group = (total + a - 1) / a;
+            return (total + per_group - 1) / per_group == a;
+        };
         const int64_t r = ++rounds_[key];
         last_retry_ = false;
-        if (probe_left_ > 0 && probe_key_ == key) {   // a probe of a number whose mean was old: it holds for a few rounds
+        if (probe_left_ > 0 && probe_key_ == key && reachable(probe_k_)) {   // a probe of a number whose mean was old: it holds for a few rounds
             k = probe_k_;
             last_retry_ = --probe_left_ == 0;
         } else {
@@ -212,10 +235,10 @@ public:
                 // screen, the plan, the commit, the launches), which a near tie leaves unmeasured
                 double best = value_[key][1] * (1.0 + kClear);
                 for (int a = 2; a <= kmax; ++a)
-                    if (n_[key][a] >= 2 && value_[key][a] > best) { best = value_[key][a]; k = a; }
+                    if (reachable(a) && n_[key][a] >= 2 && value_[key][a] > best) { best = value_[key][a]; k = a; }
                 int unmeasured = 0;
                 for (int a = 2; a <= kmax && unmeasured == 0; ++a)
-                    if (n_[key][a] < 2) unmeasured = a;
+                    if (reachable(a) && n_[key][a] < 2) unmeasured = a;
                 if (unmeasured != 0 && round_ % 8 == 0) {
                     k = unmeasured;
                 } else if (r >= due_[key]) {   // the next number: its mean follows the state too
@@ -223,7 +246,7 @@ public:
                     // every other number in turn (the retry after the best's is not always the same one: a number the retries
                     // skipped keeps a mean from a past state, a transient one included, and is never measured again)
                     int a = probe_[key];
-                    do { a = a % kmax + 1; } while (a == k);
+                    do { a = a % kmax + 1; } while (a == k || !reachable(a));
                     probe_[key] = a;
                     k = a;
                     last_retry_ = true;
@@ -407,18 +430,20 @@ public:
 class DraftCost {
 public:
     void set_experts(int n_expert, int k) {
-        e_ = n_expert;
-        k_ = k;
+        e_ = (n_expert > 0 && k > 0) ? n_expert : 0;
+        k_ = (n_expert > 0 && k > 0) ? std::min(k, n_expert) : 0;
     }
     double uniq(int rows) const {
-        if (e_ <= 0 || k_ <= 0) return 0.0;
+        if (rows <= 0 || e_ <= 0 || k_ <= 0) return 0.0;
+        if (k_ >= e_) return (double) e_;
         return (double) e_ * (1.0 - std::pow(1.0 - (double) k_ / (double) e_, (double) rows));
     }
     /// A window of `rows` rows took `ms`.
     void observe(int rows, double ms) {
-        if (rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
+        if (rows < 1 || !(ms >= 1e-3) || !std::isfinite(ms)) return;
         // relative rows (features / ms against 1): every window weighs the same whatever its cost
         const double f[3] = {1.0 / ms, (double) rows / ms, uniq(rows) / ms};
+        if (!std::isfinite(f[0] * f[0]) || !std::isfinite(f[1] * f[1]) || !std::isfinite(f[2] * f[2])) return;
         for (int i = 0; i < 3; ++i) {
             for (int j = 0; j < 3; ++j) m_[i][j] = kKeep * m_[i][j] + f[i] * f[j];
             v_[i] = kKeep * v_[i] + f[i];
@@ -437,24 +462,43 @@ public:
     double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows)); }
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
+    /// When `trim_rows` is given (window_rows_class), only executable widths that will not be silently trimmed are scored.
     /// rounds_: the calls so far, for the exploration rounds before the fit holds.
-    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap) {
+    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap,
+                            const std::function<int(int)>& trim_rows = {}) {
         const int n = (int) joint.size();
+        if (n == 0) return {};
         std::vector<int> out((size_t) n, 1);
         ++rounds_;
         std::vector<std::pair<double, int>> marg;
         for (int i = 0; i < n; ++i)
-            for (int j = 0; j < (int) joint[(size_t) i].size() && j + 1 < most; ++j) marg.push_back({joint[(size_t) i][(size_t) j], i});
+            for (int j = 0; j < (int) joint[(size_t) i].size() && j + 1 < most; ++j) {
+                const double v = joint[(size_t) i][(size_t) j];
+                if (std::isfinite(v) && v > 0.0) marg.push_back({v, i});
+            }
         std::stable_sort(marg.begin(), marg.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
         const int room = std::max(0, std::min((int) marg.size(), cap - n));
+        const auto exec_ok = [&](int total) {
+            return !trim_rows || std::max(n, std::min(total, trim_rows(total))) == total;
+        };
         int take = room;
         if (!ok_) {
             if (rounds_ % 4 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
+            if (trim_rows && !exec_ok(n + take)) {
+                int best_c = 0, best_d = (std::numeric_limits<int>::max)();
+                for (int cand = 0; cand <= room; ++cand) {
+                    if (!exec_ok(n + cand)) continue;
+                    const int d = std::abs(cand - take);
+                    if (d < best_d) { best_d = d; best_c = cand; }
+                }
+                take = best_c;
+            }
         } else {
             double tok = n, best = n / (predict(n) + draft_ms_);
             take = 0;
             for (int m = 1; m <= room; ++m) {
                 tok += marg[(size_t) m - 1].first;
+                if (!exec_ok(n + m)) continue;
                 const double v = tok / (predict(n + m) + draft_ms_);
                 if (v > best) {
                     best = v;

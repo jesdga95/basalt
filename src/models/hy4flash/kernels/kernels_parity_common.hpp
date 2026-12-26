@@ -112,12 +112,14 @@ void test_fp8_chunk();
 void test_indexer();
 void bench_indexer_batch();
 void test_select_long();
+void test_select_crowded_bin();
 // kernels_parity_experts.cpp
 void test_mmq_dense();
 void test_mmq_expert(int type, const char* label);
 void test_prompt_vs_decode_nvfp4();
 void test_fp4_batch_nvfp4();
 void test_fused_q8_planes();
+void test_stq_prompt_helpers();
 
 }  // namespace hy4flash_kernels_parity_detail
 

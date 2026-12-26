@@ -60,7 +60,7 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
         !run(img, alpha, plan, rows, err))
         return false;
     n_rows = plan.cells();
-    grid = {plan.cols, plan.rows};
+    grid = {plan.cols, plan.rows, plan.w, plan.h};
     if (rows.size() % (size_t) n_rows != 0) {
         err = "the vision encoder returned an unexpected number of rows";
         return false;

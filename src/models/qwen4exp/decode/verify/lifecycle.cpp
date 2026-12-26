@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -107,6 +108,7 @@ Verifier::~Verifier() {
         Verifier* me = this;
         slot.compare_exchange_strong(me, nullptr);
     }
+    ple_async_stop();
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
     if (cm_) cudaStreamSynchronize(cm_);
@@ -124,15 +126,17 @@ Verifier::~Verifier() {
         if (e) cudaGraphExecDestroy(e);
     for (auto& e : exec_nr_)
         if (e) cudaGraphExecDestroy(e);
-    for (auto& e : commit_exec_)
-        if (e) cudaGraphExecDestroy(e);
+    for (auto& f : commit_exec_)
+        for (auto& e : f)
+            if (e) cudaGraphExecDestroy(e);
     for (auto& kv : solo_sets_) {
         for (auto& e : kv.second.exec)
             if (e) cudaGraphExecDestroy(e);
         for (auto& e : kv.second.exec_nr)
             if (e) cudaGraphExecDestroy(e);
-        for (auto& e : kv.second.commit)
-            if (e) cudaGraphExecDestroy(e);
+        for (auto& row : kv.second.commit)
+            for (auto& e : row)
+                if (e) cudaGraphExecDestroy(e);
     }
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -145,6 +149,7 @@ Verifier::~Verifier() {
     if (row_mask_device_) cudaFree(row_mask_device_);
     if (lp_buf_) cudaFree(lp_buf_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
+    if (h_ad_) cudaFreeHost(h_ad_);
     if (h_segb_) cudaFreeHost(h_segb_);
     if (h_segf_) cudaFreeHost(h_segf_);
     if (h_qseg_) cudaFreeHost(h_qseg_);
@@ -201,8 +206,9 @@ void Verifier::give_back() {
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& e : exec_nr_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
-    for (auto& e : commit_exec_)
-        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& f : commit_exec_)
+        for (auto& e : f)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
@@ -292,6 +298,10 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     ple_win_ = b.take<float>(2 * T * HC * N);
     ple_key_ = b.take<float>(T * HC * N); ple_val_ = b.take<float>(T * N);
     ple_q8_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
+    if (g.adapter_rank > 0) {
+        ad_ = b.take<int32_t>(T); ad_y_ = b.take<float>(T * ZV); ad_ab_ = b.take<float>(2 * T * HV);
+        for (float*& z : ad_z_) z = b.take<float>(basalt::kernels::adapter::scratch_floats((int) HC, (int64_t) T, g.adapter_rank));
+    }
     {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         bool need_v8 = false;
@@ -331,7 +341,7 @@ void Verifier::prepare_device() {
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
-                    const NativeHead* head, int max_t, std::string& err) {
+                    const NativeHead* head, int max_t, std::string& err, int max_seg, int max_solo) {
     g_diag_verifier.store(this);
     diag_verify_fn().store(&diag_active_verifier);
     for (auto& slot : g_live) {
@@ -351,6 +361,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     head_form_ = head != nullptr ? head->form() : NativeHead::Form{};
     max_t = plan_rows(g, ss.k, max_t);
     max_t_ = max_t;
+    batch_seg_max_ = std::clamp(max_seg, 1, (int) basalt::kernels::kSegMaxT);
+    solo_max_t_ = std::clamp(max_solo, 1, (int) basalt::kernels::kVerifySegMaxT);
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
     if (max_t < 2 || max_t > basalt::kernels::kVerifyMaxT) {
@@ -389,27 +401,28 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t nG = (uint64_t) g.n_gdn_layers();
 
     // ---- mapped staging
-    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
-              mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
-              mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
-              mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
-              mapped(64, (void**) &h_pend_, (void**) &m_pend_) &&
-              mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
-              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
-              mapped(T * 4 + 16, (void**) &h_q_, (void**) &m_q_) &&
-              mapped(T * 4 + 16, (void**) &h_qp_, (void**) &m_qp_) &&
-              mapped(T * kTopIds * 4 + 16, (void**) &h_top_, (void**) &m_top_) &&
-              mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
-              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
-              mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
-              mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
-              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
-              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
-              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
-              mapped(64, (void**) &h_head_from_, (void**) &m_head_from_) &&
-              mapped(64, (void**) &h_pprev_, (void**) &m_pprev_) &&
-              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
-    if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
+    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_, "tok", &err) &&
+              mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_, "step", &err) &&
+              mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_, "pos", &err) &&
+              mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, "commit", &err) &&
+              mapped(64, (void**) &h_pend_, (void**) &m_pend_, "pend", &err) &&
+              mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_, "ple", &err) &&
+              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_, "out", &err) &&
+              mapped(T * 4 + 16, (void**) &h_q_, (void**) &m_q_, "q", &err) &&
+              mapped(T * 4 + 16, (void**) &h_qp_, (void**) &m_qp_, "qp", &err) &&
+              mapped(T * kTopIds * 4 + 16, (void**) &h_top_, (void**) &m_top_, "top", &err) &&
+              mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_, "x", &err) &&
+              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_, "ids", &err) &&
+              mapped(64, (void**) &h_seq_, (void**) &m_seq_, "seq", &err) &&
+              mapped(64, (void**) &h_flag_, (void**) &m_flag_, "flag", &err) &&
+              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_, "flagA", &err) &&
+              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_, "flagB", &err) &&
+              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_, "plan_err", &err) &&
+              mapped(64, (void**) &h_head_from_, (void**) &m_head_from_, "head_from", &err) &&
+              mapped(64, (void**) &h_pprev_, (void**) &m_pprev_, "pprev", &err) &&
+              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_, "ymiss", &err) &&
+              (g.adapters == nullptr || mapped(T * 4, (void**) &h_ad_, (void**) &m_ad_, "ad", &err));
+    if (!ok) return false;
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     {
         const int64_t cap = (int64_t) (T * K);

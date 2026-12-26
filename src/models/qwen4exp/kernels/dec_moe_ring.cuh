@@ -24,6 +24,8 @@ __device__ __forceinline__ bool dm_arrive(unsigned int* arrive, unsigned int tar
         __threadfence();
         last = atomicAdd(arrive, 1u) + 1u == target;
         if (last) {
+            // Acquire all earlier arrivals before reusing the counters they observed.
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
             for (int g = 0; g < ng; ++g) done[g] = 0u;
             __threadfence();
         }
@@ -46,8 +48,8 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
             if (v >= target) break;
             spin_pause();
             if ((++spins & 255u) != 0u) continue;
-            if (*(volatile unsigned int*) w.abort != 0u) { ok = false; break; }
-            if (blockIdx.x == 0 && *w.seq_m == 0xffffffffu) {
+            if (dm_ld(w.abort) != 0u) { ok = false; break; }
+            if (blockIdx.x == 0 && doorbell_load_relaxed(const_cast<const uint32_t*>(w.seq_m)) == 0xffffffffu) {
                 dm_abort(w, nullptr, 3u, 2u, -1, v, target);
                 ok = false;
                 break;
@@ -63,8 +65,6 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
 // predictor's arrivals, the ring whose expert list is ready, its length, a sink for the touch loads.
 constexpr int kDmWarmGo = 3, kDmWarmArr = 4, kDmWarmRing = 5, kDmWarmN = 6, kDmWarmSink = 7;
 constexpr int kDmWarmTok = 5;   // tokens of a ring the predictor reads
-
-__device__ __forceinline__ unsigned int dm_ld(const unsigned int* p) { return *(const volatile unsigned int*) p; }
 
 // Between ring `next - 1` (rows xq of n_tok tokens, layer `layer`) and ring `next` (layer + 1), on blocks 1..nb-1
 // while block 0 waits for the next doorbell, once every block has left the ring: the router of layer + 1 on these
@@ -225,8 +225,12 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const uint8_t* 
             __nanosleep(64);
             if ((++spins & 63u) == 0u && dm_ld(a.arrive + 2) != 0u) break;
         }
-        __threadfence();
-        s_n = dm_ld(go) < next && dm_ld(a.arrive + kDmWarmRing) >= next ? dm_ld(a.arrive + kDmWarmN) : 0u;
+        // Acquire the length and list only after observing their publication.
+        s_n = 0;
+        if (dm_ld(go) < next && dm_ld(a.arrive + kDmWarmRing) >= next) {
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
+            s_n = a.arrive[kDmWarmN];
+        }
     }
     __syncthreads();
     const unsigned int nh = s_n;
@@ -240,7 +244,7 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const uint8_t* 
         x ^= q.x ^ q.w;
         if (dm_ld(go) >= next) break;
     }
-    if (x == 0x9e3779b9u) a.arrive[kDmWarmSink] = x;
+    if (x == 0x9e3779b9u) atomicExch(a.arrive + kDmWarmSink, x);
 }
 
 // The mixer item's projections: rows [0, rows) of w (rb bytes each) against the item's nt q8_1 rows (xs blocks

@@ -3,6 +3,7 @@
 // size, and the retry refills them; a success writes the table and keeps only the entries left out.  Host only: the
 // device calls are the fixture's.
 #include "models/qwen4exp/serve/regrow_refill.hpp"
+#include "models/qwen4exp/decode/verify/peer_coverage.hpp"
 
 #include <cstdio>
 #include <string>
@@ -29,7 +30,7 @@ struct Device {
     std::vector<std::pair<int64_t, int32_t>> copies;
 };
 
-bool run(Evicted& ev, std::vector<int32_t>& res, int64_t live, Device& d, std::vector<RegrowFill>& fills, std::string& e) {
+bool run(Evicted& ev, std::vector<int32_t>& res, int64_t live, Device& d, RegrowFills& fills, std::string& e) {
     auto choose = [&](int32_t i, int32_t slot, const std::vector<char>& queued) -> int64_t {
         if (slot == 7) return kRefillKeep;
         if (res[(size_t) i] < 0 && !queued[(size_t) i]) return i;
@@ -38,9 +39,11 @@ bool run(Evicted& ev, std::vector<int32_t>& res, int64_t live, Device& d, std::v
             if (res[(size_t) j] < 0 && !queued[(size_t) j]) return j;
         return kRefillDrop;
     };
-    auto queue = [&](int64_t pick, int32_t slot, std::string& err) {
-        if (d.queued++ == d.fail_queue_at) { err = "queue refused"; return false; }
-        d.copies.emplace_back(pick, slot);
+    auto queue = [&](const RegrowFills& picks, std::string& err) {
+        for (const auto& [pick, slot] : picks) {
+            if (d.queued++ == d.fail_queue_at) { err = "queue refused"; return false; }
+            d.copies.emplace_back(pick, slot);
+        }
         return true;
     };
     auto sync = [&](std::string& err) {
@@ -49,9 +52,58 @@ bool run(Evicted& ev, std::vector<int32_t>& res, int64_t live, Device& d, std::v
     };
     return regrow_refill(ev, res, live, choose, queue, sync, fills, e);
 }
+
+// A partial refill between two KV loans can change which experts are missing without restoring coverage.
+void peer_tail_across_two_loans() {
+    using basalt::core::verify_detail::refresh_peer_tail;
+    std::vector<int32_t> res = {0, 1, 2, 3, 4, 5, kOut, kOut};
+    const std::vector<int32_t> peer = {kOut, kOut, kOut, kOut, kOut, kOut, 0, 1};
+    Evicted ev;
+    bool off = false;
+    std::vector<bool> settled;
+    auto refresh = [&] {
+        check(refresh_peer_tail(res.data(), peer, res.size(), off, [&] {
+            settled.push_back(off);
+            return true;
+        }), "peer refresh succeeds");
+    };
+    auto lend = [&](int32_t live) {
+        for (int32_t i = 0; i < (int32_t) res.size(); ++i) {
+            if (res[i] < live) continue;
+            ev.emplace_back(i, res[i]);
+            res[i] = kOut;
+        }
+        refresh();
+    };
+    auto refill = [&](int32_t live, bool fail_sync) {
+        Device d;
+        d.fail_sync = fail_sync;
+        RegrowFills fills;
+        std::string err;
+        check(run(ev, res, live, d, fills, err) == !fail_sync, "refill follows the copy fence");
+        refresh();
+    };
+
+    refresh();
+    check(!off && settled.empty(), "the peer completes the initial coverage");
+    lend(4);
+    check(off && res[4] == kOut && res[5] == kOut, "the first loan selects the host");
+    refill(5, false);
+    check(off && res[4] == 4 && res[5] == kOut, "a partial return stays on the host");
+    lend(3);
+    check(off && res[3] == kOut && res[4] == kOut, "the second loan takes the refilled slot too");
+    refill(6, true);
+    check(off && res[5] == kOut && ev.size() == 3, "mapped slots with failed copies do not restore coverage");
+    refill(5, false);
+    check(off && res[3] == 3 && res[4] == 4 && res[5] == kOut, "one absent expert keeps the host plan");
+    refill(6, false);
+    check(!off && res[5] == 5 && ev.empty(), "only the final copy restores the device plan");
+    check(settled == std::vector<bool>({false, true}), "settle once in each direction under the old plan");
+}
 }  // namespace
 
 int main() {
+    peer_tail_across_two_loans();
     // eight experts in two layers; experts 1, 2 and 5 were evicted from slots 4..6 by a shrink to 4 live slots, and
     // expert 6 from reserve slot 7; slot 9 lies past the regrown cache
     const std::vector<int32_t> res0 = {0, kOut, kOut, 1, 2, kOut, kOut, 3};
@@ -62,7 +114,7 @@ int main() {
         Evicted ev = ev0;
         Device d;
         d.fail_sync = true;
-        std::vector<RegrowFill> fills;
+        RegrowFills fills;
         std::string e;
         check(!run(ev, res, 8, d, fills, e), "a failed sync fails the refill");
         check(e == "elastic KV: sync failed", "the sync's error is named");
@@ -86,7 +138,7 @@ int main() {
         Evicted ev = ev0;
         Device d;
         d.fail_queue_at = 1;
-        std::vector<RegrowFill> fills;
+        RegrowFills fills;
         std::string e;
         check(!run(ev, res, 8, d, fills, e), "a failed queue fails the refill");
         check(e == "elastic KV: refilling the cache failed: queue refused", "the queue's error is named");
@@ -97,7 +149,7 @@ int main() {
         std::vector<int32_t> res = {0, kOut, 2, kOut, 1, 3, kOut, kOut};
         Evicted ev = {{2, 4}, {0, 5}, {0, 6}};
         Device d;
-        std::vector<RegrowFill> fills;
+        RegrowFills fills;
         std::string e;
         check(run(ev, res, 8, d, fills, e), "substitutes refill");
         check(res[1] == 4 && res[3] == 5, "each slot takes a different free expert");
@@ -108,7 +160,7 @@ int main() {
         Evicted ev = {{0, 9}};
         Device d;
         d.fail_sync = true;   // never called
-        std::vector<RegrowFill> fills;
+        RegrowFills fills;
         std::string e;
         check(run(ev, res, 8, d, fills, e) && fills.empty() && ev == Evicted({{0, 9}}) && !regrow_refill_due(ev, 8),
               "an entry past the live count waits for a grow");

@@ -37,7 +37,8 @@
 // alignment; the launch counter must move on every tensor-core call, or the check checked nothing.  With
 // MMVQ_MMA=1 in the environment the sweeps above take it for their IQ4_XS case as well.
 //
-//     build/mmvq_multi_parity [--bench]      --bench: the dp4a and tensor-core kernels timed at the model's shapes
+//     build/mmvq_multi_parity [--bench]      --bench: the dp4a and tensor-core kernels timed at the model's shapes, Q4_K
+//                                            and Q5_K by columns, and the one-column Q8_0 kernel
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
@@ -73,6 +74,11 @@ const Case CASES[] = {
     {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},        // Q5KBlock: half2 dm
     {"Q6_K", 14, 2048, 512, 256, 210, {208, -1}},     // Q6KBlock: half d after ql, qh, scales
     {"Q6_K short", 14, 1280, 8187, 256, 210, {208, -1}},   // rows of 5 blocks, enough of them for the staged kernel
+    {"Q4_K short", 12, 1280, 8187, 256, 144, {0, 2}},      // the same for Q4_K and Q5_K
+    {"Q5_K short", 13, 1280, 8187, 256, 176, {0, 2}},
+    {"Q4_K 9 blocks", 12, 2304, 5117, 256, 144, {0, 2}},
+    {"Q5_K 9 blocks", 13, 2304, 5117, 256, 176, {0, 2}},
+    {"Q5_K 24 blocks", 13, 6144, 5117, 256, 176, {0, 2}},
     {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},     // IQ4XSBlock: half d; n_in 4096, see THE NEGATIVE CONTROL
     {"Q5_K wide", 13, 4096, 2048, 256, 176, {0, 2}},
 };
@@ -84,7 +90,7 @@ uint16_t sane_half(std::mt19937& rng) {
 }
 
 // T = 4 is the last width where the two layouts coincide, T = 5 the first where they differ
-const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 8};
+const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 7, 8};
 constexpr int COINCIDE_MAX_T = 4;
 
 bool ck(cudaError_t e, const char* what) {
@@ -348,6 +354,45 @@ int mma_section(cudaStream_t s) {
     return bad;
 }
 
+// The Q4_K and Q5_K kernels' time per call by columns, at the shapes a decode window reads whole matrices of (weights
+// cycled past L2, as a window reads each matrix once).
+void bench_k45(cudaStream_t s) {
+    namespace k = basalt::kernels;
+    struct { const char* name; int type, n_in, n_out; } shapes[] = {
+        {"Q4_K", 12, 1280, 32768}, {"Q5_K", 13, 2304, 5120}, {"Q5_K", 13, 6144, 25600}};
+    std::printf("\n=== --bench: Q4_K and Q5_K, us per call by columns (weights cycled past L2) ===\n");
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    for (const auto& g : shapes) {
+        const std::size_t stride = (k::native_mmvq_weight_bytes(g.type, g.n_in, g.n_out) + 255) / 256 * 256;
+        const int copies = std::max<int>(2, (int) ((256u << 20) / stride)), N = copies * 4;
+        uint8_t *dw = nullptr, *dq = nullptr;
+        float *dx = nullptr, *dy = nullptr;
+        if (!ck(cudaMalloc(&dw, stride * copies), "malloc") || !ck(cudaMalloc(&dq, k::native_q8_1_bytes(g.n_in, 8)), "malloc") ||
+            !ck(cudaMalloc(&dx, (std::size_t) g.n_in * 8 * 4), "malloc") || !ck(cudaMalloc(&dy, (std::size_t) g.n_out * 8 * 4), "malloc"))
+            return;
+        cudaMemset(dw, 0x11, stride * copies);
+        cudaMemset(dx, 0, (std::size_t) g.n_in * 8 * 4);
+        k::quantize_q8_1_rows(dx, 8, g.n_in, dq, s);
+        std::printf("%s %5d -> %5d:", g.name, g.n_in, g.n_out);
+        for (int T = 1; T <= 8; ++T) {
+            for (int r = 0; r < copies; ++r) k::native_mmvq(g.type, dw + stride * r, dq, dy, g.n_in, g.n_out, T, s);
+            cudaEventRecord(e0, s);
+            for (int r = 0; r < N; ++r) k::native_mmvq(g.type, dw + stride * (r % copies), dq, dy, g.n_in, g.n_out, T, s);
+            cudaEventRecord(e1, s);
+            cudaEventSynchronize(e1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            std::printf("  T%d %.1f", T, 1000.0 * ms / N);
+        }
+        std::printf("\n");
+        cudaFree(dw); cudaFree(dq); cudaFree(dx); cudaFree(dy);
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+}
+
 void bench(cudaStream_t s) {
     namespace k = basalt::kernels;
     if (!k::native_mmvq_mma_available()) {
@@ -385,6 +430,7 @@ void bench(cudaStream_t s) {
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
     k::native_mmvq_set_mma(env);
+    bench_k45(s);
 }
 
 

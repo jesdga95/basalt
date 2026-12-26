@@ -258,6 +258,17 @@ void test_head() {
         cudaFree(d_dm); cudaFree(d_qids); cudaFree(d_qp);
         cudaFreeHost(h_w1);
     }
+    // Force the radix path through every digit of the row ID by tying the entire vocabulary.
+    check("head: clear tied inputs", cudaMemset(d_fb, 0, V * sizeof(float)) == cudaSuccess &&
+                                     cudaMemset(d_hq, 0, R * hrow) == cudaSuccess &&
+                                     cudaMemset(d_lq, 0, R * lrow) == cudaSuccess &&
+                                     cudaMemset(d_ids, 0xff, R * sizeof(int32_t)) == cudaSuccess);
+    dspark_screen_order(d_fb, V, d_fbp, nullptr);
+    dspark_head_base(h, d_hq, R, d_approx, nullptr);
+    for (int i = 0; i < R; ++i)
+        dspark_head_pick(h, d_hq, d_lq + i * lrow, d_approx, i, scr, d_prev, d_ids, d_conf, d_w1, d_w1r, nullptr);
+    const auto tied = host(d_ids, R);
+    check("head: full tie takes row zero", std::all_of(tied.begin(), tied.end(), [](int id) { return id == 0; }));
 }
 
 // Multi-session batched Markov recurrence + screened head (B = 2, 4, 8, 64), both plain and inside a PdlScope (where four short

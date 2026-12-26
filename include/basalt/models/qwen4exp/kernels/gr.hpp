@@ -82,4 +82,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
 void gr_write(const float* R, const float* block_out, const float* inject, const GrShapes& s, float* R_out,
               void* stream);
 
+/// gr_write in place for the rows of a window, in one launch: R [rows][hc][n_embd], block_out [rows][n_embd], inject [rows][hc].
+void gr_write_rows(float* R, const float* block_out, const float* inject, int rows, const GrShapes& s, void* stream);
+
 }  // namespace basalt::kernels

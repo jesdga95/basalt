@@ -89,10 +89,51 @@ int main(int argc, char** argv) {
         check(basalt::program::plan_takes_kv(answer, "int8") && basalt::program::plan_takes_kv(answer, "fp16"), "a plan's kv list takes its formats");
         check(!basalt::program::plan_takes_kv(answer, "k8v5") && !basalt::program::plan_takes_kv("{\"arch\":\"x\"}", "int8"),
               "a format outside the list, and a plan without one, are not taken");
+        const auto community = [](const char* named, const char* experimental) {
+            return basalt::program::plan_community_kv(std::string("{\"arch\":\"x\",\"community_kv\":\"") + named +
+                                                      "\",\"kv\":{\"supported\":[\"fp16\",\"fp8\",\"int8\"],\"default\":\"fp16\",\"experimental\":[" +
+                                                      experimental + "]},\"spec\":0}");
+        };
+        check(community("", "") == "int8" && community("", "\"k8v5\"") == "int8", "a community run takes int8 where the model offers it");
+        check(community("", "\"int8\",\"nvfp4\"").empty(), "an experimental int8 leaves the model's default");
+        check(community("int8", "\"int8\"") == "int8" && community("fp8", "\"int8\"") == "fp8", "the registry's format is taken over an experimental int8");
+        check(community("k8v4", "\"int8\"").empty() && basalt::program::plan_community_kv("{\"arch\":\"x\"}").empty(),
+              "a format the model does not take, and a plan without a list, pass none");
     }
 
+    {
+        using basalt::program::parse_depth;
+        long long n = 0;
+        check(parse_depth("9223372036854775807", n) && n == 9223372036854775807LL, "largest integer depth");
+        check(parse_depth("1.5K", n) && n == 1536, "fractional depth");
+        check(parse_depth("262k", n) && n == 262144, "rounded context depth");
+        check(parse_depth("0.0009765625k", n) && n == 1, "one token in k");
+        check(parse_depth("9007199254740991k", n) && n == 9223372036854774784LL, "largest whole k depth");
+        for (const char* s : {"9223372036854775808", "9007199254740992k", "0.0001K", "infk", "nank", "16x"})
+            check(!parse_depth(s, n), "invalid depth", s);
+    }
+    {
+        std::vector<std::string> args = {"--kv", "fp16", "--adapter", "a.gguf"};
+        basalt::program::merge_args(args, {"--kv", "int8", "--adapter", "b.gguf,name=b", "--adapter", "c.gguf,name=c"});
+        check(args == std::vector<std::string>{"--kv", "int8", "--adapter", "a.gguf", "--adapter", "b.gguf,name=b", "--adapter", "c.gguf,name=c"},
+              "a flag takes its new value, every adapter is kept");
+    }
     const std::string self = std::filesystem::absolute(argv[0]).string();
     const std::string dir = std::filesystem::temp_directory_path().string();
+    {
+        const std::string path = dir + "/engine_session_test.ids";
+        std::vector<std::vector<int64_t>> lines;
+        std::string err;
+        std::ofstream(path) << "0,\t2147483647\r\n\n 1 2\n";
+        check(basalt::program::read_id_lines(path, lines, err) && lines == std::vector<std::vector<int64_t>>{{0, 2147483647}, {1, 2}},
+              "fixture ids keep their lines and separators", err);
+        const std::string invalid[] = {"-1", "+2", "1-2", "1+2", "2147483648", "9223372036854775808", "1,2x", std::string("1\0,2", 4)};
+        for (const auto& s : invalid) {
+            std::ofstream(path) << s;
+            check(!basalt::program::read_id_lines(path, lines, err), "invalid fixture id", s);
+        }
+        std::filesystem::remove(path);
+    }
     {
         const std::string log = dir + "/engine_session_test_ok.log";
         basalt::program::Engine e;

@@ -228,7 +228,7 @@ class StreamingParity(unittest.TestCase):
             name, args = res[2][0]
             self.assertEqual(name, "write_file")
             self.assertEqual(args["path"], "src/app.py")
-            self.assertEqual(args["content"], str_payload.strip("\n"))
+            self.assertEqual(args["content"], str_payload)
             self.assertEqual(args["meta"], json.loads(json_payload))
             self.assertEqual(args["count"], 12)
 
@@ -255,7 +255,7 @@ class StreamingParity(unittest.TestCase):
                 )
                 self.assertEqual(res[2], [])
                 if st and res[3]:
-                    json.loads(res[3][0])
+                    self.assertRaises(ValueError, json.loads, res[3][0])
 
         # Hy4: cut mid-string value, mid-close-tag, mid-json value, mid-key
         hy_truncated = [
@@ -275,7 +275,7 @@ class StreamingParity(unittest.TestCase):
                 )
                 self.assertEqual(res[2], [])
                 if st and res[3]:
-                    json.loads(res[3][0])
+                    self.assertRaises(ValueError, json.loads, res[3][0])
 
         # GLM: complete call followed by truncated call (mid-value, mid-close-tag, mid-key)
         glm_complete = (

@@ -569,6 +569,7 @@ int main() {
     test_engram();
     test_indexer();
     test_select_long();
+    test_select_crowded_bin();
     bench_indexer_batch();
     test_fp8();
     test_query();
@@ -580,6 +581,7 @@ int main() {
     test_prompt_vs_decode_nvfp4();
     test_fp4_batch_nvfp4();
     test_fused_q8_planes();
+    test_stq_prompt_helpers();
     test_read_ahead();
     bench_hc_plain();
     bench_mla();

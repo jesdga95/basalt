@@ -13,6 +13,11 @@
 // bits). Keys stream in tiles of kKeys on a fixed grid of positions: the raw cache rows of the next tile load while the
 // current one is computed, and each tile is converted to fp16 key and value tiles first (a full layer whose keys are its
 // values derives K = rope(V * k_norm) there). The softmax is online, in fp32, base 2.
+//
+// That derivation is the same for every block of a prompt chunk. So a chunk with room for it (AttnPrompt::planes) derives
+// its keys once, as many at a time as the room holds, and runs a pass of the blocks over them (SEG): a block walks the
+// pass's part of its tiles, straight from the planes, and leaves its rows' sums to the next pass. Its tiles and their
+// order are those of one walk, so the bits are too.
 #include "attn_split.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
@@ -21,6 +26,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -44,6 +50,10 @@ struct MmaArgs {
     KvType kv_type = KvType::F16;
     KvSegs kv;
     float* out = nullptr;
+    // a pass over planes (SEG): its keys [seg0, seg1), whole tiles from the planes' first cell on, and what the rows keep
+    // between passes ([rows][n_head][kPassCarry]; their unnormalized outputs are in `out`)
+    int seg0 = 0, seg1 = 0;
+    float* carry = nullptr;
 };
 
 void check(const char* what) {
@@ -107,9 +117,11 @@ __device__ __forceinline__ float raw_at(const uint8_t* row, int i, bool f8) {
     return f8 ? float(reinterpret_cast<const __nv_fp8_e4m3*>(row)[i]) : __half2float(reinterpret_cast<const __half*>(row)[i]);
 }
 
-// DIRECT (an fp16 cache whose keys are stored): the cache rows go straight into the tiles, no conversion.
-template <int HD, int RG, int NS, bool DEC, bool DIRECT>
+// DIRECT (an fp16 cache whose keys are stored): the cache rows go straight into the tiles, no conversion. SEG (a prompt's
+// full layer, DIRECT): one pass over planes of its keys.
+template <int HD, int RG, int NS, bool DEC, bool DIRECT, bool SEG = false>
 __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
+    static_assert(!SEG || (DIRECT && !DEC), "gemma4 attention: a pass over planes is a prompt's, its tiles fp16");
     using C = Cfg<HD, RG, NS>;
     constexpr int KS = C::SW / 16, NT = C::SW / 8;   // a slice's 16-dim steps and 8-dim output tiles
     extern __shared__ __align__(16) uint8_t sm[];
@@ -139,6 +151,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
     SegKv cache;
     int rlo[2], rhi[2], rrow[2], rhead[2];
     bool rok[2];
+    [[maybe_unused]] bool ends = true;   // SEG: this pass holds the block's last key
     if constexpr (DEC) {
         const int r = blockIdx.y / sh.n_kv;
         h = blockIdx.y % sh.n_kv;
@@ -166,6 +179,12 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
         const bool span = W > 0 && a.span_end > 0;
         kmax = span ? (int) a.span_end - 1 : (int) a.pos0 + last;
         kmin = W > 0 ? max(0, (int) a.pos0 + first - W + 1) : 0;
+        if constexpr (SEG) {   // the pass's part of the block's keys (a full layer's: no window, no span)
+            if (kmax < a.seg0) return;   // an earlier pass ended the block
+            ends = kmax < a.seg1;
+            kmin = max(kmin, a.seg0);
+            kmax = min(kmax, a.seg1 - 1);
+        }
         cache = a.kv.c[0];
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
@@ -215,8 +234,9 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
             const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
+            const int cell = !ok ? 0 : SEG ? key - a.seg0 : key % (int) cache.cap;
             const __half* src = static_cast<const __half*>(isv ? cache.v : cache.k) +
-                                kv_elem(isv ? cache.vcs : cache.cs, ok ? (int64_t) (key % (int) cache.cap) : 0, sh.n_kv, h, HD, 2) + 8 * c;
+                                kv_elem(isv ? cache.vcs : cache.cs, (int64_t) cell, sh.n_kv, h, HD, 2) + 8 * c;
             cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
         }
     };
@@ -285,6 +305,25 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
     float* sx_own = Sx + (size_t) (rg * C::DS + ds) * 16 * C::kSLd;
     const float* sx_grp = Sx + (size_t) rg * C::DS * 16 * C::kSLd;
+    if constexpr (SEG) {
+        if (a.seg0 > 0) {   // the rows as the pass before left them (all read before the block's first barrier, so before
+                            // any of its stores: a padding row reads a real one's)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const size_t at = (size_t) rrow[e] * sh.n_head + rhead[e];
+                const float* kept = a.carry + at * kPassCarry;
+                const float* part = a.out + at * HD + ds * C::SW + 2 * t;
+                m[e] = kept[0];
+                l[e] = kept[1 + t];
+#pragma unroll
+                for (int dt = 0; dt < NT; ++dt) {
+                    const float2 v = *reinterpret_cast<const float2*>(part + dt * 8);
+                    o[dt][2 * e] = v.x;
+                    o[dt][2 * e + 1] = v.y;
+                }
+            }
+        }
+    }
 
     if constexpr (DIRECT) stage_tiles(t0, 0);
     else stage_raw(t0, 0);
@@ -395,6 +434,21 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
                 out[3 + ds * C::SW + dt * 8 + 2 * t] = o[dt][2 * e + 1];
             }
         } else {
+            if constexpr (SEG) {
+                if (!ends) {   // the next pass goes on from the row's sums (every slice of a group holds the same m and l)
+                    const size_t at = (size_t) rrow[e] * sh.n_head + rhead[e];
+                    float* part = a.out + at * HD + ds * C::SW + 2 * t;
+#pragma unroll
+                    for (int dt = 0; dt < NT; ++dt)
+                        *reinterpret_cast<float2*>(part + dt * 8) = make_float2(o[dt][2 * e], o[dt][2 * e + 1]);
+                    if (ds == 0) {
+                        float* kept = a.carry + at * kPassCarry;
+                        if (t == 0) kept[0] = m[e];
+                        kept[1 + t] = l[e];
+                    }
+                    continue;
+                }
+            }
             const float inv = 1.f / L;
             float* out = a.out + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + ds * C::SW + 2 * t;
 #pragma unroll
@@ -404,7 +458,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
     }
 }
 
-template <int HD, int RG, int NS, bool DEC>
+template <int HD, int RG, int NS, bool DEC, bool SEG = false>
 void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<HD, RG, NS>;
     const int raw_stage = kKeys * HD * kv_elem_bytes(a.kv_type) * (a.sh.one ? 1 : 2);
@@ -414,8 +468,14 @@ void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
         bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
     };
-    if (direct) run(attn_mma_kernel<HD, RG, NS, DEC, true>);
-    else run(attn_mma_kernel<HD, RG, NS, DEC, false>);
+    if constexpr (SEG) {
+        if (!direct) throw std::logic_error("gemma4 attention: a pass over planes that are not fp16 keys and values");
+        run(attn_mma_kernel<HD, RG, NS, DEC, true, true>);
+    } else if (direct) {
+        run(attn_mma_kernel<HD, RG, NS, DEC, true>);
+    } else {
+        run(attn_mma_kernel<HD, RG, NS, DEC, false>);
+    }
 }
 
 void check_shape(const LayerShape& sh) {
@@ -423,6 +483,14 @@ void check_shape(const LayerShape& sh) {
     if ((sh.hd != 256 && sh.hd != 512) || G < 1 || sh.n_head % sh.n_kv || G > kMaxGroup || (G & (G - 1)) || sh.rot < 0 ||
         sh.rot > sh.hd / 2)
         throw std::invalid_argument("gemma4 attention: unsupported shape");
+}
+
+// The keys a pass over the call's planes holds, whole tiles of them; 0: the call runs without planes (it has none or no
+// room for a tile, its keys are stored, or its cache is fp16, whose values a pass would have to copy for nothing).
+int64_t pass_keys(const AttnPrompt& p, int rows) {
+    if (!p.planes || !p.sh.one || p.sh.hd != 512 || p.sh.window > 0 || p.kv_type != KvType::F8) return 0;
+    const size_t kept = key_plane_bytes(p.sh, rows, 0), tile = key_plane_bytes(p.sh, 0, kKeys);
+    return p.plane_bytes > kept ? (int64_t) ((p.plane_bytes - kept) / tile) * kKeys : 0;
 }
 
 }  // namespace
@@ -436,6 +504,24 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     a.kv.c[0] = p.kv;
     const int G = p.sh.n_head / p.sh.n_kv;
     const auto grid = [&](int block_rows) { return dim3((unsigned) ((rows + block_rows / G - 1) / (block_rows / G)), (unsigned) p.sh.n_kv); };
+    if (const int64_t room = pass_keys(p, rows); room > 0) {
+        if (reinterpret_cast<uintptr_t>(p.planes) & 15) throw std::invalid_argument("gemma4 attention: planes not 16-byte aligned");
+        const int64_t keys = p.pos0 + rows;
+        a.carry = static_cast<float*>(p.planes);
+        __half* k16 = reinterpret_cast<__half*>(static_cast<uint8_t*>(p.planes) + key_plane_bytes(p.sh, rows, 0));
+        __half* v16 = k16 + (size_t) room * p.sh.n_kv * p.sh.hd;
+        a.sh.one = false, a.kv_type = KvType::F16;
+        a.kv.c[0] = SegKv{k16, v16, room};
+        for (int64_t k0 = 0; k0 < keys; k0 += room) {
+            const int64_t n = std::min(room, keys - k0);
+            derive_keys(p.kv, p.k_norm, p.rope, p.sh, p.kv_type, n, k16, v16, stream, k0);
+            a.seg0 = (int) k0, a.seg1 = (int) (k0 + n);
+            // Three row groups leave registers for the carry across passes. The four slices of each row stay together.
+            launch<512, 3, 4, false, true>(a, rows, grid(Cfg<512, 3, 4>::kRows), (cudaStream_t) stream);
+        }
+        check("attn_prompt");
+        return;
+    }
     if (p.sh.hd == 256) launch<256, 8, 1, false>(a, rows, grid(Cfg<256, 8, 1>::kRows), (cudaStream_t) stream);
     else launch<512, 4, 4, false>(a, rows, grid(Cfg<512, 4, 4>::kRows), (cudaStream_t) stream);
     check("attn_prompt");

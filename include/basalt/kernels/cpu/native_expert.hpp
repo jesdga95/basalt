@@ -47,7 +47,12 @@ struct NativeFmt {
     float swiglu_limit = 0.f;           ///< > 0: gate capped at it and up clamped to +-it before the product
     float gate_softcap = 0.f, up_softcap = 0.f;   ///< > 0: the softcapped SwiGLU (swiglu.hpp); the caller sets them
     bool gelu = false;                  ///< the GELU gate (swiglu.hpp); the caller sets it
+    bool down_sectors = false;          ///< resident MXFP4 down plane, after checked placement
     float relu2_cap = 0.f;              ///< > 0: no gate rows, h = relu(c tanh(u / c))^2 (native_fmt_gateless)
+    /// true: the down rows are MXFP4 in the column-major layout (mxfp4_permute_down_colmajor), for
+    /// mxfp4_512_sparse_down_rows from the FP32 h and not native_down_rows (which reads block rows); set by the owner of
+    /// the blobs after permuting them (AVX-512 only).
+    bool sparse_down = false;
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for
@@ -75,10 +80,14 @@ constexpr size_t native_scale_bytes(int gu, int down) noexcept {
     return gu == GGML_TYPE_NVFP4 || down == GGML_TYPE_NVFP4 ? kNvfp4Tail : 0;
 }
 
-/// Gate and up share their activation format. A Q8_0 projection can coexist with a scaled NVFP4 projection.
+/// Gate and up share their activation format. Q8_0 and i-quant gate/up can coexist with a scaled NVFP4 down.
 constexpr bool native_scales_supported(int gu, int up, int down) noexcept {
     if (!native_scale_bytes(gu, down)) return up != GGML_TYPE_NVFP4;
-    return (up < 0 || up == gu) && (gu == GGML_TYPE_NVFP4 || gu == GGML_TYPE_Q8_0) &&
+    if (up >= 0 && up != gu) return false;
+    if ((gu == GGML_TYPE_IQ1_S || gu == GGML_TYPE_IQ2_XXS || gu == GGML_TYPE_IQ2_XS || gu == GGML_TYPE_IQ2_S) &&
+        down == GGML_TYPE_NVFP4)
+        return true;
+    return (gu == GGML_TYPE_NVFP4 || gu == GGML_TYPE_Q8_0) &&
            (down == GGML_TYPE_NVFP4 || down == GGML_TYPE_Q8_0);
 }
 

@@ -23,20 +23,23 @@ constexpr int kTmaGroupF32 = 80;                    ///< bytes of a staged FP32 
 /// them), tiles of up to TT entries, NS stages. F32: gate/up stages
 /// the FP32 rows themselves (16-value groups at kTmaGroupF32 bytes) and rounds them to f16 as it reads them, the bits
 /// expert_rows gives. KS: the values of k a stage carries (the stage size shapes the copies, not the order a row's products
-/// are summed in).
-template<int K, int CW_, int TT_, int NS_, bool F32_ = false, int KS_ = 256, int PW_ = 1>
+/// are summed in). DirectA: consumers read the f16 activation rows directly from global memory instead of staging them in
+/// shared memory, freeing shared memory for wider full-K weight tiles.
+template<int K, int CW_, int TT_, int NS_, bool F32_ = false, int KS_ = 256, int PW_ = 1, bool DirectA_ = false>
 struct TmaCfg {
     static constexpr int CW = CW_, TT = TT_, NS = NS_, ROWS = 16 * CW_, PW = PW_, NT = 32 * (CW_ + PW_);
-    static constexpr bool F32 = F32_;
+    static constexpr bool F32 = F32_, DirectA = DirectA_;
     static constexpr int KS = KS_, RS = KS_ / 64 * 36;      ///< bytes of a weight row's stage
     static constexpr int ROWB = K / 64 * 36;                ///< bytes of a weight row
     static constexpr int KC = K / KS_;
     /// a staged activation row's stride (a row and 16 or 64 bytes more: no bank conflicts)
     static constexpr int AST = F32 ? KS_ / 16 * kTmaGroupF32 + 64 : 2 * KS_ + 16;
-    static constexpr int W_SLOT = ROWS * RS, A_SLOT = TT * AST;
-    static constexpr int SLOT = W_SLOT + A_SLOT + 16;       ///< + the item header {group, first entry, entries}
+    static constexpr int W_SLOT = ROWS * RS, A_SLOT = DirectA ? 0 : TT * AST;
+    static constexpr int HDR = DirectA ? 16 + TT * 4 : 16;  ///< {group, first entry, entries} + direct-activation row map
+    static constexpr int SLOT = W_SLOT + A_SLOT + HDR;
     static constexpr int SMEM = NS * SLOT + 2 * NS * 8;
     static_assert(K % KS_ == 0 && TT % 8 == 0 && TT <= 32 && ROWS <= 256 && SLOT % 16 == 0, "tile shape");
+    static_assert(!DirectA || (KC == 1 && PW == 1 && !F32), "direct activations require full-K single-producer f16");
     static_assert(SMEM <= 99 * 1024, "stages fit an SM's shared memory");
 };
 
@@ -67,13 +70,19 @@ __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t by
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)), "l"(pol) : "memory");
 }
+// Coherent 128-bit global load (no .nc): reads activation rows written by the preceding kernel in the PDL chain.
+__device__ __forceinline__ uint4 ld_global_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
 
 /// One consumer warp's products of one item: acc over the item's KC stages (from stage s), freeing each stage.
 /// GU: smem rows [0, ROWS / 2) are gate rows, the rest the same up rows; A rows g and g + 8 are gate and up row 8 w + g.
 /// Down: A rows g and g + 8 are channels 16 w + 2 g and the next.
 template<bool GU, class C, int NB>
 __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t* empty, int& s, uint32_t& ph,
-                                        float (&acc)[NB][4][4]) {
+                                        const uint16_t* X, int e0, int n, float (&acc)[NB][4][4]) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, g = lane >> 2, c = lane & 3;
     const int ra = GU ? 8 * w + g : 16 * w + 2 * g;
     const int rb = GU ? C::ROWS / 2 + 8 * w + g : 16 * w + 2 * g + 1;
@@ -86,6 +95,16 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
         bar_wait(full + s, ph);
         const uint8_t* W = smem + s * C::SLOT;
         const uint8_t* A = W + C::W_SLOT;
+        const uint16_t* arow[NB];
+        if constexpr (C::DirectA) {
+            const int* tok = reinterpret_cast<const int*>(A) + 4;
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb) {
+                const int t = nb * 8 + g;
+                const int row = GU ? tok[t < n ? t : 0] : (t < n ? e0 + t : e0);
+                arow[nb] = X + (size_t) row * (C::KC * C::KS) + 16 * c;
+            }
+        }
 #pragma unroll
         for (int h = 0; h < C::KS / 64; ++h) {
             uint32_t pa[8], pb[8];
@@ -94,7 +113,11 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
             uint4 b[NB][2];
 #pragma unroll
             for (int nb = 0; nb < NB; ++nb) {
-                if constexpr (C::F32) {   // group 4 h + c: word j = (value j, value j + 8), as expert_rows packs it
+                if constexpr (C::DirectA) {
+                    const uint16_t* ar = arow[nb] + 64 * h;
+                    b[nb][0] = ld_global_u4(ar);
+                    b[nb][1] = ld_global_u4(ar + 8);
+                } else if constexpr (C::F32) {   // group 4 h + c: word j = (value j, value j + 8), as expert_rows packs it
                     const uint8_t* ar = A + (nb * 8 + g) * C::AST + (4 * h + c) * kTmaGroupF32;
                     const float4 v0 = *reinterpret_cast<const float4*>(ar), v1 = *reinterpret_cast<const float4*>(ar + 16);
                     const float4 v2 = *reinterpret_cast<const float4*>(ar + 32), v3 = *reinterpret_cast<const float4*>(ar + 48);
@@ -145,9 +168,10 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
         bar_wait(empty + s, ph ^ 1u);
         if (pw == 0 && lane == 0) {
             *reinterpret_cast<int*>(smem + s * C::SLOT + C::W_SLOT + C::A_SLOT) = -1;
-            bar_arrive(full + s);
+            if constexpr (!C::DirectA) bar_arrive(full + s);
         }
-        cp_arrive(full + s);
+        if constexpr (C::DirectA) bar_arrive(full + s);
+        else cp_arrive(full + s);
         return -1;
     }
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
@@ -182,7 +206,10 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
                     bar_expect_tx(full + s, tot_b);
                     bulk_g2s(W, blob + L.down_off + (size_t) (rblk * C::ROWS) * C::ROWB, tot_b, full + s, pol);
                 }
-                bar_arrive(full + s);
+                if constexpr (!C::DirectA) bar_arrive(full + s);
+            }
+            if constexpr (C::DirectA && GU) {
+                if (lane < n) reinterpret_cast<int*>(A)[4 + lane] = P.tok[e0 + lane];
             }
         } else {
             if (pw == 0 && lane == 0) {   // the header, released by its own arrival
@@ -190,33 +217,38 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
                 hd[0] = gi; hd[1] = e0; hd[2] = n;
                 bar_arrive(full + s);
             }
-            // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece)
+            // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece), evict-first so streaming experts do not thrash L2
+            const uint64_t pol = evict_first_policy();
             constexpr int WP = C::RS / 16, WN = C::ROWS * WP;
 #pragma unroll 4
             for (int id = lane + 32 * pw; id < WN; id += 32 * C::PW) {
                 const int r = id / WP, pc = id - r * WP;
-                cp_async16(W + r * C::RS + 16 * pc, rowbase(r) + q * C::RS + 16 * pc);
+                cp_async16_ef(W + r * C::RS + 16 * pc, rowbase(r) + q * C::RS + 16 * pc, pol);
             }
         }
         if (q == 0) before_act(gi);
-        // the activations: 32 16-byte pieces an entry (64 FP32: piece p of group p / 4 at its 16 p % 4 bytes)
-        if constexpr (GU && C::F32) {
-            const float* XF = static_cast<const float*>(X);
-            constexpr int FPC = C::KS / 4;
-            for (int id = lane + 32 * pw; id < n * FPC; id += 32 * C::PW) {
-                const int t = id / FPC, pc = id % FPC;
-                cp_async16(A + t * C::AST + (pc >> 2) * kTmaGroupF32 + 16 * (pc & 3),
-                           XF + (size_t) arow_of(t) * (C::KC * C::KS) + q * C::KS + 4 * pc);
-            }
+        if constexpr (C::DirectA) {
+            bar_arrive(full + s);
         } else {
-            constexpr int APC = C::KS / 8;
-            for (int id = lane + 32 * pw; id < n * APC; id += 32 * C::PW) {
-                const int t = id / APC, pc = id % APC;
-                cp_async16(A + t * C::AST + 16 * pc, static_cast<const uint16_t*>(X) + (size_t) arow_of(t) * (C::KC * C::KS) +
-                                                         q * C::KS + 8 * pc);
+            // the activations: 32 16-byte pieces an entry (64 FP32: piece p of group p / 4 at its 16 p % 4 bytes)
+            if constexpr (GU && C::F32) {
+                const float* XF = static_cast<const float*>(X);
+                constexpr int FPC = C::KS / 4;
+                for (int id = lane + 32 * pw; id < n * FPC; id += 32 * C::PW) {
+                    const int t = id / FPC, pc = id % FPC;
+                    cp_async16(A + t * C::AST + (pc >> 2) * kTmaGroupF32 + 16 * (pc & 3),
+                               XF + (size_t) arow_of(t) * (C::KC * C::KS) + q * C::KS + 4 * pc);
+                }
+            } else {
+                constexpr int APC = C::KS / 8;
+                for (int id = lane + 32 * pw; id < n * APC; id += 32 * C::PW) {
+                    const int t = id / APC, pc = id % APC;
+                    cp_async16(A + t * C::AST + 16 * pc, static_cast<const uint16_t*>(X) + (size_t) arow_of(t) * (C::KC * C::KS) +
+                                                             q * C::KS + 8 * pc);
+                }
             }
+            cp_arrive(full + s);
         }
-        cp_arrive(full + s);
         if (++s == C::NS) { s = 0; ph ^= 1u; }
     }
     return gi;
@@ -247,7 +279,7 @@ __device__ __forceinline__ void produce(uint8_t* smem, uint64_t* full, uint64_t*
 /// (f16, xh_pos) of the entries; down: out rows dst[e] [n_embd] (fp32). Returns the item's group.
 template<bool GU, class C>
 __device__ __forceinline__ int consume_item(uint8_t* smem, uint64_t* full, uint64_t* empty, const Plan& P,
-                                            const NativeExpertLayout& L, int rblk, int& s, uint32_t& ph,
+                                            const NativeExpertLayout& L, const uint16_t* X, int rblk, int& s, uint32_t& ph,
                                             uint16_t* __restrict__ H, float* __restrict__ out) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, g = lane >> 2, c = lane & 3;
     bar_wait(full + s, ph);   // the header of the item's first stage
@@ -260,7 +292,7 @@ __device__ __forceinline__ int consume_item(uint8_t* smem, uint64_t* full, uint6
     const auto run = [&](auto nbc) {
         constexpr int NB = decltype(nbc)::value;
         float acc[NB][4][4];
-        consume<GU, C, NB>(smem, full, empty, s, ph, acc);
+        consume<GU, C, NB>(smem, full, empty, s, ph, X, e0, n, acc);
 #pragma unroll
         for (int nb = 0; nb < NB; ++nb)
 #pragma unroll
@@ -290,7 +322,7 @@ template<class C>
 __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
     if (threadIdx.x == 0) {
         for (int s = 0; s < C::NS; ++s) {
-            bar_init(full + s, 32 * C::PW + 1);   // the producer lanes' copies and the header
+            bar_init(full + s, C::DirectA ? 32 : 32 * C::PW + 1);   // the producer lanes' copies / direct-A header
             bar_init(empty + s, C::CW);
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -319,8 +351,9 @@ __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayo
     }
     int s = 0;
     uint32_t ph = 0;
+    const uint16_t* X16 = static_cast<const uint16_t*>(X);
     for (int item = blockIdx.x;; item += gridDim.x)
-        if (tma::consume_item<true, C>(smem, full, empty, P, L, item % nblk, s, ph, H, nullptr) < 0) break;
+        if (tma::consume_item<true, C>(smem, full, empty, P, L, X16, item % nblk, s, ph, H, nullptr) < 0) break;
 #else
     (void) P; (void) L; (void) X; (void) H;
     __trap();
@@ -348,7 +381,7 @@ __global__ void __launch_bounds__(C::NT, 1) down_tma(Plan P, NativeExpertLayout 
     int s = 0;
     uint32_t ph = 0;
     for (int item = blockIdx.x;; item += gridDim.x)
-        if (tma::consume_item<false, C>(smem, full, empty, P, L, item % nblk, s, ph, nullptr, out) < 0) break;
+        if (tma::consume_item<false, C>(smem, full, empty, P, L, H, item % nblk, s, ph, nullptr, out) < 0) break;
 #else
     (void) P; (void) L; (void) H; (void) out;
     __trap();

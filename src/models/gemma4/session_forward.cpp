@@ -161,8 +161,30 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         a.act = x.act;
         attn_rows(a, qd, rows);
         product(w.o, x.tmp, E, rows);
-        // the MLP
+        // the parallel dense MLP and routed MoE branches read x.x independently and join before ffn_end
         add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
+        FfnEnd fe;
+        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
+        if (g_.moe()) {   // fork routed MoE onto moe_stream_ while stream_ runs the dense MLP concurrently
+            cudaEventRecord(fork_ev_, stream_);
+            cudaStreamWaitEvent(moe_stream_, fork_ev_, 0);
+            moe_inputs(x.x, w.pre_ffw2, g_.rms_eps, rows, E, x.xr, x.xq, moe_stream_);
+            bk::RouterArgs ra;
+            ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
+            bk::router(x.xr, w.router, nullptr, rows, ra, x.rlog, x.ids, x.rw, moe_stream_);
+            TierExperts& ex = *m_.experts();
+            const bool off = ex.off_card();
+            if (off) ex.ring(l, rows, x.xr, w.pre_ffw2, x.ids, moe_stream_);
+            bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex.tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, moe_stream_);
+            bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
+            L.gelu = true;
+            const int pairs = rows * g_.n_used;
+            bk::native_expert_grouped(L, x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, std::min(pairs, g_.n_expert), pairs,
+                                      x.xq, x.ex_scr, x.ex_rows, moe_stream_);
+            if (off) ex.merge(l, rows, x.ids, x.ex_rows, moe_stream_);
+            cudaEventRecord(join_ev_, moe_stream_);
+            fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
+        }
         wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
         {
             wg::Call c;
@@ -175,25 +197,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         }
         gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
         product(w.down, x.mlp, E, rows);
-        FfnEnd fe;
-        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
-        if (g_.moe()) {   // the router reads the residual unweighted-normed; the experts its pre_ffw2 norm
-            moe_inputs(x.x, w.pre_ffw2, g_.rms_eps, rows, E, x.xr, x.xq, stream_);
-            bk::RouterArgs ra;
-            ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
-            bk::router(x.xr, w.router, nullptr, rows, ra, x.rlog, x.ids, x.rw, stream_);
-            TierExperts& ex = *m_.experts();
-            const bool off = ex.off_card();
-            if (off) ex.ring(l, rows, x.xr, w.pre_ffw2, x.ids, stream_);
-            bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex.tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, stream_);
-            bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
-            L.gelu = true;
-            const int pairs = rows * g_.n_used;
-            bk::native_expert_grouped(L, x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, std::min(pairs, g_.n_expert), pairs,
-                                      x.xq, x.ex_scr, x.ex_rows, stream_);
-            if (off) ex.merge(l, rows, x.ids, x.ex_rows, stream_);
-            fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
-        }
+        if (g_.moe()) cudaStreamWaitEvent(stream_, join_ev_, 0);
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
             fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
         } else {

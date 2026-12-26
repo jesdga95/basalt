@@ -53,9 +53,9 @@ function(basalt_check_build_tools)
                                "`cmake --workflow --preset release`")
   endif()
 
-  # nvcc: the one the configure will use. A Visual Studio generator takes it from the toolset's cuda= path (the release
-  # preset sets it to CUDA_PATH) or from CUDA_PATH; the other generators from CMAKE_CUDA_COMPILER, CUDACXX, PATH,
-  # CUDA_PATH or /usr/local/cuda, and the one found is the one CMake is given.
+  # nvcc: the one the configure will use. A Visual Studio generator takes it from the toolset's cuda= path or from
+  # CUDA_PATH; the other generators from CMAKE_CUDA_COMPILER, CUDACXX, PATH, CUDA_PATH or /usr/local/cuda, and the one
+  # found is the one CMake is given.
   if(CMAKE_GENERATOR MATCHES "^Visual Studio")
     if(CMAKE_GENERATOR_TOOLSET MATCHES "cuda=([^,]+)")
       set(_root "${CMAKE_MATCH_1}")

@@ -236,5 +236,7 @@ struct LayerCase {
 
 void window_checks(LayerCase& c, int T);
 void two_card_checks(LayerCase& c);
+// --a3b-exl3: the peer's EXL3/STQ product at the real geometries against native_expert_grouped and a CPU double reference
+void exl3_peer_checks(bool bench);
 
 }  // namespace dec_moe_parity_test
