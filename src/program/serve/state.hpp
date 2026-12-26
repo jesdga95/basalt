@@ -756,10 +756,12 @@ public:
     /// A SLEEP was answered and no WAKE or request has come since: the server may have the driver hold the process's
     /// GPU state in host memory (sleep_order.hpp), so the idle engine starts nothing that calls the GPU.
     bool asleep{};
+    bool integrated_gpu{};
     bool stay_awake_enabled{};
     basalt::platform::StayAwake stay_awake{};
     void init_stay_awake() {
-        stay_awake_enabled = basalt::core::current_device_integrated() && basalt::platform::gpu_memory_pages() &&
+        integrated_gpu = basalt::core::current_device_integrated();
+        stay_awake_enabled = integrated_gpu && basalt::platform::gpu_memory_pages() &&
                              basalt::platform::StayAwake::supported();
         sync_stay_awake();
     }
