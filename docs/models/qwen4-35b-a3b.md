@@ -47,7 +47,7 @@ EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at
 bin/basalt serve Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic
 bin/basalt serve Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic
 bin/basalt serve Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt --kv int8 --max-context 131072 --ple-io direct --vision dynamic
-bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv int8 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv int8 --max-context 32768 --ple-io direct --vision dynamic
 bin/basalt serve Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt --kv int8 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
 ```
 
