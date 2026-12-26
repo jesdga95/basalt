@@ -66,6 +66,11 @@ def _chunks_of(lines):
         own = dict(sampling) if sampling else None
         if obj.get("max_tokens") is not None:
             own = {**(own or {}), "max_new": _checked_max_tokens(obj, "max_tokens")}
+        elif own and own.get("max_new") is not None:
+            try:
+                _checked_max_tokens(own, "max_new")
+            except ValueError:
+                raise ValueError("sampling.max_new: expected an integer >= -1") from None
         yield StreamingInput(prompt, own)
 
 
