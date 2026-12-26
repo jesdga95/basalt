@@ -49,7 +49,7 @@ struct PromptPath::Carve {
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
                         size_t min_stage_bytes) {
-    const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+    const size_t C = (size_t) chunk_rows(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
     // Device KV expands in slices that fit the two idle projection outputs.
@@ -155,8 +155,8 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
     const bool use_draft = m.has_drafter();
-    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
-        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
+    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) chunk_rows(m.geo()) * 4) != cudaSuccess ||
+        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) chunk_rows(m.geo()) * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
@@ -240,12 +240,14 @@ bool PromptPath::unpark(std::string& err) {
     return true;
 }
 
+int PromptPath::cap() const { return chunk_rows(m_->geo()); }
+
 const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
     cudaEventSynchronize(staged_);
-    for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    for (int i = 0; i < rows; ++i) io_h_[cap() + i] = (int32_t) (pos0 + i);
+    cudaMemcpyAsync(io_ + cap(), io_h_ + cap(), (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
-    return io_ + kChunk;
+    return io_ + cap();
 }
 
 void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1, int adapter) {
@@ -263,10 +265,10 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens[i];
-        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+        io_h_[cap() + i] = (int32_t) (pos0 + i);
     }
     cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io_ + cap(), io_h_ + cap(), (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
     if (const int at = embed_place(g); adapter >= 0 && m.adapters()->host(at, adapter) != nullptr) {   // the step comes before the rows' norm
         const adapter::Bank& bank = *m.adapters();
@@ -276,7 +278,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     } else {
         embed_tokens(m, io_, rows, x_, st);
     }
-    const int32_t* pos = io_ + kChunk;
+    const int32_t* pos = io_ + cap();
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter);
 }
 
@@ -310,8 +312,8 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
     if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
         // Keep qp_ exclusively as STQ scratch (non-overlapping with qg_+att_ and mlp_)
         const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
-        const int64_t room = (int64_t) kChunk * (3 * qd + 2 * kd);
-        const int slice = (int) std::min<int64_t>({(int64_t) 512, (int64_t) kChunk, room / (2 * F)});
+        const int64_t room = (int64_t) cap() * (3 * qd + 2 * kd);
+        const int slice = (int) std::min<int64_t>({(int64_t) 512, (int64_t) cap(), room / (2 * F)});
         float *gate = qg_, *up = qg_ + (size_t) slice * F;
         StqPromptScratch lsc = stq_;
         lsc.hi_down = lsc.hi_in;
@@ -333,8 +335,8 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
         }
         return;
     }
-    const int64_t room = (int64_t) kChunk * (4 * (int64_t) g.n_head * g.hd + 2 * (int64_t) g.n_kv * g.hd);
-    const int slice = (int) std::min<int64_t>(kChunk, room / (2 * F));
+    const int64_t room = (int64_t) cap() * (4 * (int64_t) g.n_head * g.hd + 2 * (int64_t) g.n_kv * g.hd);
+    const int slice = (int) std::min<int64_t>(cap(), room / (2 * F));
     float *gate = qp_, *up = qp_ + (size_t) slice * F;
     for (int t0 = 0; t0 < rows; t0 += slice) {
         const int n = std::min(slice, rows - t0);
@@ -514,7 +516,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (stage == SplitStage::Slabs || (!m.cut().split() && !stage_host && !s.window)) {
                 // The packed down input is idle until the feed-forward step.
                 a.stage_state = mx8 ? mxh_ : a4d_;
-                a.stage_state_bytes = mx8 ? mx::act_bytes(kChunk, F) : fp4d::act_bytes(kChunk, F);
+                a.stage_state_bytes = mx8 ? mx::act_bytes(cap(), F) : fp4d::act_bytes(cap(), F);
             }
         }
         attn_prompt(a, rows, st);
@@ -574,14 +576,14 @@ const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens[i];
-        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+        io_h_[cap() + i] = (int32_t) (pos0 + i);
     }
     cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io_ + cap(), io_h_ + cap(), (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
     const Mat& em = m.embedding();
     embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
-    return io_ + kChunk;
+    return io_ + cap();
 }
 
 const int32_t* PromptPath::tensor_picture(const float* rows, int n, int64_t pos0, cudaStream_t st) {
@@ -597,7 +599,7 @@ void PromptPath::tensor_attn_input(int l, int rank, int rows, cudaStream_t st) {
     fp4d::rms_norm_quantize(x_, m_->layer(l, rank).attn_norm, g.rms_eps, rows, g.n_embd, a4_, gs_, nullptr, st);
 }
 
-uint8_t* PromptPath::inbox(bool attn) const { return outbox(attn) + (size_t) kChunk * m_->geo().n_embd * 2; }
+uint8_t* PromptPath::inbox(bool attn) const { return outbox(attn) + (size_t) cap() * m_->geo().n_embd * 2; }
 
 size_t PromptPath::outbox_bytes(bool attn, int rows) const {
     const Geometry& g = m_->geo();

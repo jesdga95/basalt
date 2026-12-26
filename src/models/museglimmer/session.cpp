@@ -41,7 +41,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     // A lone text split keeps its prompt buffers resident and stages host KV separately.
     // Its head runs between prompts. The image encoder can park these planes, so never
     // capture a pointer into them with vision enabled.
-    const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
+    const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) chunk_rows(g) * E;
     s.hraw = main && !reuse ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a((g.adapter_rank > 0 ? 3 : 2) * R * 4);

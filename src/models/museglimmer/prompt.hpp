@@ -1,5 +1,5 @@
 // src/models/museglimmer/prompt.hpp - the prompt path of Muse Glimmer: a read of more rows than a decode window runs in
-// chunks of up to kChunk rows, each one forward over chunk-wide row buffers. Every product is W4A4 on the FP4 block-scaled
+// chunks of up to chunk_rows() rows, each one forward over chunk-wide row buffers. Every product is W4A4 on the FP4 block-scaled
 // tensor cores (prefill/fp4_dense.hpp) against the release's NVFP4 weights: the attention's activations rounded to NVFP4
 // with per-token scales, the MLP's with the release's static input scales as the release's recipe runs it (decode stays
 // A16); the attention runs flash style over the caches (attn_prompt); the rest are the decode forward's kernels over all
@@ -40,7 +40,7 @@ public:
     /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones).
     static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
                           size_t min_stage_bytes = 0);
-    /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
+    /// One chunk: `rows` (at most chunk_rows()) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight. `l1` (>= 0): only layers 0 .. l1 - 1 (a split's main card).
@@ -48,8 +48,8 @@ public:
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
                int l1 = -1, int adapter = -1);
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
-    /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
-    /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
+    /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most chunk_rows() and not past
+    /// the next multiple of it, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
     void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1 = -1,
                  int adapter = -1);
     /// The positions pos0 .. pos0 + rows - 1 on the card for forward() (staged before the call returns), queued on `st`.
@@ -80,10 +80,10 @@ public:
     /// (an STQ layer's and an 8-bit pack's: xn_rows(), the normed fp32 rows, in place of both).
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced, int adapter = -1);
-    float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
-    float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
+    float* x_rows() const { return x_; }       ///< the residual rows [chunk][E] (fp32)
+    float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [chunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
-    float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
+    float* gs_rows() const { return gs_; }     ///< and their token scales [chunk]
     // [tensor] two-card sharded prompt chunk helpers (tensor_forward.cpp)
     const int32_t* tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     const int32_t* tensor_picture(const float* rows, int n, int64_t pos0, cudaStream_t st);
@@ -128,7 +128,8 @@ private:
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
     size_t base_bytes_ = 0;
-    int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
+    int cap() const;                   // the most rows of a chunk
+    int32_t* io_h_ = nullptr;          // pinned: tokens [cap()], positions [cap()]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr;     // [C][E]

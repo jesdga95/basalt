@@ -120,7 +120,7 @@ bool TensorShared::init_lanes(const MuseGlimmerModel& m, std::string& err) {
             if (!p2p) {   // the main card also sends the embedded rows
                 const size_t row = r == 0 ? (size_t) m.geo().n_embd * sizeof(float) : bk::tp_row10_bytes(m.geo().n_embd);
                 ok = ok && cudaStreamCreateWithFlags(&a.recv[r], cudaStreamNonBlocking) == cudaSuccess &&
-                     cudaHostAlloc(&a.stage[r], (size_t) kChunk * row, cudaHostAllocPortable) == cudaSuccess;
+                     cudaHostAlloc(&a.stage[r], (size_t) chunk_rows(m.geo()) * row, cudaHostAllocPortable) == cudaSuccess;
                 for (auto& part : a.left[r])
                     for (cudaEvent_t& e : part) event(e);
             }
@@ -642,7 +642,7 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
     };
     if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) throw std::runtime_error("a card's stream failed before the prompt");
     const bool two = !r.beside && !r.between;
-    const int grid = prompt_grid(m_.flags().prompt_cache_every);
+    const int grid = prompt_grid(g_, m_.flags().prompt_cache_every);
     int rows[2] = {}, done = t0, k = 0;
     try {
         for (int t = t0; t < r.n_tokens;) {

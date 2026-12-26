@@ -127,7 +127,7 @@ void split_lookup(model::ModelSession& s, int64_t at, const std::vector<uint8_t>
 
 // Compare one pipelined read to the same grid one piece at a time. Stopping between chunks drains the one in flight.
 void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, const models::museglimmer::MuseGlimmerModel& m) {
-    using models::museglimmer::kChunk;
+    const int kChunk = models::museglimmer::chunk_rows(m.geo());
     const bool drafter = m.has_drafter();
     const auto rings = save(s, p.n_tokens);
     std::vector<core::ConversationKv> cells;

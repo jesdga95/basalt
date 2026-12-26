@@ -364,7 +364,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cut_ = CardCut{};
     cut_.n_layers = g.n_layers;
     cut_.devices = {device_};
-    tensor_ = false;
+    tensor_ = pack_.geo.tensor = false;
     tensor_devs_.clear();
     tensor_layers_.clear();
     model::GpuCards split_cards = req.gpus;
@@ -880,6 +880,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
         pack.geo.adapter_rank = std::max(1, adapters.rank);
     }
+    pack.geo.tensor = tensor;
     const Geometry& g = pack.geo;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const KvType kv = kv_type_of(ask.kv);
