@@ -153,6 +153,13 @@ class FakeHandler(BaseHTTPRequestHandler):
             return self._json([{"type": "file", "path": "NoSize-Model.basalt"}])
         if url.startswith("/api/models/x/Redirect-Basalt/tree/main"):
             return self._json([{"type": "file", "path": "Redirect-Model.basalt", "size": 2}])
+        if url.startswith("/api/models/z/Parts-Basalt/tree/main"):
+            return self._json([{"type": "file", "path": "Parts-Model-01.basalt", "size": 64},
+                               {"type": "file", "path": "Parts-Model-02.basalt", "size": 32},
+                               {"type": "file", "path": "Parts-Model-04.basalt", "size": 16}])
+        if url.startswith("/api/models/w/Parts2-Basalt/tree/main"):
+            return self._json([{"type": "file", "path": "Parts2-Model-01.basalt", "size": 64},
+                               {"type": "file", "path": "Parts2-Model-02.basalt", "size": 4194304}])
         if url.startswith("/api/models/missing/tree/main"):
             self.send_error(404)
             return
@@ -168,6 +175,14 @@ class FakeHandler(BaseHTTPRequestHandler):
             return self._body(b"n" * 4096)
         if url.startswith("/x/NoSize-Basalt/resolve/main/"):
             return self._body(b"z" * 4096)
+        if url.startswith("/z/Parts-Basalt/resolve/main/Parts-Model-01.basalt"):
+            return self._body(b"1" * 64)
+        if url.startswith("/z/Parts-Basalt/resolve/main/Parts-Model-02.basalt"):
+            return self._body(b"2" * 32)
+        if url.startswith("/w/Parts2-Basalt/resolve/main/Parts2-Model-01.basalt"):
+            return self._body(b"p" * 64)
+        if url.startswith("/w/Parts2-Basalt/resolve/main/Parts2-Model-02.basalt"):
+            return self._body(FakeHF.range_body, slow=True)
         if url.startswith("/x/Redirect-Basalt/resolve/main/"):
             self.send_response(302)
             self.send_header("Location", FakeHF.redirect_to)
@@ -238,10 +253,15 @@ class FakeOrigin(unittest.TestCase):
         self.assertIsNone(repo_path(None))
 
     def test_pick_pack_takes_the_one_whose_name_belongs(self):
-        self.assertEqual(pick_pack("x/Alpha-Basalt", "Alpha-Model"), ("Alpha-Model-NVFP4.basalt", 4096))
+        self.assertEqual(pick_pack("x/Alpha-Basalt", "Alpha-Model"), [("Alpha-Model-NVFP4.basalt", 4096)])
 
     def test_pick_pack_prefers_the_closest_name(self):
-        self.assertEqual(pick_pack("y/Multi-Basalt", "Multi-7B"), ("Multi-7B-MXFP4.basalt", 200))
+        self.assertEqual(pick_pack("y/Multi-Basalt", "Multi-7B"), [("Multi-7B-MXFP4.basalt", 200)])
+
+    def test_pick_pack_lists_the_parts_of_a_pack_in_order(self):
+        # a pack in parts is its -01 and the parts after it without a gap: a stray 04 with no 03 is not a pack
+        self.assertEqual(pick_pack("z/Parts-Basalt", "Parts-Model"),
+                         [("Parts-Model-01.basalt", 64), ("Parts-Model-02.basalt", 32)])
 
     def test_a_missing_repository_is_404(self):
         with self.assertRaises(DownloadError) as e:
@@ -258,6 +278,39 @@ class FakeOrigin(unittest.TestCase):
             self.assertEqual(rec["done"], 4096)
             self.assertEqual((Path(tmp) / "Alpha-Model-NVFP4.basalt").read_bytes(), b"a" * 4096)
             self.assertFalse((Path(tmp) / "Alpha-Model-NVFP4.basalt.part").exists())
+
+    def test_a_pack_in_parts_is_promoted_when_every_part_is_whole(self):
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            started = mgr.start("Parts-Model", "z/Parts-Basalt", tmp)
+            self.assertEqual((started["file"], started["size"]), ("Parts-Model-01.basalt", 96))
+            rec = wait_state(mgr, "Parts-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "done", rec)
+            self.assertEqual((rec["done"], rec["total"]), (96, 96))
+            self.assertEqual((Path(tmp) / "Parts-Model-01.basalt").read_bytes(), b"1" * 64)
+            self.assertEqual((Path(tmp) / "Parts-Model-02.basalt").read_bytes(), b"2" * 32)
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()),
+                             ["Parts-Model-01.basalt", "Parts-Model-02.basalt"], "no .part or sidecar stays")
+
+    def test_a_paused_pack_in_parts_promotes_no_part_until_all_are_whole(self):
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr.start("Parts2-Model", "w/Parts2-Basalt", tmp)
+            part2 = Path(tmp) / "Parts2-Model-02.basalt.part"
+            wait_until("part 2 starts", lambda: part2.exists(), timeout=10.0)
+            mgr.pause("Parts2-Model")
+            rec = wait_state(mgr, "Parts2-Model", ("paused", "failed", "done"))
+            self.assertEqual(rec["state"], "paused", rec)
+            self.assertEqual([p.name for p in Path(tmp).iterdir() if p.name.endswith(".basalt")], [],
+                             "a pack in parts is whole or it is not on disk")
+            self.assertTrue((Path(tmp) / "Parts2-Model-01.basalt.part").exists())
+            mgr.resume("Parts2-Model")
+            rec = wait_state(mgr, "Parts2-Model", ("done", "failed"), timeout=20.0)
+            self.assertEqual(rec["state"], "done", rec)
+            self.assertEqual((Path(tmp) / "Parts2-Model-01.basalt").read_bytes(), b"p" * 64)
+            self.assertEqual((Path(tmp) / "Parts2-Model-02.basalt").read_bytes(), FakeHF.range_body)
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()),
+                             ["Parts2-Model-01.basalt", "Parts2-Model-02.basalt"])
 
     def test_a_failed_download_keeps_the_part_for_a_resume(self):
         mgr = Manager()
