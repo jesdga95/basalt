@@ -198,7 +198,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq1_m * bxi = (const block_iq1_m *) x + kbx0 + i*stride;
 
-        const int qs_packed = get_int_b4(bxi->qs, kqsx);
+        // IQ1_M blocks are 56 bytes but qs may start at a 2-byte-aligned
+        // expert base. Do not require 4-byte alignment for this load.
+        const int qs_packed = get_int_b2(bxi->qs, kqsx);
 
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
