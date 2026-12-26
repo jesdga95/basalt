@@ -353,6 +353,11 @@ target_include_directories(multi_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/in
 target_link_libraries(multi_gpu_test PRIVATE warnings)
 basalt_cpu_test(NAME multi_gpu_test COMMAND multi_gpu_test)
 set_tests_properties(multi_gpu_test PROPERTIES TIMEOUT 60)
+add_executable(image_pair_test tests/model/image_pair_test.cpp)
+target_include_directories(image_pair_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(image_pair_test PRIVATE warnings)
+basalt_cpu_test(NAME image_pair_test COMMAND image_pair_test)
+set_tests_properties(image_pair_test PROPERTIES TIMEOUT 60)
 
 add_executable(stage_tuner_test tests/model/stage_tuner_test.cpp src/model/stage_tuner.cpp)
 target_include_directories(stage_tuner_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

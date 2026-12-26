@@ -80,6 +80,7 @@ struct Context {
     void* const& main_cs;
     basalt::kernels::PleTable& ple_table;
     basalt::vision::CudaEncoder& vis_enc;
+    basalt::vision::CudaEncoder* aux_vis_enc;
     std::vector<std::unique_ptr<engine_local::GpuStage>>& stages;
     engine_local::GpuStage* const& last_st;
     engine_local::TpPeer& tp;

@@ -124,6 +124,7 @@ void check(bool ok, const char* what) {
 
 int main() {
     Image img;
+    Size source_size;
     std::string err;
 
     // 100 MP is past the 64 MP default; the header is enough to refuse it.
@@ -155,6 +156,8 @@ int main() {
     // A real 1x1 image decodes: the guard does not refuse ordinary pictures.
     const std::vector<uint8_t> one = one_pixel();
     err.clear();
+    check(image_dimensions(one.data(), one.size(), source_size, err) && source_size == Size{1, 1},
+          "the header-only path reports validated source dimensions");
     check(decode_image(one.data(), one.size(), img, err), "a 1x1 image decodes");
     check(img.w == 1 && img.h == 1 && img.rgb.size() == 3 && img.rgb[0] == 255 && img.rgb[1] == 0,
           "the decoded pixels are the image's");

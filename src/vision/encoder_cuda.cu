@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "basalt/vision/preprocess.hpp"
+#include "encoder_weights.hpp"
 #include "hy4_weights.hpp"
 #include "vision_kernels.cuh"
 
@@ -128,9 +129,9 @@ struct CudaEncoder::Impl {
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
     int device = -1;
-    int image_device = -1;
     std::string err;
     // weight image
+    std::shared_ptr<uint8_t> image_owner;
     uint8_t* image = nullptr;
     bool image_pinned = false;
     bool fail_pinned_weights = false;   // test hook: the driver refuses page-locked memory
@@ -167,6 +168,12 @@ struct CudaEncoder::Impl {
     void fail(const std::string& s) { err = s; }
     ~Impl() {
         const basalt::core::OnDevice od(device);
+        if (device >= 0 && !od.ok()) {
+            (void) cudaGetLastError();
+            basalt::log::error("basalt vision", "cannot select CUDA%d to destroy an image encoder", device);
+            release_image();
+            return;
+        }
         if (stream) (void) cudaStreamSynchronize(stream);
         if (own) {
             cudaFree(own);
@@ -185,41 +192,39 @@ struct CudaEncoder::Impl {
     size_t placed_weights() const { return (pool || layerwise) ? streamed_weights() : wbytes; }
     void release_image() {
         if (!image) return;
-        if (image_pinned) {
-            const basalt::core::OnDevice od(image_device >= 0 ? image_device : device);
-            cudaFreeHost(image);
-        } else {
-            std::free(image);
-        }
         image = nullptr;
+        image_owner.reset();
         image_pinned = false;
-        image_device = -1;
     }
-    // the weight image's host memory: page-locked when `pinned` and the driver allows it, else pageable host memory
     bool alloc_image(bool pinned, std::string& e) {
         release_image();
-        if (pinned) {
-            int img_dev = -1;
-            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
-            else { (void) cudaGetLastError(); image_device = -1; }
-            const cudaError_t ce = fail_pinned_weights
-                                       ? cudaErrorMemoryAllocation
-                                       : cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault);
-            if (ce == cudaSuccess) {
-                image_pinned = true;
-                return true;
-            }
-            (void) cudaGetLastError();
-            image = nullptr;
-            image_device = -1;
-            basalt::log::warn("basalt vision",
-                              "cannot pin %.0f MiB for the image encoder weights (%s), falling back to pageable memory",
-                              (double) wbytes / 1048576.0, cudaGetErrorString(ce));
+        image_owner = allocate_encoder_weights(wbytes, pinned, fail_pinned_weights, image_pinned, e);
+        image = image_owner.get();
+        return image != nullptr;
+    }
+
+    bool share_stage(const Impl& source, std::string& e) {
+        if (!source.image || !source.image_owner || source.wbytes == 0) { e = "the source encoder has no staged weights"; return false; }
+        if (image || stream || arena) { e = "the destination encoder is already initialized"; return false; }
+        layers = source.layers; proj = source.proj; eps = source.eps;
+        E = source.E; F = source.F; D = source.D; DP = source.DP; PV = source.PV;
+        hy4 = source.hy4; edge = source.edge; cls = source.cls; patch = source.patch; norm = source.norm;
+        pool = source.pool; o_layers = source.o_layers; layer_bytes = source.layer_bytes;
+        K = source.K; tables = source.tables; theta = source.theta; o_stdb = source.o_stdb; o_stds = source.o_stds;
+        wbytes = source.wbytes;
+        o_wpatch = source.o_wpatch; o_wpatch2 = source.o_wpatch2; o_bpatch = source.o_bpatch; o_pos = source.o_pos;
+        o_postw = source.o_postw; o_postb = source.o_postb; o_bm0 = source.o_bm0; o_bm2 = source.o_bm2;
+        o_wm0 = source.o_wm0; o_wm2 = source.o_wm2; o_newline = source.o_newline;
+        o_wpatch16 = source.o_wpatch16; o_cls = source.o_cls;
+        try {
+            LO = source.LO;
+        } catch (...) {
+            e = "out of memory while sharing staged encoder weights";
+            return false;
         }
-        image = (uint8_t*) std::malloc(wbytes);
-        image_pinned = false;
-        image_device = -1;
-        if (!image) { e = "out of memory"; return false; }
+        image_owner = source.image_owner;
+        image = image_owner.get();
+        image_pinned = source.image_pinned;
         return true;
     }
 
@@ -944,6 +949,12 @@ struct CudaEncoder::Impl {
 
 CudaEncoder::CudaEncoder() : impl_(new Impl) {}
 CudaEncoder::~CudaEncoder() = default;
+
+bool CudaEncoder::share_stage(const CudaEncoder& source, std::string& err) { return impl_->share_stage(*source.impl_, err); }
+bool CudaEncoder::shares_stage_with(const CudaEncoder& source) const {
+    return impl_->image_owner && impl_->image_owner == source.impl_->image_owner;
+}
+bool CudaEncoder::device_created() const { return impl_->stream != nullptr && impl_->blas != nullptr; }
 
 bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err) {
     if (impl_->init(mp, max_tokens, err)) return true;

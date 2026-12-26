@@ -20,6 +20,12 @@ public:
     CudaEncoder(const CudaEncoder&) = delete;
     CudaEncoder& operator=(const CudaEncoder&) = delete;
 
+    /// Borrow the immutable staged weight image and its layout from `source`. Device streams, handles, errors,
+    /// attachments and workspaces remain private. Both encoders may upload the shared bytes concurrently.
+    bool share_stage(const CudaEncoder& source, std::string& err);
+    bool shares_stage_with(const CudaEncoder& source) const;
+    bool device_created() const;
+
     /// Uploads the weights of `mp` to the current device and sizes the buffers for `max_tokens` merged tokens.
     bool init(const Mmproj& mp, int max_tokens, std::string& err);
 

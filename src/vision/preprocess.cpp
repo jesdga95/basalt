@@ -28,14 +28,9 @@ const char* image_failure_reason() {
     return (reason && reason[0] != '\0') ? reason : "unreadable image";
 }
 
-}  // namespace
-
-bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels, std::vector<uint8_t>* alpha) {
+bool image_header(const uint8_t* data, size_t len, int64_t max_pixels, int& w, int& h, int& c, std::string& err) {
     if (data == nullptr || len == 0) { err = "empty image"; return false; }
     const int n = (int) std::min<size_t>(len, 0x7fffffff);
-    int w = 0, h = 0, c = 0;
-    // The header first: a file that claims more pixels than the guard allows is refused before the decode allocates
-    // anything.  stb's own size checks still apply afterwards.
     if (!stbi_info_from_memory(data, n, &w, &h, &c) || w <= 0 || h <= 0) {
         err = image_failure_reason();
         return false;
@@ -46,9 +41,28 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
         err = "the image is " + std::to_string(w) + "x" + std::to_string(h) + " pixels; the limit is " + limit;
         return false;
     }
+    return true;
+}
+
+}  // namespace
+
+bool image_dimensions(const uint8_t* data, size_t len, Size& out, std::string& err, int64_t max_pixels) {
+    int w = 0, h = 0, c = 0;
+    if (!image_header(data, len, max_pixels, w, h, c, err)) return false;
+    out = {w, h};
+    return true;
+}
+
+bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels, std::vector<uint8_t>* alpha) {
+    const int n = (int) std::min<size_t>(len, 0x7fffffff);
+    int w = 0, h = 0, c = 0;
+    // The header first: a file that claims more pixels than the guard allows is refused before the decode allocates
+    // anything.  stb's own size checks still apply afterwards.
+    if (!image_header(data, len, max_pixels, w, h, c, err)) return false;
     if (alpha) alpha->clear();
     const bool keep = alpha && (c == 2 || c == 4);   // grey or colour with an alpha channel (or a transparent colour)
-    uint8_t* px = stbi_load_from_memory(data, n, &w, &h, &c, keep ? 4 : 3);
+    std::unique_ptr<uint8_t, decltype(&stbi_image_free)> px(
+        stbi_load_from_memory(data, n, &w, &h, &c, keep ? 4 : 3), &stbi_image_free);
     if (!px) {
         err = image_failure_reason();
         return false;
@@ -59,16 +73,16 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
         const size_t np = (size_t) w * h;
         out.rgb.resize(np * 3);
         alpha->resize(np);
+        const uint8_t* p = px.get();
         for (size_t i = 0; i < np; ++i) {
-            out.rgb[i * 3] = px[i * 4];
-            out.rgb[i * 3 + 1] = px[i * 4 + 1];
-            out.rgb[i * 3 + 2] = px[i * 4 + 2];
-            (*alpha)[i] = px[i * 4 + 3];
+            out.rgb[i * 3] = p[i * 4];
+            out.rgb[i * 3 + 1] = p[i * 4 + 1];
+            out.rgb[i * 3 + 2] = p[i * 4 + 2];
+            (*alpha)[i] = p[i * 4 + 3];
         }
     } else {
-        out.rgb.assign(px, px + (size_t) w * h * 3);
+        out.rgb.assign(px.get(), px.get() + (size_t) w * h * 3);
     }
-    stbi_image_free(px);
     return true;
 }
 
