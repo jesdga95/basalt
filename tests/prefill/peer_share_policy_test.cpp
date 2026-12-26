@@ -80,8 +80,10 @@ int main() {
     // 5. Extreme low / zero pool returns min(want, 1024), never upsizing to want.
     check(pick_launch_rows(d, 16384, true, acc, act, 0, mock_scratch) == 1024,
           "zero pool falls back to min(want, 1024)");
-    check(pick_launch_rows(d, 16384, false, acc, act, act + 32 * kMiB + mock_scratch(2048), mock_scratch) == 2048,
-          "reserve-less fallback still steps down when pool only fits 2048");
+    for (bool reduce : {false, true}) {
+        check(pick_launch_rows(d, 16384, reduce, acc, act, act + 32 * kMiB + mock_scratch(4096), mock_scratch) == 1024,
+              "never buy optional launch rows with the reserve when even the minimum cannot fit beside it");
+    }
 
     // 6. launch_rows < 1024 never upsizes past d.launch_rows.
     PeerShare::Dims d_small = d;

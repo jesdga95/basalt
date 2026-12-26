@@ -63,9 +63,7 @@ inline int64_t pick_launch_rows(const PeerShare::Dims& d, int n_tokens, bool wan
         if (const int64_t r = pick(sat_add(sat_add(acc_need, act_need), keep)); r > 0) return r;
     }
     if (const int64_t r = pick(sat_add(act_need, keep)); r > 0) return r;
-    if (d.peer_reserve_bytes > 0) {
-        if (const int64_t r = pick(sat_add(act_need, (size_t) kReduceHeadroom)); r > 0) return r;
-    }
+    // Only the minimum launch is mandatory. Never spend the reserve to enlarge it.
     return steps[2];
 }
 
