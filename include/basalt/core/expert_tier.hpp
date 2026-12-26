@@ -404,6 +404,9 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// After settle(), keep a staged RAM expert in a copy slot unused by this prompt chunk, if one fits.
+    /// offsets holds one prefix sum of row counts per expert plus the end. The prompt stream orders all uses.
+    bool retain_staged(int layer, int e, const uint8_t* staged, const std::vector<int32_t>& offsets, cudaStream_t stream);
     /// The expert at a position in this layer's startup profile, for read-ahead only.
     int ranked(int layer, int r) const;
     /// The host bytes of (layer, e): its RAM place (possibly pageable), else the mapped file when it holds experts; null when

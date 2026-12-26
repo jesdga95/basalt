@@ -444,6 +444,15 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             else bounds_buf_.push_back((int32_t) tok_buf_.size());
         }
         cudaStreamWaitEvent(st, B.copied, 0);
+        // A short prompt keeps the card's slots. Retain copies already on the card before this stage is reused.
+        if (warm_routes_ && !ring_ && !lent_ && R < kRingRows && !tier_->frozen()) {
+            for (int q = 0; q < nb; ++q) {
+                if (!tier_->retain_staged(tl, used[b0 + (size_t) q], B.blobs + stride_ * (size_t) q, by_off_, st)) {
+                    err = "could not retain a staged prompt expert";
+                    return false;
+                }
+            }
+        }
         launch(B, B.blobs, nullptr, nullptr, nb, rows, max_rows, pinned_host ? tok_h : tok_buf_.data(),
                pinned_host ? bnd_h : bounds_buf_.data());
         if (pinned_host) bnd_off += (size_t) (nb + 1);

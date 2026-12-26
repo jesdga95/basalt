@@ -280,6 +280,26 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
     return r;
 }
 
+bool ExpertTier::retain_staged(int layer, int e, const uint8_t* staged, const std::vector<int32_t>& offsets, cudaStream_t stream) {
+    const size_t base = (size_t) layer * n_expert_;
+    if (frozen() || homes_.main || tier_failed_ || !pinned(layer, e) || res_[base + e] >= 0) return true;
+    const uint64_t bytes = blob_bytes_at(layer, e);
+    const int64_t lo = base_lo_[(size_t) layer];
+    for (int64_t s = lo + live_n(layer); s-- > lo;) {
+        const int32_t prev = owner_[(size_t) s];
+        if (busy_[(size_t) s] || slot_cap(layer, (int32_t) s) < bytes) continue;
+        if (prev >= 0 && (offsets[prev] != offsets[prev + 1] || !pinned(layer, prev))) continue;
+        auto* dst = const_cast<uint8_t*>(slot_ptr((int32_t) s));
+        if (cudaMemcpyAsync(dst, staged, bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return false;
+        if (prev >= 0) res_[base + prev] = -1;
+        owner_[(size_t) s] = e;
+        res_[base + e] = (int32_t) s;
+        stamp_[base + e] = tick_;
+        break;
+    }
+    return true;
+}
+
 int ExpertTier::home_card(int layer, int e) const {
     if (peers_.empty()) return -1;
     if (!split_.on()) {
