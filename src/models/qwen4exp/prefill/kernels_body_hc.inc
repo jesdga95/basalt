@@ -622,20 +622,5 @@ __global__ void gr_broadcast_kernel(const float* __restrict__ e, uint16_t* __res
     const int64_t t = i / D, d = i % N;
     R[i] = bf(e[t * N + d]);
 }
-// The rows between their BF16 form (the first half of the FP32 allocation) and FP32, in place: elements [a, b) with
-// b <= 2a read and write disjoint bytes, so widening runs the ranges from the top down and narrowing from the bottom up.
-__global__ void r_widen_kernel(uint16_t* R, int64_t a, int64_t b) {
-    const int64_t i = a + (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= b) return;
-    const float x = bfv(R[i]);
-    reinterpret_cast<float*>(R)[i] = x;
-}
-__global__ void r_narrow_kernel(uint16_t* R, int64_t a, int64_t b) {
-    const int64_t i = a + (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= b) return;
-    const uint16_t h = bf(reinterpret_cast<const float*>(R)[i]);
-    R[i] = h;
-}
-
 }  // namespace
 }  // namespace Q4_NS
