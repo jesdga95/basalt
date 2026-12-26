@@ -374,9 +374,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                 if t in self.stop_ids:
                                     for _ev in _drain_pending():
                                         yield "event", _ev
-                                    # A dialect whose lookback holds a plain-text tail in buf (MuseGlimmer's
-                                    # bare-header lookback) still ends its message at the turn end: the close
-                                    # marker flushes the held tail as text.
+                                    # When calls close the current message, the close marker flushes any held text.
                                     if (parser.state == "reasoning" and not closed_early and not detok.pending()
                                             and (not parser.buf or self.dialect.closes_message_for_call)):
                                         n -= 1              # the end token is not part of the reply
