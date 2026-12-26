@@ -80,6 +80,22 @@ int main() {
     build(t, g);
     check(check_all(t, g, err), "the canonical table was refused");
 
+    {
+        WeightTable skipped;
+        const std::string name = "blk.0.hc_attn_down.weight";
+        WeightTableFixture::put(skipped, name, 4, 2, WeightKind::Verbatim);
+        WeightRef* row = WeightTableFixture::row(skipped, name);
+        row->resident = false;
+        uint8_t codes[8]{};
+        uint16_t scales[2]{};
+        check(!skipped.add_fp8(name, 2, 4, codes, scales), "a transposed FP8 copy replaced the dense shape");
+        check(!skipped.add_fp8(name, 4, 2, codes, nullptr), "an FP8 copy without scales passed");
+        check(skipped.add_fp8(name, 4, 2, codes, scales), "an FP8 copy could not bind a skipped dense row");
+        check(row->resident && row->data == codes && row->fp8_scales == scales && row->bytes == sizeof codes,
+              "the FP8 row did not bind its codes and scales");
+        check(!skipped.add_fp8(name, 4, 2, codes, scales), "an FP8 copy replaced a resident row");
+    }
+
     // one wrong dimension in a QSA layer's projection
     WeightRef* r = WeightTableFixture::row(t, "blk.7.attn_k.weight");
     r->ne1 += 1;
