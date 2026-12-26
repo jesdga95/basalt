@@ -167,7 +167,9 @@ int Session::prefill_alone_rows() const {
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
 
 // Keep the prompt path stable across placement changes. Chunks and windows round differently.
-int Session::chunk_from() const { return m_.tp2() && !m_.experts_off() ? 2 * kRows : 320; }
+int Session::chunk_from() const {
+    return prompt_chunk_from(m_.tp2() && !m_.experts_off(), m_.prompt_peer_windows(), kRows);
+}
 
 // The bytes the expert copies a lend closed need to open again, or that PromptPath::begin() lacks for its work
 // buffers and contiguous staging, before a read that runs as chunks: the server's idle conversations leave VRAM for
@@ -291,6 +293,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     head_rows_ = 0;
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, "mistral5: the prompt failed at the final sync: " + core::cuda_error_text(e)};
+    if (m_.experts()->failed(err)) return {model::Status::Error, err};
     if (done == r.n_tokens) {
         stale_ = false;
         cells_valid_ = r.pos + done;
@@ -489,6 +492,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     }
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
+    if (m_.experts()->failed(err)) return {model::Status::Error, err};
     stale_ = false;
     cells_valid_ = pos + n_rows;
     return {};
@@ -564,9 +568,8 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundar
         basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
         err.clear();
     }
-    if (tier->main_card_homes() > 0 && !tier->reads_open()) {
-        if (!m_.experts()->prompt_begin(st, err) ||
-            (!tier->can_grow_async() && !m_.experts()->prompt_begin(st, err))) {
+    if (tier->can_grow_async()) {
+        if (!m_.experts()->prompt_begin(st, err)) {
             tier->grow();
             return false;
         }
@@ -575,8 +578,12 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundar
             err = "cannot restore the expert tables after the prompt";
             return false;
         }
-        tier->grow_async();   // falls back to sync grow() if any non-async precondition still holds
-        return true;
+        // Learning the last prompt window can queue promotions. In that case the
+        // synchronous refill below must precede the final table rebuild.
+        if (tier->can_grow_async()) {
+            tier->grow_async();
+            return true;
+        }
     }
     tier->grow();
     if (!m_.experts()->prompt_begin(st, err)) return false;
