@@ -445,7 +445,7 @@ int main() {
         CK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
         CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
         const bool is_compact = integrated != 0 && sms > 0 && sms <= 64;
-        // extended width invariance: row 5 alone vs windows of 2, 8, 31, 64, 128 and 160 rows
+        // extended width invariance: row 5 alone vs windows of 2 to 160 rows, on both sides of the tile shapes' limits
         std::printf("tile extended width invariance (2..160 rows, isolated RNG):\n");
         {
             int bad_ext = 0;
@@ -453,7 +453,7 @@ int main() {
                 const auto all = choices_from(rng_ext, RW_EXT, spread);
                 std::vector<float> y1, h1;
                 run_for(ex, dtb, dgx_ext, F, 5, 1, std::vector<int32_t>(all.begin() + 5 * K, all.begin() + 6 * K), y1, h1);
-                for (const auto& [t0, n] : {std::pair<int, int>{4, 2}, {2, 8}, {0, 31}, {0, 64}, {0, 128}, {0, 160}}) {
+                for (const auto& [t0, n] : {std::pair<int, int>{4, 2}, {2, 4}, {2, 5}, {2, 8}, {0, 15}, {0, 31}, {0, 64}, {0, 127}, {0, 128}, {0, 160}}) {
                     std::vector<float> yy, hh;
                     run_for(ex, dtb, dgx_ext, F, t0, n,
                             std::vector<int32_t>(all.begin() + (size_t) t0 * K, all.begin() + (size_t) (t0 + n) * K), yy, hh);

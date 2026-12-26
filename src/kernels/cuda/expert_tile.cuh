@@ -6,7 +6,8 @@
 // The tile design is adapted from ingine-batch's batch/moe.cu (Apache-2.0): few entries an expert, so a work item is ROWS
 // weight rows (warps of 16) x one tile of up to TT entries of one expert over the whole K; each weight is decoded once a
 // tile, straight from the staged codes into A fragments in registers; K streams in chunks of 128 values through NS
-// shared-memory stages (cp.async, weights read once: evict-first), two or more blocks an SM.
+// shared-memory stages (cp.async, weights read once: evict-first), two or more blocks an SM
+// (one where many stages take the shared memory).
 //
 // Numerics. A weight decodes exactly into the MMA's A type: NVFP4 as E2M1 times its UE4M3 sub-block scale in f16 (at
 // most 5 significant bits, |w| in [2^-10, 2688]); MXFP8 as E4M3 times its UE8M0 block scale in bf16. The activations

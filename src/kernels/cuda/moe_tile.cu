@@ -107,6 +107,11 @@ template<int K> using NvNarrow = xt::Cfg<xt::kNvfp4, K, 8, 64, 3>;
 template<int K> using NvSmall = xt::Cfg<xt::kNvfp4, K, 8, 128, 3>;
 template<int K> using NvMid = xt::Cfg<xt::kNvfp4, K, 16, 128, 2>;
 template<int K> using NvWide = xt::Cfg<xt::kNvfp4, K, 32, 64, 2>;
+// gate and up, with twice the weights a tile: more stages from kNvDeep pairs and in a wide batch, so that the copies stay
+// ahead of the products
+constexpr int kNvDeep = 40;
+template<int K> using NvSmallGu = xt::Cfg<xt::kNvfp4, K, 8, 64, 8>;
+template<int K> using NvWideGu = xt::Cfg<xt::kNvfp4, K, 32, 64, 3>;
 #endif
 
 // MXFP8 (expert_tile.cuh's kernels; rows twice NVFP4's bytes): below kMxNarrow pairs 64 weight rows an item by 8 entries
@@ -349,10 +354,10 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
 #else
     const int words = rows * kHidden / 2;
     launch_rows_f16(x, rows, xh, s);
-    if (p.pairs < kMxNarrow) nv_gate_up_one<NvNarrow<kHidden>>(e, p, xh, h, s);
-    else if (p.pairs < kMxMid) nv_gate_up_one<NvSmall<kHidden>>(e, p, xh, h, s);
+    if (p.pairs < kNvDeep) nv_gate_up_one<NvNarrow<kHidden>>(e, p, xh, h, s);
+    else if (p.pairs < kMxMid) nv_gate_up_one<NvSmallGu<kHidden>>(e, p, xh, h, s);
     else if (p.pairs < kMxWide) nv_gate_up_one<NvMid<kHidden>>(e, p, xh, h, s);
-    else nv_gate_up_one<NvWide<kHidden>>(e, p, xh, h, s);
+    else nv_gate_up_one<NvWideGu<kHidden>>(e, p, xh, h, s);
 #endif
     check("moe gate_up_tile");
 }
