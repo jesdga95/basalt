@@ -62,13 +62,22 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         body(rows, head, logits_, tree, dma_prefix);
         return check(err);
     }
+    auto sync_before_eviction = [&] {
+        const cudaError_t status = cudaStreamSynchronize(stream_);
+        if (status == cudaSuccess) return true;
+        err = std::string("museglimmer: graph eviction failed: ") + cudaGetErrorString(status);
+        return false;
+    };
     // Keep only the active 16K DMA bucket's graphs when global KV is spilled so past buckets never pin VRAM.
     if (m_.kv_host_vmm()) {
         const uint64_t bucket = (uint64_t) (dma_prefix >> 14) & 0x3fffffull;
         bool stale_bucket = false;
         for (const auto& kv : graphs_)
             if (((kv.first >> 40) & 0x3fffffull) != bucket) { stale_bucket = true; break; }
-        if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(bucket);
+        if (stale_bucket) {
+            if (!sync_before_eviction()) return false;
+            evict_graphs(bucket);
+        }
     }
     core::CapturedGraph gr;
     bool ok = gr.begin(stream_, err);
@@ -82,11 +91,11 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     }
     if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
         (void) cudaGetLastError();
+        if (!sync_before_eviction()) return false;
         err.clear();
-        (void) cudaStreamSynchronize(stream_);
-        std::set<uint64_t> direct = std::move(nocapture_);   // the other shapes that found none stay direct too
-        clear_graphs();
-        nocapture_ = std::move(direct);
+        // Only single-card graphs can be live here. Keep all failed shapes direct for this request.
+        graphs_.clear();
+        direct_.clear();
         nocapture_.insert(key);
         body(rows, head, logits_, tree, dma_prefix);
         return check(err);
