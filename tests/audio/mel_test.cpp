@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -211,6 +212,26 @@ void test_wav_limits() {
            "reads what a data chunk of unknown size holds");
 }
 
+// FFmpeg reads WAV too, so its length limit is checked against the WAV reader's on the same clips.
+void test_ffmpeg_limit() {
+    std::string err;
+    if (ffmpeg_audio(err) == nullptr) return;
+    const std::string path = (std::filesystem::temp_directory_path() / "basalt_audio_limit.wav").string();
+    for (const uint32_t rate : {8000u, 16000u, 44100u})
+        for (const uint32_t extra : {0u, rate / 100}) {
+            const auto wav = make_wav(1, 1, rate, 8, std::vector<uint8_t>((size_t) 600 * rate + extra, 128));
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            const bool wrote = f != nullptr && std::fwrite(wav.data(), 1, wav.size(), f) == wav.size();
+            if (f != nullptr) std::fclose(f);
+            std::vector<float> got;
+            int got_rate = 0;
+            const bool ok = decode_audio_ffmpeg(path, 16000, got, got_rate, err);
+            expect(wrote && ok == (extra == 0) && (!ok || got.size() == 9600000),
+                   "FFmpeg " + std::to_string(rate) + " Hz, " + (extra ? "600.01 s refused" : "600 s read whole"));
+        }
+    std::filesystem::remove(path);
+}
+
 bool write_raw_f32(const std::string& path, const float* data, size_t count) {
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
@@ -290,6 +311,7 @@ int main(int argc, char** argv) {
     test_silence_and_chunking();
     test_wav_decoding_and_resampling();
     test_wav_limits();
+    test_ffmpeg_limit();
     std::printf("%s\n", audio_ffmpeg_line().c_str());
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
     return g_fail ? 1 : 0;

@@ -609,10 +609,20 @@ if __name__ == "__main__":
     unittest.main()
 
 
+E4B_CONFIG = {"text_config": {"use_bidirectional_attention": None}}
+
+
 class Gemma4VideoDialectTest(unittest.TestCase):
+    def test_only_the_e4b_reads_video_and_audio(self):
+        both_ways = {"text_config": {"use_bidirectional_attention": "vision"}, "audio_config": {}}   # the 12B's has audio
+        for config, video, audio in ((E4B_CONFIG, "<|video|>", "<|audio|>"), (both_ways, "", ""), (None, "", "")):
+            d = dialect_for("gemma4", hf_config=config)
+            self.assertEqual((d.video_pad, d.video_marker), (video, video))
+            self.assertEqual((d.audio_pad, d.audio_marker), (audio, audio))
+
     def test_video_text_and_markers(self):
         from serve.models.gemma4 import Gemma4
-        d = Gemma4()
+        d = Gemma4(E4B_CONFIG)
         self.assertEqual(d.video_pad, "<|video|>")
         self.assertEqual(d.video_marker, "<|video|>")
         got = d.video_text([0.0, 3.875, 65.9], 3)
@@ -627,7 +637,7 @@ class Gemma4AudioDialectTest(unittest.TestCase):
     def test_audio_text_and_frontend(self):
         from serve import frontend
         from serve.models.gemma4 import Gemma4
-        d = Gemma4()
+        d = Gemma4(E4B_CONFIG)
         self.assertEqual(d.audio_pad, "<|audio|>")
         self.assertEqual(d.audio_marker, "<|audio|>")
         self.assertEqual(d.audio_text([3]), "<|audio><|audio|><|audio|><|audio|><audio|>")

@@ -60,7 +60,7 @@ Prompt chunks round differently from decoded rows; a read of up to 16 tokens run
 
 Against Transformers BF16 on its own greedy answers, small samples: images (5, 120 positions) mean KLD 0.007 to 0.018 and
 the same top token 94.2%, video (32 frames, 16 positions) 0.017 and 16 of 16, audio (2 clips, 27 positions) 0.012 or less
-and 26 of 27.
+and 27 of 27.
 
 ## Attention caches
 

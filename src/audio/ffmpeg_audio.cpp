@@ -123,12 +123,9 @@ struct AudioDecodeState {
     bool append_converted(const uint8_t** in_data, int in_samples, std::vector<float>& out, std::string& err) {
         const int64_t delay = F.swr_get_delay(swr, in_rate);
         const int64_t est = ((int64_t) in_samples + delay) * (int64_t) out_rate / (int64_t) in_rate + 64;
-        const int out_cap = (int) std::min<int64_t>(est, 1 << 22);
         const size_t prev = out.size();
-        if (prev + (size_t) out_cap > (size_t) kMaxAudioSeconds * (size_t) out_rate) {
-            err = "audio is longer than " + std::to_string(kMaxAudioSeconds) + " s";
-            return false;
-        }
+        const int64_t limit = (int64_t) kMaxAudioSeconds * out_rate;
+        const int out_cap = (int) std::min({est, (int64_t) 1 << 22, limit - (int64_t) prev + 1});   // one past the limit tells
         out.resize(prev + (size_t) out_cap);
         uint8_t* dst = reinterpret_cast<uint8_t*>(out.data() + prev);
         const int got = F.swr_convert(swr, &dst, out_cap, in_data, in_samples);
@@ -138,6 +135,10 @@ struct AudioDecodeState {
             return false;
         }
         out.resize(prev + (size_t) got);
+        if ((int64_t) out.size() > limit) {
+            err = "audio is longer than " + std::to_string(kMaxAudioSeconds) + " s";
+            return false;
+        }
         return true;
     }
 
