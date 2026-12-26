@@ -282,18 +282,24 @@ void ablate_parity(int rows, std::mt19937& g) {
         std::vector<float> got(n);
         cudaMemcpy(got.data(), dy, n * sizeof(float), cudaMemcpyDeviceToHost);
         double max_err = 0.0, max_dot = 0.0;
+        bool non_finite = false;
         for (int r = 0; r < rows; ++r) {
             double dot = 0.0;
             for (int i = 0; i < E; ++i) dot += (double) y[(size_t) r * E + i] * (double) dir[i];
             double post_dot = 0.0;
             for (int i = 0; i < E; ++i) {
+                const float gval = got[(size_t) r * E + i];
+                if (!std::isfinite(gval)) {
+                    non_finite = true;
+                    continue;
+                }
                 const double ref = (double) y[(size_t) r * E + i] - (double) scale * dot * (double) dir[i];
-                max_err = std::max(max_err, std::fabs((double) got[(size_t) r * E + i] - ref));
-                post_dot += (double) got[(size_t) r * E + i] * (double) dir[i];
+                max_err = std::max(max_err, std::fabs((double) gval - ref));
+                post_dot += (double) gval * (double) dir[i];
             }
             max_dot = std::max(max_dot, std::fabs(post_dot));
         }
-        if (!(max_err < 1e-4) || (scale == 1.0f && !(max_dot < 1e-3))) {
+        if (non_finite || !(max_err < 1e-4) || (scale == 1.0f && !(max_dot < 1e-3))) {
             std::printf("FAIL: ablate_sublayer rows=%d scale=%.1f max_err=%.3e max_dot=%.3e\n", rows, scale, max_err, max_dot);
             ++fails;
         }

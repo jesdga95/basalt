@@ -219,6 +219,19 @@ int main() {
         check(!mg::load_ablation_file(p, 2, 4, bank, err), "unrelated safetensors without V.layers.* rejected");
     }
 
+    // 10b. Non-canonical zero-padded layer name rejected
+    {
+        const std::string p = tmp.path("zero_pad.safetensors");
+        check(write_safetensors(p, {
+                                       {"V.layers.0.attn.V", "F32", {4, 1}, f32_bytes({1.f, 0.f, 0.f, 0.f})},
+                                       {"V.layers.0.attn.s", "F32", {1}, f32_bytes({1.f})},
+                                       {"V.layers.01.mlp.V", "F32", {4, 1}, f32_bytes({0.f, 1.f, 0.f, 0.f})},
+                                       {"V.layers.01.mlp.s", "F32", {1}, f32_bytes({1.f})},
+                                   }),
+              "write zero_pad");
+        check(!mg::load_ablation_file(p, 2, 4, bank, err), "zero-padded layer index rejected");
+    }
+
     // 11. Adapter finish_flags validation for --ablate
     {
         auto adapter = mg::make_adapter();

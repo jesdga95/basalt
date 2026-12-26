@@ -244,7 +244,7 @@ Prompt read, tok/s (`-p`, one run):
 `--ablate FILE` applies an OpenUncensored `abliteration_edit.safetensors` file at inference time without rewriting
 the pack. For each active layer and sublayer (`V.layers.<l>.{attn,mlp}.V` and `.s`), the engine projects the FP32
 sublayer output away from the unit direction before the post-sublayer norm (`o <- o - s (o . v) v`). Works across
-NVFP4, MXFP8, STQ, and native GGUF packs, single-card and split.
+NVFP4, MXFP8, and STQ packs (single-card and split), as well as native GGUF packs (single-card).
 
 ## Not supported
 

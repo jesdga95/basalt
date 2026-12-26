@@ -40,6 +40,7 @@ bool parse_v_layer_key(const std::string& name, int& layer, std::string& sublaye
     if (name.rfind(kPrefix, 0) != 0) return false;
     const size_t dot1 = name.find('.', kPrefixLen);
     if (dot1 == std::string::npos || dot1 == kPrefixLen) return false;
+    if (dot1 - kPrefixLen > 1 && name[kPrefixLen] == '0') return false;
     uint64_t l = 0;
     for (size_t i = kPrefixLen; i < dot1; ++i) {
         const char c = name[i];
