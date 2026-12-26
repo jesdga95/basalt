@@ -13,7 +13,8 @@ tables use E4M3. The optional `dfly` section holds the original BF16 DFly2.1 sha
 `meta.quantized_from.expert_variant` selects the rounding used by verification, independently of
 `dense_variant`. A pack without this field has NVFP4 experts. The `--nvfp4` option
 retains that expert format for Hy4.1. `--experts-q5k LAYERS` names other Q5_K layers and `--experts-q5k none`
-stores all of them as Q6_K. Both formats use ggml's reference rounding. `expert_variant` is `Q5_K` when that covers every
+stores all of them as Q6_K. Q5_K uses ggml's reference rounding. Q6_K has ggml's block layout and the converter's own
+rounding: per 16 values the least-squares scale of one grid, without ggml's weights and search. `expert_variant` is `Q5_K` when that covers every
 layer. Otherwise it stays `Q6_K` and `expert_q5k_layers` lists them. Already quantized GGUFs follow the existing import path.
 
 ## Hy4-flash NVFP4 pack
