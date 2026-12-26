@@ -39,9 +39,10 @@ class DeferredTools(unittest.TestCase):
                 tok = ByteTokenizer()
                 svc = Service(MockEngine(tok, "ok"), tok, dialect.template(source), dialect=dialect)
 
-                def render(messages, tools):
+                def render(messages, tools, choice=None):
                     m, t, kw = anthropic_to_messages({"messages": messages, "tools": tools})
-                    return svc.render_text(m, t, dict(kw, current_date="2026-01-02"))[0]
+                    prompt_tools, _, _ = svc.chat_tools(choice, t)
+                    return svc.render_text(m, prompt_tools, dict(kw, current_date="2026-01-02"))[0]
 
                 before = render(USER, EAGER)
                 self.assertEqual(render(USER, first), before)
@@ -54,6 +55,13 @@ class DeferredTools(unittest.TestCase):
                 self.assertLess(after.index("Update a task"), after.index("Create a task"))
                 self.assertEqual(after.count("Create a task"), 1)
                 self.assertIn('"title"', after)
+
+                none = {"type": "none"}
+                self.assertEqual(render(USER, DEFERRED, none), render(USER, []))
+                final = render(history, first[::-1] + DEFERRED, none)
+                self.assertTrue(final.startswith(before))
+                self.assertEqual(final.count("Create a task"), 1)
+                self.assertLess(final.index("Create a task"), final.index("Do not call tools"))
 
     def test_references_only_expand_deferred_names_and_keep_surrounding_parts(self):
         parts = [{"type": "text", "text": "before"}, ref("Read"), ref("missing"), ref([]), ref("TaskCreate"),

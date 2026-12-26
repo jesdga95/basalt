@@ -127,8 +127,12 @@ over the context: a 400. When every running slot waits, the newest ends with fin
 conversation, which the next round parks. Cached KV also gives way to experts: before a session backs cells, while
 `kv_room_wanted` says experts that gave their room to caches (expert copies, an expert tier's slots) want it, or the grow
 would send some back, idle conversations park the same way and `kv_room_take` puts the experts back on the card; a request's
-start also gives the pool the cells past its prompt and first window. Nothing parks between backs: an idle conversation
-stays in VRAM until a back asks for its room, as vLLM's cached blocks go only when a new block needs them.
+start also gives the pool the cells past its prompt and first window. For the experts a conversation leaves only after
+`kParkAfterBusy` seconds of work beside it, or earlier ahead of a cold prompt when keeping it would degrade that prompt
+(`prompt_preempt_wanted`: narrower chunk, cache floor breach, >50% live-cache collapse, or decode-window fallback); one
+no tier keeps stays, and a copy's live source (`park_keep`, including solo slot 0) stays until the copy finishes. Nothing
+parks between backs: an idle conversation stays in VRAM until a back asks for its room, as vLLM's cached blocks go only
+when a new block needs them.
 
 With `--kv-pool full|N` (the server's `kv-pool` entry key) a floor of the
 pool is held from start. One `core::KvReservoir` per card sits under `SharedKvPool`: `PooledKv::back` and `trim` pass it to
@@ -155,9 +159,17 @@ back), so the count a refusal names starts. The cache is sized as without a floo
 placement as it is, a larger one takes the cache's tail (`graph_room_side`), as a conversation of that size would. While serving, a grow counts the floor's free
 pages before any device memory (`kv_fresh_bytes`), and so do the ceiling and the reproducible budget. An idle conversation
 does not leave VRAM for a read's buffers while every page out is inside the floor (`park_frees_vram`): its cells would go back
-to the floor, not to the card. A start whose sessions
-hold their whole K/V anyway (KV streaming, `--vram-elastic`, a dense pack, a context the base cells cover) says the floor is
-held already.
+to the floor, not to the card. When one slot copies a shared prompt prefix from another (`Engine::slot_copy_cells`), complete
+immutable VMM granules strictly below the prefix boundary are multi-mapped read-only (`CU_MEM_ACCESS_FLAGS_PROT_READ`) into
+the destination's virtual range (`ElasticArray::share_prefix_from` / `KvArena::share_prefix_from`) with zero copy and zero
+extra physical VRAM; empty batch slots defer KV backing until `restore()` checks for a live slot prefix so no temporary
+private VRAM is allocated for the shared span, `conversation_kv_copy` copies only the remaining partial-granule tail, and any
+subsequent rewind or reset into the shared range privatizes affected granules copy-on-write (flipping sole-owner granules back
+to read-write in place). Only shareable ranges and reservoir-backed arrays map per granule; ordinary arrays keep one
+mapping per grow. If teardown cannot establish that a mapping is idle and unmapped, its physical page stays pinned
+rather than becoming available for another slot. A start with eager KV (tensor parallelism, disk streaming, `--vram-elastic`, a dense
+pack, a context the base cells cover or a card without CUDA VMM) reports the floor already held. For `--kv-resident` with elastic KV,
+see [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#memory).
 
 ### Adding batching to a model
 

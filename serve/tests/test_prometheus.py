@@ -481,13 +481,14 @@ class SpillAndTelemetry(unittest.TestCase):
 
     def test_expert_lookups_and_draft_position_counters(self):
         p = PromStats().snapshot()
-        p["expert_lookups"] = {"vram": 800, "peer": 100, "ram": 80, "ssd": 20}
+        p["expert_lookups"] = {"vram": 800, "peer": 60, "bus": 40, "ram": 80, "ssd": 20}
         p["accept_pos"] = [(90, 100), (60, 100), (20, 80)]
         m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {}}
         text = render_prometheus([(m, p)])
         assert_valid_prometheus(self, text)
         self.assertIn('basalt_expert_lookups_total{model_name="M",tier="vram"} 800', text)
-        self.assertIn('basalt_expert_lookups_total{model_name="M",tier="peer"} 100', text)
+        self.assertIn('basalt_expert_lookups_total{model_name="M",tier="peer"} 60', text)
+        self.assertIn('basalt_expert_lookups_total{model_name="M",tier="bus"} 40', text)
         self.assertIn('basalt_expert_lookups_total{model_name="M",tier="ram"} 80', text)
         self.assertIn('basalt_expert_lookups_total{model_name="M",tier="ssd"} 20', text)
         self.assertIn('basalt_draft_position_offered_total{model_name="M",position="1"} 100', text)
@@ -551,16 +552,16 @@ class SpillAndTelemetry(unittest.TestCase):
         cl.feed("XSLOT 0 1 1 0 0 0 0 -")
         self.assertEqual(cl.prom_totals(), {"expert_lookups": None, "accept_pos": None})
         # MoE run 1 on slot 0: two XSLOT updates (cumulative within run)
-        cl.feed("XSLOT 0 2 6 80 100 10 5 2/2,1/2")
-        cl.feed("XSLOT 0 5 14 200 250 30 15 4/5,2/5")
+        cl.feed("XSLOT 0 2 6 80 100 10 5 2/2,1/2 4")
+        cl.feed("XSLOT 0 5 14 200 250 30 15 4/5,2/5 10")
         # Run 2 on slot 0 (windows drops 5 -> 1)
-        cl.feed("XSLOT 0 1 3 40 50 5 2 1/1,0/1")
+        cl.feed("XSLOT 0 1 3 40 50 5 2 1/1,0/1 5")
         # Run on slot 1
-        cl.feed("XSLOT 1 2 5 60 80 15 3 2/2,1/2,1/2")
+        cl.feed("XSLOT 1 2 5 60 80 15 3 2/2,1/2,1/2 0")
         got = cl.prom_totals()
         # Total across runs: hits=200+40+60=300, lookups=250+50+80=380, offloaded=30+5+15=50, files=15+2+3=20
-        # ram = (380 - 300) - 20 = 60
-        self.assertEqual(got["expert_lookups"], {"vram": 300, "peer": 50, "ram": 60, "ssd": 20})
+        # peer = 10+5+0 of those, bus = 50 - 15 = 35; ram = (380 - 300) - 20 = 60
+        self.assertEqual(got["expert_lookups"], {"vram": 300, "peer": 15, "bus": 35, "ram": 60, "ssd": 20})
         self.assertEqual(got["accept_pos"], [(7, 8), (3, 8), (1, 2)])
 
     def test_telemetry_disk_handles_none_counters(self):

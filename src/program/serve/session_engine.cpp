@@ -14,11 +14,13 @@ int SessionRuntime::init_before_input() {
     const double off_card = session().off_card_expert_share();
     const int lookup = session().max_lookup_window();
     const bool timed = session().timed_windows() && !o.reproducible;
-    const bool stabilize = o.gpus.cards.size() == 1 && sessions_.size() == 1 && session().max_window() == 4 &&
+    const bool wide_solo = o.gpus.cards.size() == 1 && sessions_.size() == 1 && session().max_window() == 4 &&
                            lookup >= basalt::spec::DraftPolicy::kMaxT &&
                            session().measured_rounds() && session().copy_drafts();
-    policy.emplace(lookup, 0.03, timed, off_card, stabilize);
-    bpolicy.emplace(lookup, 0.03, timed, off_card, stabilize);
+    lookup_prompt_rows = wide_solo && !o.reproducible;
+    lookup_full_series = session().full_series_only();
+    policy.emplace(lookup, 0.03, timed, off_card, wide_solo);
+    bpolicy.emplace(lookup, 0.03, timed, off_card, wide_solo);
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, lookup_fill_cap());
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
@@ -35,24 +37,33 @@ int SessionRuntime::init_before_input() {
         const auto t0 = Clock::now();
         std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
         if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
-        const uint64_t identity = basalt::core::conversation_store_hash_file(
-            o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
-        std::string de;
         disk.set_row_cells(session().disk_row_cells());
         if (o.prompt_cache <= 0) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
-        } else if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
-            basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
         } else {
-            conversations->set_spill(true);
-            const auto st = disk.stats();
-            basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
-                              "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, "
-                              "indexed in %.0f ms", o.conversation_cache_dir.c_str(), st.files,
-                              (double) st.bytes / 1073741824.0,
-                              (long long) o.conversation_cache_disk_mib, (long long) o.conversation_cache_disk_queue_mib,
-                              park_mode_text(),
-                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            std::string extra;
+            const bool extra_ok = session().disk_identity_extra(extra);
+            if (!extra_ok) {
+                basalt::log::warn("basalt serve", "conversation cache on disk off: an external input file cannot be identified");
+            } else {
+                if (!extra.empty()) text += " " + extra;
+                const uint64_t identity = basalt::core::conversation_store_hash_file(
+                    o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
+                std::string de;
+                if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
+                    basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
+                } else {
+                    conversations->set_spill(true);
+                    const auto st = disk.stats();
+                    basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
+                                      "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, "
+                                      "indexed in %.0f ms", o.conversation_cache_dir.c_str(), st.files,
+                                      (double) st.bytes / 1073741824.0,
+                                      (long long) o.conversation_cache_disk_mib, (long long) o.conversation_cache_disk_queue_mib,
+                                      park_mode_text(),
+                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                }
+            }
         }
     }
     if (o.grammar) {   // the token texts the grammar walks, read from the pack's tokenizer files
@@ -118,7 +129,7 @@ int SessionRuntime::init_after_input() {
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
     if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
     std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
-                sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
+                sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1 media_references=1" : " media_cache=1 media_references=1");
     kv_ceiling_note();
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);
@@ -139,6 +150,7 @@ void SessionRuntime::print_info() {
     std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s engine=" BASALT_VERSION "\n",
                 (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
                 slots.c_str(), resident.c_str());
+    std::printf("INFO prefix_min=%lld%s\n", (long long) prefix_min(), o.batch > 0 ? " left=1" : "");
 }
 
 bool SessionRuntime::prompt_window_ready() {
@@ -150,6 +162,7 @@ bool SessionRuntime::prompt_window_ready() {
 /// A window during a prompt read, beside a chunk or between two (prompt_read_queue).
 bool SessionRuntime::read_window_ready() {
     if (halted() || !batch_on()) return false;
+    answer_left();
     std::lock_guard<std::mutex> lk(in_mu);
     return prompt_read_queue(in_lines, bs);
 }

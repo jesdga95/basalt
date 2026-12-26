@@ -40,6 +40,16 @@ bool keep_full_speed();
 /// for it (`start /low`) keeps it. Returns whether anything was raised; false on every other OS.
 bool leave_background_priority();
 
+/// Gives this process its own row in Windows' battery usage (Settings > System > Power & battery), named by the
+/// program's version block. Windows lists a process there only if it has a visible top-level window, and adds the
+/// energy of a windowless one to "System". The window is 1x1, cloaked (never drawn) and a tool window (no taskbar
+/// button, not in Alt+Tab). A thread of its own creates it and answers its messages until the process ends; the caller
+/// does not wait for it. Call once. Does nothing on every other OS.
+void show_in_battery_usage();
+
+/// Request the lowest best-effort I/O priority for the calling thread on Linux.
+void low_priority_thread_io();
+
 /// Whether the GPU driver pages device memory out to system memory when a card is full, so that an allocation past
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();
@@ -91,9 +101,11 @@ void set_stdio_binary();
 bool stderr_is_terminal();
 
 /// Where the OS keeps its memory accounting as text files, for the readers that parse them: the system's
-/// `meminfo`, this process's cgroup membership and the cgroup mount. Empty where there is no such file, and the OS
-/// call (`available_memory`) is the reading.
+/// `meminfo`, the ZFS cache's counters (the file is there only while the ZFS module is loaded), this process's cgroup
+/// membership and the cgroup mount. Empty where there is no such file, and the OS call (`available_memory`) is the
+/// reading.
 std::string meminfo_path();
+std::string arcstats_path();
 std::string self_cgroup_path();
 std::string cgroup_root();
 
@@ -102,9 +114,12 @@ struct ProcessMemory {
     unsigned long long faults = 0;       ///< page faults (hard ones on Linux, all of them on Windows)
     unsigned long long rss_mib = 0;      ///< resident set
     unsigned long long avail_mib = 0;    ///< RAM the system can hand out
-    unsigned long long commit_mib = 0;   ///< what is swapped out
+    unsigned long long swap_mib = 0;     ///< swapped out where measured
     unsigned long long footprint_mib = 0; ///< private commit or resident set for tracking own growth
     unsigned long long file_cache_mib = 0; ///< system file cache resident (Windows); the pack's buffered reads land here
+
+    /// A stall report sample with labels matching the counters the OS supplies.
+    std::string stall_line() const;
 };
 ProcessMemory process_memory();
 

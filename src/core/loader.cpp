@@ -173,7 +173,7 @@ void LoadPlan::add(LoadItem it) {
         // only host items join: two device allocations that happen to touch are still two (one copy cannot span them)
         const bool same_dst = p.host != nullptr && it.host != nullptr && p.host + out == it.host;
         const bool same_src = p.from == nullptr && it.from == nullptr && p.file == it.file && p.off + p.bytes == it.off;
-        if (same_src && same_dst && p.conv == it.conv && p.part == it.part) {
+        if (same_src && same_dst && p.conv == it.conv && p.part == it.part && p.span == it.span && p.ready == it.ready) {
             p.bytes += it.bytes;
             p.count += it.count;
             return;
@@ -288,6 +288,7 @@ struct Worker {
 struct Task {
     uint32_t item;
     uint64_t off, len;   // the piece of the item's file bytes
+    std::atomic<size_t>* remaining = nullptr;
 };
 
 // A host range may be a run of whole device reads. Share their staging buffers
@@ -309,7 +310,7 @@ std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
             gpu.emplace(std::make_pair(it.file, it.off), i);
             continue;
         }
-        if (it.count != it.bytes) continue;
+        if (it.count != it.bytes || it.span) continue;   // a span may not be backed yet when the device read lands
         run.clear();
         uint64_t offset = 0;
         while (offset < it.bytes) {
@@ -643,6 +644,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     // on a card come first, each sweep in plan order: the cards get their share before RAM fills, whatever order the
     // model queued its items in. A host mirror of a card read lands with that read, before the staging slot is reused.
     std::vector<Task> rounds[2], host_reads;
+    std::map<const std::function<void()>*, std::atomic<size_t>> remaining;
     uint64_t piece = 0, out_piece = 0, device_bytes = 0;
     size_t last_card_item = 0;   // the plan's last card read: RAM reads queued before it may run beside the card reads
     for (size_t i = 0; i < items.size(); ++i)
@@ -653,10 +655,12 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
         const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
         const bool from_file = items[i].from == nullptr;
+        auto* pending = items[i].ready && from_file && items[i].host ? &remaining[items[i].ready.get()] : nullptr;
         if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;
         std::vector<Task>& tasks = !from_file ? rounds[1] : items[i].dev != nullptr ? rounds[0] : host_reads;
         for (uint64_t off = 0; off < items[i].bytes; off += step) {
-            tasks.push_back(Task{(uint32_t) i, off, std::min<uint64_t>(step, items[i].bytes - off)});
+            tasks.push_back(Task{(uint32_t) i, off, std::min<uint64_t>(step, items[i].bytes - off), pending});
+            if (pending) ++*pending;
             if (&tasks == &host_reads && i < last_card_item) early_ram = host_reads.size();
             piece = std::max(piece, tasks.back().len);
             if (items[i].conv != Conv::Copy) out_piece = std::max(out_piece, conv_out_bytes(items[i].conv, tasks.back().len));
@@ -833,6 +837,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 convert(it.conv, it.from + t.off, t.len, it.host + out_off);
             } else if (it.host != nullptr) {
                 uint8_t* dst = it.host + out_off;
+                if (it.span && (dst = it.span->at(dst)) == nullptr) { fail("cannot allocate the host memory of a read"); break; }
                 const FileHandle& f = *handles[(size_t) it.file];
                 if (it.conv == Conv::Copy && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
                     if (!read_direct(f, dst, pos, t.len, m.buffered_bytes)) { fail("short read at file offset " + std::to_string(pos)); break; }
@@ -842,6 +847,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
                     convert(it.conv, src, t.len, dst);
                 }
+                if (t.remaining && t.remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) (*it.ready)();
             } else {
                 DevState* ds = dev_state(it.device);
                 if (ds == nullptr) break;

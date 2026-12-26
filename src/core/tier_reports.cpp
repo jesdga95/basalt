@@ -17,6 +17,7 @@ model::ModelSession::ExpertCounts tier_counts(Tiers tiers) {
         n.hits += t->hits();
         n.lookups += t->lookups();
         n.offloaded += t->offloaded();
+        n.peer += t->peer_lookups();
         n.files += t->file_lookups();
     }
     return n;
@@ -81,9 +82,14 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
                           (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
     }
+    // The join may already have waited for CPU rows. This counts only time spent polling each peer stream.
+    for (const auto& peer : peers_) {
+        if (peer && peer->ms_wait > 0)
+            basalt::log::info(s_.area.c_str(), "TIER %s: host wait for peer GPU %d stream: %.1f ms", tag, peer->device(), peer->ms_wait);
+    }
     if (reads_.is_open())
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
-                          direct_vram_ssd_ ? "the staging ring" : "the RAM tier",
+                          direct_vram_ssd_ ? "the staging ring" : visit_reads_ ? "the RAM tier by the windows" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)

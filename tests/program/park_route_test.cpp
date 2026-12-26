@@ -1,5 +1,6 @@
 // tests/program/park_route_test.cpp - which route a park asks for first, and what a stream refused before it began
 // leaves standing (header-only, CPU).  See src/program/serve/park_route.hpp.
+#include "basalt/core/conversation_cache.hpp"
 #include "program/serve/park_route.hpp"
 
 #include <cstdio>
@@ -11,6 +12,7 @@ using basalt::program::serve::idle_slot_asks_ram_after_stream;
 using basalt::program::serve::idle_slot_prefers_stream;
 using basalt::program::serve::park_asks_other_route;
 using basalt::program::serve::park_route;
+using basalt::program::serve::spill_streams_after_capture;
 
 namespace {
 int failures = 0;
@@ -80,6 +82,20 @@ int run_park_route_test() {
     check(!idle_slot_prefers_stream(ParkModeRoute::Image, false), "image without disk stream checks RAM first");
     check(idle_slot_prefers_stream(ParkModeRoute::Stream, true), "stream mode skips RAM first when disk can stream");
     check(!idle_slot_prefers_stream(ParkModeRoute::Stream, false), "stream mode checks RAM when disk cannot stream");
+    check(idle_slot_prefers_stream(ParkModeRoute::Auto, true, true), "integrated auto avoids a copy into the same memory pool");
+    check(!idle_slot_prefers_stream(ParkModeRoute::Auto, false, true), "integrated auto keeps RAM without a disk stream");
+    check(!idle_slot_prefers_stream(ParkModeRoute::Image, true, true), "explicit image still uses RAM on an integrated GPU");
+    check(idle_slot_prefers_stream(ParkModeRoute::Stream, true, true), "explicit stream still uses disk on an integrated GPU");
+
+    // spill_to_disk passes (snapshot > disk_queue_cap) as tier_refuses: over-cap images stream in auto even when RAM admits
+    check(park_route(ParkModeRoute::Auto, true, /*queue_refuses=*/true, /*ram_admits=*/true) == ParkRoute::Stream,
+          "auto streams a disk spill larger than disk_queue_cap even when free RAM admits the snapshot");
+    check(park_route(ParkModeRoute::Auto, true, /*queue_refuses=*/false, /*ram_admits=*/true) == ParkRoute::Image,
+          "auto queues a disk spill within disk_queue_cap when free RAM admits the snapshot");
+    check(park_route(ParkModeRoute::Stream, true, /*queue_refuses=*/false, /*ram_admits=*/true) == ParkRoute::Stream,
+          "stream mode writes a disk spill from the session even within disk_queue_cap");
+    check(park_route(ParkModeRoute::Image, true, /*queue_refuses=*/true, /*ram_admits=*/false) == ParkRoute::Image,
+          "image mode never streams a disk spill even over disk_queue_cap or short on RAM");
 
     // RAM fallback after a refused stream runs only when stream went first and was refused before starting
     check(idle_slot_asks_ram_after_stream(true, false, true), "stream-first refused before start asks RAM");
@@ -89,6 +105,32 @@ int run_park_route_test() {
     check(!idle_slot_asks_ram_after_stream(false, false, true), "RAM-first does not re-ask RAM after refused stream");
     check(!idle_slot_asks_ram_after_stream(false, false, false), "RAM-first does not re-ask RAM after failed stream");
     check(!idle_slot_asks_ram_after_stream(false, true, false), "RAM-first stored does not re-ask RAM");
+
+    // Post-capture recheck when SavedConversation::bytes() adds vector capacities past disk_queue_cap
+    {
+        basalt::core::SavedConversation img;
+        img.live.ids.assign(16, 1);
+        img.kv.resize(12);
+        img.checkpoints.resize(1);
+        const uint64_t estimate = img.live.bytes();
+        const uint64_t actual = img.bytes();
+        check(actual > estimate, "SavedConversation::bytes() charges KV and checkpoint vector capacities above payload");
+        // Exact fit at actual charge stays on the image queue path
+        check(!spill_streams_after_capture(ParkModeRoute::Auto, true, /*stream_tried=*/false, actual, actual),
+              "exact fit at actual image.bytes() stays on disk.put");
+        // Cap one byte short of actual charge falls back to streaming once in auto
+        check(spill_streams_after_capture(ParkModeRoute::Auto, true, /*stream_tried=*/false, actual, actual - 1),
+              "cap one byte short of actual image.bytes() falls back to streaming in auto");
+        // Forced image mode and already-attempted streams never switch to streaming after capture
+        check(!spill_streams_after_capture(ParkModeRoute::Image, true, /*stream_tried=*/false, actual, actual - 1),
+              "forced image mode never falls back to streaming when actual image.bytes() exceeds cap");
+        check(!spill_streams_after_capture(ParkModeRoute::Auto, true, /*stream_tried=*/true, actual, actual - 1),
+              "auto does not retry streaming after capture when streaming was already attempted");
+        check(!spill_streams_after_capture(ParkModeRoute::Auto, false, /*stream_tried=*/false, actual, actual - 1),
+              "non-streaming session does not fall back to streaming after capture");
+        img = {};
+        check(img.bytes() == 0, "releasing the captured image frees its charged bytes before streaming");
+    }
 
     std::printf(failures ? "FAIL\n" : "PASS\n");
     return failures ? 1 : 0;

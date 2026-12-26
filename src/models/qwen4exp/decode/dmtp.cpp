@@ -118,12 +118,16 @@ bool DmtpDrafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err
     bool ok = true;
     const int B = c_.block;
     if (head->i8p() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
-        if (!vocab_map_.init(vocab_, n_vocab, c_.top_k, "dmtp", err)) return false;
-        const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab;
-        topk_scr_ = dev(kernels::head_topk::scratch_bytes(scored, B), ok);
-        if (!ok) { err = "dmtp: out of device memory for the head's top-k scratch"; return false; }
         i8_planes_ = static_cast<const uint8_t*>(head->i8p());
         i8_scales_ = reinterpret_cast<const float*>(i8_planes_ + (((size_t) n_vocab * (size_t) n_embd_ + 15) & ~(size_t) 15));
+        if (!vocab_map_.init(vocab_, n_vocab, c_.top_k, "dmtp", err, i8_planes_, i8_scales_)) return false;
+        const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab;
+        const size_t scr = vocab_map_.screen() != nullptr
+                               ? std::max(kernels::head_topk::scratch_bytes(scored, B),
+                                          kernels::head_topk::screen_scratch_bytes(scored, B))
+                               : kernels::head_topk::scratch_bytes(scored, B);
+        topk_scr_ = dev(scr, ok);
+        if (!ok) { err = "dmtp: out of device memory for the head's top-k scratch"; return false; }
         return true;
     }
     if (head->weights() == nullptr) { err = "dmtp: the int8 head's top-k takes a 2048-wide model and top_k 16 or less"; return false; }
@@ -444,9 +448,14 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
         const float* rows = debug_hidden();
         wg::pack(rows, N, N, Dn, act_, s);
         if (topk_scr_ != nullptr) {
-            kernels::head_topk::run(static_cast<const uint16_t*>(act_), Dn, Dn, Dn, i8_planes_, i8_scales_,
-                                    vocab_map_.map(), vocab_map_.on() ? vocab_map_.rows() : n_vocab_, lp_,
-                                    kernels::kLogprobStride, topk_scr_, s);
+            const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab_;
+            if (vocab_map_.screen() != nullptr)
+                kernels::head_topk::run_screened(static_cast<const uint16_t*>(act_), Dn, Dn, Dn, vocab_map_.screen(),
+                                                 i8_planes_, i8_scales_, vocab_map_.map(), scored, lp_,
+                                                 kernels::kLogprobStride, topk_scr_, s);
+            else
+                kernels::head_topk::run(static_cast<const uint16_t*>(act_), Dn, Dn, Dn, i8_planes_, i8_scales_,
+                                        vocab_map_.map(), scored, lp_, kernels::kLogprobStride, topk_scr_, s);
         } else {
             kernels::native_quantize_q8_1(rows, hq_, (int) N, Dn, s);
             if (screen_ != nullptr) {

@@ -37,17 +37,21 @@ struct OddGroup512 {
 struct OddTables512 {
     OddGroup512 g[8];
     int share;   // 2: one 16-byte load serves both chunks of a group (n <= 40); 1: one load per chunk
+    uint32_t mask;   // codeword mask: 0xffff (W16) or 0x3ffff (W18)
 };
 
 // Reorder each chunk's 8 pairs so low 128-bit lane holds output g (inputs {0,1,2,3,8,9,10,11} for ch0,
 // {4,5,6,7,12,13,14,15} for ch1) and high 128-bit lane holds output g + 8 with the identical input order.
 constexpr int kLanePair512[8] = {0, 4, 1, 5, 2, 6, 3, 7};
 
-inline OddTables512 make_odd_tables512(int n) {
+inline OddTables512 make_odd_tables512(int n, int window) {
     OddTables512 t{};
+    t.mask = window == kStqPairW18Window ? 0x3ffffu : 0xffffu;
     const int bytes = 2 * n;
+    const int nbytes = window == kStqPairW18Window ? 4 : 3;
+    const int shift_base = window == kStqPairW18Window ? 14 : 8;
     const auto step_end = [&](int s) { return ((s + 1) * n) >> 4; };
-    int pos[16][8][3], lo[16], hi[16];
+    int pos[16][8][4], lo[16], hi[16];
     uint8_t ch_bctl[16][32];
     uint32_t ch_bshr[16][8];
     int ch_boff[16];
@@ -57,18 +61,21 @@ inline OddTables512 make_odd_tables512(int n) {
         for (int m = 0; m < 8; ++m) {
             const int r = kLanePair512[m];
             const int s = 16 * u + 2 * r + 1;
-            const int e = step_end(s), s0 = e - 16;
+            const int e = step_end(s), s0 = e - window;
             const int sb = s0 >= 0 ? s0 / 8 : -((-s0 + 7) / 8), off = s0 - 8 * sb;
-            for (int j = 0; j < 3; ++j) {
-                const int sj = sb + 2 - j, fl = sj >= 0 ? sj / 4 : -((-sj + 3) / 4);
-                const int p = (j == 0 && off == 0) ? -1 : 4 * (fl + 1) + 3 - (sj - 4 * fl);
+            for (int j = 0; j < 4; ++j) pos[u][m][j] = -1;
+            for (int j = 0; j < nbytes; ++j) {
+                const int sj = sb + (nbytes - 1) - j;
+                const bool need = j > 0 || (window == kStqPairW18Window ? off == 7 : off != 0);
+                const int fl = sj >= 0 ? sj / 4 : -((-sj + 3) / 4);
+                const int p = need ? 4 * (fl + 1) + 3 - (sj - 4 * fl) : -1;
                 pos[u][m][j] = p;
                 if (p >= 0) {
                     lo[u] = p < lo[u] ? p : lo[u];
                     hi[u] = p > hi[u] ? p : hi[u];
                 }
             }
-            ch_bshr[u][m] = (uint32_t) (8 - off);
+            ch_bshr[u][m] = (uint32_t) (shift_base - off);
         }
     }
     const auto place = [&](int u0, int cnt, bool set) {
@@ -83,7 +90,8 @@ inline OddTables512 make_odd_tables512(int n) {
             ch_boff[u] = boff;
             for (int m = 0; m < 8; ++m)
                 for (int j = 0; j < 4; ++j)
-                    ch_bctl[u][4 * m + j] = (uint8_t) (j < 3 && pos[u][m][j] >= 0 ? pos[u][m][j] - at : 0x80);
+                    ch_bctl[u][4 * m + j] =
+                        (uint8_t) (j < nbytes && pos[u][m][j] >= 0 ? pos[u][m][j] - at : 0x80);
         }
         return true;
     };
@@ -93,7 +101,7 @@ inline OddTables512 make_odd_tables512(int n) {
         for (int u = 0; u < 16; u += t.share) ok = ok && place(u, t.share, false);
         if (ok) break;
         if (t.share == 1) {
-            basalt::log::error("basalt", "stq pair avx512 tables: no window fits rate n=%d", n);
+            basalt::log::error("basalt", "stq pair avx512 tables: no window fits rate n=%d window=%d", n, window);
             std::abort();
         }
     }
@@ -109,25 +117,27 @@ inline OddTables512 make_odd_tables512(int n) {
     return t;
 }
 
-inline const OddTables512& odd_tables512(int n) {
+inline const OddTables512& odd_tables512(int n, int window = kStqPairWindow) {
     struct All {
-        OddTables512 t[65];
+        OddTables512 t16[65];
+        OddTables512 t18[65];
         All() {
-            for (int r = kStqPairMinN; r <= kStqPairMaxN; r += 2) t[r] = make_odd_tables512(r);
+            for (int r = kStqPairMinN; r <= kStqPairMaxN; r += 2) t16[r] = make_odd_tables512(r, kStqPairWindow);
+            for (int r = kStqPairW18MinN; r <= kStqPairW18MaxN; r += 2) t18[r] = make_odd_tables512(r, kStqPairW18Window);
         }
     };
     static const All all;
-    return all.t[n];
+    return window == kStqPairW18Window ? all.t18[n] : all.t16[n];
 }
 
 constexpr float kInvBlockScale512 = 1.0f / 4096.0f;   // 1 / 4096 (q15 pre-quantized in stq_prep)
 
-STQ512_FORCEINLINE __m512i extract16_512(__m512i v, __m512i bctl, __m512i bshr) {
-    return _mm512_and_si512(_mm512_srlv_epi32(_mm512_shuffle_epi8(v, bctl), bshr), _mm512_set1_epi32(0xffff));
+STQ512_FORCEINLINE __m512i extract16_512(__m512i v, __m512i bctl, __m512i bshr, __m512i mask) {
+    return _mm512_and_si512(_mm512_srlv_epi32(_mm512_shuffle_epi8(v, bctl), bshr), mask);
 }
 
 // Exact pure-integer decode of 32 FP16 halves from `raw` masked by `mask_abs = mask & 0x0fff0fff`.
-// Every PAIR1 mask (n = 24..64) has sign bit 15 = 1 and exponent bits 14..12 = 0 in both halves, so `x = raw & mask_abs`
+// Every PAIR1 mask (n = 16..64) has sign bit 15 = 1 and exponent bits 14..12 = 0 in both halves, so `x = raw & mask_abs`
 // equals 1024*e + m (e in 0..3, m in 0..1023) in a single vpandd, and bit 15 of `raw` equals bit 15 of `raw & mask`.
 // Chained saturation: u = x + max(x - 2048, 0); mag = u + max(u - 4096, 0) yields exact {m, 1024+m, 2048+2m, 4096+4m}
 // <= 8188 in 6 ZMM instructions (down from 9), negated wherever bit 15 of `raw` is set (`-0 == 0` matches `vpsignw`).
@@ -140,7 +150,7 @@ STQ512_FORCEINLINE __m512i half_signed_from_raw_512(__m512i raw, __m512i mask_ab
 }
 
 // Pure-integer decode of 16 PAIR1 codewords into 16 packed `(int16_t w0, int16_t w1)` pairs scaled by 4096 (exact).
-// All 21 PAIR1 rates have rot in {3, 19}; pre-swapping `mask1`'s 16-bit halves for rot == 19 collapses all rates to
+// All 25 PAIR1 rates have rot in {3, 19}; pre-swapping `mask1`'s 16-bit halves for rot == 19 collapses all rates to
 // a single `vprold(..., 3)` because both 16-bit halves are summed commutatively.
 STQ512_FORCEINLINE __m512i decode16_int_i16_512(__m512i cw, __m512i v_mult, __m512i v_m0, __m512i v_m1) {
     const __m512i prod = _mm512_mullo_epi32(cw, v_mult);
@@ -219,6 +229,7 @@ STQ512_FORCEINLINE void accum_band_block512(const OddTables512& tb, const StqPai
     const __m512i v_mult = _mm512_set1_epi32((int) p.mult);
     const __m512i v_m0 = _mm512_set1_epi32((int) (p.mask0 & 0x0fff0fffu));
     const __m512i v_m1 = _mm512_set1_epi32((int) (m1_raw & 0x0fff0fffu));
+    const __m512i v_mask = _mm512_set1_epi32((int) tb.mask);
     __m256 blk[NT][8];
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 1
@@ -246,7 +257,7 @@ STQ512_FORCEINLINE void accum_band_block512(const OddTables512& tb, const StqPai
                 for (int k = 2 * kh; k < 2 * kh + 2; ++k) {
                     const uint8_t* tp = blk_base + (size_t) k * tile_stride;
                     const __m512i v = load_pair_v512<SH>(tp, tile, off0, off1, false);
-                    const __m512i w = decode16_int_i16_512(extract16_512(v, bctl, bshr), v_mult, v_m0, v_m1);
+                    const __m512i w = decode16_int_i16_512(extract16_512(v, bctl, bshr, v_mask), v_mult, v_m0, v_m1);
                     for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd_512(acc[t], w, q512[k][t]);
                 }
                 for (int t = 0; t < NT; ++t) {
@@ -268,7 +279,7 @@ STQ512_FORCEINLINE void accum_band_block512(const OddTables512& tb, const StqPai
                 for (int k = 2 * kh; k < 2 * kh + 2; ++k) {
                     const uint8_t* tp = blk_base + (size_t) k * tile_stride;
                     const __m512i v = load_pair_v512<SH>(tp, tile, off0, off1, true);
-                    const __m512i w = decode16_int_i16_512(extract16_512(v, bctl, bshr), v_mult, v_m0, v_m1);
+                    const __m512i w = decode16_int_i16_512(extract16_512(v, bctl, bshr, v_mask), v_mult, v_m0, v_m1);
                     for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd_512(acc[t], w, q512[k][t]);
                 }
                 for (int t = 0; t < NT; ++t) {
@@ -298,6 +309,7 @@ STQ512_FORCEINLINE void accum_band_block512_split(const OddTables512& tb, const 
     const __m512i v_mult = _mm512_set1_epi32((int) p.mult);
     const __m512i v_m0 = _mm512_set1_epi32((int) (p.mask0 & 0x0fff0fffu));
     const __m512i v_m1 = _mm512_set1_epi32((int) (m1_raw & 0x0fff0fffu));
+    const __m512i v_mask = _mm512_set1_epi32((int) tb.mask);
     __m256 blk[NT][8];
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 1
@@ -323,7 +335,7 @@ STQ512_FORCEINLINE void accum_band_block512_split(const OddTables512& tb, const 
                         const uint8_t* tp = blk_base + (size_t) k * tile_stride;
                         const __m512i v = load_pair_v512<SH>(tp, tile, off0, off1, false);
                         __m512i s0, s1;
-                        decode16_split_s01_512(extract16_512(v, bctl, bshr), v_mult, v_m0, v_m1, s0, s1);
+                        decode16_split_s01_512(extract16_512(v, bctl, bshr, v_mask), v_mult, v_m0, v_m1, s0, s1);
                         acc0 = stq_dpwssd_512(acc0, s0, q512_0[k][0]);
                         acc1 = stq_dpwssd_512(acc1, s1, q512_1[k][0]);
                     }
@@ -341,7 +353,7 @@ STQ512_FORCEINLINE void accum_band_block512_split(const OddTables512& tb, const 
                         const uint8_t* tp = blk_base + (size_t) k * tile_stride;
                         const __m512i v = load_pair_v512<SH>(tp, tile, off0, off1, false);
                         __m512i s0, s1;
-                        decode16_split_s01_512(extract16_512(v, bctl, bshr), v_mult, v_m0, v_m1, s0, s1);
+                        decode16_split_s01_512(extract16_512(v, bctl, bshr, v_mask), v_mult, v_m0, v_m1, s0, s1);
                         for (int t = 0; t < NT; ++t) {
                             acc[t] = stq_dpwssd_512(acc[t], s0, q512_0[k][t]);
                             acc[t] = stq_dpwssd_512(acc[t], s1, q512_1[k][t]);
@@ -368,7 +380,7 @@ STQ512_FORCEINLINE void accum_band_block512_split(const OddTables512& tb, const 
                     const uint8_t* tp = blk_base + (size_t) k * tile_stride;
                     const __m512i v = load_pair_v512<SH>(tp, tile, off0, off1, true);
                     __m512i s0, s1;
-                    decode16_split_s01_512(extract16_512(v, bctl, bshr), v_mult, v_m0, v_m1, s0, s1);
+                    decode16_split_s01_512(extract16_512(v, bctl, bshr, v_mask), v_mult, v_m0, v_m1, s0, s1);
                     for (int t = 0; t < NT; ++t) {
                         acc[t] = stq_dpwssd_512(acc[t], s0, q512_0[k][t]);
                         acc[t] = stq_dpwssd_512(acc[t], s1, q512_1[k][t]);
@@ -428,8 +440,9 @@ STQ512_FORCEINLINE void prep_block_q512_split(const Exl3Act* const* a, int b, __
 }
 
 template<int NT, int SH>
-void stq_rows_nt512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
-    const OddTables512& tb = odd_tables512(n);
+void stq_rows_nt512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1,
+                    int window) {
+    const OddTables512& tb = odd_tables512(n, window);
     const StqPair& p = stq_pair_row(n);
     const int it = n_in / 16;
     const size_t tile = (size_t) 2 * n;
@@ -472,26 +485,26 @@ void stq_rows_nt512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, 
 
 template<int SH>
 void stq_rows_sh512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
-                    int r1) {
+                    int r1, int window) {
     switch (nt) {
-        case 1: stq_rows_nt512<1, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 2: stq_rows_nt512<2, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 3: stq_rows_nt512<3, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 4: stq_rows_nt512<4, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 5: stq_rows_nt512<5, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 6: stq_rows_nt512<6, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 7: stq_rows_nt512<7, SH>(n, w, n_in, a, out, r0, r1); break;
-        default: stq_rows_nt512<8, SH>(n, w, n_in, a, out, r0, r1); break;
+        case 1: stq_rows_nt512<1, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 2: stq_rows_nt512<2, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 3: stq_rows_nt512<3, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 4: stq_rows_nt512<4, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 5: stq_rows_nt512<5, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 6: stq_rows_nt512<6, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 7: stq_rows_nt512<7, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        default: stq_rows_nt512<8, SH>(n, w, n_in, a, out, r0, r1, window); break;
     }
 }
 
 }  // namespace
 
 void stq_rows_avx512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
-                     int r1) {
-    const int sh = odd_tables512(n).share;
-    if (sh == 2) stq_rows_sh512<2>(n, w, n_in, a, nt, out, r0, r1);
-    else stq_rows_sh512<1>(n, w, n_in, a, nt, out, r0, r1);
+                     int r1, int window) {
+    const int sh = odd_tables512(n, window).share;
+    if (sh == 2) stq_rows_sh512<2>(n, w, n_in, a, nt, out, r0, r1, window);
+    else stq_rows_sh512<1>(n, w, n_in, a, nt, out, r0, r1, window);
 }
 
 }  // namespace basalt::kernels::cpu::exl3_detail

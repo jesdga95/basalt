@@ -1,7 +1,8 @@
 // tests/core/expert_tier_test.cpp - the shared expert tier on a synthetic pack: its per-layer LRU slots follow a routing
 // stream with an admission threshold exactly as a host model of the rule does, and every resident slot holds the pack's bytes.
 #include "basalt/core/expert_tier.hpp"
-
+#include "expert_tier_loan.hpp"
+#include "expert_tier_peer.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
@@ -99,7 +100,7 @@ struct Model {
 };
 
 }  // namespace
-
+#include "expert_tier_spill.hpp"
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
@@ -129,7 +130,7 @@ int main() {
     const int fd = platform::open_fd_utf8(path);
     CHECK(fd >= 0);
     if (fd < 0) return 1;
-
+    if (check_spill(path, fd, data, blob)) return 1;
     for (int k : {1, 2, 3}) {
         core::ExpertTierSpec spec;
         spec.area = "basalt test";
@@ -154,15 +155,14 @@ int main() {
         bool ok = tier.open(reserve, h_rows, plan, err);
         if (ok) {
             core::Loader loader;
+            CHECK(tier.host_blob(0, kSlots) && !tier.pinned_blob(0, kSlots));  // The loader can pin each completed layer.
             ok = loader.run(plan, err);
-            if (ok) CHECK(tier.host_blob(0, kSlots) && !tier.pinned_blob(0, kSlots));  // attach records CUDA pinning
             if (ok) ok = tier.attach(err);
         }
         if (!ok) std::fprintf(stderr, "k=%d: %s\n", k, err.c_str());
         CHECK(ok);
         if (!ok) return 1;
         CHECK(tier.slots() == (int64_t) kLayers * kSlots);
-
         // single-expert lookups: the tier's hits equal the rule's, token by token
         Model model(k);
         Lcg r{1234};
@@ -188,7 +188,6 @@ int main() {
         CHECK(tier.lookups() == (int64_t) kTokens * kLayers);
         std::printf("expert_tier_test: k=%d hit rate %.3f (%lld of %d)\n", k, (double) tier.hits() / (double) tier.lookups(),
                     (long long) tier.hits(), kTokens * kLayers);
-
         // every expert the tier says a slot holds is the pack's bytes
         int checked = 0;
         std::vector<uint8_t> back(blob);
@@ -201,7 +200,6 @@ int main() {
                 ++checked;
             }
         CHECK(checked == kLayers * kSlots);
-
         // windows of several experts at once keep the slots full and the bytes right
         for (int t = 0; t < 500; ++t) {
             tier.begin_token(4);
@@ -384,11 +382,9 @@ int main() {
                 CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
                 CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2, scratch));
                 CHECK((tier.lent_data() != nullptr) == scratch);
-                tier.lend_all();
-                CHECK(tier.lent_bytes() == 0 && tier.lent_data() == nullptr);
-                CHECK(tier.slots() == 0 && !tier.partial_lend());
-                CHECK(tier.reclaim(err));
-                CHECK(tier.slots() == full && tier.partial_lend());
+                CHECK(check_nested_loan(tier, spec.lend_segment));
+                CHECK(bytes_right());
+                CHECK(check_loan_release(tier, full, err));
                 run(400);
                 CHECK(bytes_right());
             }
@@ -416,7 +412,7 @@ int main() {
             CHECK(same);
             CHECK(bytes_right());
             run(200);   // and the restored tier keeps working
-            CHECK(bytes_right());
+            CHECK(bytes_right() && check_retry_lend(tier, spec.lend_segment));
         }
         cudaFreeHost(h_rows);
     }
@@ -482,7 +478,7 @@ int main() {
                 }
             }
             tier.settle();
-            CHECK(tier.offloaded() > 0);
+            CHECK(tier.offloaded() > 0 && tier.peer_lookups() >= 0 && tier.peer_lookups() <= tier.offloaded());   // the rest crossed a bus
             int peer_seen = 0;
             std::vector<uint8_t> back(blob);
             for (int l = 0; l < kLayers; ++l)
@@ -492,11 +488,12 @@ int main() {
                     if (!where) continue;
                     CHECK(cudaMemcpy(back.data(), where, blob, cudaMemcpyDefault) == cudaSuccess);
                     CHECK(std::memcmp(back.data(), data.data() + ((size_t) l * kExperts + (size_t) e) * blob, blob) == 0);
+                    if (src.peer && peer_seen == 0) CHECK(check_worker_finish(tier, L, l, h_rows));
                     peer_seen += src.peer != nullptr;
                 }
             CHECK(peer_seen > 0);
-            std::printf("expert_tier_test: two cards, %lld second-card or bus-fetched lookups, %d experts held by the second card\n",
-                        (long long) tier.offloaded(), peer_seen);
+            std::printf("expert_tier_test: two cards, %lld second-card (%lld) or bus-fetched lookups, %d experts held by the second card\n",
+                        (long long) tier.offloaded(), (long long) tier.peer_lookups(), peer_seen);
         }
         cudaFreeHost(h_rows);
     }

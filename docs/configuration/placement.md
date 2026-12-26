@@ -28,7 +28,8 @@ What the flag does not cover:
 - GLM-5.3-Flash: a prompt chunk stages the experts it needs on the card whatever the tier holds, and a peer's scratch slots
   come from promotions, so a frozen peer computes only the experts it holds and understates a peer
   ([GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards)).
-- Flash-Next and Qwen4-35B-A3B have their own tier and never read the flag, `--diag-tier-vram` or `--diag-tier-ram`.
+- Flash-Next and Qwen4-35B-A3B have their own tier and reject this flag, `--diag-tier-vram` and `--diag-tier-ram`.
+  `--expert-cache` sets a total slot count, not a per-layer limit.
   `--adapt-swaps 0` and `--peer-adapt-swaps 0` stop their adaptive swaps ([adaptive](adaptive.md)).
 
 Output: the card and the CPU pool round differently, so a frozen run's text differs from an unfrozen run's. Existing
@@ -49,9 +50,12 @@ What it changes depends on the model:
   dispatch.
 - Batch rounds (`src/program/serve/batch_round.cpp`): the fixed rules replace measured rounds, for the models that measure
   rounds: DeepSeek V4.1 and Mistral 5.
+- Mistral 5: a prompt's chunks copy in every expert the card lacks. Otherwise a short read lets the CPU pool compute some of them,
+  chosen by measured times, and the pool rounds differently. `--diag-tier-frozen` does the same.
 - Flash-Next and Qwen4-35B-A3B only: adaptive swaps take their next phase at each round, the expert split plans with the link
   rate the driver reports instead of a probe, the prompt split's stage cut is not retuned, and the elastic KV plans from the
   free VRAM at startup.
+- Mistral 5 skips temporary decode copies because each layer becomes available when its transfers finish.
 - Other models: no further effect.
 
 Limits:

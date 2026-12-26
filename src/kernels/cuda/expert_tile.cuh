@@ -22,6 +22,7 @@
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_async.cuh"
 #include "kernels/cuda/fp4_cvt.cuh"   // e2m1x8_f16x2 / e4m3x4_f16x2, shared with the v3 prompt attention
 
 #include <cuda_bf16.h>
@@ -57,24 +58,22 @@ struct Cfg {
 
 // ---- device helpers -------------------------------------------------------------------------------------------------
 
-__device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ unsigned smem_u32(const void* p) { return ptx::smem_u32(p); }
 
-__device__ __forceinline__ uint64_t evict_first_policy() {
-    uint64_t p;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
-    return p;
-}
+__device__ __forceinline__ uint64_t evict_first_policy() { return ptx::evict_first_policy(); }
 // (the 8-byte copy takes no L2 cache hint: the hinted form traps on sm_120)
 __device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t pol) {
     (void) pol;
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+    ptx::cp_async_ca_8(dst, src);
 }
-__device__ __forceinline__ void cp_async16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) { ptx::cp_async_cg_16(dst, src); }
+__device__ __forceinline__ void cp_async16_ef(void* dst, const void* src, uint64_t pol) {
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+                 ::"r"(smem_u32(dst)), "l"(src), "l"(pol) : "memory");
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void cp_commit() { ptx::cp_async_commit(); }
 template<int N>
-__device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+__device__ __forceinline__ void cp_wait() { ptx::cp_async_wait<N>(); }
 
 template<bool BF>
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -404,8 +403,9 @@ __device__ __forceinline__ void run_finishes(const F& f, const int* s_fin, int n
 /// first weights before its wait; without it the caller has waited for gate/up's h. Every thread of the block calls it;
 /// a caller that runs items in a loop puts a __syncthreads() between them.
 template<int TY, int K, class C, class F, bool PDL>
+// A fused finish reads out through its row view, so out may alias storage in f.
 __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayout& L, const uint16_t* __restrict__ H,
-                                          float* __restrict__ out, const F& f, bool fin, uint8_t* smem, int tile, int rblk) {
+                                          float* out, const F& f, bool fin, uint8_t* smem, int tile, int rblk) {
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
     __shared__ const uint8_t* s_rowp[C::ROWS];
@@ -481,13 +481,13 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
             for (int cb = n0 / kTicketCh; cb < (n0 + C::ROWS) / kTicketCh; ++cb) {
                 const int old = atomicAdd(&f.tickets[sg * ncb + cb], m);
                 if (old + m == tgt) {
-                    f.tickets[sg * ncb + cb] = 0;
+                    // Acquire the other runs in the lane that won this ticket.
+                    __threadfence();
+                    atomicExch(&f.tickets[sg * ncb + cb], 0);
                     s_fin[atomicAdd(&s_nfin, 1)] = sg << 8 | cb;
                 }
             }
         }
-        __syncwarp();
-        if (lane == 0 && s_nfin) __threadfence();
     }
     __syncthreads();
     const int nf = s_nfin;
@@ -497,7 +497,7 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
 /// Down: work item blockIdx.x = tile * (n_embd / ROWS) + row block.
 template<int TY, int K, class C, class F, bool PDL = true>
 __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
-                                                        float* __restrict__ out, F f, bool fin) {
+                                                        float* out, F f, bool fin) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     const int nblk = (int) L.n_embd / C::ROWS;

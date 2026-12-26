@@ -1,0 +1,47 @@
+{
+  "submitter": "DanielBonner",
+  "date": "2026-12-23",
+  "commit": "126e16177a",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.8,
+      "sm_mhz": 2827,
+      "mem_mhz": 13365
+    },
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 600,
+      "pcie": "5.0 x4",
+      "h2d_gbps": 14.5,
+      "sm_mhz": 2805,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 249,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 64.2,
+  "os": "Linux",
+  "quant": "IQ1_M",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 5410.1,
+  "prefill_64k_tps": 6456.4,
+  "decode_tps": 330.2,
+  "decode_conv_tps": 206.8,
+  "decode_struct_tps": 395.7,
+  "decode_prose_tps": 183.6,
+  "accept_conv_pct": 55.1,
+  "accept_struct_pct": 95.8,
+  "accept_prose_pct": 47.1,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 6.0,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 61709 --kv fp8"
+}

@@ -345,10 +345,10 @@ def splice_experts_mxfp8(a) -> None:
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
-    layers = G4.parse_layers(a.experts_mxfp8)
-    if not layers:
-        die("--experts-mxfp8 names no layer")
     try:
+        layers = G4.parse_layers(a.experts_mxfp8)
+        if not layers:
+            die("--experts-mxfp8 names no layer")
         ck = C.Checkpoint(a.checkpoint)
         ex = C.ExpertsMxfp8(ck, layers, base_expert_layout(base.read("experts.layout").decode("utf-8")),
                             (str(src), base.section("experts")[0]))
@@ -605,18 +605,6 @@ def splice_one_copy(a) -> None:
 
 def dspark_record(size: int) -> dict:
     return {"section": "dspark/gguf", "bytes": size, "architecture": "dflash"}
-
-
-def check_replace_dspark(a, ap) -> None:
-    if a.replace_dspark and (
-        not a.into or not a.undo_dir or not a.dspark
-        or a.dfly or a.drafter or a.dmtp or a.roll_back
-        or a.mtp or a.splice or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.dense_i8
-        or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2
-        or a.verify or a.nvfp4 or a.dense_q6k or a.force or a.name or a.trunk_bf16
-        or a.mtp_source or a.mtp_dense or a.draft_vocab or a.head
-    ):
-        ap.error("--replace-dspark takes --dspark, --into and --undo-dir, and nothing else")
 
 
 def add_dspark(a) -> None:

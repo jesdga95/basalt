@@ -96,6 +96,21 @@ size_t gbnf_escape_length(const std::string& pattern, size_t pos);
 std::string gbnf_escape_ctl(const std::string& s);
 std::string cpt_to_utf8(uint32_t c);
 
+// schema_convert_charset.cpp: a code-point range set (sorted, disjoint, merged) and its JSON-escape-aware
+// rendering. Pattern atoms match the JSON encoding of the decoded characters, never raw quotes or controls.
+struct CharSet {
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    void add(uint32_t lo, uint32_t hi);
+    void unite(const CharSet& o);
+    void negate();
+    bool contains(uint32_t cp) const;
+    bool empty() const;
+    bool has_json_specials() const;
+};
+CharSet shorthand_set(char c, bool negated);
+std::string charset_to_gbnf(const CharSet& s);
+std::string json_encode_literal(uint32_t cp);
+
 }  // namespace schema_convert_detail
 using namespace schema_convert_detail;
 
@@ -104,8 +119,10 @@ struct SchemaConverter::Impl {
     std::map<std::string, std::string> rules;
     std::unordered_map<const SchemaNode*, std::string> ref_rule_names;
     std::unordered_set<std::string> reserved_ref_names;
+    std::set<std::pair<const SchemaNode*, size_t>> open_all_of;   // with the number of named $refs on entry
     std::vector<std::string> errors;
     bool skipped_pattern = false;
+    size_t max_permute = 1;
     std::vector<uint32_t> excl_tag_pts;
     std::string excl_string_rule, excl_string1_rule, excl_object_rule, excl_array_rule, excl_value_rule;
 

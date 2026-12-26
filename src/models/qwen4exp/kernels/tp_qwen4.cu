@@ -63,12 +63,13 @@ tp_dflash2_merge_lp_kernel(float* __restrict__ lp, const float* __restrict__ r1_
                            uint64_t* head_epoch, const uint64_t* head_sig,
                            const uint32_t* abort_flag, uint32_t* timeout_flag) {
     const int tid = (int) threadIdx.x;
+    bool ok = true;
     if (tid == 0) {
         const uint64_t ep = *head_epoch + 1;
         *head_epoch = ep;
-        spin_wait_sig(head_sig, ep, abort_flag, timeout_flag);
+        ok = spin_wait_sig(head_sig, ep, abort_flag, timeout_flag);
     }
-    __syncthreads();
+    if (__syncthreads_or(!ok)) return;
     for (int c = tid; c < columns; c += 256) {
         const int r = df2_row_of(c, block, per);
         float* a = lp + (size_t) r * stride + 2;
