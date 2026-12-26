@@ -7,7 +7,9 @@ namespace basalt::models::hy4flash {
 // (when there is one and the chunk is 64 rows or more) takes its own resident experts plus a rate-priced share of the
 // RAM ones, the card's VRAM-resident small experts run in grouped v8 launches, and the rest are staged (a copy from
 // their slot, the pinned RAM or the second card), fused over the compressed blob when small, or dequantized to FP16
-// for the gate/up GEMM, the clamped SwiGLU and the down GEMM when large.
+// for the gate/up GEMM, the clamped SwiGLU and the down GEMM when large. The experts only the pack holds go last, read
+// while the others run. An expert's place in pair_rows_ is free: the weighted sum takes a row's experts in its router's
+// order through pair_map_, wherever their rows lie.
 bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     const int K = g_.n_used, L = g_.n_latent, F = g_.n_ff_exp, NE = g_.n_expert;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
@@ -51,6 +53,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         uint64_t ebytes = 0;
         kernels::NativeExpertLayout Lb{};
         core::ExpertTier::Source src{};
+        const uint8_t* file = nullptr;   // a pack-only expert's place in the pinned read buffers (read_batch)
     };
     // --gpu-mode peer: a chunk of 64 rows or more hands the second card its own resident experts plus a rate-balanced
     // share of the RAM ones; under that, the per-layer activation copy and the row returns cost more than they save
@@ -157,6 +160,44 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     const double t2 = now_ms();
     t_build_ms_ += t2 - t1;
 
+    // The experts only the pack holds: batches of kStageExperts blobs, the first read from here on, beside all the other
+    // experts' work. file_mu_ keeps the ring's thread off the reader and its buffers (in a pack of mixed layers it may be
+    // copying the next one's experts); a return below first waits for the batch that is out, which writes the buffers.
+    std::vector<ActiveExp> file_exps = split_file_experts(other);
+    struct FileGuard {
+        core::FileReads& reads;
+        std::unique_lock<std::mutex> lk;
+        ~FileGuard() {
+            std::string ignore;
+            if (lk.owns_lock()) reads.wait(ignore);
+        }
+    } fg{file_reads_, std::unique_lock<std::mutex>(file_mu_, std::defer_lock)};
+    const int file_c = file_card();
+    int file_h = 0;   // the buffer the batch that is out lands in
+    auto read_batch = [&](size_t b0) -> bool {
+        const double tf = now_ms();
+        file_h = file_buffer(file_c, err);
+        t_file_ms_ = t_file_ms_ + (now_ms() - tf);
+        if (file_h < 0) return false;
+        std::vector<core::FileReads::Blob> blobs;
+        for (size_t i = b0; i < stq_batch_end(b0, file_exps.size(), (size_t) kStageExperts); ++i) {
+            ActiveExp& ae = file_exps[i];
+            if (ae.ebytes > stride_) {
+                err = "layer " + std::to_string(l) + " expert " + std::to_string(ae.e) + " does not fit its read buffer";
+                return false;
+            }
+            uint8_t* const dst = file_host_[file_h] + stride_ * (i - b0);
+            blobs.push_back({m_.pack().experts_range.offset + el.blob_offset(ae.e), ae.ebytes, dst});
+            ae.file = dst;
+        }
+        file_reads_.start(blobs);
+        return true;
+    };
+    if (!file_exps.empty()) {
+        fg.lk.lock();
+        if (!file_open(err) || !read_batch(0)) return false;
+    }
+
     // Wait for the parity layer's map, token and v8-plan staging to have been read, before overwriting it. An event
     // this parity never recorded returns at once.
     cudaEventSynchronize(h_done_[buf]);
@@ -181,6 +222,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     };
     assign_rows(res_small);
     assign_rows(other);
+    assign_rows(file_exps);
     if (sp) assign_rows(peer_list);
 
     if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) {
@@ -191,7 +233,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     const float limit = g_.clamp_exp[(size_t) l];
     uint16_t* const x_f16 = (uint16_t*) xq1_;   // a launch's gathered rows, FP16
     uint16_t* const h_f16 = (uint16_t*) xq2_;   // the clamped SwiGLU's rows, FP16
-    if (stq_x_f16_ && (!other.empty() || !peer_list.empty()))
+    if (stq_x_f16_ && (!other.empty() || !file_exps.empty() || !peer_list.empty()))
         f32_to_f16(xlat_, stq_x_f16_, (int64_t) R * L, st);
 
     // The second card starts on its experts before the card's phases queue, so its copies and products run beside
@@ -333,30 +375,17 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     }
 
     // Phase 2: the rest, batched so each launch's staged token rows stay within kLaunchRows. A single hot expert
-    // with more rows than that (a 32k chunk's) runs alone and uploads its tokens per kStqChunkRows slice.
-    for (size_t u0 = 0; u0 < other.size();) {
-        const int64_t batch_off = other[u0].pos;
-        const bool solo_large = other[u0].ne > (int64_t) kLaunchRows;
-        size_t u1 = u0;
-        int64_t batch_rows = 0;
-        if (solo_large) {
-            batch_rows = other[u0].ne;
-            u1 = u0 + 1;
-        } else {
-            while (u1 < other.size()) {
-                const int64_t ne_next = other[u1].ne;
-                if (ne_next > (int64_t) kLaunchRows) break;
-                if (u1 > u0 && batch_rows + ne_next > (int64_t) kLaunchRows) break;
-                batch_rows += ne_next;
-                ++u1;
-            }
-        }
+    // with more rows than that (a 32k chunk's) runs alone and uploads its tokens per kStqChunkRows slice. One call
+    // queues the launch at `u0` of a list's experts up to `end`, and moves `u0` past it.
+    auto launch = [&](const std::vector<ActiveExp>& list, size_t& u0, size_t end) -> bool {
+        const int64_t batch_off = list[u0].pos;
+        const StqLaunch ln = next_stq_launch(list, u0, end, kLaunchRows);
         Stage& BT = stage_[launch_++ & 1];
-        if (!solo_large)
-            cudaMemcpyAsync(BT.tok, tok_h + batch_off, (size_t) batch_rows * sizeof(int32_t),
+        if (!ln.solo)
+            cudaMemcpyAsync(BT.tok, tok_h + batch_off, (size_t) ln.rows * sizeof(int32_t),
                             cudaMemcpyHostToDevice, st);
-        for (size_t i = u0; i < u1; ++i) {
-            const ActiveExp& ae = other[i];
+        for (size_t i = u0; i < ln.end; ++i) {
+            const ActiveExp& ae = list[i];
             const int e = ae.e;
             const int64_t epos = ae.pos;
             const int64_t local_off = epos - batch_off;
@@ -384,15 +413,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                     }
                     cudaMemcpyPeerAsync(B.blobs, m_.device(), ae.src.peer, pe->device(), bsz, copy_);
                     ++n_stage_peer_;
-                } else {
-                    // the host fence: this slot's prior H2D has landed before pread overwrites its pack-read twin
-                    cudaEventSynchronize(B.copied);
-                    const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(e);
-                    if (!platform::pread_all(m_.fd(), stq_stage_host_[sslot], bsz, off)) {
-                        err = "short read of STQ expert " + std::to_string(e) + " of layer " + std::to_string(l);
-                        return false;
-                    }
-                    cudaMemcpyAsync(B.blobs, stq_stage_host_[sslot], bsz, cudaMemcpyHostToDevice, copy_);
+                } else {   // its batch has landed, and the batch's fence keeps the buffer until this copy has
+                    cudaMemcpyAsync(B.blobs, ae.file, bsz, cudaMemcpyHostToDevice, copy_);
                     ++n_stage_file_;
                 }
                 cudaEventRecord(B.copied, copy_);
@@ -426,7 +448,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             for (int64_t r0 = 0; r0 < ne; r0 += kStqChunkRows) {
                 const int nc = (int) std::min<int64_t>(kStqChunkRows, ne - r0);
                 const int32_t* chunk_tok = BT.tok + local_off + r0;
-                if (solo_large) {
+                if (ln.solo) {
                     cudaMemcpyAsync(BT.tok, tok_h + epos + r0, (size_t) nc * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, st);
                     chunk_tok = BT.tok;
@@ -450,8 +472,29 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             }
             cudaEventRecord(stq_dq_free_[d], st);
         }
-        u0 = u1;
+        u0 = ln.end;
+        return true;
+    };
+    for (size_t u0 = 0; u0 < other.size();)
+        if (!launch(other, u0, other.size())) return false;
+    // The pack's experts: a batch lands, the next one's reads start into the other buffer (once the copies out of it have
+    // landed), and only then does the batch launch, so the drive is never idle while the host queues.
+    for (size_t b0 = 0; b0 < file_exps.size();) {
+        const size_t b1 = stq_batch_end(b0, file_exps.size(), (size_t) kStageExperts);
+        const int h = file_h;
+        const double tf = now_ms();
+        const bool landed = file_reads_.wait(err);
+        t_file_ms_ = t_file_ms_ + (now_ms() - tf);
+        if (!landed) {
+            err = "reading experts of layer " + std::to_string(l) + " from the pack failed: " + err;
+            return false;
+        }
+        if (b1 < file_exps.size() && !read_batch(b1)) return false;
+        bool ok = true;
+        while (ok && b0 < b1) ok = launch(file_exps, b0, b1);
+        if (!file_fence(file_c, h, copy_, err) || !ok) return false;   // a launch that failed may have queued copies too
     }
+    if (fg.lk.owns_lock()) fg.lk.unlock();
     const double t3 = now_ms();
     t_issue_ms_ += t3 - t2;
     const double tw0 = now_ms();
