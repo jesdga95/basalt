@@ -321,9 +321,10 @@ struct EngineInstance {
         }
     }
 
-    std::vector<int32_t> run_gen(int max_new, const std::vector<int32_t>& prompt) {
+    std::vector<int32_t> run_gen(int max_new, const std::vector<int32_t>& prompt, bool no_disk = false) {
         sess->emitted.clear();
         std::string cmd = "GEN " + std::to_string(max_new) + " temperature=0 ";
+        if (no_disk) cmd += "nodisk=1 ";
         for (size_t i = 0; i < prompt.size(); ++i) {
             if (i > 0) cmd.push_back(',');
             cmd += std::to_string(prompt[i]);
@@ -588,6 +589,41 @@ void test_post_capture_vector_capacity_fallback_and_restart(const std::string& b
     CHECK(image1.follow_reply == cold.follow_reply);
 }
 
+void test_nodisk_never_writes_to_disk(const std::string& base_dir) {
+    const std::string dir = base_dir + "-nodisk";
+    remove_dir(dir);
+    EngineCfg cfg;
+    cfg.cache_dir = dir;
+    const auto prompt1024 = make_tokens(1024, 31);
+    const auto unrelated = make_tokens(1024, 577);
+    {
+        EngineInstance inst(cfg);
+        const auto r1 = inst.run_gen(32, prompt1024, /*no_disk=*/true);
+        // Between-requests spill must skip a no_disk conversation.
+        CHECK(inst.rt->spill_to_disk(/*at_exit=*/false, 1) == 0);
+        inst.rt->disk.flush();
+        CHECK(inst.rt->disk.stats().written == 0);
+        // Continuing the same prefix without nodisk=1 keeps the slot tainted until reset.
+        std::vector<int32_t> cont = prompt1024;
+        cont.insert(cont.end(), r1.begin(), r1.end());
+        cont.push_back(42);
+        (void) inst.run_gen(16, cont, /*no_disk=*/false);
+        CHECK(inst.rt->spill_to_disk(/*at_exit=*/false, 1) == 0);
+        inst.quit();
+        CHECK(inst.rt->disk.stats().written == 0);
+    }
+    CHECK(read_bcs_files(dir).empty());
+    // A fresh conversation without nodisk=1 writes to disk normally.
+    {
+        EngineInstance inst(cfg);
+        (void) inst.run_gen(32, unrelated, /*no_disk=*/false);
+        inst.quit();
+        CHECK(inst.rt->disk.stats().written == 1);
+    }
+    CHECK(!read_bcs_files(dir).empty());
+    remove_dir(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -598,6 +634,7 @@ int main() {
 
     test_pre_capture_queue_cap_spill_and_restart(base_dir);
     test_post_capture_vector_capacity_fallback_and_restart(base_dir);
+    test_nodisk_never_writes_to_disk(base_dir);
 
     if (g_fail) {
         std::printf("session_spill_test: FAIL (%d failures)\n", g_fail);

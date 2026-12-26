@@ -12,7 +12,7 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     if (at_exit)
         while (conversations->size() > 0) {
             basalt::core::SavedConversation s = conversations->take(conversations->size() - 1);
-            if (disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) continue;
+            if (s.no_disk || disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) continue;
             disk.flush();   // each alone in the writer's queue, so none is lost to the ones ahead of it
             if (disk.put(std::move(s), disk_queue_cap())) ++written;
         }
@@ -73,13 +73,13 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     };
     const int active = active_;
     const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
-    if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, adapter_cached)) {
+    if (live_ok && !live_no_disk && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, adapter_cached)) {
         set_active(0);
         spill(live, live_imgs, checks, adapter_cached);
     }
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
-        if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.adapter)) continue;
+        if (!sl.cached || sl.no_disk || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.adapter)) continue;
         set_active(b);
         spill(sl.ids, sl.imgs, sl.checks, sl.adapter);
     }
@@ -136,6 +136,7 @@ bool SessionRuntime::park_idle_slot(int b) {
     std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : solo_out != nullptr ? solo_out->live_imgs : live_imgs;
     std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : solo_out != nullptr ? solo_out->checks : checks;
     const uint64_t adapter = b >= 0 ? bs[(size_t) b].adapter : solo_out != nullptr ? solo_out->adapter : adapter_cached;
+    const bool no_disk = b >= 0 ? bs[(size_t) b].no_disk : solo_out != nullptr ? solo_out->no_disk : live_no_disk;
     const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
     const auto t0 = Clock::now();
 
@@ -146,7 +147,7 @@ bool SessionRuntime::park_idle_slot(int b) {
     const auto floor = basalt::core::ConversationFloor::combine(
         untiered_park_floor(), disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
     const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
-    const bool disk_can_stream = disk.enabled() && positions >= disk_min_floor() && session().streams_cells();
+    const bool disk_can_stream = !no_disk && disk.enabled() && positions >= disk_min_floor() && session().streams_cells();
     // --conversation-cache-park-mode stream: the disk tier takes the park when it can stream this conversation, so no
     // RAM is asked for its image first. An idle slot's park is outside the RAM tier's byte budget, so only the mode
     // keeps it out of RAM here.
@@ -192,9 +193,10 @@ bool SessionRuntime::park_idle_slot(int b) {
                     });
             }
             bytes = image.bytes();
+            image.no_disk = no_disk;
             conversations->put_slot(std::move(image), std::max<size_t>(bs.size(), 1));
             for (auto& sc : conversations->take_spilled())
-                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
+                if (!sc.no_disk && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
             // the park's evictions and sheds freed host memory the allocator holds; hand it to the OS once
             // for the round, so an idle engine's RSS follows the parked set down without waiting for the
             // RAM guard's shed to notice (#2568)
@@ -213,7 +215,7 @@ bool SessionRuntime::park_idle_slot(int b) {
     }
     double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
     const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
-    bool on_disk = keep && !to_ram && disk.enabled() && positions >= disk_min_floor() &&
+    bool on_disk = keep && !to_ram && !no_disk && disk.enabled() && positions >= disk_min_floor() &&
                    disk_has(ids, imgs, cks, adapter);
     // RAM does not admit its image: the disk tier takes it from the session
     bool written = false;
@@ -222,7 +224,8 @@ bool SessionRuntime::park_idle_slot(int b) {
     // because its model copies its cells, or one under the tier's token floor, reads as a shortage of RAM.
     std::string why_disk;
     if (keep && !to_ram && !on_disk) {
-        if (!disk.enabled()) why_disk = "there is no disk tier";
+        if (no_disk) why_disk = "no-disk mode is set for this conversation";
+        else if (!disk.enabled()) why_disk = "there is no disk tier";
         else if (positions < disk_min_floor()) why_disk = "its conversation is below the disk tier's token floor";
         else if (!session().streams_cells())
             why_disk = "this model copies its cells rather than writing them a piece at a time";

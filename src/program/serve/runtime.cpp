@@ -266,7 +266,7 @@ void Runtime::start_guard() {
         (void) conversations->take_freed();   // the guard reclaims the heap below
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
-            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
+            if (!sc.no_disk && disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
                 disk.put(std::move(sc), disk_queue_cap()))
                 ++to_disk;
         if (freed > 0)
@@ -342,7 +342,7 @@ void Runtime::shed_if_low() {
         (void) conversations->take_freed();   // the guard reclaims the heap below
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
-            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
+            if (!sc.no_disk && disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
                 disk.put(std::move(sc), disk_queue_cap()))
                 ++to_disk;
         if (freed > 0)
@@ -380,12 +380,12 @@ bool Runtime::admit_streamed(uint64_t need, basalt::core::ConversationFloor floo
     // what holds RAM beside the parked conversations: the K/V kept for the next park, the images on their way to disk
     (void) conversations->take_reuse();
     for (auto& sc : conversations->take_spilled())
-        if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
+        if (!sc.no_disk && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
     disk.flush(beat);
     const auto moved = basalt::core::conversation_cache_to_store(
         *conversations, disk, std::max<int64_t>(disk_min_floor(), o.conversation_cache_min_tokens),
         [&](const basalt::core::SavedConversation& c) {
-            return disk_has(c.live.ids, c.live.imgs, c.checkpoints, c.adapter);
+            return c.no_disk || disk_has(c.live.ids, c.live.imgs, c.checkpoints, c.adapter);
         },
         [&] {   // with what was just given up back at the OS
             (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();

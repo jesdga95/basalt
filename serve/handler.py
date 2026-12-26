@@ -760,6 +760,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
+                self.svc.request_ctx.no_disk = self.headers.get("X-Basalt-No-Disk-Cache", "").strip() == "1"
                 with document_sources(self._image_access()):   # a document by URL or path follows the image rules
                     responses = path == "/v1/responses"
                     if responses or path in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"):

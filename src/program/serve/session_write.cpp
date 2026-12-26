@@ -250,9 +250,10 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
             return true;
         }
     }
-    const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, adapter_cached);
-    bool to_disk = !ram_on;
+    const bool disk_wants = !live_no_disk && disk.enabled() && !disk_has(live, live_imgs, checks, adapter_cached);
+    bool to_disk = !ram_on && !live_no_disk;
     if (to_disk && !disk_wants) return true;
+    if (!ram_on && live_no_disk) return true;
     const int64_t positions = (int64_t) live.size();
     size_t warm_credit = park_warm_credit(positions, active_slot());
     if (conversations->peek_reuse(&session())) {
@@ -386,8 +387,9 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         err.clear();
         return true;
     }
+    image.no_disk = live_no_disk;
     if (to_disk) {
-        (void) disk.put(std::move(image), disk_queue_cap());
+        if (!image.no_disk) (void) disk.put(std::move(image), disk_queue_cap());
     } else {
         size_t bytes = 0;
         if (put_ram_image(*conversations, std::move(image), held, handoff ? &checks : nullptr, bytes))
@@ -397,7 +399,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     report_conversations();
     for (auto& s : conversations->take_spilled())
-        if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) disk.put(std::move(s), disk_queue_cap());
+        if (!s.no_disk && !disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) disk.put(std::move(s), disk_queue_cap());
     release_park_heap();
     return true;
 }
@@ -461,6 +463,7 @@ bool SessionRuntime::park_untiered(bool handoff) {
         return true;
     }
     image.recycle_segments = full_segments != 0;
+    image.no_disk = live_no_disk;
     const size_t bytes = image.bytes();
     conversations->put_slot(std::move(image), bs.size());
     basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",

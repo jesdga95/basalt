@@ -407,6 +407,7 @@ struct SavedConversation {
     /// budget like every other park, but kept past the budgeted-park count limit while the budget has room
     bool from_slot = false;
     bool recycle_segments = false; // an untiered park with an interchangeable fresh-capture layout
+    bool no_disk = false;          // per-request opt-out: may live in VRAM/RAM only, never written to SSD store
     // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
     // monotonic nanoseconds it parked and was last taken (0: never stamped)
     uint64_t hits = 0, parked_at = 0, last_hit = 0;
