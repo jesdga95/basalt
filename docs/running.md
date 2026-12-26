@@ -396,7 +396,8 @@ read again by the turn that would have resumed it. What the cache does not hold 
 next turn, and the checkpoints of the live conversation. Files of other settings in the same `--conversation-cache-dir` stay too.
 Servers of one model may share the folder: each resumes what the others stored there.
 `409` says the model is not loaded or asleep, or has no cache; `503` that the engine cannot be asked and `504` that it did not answer in
-time (it then clears when it reaches the command).
+time. A clear already sent still runs. A retry waits for the earlier reply before sending another clear. If that
+wait uses the timeout, the server returns `504` without sending the retry.
 
 ## Memory floors
 
