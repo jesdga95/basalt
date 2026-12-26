@@ -306,7 +306,10 @@ Greedy output with the tiers pinned matches the exact head token for token.
 ## Several cards
 
 `gpu-mode peer` on two cards against one card (BF16 KLD through the decode path, 100 chunks, `--kv int8`, window 3): 0.06174 against
-0.06221 (paired difference -0.0005 [-0.0013, +0.0004]), top-1 91.84% against 91.80%. A peer's prompt stages run each card's own
+0.06221 (paired difference -0.0005 [-0.0013, +0.0004]), top-1 91.84% against 91.80%. On routed-only prompt chunks under `6,144`
+tokens, the peer prompt share may accumulate its weighted expert outputs in FP32 (`PeerShare::Reduce`) at the fixed raw-return
+expert split when that strictly lowers modeled layer time; that changes FP32 summation order only and is measured on the full
+quality suite in [Qwen4-35B-A3B peer-side prompt reduction](qwen4-35b-a3b-peer-reduce.md). A peer's prompt stages run each card's own
 cuBLAS algorithms; `--diag-main-card-bits` gives them the main card's and the stages are then bitwise
 ([diagnostics](../configuration/diagnostics.md)). `gpu-mode split` against `--diag-gpu-same` is bitwise under the same flag, tokens and logits.
 

@@ -252,6 +252,19 @@ class TestServeSoak(unittest.TestCase):
 
 
 class TestBatchIdentity(unittest.TestCase):
+    def test_ram_count_is_not_inferred_from_rounded_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "engine.log"
+            placement = ("experts live in VRAM 23.2 GiB (37%), peer GPU 0.0 GiB (0%), "
+                         "RAM 40.1 GiB (63%), file (SSD) 0.0 GiB (0%)")
+            log.write_text(placement)
+            self.assertIsNone(bi.ram_experts(log))
+            for line, count in (("experts: 15576 of 24576 in RAM", 15576),
+                                ("experts: 0 of 24576 in RAM", 0),
+                                ("expert homes of 64 per layer: GPU 37 RAM 27", 27)):
+                log.write_text(placement + ", " + line)
+                self.assertEqual(bi.ram_experts(log), count)
+
     def test_failed_slot_cannot_match_a_successful_reference(self):
         # Both streams emit exactly the reference IDs. Only the final record distinguishes the failure.
         for terminal in ("BDONE 1 2 room 1.0", "BDONE 1 2 cancel 1.0", "BDONE 1 2 error 1.0",

@@ -204,6 +204,7 @@ public:
     void note_gdp_tc(bool used) { ++(used ? gdp_tc_calls_ : gdp_tc_fallbacks_); }
 
 private:
+    static constexpr uint64_t kBlasWorkspace = 32ull << 20;
     bool alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
     void log_gdp_tc_summary();
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);

@@ -78,13 +78,6 @@ bool PromptPath::alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t mar
     return true;
 }
 
-void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld,
-                           cudaStream_t st) {
-    // The decay records can reuse the MXFP8 planes once the input projection has read them.
-    mx8_planes(g.in, xa + rows * g.in.K, rows, proj, st);
-    gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
-}
-
 void PromptPath::log_gdp_tc_summary() {
     if (gdp_tc_calls_ == 0 && gdp_tc_fallbacks_ == 0) return;
     basalt::log::info("basalt mistral5", "gdp scan tc: %llu dispatched, %llu fallback",

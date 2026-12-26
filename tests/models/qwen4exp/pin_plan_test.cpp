@@ -3,6 +3,7 @@
 // save's block) and the RAM copy of the experts under each residency mode, loan, peer tier and RAM bound (host only).
 #include "models/qwen4exp/load/pin_plan.hpp"
 #include "models/qwen4exp/load/profile_cache.hpp"
+#include "models/qwen4exp/serve/prompt_chunks.hpp"
 
 #include <cstdio>
 
@@ -14,7 +15,50 @@ static void check(bool ok, const char* what) {
     if (!ok) ++failures;
 }
 
+static void check_prompt_chunks() {
+    using basalt::models::qwen4exp::serve::PromptHead;
+    using basalt::models::qwen4exp::serve::can_overlap_ple;
+    using basalt::program::GpuMode;
+    check(can_overlap_ple(GpuMode::One, 1000, 1000, 2100, 2100), "the pinned copy covers the loan and KV tail");
+    check(!can_overlap_ple(GpuMode::One, 1000, 999, 2100, 2100), "a partially registered copy keeps one pass");
+    check(!can_overlap_ple(GpuMode::One, 0, 0, 0, 0), "no RAM copy keeps one pass");
+    check(!can_overlap_ple(GpuMode::One, 1000, 1000, 2099, 2100), "a hole in the loan keeps one pass");
+    for (auto mode : {GpuMode::Peer, GpuMode::Split, GpuMode::Tensor})
+        check(!can_overlap_ple(mode, 1000, 1000, 2100, 2100), "multiple cards keep their own plan");
+    const auto parts = [](int64_t tokens, int64_t cap, PromptHead head = PromptHead::OverlapPle) {
+        const auto [width, first] = one_card_chunks(tokens, cap, head);
+        return basalt::prefill::chunk_list(tokens, width, first);
+    };
+    using Rows = std::vector<int64_t>;
+    check(parts(16384, 65536) == Rows{16384}, "a short read stays whole");
+    check(parts(16385, 65536) == Rows{8192, 8193}, "both chunks reach the streaming threshold");
+    check(parts(16669, 65536) == Rows{8192, 8477}, "the first chunk ends on the grid");
+    const auto [width, first] = one_card_chunks(16669, 65536, PromptHead::OverlapPle);
+    check(width == 8704 && first == 8192, "the loan covers the longer second chunk on the grid");
+    check(admission_chunk(16385, 65536, PromptHead::OverlapPle) == 16384, "the last token can leave one full unsplit part");
+    check(admission_chunk(65050, 65536, PromptHead::OverlapPle) == 48896, "admission reserves the longer second chunk");
+    check(admission_chunk(16385, 65536, PromptHead::None) == 16640, "explicit chunk admission stays on the grid");
+    check(admission_chunk(8193, 8192, PromptHead::LongOnly) == 4352, "a small cap keeps its balanced estimate");
+    check(one_card_chunks(8193, 65536, PromptHead::OverlapPle).second == 0, "the next short read clears the first chunk");
+    check(parts(32768, 65536) == Rows{16384, 16384}, "two equal reads at the boundary");
+    check(parts(65536, 65536) == Rows{16384, 49152}, "one extra pass at the ceiling");
+    check(parts(66610, 65536) == parts(66610, 65536, PromptHead::LongOnly), "a longer read keeps its grid");
+    check(parts(16669, 65536, PromptHead::LongOnly) == Rows{16669}, "a read without direct I/O stays whole");
+    check(parts(16669, 65536, PromptHead::None) == Rows{16669}, "an explicit ceiling stays in force");
+    check(parts(65536, 32768) == parts(65536, 32768, PromptHead::LongOnly), "a smaller cap keeps the long plan");
+    check(parts(65536, 65536, PromptHead::None) == Rows{65536}, "an explicit size does not get a head chunk");
+    bool fits = true;
+    for (int64_t n = 16385; n <= 65536; ++n) {
+        const auto [chunk, head] = one_card_chunks(n, 65536, PromptHead::OverlapPle);
+        const int64_t a = head > 0 ? head : chunk, b = n - a;
+        fits = fits && a >= 8192 && a <= 16384 && a % 256 == 0 && b >= a && b <= chunk && chunk % 256 == 0 &&
+               chunk - b < 256;
+    }
+    check(fits, "every split fits two streamed chunks with less than a grid step of slack");
+}
+
 int main() {
+    check_prompt_chunks();
     constexpr uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
 
     check(resident_arena_budget(13 * GiB, 9 * GiB, true) == 9 * GiB &&

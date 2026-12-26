@@ -1,9 +1,11 @@
 // src/models/hy4flash/pack_test.cpp - the experts.layout parser (v6, v7 and v8's per-expert lines) and the CPU experts'
-// PAIR1 format, with hand-computed blob sizes. No GPU.
+// PAIR1 format, with hand-computed blob sizes, and the STQ prompt's peer split and launch order. No GPU.
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "models/hy4flash/pack.hpp"
+#include "models/hy4flash/stq_launches.hpp"
 #include "models/hy4flash/stq_peer_prefill.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -205,6 +207,83 @@ int main(int argc, char** argv) {
             plan_stq_peer_split(0.0, link, rows, rows, 4096, 1536, 24, false, 2000.0, 0.0, peer_light, ram_heavy);
         check(s_zero.pull_from_peer == 0 && s_zero.give_from_ram == 0 && !s_zero.peer_f16_ok,
               "split: a zero rate returns a safe empty split");
+    }
+    // The STQ prompt's staged experts (stq_launches.hpp), walked as moe_prompt_stq walks them: the pack-only ones split
+    // off, read in batches of kBatch, each batch launched in runs of at most kRows token rows.
+    {
+        constexpr size_t kBatch = 16;      // session_bufs.hpp kStageExperts
+        constexpr int64_t kRows = 32768;   // session_bufs.hpp kLaunchRows
+        struct Src { const uint8_t *dev = nullptr, *peer = nullptr, *pinned = nullptr; };
+        struct Exp { int e = 0; int64_t ne = 0; Src src; };
+        struct Walk { std::vector<int> ids, batches; std::vector<int64_t> launches; int64_t rows = 0; bool fits = true; };
+        static const uint8_t blob = 0;
+        // an expert per letter of `homes`: v the card, p the second card, r pinned RAM, f the pack alone
+        const auto make = [&](const std::string& homes, int64_t ne) {
+            std::vector<Exp> v(homes.size());
+            for (size_t i = 0; i < v.size(); ++i) {
+                v[i].e = (int) i;
+                v[i].ne = ne + (int64_t) i;
+                if (homes[i] == 'v') v[i].src.dev = &blob;
+                if (homes[i] == 'p') v[i].src.peer = &blob;
+                if (homes[i] == 'r') v[i].src.pinned = &blob;
+            }
+            return v;
+        };
+        const auto walk = [&](const std::vector<Exp>& list, size_t cap) {
+            Walk w;
+            for (size_t b0 = 0; b0 < list.size();) {
+                const size_t b1 = stq_batch_end(b0, list.size(), cap);
+                w.batches.push_back((int) (b1 - b0));
+                while (b0 < b1) {
+                    const StqLaunch ln = next_stq_launch(list, b0, b1, kRows);
+                    int64_t rows = 0;
+                    const size_t n = ln.end - b0;
+                    for (; b0 < ln.end; ++b0) {
+                        w.ids.push_back(list[b0].e);
+                        rows += list[b0].ne;
+                    }
+                    w.fits = w.fits && ln.end <= b1 && rows == ln.rows && ln.solo == (rows > kRows) && (!ln.solo || n == 1);
+                    w.launches.push_back(rows);
+                    w.rows += rows;
+                }
+            }
+            return w;
+        };
+
+        std::vector<Exp> rest = make("vrpv", 100);
+        std::vector<Exp> file = split_file_experts(rest);
+        check(file.empty() && walk(rest, rest.size()).ids == std::vector<int>{0, 1, 2, 3} && walk(file, kBatch).batches.empty(),
+              "stq launches: no pack experts, no read batch");
+        rest = make("fffff", 100);
+        file = split_file_experts(rest);
+        check(rest.empty() && walk(file, kBatch).batches == std::vector<int>{5} && walk(rest, kBatch).ids.empty(),
+              "stq launches: a single partial read batch");
+        const auto batches_of = [&](size_t n) { return walk(make(std::string(n, 'f'), 1), kBatch).batches; };
+        check(batches_of(kBatch) == std::vector<int>{16} && batches_of(kBatch + 1) == std::vector<int>{16, 1} &&
+                  batches_of(2 * kBatch) == std::vector<int>{16, 16} && batches_of(2 * kBatch + 1) == std::vector<int>{16, 16, 1},
+              "stq launches: batches at the read buffer's boundary");
+
+        std::string homes;
+        for (int i = 0; i < 90; ++i) homes += "vfrfpff"[i % 7];
+        const std::vector<Exp> all = make(homes, 900);
+        rest = all;
+        file = split_file_experts(rest);
+        const Walk wr = walk(rest, rest.size()), wf = walk(file, kBatch);
+        std::vector<int> want_rest, want_file;
+        int64_t want_rows = 0;
+        for (const Exp& x : all) {
+            (homes[(size_t) x.e] == 'f' ? want_file : want_rest).push_back(x.e);
+            want_rows += x.ne;
+        }
+        check(wr.ids == want_rest && wf.ids == want_file, "stq launches: mixed homes keep every expert once, in order");
+        check(wr.rows + wf.rows == want_rows && wr.fits && wf.fits, "stq launches: mixed homes keep every row, launches fit");
+
+        file = make("fffff", 0);
+        const int64_t hot[5] = {30000, 2768, 1, 40000, 10};
+        for (size_t i = 0; i < file.size(); ++i) file[i].ne = hot[i];
+        const Walk wh = walk(file, kBatch);
+        check(wh.fits && wh.launches == std::vector<int64_t>{32768, 1, 40000, 10},
+              "stq launches: a full launch closes, a hot expert runs alone");
     }
     // Optional real packs exercise the same offsets and per-expert formats used by the RAM tier.
     for (int i = 1; i < argc; ++i) {
