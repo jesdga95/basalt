@@ -11,7 +11,8 @@ from serve.engine.process_lines import request_err
 
 
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
-# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds.
+# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds - unless the
+# shared start is short beside the prompt and that conversation (`pick_slot`).
 SHARED_HEAD_MIN = 1024
 
 
@@ -568,6 +569,20 @@ class EngineSlots:
                 return prefer
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
+        def place(pool: list[int]) -> int:
+            # a short shared start is not worth the longer conversation it would overwrite while a slot is empty
+            # (the slot this request's last pass ended in stays its choice, and so does an unowned slot whose latest turn
+            # the prompt continues: its checkpoint may only be restored there)
+            top = best(pool)
+            if session is None and top not in self.slot_owner and top in turns:
+                return top
+            own_pass = top == prefer and self.slot_owner.get(top) in (None, session)
+            head = 0 if own_pass or held_prefix(top) > 0 or is_cancelled(top) else shared_head(top)
+            empty = [b for b in pool if self.slot_held[b] == 0]
+            if empty and 0 < head * 2 < min(self.slot_held[top], size):
+                return min(empty, key=lambda b: self.slot_used[b])
+            return top
+
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if mine:
@@ -579,13 +594,13 @@ class EngineSlots:
                     or hinted:
                 return top
         if unowned:
-            return best(unowned)
+            return place(unowned)
         if mine:
             # An idle slot holding no tokens has no conversation to protect.
             empty = [b for b in free if self.slot_held[b] == 0]
             if empty:
                 return min(empty, key=lambda b: (self.slot_owner.get(b) != session, self.slot_used[b]))
-        return best(mine or free)
+        return place(mine or free)
 
     def stamp_slot(self, stamps, slot: int) -> None:
         """A request's pass ended in `slot` (which `_hold` just updated): the next pass finds its conversation there.

@@ -1,13 +1,14 @@
-// src/kernels/cuda/native_mmvq_kq.cuh - Q4_K and Q5_K matrices with few blocks per row, for two to eight columns.
+// src/kernels/cuda/native_mmvq_kq.cuh - Q4_K and Q5_K matrices of 5, 9 or 24 blocks a row, two to eight columns.
 //
-// The exact layout (native_mmvq_multi.cuh) gives such a row to four warps that hardly have work, reads the columns' q8_1 words again for every row and
-// folds every (row, column) with five lane exchanges, the slowest instruction there is. Here one warp walks whole rows: it reads the next group of blocks
-// before it computes the present one, the columns' words stand in registers or once in the block's shared memory, and the sums of several rows and columns
-// share their exchanges.
+// The exact layout (native_mmvq_multi.cuh) spreads such a row over four warps with little work each, reads the columns'
+// q8_1 words again for every row, and folds every (row, column) with five lane exchanges of its own. Here a warp walks
+// whole rows: it reads the next blocks before it computes the present ones, the columns' words stand in registers or once
+// in the block's shared memory, and the sums of several rows and columns share their exchanges.
 //
-// Bits. Thread (r, L) of the exact layout adds the blocks 2 r + L / 16 + 8 i of a row in ascending i, the four warps' sums are added in the order of r, and
-// warp_sum ends the row. Lane L does the same additions here, r after r, and warp_sums adds the same pairs of partial sums as warp_sum. The products are
-// formed as floats: a dot of eight bytes times a six-bit scale stays below 2^24, so it is the integer product exactly. Every column is therefore bitwise a
+// Bits. Thread (r, L) of the exact layout adds the blocks 2 r + L / 16 + 8 i of a row in ascending i, the four warps'
+// sums are added in the order of r, and warp_sum ends the row. Lane L does the same additions here, r after r, and
+// warp_sums adds the same pairs of partial sums as warp_sum. The products are formed as floats: a dot of eight bytes
+// times a six-bit scale stays below 2^24, so it is the integer product exactly. Every column is therefore bitwise a
 // single-column call's (mmvq_multi_parity).
 #pragma once
 
@@ -73,8 +74,8 @@ struct KqLane<Q5KTraits> {
     }
 };
 
-// The even block a lane's step s of a row of nb blocks starts with (the lanes 16 to 31 take the odd one behind it). A step whose block is one of the
-// first eight begins a reference warp's sum.
+// The even block a lane's step s of a row of nb blocks starts with (the lanes 16 to 31 take the odd one behind it). A
+// step whose block is one of the first eight begins a warp's sum of the exact layout.
 __host__ __device__ constexpr int kq_at(int nb, int s) {
     for (int r = 0; r < 4; ++r)
         for (int k = 2 * r; k < nb; k += 8)
@@ -87,8 +88,9 @@ __device__ __forceinline__ void kq_steps(const Fn& fn) {
     [&]<int... I>(std::integer_sequence<int, I...>) { (fn.template operator()<I>(), ...); }(std::make_integer_sequence<int, N>{});
 }
 
-// warp_sum of N values a lane: at each distance (16, 8, 4, 2, 1) two values share one exchange, the lower lane of a pair going on with the first of them
-// and the upper lane with the second, so N values take about N exchanges, not 5 N. On return v[0] is value `which`, and `writes` names one lane for each.
+// warp_sum of N values a lane: at each distance (16, 8, 4, 2, 1) two values share one exchange, the lower lane of a pair
+// going on with the first of them and the upper lane with the second, so N values take about N exchanges, not 5 N. On
+// return v[0] is value `which`, and `writes` names one lane for each.
 template<int N, int Dist>
 __device__ __forceinline__ void warp_sums(float* v, int lane, int& which, bool& writes) {
     if constexpr (Dist > 0) {
@@ -110,8 +112,8 @@ __device__ __forceinline__ void warp_sums(float* v, int lane, int& which, bool& 
     }
 }
 
-// Rows of NB blocks, NC columns: NW warps a block, each with the rows warp, warp + step, ... (`rows` of them), D steps read ahead, the sums of R rows
-// folded together. Regs: the columns' words stand in registers, else in shared memory.
+// Rows of NB blocks, NC columns: NW warps a block, each with the rows warp, warp + step, ... (`rows` of them), D steps
+// read ahead, the sums of R rows folded together. Regs: the columns' words stand in registers, else in shared memory.
 template<typename F, int NC, int NB, int D, int NW, bool Regs, int R>
 __launch_bounds__(NW * WARP, 1)
 __global__ void native_kq_rows_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y, int n_out,
@@ -153,10 +155,10 @@ __global__ void native_kq_rows_kernel(const typename F::Block* __restrict__ w, c
     } else {
         for (int i = warp * WARP + lane; i < S * NC * WARP; i += NW * WARP) {
             const int L = i % WARP, j = (i / WARP) % NC, s = i / (WARP * NC), k = 2 * s + L / 16;
-            if (k >= NB) continue;
             int4 u;
             float2 d;
-            words(j, k, L % 16, u, d);
+            // Both half-warps read the tile before the odd tail is masked out.
+            words(j, min(k, NB - 1), L % 16, u, d);
             su[s][j][L] = u;
             if (L % 4 == 0) sd[s][j][L / 4] = d;
         }
@@ -227,10 +229,12 @@ __global__ void native_kq_rows_kernel(const typename F::Block* __restrict__ w, c
     }
 }
 
-// The shapes it takes, each as it measured fastest on a 36-SM card (sm_120); false: the caller's kernel runs. `sms`: the device's SM count.
+// The shapes it takes, each as it measured fastest on a card with 36 SMs (sm_120); false: the caller's kernel runs.
+// `sms`: the device's SM count.
 template<typename F, int NCOLS>
 bool launch_kq_rows(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int sms, cudaStream_t s) {
-    if (sms <= 0 || n_out < 16 * sms || (reinterpret_cast<std::uintptr_t>(weights) & 15) != 0) return false;   // the header is read as one 16-byte word
+    // rows for every warp, and a block's header is read as one 16-byte word
+    if (sms <= 0 || n_out < 16 * sms || (reinterpret_cast<std::uintptr_t>(weights) & 15) != 0) return false;
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     // NW warps a block and a_sm blocks on every SM: each warp's rows
@@ -247,8 +251,10 @@ bool launch_kq_rows(const void* weights, const void* x_q8_1, float* y, int n_in,
                 launch_pdl(native_kq_rows_kernel<F, NCOLS, 5, 3, NW, true, 2>, dim3(unsigned((n_out + kRows * NW - 1) / (kRows * NW))),
                            dim3(WARP, NW), 0, s, w, x, y, n_out, kRows);
             } else {
+                // Fold fewer rows at wide windows to keep the partial sums in registers.
+                constexpr int kFold = NCOLS == 8 ? 2 : NCOLS == 7 ? 3 : 4;
                 const dim3 g = grid(4, 4, rows);
-                launch_pdl(native_kq_rows_kernel<F, NCOLS, 5, 3, 4, false, 4>, g, dim3(WARP, 4), 0, s, w, x, y, n_out, rows);
+                launch_pdl(native_kq_rows_kernel<F, NCOLS, 5, 3, 4, false, kFold>, g, dim3(WARP, 4), 0, s, w, x, y, n_out, rows);
             }
             return true;
         case 9:
@@ -258,8 +264,8 @@ bool launch_kq_rows(const void* weights, const void* x_q8_1, float* y, int n_in,
                 return true;
             }
             return false;
-        case 24:   // the wide rows of a word table's projection: 12 steps of 6 columns fill the block's shared memory, more go to the exact layout
-            if constexpr (std::is_same_v<F, Q5KTraits> && NCOLS >= 4 && NCOLS <= 6) {
+        case 24:   // 12 steps of 6 columns fill the block's shared memory: more columns take the exact layout
+            if constexpr (std::is_same_v<F, Q5KTraits> && NCOLS >= 5 && NCOLS <= 6) {
                 const dim3 g = grid(4, 4, rows);
                 launch_pdl(native_kq_rows_kernel<F, NCOLS, 24, 6, 4, false, 1>, g, dim3(WARP, 4), 0, s, w, x, y, n_out, rows);
                 return true;

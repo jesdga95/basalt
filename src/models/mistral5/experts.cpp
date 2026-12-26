@@ -48,6 +48,7 @@ struct TierExperts::Impl {
     DecodeCopies copies;
     uint32_t log_copies = 0;   // the published layers seen by the pending window
     int64_t copy_hits = 0;
+    uint64_t seen_copies_epoch = 0;
     // the tier's own tables as the last rebuild read them. The places an expert has change in them, except the card slots'
     // addresses, which change only where slots are lent or taken back, and the code that does that rebuilds (prompt_begin)
     std::vector<int32_t> seen_res, seen_ram;
@@ -279,16 +280,18 @@ struct TierExperts::Impl {
         seen_res = tier->residency_table();
         seen_ram = tier->ram_table();
         seen_failed = tier->tier_failed();
+        seen_copies_epoch = copies.epoch();
         const auto& ps = tier->peers();
         seen_peer.resize(ps.size());
         for (size_t i = 0; i < ps.size(); ++i) seen_peer[i] = ps[i]->residency();
     }
 
-    // Between windows, when RAM and the peer cards have stayed put, only a changed primary slot index
-    // needs a new lookup. Lending, reclaiming or resizing slots can change their addresses at the same
-    // index, so those paths call prompt_begin for a full rebuild.
+    // Between windows, when RAM, decode copies and the peer cards have stayed put, only a changed primary
+    // slot index needs a new lookup. Lending, reclaiming or resizing slots can change their addresses at
+    // the same index, so those paths call prompt_begin for a full rebuild.
     bool same_backing() const {
-        if (tier->tier_failed() != seen_failed || tier->ram_table() != seen_ram) return false;
+        if (tier->tier_failed() != seen_failed || copies.epoch() != seen_copies_epoch || tier->ram_table() != seen_ram)
+            return false;
         const auto& ps = tier->peers();
         if (ps.size() != seen_peer.size()) return false;
         for (size_t i = 0; i < ps.size(); ++i)
@@ -432,14 +435,13 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
     }
-    if (automatic && m.slots() == 1 && m.mtp() && !tier.peer() && !tier.spill().experts &&
-        !core::current_device_integrated() && n_layers == DecodePlan::kDraft + 1 &&
-        g.n_moe == DecodePlan::kDraft && g.n_expert == DecodePlan::kExperts) {
-        const uint64_t bytes = m.pack().experts.back().blob_bytes;
-        if (bytes && bytes % 256 == 0 && std::all_of(m.pack().experts.begin(), m.pack().experts.end(),
-                [&](const auto& layer) { return layer.blob_bytes == bytes; }))
-            p.copies.enable(bytes);
-    }
+    const uint64_t copy_blob = m.pack().experts.empty() ? 0 : m.pack().experts.back().blob_bytes;
+    const bool uniform_blobs = std::all_of(m.pack().experts.begin(), m.pack().experts.end(),
+                                           [&](const auto& layer) { return layer.blob_bytes == copy_blob; });
+    const DecodeCopiesConfig copy_cfg{automatic, m.slots(), m.mtp() != nullptr, tier.peer() != nullptr,
+                                      tier.spill().experts != 0, core::current_device_integrated(), n_layers, g.n_moe,
+                                      g.n_expert, copy_blob, uniform_blobs};
+    if (decode_copies_eligible(copy_cfg)) p.copies.enable(copy_blob);
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
     p.server = std::thread([&p] { p.serve(); });
     if (!p.off)
@@ -456,6 +458,21 @@ void TierExperts::report_copies(int64_t& slots, uint64_t& bytes) const {
 }
 int64_t TierExperts::copy_hits() const { return impl_->copy_hits; }
 void TierExperts::new_request() { impl_->copies.new_request(); }
+void TierExperts::rearm_copies() { impl_->copies.rearm(); }
+
+bool TierExperts::release_copies(cudaStream_t stream, std::string& err) {
+    Impl& p = *impl_;
+    if (!p.off || !p.copies.active()) return true;
+    if (failed(err)) return false;
+    p.tables = false;
+    if (!p.copies.release(stream, err)) return false;
+    if (!p.ready(stream, err)) return false;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "cannot synchronize after releasing decode copies";
+        return false;
+    }
+    return true;
+}
 
 bool TierExperts::off_card() const { return impl_->off; }
 bool TierExperts::all_on_card() const { return impl_->residency.all_on_card; }
@@ -480,9 +497,9 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
     if (!p.off && p.tables) return true;
     p.nap.wake();
     if (draft) {
-        const uint32_t before = p.copies.ready();
+        const uint64_t before = p.copies.epoch();
         if (!p.copies.advance(*p.tier, err)) return false;
-        if (p.copies.ready() != before) p.tables = false;
+        if (p.copies.epoch() != before) p.tables = false;
     }
     // The drafter uses the final layer. Only earlier layers promote experts, within their own
     // slots. With its table still current, leave those copies in flight until the next window.

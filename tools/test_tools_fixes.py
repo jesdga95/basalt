@@ -203,6 +203,8 @@ class TestServeSoak(unittest.TestCase):
                         soak.stream(base, cancelled, "hello", 16, cancel_after=1)
                         self.assertTrue(cancelled.cancelled)
                         self.assertFalse(soak.is_bad(cancelled))
+                        self.assertEqual(cancelled.tokens, 1)
+                        self.assertEqual(soak.series([cancelled], cancelled.last, cancelled.last + 1, 1), [1.0])
             finally:
                 soak._SERVED.pop(base, None)
                 srv.shutdown()

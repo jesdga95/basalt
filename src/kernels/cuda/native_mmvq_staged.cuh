@@ -38,7 +38,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
 
@@ -193,8 +192,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         if (launch_q6_k_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
     }
     if constexpr (std::is_same_v<F, Q4KTraits> || std::is_same_v<F, Q5KTraits>) {
-        static const bool on = [] { const char* v = std::getenv("LAB_KQ"); return v == nullptr || v[0] != '0'; }();   // lab: LAB_KQ=0: the exact layout as before
-        if (on && launch_kq_rows<F, NCOLS>(weights, x_q8_1, y, n_in, n_out, device_sms(), s)) return;
+        if (launch_kq_rows<F, NCOLS>(weights, x_q8_1, y, n_in, n_out, device_sms(), s)) return;
     }
     const dim3 threads(WARP, WARPS);
     // Q8_0 at 2-3 columns in the one-row layout: the weights loaded before the wait, as at one column (4+ columns
