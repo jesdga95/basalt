@@ -33,6 +33,7 @@ from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes, stream_request
 from serve.handler_server import Server, _server, listen_socket, serve_http
 from serve.api.openapi import docs_page, spec as openapi_spec
+from serve.image_ids import owner as image_owner
 
 
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
@@ -201,6 +202,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """A chat response names its request id."""
             if self.live is not None:
                 self.send_header("X-Request-Id", self.live.id)
+            if getattr(self, "_image_session", None):
+                self.send_header("X-Basalt-Image-Session", self._image_session)
             super().end_headers()
 
         def _open_live(self, rid: str, req: dict, session=None) -> None:
@@ -209,6 +212,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def parse_request(self):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
+            self._image_session = None
             if not super().parse_request():
                 return False
             host = self.headers.get("Host")
@@ -307,7 +311,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 asked = "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta"
             self.send_header("Access-Control-Allow-Headers", asked)
             self.send_header("Access-Control-Max-Age", "600")
-            self.send_header("Access-Control-Expose-Headers", "X-Request-Id")    # readable by a page's script
+            self.send_header("Access-Control-Expose-Headers", "X-Request-Id, X-Basalt-Image-Session")
 
         def do_OPTIONS(self):
             # preflights carry no credentials, so no API key check
@@ -757,6 +761,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
                 with document_sources(self._image_access()):   # a document by URL or path follows the image rules
+                    responses = path == "/v1/responses"
+                    if responses or path in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"):
+                        cache = self.svc.image_ids
+                        if cache.requested(req, responses=responses):
+                            scope, self._image_session = image_owner(self.headers, shared.api_key)
+                            req = cache.request(req, scope, self.svc.vision, self._image_access(), responses=responses)
                     if path == "/v1/responses":
                         self._responses(req)
                     elif path == "/v1/chat/completions":

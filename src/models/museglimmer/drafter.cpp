@@ -7,6 +7,7 @@
 #include "models/museglimmer/session_internal.hpp"
 #include "models/museglimmer/split_run.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace basalt::models::museglimmer {
@@ -24,13 +25,13 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
     if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
 }
 
-// The context of n rows (dacc: their projected taps) into the session's rings at pos ..
-void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const float* dacc, int n, int64_t pos, void* act, float* k,
-                 float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s) {
+// The context of n rows (dacc: their projected taps) into the session's rings at pos .. (pos_dev: pos on the card, for a graph)
+void commit_rows(const DraftWeights& w, const Geometry& g, const DraftState& ds, const float* dacc, int n, int64_t pos, void* act,
+                 float* k, float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s, const int32_t* pos_dev) {
     DraftOps ops{w, g, act, nullptr, ws, s};
     wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
-    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s);
-    note_commit(ds, pos, n);
+    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s,
+                                  pos_dev);
 }
 
 }  // namespace
@@ -110,9 +111,13 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
     };
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
     Ops ops{*this, w, kd, st};
+    // A chunk may hold more rows than the ring has cells: two of them would write one cell in one launch, in no order.
+    const int64_t skip = std::max<int64_t>(0, rows - ds.cells);
+    rows -= (int) skip;
+    pos0 += skip;
     upload_positions(cpos_h_, cpos_, rows, pos0, st);
     // The norm consumes the earlier sum before the context layers reuse its rows.
-    wg::norm_pack(earlier ? tmp_ : dacc_, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
+    wg::norm_pack((earlier ? tmp_ : dacc_) + skip * g.n_embd, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos_, rows, ds.dk.data(),
                                   ds.dv.data(), pos0, ds.cells, st);
     note_commit(ds, pos0, rows);
@@ -122,13 +127,47 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
     if (!ds_) return;
     DraftScratch& d = x_->draft;
     upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
-    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
+    const auto commit = [&](const int32_t* pos_dev) {
+        commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s, pos_dev);
+    };
+    // a graph keeps the sum it was captured on: the scratch's own
+    if (graphs_drafts() && !view_ && s == stream_ && dacc == d.dacc) run_solo(commit_graphs_[n], d, n, 0, [&] { commit(d.cpos); });
+    else commit(nullptr);
+    note_commit(*ds_, pos, n);
+}
+
+// Direct the first time (kernels load lazily), then captured, then replayed. A graph that fails has written nothing the direct pass
+// does not write again.
+void Session::run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body) {
+    if (!gr.holds(*ds_, &d, rows, n)) gr.bind(*ds_, &d, rows, n);
+    if (gr.failed || !gr.warm) {
+        gr.warm = true;
+        body();
+        return;
+    }
+    std::string err;
+    bool ok = gr.graph.valid();
+    if (!ok && gr.graph.begin(stream_, err)) {
+        body();
+        ok = gr.graph.end(stream_, err);
+    }
+    if (ok && gr.graph.launch(stream_, err)) return;
+    (void) cudaGetLastError();
+    basalt::log::warn("basalt museglimmer", "no graph for the drafter's pass of %d rows, launched direct: %s", rows, err.c_str());
+    gr.failed = true;
+    gr.graph = core::CapturedGraph();
+    body();
+}
+
+void Session::drop_draft_graphs() {
+    block_graph_ = SoloGraph();
+    commit_graphs_.clear();
 }
 
 void Session::draft_reset(int64_t pos) {
     if (!ds_) return;
-    ds_->from = ds_->end = pos;
-    ds_->pending = 0;
+    if (pos == 0) drop_draft_graphs();   // an emptied slot's rings may be given back
+    note_reset(*ds_, pos);
 }
 
 // One block after `anchor`, the token at `pos`: a pass of one block (batch_draft.cpp).
@@ -142,7 +181,10 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (!ds_) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     DraftState& ds = *ds_;
     if (ds.pending == 0) return {};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the drafter failed"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        ds.clear_offer();
+        return {model::Status::Error, "museglimmer: the drafter failed"};
+    }
     if (ds.tree_ready) {
         // a solo window: the whole tree (a row costs a window about 1% of a plain step's time, less than a node far down
         // a likely path is worth), its nodes marked as a tree's by the chance 2: the window takes them all, and its verify

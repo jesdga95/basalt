@@ -4,7 +4,8 @@
 // terms) on the FP4 block-scaled tensor cores grouped by expert and read in place (prefill/moe_fp4.hpp) with the GELU
 // gate between the two products, the attention flash style over the caches (attn_prompt); the rest are the decode
 // forward's kernels over all the rows. A full layer whose keys are its values has its keys rotated once a chunk into an fp16
-// buffer the attention reads in place. A chunk leaves the caches as decode windows of the same tokens would: a window
+// buffer the attention reads in place (a dense model's E4M3 caches: a run of positions at a time, in the chunk's spent
+// buffers). A chunk leaves the caches as decode windows of the same tokens would: a window
 // layer's ring holds the window and a chunk, so the chunk's keys go straight to their cells. A picture's rows take the place
 // of the token embeddings and are read as one chunk whose window layers attend both ways among its rows.
 #pragma once
@@ -45,7 +46,7 @@ public:
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight.
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
-    /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
+    /// The stream a chunk read beside decode windows runs on (the lowest priority: decode windows take the card first).
     cudaStream_t beside_stream() const { return beside_; }
     /// One picture: its `rows` (at most kChunk) embedding rows (host [rows][n_embd]) at positions pos0.., as chunk() reads
     /// tokens but the rows as they are and the window layers' attention both ways among them.
@@ -84,6 +85,10 @@ private:
     float* h_ = nullptr;                                                      // the experts' H [C k][n_ff_exp]
     float* ex_ = nullptr;                                                     // the experts' outputs [C k][E]
     void *k16_ = nullptr, *v16_ = nullptr;   // a full layer's keys (and an E4M3 cache's values) as fp16, [context][n_kv][hd]
+    // with no such buffers (a dense model's E4M3 caches): the chunk's buffers a full layer's attention finds spent, which
+    // hold those keys and values a run of positions at a time (AttnPrompt::planes)
+    void* planes_ = nullptr;
+    size_t plane_bytes_ = 0;
     unsigned long long* tabs_ = nullptr;    // [layer][n_expert] each expert's blob for the products: its card slot or its staging
     // the staging of the experts off the card (begin .. end): two buffers of the most a layer has, a copy stream, and per
     // layer its RAM experts (staging index, host blob, bytes)
@@ -96,6 +101,7 @@ private:
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;                        // experts a buffer holds
     bool began_ = false;                     // begin ran (end gives the copies beside the homes back)
+    bool lent_ = false;                      // begin lent expert-tier segments for staging
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {};
     cudaEvent_t pace_[2] = {};           // a paced chunk's last two slices

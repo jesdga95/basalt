@@ -203,7 +203,9 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
                             return true; }};
             uint64_t read = 0;
             size_t bad = 0;
-            const Read end = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, read_bufs_);
+            // not read_bufs_: a load on another thread may be using them
+            std::vector<std::unique_ptr<ConversationStoreBuffer>> bufs;
+            const Read end = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, bufs);
             if (end == Read::kStopped) {
                 stopped = true;
                 return nullptr;
@@ -289,11 +291,12 @@ void ConversationStore::refresh_locked() {
 
 // ------------------------------------------------------------------------------------------------ matching
 
-void ConversationStore::each_live_ids(uint64_t adapter, const std::function<void(const std::vector<int32_t>&)>& f) const {
+void ConversationStore::each_live(uint64_t adapter, const std::function<void(const std::vector<int32_t>&,
+                                                                             const std::vector<ConversationImageKey>&)>& f) const {
     if (!open_) return;
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& e : entries_)
-        if (e->mine && e->adapter == adapter && e->imgs.empty() && !e->ids.empty()) f(e->ids);
+        if (e->mine && e->adapter == adapter && !e->ids.empty()) f(e->ids, e->imgs);
 }
 
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,

@@ -54,7 +54,9 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
     kernels::native_mmvq(w.type, w.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+class AttnBatch;
 class DsparkDrafter;
+class Prefill;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
@@ -141,6 +143,11 @@ public:
     /// The session whose short read's workspaces stay between its reads (the tier plans room for one such set): a session
     /// about to make prompt workspaces has the holder give its set back first.
     void*& short_prompt_holder() const { return short_holder_; }
+    /// Reusable short-prompt Prefill and AttnBatch workspaces shared across sessions (rebound per slot with zero GPU allocs).
+    std::shared_ptr<Prefill>& shared_prefill() const { return shared_prefill_; }
+    std::shared_ptr<AttnBatch>& shared_attn_batch(int card) const { return shared_attn_batch_[(size_t) card]; }
+    int& shared_attn_batch_cap(int card) const { return shared_attn_batch_cap_[(size_t) card]; }
+    void clear_shared_prefill() const;
     /// Card `card`'s KV pool: the compressed caches of every session whose layers stand on it, sized at the start from what
     /// the weights and the sessions leave (the expert tier gives its copies way to the caches as before).
     core::SharedKvPool& kv_pool(int card) const { return kv_pool_[(size_t) card]; }
@@ -253,6 +260,9 @@ private:
     mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
     mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;
     mutable void* short_holder_ = nullptr;
+    mutable std::shared_ptr<Prefill> shared_prefill_;
+    mutable std::array<std::shared_ptr<AttnBatch>, 2> shared_attn_batch_;
+    mutable std::array<int, 2> shared_attn_batch_cap_{0, 0};
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
     mutable model::BatchShared batch_;

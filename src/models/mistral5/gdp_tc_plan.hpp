@@ -52,6 +52,45 @@ inline uint64_t gdp_tc_loan_take(bool protect, uint64_t loan, uint64_t aligned_b
     return protect && aligned_bytes > 0 && loan >= aligned_bytes ? aligned_bytes : 0;
 }
 
+enum class GdpTcMode {
+    None,
+    Owned,
+    Loan,
+};
+
+struct GdpTcPlan {
+    GdpTcMode mode = GdpTcMode::None;
+    uint64_t bytes = 0;           // strip scratch byte size
+    uint64_t aligned_bytes = 0;   // 256-byte aligned size when carving from loan tail
+    uint64_t loan_used = 0;       // bytes carved from the aligned tail of loan_pool
+    uint64_t loan_offset = 0;     // offset from bufs_.base when mode == Loan
+    uint64_t untouched = 0;       // safe loan prefix strictly disjoint from the TC scratch
+};
+
+/// Plans strip scratch placement from spare VRAM above floor + margin, or from the 256-byte-aligned tail of
+/// `loan_pool` (the unused loan prefix remaining after `plan_scan_fork`). Leaves `untouched <= loan_pool`.
+inline GdpTcPlan plan_gdp_tc(bool protect, uint64_t scratch_bytes, uint64_t own_bytes, uint64_t loan_pool, uint64_t spare) {
+    GdpTcPlan out;
+    out.untouched = loan_pool;
+    if (scratch_bytes == 0 || scratch_bytes > std::numeric_limits<uint64_t>::max() - 255u) return out;
+    const uint64_t aligned = (std::max<uint64_t>(scratch_bytes, 16u) + 255u) & ~uint64_t(255u);
+    out.bytes = scratch_bytes;
+    out.aligned_bytes = aligned;
+    if (gdp_tc_can_own(spare, own_bytes)) {
+        out.mode = GdpTcMode::Owned;
+        return out;
+    }
+    const uint64_t pool_end = loan_pool & ~uint64_t(255u);
+    const uint64_t take = gdp_tc_loan_take(protect, pool_end, aligned);
+    if (take > 0) {
+        out.mode = GdpTcMode::Loan;
+        out.loan_used = take;
+        out.loan_offset = pool_end - take;
+        out.untouched = out.loan_offset;
+    }
+    return out;
+}
+
 /// Overflow-safe byte-range overlap check.
 inline bool gdp_tc_ranges_overlap(uintptr_t a, size_t an, uintptr_t b, size_t bn) {
     if (!a || !b || !an || !bn) return false;

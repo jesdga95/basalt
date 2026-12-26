@@ -115,6 +115,8 @@ public:
     /// A nested loan restores only the arena mapped when that specific operation began.
     bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
     bool began() const { return began_; }
+    /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection.
+    bool own_scan_bufs() const { return own_scan_bufs_ && inp_alias_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     Work& work() { return *w_; }
@@ -141,9 +143,12 @@ public:
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
-    /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
-    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the next layer using that bank.
-    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// Quantize the routed experts' latent rows `lat` [rows][n_latent] into route_act_ before the mixer reuses w.proj.
+    void quantize_latent(const float* lat, int rows, cudaStream_t st);
+    /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes (skipped when `lat_ready` is true) and run MoE
+    /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
+    /// is free for the next layer using that bank.
+    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
@@ -166,9 +171,11 @@ public:
     /// Scratch buffer for the chunk-16 tensor-core GDP prompt scan, or null when unavailable.
     void* gdp_tc_scratch() const { return gdp_tc_scr_; }
     size_t gdp_tc_bytes() const { return gdp_tc_bytes_; }
+    void note_gdp_tc(bool used) { ++(used ? gdp_tc_calls_ : gdp_tc_fallbacks_); }
 
 private:
-    bool alloc_gdp_tc_buf(bool protect, uint64_t loan, uint64_t margin, uint64_t& loan_tc, std::string& err);
+    bool alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
+    void log_gdp_tc_summary();
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
@@ -177,6 +184,7 @@ private:
     bool issue(int l, int rows, std::string& err);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
+    bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
 
@@ -247,6 +255,7 @@ private:
     bool aged_ = false;                 // windows_ran()
     int room_rows_ = kPassChunks * kMaxChunk;   // pass_rows()
     bool hold_ = false, first_pending_ = false;
+    bool inp_alias_ = false, own_scan_bufs_ = false;
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;
@@ -258,6 +267,7 @@ private:
     bool ping_direct_peers(std::string& err);
     void* gdp_tc_scr_ = nullptr;
     size_t gdp_tc_bytes_ = 0;
+    uint64_t gdp_tc_calls_ = 0, gdp_tc_fallbacks_ = 0;
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
 };
 
