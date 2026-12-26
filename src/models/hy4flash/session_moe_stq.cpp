@@ -55,6 +55,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         int e = 0;
         int64_t pos = 0;
         int64_t ne = 0;
+        int64_t off = 0;   // row offset within the expert for an MXFP8 batch piece (a hot expert split at kStqMxRows)
         uint64_t ebytes = 0;
         kernels::NativeExpertLayout Lb{};
         core::ExpertTier::Source src{};
@@ -176,6 +177,33 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             other.insert(other.end(), ram_list.begin(), ram_list.end());
         }
     }
+    // EXL3 experts on the card whose rates the MXFP8 prompt batch covers run the dequant-to-block_mxfp8 + grouped
+    // prefill::mxfp8::run path below; everything else (few rows, staged from RAM/peer, other rates) keeps the
+    // per-expert fused/dequant path.
+    std::vector<ActiveExp> mx;
+    {
+        std::vector<ActiveExp> rest;
+        const bool uniform_exl3 = el.gu_type >= kernels::cpu::kExl3TypeBase + 2 &&
+                                  el.gu_type <= kernels::cpu::kExl3TypeBase + 16 && el.d_type == el.gu_type &&
+                                  !kernels::cpu::stq_pair_supported(el.gu_type);
+        const bool mx_ok = uniform_exl3 && stq_mx_w_ && stq_mx_z_ && stq_mx_blobs_[0] && stq_mx_gact_ &&
+                           stq_mx_uact_ && stq_mx_hact_ && h_stq_mx_blobs_[0];
+        for (const ActiveExp& ae : other) {
+            if (mx_ok && ae.src.dev && ae.ne > kStqFusedRows) {
+                // a hot expert (a 32k chunk's) is split into contiguous pieces of <= kStqMxRows rows: the pieces
+                // stay on the MXFP8 path and keep their rows contiguous in the pair order (assign_rows below)
+                for (int64_t off = 0; off < ae.ne; off += (int64_t) kernels::kStqMxRows) {
+                    ActiveExp pc = ae;
+                    pc.off = off;
+                    pc.ne = std::min<int64_t>(ae.ne - off, (int64_t) kernels::kStqMxRows);
+                    mx.push_back(pc);
+                }
+            } else {
+                rest.push_back(ae);
+            }
+        }
+        other.swap(rest);
+    }
     const double t2 = now_ms();
     t_build_ms_ += t2 - t1;
 
@@ -257,7 +285,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     auto assign_rows = [&](std::vector<ActiveExp>& list) {
         for (ActiveExp& ae : list) {
             ae.pos = pos;
-            const int32_t i0 = by_off_[(size_t) ae.e], i1 = by_off_[(size_t) ae.e + 1];
+            const int32_t i0 = by_off_[(size_t) ae.e] + (int32_t) ae.off, i1 = i0 + (int32_t) ae.ne;
             for (int32_t idx = i0; idx < i1; ++idx) {
                 const int32_t p = by_pairs_[(size_t) idx];
                 map_h[(size_t) p] = (int32_t) (pos + (idx - i0));
@@ -268,6 +296,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     };
     assign_rows(res_pair1);
     assign_rows(res_small);
+    assign_rows(mx);
     assign_rows(other);
     assign_rows(file_exps);
     if (sp) assign_rows(peer_list);
@@ -462,6 +491,101 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                                       cudaMemcpyHostToDevice, st))) return false;
         if (!dispatch_v8_batch(res_small, b0, batch, nullptr, BT.tok)) return false;
         b0 = batch.end;
+    }
+
+    // Phase 1b: the EXL3 experts on the card (mx). Per batch of <= kStqMxBatch experts the mul1 trellises are decoded
+    // ONCE to block_mxfp8 weight blocks in the chunk's scratch; the activations are transformed H(suh * x) and
+    // quantized to MXFP8 planes; the gate, up and down products run on prefill::mxfp8::run (grouped over the batch's
+    // experts, block-scaled FP8 tensor cores, FP32 accumulation); the output transforms H(z) * svh, the clamped SwiGLU
+    // and the down input transform run in fp32 between the products. The scratch is reused batch to batch and layer to
+    // layer (dropped with the session's scratch after the chunk).
+    if (!mx.empty()) {
+        namespace mx8 = basalt::prefill::mxfp8;
+        const size_t eb = kernels::exl3_mxfp8_expert_bytes(L, F);
+        const size_t up_off = (size_t) F * (size_t) (L / 128) * 132;   // gate (F x L) block_mxfp8 bytes (down equal, L == F)
+        const int64_t vec_off = (int64_t) el.blob_bytes - (int64_t) kernels::cpu::exl3_vec_bytes(L, F);
+        const int k2 = el.gu_type - kernels::cpu::kExl3TypeBase;
+        const int blocks_max = (int) mx8::max_blocks(kernels::kStqMxRows, kernels::kStqMxBatch);
+        for (size_t b0 = 0; b0 < mx.size();) {
+            size_t b1 = b0;
+            int64_t rows = 0;
+            while (b1 < mx.size() && (b1 - b0) < (size_t) kernels::kStqMxBatch &&
+                   rows + mx[b1].ne <= (int64_t) kernels::kStqMxRows) {
+                rows += mx[b1].ne;
+                ++b1;
+            }
+            if (b1 == b0) {
+                err = "an STQ expert has more rows than the MXFP8 prompt batch holds";
+                return false;
+            }
+            const int nb = (int) (b1 - b0);
+            const int64_t batch_pos = mx[b0].pos;
+            // the batch's small tables live in a ring of kStqMxSlots device slots: the host rewrites a slot's pinned
+            // twin only after the slot's previous last kernel completed (an unrecorded event returns at once), so a
+            // queued copy and the kernels after it never read a table another batch has since overwritten
+            const int slot = stq_mx_slot_++ % kernels::kStqMxSlots;
+            cudaEventSynchronize(stq_mx_done_[slot]);
+            unsigned long long* const h_blobs = h_stq_mx_blobs_[slot];
+            int32_t* const h_bounds = h_stq_mx_bounds_[slot];
+            int32_t* const h_blkoff = h_stq_mx_blkoff_[slot];
+            const unsigned long long* const d_blobs = stq_mx_blobs_[slot];
+            const int32_t* const d_bounds = stq_mx_bounds_[slot];
+            const int32_t* const d_blkoff = stq_mx_blkoff_[slot];
+            int32_t bnd = 0, blk = 0;
+            h_bounds[0] = 0;
+            h_blkoff[0] = 0;
+            for (int j = 0; j < nb; ++j) {
+                const ActiveExp& ae = mx[b0 + (size_t) j];
+                h_blobs[j] = (unsigned long long) (uintptr_t) ae.src.dev;
+                bnd += (int32_t) ae.ne;
+                blk += (int32_t) ((ae.ne + 127) / 128);
+                h_bounds[j + 1] = bnd;
+                h_blkoff[j + 1] = blk;
+            }
+            if (blk > blocks_max) {
+                err = "the STQ prompt's MXFP8 block staging is too small";
+                return false;
+            }
+            cudaMemcpyAsync((void*) d_blobs, h_blobs, (size_t) nb * sizeof(unsigned long long), cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync((void*) d_bounds, h_bounds, (size_t) (nb + 1) * 4, cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync((void*) d_blkoff, h_blkoff, (size_t) (nb + 1) * 4, cudaMemcpyHostToDevice, st);
+            Stage& BT = stage_[launch_++ & 1];
+            cudaMemcpyAsync(BT.tok, tok_h + batch_pos, (size_t) rows * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+            kernels::exl3_expert_to_mxfp8((const void* const*) d_blobs, nb, L, k2, (uint8_t*) stq_mx_w_, eb, st);
+            kernels::exl3_act_gu_mxfp8(xlat_, BT.tok, (const void* const*) d_blobs, d_bounds, nb, L, vec_off,
+                                       (uint8_t*) stq_mx_gact_, (uint8_t*) stq_mx_uact_, rows, st);
+            mx8::Product p{};
+            p.base = (const uint8_t*) stq_mx_w_;
+            p.stride = eb;
+            p.w_rows = F;
+            p.w_cols = L;
+            p.n = nb;
+            p.act_rows = rows;
+            p.bounds = d_bounds;
+            p.blk_off = d_blkoff;
+            p.blocks = mx8::max_blocks(rows, nb);
+            p.ld_dst = 2 * F;
+            p.w_off = 0;                              // gate rows [0, F)
+            p.act = stq_mx_gact_;
+            p.dst = stq_mx_z_;
+            mx8::run(p, st);
+            p.w_off = up_off;                         // up rows
+            p.act = stq_mx_uact_;
+            p.dst = stq_mx_z_ + F;
+            mx8::run(p, st);
+            kernels::exl3_swiglu_out_mxfp8(stq_mx_z_, (const void* const*) d_blobs, d_bounds, nb, L, F,
+                                           vec_off, limit, (uint8_t*) stq_mx_hact_, rows, st);
+            p.w_off = 2 * up_off;                     // down
+            p.w_rows = L;
+            p.w_cols = F;
+            p.act = stq_mx_hact_;
+            p.dst = pair_rows_ + (size_t) batch_pos * (size_t) L;
+            p.ld_dst = L;
+            mx8::run(p, st);
+            kernels::exl3_down_out(p.dst, (const void* const*) d_blobs, d_bounds, nb, L, vec_off, rows, st);
+            cudaEventRecord(stq_mx_done_[slot], st);   // the slot's tables are free again once its last kernel ran
+            b0 = b1;
+        }
     }
 
     auto copy_blob = [&](const ActiveExp& ae, uint8_t* dst) -> bool {

@@ -45,6 +45,7 @@
 #include "basalt/program/expert_spill.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -670,6 +671,16 @@ private:
     cudaEvent_t stq_dq_done_[kStqDqSlots] = {}, stq_dq_free_[kStqDqSlots] = {};
     uint16_t* stq_x_f16_ = nullptr;   // the chunk's latent rows in FP16 (the prompt's buffers, adopt)
     uint8_t* stq_batch_blobs_[2] = {nullptr, nullptr};
+    // the EXL3 routed-expert MXFP8 prompt batch (the card's scratch's, adopt): weight blocks, guard rows, activation
+    // planes, and the small device tables with their pinned host twins
+    void *stq_mx_w_ = nullptr, *stq_mx_gact_ = nullptr, *stq_mx_uact_ = nullptr, *stq_mx_hact_ = nullptr;
+    float* stq_mx_z_ = nullptr;
+    const unsigned long long* stq_mx_blobs_[bk::kStqMxSlots] = {};
+    const int32_t *stq_mx_bounds_[bk::kStqMxSlots] = {}, *stq_mx_blkoff_[bk::kStqMxSlots] = {};
+    unsigned long long* h_stq_mx_blobs_[bk::kStqMxSlots] = {};
+    int32_t *h_stq_mx_bounds_[bk::kStqMxSlots] = {}, *h_stq_mx_blkoff_[bk::kStqMxSlots] = {};
+    cudaEvent_t stq_mx_done_[bk::kStqMxSlots] = {};
+    int stq_mx_slot_ = 0;
     int32_t* stq_tok_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the launches' token rows (adopt)
     uint32_t* stq_v8_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the v8 plans (adopt)
     int64_t stq_v8_max_rows_ = 0;   // the largest grouped batch whose scratch fits gu

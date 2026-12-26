@@ -1,6 +1,8 @@
 // src/models/hy4flash/session_bufs.cpp - Session scratch building and adoption, the row buffers and their use.
 #include "models/hy4flash/session_internal.hpp"
 
+#include "basalt/prefill/moe_mxfp8.hpp"
+
 namespace basalt::models::hy4flash {
 
 // The shared forward scratch, allocated once (alloc and pin put it in `sc`, which frees it with the last session).
@@ -153,6 +155,33 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
                 ok = cudaEventCreateWithFlags(&sc.stq_dq_done[i], cudaEventDisableTiming) == cudaSuccess &&
                      cudaEventCreateWithFlags(&sc.stq_dq_free[i], cudaEventDisableTiming) == cudaSuccess;
         }
+        // the EXL3 routed-expert MXFP8 prompt batch: dequantized block_mxfp8 weights (kStqMxBatch experts), the guard
+        // product rows [kStqMxRows][2F] fp32, the gate/up/down activation planes of those rows, and the small device
+        // tables (blob pointers, batch-local bounds, 128-row block offsets) with their pinned host twins
+        {
+            const size_t eb = bk::exl3_mxfp8_expert_bytes(L, F);
+            sc.stq_mx_w = alloc(eb ? (size_t) bk::kStqMxBatch * eb : 0, ok);
+            sc.stq_mx_z = (float*) alloc((size_t) bk::kStqMxRows * 2 * (size_t) F * 4, ok);
+            sc.stq_mx_gact = alloc(prefill::mxfp8::act_bytes(bk::kStqMxRows, L), ok);
+            sc.stq_mx_uact = alloc(prefill::mxfp8::act_bytes(bk::kStqMxRows, L), ok);
+            sc.stq_mx_hact = alloc(prefill::mxfp8::act_bytes(bk::kStqMxRows, F), ok);
+            const size_t slots = (size_t) bk::kStqMxSlots;
+            const size_t nblk = (size_t) prefill::mxfp8::max_blocks(bk::kStqMxRows, bk::kStqMxBatch) + 1;
+            sc.stq_mx_blobs = alloc(slots * (size_t) bk::kStqMxBatch * sizeof(unsigned long long), ok);
+            sc.stq_mx_bounds = alloc(slots * (size_t) (bk::kStqMxBatch + 1) * 4, ok);
+            sc.stq_mx_blkoff = alloc(slots * nblk * 4, ok);
+            if (ok && cudaMallocHost(&sc.h_stq_mx_blobs, slots * (size_t) bk::kStqMxBatch * sizeof(unsigned long long)) == cudaSuccess)
+                sc.pinned.push_back(sc.h_stq_mx_blobs);
+            else ok = false;
+            if (ok && cudaMallocHost(&sc.h_stq_mx_bounds, slots * (size_t) (bk::kStqMxBatch + 1) * 4) == cudaSuccess)
+                sc.pinned.push_back(sc.h_stq_mx_bounds);
+            else ok = false;
+            if (ok && cudaMallocHost(&sc.h_stq_mx_blkoff, slots * nblk * 4) == cudaSuccess) sc.pinned.push_back(sc.h_stq_mx_blkoff);
+            else ok = false;
+            for (size_t s = 0; ok && s < slots; ++s)
+                ok = cudaEventCreateWithFlags(&sc.stq_mx_done[s], cudaEventDisableTiming) == cudaSuccess;
+        }
+        }
     }
     alloc_to_ = &bufs_;
     pin_to_ = &pinned_;
@@ -194,6 +223,24 @@ void Session::adopt(Scratch& sc) {
     stq_fused_plan_ = sc.stq_fused_plan;
     h_stq_fused_plan_ = sc.h_stq_fused_plan;
     for (int i = 0; i < 2; ++i) stq_stage_[i].blobs = sc.stq_stage_dev[i];
+    stq_mx_w_ = sc.stq_mx_w;
+    stq_mx_z_ = (float*) sc.stq_mx_z;
+    stq_mx_gact_ = (uint8_t*) sc.stq_mx_gact;
+    stq_mx_uact_ = (uint8_t*) sc.stq_mx_uact;
+    stq_mx_hact_ = (uint8_t*) sc.stq_mx_hact;
+    {
+        const size_t slots = (size_t) kernels::kStqMxSlots;
+        const size_t nblk = (size_t) prefill::mxfp8::max_blocks(kernels::kStqMxRows, kernels::kStqMxBatch) + 1;
+        for (size_t s = 0; s < slots; ++s) {
+            stq_mx_blobs_[s] = (const unsigned long long*) sc.stq_mx_blobs + s * kernels::kStqMxBatch;
+            stq_mx_bounds_[s] = (const int32_t*) sc.stq_mx_bounds + s * (kernels::kStqMxBatch + 1);
+            stq_mx_blkoff_[s] = (const int32_t*) sc.stq_mx_blkoff + s * nblk;
+            h_stq_mx_blobs_[s] = (unsigned long long*) sc.h_stq_mx_blobs + s * kernels::kStqMxBatch;
+            h_stq_mx_bounds_[s] = (int32_t*) sc.h_stq_mx_bounds + s * (kernels::kStqMxBatch + 1);
+            h_stq_mx_blkoff_[s] = (int32_t*) sc.h_stq_mx_blkoff + s * nblk;
+            stq_mx_done_[s] = sc.stq_mx_done[s];
+        }
+    }
 }
 
 // The buffers for `R` rows; false (with nothing left allocated) when the card has no room. With `count` it allocates nothing and

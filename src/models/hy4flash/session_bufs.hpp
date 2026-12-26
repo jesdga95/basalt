@@ -168,6 +168,12 @@ struct Scratch {
     size_t exl3_bytes = 0;
     void* exl3_q8 = nullptr;   ///< dense EXL3 prompt path: the dequantized Q8 planes of one matrix
     size_t exl3_q8_bytes = 0;
+    // EXL3 routed-expert prompt path (MXFP8 weights and activation planes, one chunk batch at a time)
+    void *stq_mx_w = nullptr, *stq_mx_z = nullptr;
+    void *stq_mx_gact = nullptr, *stq_mx_uact = nullptr, *stq_mx_hact = nullptr;
+    void *stq_mx_blobs = nullptr, *stq_mx_bounds = nullptr, *stq_mx_blkoff = nullptr;   // kStqMxSlots slots each
+    void *h_stq_mx_blobs = nullptr, *h_stq_mx_bounds = nullptr, *h_stq_mx_blkoff = nullptr;   // pinned, kStqMxSlots each
+    cudaEvent_t stq_mx_done[kernels::kStqMxSlots] = {};   // per slot: recorded after the slot's last kernel
     struct Staged {
         uint8_t* blobs = nullptr;
         int32_t *tok = nullptr, *bounds = nullptr;
@@ -186,6 +192,8 @@ struct Scratch {
             if (stq_dq_done[i]) cudaEventDestroy(stq_dq_done[i]);
             if (stq_dq_free[i]) cudaEventDestroy(stq_dq_free[i]);
         }
+        for (int i = 0; i < kernels::kStqMxSlots; ++i)
+            if (stq_mx_done[i]) cudaEventDestroy(stq_mx_done[i]);
         if (stq_dq_stream) cudaStreamDestroy(stq_dq_stream);
         dec.release();
         wide.release();
