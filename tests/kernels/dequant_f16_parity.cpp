@@ -35,6 +35,9 @@ void cpu_bf16(const uint8_t* b, float* o) {
         std::memcpy(o + i, &bits, 4);
     }
 }
+void cpu_f16(const uint8_t* b, float* o) {   // the block is 32 raw IEEE-754 half values
+    for (int j = 0; j < 32; ++j) o[j] = basalt::fp16_to_fp32(basalt::read_u16(b + 2 * j));
+}
 
 }  // namespace
 
@@ -43,7 +46,7 @@ int main(int argc, char** argv) {
     const int iters = argc > 3 ? std::atoi(argv[3]) : 50;
     const Ty tys[] = {{23, 256, 136, "IQ4_XS", cpu_iq4_xs}, {8, 32, 34, "Q8_0", cpu_q8_0},
                       {13, 256, 176, "Q5_K", cpu_q5_k}, {14, 256, 210, "Q6_K", cpu_q6_k},
-                      {30, 32, 64, "BF16", cpu_bf16}};
+                      {30, 32, 64, "BF16", cpu_bf16}, {1, 32, 64, "F16", cpu_f16}};
     int fails = 0;
     std::mt19937 rng(7);
     for (const Ty& t : tys) {
@@ -58,6 +61,12 @@ int main(int argc, char** argv) {
                 std::memcpy(&u, &v, 4);
                 const uint16_t bf = (uint16_t) (u >> 16);
                 std::memcpy(blk.data() + (size_t) i * 2, &bf, 2);
+            }
+        } else if (t.type == 1) {
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            for (int64_t i = 0; i < n; ++i) {
+                const __half h = __float2half_rn(nd(rng));
+                std::memcpy(blk.data() + (size_t) i * 2, &h, 2);
             }
         } else {
             for (int64_t b = 0; b < rows * cols / t.be; ++b) {
