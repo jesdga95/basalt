@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
@@ -322,6 +323,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
               std::to_string(ss.qsa_ord0) + " +" + std::to_string(ss.qsa_alloc) + ", state cells " +
               std::to_string(st.max_cells) + "): " + e.what();
         return false;
+    }
+    if (st.idx_q8 != nullptr && st.idx_q8_synced != nullptr) {
+        const int64_t b1 = (p0 + T) / s.idx_block;
+        const int64_t b0 = std::min(p0 / s.idx_block, st.idx_q8_synced_h);
+        if (b1 > b0 || b1 != st.idx_q8_synced_h || st.idx_q8_dev_dirty) {
+            basalt::kernels::qsa_idx_q8_quantize_range(st.idx_pooled, st.idx_pooled_stride, st.idx_q8,
+                                                       st.idx_q8_stride, b0, b1, st.idx_q8_synced, (int32_t) b1, m.cs);
+            st.idx_q8_synced_h = b1;
+            st.idx_q8_dev_dirty = false;
+        }
     }
     // A call whose last query has two_pass::kMinBlocks blocks or more takes the two-pass scores (qsa_two_pass.hpp):
     // qsa_block_topk returns the cells it returns from the 3xTF32 row.  Its scratch is m.attn, which the attention below

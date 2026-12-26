@@ -4,6 +4,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "conversation_checked.hpp"
 #include <cuda_runtime.h>
@@ -350,7 +351,13 @@ ConversationBytes conversation_bytes_over_ring(ConversationBytes base, const voi
 
 namespace {
 // After the authoritative pools are written: the resident copies refill from them before any attention reads.
-bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error,
+                     bool keep_q8_synced = false) {
+    if (!keep_q8_synced && st.idx_q8 != nullptr) {
+        st.idx_q8_synced_h = 0;
+        st.idx_q8_dev_dirty = false;
+        if (st.idx_q8_synced != nullptr) cudaMemsetAsync(st.idx_q8_synced, 0, 4, nullptr);
+    }
     // VRAM slots still contain the outgoing conversation. Resolve must refill
     // them from the restored authoritative pools before any attention reads.
     if (st.kv_mode == 1) basalt::kernels::kv_stream_reset(st.map, nullptr);
@@ -489,7 +496,50 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
             if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
         }
     }
-    return settle_resident(to, g, upto, error);
+    bool keep_q8_synced = false;
+    if (index && to.idx_q8 != nullptr && from.idx_q8 != nullptr && from.idx_q8_synced_h > 0) {
+        uint64_t shared = 0, ptr_off = 0;
+        if (from.idx_q8_arena != nullptr && to.idx_q8_arena != nullptr)
+            shared = from.idx_q8_arena->shared_prefix_for_ptr(*to.idx_q8_arena, from.idx_q8, to.idx_q8, ptr_off);
+        if (shared > 0) {
+            const size_t page = (size_t) basalt::kernels::kQsaDecQ8RowBytes;
+            const size_t from_stride = (size_t) from.idx_q8_stride, to_stride = (size_t) to.idx_q8_stride;
+            const size_t n_blks = (size_t) std::min<int64_t>(from.idx_q8_synced_h,
+                                                             upto / basalt::kernels::qsa_real_shapes().idx_block);
+            size_t start_blk = 0;
+            if (from_stride == to_stride) {
+                while (start_blk < n_blks && ptr_off + (uint64_t) start_blk * from_stride + page <= shared) ++start_blk;
+                if (start_blk < n_blks && ptr_off + (uint64_t) start_blk * from_stride < shared) {
+                    const uint64_t p_off = ptr_off + (uint64_t) start_blk * from_stride;
+                    const size_t skip = (size_t) (shared - p_off);
+                    const size_t rem = page - skip;
+                    if (!transfer(to.idx_q8 + start_blk * to_stride + skip,
+                                  from.idx_q8 + start_blk * from_stride + skip, rem, error))
+                        return false;
+                    ++start_blk;
+                }
+            }
+            if (start_blk < n_blks) {
+                const size_t rem_blks = n_blks - start_blk;
+                uint8_t* const d_at = to.idx_q8 + start_blk * to_stride;
+                const uint8_t* const s_at = from.idx_q8 + start_blk * from_stride;
+                if (from_stride == page && to_stride == page) {
+                    if (!transfer(d_at, s_at, rem_blks * page, error)) return false;
+                } else {
+                    const cudaError_t e = cudaMemcpy2D(d_at, to_stride, s_at, from_stride, page, rem_blks, cudaMemcpyDefault);
+                    if (e != cudaSuccess) {
+                        error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+                        return false;
+                    }
+                }
+            }
+            to.idx_q8_synced_h = (int64_t) n_blks;
+            to.idx_q8_dev_dirty = false;
+            basalt::kernels::qsa_idx_q8_set_synced(to.idx_q8_synced, (int32_t) n_blks, nullptr);
+            keep_q8_synced = true;
+        }
+    }
+    return settle_resident(to, g, upto, error, keep_q8_synced);
 }
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,

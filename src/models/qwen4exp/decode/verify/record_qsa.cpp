@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -95,6 +96,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // attention chunks
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && !touched(l, Proj::Q) && N == 2560 &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD), n);
+    const bool use_q8 = v_.q8_scratch_ != nullptr && s.idx_dim == 128 && (v_.batch_rec_ || st.idx_q8 != nullptr);
     // The selection on a branch of its own: both indexer projections in one launch (they read the hc read's output),
     // both posts' indexer halves in one, then the scores and the top-k, each launch after its predecessor. A batch
     // window: the indexer query and its post on V's branch before V (which only the attention waits for), the indexer
@@ -131,16 +133,28 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                 kv_post(ia, v_.qs_[2]);
             }
             cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            if (use_q8) {
+                PdlScope ps(pdl, true);
+                qsa_select_dec_q8_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.scores_,
+                                      v_.q8_scratch_, v_.sel_, v_.qs_[2]);
+            } else {
+                qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
+                qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            }
         } else {
             PdlScope pz(pdl, true);   // the projections plain after the branch's wait, the rest programmatic
             bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
                                      (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2]);
             qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
-            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
-                             s, v_.scores_, v_.qs_[2], -1, true);
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            if (use_q8)
+                qsa_select_dec_q8_solo(st.idx_pooled, st.idx_pooled_stride, st.idx_q8, st.idx_q8_stride,
+                                       st.idx_q8_synced, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
+                                       v_.cap_, s, v_.scores_, v_.q8_scratch_, v_.sel_, v_.qs_[2]);
+            else {
+                qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
+                                 s, v_.scores_, v_.qs_[2], -1, true);
+                qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            }
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         {
@@ -296,8 +310,14 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     bool attn_q8 = false;   // the merge wrote the q8_1 rows
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
         if (!qsaf_wide) {   // else on the selection's branch
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+            if (use_q8) {
+                PdlScope ps(pdl, true);
+                qsa_select_dec_q8_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.scores_,
+                                      v_.q8_scratch_, v_.sel_, cs);
+            } else {
+                qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
+                qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+            }
         }
         stamp(l, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
@@ -319,14 +339,21 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
     } else {
     if (!qsaf_wide) {   // else on the selection's branch
-        {
+        if (use_q8) {
             PdlScope pb(pdl);   // after the query post kernel
-            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n,
-                             v_.max_blocks_, s, v_.scores_, cs, -1, true);
+            qsa_select_dec_q8_solo(st.idx_pooled, st.idx_pooled_stride, st.idx_q8, st.idx_q8_stride,
+                                   st.idx_q8_synced, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
+                                   v_.cap_, s, v_.scores_, v_.q8_scratch_, v_.sel_, cs);
+        } else {
+            {
+                PdlScope pb(pdl);   // after the query post kernel
+                qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n,
+                                 v_.max_blocks_, s, v_.scores_, cs, -1, true);
+            }
+            PdlScope pt(pdl);   // after the scores kernel
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
+                           v_.sel_, cs);
         }
-        PdlScope pt(pdl);   // after the scores kernel
-        qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
-                       v_.sel_, cs);
     }
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)

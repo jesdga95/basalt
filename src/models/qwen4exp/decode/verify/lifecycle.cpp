@@ -25,6 +25,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -263,6 +264,8 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     // buffer holds both. The screened Q6_K head may leave a row's logits unwritten, so there the scores keep their own.
     const bool scores_in_logits = tp_rank_ != 1 && !(head_on_ && head_form_.vproxy_bytes > 0);
     if (!scores_in_logits) scores_ = b.take<float>(T * (uint64_t) max_blocks_);
+    const uint64_t q8_sb = basalt::kernels::qsa_dec_q8_scratch_bytes((int64_t) T, max_blocks_, s);
+    q8_scratch_ = q8_sb > 0 ? b.take<uint8_t>(q8_sb) : nullptr;
     sel_ = b.take<int32_t>(T * (uint64_t) cap_);
     attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
     attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);

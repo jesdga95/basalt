@@ -196,12 +196,15 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
                 return false;
             }
         }
+        for (int sg = 0; sg < S; ++sg) session_idx_q8_sync(*slots_[(size_t) rows[sg]], g, pos[sg], cs_);
         set_head_keep(batch_head_keep(R));
         if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
         const Clock::time_point run0 = Clock::now();
         {
             const OnDevice on1(tp_peer_->device_);
             tp_peer_->order_after_commit();
+            for (int sg = 0; sg < S; ++sg)
+                session_idx_q8_sync(*tp_peer_->slots_[(size_t) rows[sg]], g, pos[sg], tp_peer_->cs_);
             if (tp_peer_->h_plan_err_ != nullptr) *(volatile uint32_t*) tp_peer_->h_plan_err_ = 0;
             const cudaError_t le1 = cudaGraphLaunch(tp_peer_->exec_bm_[tp_peer_->bkey(tp_peer_->last_cap_)], tp_peer_->cs_);
             if (le1 != cudaSuccess) {
@@ -277,6 +280,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             return false;
         }
     }
+    for (int sg = 0; sg < S; ++sg) session_idx_q8_sync(*slots_[(size_t) rows[sg]], g, pos[sg], cs_);
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const Clock::time_point run0 = Clock::now();

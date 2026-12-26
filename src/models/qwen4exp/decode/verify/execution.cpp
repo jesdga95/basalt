@@ -318,6 +318,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         cudaStreamWaitEvent(cs_, wait_ev_, 0);
         wait_ev_ = nullptr;
     }
+    if (session_idx_q8_needs_sync(ss, g, pos0)) {
+        if (commit_pending_) cudaStreamWaitEvent(cs_, commit_done_, 0);
+        session_idx_q8_sync(ss, g, pos0, cs_);
+    }
     *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
     head_from_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
