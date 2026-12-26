@@ -119,6 +119,8 @@ struct Prefill::Run::Chunk::Experts {
     const bool mx8_l = mmq_plan().mx8_any && mmq_plan().mx8[(size_t) l];
     const bool mx8_flat_l = mx8_l && stream_all && !ppc && fused::built();
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
+    const float* peer_acc = nullptr;      // non-null when PeerShare::Reduce wrote [T, N] sum into Dm
+    int32_t peer_lo = 0, peer_hi = 0;     // [peer_lo, peer_hi): slot range covered by peer_acc
     // CPU results form the last rows_cpu rows of Dm.
     std::vector<char> on_cpu;
     std::future<bool> cpu_fut;
@@ -212,6 +214,9 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::fused_nat)& fused_nat = experts.fused_nat;
     decltype(Experts::fused_l)& fused_l = experts.fused_l;
     decltype(Experts::peer_now)& peer_now = experts.peer_now;
+    decltype(Experts::peer_acc)& peer_acc = experts.peer_acc;
+    decltype(Experts::peer_lo)& peer_lo = experts.peer_lo;
+    decltype(Experts::peer_hi)& peer_hi = experts.peer_hi;
     decltype(Experts::on_cpu)& on_cpu = experts.on_cpu;
     decltype(Experts::cpu_fut)& cpu_fut = experts.cpu_fut;
     decltype(Experts::rows_cpu)& rows_cpu = experts.rows_cpu;
@@ -227,6 +232,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
     std::vector<char> on_peer;
     int64_t rows_local = T * K, rows_peer = 0;
+    bool peer_reduce = false;
     std::vector<int32_t> order, order_peer;
     // a gate/up slot (gate rows, then up rows) and the gate's bytes in it; mmq_gub - mmq_gb or less are the up's
     const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, FF, N) : 0;

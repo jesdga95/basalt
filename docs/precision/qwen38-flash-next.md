@@ -298,7 +298,15 @@ Greedy output with the tiers pinned matches the exact head token for token.
 ## Several cards
 
 `gpu-mode peer` on two cards against one card (BF16 KLD through the decode path, 100 chunks, `--kv int8`, window 3): 0.06174 against
-0.06221 (paired difference -0.0005 [-0.0013, +0.0004]), top-1 91.84% against 91.80%. A peer's prompt stages run each card's own
+0.06221 (paired difference -0.0005 [-0.0013, +0.0004]), top-1 91.84% against 91.80%. On routed-only prompt chunks under `6,144`
+tokens, the peer prompt share may accumulate peer experts' weighted outputs in FP32 on the peer card before returning
+(`PeerShare::Reduce`), which deterministically sums peer experts before main/CPU experts and can shift experts between main FP4
+and peer int8 MMQ activations at `>= 1,024` tokens. Flash-Next has no public `basalt-quality-v2` BF16 reference, so the paired
+quality-suite measurement is on Qwen4-35B-A3B in [Prompt rows on a peer](qwen4-35b-a3b.md#prompt-rows-on-a-peer); on Flash-Next
+itself, matched-placement teacher-forced scoring against raw return (`8,617` peer experts; `2` rows at `L = 512` and `31` rows each
+at `L = 1,024`, `2,048`, `4,096`, and `6,000`; `126` rows in all) agreed on `125/126` top-1 picks (at `L = 6,000`, where the expert
+split is nearly unchanged, `mean |dNLL| 0.00027`, `max 0.00722`, `mean KLD 0.000054`, `31/31` top-1; at `L = 1,024..4,096`,
+`mean KLD 0.0044–0.0110` where experts also move between main W4A4 and peer W4A8). A peer's prompt stages run each card's own
 cuBLAS algorithms; `--diag-main-card-bits` gives them the main card's and the stages are then bitwise
 ([diagnostics](../configuration/diagnostics.md)). `gpu-mode split` against `--diag-gpu-same` is bitwise under the same flag, tokens and logits.
 
