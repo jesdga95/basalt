@@ -120,6 +120,8 @@ Qwen4's outgoing conversation capture can retain host K/V buffers physically res
 Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.
 The retained buffers count against the conversation RAM budget, and capture admission includes their allocation peak.
 Retained captures reserve at most 256 KiB of spare payload per buffer when extending a loaded tail.
+When a required RAM-only park would already release retained K/V, its optional stride checkpoints may
+use the room left after that release. The checkpoints cannot cause a release or displace another park.
 Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded
 image becomes reusable with the restored token extent as its initial unchanged prefix.
 
