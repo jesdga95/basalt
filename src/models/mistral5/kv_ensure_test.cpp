@@ -27,6 +27,20 @@ int main() {
     constexpr uint64_t kFloor = 1024ull << 20;
     constexpr uint64_t kPrompt = 4937ull << 20;
 
+    // A new slot charges graphs once. Reusing idle backing (even with zero live tokens) does not.
+    CHECK(kv_page_growth(96, 64, false) == 32);
+    CHECK(kv_page_growth(32, 64, true) == 32);
+    CHECK(kv_fresh_bytes(32, 12) == 20);
+    CHECK(kv_fresh_bytes(32, 48) == 0);
+
+    // Of 40 idle page bytes, only 10 above the floor can fund experts. The other 30 can back KV.
+    const auto mixed = kv_device_room(50, 100, 40, 0, 170, 160);
+    CHECK(mixed.grow == 20 && mixed.avail == 110);
+    const auto held = kv_device_room(10, 100, 40, 20, 160, 160);
+    CHECK(held.grow == 0 && held.avail == 100);
+    const auto elastic = kv_device_room(50, 100, 40, 0, 0, 0);
+    CHECK(elastic.grow == 50 && elastic.avail == 140);
+
     // A small KV extension must not evict and refill a whole decode allocation
     // when the next prompt can recover all the room it needs from the copies.
     {

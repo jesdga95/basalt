@@ -12,13 +12,14 @@ inline bool idle_kv_keep_on_trim(int64_t positions, int slots, bool usable, bool
     return positions == 0 && slots > 1 && usable && !vram_loan;
 }
 
-// Reclaim check for VRAM headroom: optionally counts free pages already held by a KV reservoir.
+// A wholly held map needs no driver allocation. Otherwise keep_free must remain in raw VRAM.
 inline bool idle_kv_vram_satisfied(uint64_t need_vram, uint64_t keep_free, uint64_t free_bytes,
                                    uint64_t reservoir_free, bool count_reservoir) {
-    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
-    const uint64_t extra = count_reservoir ? reservoir_free : 0;
-    const uint64_t avail = free_bytes > kMax - extra ? kMax : free_bytes + extra;
-    return keep_free <= avail && need_vram <= avail - keep_free;
+    if (count_reservoir) {
+        if (need_vram <= reservoir_free) return true;
+        need_vram -= reservoir_free;
+    }
+    return keep_free <= free_bytes && need_vram <= free_bytes - keep_free;
 }
 
 // Stop freeing idle slots into a full KV reservoir floor when the caller needs raw VRAM outside it.
