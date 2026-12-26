@@ -75,7 +75,8 @@ check that both pages still render.
   and expands the pad to the encoder's token count, so `prompt_tokens` includes the image and the
   session's prefix continues exactly. Data URIs only on this route, one image per chunk, `--vision`
   required; a text chunk with an image, a non-data URI, or a wrapper that does not match the one image
-  is refused as other bad chunks are (400 before the answer starts, an error event after). Text and
+  (including zero or multiple pads in its post-start run) is refused as other bad chunks are
+  (400 before the answer starts, an error event after). Text and
   images together remain the chat route's shape.
 
   ```bash
