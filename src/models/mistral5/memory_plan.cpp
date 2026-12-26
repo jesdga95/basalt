@@ -7,7 +7,6 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
-#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -127,7 +126,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     } else if (req.vision) {
         p.why = "mistral5: --gpu-mode tensor does not support --vision";
     } else if (req.kv_floor != 0) {
-        p.why = "mistral5: --kv-pool N|full is not supported with mistral5";
+        p.why = "mistral5: --kv-pool N|full is not supported with --gpu-mode tensor";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if ((g.gdp.heads % 2) != 0 || (g.n_head % 2) != 0 || (g.n_ff % 256) != 0 || (V % 256) != 0 ||
@@ -422,19 +421,20 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights = w_bytes + adapters.dense;
 
     const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
-    c.weights += vhead_bytes(g, experts, sz, req.expert_cache, free_b, c.reserve);
-    const uint64_t available = c.free > c.weights ? c.free - c.weights : 0;
-    if (!p.why.empty()) {
-    } else if (req.kv_floor != 0) {
-        p.why = "mistral5: --kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor";
-    } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
+    if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
+        return;
+    }
+    const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b, reserve.mib);
+    c.weights += sz.vhead;
+    if (!p.why.empty()) {
+    } else if (!sz.why.empty()) {
+        p.why = "mistral5: " + sz.why;
     } else if (c.weights > c.free) {
         p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
-    } else if (sz.need + c.reserve > available) {
-        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(available >> 20) +
+    } else if (sz.need + c.reserve > free_b) {
+        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(free_b >> 20) +
                 " MiB available; lower --max-context or use --kv int8";
     }
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
@@ -445,6 +445,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const core::ExpertTier::Reserve r = tier_reserve(sz);
 
     model::TierAsk t;
+    if (p.why.empty() && req.kv_floor) {
+        std::vector<model::KvFloorLaid> laid;
+        p.why = model::plan_kv_floor(req.kv_floor, {{sz.floor, free_b, sz.page_budget()}}, laid);
+        if (p.why.empty()) model::lay_kv_floor(c, laid.front(), &t);
+    }
     for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);
     t.n_expert = g.n_expert;
     t.top_k = g.n_used;
@@ -467,6 +472,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     } else {
         t.host_available = ask.host_available;
     }
+    // The loader counts the host KV against planned RAM before it places any experts.
+    t.host_available -= std::min(t.host_available, sz.kv_host_bytes);
+    t.host_physical -= std::min(t.host_physical, sz.kv_host_bytes);
+    if (t.cgroup_available != UINT64_MAX) t.cgroup_available -= std::min(t.cgroup_available, sz.kv_host_bytes);
     const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.pinned;

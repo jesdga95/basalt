@@ -17,6 +17,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -26,6 +27,11 @@ namespace basalt::models::mistral5 {
 
 namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
+
+uint64_t page_growth(const core::PooledKv& pk, int64_t positions) {
+    if (positions <= pk.backed()) return 0;
+    return kv_page_growth(pk.growth(positions), pk.unmapped(), pk.backed() > 0);
+}
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
@@ -43,6 +49,19 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             if (armed && s.backed_ == 0 && s.pk_.backed() > 0) s.pk_.trim(0, s.m_.kv_pool());
         }
     } idle_guard{*this, m_.claim_idle_kv(this)};
+    // The host ranges grow independently of the device pool. Check the current RAM and cgroup headroom
+    // only on page boundaries; lending expert copies cannot pay for pinned host pages.
+    if (const uint64_t gran = m_.host_granularity(); gran && positions > pk_.backed()) {
+        uint64_t growth = 0;
+        for (const uint64_t stride : kv_layer_cs_)
+            growth += core::kv_pages(stride * (uint64_t) positions, gran) - core::kv_pages(stride * (uint64_t) pk_.backed(), gran);
+        bool known = false;
+        if (growth && growth > platform::ram_budget(&known) && known) {
+            refused = true;
+            err = "--kv-resident host: not enough pinned RAM to back " + std::to_string(positions) + " positions";
+            return false;
+        }
+    }
     core::SharedKvPool& pool = m_.kv_pool();
     const auto pool_short_for = [&] {
         const std::lock_guard<std::mutex> lk(pool.mu);
@@ -83,7 +102,8 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             return false;
         }
         // Reclaim empty idle-kept slot state first, then return optional decode copies before disturbing the tier.
-        if (m_.reclaim_idle_kv(this, 0, pk_.growth(positions), keep_free, true)) continue;
+        const uint64_t pages = page_growth(pk_, positions);
+        if (m_.reclaim_idle_kv(this, 0, pages, keep_free, true)) continue;
         if (m_.experts()->copy_bytes()) {
             if (!m_.experts()->release_copies(stream_, err)) return false;
             continue;
@@ -98,7 +118,8 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             refused = true;
             size_t fr = 0, tot = 0;
             if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
-            err = "the caches cannot grow to " + std::to_string(positions) + " positions (" + std::to_string(pk_.growth(positions) >> 20) +
+            err = "the caches cannot grow to " + std::to_string(positions) + " positions (" +
+                  std::to_string(kv_fresh_bytes(pages, pool.reservoir.free_bytes()) >> 20) +
                   " MiB, " + std::to_string(fr >> 20) + " MiB free): " + e +
                   "; a smaller --max-context leaves more for the expert tier";
             return false;
@@ -108,7 +129,8 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             tier->shrink();
             st.shrunk = true;
             st.attempt = 1;
-        } else if (step == KvEnsureStep::PartialLend && tier->lend(pk_.growth(positions) + (st.keep_prompt ? prompt_room : 0))) {
+        } else if (step == KvEnsureStep::PartialLend &&
+                   tier->lend(kv_fresh_bytes(pages, pool.reservoir.free_bytes()) + (st.keep_prompt ? prompt_room : 0))) {
             st.lent = true;
             st.attempt = 2;
         } else {
@@ -177,8 +199,12 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
         cudaGetLastError();
         return 0;
     }
-    const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
-    const uint64_t avail = decode_copies_available_vram(free_b, m_.experts()->copy_bytes(), m_.idle_kept_bytes(this));
+    const uint64_t available = decode_copies_available_vram(free_b, m_.experts()->copy_bytes(), 0);
+    const auto& reservoir = m_.kv_pool().reservoir;
+    const uint64_t idle = m_.idle_kept_bytes(this, nullptr, true);
+    const uint64_t floor = reservoir.floor_bytes();
+    const auto [grow, avail] = kv_device_room(page_growth(pk_, positions), available, idle,
+                                              floor ? reservoir.free_bytes() : 0, floor ? reservoir.owned_bytes() : 0, floor);
     const uint64_t after = avail > grow ? avail - grow : 0;
     if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;
     if (!t->frozen() && grow > 0 && avail < t->free_floor() + grow) return t->free_floor() + grow - avail;
@@ -187,11 +213,11 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
 
 uint64_t Session::release_idle_kv_locked() {
     if (!idle_kept_) return 0;
-    const uint64_t had = pk_.backing();
+    const uint64_t had = pk_.pool_held();
     pk_.trim(0, m_.kv_pool());
     idle_kept_ = false;
     backed_ = 0;
-    const uint64_t freed = had > pk_.backing() ? had - pk_.backing() : 0;
+    const uint64_t freed = had > pk_.pool_held() ? had - pk_.pool_held() : 0;
     if (freed > 0 && m_.experts()) m_.experts()->rearm_copies();
     return freed;
 }
@@ -303,12 +329,13 @@ void Session::kv_room_take() {
     }
     core::ExpertTier* const t = m_.tier();
     if (!t || !m_.experts()) return;
-    if (t->closed_wanted(0) == 0) {
+    const uint64_t wanted = t->closed_wanted(0);
+    if (!wanted) {
         m_.experts()->rearm_copies();
         return;
     }
-    m_.reclaim_idle_kv(nullptr, UINT64_MAX, 0, 0, false);
     const core::OnDevice on(m_.device());
+    m_.reclaim_idle_kv(nullptr, 0, wanted, 0, false);
     cudaDeviceSynchronize();
     std::string e;
     if (!prompt_->restore_tier(stream_, e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
@@ -326,8 +353,8 @@ std::string Session::kv_pool_line() const {
         return line;
     }
     const core::KvPool& p = m_.kv_pool().pool;
-    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
-                  (double) p.budget() / 1048576.0, (double) pk_.backing() / 1048576.0);
+    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB on device",
+                  (double) p.free() / 1048576.0, (double) p.budget() / 1048576.0, (double) pk_.device_backing() / 1048576.0);
     return line;
 }
 
@@ -353,12 +380,11 @@ int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
     return kv_pair_fits_after(first, r1_.pk.fits_after(positions, m_.kv_pool(1), other->r1_.pk));
 }
 
-// The cells and the state are all on the main card (a peer card holds experts only; a tensor pair holds the same cells on
-// each card), so the INFO cards= line and basalt_gpu_memory_part_bytes{part="kv"} carry what the slot maps: an idle slot's
-// cached conversation too, which basalt_kv_cache_used_tokens leaves out.
+// Count mapped device pages (including idle slots), not host-VMM rows or the pool's allowance for graphs.
+// A peer card holds experts only; a tensor pair holds the same cells on each card.
 std::vector<Session::CardKv> Session::kv_by_card() const {
     if (m_.tp2()) return {{m_.device(0), pk_.backing()}, {m_.device(1), r1_.pk.backing()}};
-    return {{m_.device(), pk_.backing()}};
+    return {{m_.device(), pk_.device_backing()}};
 }
 
 std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {

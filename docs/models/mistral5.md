@@ -142,10 +142,14 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card,
-  beside a peer, or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
+  beside a peer, or in tensor mode, automatic expert copies without a KV floor can use the space beyond 32768 positions until
   the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
   Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
+- **KV pool:** on one card or in peer mode the slots share a pool large enough for each to reach `--max-context`.
+  With `--kv-pool on` the engine checks room for one conversation at startup. More pages map as conversations grow,
+  subject to available memory. An explicit floor holds device pages before expert placement and requires driver virtual
+  memory management. If it cannot fit, the start reports the limit. Host KV rows still map from RAM on demand.
 - **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
   RAM mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
   `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
@@ -238,7 +242,7 @@ draft head is split the same way, its spare context rows on the second card. Eac
 the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
-no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
+no `--vision` and no `--kv-pool N|full`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
 `mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
@@ -266,6 +270,8 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
   grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv-pool on|N|full`: elastic by default (`on`). `N` reserves whole conversations and any remainder in one more slot,
+  up to `full` (`--max-running` times `--max-context`). The pool can grow above `N`. Each active slot also needs its state.
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 

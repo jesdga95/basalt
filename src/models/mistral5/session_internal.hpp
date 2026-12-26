@@ -243,7 +243,10 @@ public:
     void kv_trim(int64_t positions) override;
     bool idle_kept() const { return idle_kept_; }
     void clear_idle_kept() { idle_kept_ = false; }
-    uint64_t idle_kept_pool_bytes() const { return idle_kept_ ? pk_.pool_held() : 0; }
+    uint64_t idle_kept_pool_bytes(bool pages_only) const {
+        if (!idle_kept_) return 0;
+        return pk_.pool_held() - (pages_only ? pk_.unmapped() : 0);
+    }
     uint64_t release_idle_kv_locked();
     void kv_room_take() override;
     std::string kv_pool_line() const override;

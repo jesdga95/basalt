@@ -228,7 +228,7 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
 }
 
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows) {
-    return fixed_bytes(g, mtp, rows) + (64ull << 20);   // and its windows' graphs
+    return fixed_bytes(g, mtp, rows) + kSlotGraphs;
 }
 
 // The batched drafter's rows (BatchScratch::dr), `rows` at most.
@@ -463,6 +463,11 @@ bool Session::init(std::string& err) {
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);
     if (!fixed) return false;
+    if ((m_.kv_host_vmm() || m_.flags().kv_floor) && pk_.device_backing()) {
+        err = "the KV ranges need virtual memory management; the driver could not reserve their addresses";
+        return false;
+    }
+    pk_.set_unmapped(kSlotGraphs);
     Bump b{fixed, 0};
     Own o;
     lay_own(o, g_, w_.R, b);
