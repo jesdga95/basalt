@@ -157,30 +157,46 @@ prose `5.813 → 4.362`.
 
 ### Chunk-16 tensor-core GDP prompt scan
 
-On SM 9.0+ cards, `PromptPath` runs the chunk-16 BF16 tensor-core WY scan (`gdp_scan_tc_prompt`) in place of `gdp_gram`
-plus the FP32 `gdp_scan_prompt` kernel when opt-in shared memory and strip scratch are available. Because the WY scan
-accumulates in BF16 on the tensor cores rather than FP32, outputs are not bitwise identical to the FP32 scan. Scored on
-the 7-conversation long-prompt suite (conversations `410..416`, `max-context 36000`, `12,530` assistant rows against
+Built for `sm_120a`/`sm_121a` (`BASALT_CUDA_ARCH_A`) and runtime-gated on `major >= 9` and `>= 77,632` B opt-in shared
+memory, `PromptPath` runs the chunk-16 BF16 tensor-core WY scan (`gdp_scan_tc_prompt`) in place of `gdp_gram` plus the
+FP32 `gdp_scan_prompt` kernel when opt-in shared memory and strip scratch are available. Because the WY scan accumulates
+in BF16 on the tensor cores rather than FP32, outputs are not bitwise identical to the FP32 scan. Scored on the full
+417-conversation quality suite (`max-context 36000`, `491,059` assistant rows, `0` rows outside top-K, against
 `ref_mistral5_nano_assistant.safetensors`, SHA-256 `d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76`,
-2,000 conversation bootstrap resamples, `--gpu 0,1,2 --gpu-mode peer --peer-reserve-mib 600,600 --kv fp8 --spec 4
---diag-tier-frozen --prompt-cache 0 --ppl-t 32 --top 256`, pinned `274` main copies / `24.73 GiB`, RTX 5090 at 500 W,
-RTX 5080 at 280 W, RTX 3090 at 280 W with its FP16 Tensor Core rate unlocked; the scan runs only on the lead RTX 5090
-while the RTX 3090 holds peer experts, `0.0%` CPU lookups):
+2,000 conversation bootstrap resamples), comparing `main` `79c7003ce` (A, including `#4624` and `#4697`) against the
+combined `#4624 + #4626` merge `f2332a25f` (B). Engine flags: `--gpu 0,1,2 --gpu-mode peer --peer-reserve-mib 600,600
+--kv fp8 --spec 4 --diag-tier-frozen --prompt-cache 0 --ppl-t 32 --top 256`, with pinned placement of `275` main copies
+(`24.82 GiB`), `403` second-card experts (`4,437` on RTX 5080, `153` per layer across `29` layers; `7,250` on RTX 3090,
+`250` per layer across `29` layers), `109` RAM, `0` file, and `0.0%` CPU lookups. Power limits: RTX 5090 at 500 W,
+RTX 5080 at 280 W, and RTX 3090 at 280 W with its FP16 Tensor Core rate unlocked. In this `sm_120` build, `gdp_scan_tc`
+compiles as `sm_120a` and runs exclusively on the lead RTX 5090 (the RTX 3090 peer is `sm_86`).
 
-| Subset | Metric | FP32 scan (`main`) | BF16 TC scan | Paired delta (`B - A`) |
-| --- | --- | ---: | ---: | ---: |
-| All 7 convs (`12,530` rows) | Mean KLD | `0.009686 ± 0.000346` | `0.009528 ± 0.000254` | `-0.000158 ± 0.000210` |
-| All 7 convs (`12,530` rows) | Top-1 agreement | `96.8715% ± 0.1500%` | `96.9593% ± 0.1030%` | `+0.0878 ± 0.0808 pp` |
-| All 7 convs (`12,530` rows) | `PPL(Q)` (`PPL(B)/PPL(A)`) | `1.243949` (`1.009311 ± 0.000550` vs BF16) | `1.244301` (`1.009596 ± 0.000490` vs BF16) | `1.000283 ± 0.000506` |
-| Fired 5 convs (`410..414`, `7,730` rows) | Mean KLD | `0.009652 ± 0.000493` | `0.009396 ± 0.000339` | `-0.000256 ± 0.000314` |
-| Fired 5 convs (`410..414`, `7,730` rows) | Top-1 agreement | `96.8176% ± 0.2070%` | `96.9599% ± 0.1257%` | `+0.1423 ± 0.1205 pp` |
-| Fired 5 convs (`410..414`, `7,730` rows) | `PPL(Q)` (`PPL(B)/PPL(A)`) | `1.245284` | `1.245854` | `1.000458 ± 0.000770` |
+Over all `417` conversations (`491,059` assistant rows), Arm A scores KLD `0.006018 ± 0.000157`, top-1
+`97.3123 ± 0.0599%`, and PPL/ref `1.005340 ± 0.000206`; Arm B scores KLD `0.006023 ± 0.000157`, top-1
+`97.3138 ± 0.0605%`, and PPL/ref `1.005355 ± 0.000208`. All `393/393` non-dispatched conversations (`390` non-triggered
+and `3` fallback-only) are byte-identical, while all `24/24` dispatched conversations differ as expected:
 
-Conversations `415` and `416` (`4,800` rows, `28,505` and `31,051` tokens) lent `7.86 GiB` down to the `5,421`-slot floor
-with less than `62 MiB` spare owned VRAM and unprotected loans, so they fell back cleanly to the FP32 scan and stayed
-byte-identical. On the 24-conversation decode suite (`max-context 5120`, `29,681` rows), `0/24` conversations opened
-`PromptPath` (first assistant positions `38..278`), so all 24 output files stayed byte-identical (`KLD 0.005847 ± 0.000633`).
-All paired deltas are within about 1.2 standard errors.
+| Subset | Convs (rows) | Byte check | KLD `B - A` (SE, 95% CI) | top-1 `B - A` pp (SE, 95% CI) | `PPL_B / PPL_A` (95% CI) |
+| --- | --- | --- | --- | --- | --- |
+| All `417` | `417` (`491,059`) | `24` diff / `393` id | `+0.000006 ± 0.000009` (`[-0.000010, +0.000025]`) | `+0.001425 ± 0.004899` (`[-0.008328, +0.010733]`) | `1.000015` (`[0.999946, 1.000078]`) |
+| Dispatched (`20` short + `4` long, `800` dispatches) | `24` (`37,482`) | `24/24` diff | `+0.000075 ± 0.000116` (`[-0.000147, +0.000298]`) | `+0.018676 ± 0.063862` (`[-0.100797, +0.153190]`) | `1.000192` (`[0.999360, 1.001033]`) |
+| Short dispatched (`<410`) | `20` (`31,825`) | `20/20` diff | `+0.000077 ± 0.000134` (`[-0.000180, +0.000350]`) | `+0.003142 ± 0.071943` (`[-0.132610, +0.148174]`) | `1.000028` (`[0.999090, 1.000956]`) |
+| Long all (`410..416`) | `7` (`12,530`) | `4` diff / `3` id | `+0.000027 ± 0.000107` (`[-0.000192, +0.000218]`) | `+0.047885 ± 0.073642` (`[-0.072823, +0.210065]`) | `1.000503` (`[0.999826, 1.001462]`) |
+| Long dispatched (`410..413`) | `4` (`5,657`) | `4/4` diff | `+0.000060 ± 0.000229` (`[-0.000435, +0.000423]`) | `+0.106063 ± 0.155774` (`[-0.153092, +0.460059]`) | `1.001115` (`[0.999670, 1.002474]`) |
+| Fallback-only (`414..416`, `192` fallbacks) | `3` (`6,873`) | `3/3` id | `+0.000000` | `+0.000000` | `1.000000` |
+| Non-triggered (`prefill_n <= 320`) | `390` (`446,704`) | `390/390` id | `+0.000000` | `+0.000000` | `1.000000` |
+
+Every 95% CI spans zero across all subsets. In this combined run, `scan_fork` ran on the 20 short triggered conversations
+(`152..228`, `35 MiB` owned `scan_fork` plus `15 MiB / 32` chunks owned `gdp_scan_tc`) and did not run on `410..416`.
+On `410..413`, `gdp_scan_tc` took `62 MiB / 128` chunks owned (`4/7` dispatched, updating the earlier standalone 5-of-7
+split). On `414`, `415`, and `416` (`prefill_n` `24,539`, `28,505`, and `31,051`), `plan_gdp_tc()` returned
+`GdpTcMode::None` because `protect == false` blocked loan-tail use (leaving `145 MiB` of the loan tail unused by TC)
+and spare owned VRAM above `free_floor() + kMargin` was below the `62.3 MiB` (`128`-chunk) strip requirement, so
+`414..416` fell back cleanly to the FP32 scan and stayed byte-identical. Merge `3506daee6` of `main` `769c099dd`
+leaves the kernels, planner, headers, and tests identical (moving `PromptPath::gdp_input()` into `prompt_gdp_tc.cpp`
+and masking `loan_pool` inside `alloc_gdp_tc_buf()`), and merge `0dabb3534` of `7700800c5` only trims one blank line
+and tightens one comment line in `prompt.cpp`; the routed-read path from `769c099dd` stays disabled under both
+`--gpu-mode peer` and `--diag-tier-frozen`.
 
 ## Reproduce
 
