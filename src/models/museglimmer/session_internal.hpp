@@ -261,6 +261,9 @@ public:
 
 private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
+    model::Result encode_large_image_pair(const std::vector<uint8_t>& first_file, const std::vector<uint8_t>& second_file,
+                                          int first_patches, int second_patches,
+                                          model::ImageEncoding& first, model::ImageEncoding& second);
     void clear_graphs();
     void evict_graphs(uint64_t keep_bucket);
     static model::Result stale() {

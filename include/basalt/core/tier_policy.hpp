@@ -363,6 +363,24 @@ inline Place place_of_rank(const Homes& h, int copies, int r, double peer_share 
     return r < h.main + h.peer + h.ram ? Place::Ram : Place::File;
 }
 
+/// Distinct expert sizes found among both the start's main-card homes and its RAM experts of a per-expert layer
+/// (ordered by first appearance in RAM), following `place_of_rank(h, 0, r)` so peer-card homes are skipped.
+template <class SizeAtRank>
+inline std::vector<uint64_t> swap_sizes_of_ranks(const Homes& h, int n_expert, SizeAtRank size_at_rank) {
+    std::vector<uint64_t> homes, both;
+    if (h.main <= 0 || h.ram <= 0) return both;
+    for (int r = 0; r < n_expert; ++r)
+        if (place_of_rank(h, 0, r) == Place::Main) homes.push_back(size_at_rank(r));
+    for (int r = 0; r < n_expert; ++r) {
+        if (place_of_rank(h, 0, r) != Place::Ram) continue;
+        const uint64_t b = size_at_rank(r);
+        if (std::find(homes.begin(), homes.end(), b) != homes.end() &&
+            std::find(both.begin(), both.end(), b) == both.end())
+            both.push_back(b);
+    }
+    return both;
+}
+
 /// Several second cards: card c holds the second-card homes of layers [lo[c], hi[c]) and of no other layer, so each layer
 /// still has exactly one second card. Blocks are contiguous and differ by at most one layer, the larger ones first.
 struct PeerBlocks {
