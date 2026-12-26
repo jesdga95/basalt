@@ -202,6 +202,7 @@ public:
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
+    bool uses_fused_fp4(int64_t rows) const;
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
@@ -323,6 +324,7 @@ private:
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    bool hand_in_bf16_ = false;         ///< ... in BF16, as they are inside a chunk (else FP32)
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
 

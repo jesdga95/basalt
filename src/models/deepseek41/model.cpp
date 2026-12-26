@@ -26,6 +26,7 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
@@ -85,10 +86,10 @@ constexpr int kMxfp4 = 39;
 
 }  // namespace
 
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exact_bf16_router) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
-    const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-    return widen ? t.bytes * 2 : t.bytes;
+    if (t.type == 0 && exact_bf16_router && is_router_weight(name)) return t.bytes / 2;
+    return t.bytes;
 }
 
 bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
@@ -112,7 +113,19 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
     return true;
 }
 
+void DsModel::clear_shared_prefill() const {
+    shared_prefill_.reset();
+    for (int c = 0; c < 2; ++c) {
+        if (shared_attn_batch_[(size_t) c]) {
+            core::OnDevice here(card_device(c));
+            shared_attn_batch_[(size_t) c].reset();
+        }
+        shared_attn_batch_cap_[(size_t) c] = 0;
+    }
+}
+
 DsModel::~DsModel() {
+    clear_shared_prefill();
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
@@ -137,11 +150,11 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        // the router reads its gate as F32; BF16 widens exactly (the compressor and indexer kernels read BF16)
-        const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-        if (widen) {
-            d.type = 0;
-            d.bytes = t.bytes * 2;
+        // Keep BF16 routers natively in BF16 and narrow verified exact-BF16 F32 routers via Bf16High.
+        const bool narrow_router = t.type == 0 && router_bf16_.count(name) != 0;
+        if (narrow_router) {
+            d.type = 30;
+            d.bytes = t.bytes / 2;
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = model::pack_json::tensor_layer(name);
@@ -157,7 +170,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         it.bytes = t.bytes;
         it.dev = d.ptr;
         it.device = d.device;
-        it.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
+        it.conv = narrow_router ? core::Conv::Bf16High : core::Conv::Copy;
         plan.add(it);
         total += d.bytes;
         dev_.emplace(name, std::move(d));
@@ -312,10 +325,10 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;
     // The single-card STQ reader stages individual blobs in banks, not whole layers of MMQ groups.
-    if (cards() == 1 && s.gpus.mode == program::GpuMode::One && s.share_stride &&
-        core::current_device_integrated() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3)) {
+    const bool all_stq = !pack_.experts.empty() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
+    if (prefillp::stq_file_reader_allowed(cards(), s.gpus.mode != program::GpuMode::One, all_stq) && s.share_stride) {
         s.ring_pieces = prefillp::file_pieces(s.share_stride, platform::DirectFile::alignment());
-        s.keep_direct = true;
+        s.keep_direct = core::current_device_integrated();
     }
     s.share_max_tokens = prefillp::kMaxChunk;
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
@@ -399,6 +412,7 @@ prefillp::Dims DsModel::prompt_dims() const {
         // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
     }
+    d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
     d.attn_token_bytes = attn_batch_token_bytes();
     return d;
@@ -522,7 +536,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
+            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t, router_stored_bf16(name, t));
         bytes += layer_cache_bytes(g, l, want, cache_format_);
         s.layer.push_back(bytes);
     }
@@ -532,7 +546,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     uint64_t card0_side = 0;
     for (const auto& [name, t] : pack_.tensors)
         if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
-            head_side += tensor_dev_bytes(name, t);
+            head_side += tensor_dev_bytes(name, t, router_stored_bf16(name, t));
     const uint64_t ws_bytes = ctxp::workspace_bytes(want);
     split_dsp_head_ = split_dsp_card0_ = 0;
     if (req_ && req_->draft && !pack_.dspark.empty()) {
@@ -775,6 +789,15 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     embd_fd_ = platform::open_fd_utf8(pack_.gguf_path);
     experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);
     if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + (embd_fd_ < 0 ? pack_.gguf_path : pack_.experts_range.path)};
+    router_bf16_.clear();
+    for (const auto& [name, t] : pack_.tensors) {
+        if (t.type == 0 && is_router_weight(name)) {
+            bool exact = false;
+            if (!f32_range_is_bf16(embd_fd_, t.offset, t.bytes, exact, err))
+                return {model::Status::Error, "deepseek41: " + name + ": " + err};
+            if (exact) router_bf16_.insert(name);
+        }
+    }
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);

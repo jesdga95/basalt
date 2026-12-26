@@ -3,6 +3,7 @@
 // outputs, the Engram's and the residual streams' against the CPU; a window of several adapters against each alone.
 #include "models/deepseek41/kernels/test_util.hpp"
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 
 #include "basalt/artifact/dequant.hpp"
@@ -251,6 +252,48 @@ int run() {
         else ops.adapt_chunk(0, At::Stream, d.p, d.p, kRows, s.st);
         dstest::check(cudaStreamSynchronize(s.st), "the streams' step");
         v.expect(dstest::compare(d.down(), steered).rms_rel < 1e-6, "a vector on every residual stream");
+    }
+    // Shared AttnBatch rebind across two sessions: exact pointer reuse and bitwise parity with switching adapters.
+    {
+        struct SharedSentinel final : Prefill {
+            bool run(const int32_t*, int, int64_t, int64_t, std::vector<int32_t>&, std::string&,
+                     const model::PrefillCallbacks&, const int32_t*, int) override { return false; }
+            bool left_rows() const override { return false; }
+            bool run_embeddings(const float*, int, int64_t, std::vector<int32_t>&, std::string&,
+                                const model::PrefillCallbacks&) override { return false; }
+            int capacity() const override { return 1024; }
+            bool rebind(LayerOps* const[2], void* const[2], std::string&) override { return true; }
+            void detach() override {}
+        };
+        int attn_ad = -1;
+        for (size_t i = 0; i < s.mats.size() && attn_ad < 0; ++i)
+            if (s.mats[i].at == At::Kv) attn_ad = (int) i;
+        need(attn_ad >= 0, "an attention adapter");
+        const std::vector<float> ref_ad = out(PromptAttention, all(attn_ad));
+        s.m.shared_prefill() = std::make_shared<SharedSentinel>();
+        const AttnBatch* batch0 = s.m.shared_attn_batch(0).get();
+        v.expect(batch0 != nullptr, "shared AttnBatch is populated by open_batch");
+        ops.close_batch();
+        v.expect(s.m.shared_attn_batch(0).get() == batch0, "shared AttnBatch stays alive across detach while shared Prefill is live");
+        KernelOps ops2(s.m, 0);
+        need(ops2.init(0, err) && ops2.ensure_positions(1024, err) && ops2.open_batch(1024, err), "second slot ops");
+        v.expect(s.m.shared_attn_batch(0).get() == batch0, "second slot rebinds the exact same AttnBatch instance");
+        auto run2 = [&](int ad) {
+            ops2.set_adapter(ad);
+            need(ops2.attention_batch(0, 0, kRows, nullptr, dx.p, dy.p, (int) E, s.st, err) &&
+                 cudaDeviceSynchronize() == cudaSuccess, "rebound attention_batch");
+            return dy.down();
+        };
+        const std::vector<float> got_plain = run2(-1);
+        const std::vector<float> got_ad = run2(attn_ad);
+        v.expect(std::memcmp(got_plain.data(), plain[PromptAttention].data(), got_plain.size() * 4) == 0,
+                 "rebound AttnBatch matches base PromptAttention bitwise");
+        v.expect(std::memcmp(got_ad.data(), ref_ad.data(), got_ad.size() * 4) == 0,
+                 "rebound AttnBatch switches to second slot's adapter bitwise");
+        ops2.close_batch();
+        s.m.clear_shared_prefill();
+        v.expect(s.m.shared_attn_batch(0) == nullptr && s.m.shared_attn_batch_cap(0) == 0,
+                 "clear_shared_prefill releases shared AttnBatch");
     }
     std::printf(v.failures ? "FAILED (%d)\n" : "PASS\n", v.failures);
     return v.failures ? 1 : 0;

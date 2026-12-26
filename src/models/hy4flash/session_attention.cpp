@@ -53,6 +53,12 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         const DevTensor* wkv = T(l, "attn_kv_a_mqa.weight");
         const DevTensor* wgate = (phases & kOutput) ? T(l, "attn_gate.weight") : nullptr;
         if (win(R) && q8p_pair(wqa, wkv)) {
+            // The gate reads the same quantized input. Use its prefetched rows before
+            // the other attention projections can displace them from L2.
+            if (wgate) {
+                gemm_n(wgate, gate_, H * g_.v_dim, R);
+                gate_done = true;
+            }
             q8p_mmvq_pair(wqa, wkv, xq_n_, qa_, g_.q_lora, kvraw_, rank + g_.rope_dim, E, R);
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
             gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);

@@ -118,6 +118,14 @@ class Checker(unittest.TestCase):
                 with self.assertRaisesRegex(cc.ChangelogError, why):
                     cc.summary(self.dir, tag)
 
+    def test_release_body_keeps_links_inside_examples_literal(self):
+        example = "~~~markdown\n[building](../building.md)\n~~~"
+        self.release(text=entry("0.10.1", rest=INTRO + "\n" + HIGHLIGHTS + "\n" + example + "\n\n" + TAIL))
+        self.index(row("0.10.1"))
+        body = cc.body(self.dir, "v0.10.1", "o/n")
+        self.assertIn(example, body)
+        self.assertIn("[building](https://github.com/o/n/blob/v0.10.1/docs/building.md)", body)
+
     def test_the_body_opens_with_the_summary_and_links_point_at_the_tag(self):
         self.release()
         self.index(row("0.10.1"))
@@ -169,6 +177,11 @@ class Structure(unittest.TestCase):
                     "\n" if name == "Upgrading" else "Nothing to change.\n\n") + "## Contributors\n" + (
                     "\n@a\n" if name == "Upgrading" else "\n")
                 self.assertEqual(self.found(rest), [f"0.10.1.md: `## {name}` is empty"])
+
+    def test_example_list_items_do_not_count_as_highlights(self):
+        highlights = "## Highlights\n\n- One.\n- Two.\n\n```yaml\n- example\n```\n"
+        self.assertEqual(self.found(INTRO + "\n" + highlights + "\n" + TAIL),
+                         ["0.10.1.md: `## Highlights` has 2 bullets (it takes 3 to 6)"])
 
     def test_a_heading_inside_a_code_block_is_not_a_section(self):
         rest = INTRO + "\n" + HIGHLIGHTS + "\n```\n## Upgrading\n```\n\n" + TAIL

@@ -29,6 +29,21 @@ void turn(std::vector<int64_t>& ids, int64_t role, int len) {
 
 int run_prompt_parts_test() {
     {
+        using basalt::program::serve::fixed_prefix_span_start;
+        const std::vector<int64_t> planned{-1, 4096, 12288, 30000, 300000};
+        check(fixed_prefix_span_start(0, 258600, planned, 2, false, false) == 30000,
+              "fixed prefix starts after the latest existing turn or shared stop");
+        check(!fixed_prefix_span_start(0, 30000, planned, 2, false, false),
+              "an existing stop at the first media row needs no extra cut");
+        check(!fixed_prefix_span_start(0, 258600, planned, 65, false, false) &&
+                  !fixed_prefix_span_start(0, 258600, planned, 2, true, false) &&
+                  !fixed_prefix_span_start(0, 258600, planned, 2, false, true),
+              "capped, partial and yielding spans decline a fixed-prefix cut");
+        check(!fixed_prefix_span_start(0, 258600, planned, 0, false, false) &&
+                  !fixed_prefix_span_start(7, 7, planned, 1, false, false),
+              "missing media and empty spans decline a fixed-prefix cut");
+    }
+    {
         using basalt::program::serve::late_edit_boundary;
         using basalt::program::serve::stride_stops;
         check(late_edit_boundary(0, 66559, 66558, 2048, 2048) == 65536 &&

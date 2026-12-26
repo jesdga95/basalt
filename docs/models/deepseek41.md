@@ -32,8 +32,8 @@ python3 tools/convert/convert.py --gguf DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL-0000
 ```
 
 An NVFP4 pack, `DeepSeek-V4.1-Flash-1017-NVFP4` (about 428 GB, made from NVIDIA's NVFP4 checkpoint), loads too: NVFP4
-routed experts, the FP8 projections as Q8_0, the MXFP4 Engram table (a UD set's Engram may be IQ4_NL, Q5_K, Q6_K, MXFP4 or
-MXFP8). It is meant for
+routed experts, the FP8 projections as Q8_0, the MXFP4 Engram table (a UD set's Engram may be IQ4_NL, Q2_0, Q4_K,
+Q5_K, Q6_K, MXFP4 or MXFP8). It is meant for
 machines whose RAM holds most of its experts (about 320 GB or more); with less, most experts are read from the SSD and decode
 is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W + 180 W).
 
@@ -73,6 +73,10 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
 bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode peer --ple-io direct
 ```
 
+On one card with every other expert in RAM, the card's homes follow use: in layers with per-expert sizes a home gives way to an
+expert of its own size, which takes one free RAM place per layer for each size found both on the card and in RAM. Without the
+RAM for those, such homes stay fixed and only the copy slots beside them adapt. The engine logs which at the start; no flag.
+
 ## Memory
 
 - **Start:** experts are dealt out in routing order and loaded once per start, the same way on one card and two. A peer card
@@ -88,7 +92,8 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
   rows, and a chunk's Engram reads. A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
   is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest, so the RAM tier,
   the homes and the copies are planned exactly as with `--vision off`. The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
-  pinned pages (`RAM floor X GiB of N GiB free`). In a split each card's tier reads the free RAM less what the tiers
+  pinned pages (`RAM floor X GiB of N GiB free`). The tier reserves the VRAM mapping of its pinned pages on every card
+  before it places its slots. In a split each card's tier reads the free RAM less what the tiers
   before it planned, so the two share one machine's RAM: the second sizes itself against what is left, and what still
   falls short goes to the file. N places short puts N experts of every layer in the file, with a warning naming
   the RAM to free.
@@ -169,7 +174,7 @@ modes it runs.
 - Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache, as decode reads those it
   brings into RAM: a prompt goes through them once, and their copies in the cache would only cost CPU time and free RAM. Below
   the read-ahead threshold a layer's reads all start as soon as its routing is known.
-- `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
+- `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
   tokens were kept.
