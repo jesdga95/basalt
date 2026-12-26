@@ -114,7 +114,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
 | `--kv` | `fp16` (default), `int8` (recommended) or `nvfp4` (7.0 KB a token against int8's 11.8; opt-in, [KV cache](#kv-cache-formats)). `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
-| `--drafter`, `--spec` | `dflash2` (the default) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
+| `--drafter`, `--spec` | `dflash2` (the default), `mtp`, or `dmtp` (the default when the pack has a `dmtp` section, on one card or beside a peer); `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
 | `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, the server's `tensor` (two cards, every layer split between them) and `pool` (one engine per card). One card by default. |
 | `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
@@ -166,8 +166,8 @@ releases it. Set the limit to zero to skip caching.
 
 ## Drafting
 
-On by default (`--spec` default 8; `--spec 0` turns it off): with the pack's DFlash 2 block drafter when it has
-one (below), else with its MTP drafter. Greedy output is bitwise the same
+On by default (`--spec` default 8; `--spec 0` turns it off): with the pack's DMTP drafter when it has one and runs on
+one card or beside a peer (below), else with its DFlash 2 block drafter when it has one, else with its MTP drafter. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
 lacks, instead of the whole 248,320-row head: an int8 head (`head_i8`, the published pack) or a Q6_K one is read in place
@@ -210,6 +210,10 @@ the MTP instead):
 ```sh
 python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO
 ```
+
+A DMTP drafter joins the same way, as the `dmtp` section (`convert.py --dmtp DIR --into PACK --undo-dir UNDO`), and is then
+the default on one card and beside a peer: the MTP drafts the first token and the DMTP block the rest behind it. `--drafter dflash2` or
+`--drafter mtp` picks another; `--drafter dmtp` is refused with a layer split or `gpu-mode tensor`.
 
 It reads five target layers, each as the next layer's block input (the hyper-connection read's mixed rows), and drafts a
 causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
