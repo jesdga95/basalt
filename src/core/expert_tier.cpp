@@ -437,25 +437,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         : use_compact_est ? ((homes.main + homes.peer) > 0 ? cold_ram_bytes(homes.main + homes.peer) : p.compact_ram_total)
                           : ((uint64_t) homes.ram + ram_extra) * p.one_each_ram;
     homes_ = homes;
-    const bool may_swap_homes = use_compact_est && homes_.main > 0 && peers_.empty() && !split_stage() && !s_.diag_tier_frozen;
-    uint64_t swap_ram_bytes = est_ram_bytes, swap_ram_room = 0;
-    if (may_swap_homes) {
-        for (int l = 0; l < n_layers_; ++l)
-            if (has_per_expert(l))
-                for (const uint64_t b : swap_sizes(l)) swap_ram_bytes += b;
-        swap_ram_room = core::ram_tier_room(ram_avail_for(usable, p.main_homes), plan_extra + tier_extra, true);
-        if (s_.resident_budget > 0) swap_ram_room = std::min(swap_ram_room, s_.resident_budget);
-        home_swaps_ = swap_ram_bytes > est_ram_bytes && swap_ram_bytes <= swap_ram_room;
-        if (home_swaps_) est_ram_bytes = swap_ram_bytes;
-    }
-    if (home_swaps_)
-        basalt::log::info(s_.area.c_str(), "the main card's homes follow use");
-    else if (may_swap_homes && swap_ram_bytes == est_ram_bytes)
-        basalt::log::warn(s_.area.c_str(), "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: none has the size of an expert in RAM");
-    else if (may_swap_homes)
-        basalt::log::warn(s_.area.c_str(), "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: to follow use they need %.1f GiB of "
-                          "RAM for the other experts, %llu MiB more than there is", (double) swap_ram_bytes / 1073741824.0,
-                          (unsigned long long) ((swap_ram_bytes - swap_ram_room + 1048575) / 1048576));
+    p.swap_ram_room = core::ram_tier_room(ram_avail_for(usable, p.main_homes), plan_extra + tier_extra, true);
+    if (s_.resident_budget > 0) p.swap_ram_room = std::min(p.swap_ram_room, s_.resident_budget);
     const uint64_t planned_before = reads.planned_ram_bytes;
     reads.planned_ram_bytes += est_ram_bytes;
     if (reads.planned_ram_bytes > free_raw)
@@ -502,6 +485,14 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         return false;
     }
     if (!open_base(per_layer_, err)) return false;
+    auto update_est_ram = [&](uint64_t next_est) {
+        if (next_est == est_ram_bytes) return;
+        const uint64_t was = est_ram_bytes;
+        est_ram_bytes = next_est;
+        reads.planned_ram_bytes = reads.planned_ram_bytes - std::min(reads.planned_ram_bytes, was) + est_ram_bytes;
+        ram_floor = eff_ram_reserve + plan_extra + tier_extra +
+                    (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
+    };
     if (p.any_per_expert && !peers_.empty() && homes_.file == 0) {
         // Refine compact peer homes against each layer's exact base_n(l) rank offset now that open_base() has settled it.
         int cur_peer = homes_.peer;
@@ -528,15 +519,22 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             peer_compact_ = true;
             homes_.peer = cur_peer;
             homes_.ram = cur_ram;
+            update_est_ram(homes_.ram == 0 ? 0 : new_cold);
         } else {
             peer_compact_ = false;
             homes_.peer = std::min(homes_.peer, p.uniform_peer_slots);
             homes_.ram = std::min(ram_slots, n_expert_ - homes_.main - homes_.peer);
             homes_.file = n_expert_ - homes_.main - homes_.peer - homes_.ram;
+            const bool compact_fb = homes_.ram > 0 && homes_.file == 0;
+            const uint64_t ram_extra_fb = (homes_.file == 0 && homes_.main == 0 && homes_.peer == 0) ? 0 : 1;
+            update_est_ram(homes_.ram == 0 ? 0
+                           : compact_fb ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : p.compact_ram_total)
+                                        : ((uint64_t) homes_.ram + ram_extra_fb) * p.one_each_ram);
         }
     }
     if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
     if (!peers_.empty()) peer_set_homes(homes_.peer);
+    update_est_ram(plan_home_swaps(p.any_per_expert, est_ram_bytes, p.swap_ram_room));
     ram_places_ = 0;
     lead_on_ = false;
     ram_home_.clear();

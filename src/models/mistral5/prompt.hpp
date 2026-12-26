@@ -200,6 +200,7 @@ public:
     void stage_kv_wait(cudaStream_t st);
 
 private:
+    static constexpr uint64_t kBlasWorkspace = 32ull << 20;
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);

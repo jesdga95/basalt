@@ -58,7 +58,9 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    if (homes_.peer == 0 || free_places_[(size_t) layer].empty()) return false;
+    if (homes_.peer == 0 || exact_places(layer) || (peer_compact_ && has_per_expert(layer)) ||
+        free_places_[(size_t) layer].empty())
+        return false;
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
     const int32_t slot = oldest_peer_slot(layer, oldest, best_looks);
