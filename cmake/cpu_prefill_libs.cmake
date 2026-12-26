@@ -43,7 +43,7 @@ if(BUILD_TESTING)
     tests/program/park_route_test.cpp
     tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
-  target_link_libraries(program_header_tests PRIVATE serve_policy platform warnings)
+  target_link_libraries(program_header_tests PRIVATE serve_policy core_host platform warnings)
   basalt_cpu_test(NAME program_header_tests COMMAND program_header_tests)
   # header-only kernel bit/rule tests (CPU)
   add_executable(kernels_header_tests
@@ -231,7 +231,7 @@ endif()
 add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
 set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
+target_link_libraries(fp8_tma PUBLIC $<LINK_ONLY:platform> ${_gpu_runtime_target})
 if(BUILD_TESTING)
   # the plain product at the hyper-connection down shape against a CPU product, the same bits at every call length;
   # --bench for us a call, --tiers for tile schedules through the same launcher

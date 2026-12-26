@@ -207,17 +207,6 @@ void unlock_resident(void* p, uint64_t bytes) {
 #endif
 }
 
-uint64_t total_physical_memory() {
-#if defined(_WIN32)
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof ms;
-    return GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullTotalPhys : 0;
-#else
-    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
-    return pages > 0 && page > 0 ? (uint64_t) pages * (uint64_t) page : 0;
-#endif
-}
-
 // ---------------------------------------------------------------------------------------------------- host regions
 
 #if !defined(_WIN32)

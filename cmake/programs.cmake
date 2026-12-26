@@ -108,7 +108,7 @@ target_link_libraries(engine_session PUBLIC core_host platform model_file kernel
 # the flight recorder over the trace rings (trace_recorder.hpp): its thread and its JSON dumps (CPU only)
 add_library(trace_recorder STATIC src/core/trace_recorder.cpp)
 target_include_directories(trace_recorder PUBLIC include)
-target_link_libraries(trace_recorder PRIVATE warnings platform Threads::Threads)
+target_link_libraries(trace_recorder PUBLIC trace PRIVATE warnings platform Threads::Threads)
 # the GBNF grammar engine and the JSON-schema and tool-call grammar builders (CPU only, no engine dependency)
 # JSON text read and written in place (host only)
 add_library(json STATIC src/program/json_scan.cpp src/program/grammar/json_value.cpp)
@@ -223,7 +223,7 @@ target_include_directories(serve_shared PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAK
 add_dependencies(basalt git_stamp)          # `basalt --version` names the commit
 target_include_directories(basalt PRIVATE ${CMAKE_BINARY_DIR}/stamp)
 target_include_directories(basalt_bench_objects PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
-target_link_libraries(basalt_bench_objects PUBLIC engine_session platform warnings ${CMAKE_DL_LIBS})
+target_link_libraries(basalt_bench_objects PUBLIC engine_session json platform warnings ${CMAKE_DL_LIBS})
 basalt_embed_manifest(basalt-bench)
 target_compile_definitions(basalt_bench_objects PRIVATE
   BASALT_BENCH_ENGINE="$<TARGET_FILE:basalt>"

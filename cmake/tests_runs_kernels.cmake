@@ -295,7 +295,7 @@ if(Python3_Interpreter_FOUND)
   # protocol lines written from several threads each arrive whole on stdout
   add_executable(protocol_test tests/core/protocol_test.cpp)
   target_include_directories(protocol_test PRIVATE include)
-  target_link_libraries(protocol_test PRIVATE warnings Threads::Threads)
+  target_link_libraries(protocol_test PRIVATE core_host warnings Threads::Threads)
   basalt_embed_manifest(protocol_test)
   basalt_cpu_test(NAME protocol_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/protocol_test.py
