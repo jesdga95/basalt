@@ -199,7 +199,7 @@ struct DsparkDrafter::Impl {
             const cudaError_t ce = cudaStreamEndCapture(st, &g);
             const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
             if (g) cudaGraphDestroy(g);
-            if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
+            if (ce == cudaSuccess && ci == cudaErrorMemoryAllocation) {   // only retry a successfully captured body
                 (void) cudaGetLastError();
                 exec = nullptr;
                 body();
