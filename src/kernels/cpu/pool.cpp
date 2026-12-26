@@ -1,5 +1,6 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
@@ -307,6 +308,11 @@ void ExpertPool::stalled() {
     basalt::core::end_engine(basalt::core::kStallExit);
 }
 
+void ExpertPool::host_idle() {
+    hstate_.store(kIdle, std::memory_order_relaxed);
+    hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+}
+
 void ExpertPool::wait_parked(const char* what) {
     hstate_.store(kWaitParked, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
@@ -321,6 +327,7 @@ void ExpertPool::wait_parked(const char* what) {
             stalled();
         }
     }
+    host_idle();
 }
 
 void ExpertPool::wait_done(int n) {
@@ -330,7 +337,7 @@ void ExpertPool::wait_done(int n) {
     YieldSpin spin(kYieldEvery);
     for (;;) {
         const uint32_t d = done_.load(std::memory_order_acquire);
-        if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
+        if (d >= (uint32_t) n) break;                                 // `>=`: never a wait that an overshoot outlives
         spin();
         if (clock.expired(d)) {                                       // progress restarts the clock
             basalt::log::error("basalt", "the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
@@ -339,6 +346,7 @@ void ExpertPool::wait_done(int n) {
             stalled();
         }
     }
+    host_idle();
 }
 
 void ExpertPool::wait_ready(int e) {
@@ -582,8 +590,6 @@ bool ExpertPool::idle_finish(const void* ctx) {
     if (ours) {
         wait_done(njobs_);
         idle_stop();
-        hstate_.store(kIdle, std::memory_order_relaxed);
-        hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     }
     batch_gate_.release();
     return ours;
@@ -614,8 +620,6 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
     const uint32_t e = begin_batch(n_tasks);
     drain(-1, e);
     wait_done(n_tasks);
-    hstate_.store(kIdle, std::memory_order_relaxed);
-    hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
 
 int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share) {
@@ -638,7 +642,10 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     const int threads = active_.load(std::memory_order_relaxed) + 1;
     // ALU-bound STQ/EXL3 on hybrid P+E cores benefits from finer work-stealing slices so P-cores absorb more
     // chunks and E-core stragglers do not stall the per-layer barrier.
-    const int tpt = any_exl3 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
+    // Q5_K and Q6_K also benefit from shorter tails on hybrid CPUs when both projections use the AVX2 K-quant kernel.
+    const auto fine_kq = [](int type) { return type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K; };
+    const bool hybrid_kq = topo_.is_hybrid && cpu_avx2_ok() && !cpu_avx512_ok() && fine_kq(f.gu_type) && fine_kq(f.d_type);
+    const int tpt = any_exl3 || hybrid_kq ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.
@@ -775,8 +782,6 @@ void ExpertPool::finish_split_multi_native() {
     if (pend_tasks_ > 0) {
         drain(-1, pend_epoch_);
         wait_done(pend_tasks_);
-        hstate_.store(kIdle, std::memory_order_relaxed);
-        hstate_ms_.store(now_ms(), std::memory_order_relaxed);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
         ms_multi_gu += ms * pend_gu_share_;
         ms_multi_down += ms * (1.0 - pend_gu_share_);

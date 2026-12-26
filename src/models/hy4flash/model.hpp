@@ -4,6 +4,8 @@
 // card 0 runs the first layers, card 1 the rest with the output head and the drafter (cards(), card_of()).
 #pragma once
 
+#include "basalt/models/hy4flash/kv_row.hpp"
+
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
@@ -12,6 +14,7 @@
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
@@ -41,7 +44,6 @@ struct DevTensor {
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 3;
-constexpr int kMaxWindow = 8;   // rows of a session's own decode window, and of a product's tile
 /// What a card's KV pool leaves beside the reserve: the kernel modules and graphs still to load (512 MiB) and a prompt
 /// chunk's buffers (1 GiB).
 constexpr uint64_t kPoolKeep = (512ull << 20) + (1ull << 30);
@@ -82,7 +84,7 @@ public:
     core::ExpertTierSpec tier_spec(int card = 0) const;
     /// The dry run of a start (memory_plan.hpp).
     static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
-    /// A session's sizes from the pack and the flags: a sparse layer's latent row (--kv fp8, f32 or fp16) and pooled key a
+    /// A session's sizes from the pack and the flags: a sparse layer's latent row (--kv format) and pooled key a
     /// position, a window layer's ring, the indexer's rows of the last positions.
     uint64_t cache_row_bytes() const;
     uint64_t pool_key_bytes() const { return (uint64_t) pack_.geo.idx_dim * 2 / (uint64_t) pack_.geo.idx_pool; }
@@ -148,10 +150,10 @@ public:
     int split_at() const { return cut_; }
     /// The card that runs the output head, the logits, the sampling and the drafter: the second one with a split.
     int head_card() const { return cut_ > 0 ? 1 : 0; }
-    /// --kv fp8: the sparse layers' latent rows as FP8 (default fp16).
-    bool cache_fp8() const { return fp8_; }
+    /// Sparse latent row format, shared by the target and drafter.
+    KvRow cache_format() const { return kv_row_; }
     /// --kv f32 (diagnostic): every latent row as fp32, the reference's own precision.
-    bool cache_f32() const { return f32_; }
+    bool cache_f32() const { return kv_row_ == KvRow::F32; }
     /// --diag-rows: the rows of one forward call of a prompt (0: the largest the session takes).
     int diag_rows() const { return diag_rows_; }
     /// DFLY HOOK: the drafter's weights (null: none in the pack, or no drafting) and the verify window --spec asked for.
@@ -160,6 +162,13 @@ public:
     const std::string& diag_dump() const { return diag_dump_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests.
     ImageEncoder& encoder() const { return vis_; }
+    /// Any layer's routed experts in the EXL3 or STQ-PAIR1 families (experts.layout v6-v8 types 160+/192+): the decode
+    /// takes FP32 activation rows and the prompt path dequantizes to FP16 instead of reading the blobs with MMQ.
+    bool has_stq_layers() const { return stq_pack_; }
+    /// Every present layer's routed experts in the EXL3 or STQ-PAIR1 families: the prompt's uniform expert staging
+    /// (the ring, the PeerShare) steps aside only when all of a card's layers are STQ -- a mixed pack still stages
+    /// its plain layers through them.
+    bool all_stq_layers() const;
 
 private:
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
@@ -194,7 +203,8 @@ private:
     mutable std::vector<uint64_t> split_room_;   ///< what each card had for the model at the cut
     mutable model::SplitSpec split_spec_;     ///< the spec split_spec built, kept so a moved cut can re-count both cards' bytes
     const model::LoadRequest* req_ = nullptr; ///< what split_spec reads while plan runs
-    bool fp8_ = false, f32_ = false;
+    KvRow kv_row_ = KvRow::Fp16;
+    bool stq_pack_ = false;                   ///< plan(): some layer's routed experts are EXL3 or STQ-PAIR1
     int diag_rows_ = 0;
     mutable ImageEncoder vis_;   // [vision]
     std::unique_ptr<DflyWeights> dfly_;   // DFLY HOOK

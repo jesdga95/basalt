@@ -9,6 +9,7 @@
 #include "pool_floor_room.hpp"
 #include "regrow_refill.hpp"
 #include "session.hpp"
+#include "slot_back.hpp"
 
 #include <unordered_set>
 #include <vector>
@@ -292,32 +293,34 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
         basalt::core::SessionState& u = stage_state((size_t) 0, b);
         if (need_for(u) <= basalt::core::session_kv_cells(u)) return {};
     }
-    std::vector<int64_t> before((size_t) n_sides, -1);   // cells each side's slot held before its fit; -1: no grow due there
-    std::vector<bool> fresh((size_t) n_sides, false);
+    std::vector<SlotBacking> before((size_t) n_sides);
+    // A fit can fail after mapping some arenas on its own card. A failed reset must also leave
+    // a fresh slot empty so the next admission cannot skip initialization.
+    const auto rollback = [&](std::string why, bool refused) -> Result {
+        for (int j = n_sides - 1; j >= 0; --j) {
+            const SlotBacking& side = before[(size_t) j];
+            if (!side.state) continue;
+            const bool poisoned = !basalt::core::session_kv_usable(*side.state);
+            const int64_t back_to = poisoned ? 0 : side.cells;
+            std::string re;
+            if (!kv_release_side(kv_side(j), *side.state, back_to, re, false, back_to == 0 && (poisoned || b > 0)) && !poisoned) {
+                refused = false;
+                why += " (slot rollback failed: " + re + ")";
+            }
+        }
+        regrow_due_ = true;
+        kv_short = refused;
+        return {refused ? Status::Refused : Status::Error, why};
+    };
     for (int k = 0; k < n_sides; ++k) {
         basalt::core::SessionState& u = stage_state((size_t) k, b);
         const int64_t need = need_for(u);
-        if (need <= basalt::core::session_kv_cells(u)) continue;
-        fresh[(size_t) k] = !u.kv_extra.empty() && basalt::core::session_kv_cells(u) == 0;   // a slot's state backed from nothing
-        before[(size_t) k] = basalt::core::session_kv_cells(u);
+        const int64_t held = basalt::core::session_kv_cells(u);
+        if (need <= held) continue;
+        before[(size_t) k] = {&u, held, k == 0 ? home_dev() : stages[(size_t) k - 1]->dev};
         const int64_t target = std::min<int64_t>(std::max<int64_t>(need, positions >= 0 ? slot_cells(u, positions) : 0), u.max_cells);
         std::string ke;
-        if (!kv_fit_side(kv_side(k), u, target, ke, true, need)) {
-            const bool short_now = kv_short;
-            // all-or-rollback: every touched side (including a partially mapped failing side k) gives back new extents
-            for (int j = 0; j <= k; ++j) {
-                if (before[(size_t) j] < 0) continue;
-                basalt::core::SessionState& uj = stage_state((size_t) j, b);
-                const bool poisoned = !basalt::core::session_kv_usable(uj);
-                const int64_t back_to = poisoned ? 0 : before[(size_t) j];
-                std::string re;
-                if (!kv_release_side(kv_side(j), uj, back_to, re, false, back_to == 0 && (poisoned || b > 0)) && !poisoned)
-                    basalt::log::warn("basalt serve", "elastic KV: %s", re.c_str());
-            }
-            if (!stages.empty()) regrow_due_ = true;   // a split side that fell short is mapped again later
-            kv_short = short_now;
-            return {short_now ? Status::Refused : Status::Error, ke};
-        }
+        if (!kv_fit_side(kv_side(k), u, target, ke, true, need)) return rollback(ke, kv_short);
     }
     // kv_fit_side may trim a side to min_cells, so the sides can hold different cells: give the extra back on the larger
     // ones so every side holds the least one granted (no regrow here: room_take maps the freed room later)
@@ -336,8 +339,7 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
             basalt::log::warn("basalt serve", "slot %d, KV side %d keeps its extra cells: %s", b, k, re.c_str());
         if (basalt::core::session_kv_mapped_bytes(u) != was) regrow_due_ = true;
     }
-    for (int k = 0; k < n_sides; ++k)
-        if (fresh[(size_t) k]) basalt::core::slot_state_remap(stage_state((size_t) k, b));
+    if (std::string re; !remap_fresh_sides(before, basalt::core::slot_state_remap, re)) return rollback(re, false);
     return {};
 }
 
@@ -859,7 +861,15 @@ Result Engine::slot_copy_cells(int from, int to, int64_t positions) {
             return {Status::Error, e};
         }
         if (basalt::core::session_kv_mapped_bytes(t) < was_bytes && kv_floor > 0) regrow_due_ = true;
-        if (was_empty && shared > 0 && basalt::core::session_kv_cells(t) > 0) basalt::core::slot_state_remap(t);
+        if (was_empty && shared > 0 && basalt::core::session_kv_cells(t) > 0 &&
+            !basalt::core::slot_state_remap(t, e)) {
+            for (size_t j = 0; j <= k; ++j) {
+                const basalt::core::OnDevice on_j(j == 0 ? 0 : stages[j - 1]->dev);
+                std::string re;
+                (void) basalt::core::session_kv_unmap(stage_state(j, to), 0, re);
+            }
+            return {Status::Error, e};
+        }
     }
     if (const Result r = slot_kv_back_floor(to, positions, prev_cells); !r.ok()) return r;
     if (const Result r = privatize_slot(to, positions); !r.ok()) return r;

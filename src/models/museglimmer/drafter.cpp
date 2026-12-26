@@ -127,8 +127,7 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
 
 void Session::draft_reset(int64_t pos) {
     if (!ds_) return;
-    ds_->from = ds_->end = pos;
-    ds_->pending = 0;
+    note_reset(*ds_, pos);
 }
 
 // One block after `anchor`, the token at `pos`: a pass of one block (batch_draft.cpp).
@@ -142,7 +141,10 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (!ds_) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     DraftState& ds = *ds_;
     if (ds.pending == 0) return {};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the drafter failed"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        ds.clear_offer();
+        return {model::Status::Error, "museglimmer: the drafter failed"};
+    }
     if (ds.tree_ready) {
         // a solo window: the whole tree (a row costs a window about 1% of a plain step's time, less than a node far down
         // a likely path is worth), its nodes marked as a tree's by the chance 2: the window takes them all, and its verify
