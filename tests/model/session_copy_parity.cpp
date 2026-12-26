@@ -66,10 +66,12 @@ void restore(model::ModelSession& s, const std::vector<uint8_t>& bytes, const st
     require(s.set_history(ids.data(), pos), "restore token history");
 }
 
-void read(model::ModelSession& s, const std::vector<int32_t>& ids, int64_t pos = 0, bool more = false) {
+void read(model::ModelSession& s, std::vector<int32_t> ids, int64_t pos = 0, bool more = false) {
     model::PrefillRequest r;
-    r.tokens = ids.data();
-    r.n_tokens = r.total_tokens = (int) ids.size();
+    // Keep the prompt prefix for resumed reads and the first decode token for MTP.
+    r.n_tokens = r.total_tokens = (int) (ids.size() - pos);
+    ids.push_back(0);
+    r.tokens = ids.data() + pos;
     r.pos = pos;
     r.rows_after = 0;
     r.more = more;
@@ -123,7 +125,7 @@ void exercise(model::Started& started, int n, bool image, bool drafts, int64_t c
         for (size_t i = 0; i < rows.size(); ++i) rows[i] = (float) ((int) (i % 127) - 63) / 512.f;
         require(src.prefill_embeddings(rows.data(), 6, 17, {3, 2}), "read image embeddings");
         std::fill(ids.begin() + 17, ids.begin() + 23, -1);
-        read(src, {ids.begin() + 23, ids.end()}, 23);
+        read(src, ids, 23);
     } else {
         read(src, ids);
     }
