@@ -263,6 +263,12 @@ class TestBatchIdentity(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "BDONE 1"):
                     bi.run_slots(engine, [(0, "1"), (1, "2")], 2)
 
+    def test_multiline_fixture_keeps_the_body_and_suffix(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "struct.ids"
+            path.write_bytes(b"1, 2\r\n3,4,5,\r\n6\r\n")
+            self.assertEqual(bi.fixture_ids(path.parent, "struct"), "1,2,3,4,5,6")
+
     def test_cli_returns_engine_failure_and_closes_worker(self):
         engine = mock.Mock()
         engine.read.side_effect = ["BADM 0 2", "BT 0 7", "BDONE 0 1 room 1.0"]

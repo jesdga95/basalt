@@ -30,8 +30,9 @@ PROMPTS = ("conv", "struct", "prose")
 
 
 def fixture_ids(fixtures: Path, name: str) -> str:
-    line = (fixtures / f"{name}.ids").read_text().splitlines()[0].strip()
-    return ",".join(t.strip() for t in line.split(",") if t.strip())
+    # A prefill fixture has three lines (before, body, after) forming one prompt.
+    text = (fixtures / f"{name}.ids").read_text()
+    return ",".join(text.replace(",", " ").split())
 
 
 class Engine:
