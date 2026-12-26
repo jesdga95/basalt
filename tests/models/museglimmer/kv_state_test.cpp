@@ -280,11 +280,40 @@ void run_copy(const std::string& pack, const char* kv, bool drafter, bool split)
         p.total_tokens = kPrompt - 1;
         need(s0.prefill_chunk(p), "prefill s0");
         const int64_t at = kPrompt - 1;
+        const std::vector<uint8_t> state = save(s0, at);   // what a checkpoint at `at` holds of the rings
         check(s1.can_copy_cells_from(s0, at), "can_copy_cells_from at " + std::to_string(at) + at_kv);
         need(s1.copy_idle_end(s0, at), ("copy_idle_end at " + std::to_string(at) + at_kv).c_str());
         const std::vector<int32_t> ref = greedy(s0, prompt.back(), at, 16);
         const std::vector<int32_t> got = greedy(s1, prompt.back(), at, 16);
         check(got == ref, "copy_idle_end matches fresh source greedy tokens at " + std::to_string(at) + at_kv);
+        // The copy goes on as its source does: both read the same further prompt, then decode. The shorter prompt's
+        // continuation crosses a chunk boundary of the read grid, the longer one's runs on the wrapped rings.
+        const int kMore = kPrompt < models::museglimmer::kChunk ? 2000 : 1500;
+        const int64_t from = at + 16, end = from + kMore;
+        std::vector<int32_t> more((size_t) kMore);
+        for (int i = 0; i < kMore; ++i) more[(size_t) i] = token_at(from + i + 31);
+        const auto read_more = [&](model::ModelSession& s) {
+            need(s.kv_back(end + 16), "kv_back past the copy");
+            model::PrefillRequest q;
+            q.tokens = more.data();
+            q.n_tokens = kMore;
+            q.pos = from;
+            q.total_tokens = kMore;
+            need(s.prefill_chunk(q), "prefill past the copy");
+            return greedy(s, more[0], end, 16);
+        };
+        const std::vector<int32_t> ref_more = read_more(s0);
+        const std::string past = " after " + std::to_string(kMore) + " more prompt tokens past " + std::to_string(at) + at_kv;
+        check(read_more(s1) == ref_more, "copy_idle_end matches the source's greedy tokens" + past);
+        // A request at another slot's checkpoint: the global cells from the slot, which has since moved on, and the
+        // rings from the checkpoint's saved state.
+        check(s1.can_copy_cells_from(s0, at), "can_copy_cells_from a source that moved on, at " + std::to_string(at) + at_kv);
+        need(s1.copy_cells_from(s0, at), ("copy_cells_from at " + std::to_string(at) + at_kv).c_str());
+        check(restore(s1, state, at), "a checkpoint's rings go into the copy at " + std::to_string(at) + at_kv);
+        need(s1.set_history(prompt.data(), at), "set_history");
+        check(greedy(s1, prompt.back(), at, 16) == ref,
+              "copy_cells_from and the checkpoint's rings match the source's greedy tokens at " + std::to_string(at) + at_kv);
+        check(read_more(s1) == ref_more, "copy_cells_from and the checkpoint's rings match the source's greedy tokens" + past);
     }
 }
 
@@ -307,7 +336,7 @@ int main(int argc, char** argv) {
     for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, split);
     if (split) run(pack, "fp8", drafter, true);
     if (split && drafter) run(pack, "int8", false, true);
-    run_copy(pack, "int8", drafter, split);
+    for (const char* kv : {"int8", "nvfp4"}) run_copy(pack, kv, drafter, split);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }
