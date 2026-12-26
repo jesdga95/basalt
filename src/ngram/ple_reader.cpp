@@ -11,8 +11,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
-#include <deque>
 #include <exception>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -186,8 +186,21 @@ struct Job {
     bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
 };
 
+// A row the cache misses, by the page it starts on.
+struct Miss {
+    uint64_t first;
+    uint32_t in_page;
+    uint32_t row;
+    uint8_t* dst;
+};
+
+constexpr size_t LANES = 3;          // readers beside this one for a wide ticket
+constexpr size_t WIDE_ROWS = 4000;   // missed rows from which a ticket is wide
+constexpr int LANE_WORKERS = 16;     // a lane's issuing threads, where the platform needs any
+
 struct TicketState {
     uint32_t pending = 0;  // jobs not yet completed
+    std::vector<PleReader::Ticket> lanes;              // a wide ticket's parts, one a lane
     std::vector<std::pair<uint32_t, uint8_t*>> split;  // rows read in two parts: cached from `dst` on collect
 };
 
@@ -199,6 +212,9 @@ struct TicketState {
 // (plus `wake`, which is thread-safe), and `done_gen`. The worker holds `mu` only for bookkeeping: it moves queued
 // jobs into slots under it and submits them without it, so an `issue` or `collect` never waits out the submissions.
 // A slot taken from `free_slots` belongs to the worker until it returns it there.
+// A fast drive serves more pages than one thread can submit, reap and copy. So a wide ticket's pages are divided over
+// this reader and its lanes, readers of the same file without a row cache: their rows go to this one's.
+// A lane locks its own `mu`, then its home's; the home never holds `mu` when it calls a lane.
 struct PleReader::Impl {
     DirectFile file;
     const uint8_t* mapped_data = nullptr;   // RAM mode: the table, which the opener keeps in memory
@@ -219,6 +235,12 @@ struct PleReader::Impl {
     size_t ring_pos = 0;
     double delay_us = 0;
     std::string error;
+    std::string path;
+    std::mutex lanes_mu;                  // opens the lanes, with the first wide ticket
+    std::vector<std::unique_ptr<PleReader>> lanes;
+    bool lanes_failed = false;            // they could not be opened: every ticket is read here
+    Impl* home = nullptr;                 // a lane: the reader it belongs to
+    std::vector<std::pair<uint32_t, const uint8_t*>> to_home;   // a lane: rows read and not yet in the home's cache
     // the keep-alive (`set_keepalive`), steady-clock microseconds; `keep_us` 0 = off
     double keep_us = 0;
     double keep_window_us = 0;
@@ -405,13 +427,23 @@ struct PleReader::Impl {
         for (size_t ui = 0; ui < j.uses.size(); ++ui) {
             const Use& u = j.uses[ui];
             std::memcpy(u.dst, buf + u.in_page, u.bytes);
-            if (u.bytes == row_bytes) cache.insert(u.row, buf + u.in_page);
+            if (u.bytes != row_bytes) continue;
+            if (home) to_home.emplace_back(u.row, buf + u.in_page);
+            else cache.insert(u.row, buf + u.in_page);
         }
         auto it = tickets.find(j.ticket);
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
         j.uses.clear();
         free_slots.push_back(s);
         return true;
+    }
+
+    /// A lane's rows into its home's cache (`mu` held). Their slots are not read into again before the next submission.
+    void pass_home() {
+        if (to_home.empty()) return;
+        std::lock_guard<std::mutex> lk(home->mu);
+        for (const auto& [row, bytes] : to_home) home->cache.insert(row, bytes);
+        to_home.clear();
     }
 
     /// Completions (or wake packets) just returned by `file.wait`, applying fault injection.
@@ -432,6 +464,7 @@ struct PleReader::Impl {
             }
             if (!finish(got[i])) ok = false;   // drain the rest of this batch so no completed slot is stranded
         }
+        pass_home();
         return ok;
     }
 
@@ -464,6 +497,7 @@ struct PleReader::Impl {
             if (error.empty()) submit_queued(lk);
             if (!delayed.empty()) {
                 if (!release_delayed() && error.empty()) error = "PleReader: read failed";
+                pass_home();
                 signal_done();
             }
             if (!error.empty()) {
@@ -514,6 +548,16 @@ struct PleReader::Impl {
         }
     }
 
+    uint32_t new_ticket() {               // `mu` held
+        const uint32_t id = next_ticket++;
+        if (next_ticket == 0) next_ticket = 1;
+        return id;
+    }
+    void plan(uint32_t id, const Miss* miss, size_t n);
+    void plan_reads(uint32_t id, const Miss* miss, size_t n, size_t& left);
+    bool open_lanes();
+    void divide(uint32_t id, const Miss* miss, size_t n);
+    void absorb(ReaderStats& from);
 };
 
 PleReader::PleReader() : impl_(new Impl) {}
@@ -529,7 +573,10 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
     if (cache_rows > UINT32_MAX) { err = "PleReader: too many cache slots"; return false; }
     // the table is a section of the model file, which the expert source maps and the loaders read
-    if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
+    if (impl_->home ? !impl_->file.open_again(impl_->home->file, path, err, LANE_WORKERS)
+                    : !impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true))
+        return false;
+    impl_->path = path;
     impl_->row_bytes = row_bytes;
     const uint64_t fsize = impl_->file.size();
     if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
@@ -539,12 +586,12 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     }
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
-    impl_->max_inflight = max_inflight;
     impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * PAGE);
     if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
     impl_->inflight.assign(max_inflight, Job{});
     impl_->free_slots.clear();
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
+    impl_->max_inflight = max_inflight;   // not before its slots are free: `close` waits for those that are not
     try {
         impl_->cache.init(cache_rows, row_bytes);
     } catch (const std::bad_alloc&) {
@@ -592,6 +639,8 @@ bool PleReader::open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err,
 
 void PleReader::close() {
     Impl& m = *impl_;
+    m.lanes.clear();                               // first: their workers put rows into this reader's cache
+    m.lanes_failed = false;
     if (m.worker.joinable()) {
         {
             std::lock_guard<std::mutex> lk(m.mu);
@@ -669,17 +718,9 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         m.tickets[id].pending = 0;
         return Ticket{id};
     }
-    // A row the cache misses, by the page it starts on.
-    struct Miss {
-        uint64_t first;
-        uint32_t in_page;
-        uint32_t row;
-        uint8_t* dst;
-    };
     SmallPod<Miss, 256> miss;
     std::unique_lock<std::mutex> lk(m.mu);
-    const uint32_t id = m.next_ticket++;
-    if (m.next_ticket == 0) m.next_ticket = 1;
+    const uint32_t id = m.new_ticket();
     const double now = now_us();
     const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
     m.last_issue_us = now;
@@ -709,6 +750,121 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     // the ticket is known before its reads are planned; it completes once every page it counts is read
     m.tickets[id].pending = 1;
     lk.unlock();
+    try {
+        if (miss.size() >= WIDE_ROWS && m.open_lanes()) m.divide(id, miss.data(), miss.size());
+        else m.plan(id, miss.data(), miss.size());
+    } catch (...) {   // out of host memory: the caller gets no ticket, so the reads into its rows end here
+        std::string ignored;
+        collect(Ticket{id}, ignored);
+        throw;
+    }
+    return Ticket{id};
+}
+
+bool PleReader::Impl::open_lanes() {
+    std::lock_guard<std::mutex> lk(lanes_mu);
+    if (lanes_failed || !lanes.empty()) return !lanes.empty();
+    lanes_failed = true;
+    try {
+        std::vector<std::unique_ptr<PleReader>> made;
+        std::string ignored;
+        for (size_t i = 0; i < LANES; ++i) {
+            made.push_back(std::make_unique<PleReader>());
+            made.back()->impl_->home = this;
+            if (!made.back()->open(path, table_offset, n_rows, max_inflight, 0, ignored, row_bytes)) return false;
+            made.back()->set_injected_delay_us(delay_us);
+        }
+        lanes = std::move(made);
+        lanes_failed = false;
+    } catch (const std::bad_alloc&) {}
+    return !lanes_failed;
+}
+
+/// A wide ticket's rows by the page they start on, each part planned on a thread of its own.
+void PleReader::Impl::divide(uint32_t id, const Miss* miss, size_t n) {
+    std::vector<std::vector<Miss>> part;
+    std::vector<std::exception_ptr> failed;
+    std::vector<Ticket> ids;
+    std::vector<std::thread> threads;
+    try {
+        part.resize(lanes.size() + 1);
+        failed.resize(part.size());
+        for (auto& p : part) p.reserve(n / part.size() + n / 16);
+        for (size_t i = 0; i < n; ++i) part[(size_t) (miss[i].first / PAGE % part.size())].push_back(miss[i]);
+        threads.reserve(lanes.size());
+        for (auto& lane : lanes) {
+            std::lock_guard<std::mutex> lk(lane->impl_->mu);
+            ids.push_back(Ticket{lane->impl_->new_ticket()});
+            lane->impl_->tickets[ids.back().id].pending = 1;
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        tickets[id].lanes = ids;
+    } catch (...) {   // nothing is asked for yet
+        for (size_t i = 0; i < ids.size(); ++i) {
+            std::lock_guard<std::mutex> lk(lanes[i]->impl_->mu);
+            lanes[i]->impl_->tickets.erase(ids[i].id);
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        tickets[id].pending = 0;
+        throw;
+    }
+    const auto run = [&](size_t i) noexcept {   // part 0 is this reader's
+        try {
+            if (i == 0) plan(id, part[0].data(), part[0].size());
+            else lanes[i - 1]->impl_->plan(ids[i - 1].id, part[i].data(), part[i].size());
+        } catch (...) {
+            failed[i] = std::current_exception();
+        }
+    };
+    for (size_t i = 1; i < part.size(); ++i) {
+        try {
+            threads.emplace_back(run, i);
+        } catch (const std::exception&) {   // no thread to be had: planned on this one
+            run(i);
+        }
+    }
+    run(0);
+    for (std::thread& t : threads) t.join();
+    for (const std::exception_ptr& e : failed)
+        if (e) std::rethrow_exception(e);
+}
+
+/// A lane's counts since the last call, into this reader's (`mu` held).
+void PleReader::Impl::absorb(ReaderStats& from) {
+    stats.dedup_rows += from.dedup_rows;
+    stats.reads += from.reads;
+    stats.bytes += from.bytes;
+    stats.submit_us += from.submit_us;
+    stats.late_injected += from.late_injected;
+    const double sum = stats.read_us_sum + from.read_us_sum;
+    try {
+        for (const float us : from.read_us) record_latency(us);
+    } catch (const std::bad_alloc&) {}   // samples for the percentiles only
+    stats.read_us_sum = sum;
+}
+
+/// Plans the reads of one ticket's missed rows and hands them to the worker. When it throws, the ticket completes with
+/// the reads handed over so far.
+void PleReader::Impl::plan(uint32_t id, const Miss* miss, size_t n) {
+    size_t left = 1;   // the ticket's pages not yet with the worker; until they are counted, the one `issue` set
+    try {
+        plan_reads(id, miss, n, left);
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(mu);
+        TicketState& ts = tickets[id];
+        ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) left);
+        ts.split.clear();   // a row may lack a part: it must not reach the cache
+        signal_done();
+        cv_work.notify_one();
+        file.wake();
+        throw;
+    }
+}
+
+void PleReader::Impl::plan_reads(uint32_t id, const Miss* miss, size_t n_miss, size_t& left) {
+    Impl& m = *this;
+    const uint32_t rb = row_bytes;
+    std::unique_lock<std::mutex> lk(mu, std::defer_lock);
     // Expand every missed row into its 1 (or 2, when straddling a 4 KiB boundary) page slices, then sort and group
     // by page offset so any second page of a straddling row coalesces with rows starting on that same page.
     struct Part {
@@ -716,9 +872,10 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         Use use;
     };
     SmallPod<Part, 320> parts;
-    parts.reserve(miss.size() + miss.size() / 16 + 1);
+    parts.reserve(n_miss + n_miss / 16 + 1);
     std::vector<std::pair<uint32_t, uint8_t*>> split;
-    for (const Miss& x : miss) {
+    for (size_t i = 0; i < n_miss; ++i) {
+        const Miss& x = miss[i];
         const uint32_t head_bytes = std::min(rb, PAGE - x.in_page);
         parts.push_back(Part{x.first, Use{x.row, x.in_page, x.dst, head_bytes}});
         if (head_bytes < rb) {
@@ -758,6 +915,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         TicketState& ts = m.tickets[id];
         if (first_batch) {
             ts.pending = (uint32_t) pages;
+            left = pages;
             ts.split = std::move(split);
             m.stats.dedup_rows += dedup;
         }
@@ -766,10 +924,12 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         const bool failed = !m.error.empty();
         if (failed) {
             ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) n_batch);
+            left -= n_batch;
         } else {
             for (size_t p = p0; p < p1; ++p) {
                 const uint32_t a = start[order[p]], b = start[order[p] + 1];
                 Job& j = m.queue.emplace_back();
+                --left;
                 j.ticket = id;
                 j.offset = parts[a].page;
                 j.uses.reserve(b - a);
@@ -794,14 +954,21 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             enqueue_range(p0, p1, p1 == pages);
         }
     }
-    return Ticket{id};
 }
 
 bool PleReader::ready(Ticket t) const {
     Impl& m = *impl_;
-    std::lock_guard<std::mutex> lk(m.mu);
-    const auto it = m.tickets.find(t.id);
-    return it == m.tickets.end() || it->second.pending == 0 || !m.error.empty();
+    std::vector<Ticket> parts;
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        const auto it = m.tickets.find(t.id);
+        if (it == m.tickets.end() || !m.error.empty()) return true;
+        if (it->second.pending != 0) return false;
+        parts = it->second.lanes;
+    }
+    for (size_t i = 0; i < parts.size(); ++i)
+        if (!m.lanes[i]->ready(parts[i])) return false;
+    return true;
 }
 
 bool PleReader::collect(Ticket t, std::string& err, bool spin) {
@@ -814,6 +981,25 @@ bool PleReader::collect(Ticket t, std::string& err, bool spin) {
         const auto current = m.tickets.find(t.id);
         return current == m.tickets.end() || current->second.pending == 0;
     };
+    if (!it->second.lanes.empty()) {   // a wide ticket: its parts first, without `mu`
+        const std::vector<Ticket> parts = std::move(it->second.lanes);
+        lk.unlock();
+        std::string failed;
+        ReaderStats counts[LANES];
+        for (size_t i = 0; i < parts.size(); ++i) {
+            m.lanes[i]->collect(parts[i], failed, spin);
+            std::lock_guard<std::mutex> lane(m.lanes[i]->impl_->mu);
+            std::swap(counts[i], m.lanes[i]->impl_->stats);
+            m.lanes[i]->impl_->ring_pos = 0;
+        }
+        lk.lock();
+        for (ReaderStats& c : counts) m.absorb(c);
+        if (!failed.empty() && m.error.empty()) {   // a lane that failed fails the reader
+            m.error = failed;
+            m.cancel_queued();
+            m.signal_done();
+        }
+    }
     // Spin before sleeping: a decode ticket completes within a few page reads, and a thread woken from the
     // condition variable resumes late and often on another core. The lock is only taken when the worker signals.
     if (!done()) {
@@ -835,7 +1021,12 @@ bool PleReader::collect(Ticket t, std::string& err, bool spin) {
         m.tickets.erase(it);
         return false;
     }
-    for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
+    if (m.home) {
+        std::lock_guard<std::mutex> home(m.home->mu);
+        for (const auto& [row, dst] : it->second.split) m.home->cache.insert(row, dst);
+    } else {
+        for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
+    }
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);
     return true;
@@ -865,6 +1056,8 @@ void PleReader::rearm_keepalive() {
 }
 
 void PleReader::set_injected_delay_us(double delay_us) {
+    std::lock_guard<std::mutex> lanes(impl_->lanes_mu);
+    for (auto& lane : impl_->lanes) lane->set_injected_delay_us(delay_us);
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->delay_us = delay_us < 0 ? 0 : delay_us;
 }
@@ -876,6 +1069,8 @@ ReaderStats PleReader::snapshot() const {
 }
 void PleReader::reset_stats() {
     Impl& m = *impl_;
+    std::lock_guard<std::mutex> lanes(m.lanes_mu);
+    for (auto& lane : m.lanes) lane->reset_stats();
     std::lock_guard<std::mutex> lk(m.mu);          // the worker may be counting a keep-alive read
     m.stats = ReaderStats{};
     m.ring_pos = 0;

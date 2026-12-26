@@ -239,6 +239,13 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     return finish_open(path, err, workers);
 }
 
+bool DirectFile::open_again(const DirectFile& other, const std::string& path, std::string& err, int workers) {
+    if (!other.is_open()) { err = "DirectFile: not open: " + path; return false; }
+    // `other` shares no delete access, so its file cannot be renamed or replaced while it is open.
+    // The path must not lead through a link that is pointed elsewhere meanwhile.
+    return open(path, err, workers, /*mapped_elsewhere=*/!other.impl_->no_buffering);
+}
+
 bool DirectFile::create_rw(const std::string& path, std::string& err, int workers) {
     return create_rw_body(path, err, workers, /*exclusive=*/false);
 }

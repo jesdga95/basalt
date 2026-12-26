@@ -47,6 +47,9 @@ public:
     /// reads one at a time; Linux still prefers `O_DIRECT` when the file system supports it. The alignment contract
     /// does not change.
     bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false);
+    /// Opens the file `other` has open once more, with requests of its own; `path` is the one `other` was opened with.
+    /// It is that same file even when another one has taken its name since.
+    bool open_again(const DirectFile& other, const std::string& path, std::string& err, int workers = 0);
     /// Creates or truncates a read-write backing file for aligned async reads (`submit`/`wait`) and aligned
     /// synchronous positional I/O (`read_all`/`write_all`). Uses direct I/O when supported, falling back to buffered
     /// I/O (`bypasses_cache() == false`) if the filesystem rejects it.  The file is marked sparse where the platform

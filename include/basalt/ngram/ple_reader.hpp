@@ -11,7 +11,7 @@
 //
 // `issue` also serves prefill: pass all 16 x N rows of a chunk; pages are deduplicated, read one page per request
 // in a scattered order and kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk
-// computes.
+// computes. A ticket of thousands of missed rows is divided over several threads, each `max_inflight` deep.
 //
 // The cache allocates eight bytes of index per slot up front and row data in blocks of up to 4096 slots on demand.
 // Each set evicts its least recently used row. Capacity rounds down to a multiple of eight. Zero disables it.
@@ -99,6 +99,7 @@ public:
 
     /// Read with no ticket in flight (the worker updates these while reads are outstanding; with the keep-alive
     /// on it may also be counting a keep-alive read - `snapshot` takes a consistent copy).
+    /// The reads of a ticket divided over several threads count once it is collected.
     const ReaderStats& stats() const;
     ReaderStats snapshot() const;
     void reset_stats();
