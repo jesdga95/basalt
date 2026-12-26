@@ -41,7 +41,8 @@ bool Verifier::WindowRecorder::run() {
                    !(loop_adapter().loaded() && loop_adapter().step(step_hi - 1).is_core_end);
     const auto& la = loop_adapter();
     const bool looped = la.loaded();
-    cur_pending = false;
+    // a later stage of a layer split starts with the write the stage before it handed over (inputs())
+    cur_pending = step_lo > 0 && !cvec().covers(step_lo - 1);
     for (int64_t step = step_lo; step < step_hi; ++step) {
         if (looped) {
             const auto& st = la.step(step);

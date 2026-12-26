@@ -206,7 +206,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         // tail's combine kernel (PDL2) or the tensor-core experts' last kernel (down, or the window's combine)
         const int64_t prev_l = step > step_lo ? step_phys(step - 1) : -1;
         const bool after_tiles = step > step_lo && !dm && v_.ar_on() && v_.tile_layer(prev_l) && !cvec().covers(prev_l);
-        const bool after_kernel = pdl && (dm || after_tiles) && dec_hc && cur_pending && !(l == 1 && ple_on);
+        const bool after_kernel = pdl && step > step_lo && (dm || after_tiles) && dec_hc && cur_pending && !(l == 1 && ple_on);
         PdlScope ps(pdl, !after_kernel);
         if (dec_hc) {
             HcFusedArgs h = hc_args(0, pending, v_.inj2_, v_.inj_);
