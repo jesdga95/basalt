@@ -549,7 +549,8 @@ class EngineSlots:
 
         def held_prefix(b):
             m = meet[b]
-            own_turn = b in turns and session is not None and self.slot_owner.get(b) == session
+            # Rank an unowned turn for a sessionless chat before choosing the best slot.
+            own_turn = b in turns and self.slot_owner.get(b) == session
             return m if 0 < m < size and (m >= self.slot_held[b] or own_turn) else 0
 
         def shared_head(b):
@@ -571,11 +572,8 @@ class EngineSlots:
 
         def place(pool: list[int]) -> int:
             # a short shared start is not worth the longer conversation it would overwrite while a slot is empty
-            # (the slot this request's last pass ended in stays its choice, and so does an unowned slot whose latest turn
-            # the prompt continues: its checkpoint may only be restored there)
+            # (the slot this request's last pass ended in stays its choice)
             top = best(pool)
-            if session is None and top not in self.slot_owner and top in turns:
-                return top
             own_pass = top == prefer and self.slot_owner.get(top) in (None, session)
             head = 0 if own_pass or held_prefix(top) > 0 or is_cancelled(top) else shared_head(top)
             empty = [b for b in pool if self.slot_held[b] == 0]
