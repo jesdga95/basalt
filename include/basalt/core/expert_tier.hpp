@@ -177,6 +177,8 @@ struct ExpertTierSpec {
     int mxfp4_sector_layers = 0;
     bool weight_home_copies = false;        ///< distribute elastic ext_ copy slots by layer_weights when homes_.main > 0
     bool prefer_copy_on_cold_tie = false;   ///< prefer evicting a cold ext_ copy slot over a base home on equal capacity
+    bool refill_beside_windows = false;     ///< the model calls refill() behind its windows: displaced ext_ copies come back there, a
+                                            ///< few a window (with experts in the file, whose reads move RAM places, all at once)
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -323,6 +325,9 @@ public:
     /// During an external loan, even the free VRAM can already be promised. Borrow scratch entirely from the
     /// remaining copies and restore only up to the saved segmented arena boundary when the scratch is released.
     int64_t mapped_base() const { return cache_.mapped_bytes(); }
+    /// Behind a window's launch: queues at most `n` copies, with the promotions already queued, of displaced experts into free
+    /// slots. They land with the next settle().
+    void refill(int n);
     int64_t mapped_ext() const { const int64_t m = ext_.mapped_bytes(); return m > (int64_t) ext_lent_bytes_ ? m - (int64_t) ext_lent_bytes_ : 0; }
     bool lend_bytes(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
     bool reclaim_to(int64_t boundary, std::string& err);
@@ -783,6 +788,8 @@ private:
     int64_t ext_slots() const;
     int64_t ext_live_n(int layer) const;
     int64_t ext_live_slots() const;
+    bool refill_ = false;                   ///< recall_ holds experts that refill() brings back,
+    int refill_at_ = 0;                     ///< from this layer on
     std::vector<int32_t> ext_phys_;         ///< [ext logical slot] physical slot in ext_ (empty when identity)
     std::vector<int64_t> ext_live_;         ///< [layer] active ext_ slots while ext_lent_bytes_ > 0 (empty when full)
     uint64_t ext_lent_bytes_ = 0;           ///< ext_ mapped tail on loan as prompt scratch

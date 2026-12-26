@@ -766,6 +766,7 @@ void ExpertTier::grow_start(bool live_fit) {
         basalt::log::info(s_.area.c_str(), "VRAM expert tier %lld of %d experts per layer (%lld beside the prompt workspaces)",
                           (long long) (per_layer_ + n), n_expert_, (long long) per_layer_);
     if (direct_vram_ssd_) seed_direct_ext();
+    else if (recalled() && live_fit && s_.refill_beside_windows && !reads_.is_open()) refill_ = true;
     else if (recalled()) restore_enqueue(true);   // what a shrink or lend took off the card goes back first
     else seed_copies_enqueue(n, /*base_shares=*/false);
 }

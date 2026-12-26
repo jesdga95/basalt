@@ -1,5 +1,5 @@
-// tests/core/expert_tier_grow_test_ext.inc - cases 9a..9e (weighted ext_, explicit cap, cold-tie eviction,
-// grouped mixed-swap issue, and contiguous-tail ext_ scratch loans), included inside case 9 of expert_tier_grow_test.cpp.
+// tests/core/expert_tier_grow_test_ext.inc - cases 9a..9f (weighted ext_, explicit cap, cold-tie eviction,
+// grouped mixed-swap issue, contiguous-tail ext_ scratch loans, and their refill behind the windows), included inside case 9 of expert_tier_grow_test.cpp.
 
             // 9a. Weighted ext_ under automatic single-card mixed-home sizing + shrink/grow(live_fit).
             {
@@ -369,5 +369,63 @@
                     CHECK(tier.mapped_ext() > 0);
                     CHECK(tier.most_off_without_ext(kLayers) == kExperts - nh);
                     CHECK(verify_all_resident(tier, 0, data, blob, n_restored) && n_restored == full_slots);
+                }
+            }
+
+            // 9f. With refill_beside_windows a returned loan and a regrown arena open empty, and refill() brings the displaced
+            // experts back a few a call: the same ones, bit-exact, each on the card only once it has landed.
+            {
+                uint64_t fb = 0, tb = 0;
+                CHECK(core::device_memory(-1, fb, tb, why));
+                auto sp = make_spec(0, /*keep_homes=*/true, "refill-beside-windows");
+                sp.diag_tier_ram = -1;
+                sp.diag_tier_vram = -1;
+                sp.weight_home_copies = true;
+                sp.refill_beside_windows = true;
+                sp.layer_weights = {1.8f, 1.4f, 0.5f, 0.3f};
+                sp.victim_half_life = 64;
+                core::ExpertTier::Reserve res;
+                res.homes = fb - home_room;
+                res.beside_homes = fb - total_room;
+                res.modules = 0;
+                auto tier_p = std::make_unique<core::ExpertTier>(sp);
+                auto& tier = *tier_p;
+                core::LoadPlan plan;
+                core::Loader loader;
+                const bool ok = tier.open(res, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+                CHECK(ok);
+                if (ok) {
+                    const int64_t homes = kLayers * tier.main_card_homes(), full = tier.slots();
+                    const auto on_card = [&] {
+                        std::vector<uint8_t> v;
+                        for (int l = 0; l < kLayers; ++l)
+                            for (int e = 0; e < kExperts; ++e) v.push_back(tier.locate(l, e).dev != nullptr);
+                        return v;
+                    };
+                    const std::vector<uint8_t> before = on_card();
+                    const auto refilled = [&] {
+                        int n = 0, calls = 0;
+                        CHECK(verify_all_resident(tier, 0, data, blob, n) && n < full);
+                        const int away = (int) full - n;
+                        for (int last = -1; n > last && calls < 1000; ++calls) {
+                            last = n;
+                            tier.refill(5);
+                            int landed = 0;
+                            CHECK(verify_all_resident(tier, 0, data, blob, landed) && landed == n);   // none before settle()
+                            tier.settle();
+                            CHECK(verify_all_resident(tier, 0, data, blob, n) && n - last <= 5);
+                        }
+                        CHECK(n == full && on_card() == before && calls == (away + 4) / 5 + 1);
+                    };
+                    uint64_t live = 0, all = 0;
+                    CHECK(core::device_memory(-1, live, all, why));
+                    const uint64_t slot_b = (blob + 255) / 256 * 256, staging = 2 * (uint64_t) (kExperts - homes / kLayers) * slot_b;
+                    const uint64_t half = (live > tier.free_floor() ? live - tier.free_floor() : 0) + (uint64_t) tier.mapped_ext() / 2;
+                    CHECK(half > staging && tier.lend_ext(half - staging, kLayers, slot_b, kExperts));
+                    CHECK(tier.slots() > homes && tier.slots() < full && tier.reclaim(err, /*restore=*/true) && tier.slots() == full);
+                    refilled();
+                    tier.shrink();
+                    CHECK(tier.slots() == homes && tier.grow(/*live_fit=*/true) && tier.slots() == full);
+                    refilled();
                 }
             }

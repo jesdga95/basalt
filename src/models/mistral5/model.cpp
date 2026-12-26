@@ -721,7 +721,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         req.diag_tier_ram < 0 && req.diag_tier_vram < 0)
         s.weight_home_copies = true;
     if (req.gpus.cards.size() <= 1 && !req.diag_tier_frozen && req.diag_tier_ram < 0 && req.diag_tier_vram < 0)
-        s.prefer_copy_on_cold_tie = true;
+        s.prefer_copy_on_cold_tie = s.refill_beside_windows = true;
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();

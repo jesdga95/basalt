@@ -445,7 +445,13 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         ext_live_.clear();
         ext_loan_zero_pending_ = true;
         ++backing_epoch_;
-        if (restore_lent) {
+        if (restore_lent && s_.refill_beside_windows && !reads_.is_open()) {
+            refill_ = true;
+            if (!finish_bulk()) {
+                err = s_.name + ": failed to clear returned VRAM expert slots";
+                return false;
+            }
+        } else if (restore_lent) {
             if (!restore(true)) {
                 tier_failed_ = true;
                 err = s_.name + ": failed to restore the VRAM expert tier";
@@ -531,6 +537,33 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)", (long long) n,
                           (long long) want, (long long) (free_b >> 20));
     return true;
+}
+
+void ExpertTier::refill(int n) {
+    if (!refill_ || tier_failed_ || ext_per_layer_ <= 0 || ext_lent_bytes_ > 0 || recall_.empty()) return;
+    const int64_t nb = base_slots();
+    const auto owned = [&](int l, int e) {   // resident, or on its way to a slot
+        if (res_[(size_t) l * n_expert_ + e] >= 0) return true;
+        const auto in = [&](int64_t lo, int64_t c) {
+            return std::find(owner_.begin() + lo, owner_.begin() + lo + c, e) != owner_.begin() + lo + c;
+        };
+        return in(base_lo_[(size_t) l], live_n(l)) || in(nb + ext_lo(l), ext_live_n(l));
+    };
+    n -= (int) queue_.size();
+    // One expert a layer and round, so that every layer's most recently used come first. A layer is done when it has no
+    // expert or no free slot left; what use brought in meanwhile stays.
+    int done = 0;
+    for (; n > 0 && done < n_layers_; refill_at_ = (refill_at_ + 1) % n_layers_) {
+        std::vector<int32_t>& r = recall_[(size_t) refill_at_];
+        size_t i = 0;
+        while (i < r.size() && (!pinned(refill_at_, r[i]) || owned(refill_at_, r[i]))) ++i;
+        const bool put = i < r.size() && bulk_place(refill_at_, r[i], stamp_[(size_t) refill_at_ * n_expert_ + r[i]]);
+        if (i < r.size() && !put) r.clear();
+        else r.erase(r.begin(), r.begin() + (ptrdiff_t) std::min(i + 1, r.size()));
+        if (put) --n, done = 0;
+        else ++done;
+    }
+    refill_ = done < n_layers_;
 }
 
 }  // namespace basalt::core

@@ -30,6 +30,8 @@ namespace {
 // Step-0 RAM fallback pays off when the drafter has most experts off-card and the card's attention and shared MLP hide
 // most of the host round-trip. Larger cards finish the GPU side sooner and expose the CPU wait.
 constexpr int kDraftRamMaxSms = 96;
+// The copies a window carries at most when a prompt's loan comes back: about 4 ms of a PCIe 5.0 x8 link, less than a window.
+constexpr int kRefillCopies = 32;
 }  // namespace
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
@@ -635,7 +637,11 @@ void TierExperts::issue_copies() {
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     learn_and_issue_ordered(
         p.learn_layers, p.layers_per_event,
-        [&](std::string& err) { return p.learn(err, /*wait_merge=*/true) && p.copies.submit(err); },
+        [&](std::string& err) {
+            if (!p.learn(err, /*wait_merge=*/true)) return false;
+            p.tier->refill(kRefillCopies);
+            return p.copies.submit(err);
+        },
         [&](int l, int group) {
             const int lo = group * p.layers_per_event;
             if (l != lo) return;
