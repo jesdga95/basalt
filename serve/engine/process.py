@@ -232,6 +232,19 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
         if self.batch:
             self._tl.read_ms = value
 
+    # `read_tokens`: prompt tokens actually read by the request in progress, summed over its engine runs.
+    @property
+    def read_tokens(self) -> int | None:
+        if self.batch:
+            return getattr(self._tl, "read_tokens", None)
+        return self.__dict__.get("_read_tokens")
+
+    @read_tokens.setter
+    def read_tokens(self, value: int | None):
+        self.__dict__["_read_tokens"] = value
+        if self.batch:
+            self._tl.read_tokens = value
+
     # Net read milliseconds and tokens across the request's reporting runs. None means no run reported them.
     @property
     def net_read(self) -> tuple[float, int] | None:
@@ -749,7 +762,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
         if len(f) >= 13:                                  # decode lookups read from the expert file
             self.last.update(file_reads=int(f[12]))
         if len(f) >= 15:                                  # prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
+            read_n = int(f[14])
+            self.last.update(prompt_read=read_n)
+            self.read_tokens = (getattr(self, "read_tokens", None) or 0) + read_n
         if len(f) >= 16:                                  # experts read over PCIe
             self.last.update(offloaded=int(f[15]))
         if len(f) >= 17:                                  # decode windows of this run
@@ -759,18 +774,27 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
             self.last.update(read_ms=read_ms, read_n=read_n)
             prior_ms, prior_n = self.net_read or (0.0, 0)
             self.net_read = prior_ms + read_ms, prior_n + read_n
-        if REQUEST_LINES:
+        if REQUEST_LINES and not getattr(self, "batch", 0):
             self._echo_request()
 
-    def _echo_request(self) -> None:
+    def _echo_request(self, d: dict | None = None, *, prompt_read: int | None = None) -> None:
         """--request-lines: one stdout line for the request the last DONE ended."""
-        d = self.last
-        read, gen = d.get("prompt_read", 0), d["generated"]
-        print("[server] request prompt %d cached %d output %d prompt_read %.0f ms total %.0f ms prefill %.1f tok/s "
-              "decode %.1f tok/s" % (d["prompt_tokens"], d.get("reused", 0), gen, d["prompt_ms"],
-                                     d["prompt_ms"] + d["decode_ms"],
-                                     1000.0 * read / d["prompt_ms"] if d["prompt_ms"] > 0 else 0.0,
-                                     1000.0 * gen / d["decode_ms"] if d["decode_ms"] > 0 else 0.0), flush=True)
+        if not REQUEST_LINES:
+            return
+        d = self.last if d is None else d
+        if not isinstance(d, dict) or "prompt_tokens" not in d or "generated" not in d:
+            return
+        read = d.get("prompt_read", 0) if prompt_read is None else prompt_read
+        gen = d["generated"]
+        prompt_ms, decode_ms = d["prompt_ms"], d["decode_ms"]
+        try:
+            print("[server] request prompt %d cached %d output %d prompt_read %.0f ms total %.0f ms prefill %.1f tok/s "
+                  "decode %.1f tok/s" % (d["prompt_tokens"], d.get("reused", 0), gen, prompt_ms,
+                                         prompt_ms + decode_ms,
+                                         1000.0 * read / prompt_ms if prompt_ms > 0 else 0.0,
+                                         1000.0 * gen / decode_ms if decode_ms > 0 else 0.0), flush=True)
+        except OSError:
+            pass
 
     @staticmethod
     def sampling_keys(sampling: dict) -> str:
