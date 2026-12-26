@@ -39,8 +39,9 @@ def stream_request(handler):
 def _chunks_of(lines):
     """The body's lines after the request's as StreamingInputs: blank lines skipped, each one a {"prompt":
     text} or {"prompt_tokens": [ids]} object, with its optional "sampling" overrides and "max_tokens" cap
-    (0 or -1: the rest of the context). ValueError for a line that is not one; the pump carries it to the
-    session, which ends with it."""
+    (0 or -1: the rest of the context). An ids chunk may also carry "multi_modal_data": {"image": "data:..."} -
+    one data-URI image, the caller's ids holding the vision wrapper with one pad. ValueError for a line that is
+    not one; the pump carries it to the session, which ends with it."""
     for line in lines:
         line = line.strip()
         if not line:
@@ -60,6 +61,14 @@ def _chunks_of(lines):
                 raise ValueError("prompt: a string")
         elif not isinstance(prompt, list) or not all(isinstance(t, int) and not isinstance(t, bool) for t in prompt):
             raise ValueError("prompt_tokens: a list of token ids")
+        mm = obj.get("multi_modal_data")
+        if mm is not None:
+            if has_text:
+                raise ValueError("multi_modal_data: an image rides a token-id chunk; text and images meet on the chat route")
+            if not isinstance(mm, dict) or set(mm) != {"image"} or not isinstance(mm["image"], str):
+                raise ValueError('multi_modal_data: {"image": "data:..."} - one image, a data URI')
+            if not mm["image"].startswith("data:"):
+                raise ValueError("multi_modal_data: this route reads data: URIs only")
         sampling = obj.get("sampling")
         if sampling is not None and not isinstance(sampling, dict):
             raise ValueError("sampling: a JSON object")
@@ -71,7 +80,7 @@ def _chunks_of(lines):
                 _checked_max_tokens(own, "max_new")
             except ValueError:
                 raise ValueError("sampling.max_new: expected an integer >= -1") from None
-        yield StreamingInput(prompt, own)
+        yield StreamingInput(prompt, own, mm)
 
 
 class RawRoutes:
