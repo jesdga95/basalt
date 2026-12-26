@@ -113,6 +113,7 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
     res.beside_homes = res.homes - kModuleRoom;
+    res.lendable_prompt_room = sizing.prompt_room;
     res.modules = kModuleRoom;
     return res;
 }

@@ -870,7 +870,7 @@ bool ExpertTier::plan_ext(std::string& err) {
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
         ext_n_ = 0;
     } else {
-        const uint64_t r = (homes_.main > 0 ? 0 : reserve_) + modules_;
+        const uint64_t r = (homes_.main > 0 ? ext_reserve_ : reserve_) + modules_;
         const int64_t uniform_ext = core::policy::grow_slots(free_b, r, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
@@ -884,6 +884,7 @@ bool ExpertTier::plan_ext(std::string& err) {
     }
     grow_start();
     if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
+    if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_per_layer_)) { err = core::exact_slots_refusal(s_.expert_cache, per_layer_ + ext_per_layer_, " per layer", free_b, s_.vram_reserve_mib); return false; }
     return true;
 }
 
@@ -915,7 +916,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
         ext_n_ = 0;
     } else {
-        const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+        const uint64_t room = (homes_.main > 0 ? ext_reserve_ : reserve_) + (token_ > 0 ? 0 : modules_);
         const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);

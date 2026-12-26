@@ -239,6 +239,7 @@ public:
         /// the homes and the staging's room come from one reading of the free memory
         uint64_t per_off = 0;
         uint64_t beside_homes = 0; ///< beside homes and the copies next to them, where a short prompt's workspaces fit
+        uint64_t lendable_prompt_room = 0; ///< prompt-only portion of `beside_homes` fillable with lendable ext_ copies
         uint64_t modules = 0;      ///< ... until a first token has loaded the kernel modules
         /// Of `copies` and `homes`, the caches of one whole-context conversation, which grow into that room: what a KV floor
         /// held before the tier stands for (0: the reserves are workspaces alone and the caches grow into the tier's slots).
@@ -505,7 +506,6 @@ public:
 private:
     bool plan_ext(std::string& err);
     bool lend_ext_only(uint64_t beside);
-    int64_t clamp_ext_grow() const;
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.
     struct Pending {
@@ -747,7 +747,7 @@ private:
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;
-    uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0;
+    uint64_t one_each_ = 0, reserve_ = 0, ext_reserve_ = 0, modules_ = 0;
     uint64_t start_floor_ = 0, free_floor_ = 0;
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
