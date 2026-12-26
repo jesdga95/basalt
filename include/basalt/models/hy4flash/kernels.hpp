@@ -5,10 +5,14 @@
 // synchronises).
 #pragma once
 
+#include "basalt/models/hy4flash/kv_row.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace basalt::models::hy4flash {
+
+constexpr int kMaxWindow = 8;   // rows of a session's own decode window, and of a product's tile
 
 // ---- attention ----------------------------------------------------------------------------------------------------
 
@@ -23,6 +27,8 @@ struct MlaArgs {
     /// axis otherwise; null: every pair turns by the cell index, as text does.
     const int32_t* cell_rope = nullptr;
     int sec_h = 0, sec_w = 0;
+    KvRow row = KvRow::Fp8;   ///< format of the byte-addressed cache overloads
+    bool block_local = false;   ///< draft scratch starts at row zero regardless of the rotary position
 };
 
 /// A product per head over Q8_0 rows, for n_tok tokens: y[t][h][r] = w[h * rows + r] . x[t][h] for h < heads, r < rows, over `k`
@@ -44,7 +50,8 @@ void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const 
 
 /// The same with an FP8 cache: vLLM's fp8_ds_mla rows of kFp8RowBytes: 512 E4M3 codes of the BF16-rounded latent, four fp32 scales
 /// (one per 128 codes, 2^ceil(log2(max(amax / 448, 1e-4)))), then the 64 rope values as BF16.
-constexpr int kFp8RowBytes = 656;
+constexpr int kFp8RowBytes = kv_row_bytes(KvRow::Fp8);
+/// Byte overloads use a.row for the packed format and kv_row_bytes(a.row) for the cell stride.
 void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,
                  int n_tok, int ring, float* qcur, uint8_t* cache, void* stream);
 
@@ -138,6 +145,7 @@ void idx_select(const float* scores, int n_pool, int k, int pool, int tail0, int
 
 /// The same for `rows` rows at once: row t has q[t][heads][dim], w[t][heads], and meta[t] = {pools, tail0, tail_n} (device); its scores
 /// go to scores[t * stride ..] (stride >= max_pool), its cells to cells[t * cells_stride ..]. A row with pools <= k is left alone.
+/// For rows <= kMaxWindow, scoring each row separately must produce the same bits.
 void idx_scores_rows(const float* q, const float* w, const uint16_t* pooled, const int32_t* meta, int max_pool, int rows, const IndexerArgs& a,
                      float* scores, int stride, void* stream);
 void idx_select_rows(const float* scores, int stride, const int32_t* meta, int rows, int k, int pool, int32_t* cells, int cells_stride, void* stream);
@@ -203,6 +211,19 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tok, int K, int n, float* out, void* stream);
 /// out[t][i] = sum_k w[t * K + k] * rows[(t * K + k) * n + i] for k < K, fp16 rows to fp32 out.
 void weighted_sum_tokens_f16(const uint16_t* rows, const float* w, int n_tok, int K, int n, float* out, void* stream);
+
+// ---- the STQ / EXL3 prompt path ------------------------------------------------------------------------------------
+
+/// dst[r][c] = fp16(x[tok[r] * n + c]), r < rows: a launch's rows gathered from the latent and narrowed for the FP16 GEMMs.
+void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
+/// h[t][j] = fp16(clamp(gu[t][2j]) * sigmoid(gu[t][2j]) * clamp(gu[t][2j + 1])) with gate capped at `limit` and up clamped
+/// to [-limit, limit] (limit 0: unclamped) -- the gate/up GEMM's interleaved rows read by the down GEMM's activation.
+void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream);
+/// dst[i] = fp16(x[i]), i < total: the chunk's latent rows narrowed once per layer, so the main card's and the second
+/// card's products gather FP16 rows at half the copy volume.
+void f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream);
+/// dst[r][c] = x_f16[tok[r] * n + c], r < rows: a launch's rows gathered from the chunk's FP16 latent rows.
+void gather_f16_to_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
 
 // ---- hyper-connection streams -------------------------------------------------------------------------------------
 

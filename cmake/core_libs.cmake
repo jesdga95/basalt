@@ -135,6 +135,8 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
+                        src/kernels/cuda/tp_rows.cu
+                        src/kernels/cuda/tp_packed.cu
                         src/kernels/cuda/tp_head.cu
                         src/kernels/cuda/adapter.cu
                         src/kernels/cuda/adapter_experts.cu
@@ -233,7 +235,7 @@ target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
 add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_lookup.cpp
-  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/tier_reports.cpp)
+  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/expert_tier_share.cpp src/core/tier_reports.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
@@ -246,12 +248,24 @@ if(BUILD_TESTING)
   basalt_embed_manifest(file_expert_source_test)
   basalt_cpu_test(NAME file_expert_source_test COMMAND file_expert_source_test)
   set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 60)
+  # both expert sources count every blob() call made from several threads (GPU)
+  add_executable(expert_source_reads_test tests/core/expert_source_reads_test.cpp)
+  target_link_libraries(expert_source_reads_test PRIVATE model_qwen4exp_engine)
+  basalt_embed_manifest(expert_source_reads_test)
+  basalt_gpu_test(NAME expert_source_reads_test COMMAND expert_source_reads_test)
+  set_tests_properties(expert_source_reads_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   # the victim quota reserve: prompt-lend experts left unbacked stay promotion victims (GPU)
   add_executable(victim_quota_test tests/core/victim_quota_test.cpp)
   target_link_libraries(victim_quota_test PRIVATE model_qwen4exp_engine)
   basalt_embed_manifest(victim_quota_test)
   basalt_gpu_test(NAME victim_quota_test COMMAND victim_quota_test)
   set_tests_properties(victim_quota_test PROPERTIES TIMEOUT 60)
+  # an arena's blob addresses after the global expert layout changes (GPU)
+  add_executable(arena_opening_layout_test tests/core/arena_opening_layout_test.cpp)
+  target_link_libraries(arena_opening_layout_test PRIVATE model_qwen4exp_engine)
+  basalt_embed_manifest(arena_opening_layout_test)
+  basalt_gpu_test(NAME arena_opening_layout_test COMMAND arena_opening_layout_test)
+  set_tests_properties(arena_opening_layout_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
 
   add_executable(peer_adapters_test tests/core/peer_adapters_test.cpp)

@@ -425,11 +425,11 @@ int main() {
         // LOW_RATE at 1024x384 (nb = 8 -> NWARP=4, nb = 3 -> NWARP=8)
         {"low-rate 1024x384 NWARP=4/8", 1024, 384, all_low, all_low_rot,
          {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 6, 2, 7, 3, 8, 4, 5, 1, 2, 6, 8, 3, 5}, false, true, false},
-        // Optimized W18 band-pair: all 11 rates and mixed W16 (<=46) / W18 (>=48) batches, large grids.
+        // Optimized W18 band-pair: all 11 rates and mixed W16 (<=46) / W18 (>=48) batches, large grids (v8 + v8_dev).
         {"all-W18 band-pair 5120x2304", 5120, 2304, all_18, all_18_rot,
-         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4, 6, 2, 5, 8}, false, false, 2},
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4, 6, 2, 5, 8}, false, true, 2},
         {"mixed W16/W18 band-pair 5120x2304", 5120, 2304, all_25, all_25_rot,
-         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4, 6, 2, 5, 8, 3, 7, 2, 9, 4, 6, 1, 5, 8}, false, false, 1},
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4, 6, 2, 5, 8, 3, 7, 2, 9, 4, 6, 1, 5, 8}, false, true, 1},
     };
 
     int failures = 0;

@@ -2,6 +2,7 @@
 #include "models/museglimmer/vision/vision.hpp"
 
 #include "basalt/model/pack_json.hpp"
+#include "basalt/vision/preprocess.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -62,33 +63,28 @@ double sinc(double x) {
 
 double lanczos(double x) { return (-3.0 <= x && x < 3.0) ? sinc(x) * sinc(x / 3.0) : 0.0; }
 
+using basalt::vision::Taps;
+
 // One axis of the antialiased resize (aten's _compute_index_ranges_weights and Pillow's precompute_coeffs: the same Lanczos
 // weights), the weights then rounded to int16 at the largest precision whose doubled largest weight stays below 2^15
-// (torchvision) or to 22 bits (Pillow's normalize_coeffs_8bpc).
-struct Axis {
-    std::vector<int> start, size;
-    std::vector<int32_t> w;      // [out][taps]: int16 values (torchvision) or Pillow's 22-bit ones
-    int taps = 0;
-    unsigned precision = 0;
-};
-
-Axis axis(int in, int out, Lanczos kind) {
-    Axis a;
+// (torchvision) or to 22 bits (Pillow's normalize_coeffs_8bpc). An int16 weight is held in 22-bit units, the same sum.
+Taps axis(int in, int out, Lanczos kind) {
+    Taps a;
     const double scale = (double) in / (double) out;
     const double support = scale >= 1.0 ? 3.0 * scale : 3.0;
     const double inv = scale >= 1.0 ? 1.0 / scale : 1.0;
-    a.taps = (int) std::ceil(support) * 2 + 1;
-    std::vector<double> wd((size_t) out * a.taps, 0.0);
+    a.ksize = (int) std::ceil(support) * 2 + 1;
+    std::vector<double> wd((size_t) out * a.ksize, 0.0);
     a.start.resize(out);
-    a.size.resize(out);
+    a.count.resize(out);
     double wmax = 0.0;
     for (int i = 0; i < out; ++i) {
         const double c = scale * (i + 0.5);
         const int xmin = std::max((int) (c - support + 0.5), 0);
         const int xmax = std::min((int) (c + support + 0.5), in);
-        const int n = std::min(xmax - xmin, a.taps);
+        const int n = std::min(xmax - xmin, a.ksize);
         double total = 0.0;
-        double* w = &wd[(size_t) i * a.taps];
+        double* w = &wd[(size_t) i * a.ksize];
         for (int j = 0; j < n; ++j) {
             w[j] = lanczos((j + xmin - c + 0.5) * inv);
             total += w[j];
@@ -98,21 +94,18 @@ Axis axis(int in, int out, Lanczos kind) {
             wmax = std::max(wmax, w[j]);
         }
         a.start[i] = xmin;
-        a.size[i] = n;
+        a.count[i] = n;
+        a.max_count = std::max(a.max_count, n);
     }
-    if (kind == Lanczos::Pillow) a.precision = 22;   // Pillow's PRECISION_BITS (32 - 8 - 2), int32 weights
-    else
-        for (a.precision = 0; a.precision < 22; ++a.precision)
-            if ((int) (0.5 + wmax * (double) (1 << (a.precision + 1))) >= (1 << 15)) break;
+    int precision = Taps::kBits;   // Pillow's PRECISION_BITS (32 - 8 - 2)
+    if (kind == Lanczos::Torchvision)
+        for (precision = 0; precision < Taps::kBits; ++precision)
+            if ((int) (0.5 + wmax * (double) (1 << (precision + 1))) >= (1 << 15)) break;
     a.w.resize(wd.size());
-    const double one = (double) (1u << a.precision);
-    for (size_t i = 0; i < wd.size(); ++i) a.w[i] = (int32_t) (wd[i] < 0 ? -0.5 + wd[i] * one : 0.5 + wd[i] * one);
+    const double one = (double) (1 << precision);
+    for (size_t i = 0; i < wd.size(); ++i)
+        a.w[i] = (int32_t) (wd[i] < 0 ? -0.5 + wd[i] * one : 0.5 + wd[i] * one) * (1 << (Taps::kBits - precision));
     return a;
-}
-
-uint8_t clip8(int64_t v, unsigned precision) {
-    v >>= precision;
-    return (uint8_t) std::clamp<int64_t>(v, 0, 255);
 }
 
 }  // namespace
@@ -208,43 +201,11 @@ void composite_white(Rgb& img, const std::vector<uint8_t>& alpha) {
     }
 }
 
-Rgb resize_lanczos(const Rgb& src, int ow, int oh, Lanczos kind) {
+Rgb resize_lanczos(Rgb src, int ow, int oh, Lanczos kind) {
     if (ow == src.w && oh == src.h) return src;
-    Rgb cur = src;
-    if (ow != src.w) {   // the width first, every source row
-        const Axis ax = axis(src.w, ow, kind);
-        Rgb t;
-        t.w = ow;
-        t.h = src.h;
-        t.px.resize((size_t) ow * src.h * 3);
-        for (int y = 0; y < src.h; ++y)
-            for (int x = 0; x < ow; ++x)
-                for (int c = 0; c < 3; ++c) {
-                    int64_t s = (int64_t) 1 << (ax.precision - 1);
-                    const int32_t* w = &ax.w[(size_t) x * ax.taps];
-                    for (int k = 0; k < ax.size[x]; ++k) s += (int64_t) src.px[((size_t) y * src.w + ax.start[x] + k) * 3 + c] * w[k];
-                    t.px[((size_t) y * ow + x) * 3 + c] = clip8(s, ax.precision);
-                }
-        cur = std::move(t);
-    }
-    if (oh != cur.h) {
-        const Axis ax = axis(cur.h, oh, kind);
-        Rgb t;
-        t.w = cur.w;
-        t.h = oh;
-        t.px.resize((size_t) cur.w * oh * 3);
-        for (int y = 0; y < oh; ++y) {
-            const int32_t* w = &ax.w[(size_t) y * ax.taps];
-            for (int x = 0; x < cur.w; ++x)
-                for (int c = 0; c < 3; ++c) {
-                    int64_t s = (int64_t) 1 << (ax.precision - 1);
-                    for (int k = 0; k < ax.size[y]; ++k) s += (int64_t) cur.px[((size_t) (ax.start[y] + k) * cur.w + x) * 3 + c] * w[k];
-                    t.px[((size_t) y * cur.w + x) * 3 + c] = clip8(s, ax.precision);
-                }
-        }
-        cur = std::move(t);
-    }
-    return cur;
+    basalt::vision::Image r = basalt::vision::resample({src.w, src.h, std::move(src.px)}, ow, oh,
+                                                       [kind](int in, int out) { return axis(in, out, kind); });
+    return {r.w, r.h, std::move(r.rgb)};
 }
 
 void patch_rows(const Rgb& a, const Rgb* b, std::vector<float>& out) {

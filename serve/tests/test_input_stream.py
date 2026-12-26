@@ -288,6 +288,14 @@ class StreamingSession(unittest.TestCase):
         self.assertEqual(evs[-1][1]["finish"], "cancel")
         self.assertEqual(evs[-1][1]["chunks"], 1)
 
+    def test_a_producer_timeout_is_not_a_keep_alive(self):
+        svc, _, _ = service()
+        source = InputStream()
+        stream = InputStream().feed(source.chunks(timeout=0))
+        events = svc.run_stream(stream, 8, None, threading.Event())
+        with self.assertRaises(StreamTimeout):
+            next(events)
+
     def test_a_slow_producer_keeps_the_session_alive(self):
         beat = service_stream.INPUT_BEAT_S
         service_stream.INPUT_BEAT_S = 0.01

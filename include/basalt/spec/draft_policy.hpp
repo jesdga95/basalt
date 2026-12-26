@@ -53,9 +53,11 @@ public:
         int t = 1;                      // window size (1 + drafts)
     };
     /// `t_mtp`: the MTP's window; `lookup_k`: the lookup proposal's length (0 = none); `match`: its match length.
-    Pick choose(int t_mtp, int lookup_k, int match) const;
+    /// `sampled` (here and below): the copy's outcomes are those of requests that sample (temperature above 0). A greedy
+    /// copy breaks off less often, so the two keep counts of their own and neither expects the other's acceptance.
+    Pick choose(int t_mtp, int lookup_k, int match, bool sampled = false) const;
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
-    void observe(bool lookup, int t, int accepted, int match, double round_ms);
+    void observe(bool lookup, int t, int accepted, int match, double round_ms, bool sampled = false);
 
     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
     int window(const float* chance, int n) const;
@@ -65,7 +67,7 @@ public:
     bool may_verify(const float* chance, int j, int n) const;
     /// The same drafter's window against a lookup proposal of `lookup_k` tokens behind a match of `match`: the lookup
     /// window when its expected tokens per ms beat the drafter's best by the margin.
-    Pick choose_window(const float* chance, int n, int lookup_k, int match) const;
+    Pick choose_window(const float* chance, int n, int lookup_k, int match, bool sampled = false) const;
     /// After such a window: the chances of its t - 1 drafts, the drafts accepted, and the round's time.
     void observe_window(const float* chance, int t, int accepted, double round_ms);
     /// A window whose time is not its own (a batch's): only what its drafts' chances turned out to be worth.
@@ -81,7 +83,7 @@ public:
     double drafting_rate() const { return d_ms_ > 0 ? d_tok_ / d_ms_ : 0.0; }   // tokens per ms of drafted rounds
     double plain_rate() const { return p_ms_ > 0 ? 1.0 / p_ms_ : 0.0; }        // tokens per ms of plain rounds
 
-    double lookup_rate(int match) const;   // current q for a match length
+    double lookup_rate(int match, bool sampled = false) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
 
@@ -96,7 +98,7 @@ private:
     double base(int t) const;              // a size's cost relative to the scale, measured or inferred
     double base_from(int t, bool lately) const;   // t's base from the other (recent) sizes; < 0 without any
     double mtp_tokens(int t) const;
-    Pick lookup_over(int t, double rate, int lookup_k, int match) const;   // the lookup window, if it beats `rate` at t
+    Pick lookup_over(int t, double rate, int lookup_k, int match, bool sampled) const;   // the lookup window, if it beats `rate` at t
     double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
 
     int max_t_;
@@ -109,7 +111,8 @@ private:
     std::array<long, kMaxT + 1> seen_{};                   // the round each size was last measured
     long round_ = 0;
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
-    std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
+    struct LookupCount { std::array<double, kBuckets> ok{}, bad{}; };   // lookup drafts accepted / windows cut short, decayed
+    LookupCount lookups_[2]{};                             // of greedy requests, of sampled ones
     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed
     // drafting against plain rounds
     double d_tok_ = 0.0, d_ms_ = 0.0, p_ms_ = 0.0;         // EMAs: drafted rounds' tokens and ms, plain rounds' ms
@@ -119,6 +122,34 @@ private:
     bool drafting_ = true, probing_plain_ = false;
     int left_ = 0;                                         // rounds left in the current phase
     int pause_ = 0;                                        // the next plain stretch's length
+};
+
+/// How wide one request may copy while it samples (temperature above 0) or a grammar constrains it.
+///
+/// A copy is verified row by row against the pick of that row's own draw, so its width changes nothing in the output. It
+/// only costs time: a sampled or constrained reply leaves its source sooner than a greedy one, and the rows behind that
+/// point were run for nothing. So the width starts at the neural window, doubles while copies hold, and halves as soon as
+/// a wide one breaks off early, with a few rounds at the neural width behind it. The state is the request's own: the
+/// policies above outlive requests and are shared by the slots. A greedy, unconstrained request takes the full width at
+/// once (SuffixDrafter::lookup_rows) and neither asks nor trains this.
+class WideCopy {
+public:
+    static constexpr int kCooldown = 2;       // rounds at the neural width after a wide miss
+    static constexpr int kSeriesMisses = 3;   // wide series that broke off in a row before the request proposes no more
+
+    /// The widest window for a copy behind a match of `match` tokens. `neural`: the drafter's widest window; `lookup`: the
+    /// verifier's. At most `neural` means no wide window.
+    int cap(int neural, int lookup, int match) const;
+    /// The same for a periodic series, which has no match length: three observed periods stand behind it.
+    int series_cap(int neural, int lookup) const;
+    /// After a round: its rows `t` and the drafts accepted. `copied`: its drafts were a copy; `match`: the copy's match
+    /// length, 0 for a series.
+    void observe(int neural, int lookup, bool copied, int match, int t, int accepted);
+
+private:
+    int wide_cap_ = 0;        // the width reached so far (0: the neural one)
+    int wide_cooldown_ = 0;   // rounds left at the neural width
+    int series_misses_ = 0;
 };
 
 }  // namespace basalt::spec
