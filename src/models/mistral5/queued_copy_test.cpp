@@ -1,5 +1,5 @@
 // src/models/mistral5/queued_copy_test.cpp - a copy the runtime refuses throws before its bytes are used (queued_copy.hpp). Without a card
-// only a given error is checked: what the runtime does with a copy where there is no driver differs between platforms.
+// a given error is checked alone, and on Windows Arm64 the runtime then has no text for it.
 #include "models/mistral5/queued_copy.hpp"
 
 #include <cstdio>
