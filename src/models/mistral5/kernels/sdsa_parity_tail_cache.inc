@@ -221,3 +221,87 @@ void test_tail_cache_4way(cudaStream_t st) {
                     (void*) d_ref})
         cudaFree(p);
 }
+
+void test_idx_scores_segs_parity(cudaStream_t st) {
+    constexpr int kH = 4, kTop = 2048, kN = 7;
+    const int64_t n_keys = 4096;
+    auto kw0 = rnd((size_t) n_keys * (kIdxDim + kH), -2.f, 2.f, 701);
+    auto kw1 = rnd((size_t) n_keys * (kIdxDim + kH), -2.f, 2.f, 702);
+    auto q_raw = rnd((size_t) kN * kH * kIdxDim, -2.f, 2.f, 703);
+    auto kw_q = rnd((size_t) kN * (kIdxDim + kH), -2.f, 2.f, 704);
+    auto kn = rnd(kIdxDim, 0.5f, 1.5f, 705);
+    auto kb = rnd(kIdxDim, -0.2f, 0.2f, 706);
+    std::vector<int32_t> kpos((size_t) n_keys);
+    std::iota(kpos.begin(), kpos.end(), 0);
+    // Seg 0: rows 0..4 (splits into 4+1 SdsaSegs); Seg 1: rows 5..6 (one 2-row SdsaSeg). Include <=kTop row.
+    const std::vector<int32_t> qpos = {3500, 3501, 1500, 3503, 3504, 2900, 2901};
+
+    float* d_kw0 = dev(kw0); float* d_kw1 = dev(kw1);
+    float* d_q = dev(q_raw); float* d_kwq = dev(kw_q);
+    float* d_kn = dev(kn); float* d_kb = dev(kb);
+    int32_t* d_kpos = dev(kpos); int32_t* d_qpos = dev(qpos);
+    float* d_qf_ref = zeros<float>((size_t) kN * kH * kIdxDim);
+    float* d_qw_ref = zeros<float>((size_t) kN * kH);
+    float* d_qf_bat = zeros<float>((size_t) kN * kH * kIdxDim);
+    float* d_qw_bat = zeros<float>((size_t) kN * kH);
+    float* d_sc_ref = zeros<float>((size_t) kN * n_keys);
+    float* d_sc_bat = zeros<float>((size_t) kN * n_keys);
+
+    for (int64_t cs : {int64_t(0), int64_t(720)}) {
+        const size_t stride = (size_t) (cs ? cs : kIdxRowBytes);
+        SdsaCache r0{}, r1{}, b0{}, b1{};
+        for (SdsaCache* c : {&r0, &r1, &b0, &b1}) {
+            c->fmt = KvFmt::Fp8; c->cs = cs; c->idx = zeros<uint8_t>((size_t) n_keys * stride);
+        }
+        idx_prepare(nullptr, d_kw0, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kpos, (int) n_keys, 0, 0.04419417f, r0, nullptr, nullptr, st);
+        idx_prepare(nullptr, d_kw1, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kpos, (int) n_keys, 0, 0.04419417f, r1, nullptr, nullptr, st);
+        idx_prepare(nullptr, d_kw0, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kpos, (int) n_keys, 0, 0.04419417f, b0, nullptr, nullptr, st);
+        idx_prepare(nullptr, d_kw1, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kpos, (int) n_keys, 0, 0.04419417f, b1, nullptr, nullptr, st);
+
+        // Reference: separate per-segment idx_prepare + idx_scores.
+        idx_prepare(d_q, d_kwq, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_qpos, 5, kH, 0.04419417f, r0, d_qf_ref, d_qw_ref, st);
+        idx_prepare(d_q + 5 * kH * kIdxDim, d_kwq + 5 * (kIdxDim + kH), kIdxDim + kH, d_kn, d_kb, 1e-6f, d_qpos + 5, 2,
+                    kH, 0.04419417f, r1, d_qf_ref + 5 * kH * kIdxDim, d_qw_ref + 5 * kH, st);
+
+        // Fused: single idx_prepare(row_kv) + single idx_scores_segs.
+        std::vector<KvRows> rkv(kN);
+        for (int r = 0; r < 5; ++r) rkv[(size_t) r] = b0.rows();
+        for (int r = 5; r < kN; ++r) rkv[(size_t) r] = b1.rows();
+        KvRows* d_rkv = dev(rkv);
+        idx_prepare(d_q, d_kwq, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_qpos, kN, kH, 0.04419417f, b0, d_qf_bat, d_qw_bat, st, d_rkv);
+
+        ck(cudaMemsetAsync(d_sc_ref, 0, (size_t) kN * n_keys * sizeof(float), st), "memset sc_ref");
+        ck(cudaMemsetAsync(d_sc_bat, 0, (size_t) kN * n_keys * sizeof(float), st), "memset sc_bat");
+        idx_scores(d_qf_ref, d_qw_ref, d_qpos, 5, kH, kTop, r0, n_keys, d_sc_ref, n_keys, st);
+        idx_scores(d_qf_ref + 5 * kH * kIdxDim, d_qw_ref + 5 * kH, d_qpos + 5, 2, kH, kTop, r1, n_keys,
+                   d_sc_ref + 5 * n_keys, n_keys, st);
+        const std::vector<SdsaSeg> segs = {{b0.idx, 0, 4}, {b0.idx, 4, 1}, {b1.idx, 5, 2}};
+        SdsaSeg* d_segs = dev(segs);
+        idx_scores_segs(d_qf_bat, d_qw_bat, d_qpos, d_segs, (int) segs.size(), kH, kTop, b0, n_keys, d_sc_bat, n_keys, st);
+        ck(cudaStreamSynchronize(st), "idx_scores_segs sync");
+
+        const auto h_ref = host(d_sc_ref, (size_t) kN * n_keys);
+        const auto h_bat = host(d_sc_bat, (size_t) kN * n_keys);
+        bool sc_eq = true;
+        for (int r = 0; r < kN; ++r) {
+            if (qpos[(size_t) r] + 1 <= kTop) continue;
+            for (int64_t k = 0; k <= qpos[(size_t) r]; ++k)
+                if (h_bat[(size_t) r * n_keys + k] != h_ref[(size_t) r * n_keys + k]) sc_eq = false;
+        }
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "idx_prepare(row_kv) + idx_scores_segs (cs=%lld) bit-exact", (long long) cs);
+        expect(host(b0.idx, (size_t) n_keys * stride) == host(r0.idx, (size_t) n_keys * stride) &&
+                   host(b1.idx, (size_t) n_keys * stride) == host(r1.idx, (size_t) n_keys * stride) &&
+                   host(d_qf_bat, (size_t) kN * kH * kIdxDim) == host(d_qf_ref, (size_t) kN * kH * kIdxDim) &&
+                   host(d_qw_bat, (size_t) kN * kH) == host(d_qw_ref, (size_t) kN * kH) && sc_eq,
+               msg);
+
+        cudaFree(d_rkv); cudaFree(d_segs);
+        for (SdsaCache* c : {&r0, &r1, &b0, &b1}) cudaFree(c->idx);
+    }
+
+    for (void* p : {(void*) d_kw0, (void*) d_kw1, (void*) d_q, (void*) d_kwq, (void*) d_kn, (void*) d_kb,
+                    (void*) d_kpos, (void*) d_qpos, (void*) d_qf_ref, (void*) d_qw_ref, (void*) d_qf_bat,
+                    (void*) d_qw_bat, (void*) d_sc_ref, (void*) d_sc_bat})
+        cudaFree(p);
+}

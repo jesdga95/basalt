@@ -277,8 +277,16 @@ inline constexpr uint64_t kv_tail_cache_bytes(int sdsa_layers, KvFmt kv, bool mt
            (mtp ? align256((uint64_t) kKvTailSlots * kv_row_bytes(KvFmt::Bf16)) + tags : 0);
 }
 struct KvRows {
-    uint8_t* kv;
-    uint8_t* const* pages;   // device table of mapped pages, null for a fully resident cache
+    uint8_t* kv = nullptr;
+    uint8_t* const* pages = nullptr;   // device table of mapped pages, null for a fully resident cache
+    uint8_t* idx = nullptr;
+    uint8_t* tail_data = nullptr;
+    int32_t* tail_tags = nullptr;
+};
+/// One segment (<= 4 contiguous rows sharing an indexer cache) for fused multi-slot idx_scores_segs.
+struct SdsaSeg {
+    uint8_t* idx = nullptr;
+    int32_t row0 = 0, rows = 0;
 };
 
 /// One SDSA layer's caches, with separate index and K/V strides when streaming.
@@ -297,21 +305,23 @@ struct SdsaCache {
     uint8_t* tail_data = nullptr; ///< optional 4-way set-associative VRAM cache for streamed decode tail rows
     int32_t* tail_tags = nullptr; ///< [kKvTailSlots] tags (-1 empty, -2 filling) + [kKvTailSets] lock/RR state
     bool write_tail = true;      ///< false on a tensor pair's rank 1 (rank 0 writes the shared mapped tail)
-    KvRows rows() const { return {kv, pages}; }
+    KvRows rows() const { return {kv, pages, idx, tail_data, tail_tags}; }
 };
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (c.cs ? c.cs : (int64_t) kIdxRowBytes); }
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
-void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
+/// With `row_kv` (device [rows]), each row stores into its own cache and invalidates its own tail cache.
+void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
+              const KvRows* row_kv = nullptr);
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;
 /// q (rows of `heads` x kIdxDim, from the q product) rounded per (row, head) to E4M3 with a power-of-two scale into qf
 /// [rows][heads][kIdxDim] (the codes' values), and the head weights qw[r][h] = kw[r][kIdxDim + h] * scale(r, h) *
-/// head_scale. kw rows `ld_kw` apart.
+/// head_scale. kw rows `ld_kw` apart. With `row_kv` (device [rows]), each row writes into its own indexer cache.
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
-                 void* stream);
+                 void* stream, const KvRows* row_kv = nullptr);
 /// Bytes of key panels for `count` cached indexer rows (128-key tiles, 4224 uint32_t words per tile).
 constexpr size_t idx_panel_key_bytes(int count) {
     return count > 0 ? (size_t) ((count + 127) / 128) * 4224u * sizeof(uint32_t) : 0u;
@@ -337,6 +347,9 @@ bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos,
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream);
+/// Fused multi-segment decode indexer scores over `nseg` segments (each <= 4 contiguous rows sharing one indexer cache).
+void idx_scores_segs(const float* qf, const float* qw, const int32_t* pos, const SdsaSeg* segs, int nseg, int heads,
+                     int top_k, const SdsaCache& c, int64_t max_keys, float* scores, int64_t ld, void* stream);
 /// Each scored row's top_k keys (the larger score first; the lower position wins a tie) into sel [rows][top_k], in
 /// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1. A long row among few
 /// is selected over several blocks, with the same result as one block.

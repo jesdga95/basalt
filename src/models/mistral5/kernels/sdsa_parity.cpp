@@ -699,14 +699,26 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             expect(b_tab == b_ref, rmsg);
 
             SplitCache a(fmt, 128, n_keys), b(fmt, 128, n_keys);
+            a.c.tail_data = zeros<uint8_t>((size_t) kKvTailSlots * kv_row_bytes(fmt));
+            b.c.tail_data = zeros<uint8_t>((size_t) kKvTailSlots * kv_row_bytes(fmt));
+            a.c.tail_tags = zeros<int32_t>((size_t) kKvTailTagInts);
+            b.c.tail_tags = zeros<int32_t>((size_t) kKvTailTagInts);
+            ck(cudaMemsetAsync(a.c.tail_tags, 0xff, (size_t) kKvTailTagInts * 4, st), "init a tags");
+            ck(cudaMemsetAsync(b.c.tail_tags, 0xff, (size_t) kKvTailTagInts * 4, st), "init b tags");
             kv_store(d_k, d_v, kSdsaHeadDim, d_all_pos, (int) n_keys, a.c, st);
             kv_store(d_k2, d_v2, kSdsaHeadDim, d_all_pos, (int) n_keys, b.c, st);
             const KvRows split_tab[] = {a.c.rows(), b.c.rows(), a.c.rows(), b.c.rows()};
             ck(cudaMemcpyAsync(d_tab, split_tab, sizeof(split_tab), cudaMemcpyHostToDevice, st), "split row table");
-            ck(cudaMemsetAsync(d_q8_fused, 0, nb4, st), "clear split output");
-            sdsa_attend_q8_1(d_q, ld_q, d_qpos, d_sel, 4, kHeads, kTop, scale, a.c, n_keys, d_scr, d_q8_fused, st, d_tab);
-            ck(cudaStreamSynchronize(st), "split table");
-            expect(host(static_cast<const uint8_t*>(d_q8_fused), nb4) == b_ref, "mapped multi-slot q8 bits");
+            for (int pass = 0; pass < 2; ++pass) {
+                ck(cudaMemsetAsync(d_q8_fused, 0, nb4, st), "clear split output");
+                sdsa_attend_q8_1(d_q, ld_q, d_qpos, d_sel, 4, kHeads, kTop, scale, a.c, n_keys, d_scr, d_q8_fused, st, d_tab);
+                ck(cudaStreamSynchronize(st), "split table");
+                expect(host(static_cast<const uint8_t*>(d_q8_fused), nb4) == b_ref,
+                       pass == 0 ? "mapped multi-slot q8 + tail fill bits" : "mapped multi-slot q8 + tail hit bits");
+            }
+            kv_store(d_k, d_v, kSdsaHeadDim, d_qpos, 2, a.c, st, d_tab);
+            cudaFree(a.c.tail_data); cudaFree(b.c.tail_data); cudaFree(a.c.tail_tags); cudaFree(b.c.tail_tags);
+            a.c.tail_data = b.c.tail_data = nullptr; a.c.tail_tags = b.c.tail_tags = nullptr;
 
             const size_t bytes = kv_row_bytes(fmt);
             const auto packed = host(cache.kv, (size_t) n_keys * bytes);
@@ -973,7 +985,7 @@ int main(int argc, char** argv) {
         test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
         test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
         test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
-        test_attend_tiny_weights(st); test_tail_cache_4way(st);
+        test_attend_tiny_weights(st); test_tail_cache_4way(st); test_idx_scores_segs_parity(st);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");

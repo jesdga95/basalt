@@ -6,6 +6,7 @@
 #include "sdsa_attend.cuh"
 #include "sdsa_attend_tc.cuh"
 #include "sdsa_sampled.cuh"
+#include "sdsa_store.cuh"
 #include "sdsa_topk.cuh"
 
 #include <cub/block/block_radix_sort.cuh>
@@ -25,143 +26,6 @@ namespace bk = basalt::kernels;
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
-}
-
-__device__ __forceinline__ float warp_max(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    return v;
-}
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-
-__device__ __forceinline__ float pow2_scale(float amax) {
-    const float s = amax / 448.0f;
-    if (s == 0.0f) return 0.0f;
-    const uint32_t b = __float_as_uint(s);
-    return __uint_as_float((b + 0x7FFFFFu) & 0x7F800000u);
-}
-
-__device__ __forceinline__ uint8_t to_e4m3(float x) {
-    return (uint8_t) __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
-}
-__device__ __forceinline__ float from_e4m3(uint8_t c) {
-    __nv_fp8_e4m3 v;
-    v.__x = c;
-    return (float) v;
-}
-
-__device__ float fp8_group(const float (&x)[4], uint8_t* codes, int lane) {
-    float a = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) a = fmaxf(a, fabsf(x[i]));
-    const float s = pow2_scale(warp_max(a));
-    const float inv = s == 0.0f ? 0.0f : 1.0f / s;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) codes[lane + 32 * i] = to_e4m3(x[i] * inv);
-    return s;
-}
-
-__device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
-    float a = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) a = fmaxf(a, fabsf(x[i]));
-    const float s = warp_max(a) / 127.0f;
-    const float inv = s == 0.0f ? 0.0f : 1.0f / s;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) codes[lane + 32 * i] = (uint8_t) (int8_t) fmaxf(-127.0f, fminf(127.0f, rintf(x[i] * inv)));
-    return s;
-}
-
-// A warp per (row, group of 128): groups 0, 1 the key's, 2, 3 the value's.
-template <bool Split>
-__device__ void kv_store_stage(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
-                               const int32_t* __restrict__ pos, KvView<Split> cache, KvFmt f, bool write_tail,
-                               int32_t* __restrict__ tail_tags) {
-    const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int32_t p = pos[r];
-    if constexpr (Split) {
-        if (p >= cache.resident && tail_tags && g == 0 && lane == 0) kv_tail_invalidate(tail_tags, p);
-        if (!write_tail && p >= cache.resident) return;
-    }
-    const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
-    float x[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) x[i] = src[lane + 32 * i];
-    uint8_t* row = cache.row(p, kv_row_bytes(f));
-    if (f == KvFmt::Bf16) {
-        uint16_t* b = reinterpret_cast<uint16_t*>(row) + g * 128;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t u = __float_as_uint(x[i]);
-            b[lane + 32 * i] = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-        }
-        return;
-    }
-    const float s = f == KvFmt::Fp8 ? fp8_group(x, row + g * 128, lane) : int8_group(x, row + g * 128, lane);
-    if (lane == 0) reinterpret_cast<float*>(row + 2 * kSdsaHeadDim)[g] = s;
-}
-
-template <bool Split>
-__global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
-                                const int32_t* __restrict__ pos, KvView<Split> cache, KvFmt f, bool write_tail,
-                                int32_t* __restrict__ tail_tags) {
-    bk::pdl_wait();
-    kv_store_stage(k, v, ld, pos, cache, f, write_tail, tail_tags);
-}
-
-// Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
-__device__ void idx_prepare_stage(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
-                                  const float* __restrict__ kn, const float* __restrict__ kb, float eps,
-                                  const int32_t* __restrict__ pos, int heads, float head_scale,
-                                  uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ qf, float* __restrict__ qw) {
-    const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (w == 0) {
-        const float* x = kw + (size_t) r * ld_kw;
-        float v[4], s = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            v[i] = x[lane + 32 * i];
-            s += v[i];
-        }
-        const float mean = warp_sum(s) / (float) kIdxDim;
-        float var = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) var += (v[i] - mean) * (v[i] - mean);
-        const float inv = 1.0f / sqrtf(warp_sum(var) / (float) kIdxDim + eps);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = (v[i] - mean) * inv * kn[lane + 32 * i] + kb[lane + 32 * i];
-        uint8_t* row = idx + (size_t) pos[r] * cs;
-        const float sc = fp8_group(v, row, lane);
-        if (lane == 0) *reinterpret_cast<float*>(row + kIdxDim) = sc;
-        return;
-    }
-    const int h = w - 1;
-    if (h >= heads) return;
-    const float* x = q + ((size_t) r * heads + h) * kIdxDim;
-    float v[4], a = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        v[i] = x[lane + 32 * i];
-        a = fmaxf(a, fabsf(v[i]));
-    }
-    const float s = pow2_scale(warp_max(a));
-    const float inv = s == 0.0f ? 0.0f : 1.0f / s;
-    float* o = qf + ((size_t) r * heads + h) * kIdxDim;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) o[lane + 32 * i] = from_e4m3(to_e4m3(v[i] * inv));
-    if (lane == 0) qw[(size_t) r * heads + h] = kw[(size_t) r * ld_kw + kIdxDim + h] * s * head_scale;
-}
-
-__global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
-                                   const float* __restrict__ kn, const float* __restrict__ kb, float eps,
-                                   const int32_t* __restrict__ pos, int heads, float head_scale,
-                                   uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ qf, float* __restrict__ qw) {
-    bk::pdl_wait();
-    idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, idx, cs, qf, qw);
 }
 
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -360,15 +224,15 @@ __global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_kernel(const f
     idx_scores_wide_stage<kStream>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
-// Narrow (decode) stage: 4 rows x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM occupancy.
+// Narrow (decode) stage: up to 4 rows [r0, r_end) x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM occupancy.
 constexpr int kDecScoreWarps = 4, kDecScoreRows = 4, kDecScoreKeys = 64, kDecWarpKeys = kDecScoreKeys / kDecScoreWarps;
 __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const float* __restrict__ qw,
-                                        const int32_t* __restrict__ pos, int rows, int top_k,
+                                        const int32_t* __restrict__ pos, int r0, int r_end, int top_k,
                                         const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
                                         int64_t ld) {
-    const int r0 = blockIdx.y * kDecScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int64_t key0 = (int64_t) blockIdx.x * kDecScoreKeys;
-    const int last = lane < kDecScoreRows && r0 + lane < rows ? pos[r0 + lane] : -1;
+    const int last = lane < kDecScoreRows && r0 + lane < r_end ? pos[r0 + lane] : -1;
     const int64_t s_n = (int64_t) __reduce_max_sync(0xffffffffu, last) + 1;
     if (s_n <= top_k || key0 >= s_n) return;
     __shared__ __align__(16) uint8_t sa[kDecScoreRows * kIdxHeads][kScoreLd];
@@ -377,7 +241,7 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
     for (int i = threadIdx.x; i < kDecScoreRows * kIdxHeads * (kIdxDim / 4); i += kDecScoreWarps * 32) {
         const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
         uint32_t w = 0;
-        if (r0 + ar / kIdxHeads < rows) {
+        if (r0 + ar / kIdxHeads < r_end) {
             const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
             w = (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 | (uint32_t) to_e4m3(v.z) << 16 |
                 (uint32_t) to_e4m3(v.w) << 24;
@@ -423,7 +287,7 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const int r = r0 + (g >> 2) + 2 * half;
-        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
+        const bool live = r < r_end && (int64_t) pos[r < r_end ? r : r0] + 1 > top_k;
         const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
         const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
 #pragma unroll
@@ -443,7 +307,16 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
     const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
-    idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+    const int r0 = (int) blockIdx.y * kDecScoreRows;
+    idx_scores_decode_stage(qf, qw, pos, r0, min(r0 + kDecScoreRows, rows), top_k, idx, cs, scores, ld);
+}
+
+__global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_segs_kernel(
+    const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos,
+    const SdsaSeg* __restrict__ segs, int top_k, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    bk::pdl_wait();
+    const SdsaSeg sg = segs[blockIdx.y];
+    idx_scores_decode_stage(qf, qw, pos, sg.row0, sg.row0 + sg.rows, top_k, sg.idx, cs, scores, ld);
 }
 
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
@@ -616,9 +489,13 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(
     const KvRows* __restrict__ row_cache, int chunks, Part* __restrict__ parts,
     float* __restrict__ outs, int r0, KvTail tail) {
     bk::pdl_wait();
-    if (row_cache) cache.rows = row_cache[r0 + blockIdx.y];
+    if (row_cache) {
+        const KvRows rc = row_cache[r0 + blockIdx.y];
+        cache.rows = rc;
+        tail = (Split && rc.pages && rc.tail_data && rc.tail_tags) ? KvTail{rc.tail_data, rc.tail_tags} : KvTail{};
+    }
     attend_tiles_stage<F, false, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, chunks, parts, outs,
-                                        nullptr, r0, row_cache ? KvTail{} : tail);
+                                        nullptr, r0, tail);
 }
 
 constexpr int kRowBlocksPerSm = 2;
@@ -753,13 +630,15 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
     float* outs = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) +
                                            (((size_t) slice * chunks * kSdsaMaxHeads * sizeof(Part) + 255) & ~(size_t) 255));
     const cudaStream_t st = (cudaStream_t) stream;
-    const KvTail tail = (!row_kv && c.pages && c.tail_data && c.tail_tags) ? KvTail{c.tail_data, c.tail_tags} : KvTail{};
+    const bool has_tail = c.pages && c.tail_data && c.tail_tags;
+    const KvTail tail = (!row_kv && has_tail) ? KvTail{c.tail_data, c.tail_tags} : KvTail{};
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
-        if (tail.tags && max_keys > c.resident) {
+        if (has_tail && max_keys > c.resident) {
             const unsigned fgrid = (unsigned) ((n * top_k + 7) / 8);
             bk::launch_pdl(kv_tail_fill_kernel, dim3(fgrid), dim3(256), 0, st, pos + r0, sel + (size_t) r0 * top_k,
-                           n, top_k, c.resident, c.pages, tail.data, tail.tags, kv_row_bytes(c.fmt));
+                           n, top_k, c.resident, c.pages, c.tail_data, c.tail_tags, kv_row_bytes(c.fmt),
+                           row_kv ? row_kv + r0 : nullptr);
         }
         const dim3 agrid((unsigned) chunks, (unsigned) n);
         const auto launch = [&]<KvFmt F, int H, bool Split>() {
@@ -776,11 +655,12 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
 
 }  // namespace
 
-void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
+void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
+              const KvRows* row_kv) {
     if (rows <= 0) return;
     const auto launch = [&]<bool Split>() {
         bk::launch_pdl(kv_store_kernel<Split>, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos,
-                       view<Split>(c), c.fmt, c.write_tail, c.tail_tags);
+                       view<Split>(c), row_kv, c.fmt, c.write_tail, c.tail_tags);
     };
     if (c.pages) launch.template operator()<true>();
     else launch.template operator()<false>();
@@ -789,11 +669,11 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
-                 void* stream) {
+                 void* stream, const KvRows* row_kv) {
     if (rows <= 0) return;
     if (heads > kIdxMaxHeads) throw std::runtime_error("mistral5 idx_prepare: too many indexer heads");
     bk::launch_pdl(idx_prepare_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw, k_norm,
-                   k_bias, eps, pos, heads, head_scale, c.idx, idx_stride(c), qf, qw);
+                   k_bias, eps, pos, heads, head_scale, c.idx, row_kv, idx_stride(c), qf, qw);
     check("idx_prepare");
 }
 
@@ -859,6 +739,16 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
                        qw, pos, rows, top_k, c.idx, cs, scores, ld);
     }
     check("idx_scores");
+}
+
+void idx_scores_segs(const float* qf, const float* qw, const int32_t* pos, const SdsaSeg* segs, int nseg, int heads,
+                     int top_k, const SdsaCache& c, int64_t max_keys, float* scores, int64_t ld, void* stream) {
+    if (nseg <= 0 || max_keys <= top_k) return;
+    if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores_segs: the indexer has 4 heads");
+    const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys), (unsigned) nseg);
+    bk::launch_pdl(idx_scores_decode_segs_kernel, grid, dim3(kDecScoreWarps * 32), 0, (cudaStream_t) stream, qf, qw, pos,
+                   segs, top_k, idx_stride(c), scores, ld);
+    check("idx_scores_segs");
 }
 
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {

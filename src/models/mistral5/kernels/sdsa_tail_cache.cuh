@@ -62,12 +62,20 @@ __device__ __forceinline__ uint8_t* tail_row_ptr(KvTail tail, int key, size_t rb
 
 __global__ void __launch_bounds__(256) kv_tail_fill_kernel(
     const int32_t* __restrict__ pos, const int32_t* __restrict__ sel, int rows, int top_k, int resident,
-    uint8_t* const* __restrict__ pages, uint8_t* __restrict__ data, int32_t* __restrict__ tags, size_t rb) {
+    uint8_t* const* __restrict__ pages, uint8_t* __restrict__ data, int32_t* __restrict__ tags, size_t rb,
+    const KvRows* __restrict__ row_cache) {
     bk::pdl_wait();
     const int idx = (int) (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5));
     if (idx >= rows * top_k) return;
     const int lane = threadIdx.x & 31;
     const int r = idx / top_k, j = idx - r * top_k;
+    if (row_cache) {
+        const KvRows rc = row_cache[r];
+        pages = rc.pages;
+        data = rc.tail_data;
+        tags = rc.tail_tags;
+        if (!pages || !data || !tags) return;
+    }
     const int32_t n = pos[r] + 1;
     const int32_t key = (n > top_k) ? sel[idx] : (j < n ? j : -1);
     if (key < resident) return;
