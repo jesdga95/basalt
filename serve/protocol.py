@@ -25,10 +25,15 @@ class StreamingInput:
     `prompt`: the chunk's text, or its token ids (a session's chunks are one or the other).
     `sampling`: the chunk's sampling overrides, merged over the request's for this chunk only;
     `max_new` among them caps this chunk's generation. None: the request's sampling stands.
+    `multi_modal_data`: the chunk's image, {"image": "data:..."} - a token-id chunk only, one image,
+    a data URI (vLLM's TokensPrompt.multi_modal_data). The chunk's ids carry the model's vision
+    wrapper with one pad where the image belongs; the session encodes the image and expands the pad
+    to the encoder's token count.
     """
 
     prompt: str | list[int]
     sampling: dict | None = None
+    multi_modal_data: dict | None = None
 
 
 class StreamError(Exception):
