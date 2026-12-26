@@ -40,6 +40,30 @@ void need(const model::Result& e, const char* what) {
     }
 }
 
+// A picture's rows are the next draft's context as text is, so the draft after one may not depend on what an earlier chunk
+// left in the scratch: the text in front of the picture, then text that the picture replaces.
+void check_picture(model::ModelSession& s, int n_embd) {
+    constexpr int kText = 64, kPicture = 64;
+    int32_t text[kText], ids[2][16] = {};
+    for (int i = 0; i < kText; ++i) text[i] = 1000 + i * 37;
+    std::vector<float> picture((size_t) kPicture * n_embd);
+    for (size_t i = 0; i < picture.size(); ++i) picture[i] = (float) ((int) (i % 17) - 8) / 4;
+    float conf[2][16] = {};
+    int n[2] = {};
+    for (int k = 0; k < 2; ++k) {
+        model::PrefillRequest p;
+        p.tokens = text, p.n_tokens = p.total_tokens = kText;
+        need(s.prefill_chunk(p), "text before the picture");
+        p.pos = kText;
+        if (k == 1) need(s.prefill_chunk(p), "text the picture replaces");
+        need(s.prefill_embeddings(picture.data(), kPicture, kText, {}, {}), "picture");
+        need(s.draft_begin(text[0], kText + kPicture, 15), "draft after the picture");
+        need(s.draft_end(ids[k], conf[k], 15, n[k], {}), "draft_end after the picture");
+    }
+    check(n[0] == 15 && n[1] == 15 && std::memcmp(ids[0], ids[1], sizeof ids[0]) == 0 &&
+          std::memcmp(conf[0], conf[1], sizeof conf[0]) == 0, "the draft after a picture comes from the picture's own rows");
+}
+
 // With the same causal prefix each row must have exactly the same logits in either width, across the attention groups.
 // `widest`: 64 rows on an NVFP4 pack, 32 on an STQ one.
 void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req, int widest) {
@@ -82,6 +106,7 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req, int wide
         }
         check(exact, "every logit matches the regular blocks at lookup width " + std::to_string(n));
     }
+    check_picture(s, solo.model->desc().n_embd);
 }
 
 // A greedy text by the drafter's windows: every step's offer and the tokens its window kept. The text before it is longer than
@@ -153,7 +178,13 @@ void check_replay(model::ModelAdapter& adapter, model::LoadRequest req) {
 
 int main(int argc, char** argv) {
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
-    const std::string pack = argc > 1 ? argv[1] : env ? env : "";
+    bool tensor = false;   // --tensor: the wide windows and the drafted text alone, on two cards in tensor mode
+    std::string pack;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--tensor") == 0) tensor = true;
+        else pack = argv[i];
+    }
+    if (pack.empty() && env) pack = env;
     int devices = 0;
     if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
@@ -184,8 +215,29 @@ int main(int argc, char** argv) {
     req.sessions = 2;
     req.draft = true;
     req.spec = 16;
+    if (tensor) {
+        if (devices < 2 || own_rounding) {
+            std::printf("skip: --tensor needs two CUDA devices and an NVFP4 pack\n");
+            return 77;
+        }
+        req.gpus.mode = program::GpuMode::Tensor;
+        for (int i = 0; i < 2; ++i) {
+            model::GpuCards::Card c;
+            c.device = c.index = i;
+            c.label = "GPU " + std::to_string(i);
+            size_t free = 0, total = 0;
+            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) return 1;
+            c.free = free;
+            req.gpus.cards.push_back(c);
+        }
+        if (cudaSetDevice(0) != cudaSuccess) return 1;
+    }
     if (widest > 16) check_lookup(*a, req, widest);
     check_replay(*a, req);
+    if (tensor) {
+        std::printf("%s\n", g_failures ? "FAILED" : "all ok");
+        return g_failures ? 1 : 0;
+    }
     model::Started started;
     need(a->start(req, started), "start");
     check(started.sessions.size() == 2, "two sessions start");

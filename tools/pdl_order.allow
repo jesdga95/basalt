@@ -73,3 +73,5 @@ basalt::models::mistral5::gdp_gate_norm_kernel p+24                             
 # never written in the chain; the residual x and the attention output y are read after the wait
 basalt::models::museglimmer::add_norm_kernel p+16
 basalt::models::museglimmer::add_norm_pack_kernel p+16,p+32
+# the same norm weights (w) of a tensor prompt's summed rows
+basalt::models::museglimmer::tp_sum_add_norm_kernel p+24

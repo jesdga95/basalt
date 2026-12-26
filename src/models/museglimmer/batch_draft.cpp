@@ -19,7 +19,12 @@ void Session::draft_layers(const int32_t* tok, const int32_t* bpos, const spec::
     spec::dflash2::Scratch<float> sc;
     sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
     sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = bpos;
-    DraftOps ops{w, g_, d.act, d.xn, sh_->ws, s, d.act_h};
+    DraftPeer peer;
+    if (w.layers[0].down1.w) {   // [tensor] card 1 runs half of every MLP
+        TensorShared& ts = *sh_->tensor;
+        peer = {ts.devs[1], ts.stream1, {ts.decode_link[0], ts.decode_link[1]}, ts.sh1->act, ts.sh1->act_h, ts.sh1->mlp, &ts.sh1->ws};
+    }
+    DraftOps ops{w, g_, d.act, d.xn, sh_->ws, s, d.act_h, &peer};
     spec::dflash2::block_layers(ops, w.g.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
 }
 
@@ -28,7 +33,8 @@ void Session::draft_head(const void* packed, int rows, cudaStream_t s) {
     const DraftWeights& w = m_.drafter();
     const Shared& sh = *sh_;
     const Mat& hm = m_.head();
-    product(sh, hm, sh.hraw, hm.rows, rows, packed, s);
+    if (m_.draft_head1().rows > 0) tensor_draft_head(packed, rows, sh.hraw, s);   // [tensor] the other card scores half of the vocabulary
+    else product(sh, hm, sh.hraw, hm.rows, rows, packed, s);
     // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
     // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
     // the selector's walk weighs the logprobs' spread: more drafts from the plain rows are kept); the logprobs
@@ -44,7 +50,8 @@ void Session::draft_head(const void* packed, int rows, cudaStream_t s) {
 void Session::draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, cudaStream_t s) {
     const DraftWeights& w = m_.drafter();
     const DraftScratch& d = sh_->draft;
-    bk::row_logprobs(sh_->hraw, B - 1, (int) g_.n_vocab, tok + 1, w.g.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
+    if (m_.draft_head1().rows > 0) bk::row_logprobs_from_parts(sh_->tensor->head.parts, B - 1, (int) g_.n_vocab, w.g.top_k, d.lp, s);
+    else bk::row_logprobs(sh_->hraw, B - 1, (int) g_.n_vocab, tok + 1, w.g.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
     bk::candidate_tree(d.lp, bk::kLogprobStride, w.g.top_k, d.sel, w.pred, w.succ, w.g.rank, anchor, B - 1,
                        std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
 }
@@ -96,6 +103,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
     const bool tree = count == 1;
+    const bool both = m_.draft_head1().rows > 0;   // [tensor] the other card scores half of the vocabulary
     // A batch's blocks have the rows its longest ask needs, an even number: eight slots that verify 4 drafts each take one pass
     // of 48 rows, not two of 64. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on
     // (DFlash, arXiv 2602.06036, table 8); the drafts change, never the output.
@@ -186,8 +194,12 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             }
             const int row = b.row - base;
             // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
-            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, b.drafts, (int) V, d.tok + 1, dg.top_k, d.lp,
-                             d.lp_scratch, s, m_.head().rows);
+            if (both)
+                bk::row_logprobs_from_parts(sh.tensor->head.parts + (size_t) row * bk::row_logprobs_chunks((int) V) * bk::logprob_part_floats(dg.top_k),
+                                            b.drafts, (int) V, dg.top_k, d.lp, s);
+            else
+                bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, b.drafts, (int) V, d.tok + 1, dg.top_k, d.lp,
+                                 d.lp_scratch, s, m_.head().rows);
             bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
                                ds.anchor, b.drafts, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);

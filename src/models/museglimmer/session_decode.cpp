@@ -27,14 +27,14 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         head_rows_ = head;
         if (!want) continue;
         const int32_t* p = draw(r, t0, head, err, stream_);
-        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the pick failed"};
+        if (!p || !settled()) return {model::Status::Error, "museglimmer: the pick failed"};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
             core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "museglimmer: copying the logits failed"};
     }
-    if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the window failed"};
+    if (!alone() && !settled()) return {model::Status::Error, "museglimmer: the window failed"};
     return {};
 }
 
@@ -44,7 +44,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 // depth, as that window's row would; the kept path runs from the root through the nodes whose token is their parent's
 // pick. Its cells, tap sums and logits then move to rows 0 .. L - 1: the session is where a path window of the kept drafts
 // leaves it, and the output is the plain decode's. Rows after the tree's (a lookup's tokens the engine appended) are left
-// out: the kept path is shorter, never wrong. On a split every card gets the key tables with the window's rows
+// out: the kept path is shorter, never wrong. In tensor mode both cards run the tree's rows over their own half of the
+// cells, and each moves the kept path's cells of its half. On a split every card gets the key tables with the window's rows
 // (split_window) and runs the same attention over its own layers' cells, so a row's bits are still those of its path's
 // window; the kept path's cells then move on each card, on that card's stream. The later cards' taps come back with the
 // rows as in any window (split_head_body), so the tap sums, the logits and the draws stay on the main card.
@@ -83,7 +84,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     }
     head_rows_ = N;
     const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
-    if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
+    if (!p || !settled()) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
     }
@@ -105,10 +106,25 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);
     if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
         tc.w0 = r.pos;
+        if (m_.tensor()) {   // [tensor] each card its half of every layer's cells
+            const auto compact = [&](const std::vector<SegKv>& caches, cudaStream_t st) {
+                tc.n = g_.n_layers;
+                for (int l = 0; l < g_.n_layers; ++l) {
+                    tc.c[l] = caches[(size_t) l];
+                    tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv / 2, g_.hd);
+                }
+                tree_compact(tc, st);
+            };
+            {
+                const core::OnDevice on(sh_->tensor->devs[1]);
+                compact(tensor_caches_, sh_->tensor->stream1);
+            }
+            compact(caches_, stream_);
+        }
         // each card moves its own layers' cells, on its own stream: the main card's on the session's, a later card's
         // ([split]) after its window's graph, and done before the call returns, so the later cards are idle between the
         // windows as they are after a path window (kv_back, a prompt chunk and the next window count on it)
-        for (int card = 0; card < m_.cut().cards(); ++card) {
+        for (int card = 0; !m_.tensor() && card < m_.cut().cards(); ++card) {
             const core::OnDevice on(m_.device_of(card));
             tc.n = 0;
             for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l, ++tc.n) {
@@ -137,7 +153,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         res = {model::Status::Error, "museglimmer: copying the logits failed"};
         return true;
     }
-    if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) res = {model::Status::Error, "museglimmer: the window failed"};
+    if (!alone() && !settled()) res = {model::Status::Error, "museglimmer: the window failed"};
     else res = {};
     return true;
 }
@@ -176,7 +192,8 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     mirrored_ = 0;
     view_ = &v;
     bool ok = true;
-    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
+    if (m_.tensor()) ok = tensor_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
+    else if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
     else body(v.w.rows, v.w.rows, sh_->blog);
     if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;

@@ -30,7 +30,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
     bool staged = false;
     int windows = 0;
-    const int grid = prompt_grid(m_.flags().prompt_cache_every);
+    const int grid = prompt_grid(g_, m_.flags().prompt_cache_every);
     if (r.n_images > 0) m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
     std::vector<PromptPath::PictureRows> pics;    // the piece's
     for (int t0 = 0; t0 < r.n_tokens;) {
@@ -39,6 +39,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / grid + 1) * grid - at);
+        if ((at + n - 1) % grid >= kRows && m_.tensor()) {   // every prompt-path piece from here
+            try {
+                t0 += tensor_read(r, t0);
+            } catch (const std::exception& e) {
+                return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
+            }
+            if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+            head_rows_ = 0;     // no logits for these rows
+            continue;
+        }
         pics.clear();
         for (int i = 0; i < r.n_images; ++i) {
             const model::PrefillImageSpan& s = r.images[i];
@@ -87,7 +97,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         if (stop) break;
     }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    if (!settled()) return {model::Status::Error, "museglimmer: the prompt failed"};
     if (m_.kv_host_vmm()) sh_->prompt.free_kv_prefetch();
     stale_ = false;
     return {};
@@ -186,14 +196,15 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (ds_) ds_->rewind(pos);   // discard the previous offer but keep live rows before the picture
     std::string err;
     const int E = g_.n_embd;
-    const int grid = prompt_grid(m_.flags().prompt_cache_every);
+    const int grid = prompt_grid(g_, m_.flags().prompt_cache_every);
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / grid + 1) * grid - at);
         try {
-            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
+            if (m_.tensor()) tensor_prompt(nullptr, rows + (size_t) t0 * E, n, at);
+            else if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
-            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_);
+            if (ds_ && !m_.tensor()) sh_->prompt.draft_commit(*ds_, n, at, stream_);   // (tensor_prompt commits its own)
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }

@@ -260,4 +260,50 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
 
+// ---- two-card tensor-parallel exchange (kernels/tp_allreduce.cu) ------------------------------------------------------
+
+struct alignas(128) TpFlag {
+    uint64_t val;
+};
+
+/// One card's end of the exchange. `rx` and `peer_flags` are this card's inbox, `tx` and `my_flags` the other card's: in the
+/// receiving card's VRAM with peer access, else in mapped page-locked memory.
+struct TpLink {
+    float* tx = nullptr;                ///< [2][tile_rows][width]: a row's packed partial sums at its start (this rank writes)
+    const float* rx = nullptr;          ///< [2][tile_rows][width], as tx (the peer writes)
+    float* bcast_x = nullptr;           ///< [2][tile_rows][width] FP32 (rank 0 -> rank 1)
+    uint16_t* bcast_act = nullptr;      ///< [2][tile_rows][width] BF16 (rank 0 -> rank 1)
+    TpFlag* my_flags = nullptr;         ///< [2][tile_rows] flags (this rank writes): a row's, then its early values' (TpEarly)
+    const TpFlag* peer_flags = nullptr; ///< [2][tile_rows] flags (the peer writes)
+    uint64_t* gen = nullptr;            ///< [tile_rows] device-local monotonic generation counters
+    uint32_t* err_flag = nullptr;       ///< mapped page-locked timeout flag
+    int tile_rows = 0;                  ///< row slots in an inbox
+};
+
+/// A partial whose product may still run (wgemm::Call::ready, values 128 t .. of every row being its rows): the exchange starts
+/// beside it. The first `values` of a row, a multiple of 256, come well before the rest (wgemm::early_rows) and cross on their
+/// own meanwhile; both cards pass the same number.
+struct TpEarly {
+    const uint32_t* ready = nullptr;
+    uint32_t seq = 0;
+    int values = 0;
+    int pace = 0;   ///< clocks from one row's early values to the next one's: what the slower card's link takes for a row
+};
+
+/// Rank 0's rows to rank 1: x (null: none) and the bf16 rows of the next product.
+void tp_broadcast_send(const float* x, const void* act, int rows, int width, const TpLink& link, void* stream);
+void tp_broadcast_recv(float* x, void* act, int rows, int width, const TpLink& link, void* stream);
+/// One way only, for a sum one card needs: `y`'s rows cross packed, and the other card adds them to its own. The card that takes
+/// them must send something before the next one leaves (an inbox holds two generations).
+void tp_partial_send(const float* y, int rows, int width, const TpLink& link, void* stream);
+void tp_partial_add(float* y, int rows, int width, const TpLink& link, void* stream);
+/// Both ways at once, packed (kernels/tp_rows10.hpp: 10-bit codes, a BF16 scale per 32 values), with the norm and the residual add:
+/// add_norm_pack and ffn_end over the two cards' partials, the same bits on both.
+void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, float eps, const float* w_next, float eps_next,
+                                void* act, int rows, int width, const TpLink& link, void* stream, const TpEarly& early = {});
+/// x += rms_norm(y0 + y1, eps) * w: y0 card 0's packed partial
+/// rows (kernels/tp_rows10.hpp), y1 card 1's, both in this card's VRAM. The same bits on both.
+void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float* w, float eps, int rows, int width, void* stream);
+void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream, const TpEarly& early = {});
+
 }  // namespace basalt::models::museglimmer

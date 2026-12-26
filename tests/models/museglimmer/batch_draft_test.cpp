@@ -7,7 +7,7 @@
 // Last come rounds as a server runs them, short and long asks side by side: each slot writes what its twin writes alone and
 // without drafts, and the slot that stays when the others end drafts and writes as its twin does, on the rings the rounds left.
 // Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. Pass --split
-// after the pack to run it on two cards.
+// or --tensor after the pack to run it on two cards.
 #include "models/museglimmer/adapter.hpp"
 
 #include "basalt/core/start_refusal.hpp"
@@ -47,7 +47,13 @@ constexpr int kSlots = 4, kDrafts = 15, kWindow = 3;
 
 int main(int argc, char** argv) {
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
-    const std::string pack = argc > 1 ? argv[1] : env ? env : "";
+    bool split = false, tensor = false;
+    std::string pack = env ? env : "";
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--split") == 0) split = true;
+        else if (std::strcmp(argv[i], "--tensor") == 0) tensor = true;
+        else pack = argv[i];
+    }
     int devices = 0;
     if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
@@ -62,17 +68,19 @@ int main(int argc, char** argv) {
             return 77;
         }
     }
-    const bool split = argc > 2 && std::string(argv[2]) == "--split";
-    if (split && devices < 2) return 77;
+    if ((split || tensor) && devices < 2) {
+        std::printf("skip: --split and --tensor need two CUDA devices\n");
+        return 77;
+    }
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = 1024;
     req.sessions = 2 * kSlots;
     req.draft = true;
     req.spec = 16;
-    if (split) {
-        req.gpus.mode = program::GpuMode::Split;
-        req.gpus.given = {0.5, 0.5};
+    if (split || tensor) {
+        req.gpus.mode = tensor ? program::GpuMode::Tensor : program::GpuMode::Split;
+        if (split) req.gpus.given = {0.5, 0.5};
         for (int i = 0; i < 2; ++i) {
             model::GpuCards::Card c;
             c.device = c.index = i;
@@ -102,7 +110,7 @@ int main(int argc, char** argv) {
         need(s[(size_t) i]->kv_back(256), "kv_back");
         model::DecodeRequest r;
         r.tokens = p.data(), r.n_tokens = (int) p.size(), r.pos = 0, r.next_token = &next[i];
-        if (i >= kSlots && !split) {
+        if (i >= kSlots && !split && !tensor) {   // (two cards read no prompt beside the windows: prefill_window_rows is 0)
             // The twin reads all but the last token on the side scratch. Its taps must reach the same draft ring.
             model::PrefillRequest prefix;
             prefix.tokens = p.data(), prefix.n_tokens = prefix.total_tokens = r.n_tokens - 1, prefix.pos = 0, prefix.beside = true;
@@ -300,7 +308,7 @@ int main(int argc, char** argv) {
     }
 
     // Keep the additional one-row test on one card, separate from the eight-slot split's memory budget.
-    if (split) return g_failures ? 1 : 0;
+    if (split || tensor) return g_failures ? 1 : 0;
     s.clear();
     started.sessions.clear();
     started.model.reset();

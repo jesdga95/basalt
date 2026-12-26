@@ -1,4 +1,5 @@
-// src/models/museglimmer/placement.cpp - per-layer slab packing (NVFP4/STQ) and single-card embedding placement decisions.
+// src/models/museglimmer/placement.cpp - per-layer slab packing (NVFP4/STQ), single-card embedding placement decisions, and the workspace of
+// the decode products.
 #include "models/museglimmer/model.hpp"
 
 #include "models/museglimmer/drafter.hpp"
@@ -174,6 +175,72 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     return out;
 }
 
+void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8) {
+    namespace wg = basalt::kernels::wgemm;
+    partial = tickets = 0;
+    const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+    wg::Call c[6];
+    for (wg::Call& x : c) x.fmt = wg::Format::Nvfp4;
+    c[0].K = E, c[0].m[0].rows = 2 * qd + 2 * kd;                               // the stacked attention projections
+    c[1].K = qd, c[1].m[0].rows = E;                                            // the output projection
+    c[2].K = E, c[2].m[0].rows = c[2].m[1].rows = g.n_ff, c[2].n = 2, c[2].epi = wg::Epilogue::SwiGLU;   // gate and up
+    c[3].K = g.n_ff, c[3].m[0].rows = E;                                        // down
+    c[4].K = E, c[4].m[0].rows = g.vocab_rows();                                // the head
+    if (g.adapter_rank > 0) c[5].K = E, c[5].m[0].rows = g.n_ff;                // gate or up alone, before an adapter's step
+    size_t p = 0, t = 0;
+    if (!mx8) {   // an 8-bit pack's text products are not window_gemm's
+        for (const wg::Call& x : c) {
+            if (x.K == 0) continue;
+            wg::workspace_need(x, p, t);
+            partial = std::max(partial, p);
+            tickets = std::max(tickets, t);
+        }
+        if (g.n_head % 2 == 0 && g.n_kv % 2 == 0 && g.n_ff % 2 == 0) {
+            wg::Call tp[4];
+            for (wg::Call& x : tp) x.fmt = wg::Format::Nvfp4, x.rounds = true;
+            tp[0].K = E, tp[0].m[0].rows = qd + kd;
+            tp[1].K = qd / 2, tp[1].m[0].rows = E;
+            tp[2].K = E, tp[2].m[0].rows = tp[2].m[1].rows = g.n_ff / 2, tp[2].n = 2, tp[2].epi = wg::Epilogue::SwiGLU;
+            tp[3].K = g.n_ff / 2, tp[3].m[0].rows = E;
+            for (const wg::Call& x : tp) {
+                size_t p = 0, t = 0;
+                wg::workspace_need(x, p, t);
+                partial = std::max(partial, p);
+                tickets = std::max(tickets, t);
+            }
+        }
+    }
+    const DraftGeometry& d = g.draft;
+    if (d.layers == 0) return;
+    wg::Call h = c[4];
+    if (const int64_t r0 = draft_head_rows0(g); r0 > 0)   // [tensor] each card's rows of the drafts' head
+        for (const int64_t rows : {r0, g.vocab_rows() - r0}) {
+            h.m[0].rows = rows;
+            wg::workspace_need(h, p, t);
+            partial = std::max(partial, p);
+            tickets = std::max(tickets, t);
+        }
+    // the drafter's products (drafter.cpp): a tap's block of fc, q k v, o, gate and up, down, k v of the context, the
+    // convolutions' kernel projections and the selector's (BF16)
+    const int64_t dq = (int64_t) d.n_head * d.hd, dk = (int64_t) d.n_kv * d.hd;
+    wg::Call dc[9];
+    for (wg::Call& x : dc) x.fmt = wg::Format::Nvfp4;
+    dc[0].K = E, dc[0].m[0].rows = E;
+    dc[1].K = E, dc[1].m[0].rows = dq, dc[1].m[1].rows = dc[1].m[2].rows = dk, dc[1].n = 3;
+    dc[2].K = dq, dc[2].m[0].rows = E;
+    dc[3].K = E, dc[3].m[0].rows = dc[3].m[1].rows = d.n_ff, dc[3].n = 2, dc[3].epi = wg::Epilogue::SwiGLU;
+    dc[4].K = d.n_ff, dc[4].m[0].rows = E;
+    dc[5].fmt = wg::Format::Bf16, dc[5].K = E, dc[5].m[0].rows = 4 * E / d.conv_group;
+    dc[6].fmt = wg::Format::Bf16, dc[6].K = E, dc[6].m[0].rows = d.rank;
+    dc[7] = dc[3], dc[8] = dc[4];
+    if (draft_mlp_shared(g)) dc[7].m[0].rows = dc[7].m[1].rows = d.n_ff / 2, dc[8].K = d.n_ff / 2;   // [tensor] a card's half
+    for (const wg::Call& x : dc) {
+        wg::workspace_need(x, p, t);
+        partial = std::max(partial, p);
+        tickets = std::max(tickets, t);
+    }
+}
+
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm) {
     uint64_t n = pool_fixed_bytes(g, drafter, rows);
     for (int l = 0; l < g.n_layers; ++l) {
@@ -201,7 +268,7 @@ bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
     const size_t min_b = host_vmm_alias_bytes(g, context, kv);
     const size_t min_floats = (min_b + sizeof(float) - 1) / sizeof(float);
     const size_t stage_bytes =
-        std::max({(size_t) kChunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
+        std::max({(size_t) chunk_rows(g) * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
     const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
     const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
     return stride + (size_t) context * cell_b <= stage_bytes;
@@ -263,11 +330,12 @@ SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadReque
 }
 
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows,
-                                  uint64_t gran, int l0, int l1, bool main, bool kv_host_vmm, int resident_globals) {
+                                  uint64_t gran, int l0, int l1, bool main, bool kv_host_vmm, int resident_globals,
+                                  int n_kv_override) {
     const Geometry& g = pack.geo;
     std::vector<uint64_t> full, ring;
     int64_t ring_cap = 0;
-    pool_cells(g, kv, full, ring, ring_cap, l0, l1);
+    pool_cells(g, kv, full, ring, ring_cap, l0, l1, n_kv_override);
     const auto stride = [](const std::vector<uint64_t>& v) {   // add_cells: each cache at a 16-byte offset
         uint64_t n = 0;
         for (const uint64_t c : v) n += (c + 15) & ~(uint64_t) 15;

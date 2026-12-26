@@ -41,7 +41,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     // A lone text split keeps its prompt buffers resident and stages host KV separately.
     // Its head runs between prompts. The image encoder can park these planes, so never
     // capture a pointer into them with vision enabled.
-    const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
+    const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) chunk_rows(g) * E;
     s.hraw = main && !reuse ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a((g.adapter_rank > 0 ? 3 : 2) * R * 4);
@@ -203,6 +203,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     split_sync();
+    tensor_sync();
     clear_graphs();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
@@ -223,17 +224,21 @@ bool Session::init(std::string& err) {
     // the caches come from the KV pool as the conversation grows: the global layers' cells side by side in one range of
     // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
     // while the session holds a conversation. On a split each card's layers from its own pool.
+    if (m_.tensor()) tensor_caches_.assign((size_t) g_.n_layers, SegKv{});
     pooled_.clear();
-    pooled_.resize((size_t) m_.cut().cards());
+    pooled_.resize((size_t) m_.cards());
     uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter(), m_.verify_rows()), err);
     if (!fixed) return false;
-    for (int card = 0; card < m_.cut().cards(); ++card) {
+    for (int card = 0; card < m_.cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
         core::PooledKv& pooled = pooled_[(size_t) card];
+        const int l0 = m_.tensor() ? 0 : m_.cut().begin(card);
+        const int l1 = m_.tensor() ? g_.n_layers : m_.cut().end(card);
+        const int n_kv_ov = m_.tensor() ? g_.n_kv / 2 : 0;
         std::vector<void*> full_at, ring_at;
         int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
         std::vector<uint64_t> full, ring;
-        pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
+        pool_cells(g_, m_.kv_type(), full, ring, ring_cap, l0, l1, n_kv_ov);
         std::vector<uint64_t> dev_full;
         std::vector<void*> dev_at;
         int64_t dev_cs = 0;
@@ -241,7 +246,7 @@ bool Session::init(std::string& err) {
             if (m_.kv_host_vmm()) {
                 full_at.assign(full.size(), nullptr);
                 size_t g_idx = 0;
-                for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
+                for (int l = l0; l < l1; ++l) {
                     if (g_.swa[(size_t) l]) continue;
                     const uint64_t cb = full[2 * g_idx];
                     if (m_.layer_host_vmm(l)) {
@@ -261,7 +266,7 @@ bool Session::init(std::string& err) {
                     if (dev_cs == 0) return false;
                     size_t di = 0;
                     g_idx = 0;
-                    for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
+                    for (int l = l0; l < l1; ++l) {
                         if (g_.swa[(size_t) l]) continue;
                         if (!m_.layer_host_vmm(l)) {
                             full_at[2 * g_idx] = dev_at[di++];
@@ -276,8 +281,9 @@ bool Session::init(std::string& err) {
         }
         if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err, false)) == 0) return false;
         size_t full_next = 0, ring_next = 0;
-        for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
-            SegKv& c = caches_[(size_t) l];
+        std::vector<SegKv>& dst = m_.tensor() && card == 1 ? tensor_caches_ : caches_;
+        for (int l = l0; l < l1; ++l) {
+            SegKv& c = dst[(size_t) l];
             if (g_.swa[(size_t) l]) {
                 c.cap = ring_cap;
                 c.k = ring_at[ring_next++];
@@ -338,6 +344,7 @@ bool Session::init(std::string& err) {
         m_.shared() = sh_;
     }
     x_ = sh_.get();
+    if (m_.tensor()) return tensor_init(err);
     return !m_.cut().split() || split_init(err);
 }
 

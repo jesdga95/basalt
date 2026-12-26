@@ -42,6 +42,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     const int64_t dma_prefix = m_.kv_host_vmm() ? host_dma_prefix(min_pos) : 0;
     const uint64_t key = ((uint64_t) adapted_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) (dma_prefix >> 14) << 40) |
                          ((uint64_t) head << 8) | (uint64_t) rows;
+    if (m_.tensor()) return tensor_window(rows, head, logits_, key, err, tree) && check(err);
     if (m_.cut().split()) {
         // A rejection can rewind the next window. Only trust the prefix before its first write.
         mirrored_ = std::min(mirrored_, min_pos);

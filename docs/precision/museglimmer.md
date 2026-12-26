@@ -14,8 +14,10 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
   release's recipe), the attention projections' with per-token scales; the embedding stays A16 and the prompt path runs no
   head. Reading the attention's projections in 4 bits costs 0.008 KLD on the rows after a prompt and reads a 16K prompt about
   half again as fast ([guide](../models/museglimmer.md#arithmetic)).
-- **Against the BF16 model** over quality suite v2 (`--kv int8`, decode): mean KLD 0.0493, top-1 93.09%
+- **Against the BF16 model** over quality suite v2 (`--kv int8`, decode), split: mean KLD 0.0493, top-1 93.09%
   ([below](#quality-suite)); an 8-bit pack of the BF16 model scores 0.0084 and 97.19% ([8-bit packs](#8-bit-packs)).
+- **Tensor on two cards is not bitwise against one card and is opt-in:** over quality suite v2 (`--kv int8`, `--spec 0`), it
+  costs mean KLD +0.000060 +- 0.000079 and top-1 -0.0028% +- 0.0226% against split ([below](#tensor-parallel)).
 - **Greedy tokens do not depend on batching or drafting:** alone, in any slot and beside other slots, drafted or not, a
   request gives the same tokens; a split over several cards gives one card's.
 
@@ -67,11 +69,33 @@ Eight prompts as above, against A16:
 | int8 | 0.0098 | 94.5% |
 | fp8 | 0.0168 | 93.3% |
 
+## Tensor parallel
+
+Tensor on two cards is not bitwise against one card: the halves' partial sums cross as 10-bit codes with a BF16 scale per 32
+values, in decode windows as in prompt chunks, and both cards take the same FP32 sum of the two. A prompt's attention
+crosses as the NVFP4 rows its output product reads, each card's half with its own per-token scale, and each card runs that
+whole product. With CUDA peer access both ways the cards write their rows straight into each other's VRAM, through
+page-locked memory otherwise; at the start it copies test data over each pair's direct link first, and a pair that returns
+wrong data is named in a warning and uses host memory. The tensor path is opt-in, not the default.
+
+On the [Quality suite](#quality-suite) rows and reference (`--kv int8`, `--spec 0`, decode):
+
+| | mean KLD | top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| split | 0.049224 +- 0.001199 | 93.0982% +- 0.1626% | 1.070625 +- 0.001895 |
+| tensor | 0.049240 +- 0.001202 | 93.0852% +- 0.1635% | 1.070621 +- 0.001900 |
+
+Paired tensor minus split: KLD +0.000016 +- 0.000090, top-1 -0.0130% +- 0.0213% (-0.000130 +- 0.000213 as fractions). Both
+are zero within their error bars. The two modes still round differently, so their outputs are not bitwise the same.
+
 ## Quality suite
 
-[Quality suite v2](quality-suite.md) against Meta's BF16 model (meta-models/Muse-Glimmer-1.5-30B; the BF16 model wrote the
+[Quality suite v2](quality-suite.md) against the assistant reference `ref_glimmer15_bf16_assistant.safetensors` (SHA-256
+`603c9e038b1296ec403dce77f44dafb4c287a8d1c761604c89d4051555e15e98`) of Meta's BF16 model
+(`meta-models/Muse-Glimmer-1.5-30B`, commit `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`; the BF16 model wrote the
 conversations' assistant turns and its own reference), 417 conversations, 322,164 assistant rows, `--kv int8`, `--spec 0`,
-each row scored through decode. Error bars are the conversation bootstrap's.
+each row scored through decode. Error bars are the conversation bootstrap's. The table and PPL ratio are the split baseline;
+tensor's paired cost is [above](#tensor-parallel).
 
 | | rows | mean KLD | top-1 |
 | --- | ---: | ---: | ---: |
