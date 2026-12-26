@@ -2,7 +2,7 @@
 // restore_cells (positional full-attention caches) and running_state / running_restored (target SWA + conv rings and
 // the embedded DFlash 2 or DSpark drafter's context rings + window bounds).
 //
-// Saves a conversation both inside the 2048-cell window (at = 784) and past ring wraparound (at = 2304), clobbers the
+// Saves a conversation inside the window (784), at its boundary (2048) and after wraparound (2304), clobbers the
 // session with an unrelated shorter conversation from position 0, restores the parked conversation, and checks:
 //   1. re-saved running_state and save_cells match byte-for-byte, and mismatched KV vectors / corrupt heads are rejected;
 //   2. on DFlash 2 packs, draft_begin / draft_end immediately at the restored position (before any new tokens) yields
@@ -14,6 +14,7 @@
 // Needs an Inkling 2 pack (argument or BASALT_INKLING2_PACK) and a GPU; exits 77 without either.
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/inkling2/adapter.hpp"
@@ -167,7 +168,9 @@ void exercise_length(model::ModelSession& s, model::ModelSession& copy, int64_t 
 
     size_t head_bytes = 0;
     const std::vector<uint8_t> state = save_running(s, at, &head_bytes);
-    check(state.size() == s.running_bytes(), "running_state matches running_bytes()" + tag);
+    // running_bytes() is the size with the window rings full; before they fill, a checkpoint holds only the cells used
+    if (at >= 2048) check(state.size() == s.running_bytes(), "the running state of full rings is running_bytes() long" + tag);
+    else check(state.size() < s.running_bytes(), "the running state of part-filled rings is below running_bytes()" + tag);
 
     std::vector<core::ConversationKv> kv;
     check(s.save_cells(kv, at).ok(), "save_cells succeeds" + tag);
@@ -259,6 +262,7 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
     req.paths = {pack};
     req.max_context = 4096;
     req.sessions = 2;
+    req.kv_floor = core::kKvFloorFull;   // both sessions hold a conversation at once
     req.draft = draft;
     req.spec = draft ? 8 : 0;
     model::Started started;
@@ -274,6 +278,7 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
     model::ModelSession& copy = *started.sessions[1];
     check(copy.prepare().ok(), "the second session prepares");
     exercise_length(*s, copy, started.model->desc().n_vocab, 777, draft);
+    if (!draft) exercise_length(*s, copy, started.model->desc().n_vocab, 2041, false);   // exactly at the sliding window
     if (draft) exercise_length(*s, copy, started.model->desc().n_vocab, 2297, true);   // past the sliding window
 }
 

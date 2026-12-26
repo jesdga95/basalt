@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace basalt::models::deepseek41 {
@@ -92,6 +93,15 @@ struct Pack {
         return find("blk." + std::to_string(layer) + "." + suffix);
     }
 };
+
+/// True when `name` is a layer router weight (`*.ffn_gate_inp.weight`).
+inline bool is_router_weight(const std::string& name) {
+    constexpr std::string_view kSuf = "ffn_gate_inp.weight";
+    return name.size() > kSuf.size() && name.compare(name.size() - kSuf.size(), kSuf.size(), kSuf) == 0;
+}
+
+/// Checks whether every F32 element in `[off, off + bytes)` of `fd` has zero low 16 bits (exact BF16 representation).
+bool f32_range_is_bf16(int fd, uint64_t off, uint64_t bytes, bool& exact, std::string& err);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a DeepSeek-V4.1 pack or is malformed.
 bool open_pack(const std::string& path, Pack& p, std::string& err);

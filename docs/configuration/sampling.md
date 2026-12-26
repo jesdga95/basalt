@@ -32,6 +32,7 @@ when the defaults raise the penalty with all three of `top_k`, `top_p` and `min_
 
 Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the context), `stop`, `reasoning_effort`,
 `enable_thinking`, `reasoning_budget_tokens` (`0` = no thinking budget). Anthropic's `thinking.budget_tokens` is the same budget.
+An earlier assistant message's thinking is read from `reasoning_content`, or from `reasoning` when that is absent.
 
 llama.cpp clients also work: `POST /tokenize` (`content`, `parse_special`) and `/detokenize` (`tokens`) use the model's tokenizer, `/props` reports `chat_template_caps` for the model (tool calls, parallel calls, reasoning effort,
 system role, preserve reasoning, reasoning effort levels, reasoning effort rejected), `chat_template_kwargs.preserve_reasoning` keeps earlier turns' thinking in the prompt, and

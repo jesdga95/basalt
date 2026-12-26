@@ -166,7 +166,9 @@ int Session::prefill_alone_rows() const {
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
 
 // Keep the prompt path stable across placement changes. Chunks and windows round differently.
-int Session::chunk_from() const { return m_.tp2() && !m_.experts_off() ? 2 * kRows : 320; }
+int Session::chunk_from() const {
+    return prompt_chunk_from(m_.tp2() && !m_.experts_off(), m_.prompt_peer_windows(), kRows);
+}
 
 // The bytes the expert copies a lend closed need to open again, or that PromptPath::begin() lacks for its work
 // buffers and contiguous staging, before a read that runs as chunks: the server's idle conversations leave VRAM for
@@ -290,6 +292,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     head_rows_ = 0;
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, "mistral5: the prompt failed at the final sync: " + core::cuda_error_text(e)};
+    if (m_.experts()->failed(err)) return {model::Status::Error, err};
     if (done == r.n_tokens) {
         stale_ = false;
         cells_valid_ = r.pos + done;
@@ -488,6 +491,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     }
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
+    if (m_.experts()->failed(err)) return {model::Status::Error, err};
     stale_ = false;
     cells_valid_ = pos + n_rows;
     return {};

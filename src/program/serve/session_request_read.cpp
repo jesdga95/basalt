@@ -4,7 +4,9 @@
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
 
+#include <iterator>
 #include <optional>
+#include <utility>
 
 namespace basalt::program::serve {
 
@@ -255,6 +257,16 @@ Flow SessionRequest::prepare_image() {
 // next_block_ past the pictures read before `at`: with `rows`, those whose last row is; else those that start before it.
 void SessionRequest::pass_blocks(bool rows) {
     while (next_block_ < blocks_.size() && blocks_[next_block_].at + (rows ? blocks_[next_block_].n_rows : 1) <= at) ++next_block_;
+}
+
+// A model that reads pictures inside the text's chunks and may save behind its read end has no cut at a media checkpoint
+// near the prompt's end: the cut would leave a short part of its own, as at the turn's checkpoint.
+void SessionRequest::limit_parts() {
+    const int64_t lag = rt_.session().checkpoint_lag_rows();
+    if (!rt_.session().prefill_pictures_as_text() || rt_.session().prompt_fold_window() > 1 || rt_.session().prefill_yieldable()) return;
+    int64_t* late = late_media_;
+    for (int64_t* cut : {&media_prefix_at, &media_at})
+        if (*cut != turn_at && lag_turn_checkpoint(*cut, *cut, n - 1, lag)) *late++ = std::exchange(*cut, -1);
 }
 
 // Positions at..to: text through the model's prompt path, or a short part before the last token as decode windows,
@@ -548,7 +560,8 @@ Flow SessionRequest::read_to(int64_t to) {
                 // A lone grid can be withdrawn after its part (for example, if a room check succeeded but the
                 // prompt had to borrow expert slots). In that case finish the read without giving way.
                 // Once a lagged turn read reaches `ck_to`, finish its remaining <= lag rows so the checkpoint at `ck_to` is saved.
-                const bool past_lagged_ck = ck_to >= 0 && ck_to < to && at >= ck_to;
+                const bool past_lagged_ck = (ck_to >= 0 && ck_to < to && at >= ck_to) ||
+                                            std::any_of(std::begin(late_media_), std::end(late_media_), [&](int64_t c) { return c >= 0 && at >= c; });
                 if (r.ok() && grid > 0 && at < text_end && !past_lagged_ck &&
                     (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
@@ -609,6 +622,13 @@ Flow SessionRequest::read_to(int64_t to) {
         if (pos > 0 && pos > root_at && !runtime_.halted() &&
             runtime_.capture_admit(runtime_.check_bytes + 2 * pos * sizeof(int32_t), runtime_.untiered_park_floor()) &&
             !rt_.checkpoint_at(pos, ConvCheckpoint::kPeriodic, ids)) {
+            emit_err("saving a conversation checkpoint failed: %s", runtime_.err.c_str());
+            return Flow::error;
+        }
+    }
+    for (int64_t& late : late_media_) {
+        if (late < 0 || late > at) continue;
+        if (!rt_.checkpoint_at(std::exchange(late, -1), ConvCheckpoint::kTurnEnd, ids)) {
             emit_err("saving a conversation checkpoint failed: %s", runtime_.err.c_str());
             return Flow::error;
         }
