@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -37,15 +38,13 @@ std::vector<uint16_t> make_bf16(size_t n, uint64_t seed) {
     for (size_t i = 0; i < n; ++i) {
         const float f = ((float) (int32_t) (splitmix64(s) >> 40) / 8388608.0f) * 0.5f;
         const __nv_bfloat16 b = __float2bfloat16_rn(f);
-        std::memcpy(&out[i], &b, 2);
+        out[i] = std::bit_cast<uint16_t>(b);
     }
     return out;
 }
 
 float bf16_to_f32(uint16_t bits) {
-    __nv_bfloat16 b;
-    std::memcpy(&b, &bits, 2);
-    return __bfloat162float(b);
+    return std::bit_cast<float>(uint32_t(bits) << 16);
 }
 
 uint64_t fnv1a_bytes(const void* p, size_t n, uint64_t h = 14695981039346656037ull) {
@@ -134,6 +133,11 @@ int main(int argc, char** argv) {
                         const uint16_t* wr = hW[s].data() + n * K;
                         for (int64_t k = 0; k < K; ++k) acc += (double) bf16_to_f32(xr[k]) * (double) bf16_to_f32(wr[k]);
                         const double got = (double) hY[s][(size_t) (t * cs.Ns[s] + n)];
+                        if (!std::isfinite(got)) {
+                            std::printf("Non-finite result in %s, segment %zu, token %lld, row %lld\n",
+                                        cs.name, s, (long long) t, (long long) n);
+                            return 1;
+                        }
                         const double ae = std::fabs(got - acc);
                         const double re = ae / std::max(1.0, std::fabs(acc));
                         max_abs = std::max(max_abs, ae);

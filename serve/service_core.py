@@ -6,7 +6,7 @@ import threading
 import time
 
 from serve.engine.mock import Engine
-from serve.frontend import LITERAL_TAGS, ChatTemplate
+from serve.frontend import ChatTemplate
 from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -17,6 +17,7 @@ from serve.engine.image_source import ImageSources
 from serve.engine.vision import VIDEO_MAX_TOKENS, Vision
 from serve.config import GRAMMAR_DEFAULT
 from serve.monitor import Monitor
+from serve.image_ids import ImageIds
 
 
 # trailing effort turn (effort_end): sentences for the non-default efforts
@@ -129,7 +130,11 @@ def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, 
     drafts accepted, tokens per window), time to the first token, end, expert cache hit and PCIe share.
     `timings` is request_timings(); None when the engine gave no clock."""
     t = timings or {}
-    pp = f"pp={prompt_total}/{t.get('cache_n') or 0}c"
+    # Without a final engine report an error can leave the prompt only partly read.
+    if finish == "error" and timings is None:
+        pp = f"input={prompt_total}  pp=?/?c"
+    else:
+        pp = f"pp={prompt_total}/{t.get('cache_n') or 0}c"
     if t.get("prompt_ms") is not None:
         pp += f" {t['prompt_ms'] / 1000:.1f}s"
         if (t.get("prompt_n") or 0) >= MIN_PP_RATE_TOKENS and t.get("prompt_per_second"):
@@ -196,7 +201,7 @@ class ServiceCore:
     kv_formats = None                                   # the engine's --kv list for this model: supported, default, experimental
     card = None                                         # the console's model-menu facts: cards, KV type, slots
     vision_card = None                                  # the card of a numbered vision sidecar, beside the engine's
-    _effort_probe = None                                # (template, dialect, effort) -> effort_tiers()'s answer
+    _effort_probe = None                                # (template, dialect, effort) -> (effort_tiers()'s answer, native rejects)
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
 
@@ -258,7 +263,7 @@ class ServiceCore:
                 ids = self.tok.encode(tag, parse_special=True)
                 if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
                     raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
-                marks[ids[0]] = LITERAL_TAGS[tag]
+                marks[ids[0]] = self.dialect.control_mark(tag)
             self._marks = marks
         return self._marks
 
@@ -315,8 +320,8 @@ class ServiceCore:
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
                  more_samplers: bool = False, gbnf_grammar: bool = False):
         self.engine, self.model, self.vision = engine, model_name, vision
-        # the tokenizer and the chat template may be `Lazy`: built by the first request that needs one (a start with
-        # many models builds none), and so are the control texts read from the tokenizer
+        # A single engine starting in the background can prepare these early.
+        # Lazy and multi-model starts leave them for the first request.
         self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
@@ -337,6 +342,7 @@ class ServiceCore:
         self.embeddings = threading.local()           # this request's image embeddings file
         self.api_key = ""                              # when set, /v1/* requires it
         self.image_sources = ImageSources()             # --image-url-host and --image-dir; remote, as is any default
+        self.image_ids = ImageIds()
         self.images_lock = threading.Lock()
         self.images_waiting = 0                         # bytes of read images waiting for their turn to encode
         # put a non-default reasoning effort in a system turn before the answer so the cached prefix survives
@@ -389,6 +395,7 @@ class ServiceCore:
         self.reasoning_wrap_up_mode = "model"
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
+        self.terse = False                               # Qwen4: append the Sharp terse block when a request sets no terse switch
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
@@ -398,7 +405,8 @@ class ServiceCore:
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
 
-    _totals_broken = False   # disk errors: print once then stop trying
+    _totals_broken = False
+    _totals_warned = False
 
     def load_totals(self, pricing_cli: set[str] | None = None) -> None:
         """Read saved lifetime counters and pricing on startup.  Called once from server.py after
@@ -444,9 +452,12 @@ class ServiceCore:
             snap["cost_cache_write_per_million"] = self.cost_cache_write_per_million
             snap["cost_cache_hit_per_million"] = self.cost_cache_hit_per_million
             totals_write_file(self.totals_path, snap)
+            self._totals_warned = False
         except OSError as e:
-            if not self._totals_broken:
-                self._totals_broken = True
+            # An open totals file can block replacement. Try again on the next request, never wait under status_lock.
+            self._totals_broken = not isinstance(e, PermissionError)
+            if self._totals_broken or not self._totals_warned:
+                self._totals_warned = True
                 print(f"[server] warning: could not write totals to {self.totals_path}: {e}", flush=True)
 
     def reasoning_budget(self, req, *, use_default: bool = True) -> int | None:
@@ -500,7 +511,7 @@ class ServiceCore:
     def wrap_up_cost(self) -> int:
         """The tokens of the wrap-up the server writes when thinking reaches its budget."""
         wrap_up = self.wrap_up_text()
-        return len(self.tok.encode(wrap_up + self.dialect.answer_lead, parse_special=True)) if wrap_up else 0
+        return len(self.tok.encode(wrap_up + self.dialect.answer_lead_for(None), parse_special=True)) if wrap_up else 0
 
     def wrap_up_fits(self, max_new: int) -> bool:
         """Whether a cap `max_new` holds the wrap-up past its answer's reserve; a smaller cap closes the thinking with

@@ -1,6 +1,6 @@
 # Building and testing
 
-`cmake --workflow --preset release` configures `build/` and builds every model into `bin/` and the server's Python
+`cmake --workflow --preset release` configures `build/` and builds the default models into `bin/` and the server's Python
 environment into `.venv` (the [README](../README.md)'s quick start). The rest of this page is for builds of your own:
 some models, the tests, another generator. Windows: [platforms](platforms.md).
 
@@ -9,16 +9,22 @@ some models, the tests, another generator. Windows: [platforms](platforms.md).
 The configure checks these before anything compiles, and stops with one line naming what is missing, what it found and
 where to get it:
 
-- nvcc of the CUDA version the release archives are built with (`CUDA_VERSION` in `.github/workflows/release.yml`, as
-  major.minor) or newer. It is the one in `-DCMAKE_CUDA_COMPILER`, `CUDACXX`, `PATH`, `CUDA_PATH` or `/usr/local/cuda/bin`,
-  in that order; with a Visual Studio generator, the toolkit of the toolset's `cuda=` or of `CUDA_PATH`, which needs its
-  Visual Studio integration.
+- nvcc. The minimum is the major.minor part of the default `CUDA_VERSION` in `.github/workflows/release.yml`.
+  On a fresh configure, set `-DCMAKE_CUDA_COMPILER=/path/to/nvcc` to choose it, or set `CUDACXX`. Otherwise the
+  search uses `CUDA_PATH` as a hint before `PATH`, with `/usr/local/cuda/bin` as a fallback. Visual Studio uses
+  the toolkit of the toolset's `cuda=` or of `CUDA_PATH`, which needs its Visual Studio integration.
 - A generator Basalt builds with: Ninja (with `ninja` on `PATH`; on Windows, inside the Visual Studio environment), Unix
   Makefiles, or Visual Studio 2022 or newer.
 - GCC 13 or newer on Linux, MSVC 19.44 or newer on Windows. Clang is accepted as it is, untested.
 
 `CMakePresets.json` needs CMake 3.30 or newer (it picks the host's preset file under `cmake/presets/`); a configure by hand
 needs 3.24.
+
+To compare a source build with an archive, check the `basalt: nvcc` line at configure time against the archive's
+`cuda_version` in the [release manifest](release-manifest.md). The toolkit can differ by platform.
+
+For example, the decode window products convert FP4 (E2M1) and FP8 (E4M3) to BF16 directly with CUDA 13.2 or newer
+and through FP16 with 13.0 or 13.1. Switching between these paths requires a rebuild.
 
 ## The server's Python environment
 
@@ -81,17 +87,56 @@ compile takes up to about 1 GB); give the number, as in `cmake --build build -j 
 
 The generator is fixed when a build folder is first configured: to change it, configure into a new folder or delete the old one.
 
+## Optional host optimizations
+
+These three settings are disabled by default and work independently on Linux with GCC for C, C++ and the nvcc host passes.
+Use a separate worktree for each build that needs its own `bin/`. Replace `PACK` with the model file.
+
+- `-DBASALT_HOST_TUNE=<cpu>` passes `-mtune=<cpu>` to C, C++ and the nvcc host compiler. For example, use
+  `-DBASALT_HOST_TUNE=znver5` or `-DBASALT_HOST_TUNE=skylake`. CMake checks that all three accept the target.
+  Tuning preserves the baseline ISA, per-file vector flags and runtime CPU checks. To restore the compiler default,
+  reconfigure with `-DBASALT_HOST_TUNE=`.
+- `-DBASALT_PGO=GENERATE` instruments C and C++ with thread-safe counters. Train on representative requests and
+  reconfigure the same build folder with `-DBASALT_PGO=USE` to read its `pgo/` profiles. Keep the source, compiler,
+  paths and other options fixed between stages. Use a fresh build folder when any of them change.
+
+```sh
+cmake -S . -B build-pgo -G Ninja -DBASALT_MODELS=mistral5 -DBASALT_PGO=GENERATE
+cmake --build build-pgo --target basalt-bench
+bin/basalt-bench --model PACK -t conv,struct,prose
+cmake -S . -B build-pgo -DBASALT_PGO=USE
+cmake --build build-pgo --target basalt-bench
+```
+
+- `-DBASALT_BOLT=ON` keeps relocations in `basalt` and adds two targets. Install `llvm-bolt` and its instrumentation
+  runtime. The instrumented engine writes `basalt.fdata` in the build folder at exit. Train it in one session and
+  optimize the same binary before rebuilding. The optimized copy leaves `bin/basalt` in place.
+
+```sh
+cmake -S . -B build-bolt -G Ninja -DBASALT_MODELS=mistral5 -DBASALT_BOLT=ON
+cmake --build build-bolt --target basalt-bench bolt-instrument
+bin/basalt-bench --engine bin/basalt-instrument --model PACK -t conv,struct,prose
+cmake --build build-bolt --target bolt-optimize
+bin/basalt-bench --engine bin/basalt-bolt --model PACK -t conv,struct,prose
+```
+
+To combine all three, add `-DBASALT_HOST_TUNE=znver5 -DBASALT_BOLT=ON` to the first PGO configure. After the `USE` build,
+run the BOLT steps starting with the `bolt-instrument` build, replacing `build-bolt` with `build-pgo`.
+
 ## Building only some models
 
-`-DBASALT_MODELS=<ids>` is a semicolon list of architecture ids, or `all`, the default, which builds every model, including any added later. A model left out is not compiled at
-all: its C++ and CUDA sources, its kernels and its tests are skipped, which is most of the build time for DeepSeek.
+`-DBASALT_MODELS=<ids>` takes a semicolon list of architecture ids or `all` (the default). `all` includes new models
+automatically and skips deprecated architectures. Only selected adapters are registered. They can share libraries.
+
+Qwen3.6-35B-A3B is deprecated. Use [Qwen4-35B-A3B](models/qwen4-35b-a3b.md) or explicitly include `qwen35moe` to run
+an existing pack. Both Qwen3.6-27B and Qwen3.8-27B still use `qwen35` in the default build.
 
 | Model | Id |
 | --- | --- |
 | Qwen3.8-Flash-Next, Qwen4-35B-A3B | `qwen4exp` |
 | DeepSeek-V4.1-Flash | `deepseek41` |
 | Qwen3.8-27B | `qwen35` |
-| Qwen3.6-35B-A3B | `qwen35moe` |
+| Qwen3.6-35B-A3B (deprecated) | `qwen35moe` |
 | Hy4-flash | `hy4flash` |
 | Inkling 2 Mini | `inkling2` |
 | ERNIE-5.5-Flash | `ernie55` |
@@ -101,7 +146,8 @@ all: its C++ and CUDA sources, its kernels and its tests are skipped, which is m
 ```sh
 cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next and Qwen4-35B-A3B only
 cmake -S . -B build -DBASALT_MODELS=deepseek41                # DeepSeek only
-cmake -S . -B build -DBASALT_MODELS=qwen35                    # the 27B only
+cmake -S . -B build -DBASALT_MODELS=qwen35                    # dense 27B models
+cmake -S . -B build -DBASALT_MODELS=qwen35moe                 # Qwen3.6-35B-A3B only
 cmake -S . -B build -DBASALT_MODELS=hy4flash                  # Hy4-flash only
 cmake -S . -B build -DBASALT_MODELS=inkling2                  # Inkling 2 Mini only
 cmake -S . -B build -DBASALT_MODELS=ernie55                   # ERNIE-5.5-Flash only
@@ -112,8 +158,7 @@ For single-configuration generators, Basalt defaults to `Release` when no build 
 
 An unknown id or an empty value stops the configure and names the valid ids. A pack of a model the build left out fails at load with
 `architecture is 'deepseek41', a Basalt model this build left out (built with BASALT_MODELS=qwen4exp); rebuild with cmake
--DBASALT_MODELS="qwen4exp;deepseek41;qwen35" to load it`. The value is kept in the build folder's cache: to change it, pass the option again (`-DBASALT_MODELS=all` goes back to every
-model).
+-DBASALT_MODELS="qwen4exp;deepseek41" to load it`. The value is kept in the build folder's cache: to change it, pass the option again (`-DBASALT_MODELS=all` goes back to the defaults).
 
 ## Tests
 

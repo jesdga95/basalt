@@ -1,0 +1,38 @@
+{
+  "submitter": "ednancosta",
+  "date": "2026-12-25",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8",
+      "h2d_gbps": 6.9,
+      "sm_mhz": 2782,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "Intel Xeon CPU E5-2676 v3, 12 cores",
+  "ram_gbps": 39.3,
+  "os": "Windows",
+  "quant": "STQ_P1_N64",
+  "kv": "int8",
+  "prefill_16k_tps": 3681.2,
+  "prefill_64k_tps": 4659.2,
+  "decode_tps": 284.8,
+  "decode_conv_tps": 158.1,
+  "decode_struct_tps": 390.0,
+  "decode_prose_tps": 146.1,
+  "accept_conv_pct": 62.2,
+  "accept_struct_pct": 92.7,
+  "accept_prose_pct": 51.4,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.3,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

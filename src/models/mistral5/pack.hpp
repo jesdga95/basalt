@@ -19,6 +19,7 @@ enum class Kind : int { Gdp, Sdsa, Mlp };
 /// the sublayer index the pack names its tensors by (blk.<layer>.*).
 struct Block {
     int layer = 0;
+    int mixer = 0;  ///< the number of its mixer, or of the one before an MLP
     Kind kind = Kind::Gdp;
     int moe = -1;   ///< the MoE layer's index among the experts' layers (-1: none)
 };
@@ -46,6 +47,7 @@ struct Geometry {
     int v_layers = 0, v_width = 0, v_ff = 0, v_heads = 0, v_patch = 0, v_image = 0, v_merge = 0;
     float v_theta = 10000.f;
     int img_token = 10, img_break = 12, img_end = 13;
+    int adapter_rank = 0;   ///< the highest rank an adapter has at a place; 0: the start has none
 
     int sdsa_layers() const {
         int n = 0;
@@ -91,5 +93,15 @@ bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& 
 /// Opens the pack and fills `p`. False with `err` when it is not a Mistral 5 pack, is malformed or has a layout this engine
 /// does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
+
+// Expert cache admission policy and per-layer slot weights (28 routed layers, then the MTP block) shared by one-card
+// ExpertTier and tensor-mode TpExpertStore.
+constexpr int kAdmitUses = 2;
+constexpr int kClaimsPerRow = 128;
+constexpr int kVictimHalfLife = 256;
+constexpr int kAdmitMargin = 2;
+constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f, 1.294f, 1.0f,   0.971f, 1.088f, 0.824f,
+                                         0.882f, 0.824f, 0.912f, 0.853f, 1.0f,   0.735f, 0.971f, 0.794f, 1.059f, 1.0f,
+                                         0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
 
 }  // namespace basalt::models::mistral5

@@ -4,6 +4,7 @@
 #include "basalt/kernels/row_norm.hpp"
 
 #include "basalt/kernels/mhc.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -55,9 +56,14 @@ __device__ __forceinline__ void rms_scale_store(float4 (&v)[kMaxVec], int n, con
     }
 }
 
+template <bool Pdl>
 __global__ void __launch_bounds__(kThreads)
-rms_norm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, int n, float eps,
+rms_norm_rows_kernel(const float* x, const float* __restrict__ w, int n, float eps,
                      float* __restrict__ out) {
+    if constexpr (Pdl) {
+        pdl_wait();
+        pdl_launch_dependents();
+    }
     __shared__ float red[kThreads / 32];
     const int n4 = n >> 2;
     const float4* xr = reinterpret_cast<const float4*>(x + (size_t) blockIdx.x * n);
@@ -70,12 +76,40 @@ rms_norm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, i
     rms_scale_store(v, n, w, eps, out + (size_t) blockIdx.x * n, red);
 }
 
-// Stage: collapse the four hyper-connection streams of one token with pre[0..3] (the arithmetic of hc_pre), store
-// the collapsed row, and normalise it.
+// Add the residuals in their original order and use the same reduction as a materialised row.
 __global__ void __launch_bounds__(kThreads)
-hc_pre_rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ pre, int pre_stride,
+add_rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ z,
+                    const float* __restrict__ w, int n, float eps, float* __restrict__ sum, float* __restrict__ out) {
+    __shared__ float red[kThreads / 32];
+    const size_t row = (size_t) blockIdx.x * n;
+    float4 v[kMaxVec];
+#pragma unroll
+    for (int c = 0; c < kMaxVec; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        if (i >= n / 4) break;
+        const float4 a = reinterpret_cast<const float4*>(x + row)[i], b = reinterpret_cast<const float4*>(y + row)[i];
+        float4 t = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        if (z) {
+            const float4 r = reinterpret_cast<const float4*>(z + row)[i];
+            t = make_float4(t.x + r.x, t.y + r.y, t.z + r.z, t.w + r.w);
+        }
+        v[c] = t;
+        if (sum) reinterpret_cast<float4*>(sum + row)[i] = t;
+    }
+    rms_scale_store(v, n, w, eps, out + row, red);
+}
+
+// Stage: collapse the four hyper-connection streams of one token with pre[0..3] (the arithmetic of hc_pre), store
+// the collapsed row when requested, and normalise it.
+template<bool SaveCur, bool Pdl>
+__global__ void __launch_bounds__(kThreads)
+hc_pre_rms_norm_kernel(const float* x, const float* pre, int pre_stride,
                        const float* __restrict__ w, int n, float eps, float* __restrict__ cur,
                        float* __restrict__ out) {
+    if constexpr (Pdl) {
+        pdl_wait();
+        pdl_launch_dependents();
+    }
     __shared__ float red[kThreads / 32];
     const int t = blockIdx.x, n4 = n >> 2;
     float p[kHcMult];
@@ -96,7 +130,7 @@ hc_pre_rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ pr
                 acc.z = fmaf(q.z, p[s], acc.z); acc.w = fmaf(q.w, p[s], acc.w);
             }
             v[c] = acc;
-            reinterpret_cast<float4*>(cur + (size_t) t * n)[i] = acc;
+            if constexpr (SaveCur) reinterpret_cast<float4*>(cur + (size_t) t * n)[i] = acc;
         }
     }
     rms_scale_store(v, n, w, eps, out + (size_t) t * n, red);
@@ -182,14 +216,32 @@ void check_geometry(int n) {
 
 void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {
     check_geometry(n);
-    rms_norm_rows_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
+    if (pdl_state().on)
+        launch_pdl(rms_norm_rows_kernel<true>, dim3(n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, x, w, n, eps,
+                   out);
+    else
+        rms_norm_rows_kernel<false><<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void add_rms_norm(const float* x, const float* y, const float* z, const float* w, int n_tokens, int n, float eps,
+                  float* sum, float* out, void* stream) {
+    check_geometry(n);
+    add_rms_norm_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, y, z, w, n, eps, sum, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
 void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
                      float* cur, float* out, void* stream) {
     check_geometry(n);
-    hc_pre_rms_norm_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, w, n, eps, cur, out);
+    if (pdl_state().on) {
+        const auto kernel = cur ? hc_pre_rms_norm_kernel<true, true> : hc_pre_rms_norm_kernel<false, true>;
+        launch_pdl(kernel, dim3(n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, x, pre, pre_stride, w, n, eps, cur,
+                   out);
+    } else {
+        const auto kernel = cur ? hc_pre_rms_norm_kernel<true, false> : hc_pre_rms_norm_kernel<false, false>;
+        kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, w, n, eps, cur, out);
+    }
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

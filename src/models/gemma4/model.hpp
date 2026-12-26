@@ -117,6 +117,7 @@ public:
     /// A prompt's staging of the experts off the card: the experts a layer's buffer holds (0: every expert is on the card)
     /// and the bytes of each.
     int stage_experts() const { return stage_experts_; }
+    int tier_max_rows() const { return tier_max_rows_; }
     uint64_t stage_slot() const { return stage_slot_; }
     /// A pack served on one card backs every session from a KV pool (model/adapter.hpp kv_back): its full layers' cells as
     /// its conversation grows, its rings and logits while it holds one.
@@ -135,6 +136,9 @@ public:
     cudaStream_t clear_stream() const { return clear_stream_; }   ///< new pool pages are cleared here (the greatest priority)
     /// What a running session takes from the pool at least (set by each session made).
     void set_least(uint64_t bytes) { least_ = bytes; }
+    uint64_t pool_spare() const { return pool_spare_; }
+    uint64_t elastic_room_bytes() const { return elastic_room_bytes_; }
+    int64_t elastic_room_tokens() const { return elastic_room_tokens_; }
     /// The full layers' bytes of one position.
     uint64_t position_bytes() const;
 
@@ -145,6 +149,7 @@ private:
     void refill();
     mutable PromptPath* prompt_ = nullptr;
     bool parked_ = false;
+    bool vis_lent_ = false;
     uint64_t card_spare_ = 0;   ///< the free VRAM the plan keeps beside the caches
     ExpertRoom expert_room() const;
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
@@ -152,12 +157,14 @@ private:
     int64_t kv_floor_ = 0;   // --kv-pool: the tokens held from start (core::kKvFloorFull: every slot at the whole context)
     core::SharedKvPool kv_pool_;
     cudaStream_t clear_stream_ = nullptr;
-    uint64_t least_ = 0, pool_spare_ = 0, floor_extra_ = 0;   // floor_extra_: the held floor beyond one conversation
+    uint64_t least_ = 0, pool_spare_ = 0, floor_bytes_ = 0, floor_extra_ = 0, elastic_room_bytes_ = 0;   // floor_extra_: the held floor beyond one conversation
+    int64_t elastic_room_tokens_ = 0;
     core::KvFloorShape floor_shape_;   // the floor the start holds (kv_floor_shape)
     uint64_t pool_room() const;   ///< the device memory the pool may take now
     std::unique_ptr<TierExperts> experts_;
-    float* tier_rows_ = nullptr;   ///< mapped [kMoePairs][n_embd]: the host's expert rows
+    float* tier_rows_ = nullptr;   ///< mapped [tier_max_rows_ * n_used][n_embd]: the host's expert rows
     int stage_experts_ = 0;
+    int tier_max_rows_ = kRows;
     uint64_t stage_slot_ = 0;
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     /// An FP8 matrix, or with `nvfp4` an NVFP4-planes one; its bytes added to `bytes`.

@@ -1,0 +1,38 @@
+{
+  "submitter": "Adam90a",
+  "date": "2026-12-24",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5050",
+      "vram_gib": 8,
+      "power_w": 130,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.4,
+      "sm_mhz": 2940,
+      "mem_mhz": 9801
+    }
+  ],
+  "ram_gib": 125,
+  "cpu": "AMD Ryzen Threadripper 7970X, 32 cores",
+  "ram_gbps": 138.1,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5666.3,
+  "prefill_64k_tps": 5638.8,
+  "decode_tps": 258.2,
+  "decode_conv_tps": 154.2,
+  "decode_struct_tps": 341.6,
+  "decode_prose_tps": 137.8,
+  "accept_conv_pct": 57.5,
+  "accept_struct_pct": 92.3,
+  "accept_prose_pct": 51.9,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

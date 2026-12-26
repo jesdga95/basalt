@@ -17,7 +17,9 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/request_prefill.cpp
             src/program/serve/request_restore.cpp
             src/program/serve/prompt_handles.cpp
+            src/program/serve/shared_prompt.cpp
             src/program/serve/session_engine.cpp
+            src/program/serve/session_copy.cpp
             src/program/serve/session_park.cpp
             src/program/serve/session_pool.cpp
             src/program/serve/session_request.cpp
@@ -27,7 +29,7 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/cli/tokens.cpp
             src/program/cli/help.cpp)
 target_include_directories(serve_shared PUBLIC include PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(serve_shared PUBLIC tiers model engine_session grammar tokenizer spec trace_recorder ${_gpu_runtime_target})
+target_link_libraries(serve_shared PUBLIC adapter_files tiers model engine_session grammar tokenizer spec trace_recorder ${_gpu_runtime_target})
 
 add_executable(basalt src/program/generate.cpp
                        src/program/generate/adapter.cpp
@@ -52,7 +54,7 @@ if(BUILD_TESTING AND NOT WIN32)
   target_include_directories(vram_reserve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME vram_reserve_test COMMAND vram_reserve_test ${CMAKE_CURRENT_SOURCE_DIR}/docs/configuration/index.md)
   basalt_cpu_test(NAME version_flag_test COMMAND basalt --version)
-  set_tests_properties(version_flag_test PROPERTIES PASS_REGULAR_EXPRESSION "^v${_version_regex}\r?\n$")
+  set_tests_properties(version_flag_test PROPERTIES PASS_REGULAR_EXPRESSION "^v${_version_regex}( \\([0-9a-f]+(-dirty)?\\))?\r?\n$")
   # the server asks the binary for its flags; the list is one flag a line, with its own name among them
   basalt_cpu_test(NAME list_flags_test COMMAND basalt --list-flags)
   set_tests_properties(list_flags_test PROPERTIES PASS_REGULAR_EXPRESSION "(^|\n)--list-flags\r?\n")
@@ -65,6 +67,19 @@ endif()
 target_include_directories(basalt PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt PRIVATE models serve_shared engine_session ${_gpu_runtime_target})
 basalt_embed_manifest(basalt)
+if(BASALT_BOLT)
+  target_link_options(basalt PRIVATE LINKER:--emit-relocs,--no-relax)
+  set(_instrumented "$<TARGET_FILE_DIR:basalt>/basalt-instrument")
+  set(_fdata "${CMAKE_BINARY_DIR}/basalt.fdata")
+  add_custom_target(bolt-instrument
+    COMMAND "${BASALT_LLVM_BOLT}" "$<TARGET_FILE:basalt>" --instrument "--instrumentation-file=${_fdata}"
+            "--instrumentation-binpath=${_instrumented}" -o "${_instrumented}"
+    DEPENDS basalt VERBATIM)
+  add_custom_target(bolt-optimize
+    COMMAND "${BASALT_LLVM_BOLT}" "$<TARGET_FILE:basalt>" "--data=${_fdata}" --reorder-blocks=ext-tsp
+            --reorder-functions=cdsort --split-functions --split-all-cold -o "$<TARGET_FILE_DIR:basalt>/basalt-bolt"
+    DEPENDS basalt "${_fdata}" VERBATIM)
+endif()
 include(${CMAKE_CURRENT_LIST_DIR}/doctor.cmake)   # `basalt doctor` and its tests
 # `basalt serve` runs the Python server from the directory above bin/; the engine reads its expert profiles from data/profiles
 
@@ -90,10 +105,12 @@ target_include_directories(trace_recorder PUBLIC include)
 target_link_libraries(trace_recorder PRIVATE warnings platform Threads::Threads)
 # the GBNF grammar engine and the JSON-schema and tool-call grammar builders (CPU only, no engine dependency)
 add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/grammar_mask.cpp src/program/grammar/grammar_parse.cpp
-            src/program/grammar/schema.cpp src/program/grammar/schema_free_text.cpp src/program/grammar/json_schema.cpp
+            src/program/grammar/schema.cpp src/program/grammar/schema_tools.cpp src/program/grammar/schema_tool_params.cpp
+            src/program/grammar/schema_free_text.cpp src/program/grammar/json_schema.cpp
             src/program/grammar/schema_convert.cpp src/program/grammar/schema_convert_rules.cpp
-            src/program/grammar/schema_convert_pattern.cpp src/program/grammar/schema_convert_visit.cpp
-            src/program/grammar/guard.cpp src/program/script_guard.cpp)
+            src/program/grammar/schema_convert_pattern.cpp src/program/grammar/schema_convert_charset.cpp
+            src/program/grammar/schema_convert_visit.cpp
+            src/program/grammar/guard.cpp src/program/grammar/json_key_guard.cpp src/program/script_guard.cpp)
 target_include_directories(grammar PUBLIC include)
 target_link_libraries(grammar PRIVATE warnings)
 
@@ -107,7 +124,7 @@ if(BUILD_TESTING)
   # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
   add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
                  src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/pretok_glm4.cpp
-                 src/program/tokenizer/unicode_flags.cpp)
+                 src/program/tokenizer/pretok_cased.cpp src/program/tokenizer/unicode_flags.cpp)
   if(BASALT_MODEL_DEEPSEEK41)
     target_sources(tokenizer_test PRIVATE src/models/deepseek41/tokenizer/pretok_joyai.cpp)
     target_compile_definitions(tokenizer_test PRIVATE BASALT_MODEL_DEEPSEEK41)
@@ -160,6 +177,10 @@ if(BUILD_TESTING)
   endif()
   basalt_gpu_test(NAME cls_encoder_parity COMMAND cls_encoder_parity)
   basalt_gpu_test(NAME pool_encoder_parity COMMAND pool_encoder_parity)
+  add_executable(vision_layer_stream_test tests/vision/layer_stream_test.cpp)
+  target_link_libraries(vision_layer_stream_test PRIVATE vision_cuda warnings)
+  basalt_gpu_test(NAME vision_layer_stream_test COMMAND vision_layer_stream_test)
+  set_tests_properties(vision_layer_stream_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL ON)
   # FFmpeg found at run time, or the reason it is not (any machine: CI has no FFmpeg)
   add_executable(ffmpeg_load_test tests/vision/ffmpeg_load_test.cpp)
   target_link_libraries(ffmpeg_load_test PRIVATE vision_core warnings)
@@ -188,6 +209,8 @@ add_dependencies(basalt-bench basalt basalt-device)
 add_dependencies(basalt_bench_objects git_stamp)
 add_dependencies(serve_shared git_stamp)   # the engine's INFO commit=
 target_include_directories(serve_shared PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
+add_dependencies(basalt git_stamp)          # `basalt --version` names the commit
+target_include_directories(basalt PRIVATE ${CMAKE_BINARY_DIR}/stamp)
 target_include_directories(basalt_bench_objects PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt_bench_objects PUBLIC engine_session platform warnings ${CMAKE_DL_LIBS})
 basalt_embed_manifest(basalt-bench)

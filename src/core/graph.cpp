@@ -36,10 +36,8 @@ CapturedGraph& CapturedGraph::operator=(CapturedGraph&& o) noexcept {
 }
 
 void CapturedGraph::reset() {
-    // ORDER MATTERS: destroying a graph exec BLOCKS until the launch it is destroying has completed, so
-    // destroying it before the event is harmless but destroying it after a spin that was supposed to observe
-    // completion would silently become the thing that caused it.  A test that destroys the exec first can
-    // wrongly conclude that captured graphs make a doorbell visible and direct launches do not.
+    // Destroying the executable can defer cleanup until outstanding launches complete.
+    // Callers must order reuse of captured buffers independently of graph destruction.
     if (exec_) { cudaGraphExecDestroy(exec_); exec_ = nullptr; }
     if (graph_) { cudaGraphDestroy(graph_); graph_ = nullptr; }
     if (done_) { cudaEventDestroy(done_); done_ = nullptr; }
@@ -53,7 +51,7 @@ bool CapturedGraph::begin(void* stream, std::string& err) {
     return true;
 }
 
-bool CapturedGraph::end(void* stream, std::string& err) {
+bool CapturedGraph::end(void* stream, std::string& err, Priority priority) {
     cudaError_t e = cudaStreamEndCapture((cudaStream_t) stream, &graph_);
     if (e != cudaSuccess) { graph_ = nullptr; status_ = e; return fail(err, "cudaStreamEndCapture", e); }
 
@@ -64,7 +62,8 @@ bool CapturedGraph::end(void* stream, std::string& err) {
     // and no output - the silent kind of failure this project keeps paying for.
     if (nodes_ == 0) { err = "end: the capture recorded ZERO nodes - the body launched nothing"; reset(); return false; }
 
-    e = cudaGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0);
+    e = priority == Priority::Captured ? cudaGraphInstantiateWithFlags(&exec_, graph_, cudaGraphInstantiateFlagUseNodePriority)
+                                       : cudaGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0);
     if (e != cudaSuccess) { status_ = e; reset(); return fail(err, "cudaGraphInstantiate", e); }
 
     // The completion event is recorded ONCE and reused: `launch` records it again after each replay, which is

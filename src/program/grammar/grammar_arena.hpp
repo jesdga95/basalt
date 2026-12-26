@@ -182,6 +182,24 @@ struct GrammarState::Arena {
     };
     static constexpr size_t kWordCache = 4;
     std::vector<WordCache> word_caches;
+    struct PatternCache {
+        struct SuffixNode {
+            size_t k = 0;          // tail suffix length (1..req.size()-1)
+            uint32_t node = 0;     // vocab trie node for req.substr(k)
+        };
+        struct ReqInfo {
+            std::string req;
+            size_t max_bytes = 0;  // 0: unbounded; else match search window bound
+            std::vector<SuffixNode> suffixes;
+        };
+        uint64_t vocab = 0;
+        uint64_t used = 0;
+        std::vector<ReqInfo> reqs;
+        std::vector<int32_t> contain_ids;
+        std::vector<int32_t> non_empty_end_ids;
+    };
+    static constexpr size_t kPatternCache = 4;
+    std::vector<PatternCache> pattern_caches;
     uint64_t tick = 0;
 
     explicit Arena(const Grammar* gr)

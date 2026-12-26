@@ -6,6 +6,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/model/pack_json.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -17,6 +18,10 @@ namespace basalt::models::deepseek41 {
 
 void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
+    if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX) {
+        p.reason = "deepseek41: --ple-row-cache must fit an unsigned 32-bit row count";
+        return;
+    }
     if (req.gpus.mode != program::GpuMode::One && req.gpus.mode != program::GpuMode::Peer) {
         p.reason = "deepseek41: the dry run covers one card and gpu-mode peer";
         return;
@@ -37,6 +42,14 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     DsModel m;
     m.pack_ = read.pack;
     std::string err;
+    adapter::Cost adapters;
+    if (!req.adapters.empty()) {
+        if (!adapter::cost(m.places(), req.adapters, adapters, err)) {
+            p.why = "--adapter: " + err;
+            return;
+        }
+        m.pack_.geo.adapter_rank = std::max(1, adapters.rank);
+    }
     const Geometry& g = m.pack_.geo;
     CacheFormat fmt = CacheFormat::Fp8;
     if (!ask.kv.empty() && !ctxp::cache_format(ask.kv, fmt)) {
@@ -65,9 +78,25 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     c.reserve = (uint64_t) reserve.mib << 20;
     // load(): every dense tensor to the card, one allocation each; the token embedding and the Engram table stay in the file
-    for (const auto& [name, t] : m.pack_.tensors) c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t));
-    if (req.ple_io == "ram" && m.pack_.engram.present) p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
+    const int rfd = m.pack_.gguf_path.empty() ? -1 : platform::open_fd_utf8(m.pack_.gguf_path);
+    for (const auto& [name, t] : m.pack_.tensors) {
+        bool exact_bf16 = false;
+        if (rfd >= 0 && t.type == 0 && is_router_weight(name)) {
+            std::string ignored;
+            (void) f32_range_is_bf16(rfd, t.offset, t.bytes, exact_bf16, ignored);
+        }
+        c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t, exact_bf16));
+    }
+    if (rfd >= 0) platform::close_fd(rfd);
+    c.weights += adapters.dense;
     p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
+    if (m.pack_.engram.present)
+        p.host.ple = req.ple_io == "ram" ? m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes
+                                         : ngram::PleReader::cache_index_bytes((uint32_t) req.ple_row_cache);
+    if (p.host.ple_mode == "direct" && p.host.ple > platform::ram_budget(nullptr, /*pinned=*/false)) {
+        p.reason = "deepseek41: not enough RAM for --ple-row-cache";
+        return;
+    }
     const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;
     // resolve_context(): the caches of a full context against what the weights leave
     std::vector<int> ratios;
@@ -122,8 +151,22 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / g.n_layers : -1;
     platform::HostMemory hm;
-    t.host_available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
-    t.host_total = std::min(platform::total_physical_memory(), hm.cgroup_limit);
+    if (platform::host_available_memory(hm)) {
+        t.host_available = hm.shared_room(true);
+        t.host_physical = hm.physical().shared_room(true);
+        t.cgroup_available = hm.cgroup_available;
+        t.cgroup_limit = hm.cgroup_limit;
+    } else {
+        t.host_available = ask.host_available;
+    }
+    if (p.host.ple_mode == "direct") {
+        // The row cache still has to be allocated within each live limit.
+        t.host_available -= std::min(t.host_available, p.host.ple);
+        t.host_physical -= std::min(t.host_physical, p.host.ple);
+        if (t.cgroup_available != ~uint64_t{0}) t.cgroup_available -= std::min(t.cgroup_available, p.host.ple);
+    }
+    const uint64_t phys = platform::total_physical_memory();
+    t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.ple;
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first

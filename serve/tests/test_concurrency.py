@@ -237,11 +237,12 @@ class SlotRows(Slots):
     def test_an_idle_slot_keeps_the_last_requests_context_and_drafts(self):
         self.Engine = Drafting
         self.start({"go": "word " * 20}, delay=0.03)
-        ts, res = self.run_all([lambda: self.chat("go a")])
+        ts, res = self.run_all([lambda: self.chat("go a", reasoning_budget_tokens=25)])
         slot = self.busy_rows(1, "one slot busy")[0]["id"]
         ts[0].join(10)
         kept = self.get("/slots")[slot]
-        self.assertEqual((kept["state"], kept["drafts_offered"], kept["drafts_accepted"]), ("idle", 40, 30))
+        # The thinking pass and the continuation each return a fresh DONE with 40 offered and 30 accepted.
+        self.assertEqual((kept["state"], kept["drafts_offered"], kept["drafts_accepted"]), ("idle", 80, 60))
         self.assertGreater(kept["ctx_used"], 20)
         self.assertEqual(self.get("/slots")[(slot + 1) % 3]["drafts_offered"], None)
 
@@ -334,6 +335,22 @@ class Admission(unittest.TestCase):
         self.assertFalse(q.may_go(other_session, set()))
         q.leave(pinned)
         self.assertTrue(q.may_go(same_session, set()))
+
+    def test_a_prompt_behind_a_read_that_gave_way_leaves_the_slot_and_keeps_its_place(self):
+        q = AdmissionQueue()
+        left = 9000
+        waiting = False
+        long_one, short, next_short = q.join(blocked=lambda: waiting and left > 4000), q.join(), q.join()
+        self.assertFalse(q.may_go(short), "nothing gave way: the oldest goes first")
+        waiting = True
+        self.assertFalse(q.may_go(long_one))
+        self.assertTrue(q.may_go(short))
+        self.assertFalse(q.may_go(next_short), "short ones keep their order")
+        left = 100
+        self.assertTrue(q.may_go(long_one), "a cached prefix leaves the oldest little enough to read")
+        left = 9000
+        waiting = False
+        self.assertTrue(q.may_go(long_one), "the read ended: the long one is still first")
 
     def test_no_overtaking(self):
         q = AdmissionQueue()

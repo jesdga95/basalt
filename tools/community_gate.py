@@ -26,8 +26,8 @@ PATH_RE = re.compile(re.escape(RUNS_PREFIX) + r"[^/]+/[0-9a-f]{%d}\.json" % cb.I
 MAX_NEW_ROWS = 12
 PRESET = "community-1"
 # The engine arguments the community preset passes (bench_main.cpp; the cards, their mode and shares are the submitter's): anything else is a lossy or off-preset run.
-ENGINE_FLAGS = {"--gpu": r"\d+(,\d+)*", "--gpu-mode": "peer|split|tensor", "--gpu-share": r"\d+(\.\d+)?(,\d+(\.\d+)?)*",
-                "--max-context": r"\d{4,7}", "--kv": "|".join(re.escape(k) for k in cb.KV_FORMATS)}
+ENGINE_FLAGS = {**cb.GPU_FLAGS, "--max-context": re.compile(r"\d{4,7}").fullmatch,
+                "--kv": re.compile("|".join(re.escape(k) for k in cb.KV_FORMATS)).fullmatch}
 # Band: a new row's decode_tps and prefill_16k_tps must lie in [lowest/BAND, highest*BAND] of the earlier rows of the
 # same model, GPU name and GPU count (different quants of one card spread widely).
 BAND = 2.5
@@ -35,7 +35,7 @@ BAND = 2.5
 CAP_DECODE, CAP_PREFILL = 2000, 40000
 # prefill_64k_tps over prefill_16k_tps, bounded around the spread of the table.
 RATIO_LOW, RATIO_HIGH = 0.3, 6.0
-CAPS = {"submitter": 40, "notes": 200, "cpu": 80, "engine_args": 300, "quant": 40, "preset": 30, "gpu_name": 80}
+CAPS = {"submitter": 40, "notes": 200, "cpu": 80, "engine_args": cb.MAX_ENGINE_ARGS, "quant": 40, "preset": 30, "gpu_name": 80}
 TEXT_RE = re.compile(r"^[^<>`\\]*$")
 URL_RE = re.compile(
     r"(?i)\b(https?|ftp|file|data|javascript|ssh|git)\s*:|//|www\.|\bt\.me\b|@"
@@ -92,11 +92,11 @@ def check_engine_args(row, label, gate):
     args = row.get("engine_args")
     if args is None:
         return
-    toks = args.split()
+    toks = cb.engine_tokens(args)
     i = 0
     while i < len(toks):
-        pat = ENGINE_FLAGS.get(toks[i])
-        if pat is None or i + 1 >= len(toks) or not re.fullmatch(pat, toks[i + 1]):
+        valid = ENGINE_FLAGS.get(toks[i])
+        if valid is None or i + 1 >= len(toks) or not valid(toks[i + 1]):
             gate.fail(f"{label}: engine_args has '{toks[i]}' outside the community preset's --gpu, --gpu-mode, --gpu-share, --max-context and --kv (a lossy or off-preset run)")
             return
         i += 2
@@ -191,8 +191,11 @@ def run_gate(base_files, head_files, author, changed, known_commit):
             g.fail(f"{label}: {p}")
         if problems:
             continue
-        if RUNS_PREFIX + cb.run_path(row) != path:
+        before = base_rows.get(path) if path in modified else None
+        if not cb.matches_run_path(row, path[len(RUNS_PREFIX):], allow_legacy=before is not None):
             g.fail(f"{label}: the file belongs at {RUNS_PREFIX}{cb.run_path(row)} (the model's folder and the id of its setup)")
+        elif before is not None and cb.gpu_layout(before) != cb.gpu_layout(row):
+            g.fail(f"{label}: a different GPU mode or share needs its own run file")
         if cb.canonical_row(row) != text:
             g.fail(f"{label}: not in the house format; run: {cb.FIX_HINT}")
         head_rows[path] = row
@@ -222,7 +225,7 @@ def run_gate(base_files, head_files, author, changed, known_commit):
             g.fail(f"{label}: commit {r['commit']} is not a build of this repository's main branch")
         before = base_rows.get(path) if is_update else None
         if is_update:
-            g.notes.append(f"{label}: modifies the run file of the same submitter, model, quant and hardware")
+            g.notes.append(f"{label}: modifies the run file of the same submitter, model, quant, hardware and GPU layout")
             owners = {r["submitter"].lower(), str((before or {}).get("submitter")).lower()}
             if before is None:
                 human(g, f"{label}: the earlier file could not be read; only a person can approve this change")

@@ -89,6 +89,9 @@ Prompt::~Prompt() {   // every read synced its streams before it returned
         }
     }
     cudaSetDevice(lane_[0].device);   // the main card's allocations
+    for (cudaEvent_t& e : pace_)
+        if (e) cudaEventDestroy(e);
+    if (beside_stream_) cudaStreamDestroy(beside_stream_);
     if (hand_) cudaFreeHost(hand_);
     for (void* q : {(void*) px_nrm_, (void*) px_ids_, (void*) px_rw_, (void*) px_out_, (void*) px_cnt_})
         if (q) cudaFreeHost(q);
@@ -127,6 +130,15 @@ bool Prompt::init(std::string& err) {
         }
         if (!init_lane(err)) return false;
     }
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    if (cudaStreamCreateWithPriority(&beside_stream_, cudaStreamNonBlocking, lo) != cudaSuccess ||
+        cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot create the prompt path's paced stream";
+        return false;
+    }
     {   // the peer prefill arena's pairs' real expert ids, read back for the per-chunk take (gpu-mode peer only).
         // Sized for kPromptChunk-row chunks: the wide chunk needs one card and no peer (wide_possible), so a
         // peer-mode read never takes it and its pairs never exceed kPromptChunk * n_used.
@@ -156,7 +168,7 @@ bool Prompt::init(std::string& err) {
     }
     if (first_spill_ >= 0) {
         Lane& k = lane_[0];
-        if (cudaStreamCreateWithFlags(&k.copy, cudaStreamNonBlocking) != cudaSuccess ||
+        if (cudaStreamCreateWithPriority(&k.copy, cudaStreamNonBlocking, lo) != cudaSuccess ||
             cudaEventCreateWithFlags(&k.freed, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&k.staged, cudaEventDisableTiming) != cudaSuccess) {
             cudaGetLastError();
@@ -417,7 +429,7 @@ bool Prompt::init_lane(std::string& err) {
 
 model::Result Prompt::read(const model::PrefillRequest& r, std::vector<int32_t>& hist, const std::vector<VisitCache>& caches,
                    DsparkHook& dspark, void* stream, const Prepare& prepare) {
-    bind(caches, dspark, stream);
+    bind(caches, dspark, r.beside ? (void*) beside_stream_ : stream);
     beside_ = r.beside;
     struct Alone {
         bool& b;
@@ -620,9 +632,13 @@ bool Prompt::chunk(const int32_t* tokens, const float* emb, int rows, int64_t po
         if (gi > 0) cross(segs_[gi - 1].card, sg, rows);
         for (size_t si = sg.s0; si < sg.s1; ++si) {
             const Step& s = walk_.steps[si];
-            if (beside_ && si % kBesideSteps == 0)   // a slice's share of the step budget (model/beside.hpp)
-                model::beside_take(((int64_t) rows * std::min<int64_t>(kBesideSteps, (int64_t) walk_.steps.size() - (int64_t) si) +
-                                    (int64_t) walk_.steps.size() - 1) / (int64_t) walk_.steps.size());
+            if (beside_ && si % kBesideSteps == 0) {   // a slice's share of the step budget (model/beside.hpp)
+                const size_t i = si / kBesideSteps;
+                if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
+                model::beside_take(model::beside_slice_cost(
+                    rows, (int) std::min<int64_t>(kBesideSteps, (int64_t) walk_.steps.size() - (int64_t) si),
+                    (int) walk_.steps.size(), pos0));
+            }
             if (const int k = ds_->slot_of_visit(s.visit); k >= 0) {   // the drafter's features: the visit's input rows
                 if (cur_ == 0) cudaMemcpyAsync(ds_->tap(k), buf(s.hid), (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, strm());
                 else tap_across(k, buf(s.hid), rows);
@@ -632,6 +648,8 @@ bool Prompt::chunk(const int32_t* tokens, const float* emb, int rows, int64_t po
                 err = fail_why_.empty() ? staging_failed() : fail_why_;
                 return false;
             }
+            if (beside_ && (si % kBesideSteps == kBesideSteps - 1 || si + 1 == walk_.steps.size()))
+                cudaEventRecord(pace_[(si / kBesideSteps) % 2], strm());
         }
     }
     if (ds_->on()) {   // and every row's final normed state, then the rows' context keys and values

@@ -49,6 +49,17 @@ int main() {
     const StreamEntry staged{layer, 0, &blob, 0, nullptr};
     const StreamEntry peer{layer, 0, nullptr, -1, &blob};
     int failures = 0;
+    using basalt::prefill::detail::needs_route_guess;
+    int32_t slots[] = {-1, 3, 0, 2, 1, -1};
+    if (!needs_route_guess(slots, 0, 2) || needs_route_guess(slots, 1, 2) || !needs_route_guess(slots, 2, 2)) {
+        std::printf("FAIL route guesses must depend only on the target layer's missing experts\n");
+        ++failures;
+    }
+    slots[2] = -1;
+    if (!needs_route_guess(slots, 1, 2)) {
+        std::printf("FAIL a lent slot must re-enable route guesses\n");
+        ++failures;
+    }
     auto check = [&](const char* name, PinnedCopyDecision& decision, Routing& routing,
                      const StreamEntry& entry, bool snapshot, bool slot_live,
                      bool expected_skip, std::string_view expected_calls) {
@@ -84,5 +95,20 @@ int main() {
     check("missing route snapshot", bypass, complete, cold, false, true, false, "");
     check("staged copy bypasses route probing", bypass, complete, staged, true, true, false, "");
     check("peer copy bypasses route probing", bypass, complete, peer, true, true, false, "");
+    // A group waits for its last entry even if the first upload fails.
+    basalt::prefill::detail::CopyProgress copies;
+    std::string error;
+    int slot = 0;
+    std::thread issuer([&] {
+        slot = 1;
+        copies.publish(1);
+    });
+    const bool issued = copies.wait(0, error);
+    if (!issued || slot != 1 || !error.empty()) ++failures;
+    issuer.join();
+    std::thread failed([&] { copies.fail("expert upload failed"); });
+    if (copies.wait(15, error) || error != "expert upload failed") ++failures;
+    failed.join();
+    if (copies.wait(1, error)) ++failures;
     return failures != 0;
 }

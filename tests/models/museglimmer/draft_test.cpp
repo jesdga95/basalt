@@ -3,10 +3,12 @@
 // sessions on the same prompt) offers the path through its candidates: the reference's 15 draft ids exactly, their
 // confidences within 0.018, and the same block for both sessions bit for bit. A block drafted alone (draft_begin) offers
 // the candidates' best-first tree for a solo window instead: 15 nodes marked by the chance 2, the first the path's first
-// draft, and the same tree when drafted again. Needs a Muse Glimmer pack with its drafter (argument or
+// draft, and the same tree when drafted again. A lone session's passes, replayed from CUDA graphs, draft and write what the
+// direct passes of a session beside another do. Needs a Muse Glimmer pack with its drafter (argument or
 // BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. The oracle follows PierpaoloPernici's community port (its
 // reference's first draft after this anchor).
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/pack.hpp"
 
 #include "basalt/program/options.hpp"
 
@@ -19,6 +21,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 using namespace basalt;
 
@@ -37,6 +40,115 @@ void need(const model::Result& e, const char* what) {
     }
 }
 
+// With the same causal prefix each row must have exactly the same logits in either width, across the attention groups.
+// `widest`: 64 rows on an NVFP4 pack, 32 on an STQ one.
+void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req, int widest) {
+    req.sessions = 1;
+    req.kv = "int8";
+    model::Started solo;
+    need(adapter.start(req, solo), "start solo");
+    model::ModelSession& s = *solo.sessions.front();
+    need(s.prepare(), "prepare solo");
+    for (int pos = 0; pos < 256; pos += 16) {
+        const int limit = s.window_limit(pos);
+        need(s.kv_back(pos + 16), "back one neural block");
+        check(s.window_limit(pos) == limit, "backing a neural block leaves the lookup decision unchanged");
+    }
+    check(s.draft_on_admission(), "the solo session can seed its first slot window");
+    check(s.max_lookup_window() == widest && s.max_window() == 16, "solo lookup leaves the neural block unchanged");
+    check(!s.skip_draft_for_series(16) && !s.skip_draft_for_series(31) && s.skip_draft_for_series(32) &&
+          !s.skip_draft_for_series(63) && s.skip_draft_for_series(64) == (widest == 64),
+          "only a full wide series can replace a draft pass");
+    const int vocab = solo.model->desc().n_vocab;
+    std::vector<float> ref((size_t) vocab * 64), row(vocab);
+    int32_t tokens[64], picks[64];
+    for (int i = 0; i < 64; ++i) tokens[i] = 1 + (i * 3967) % vocab;
+    const auto read = [&](int pos, int n) {
+        model::DecodeRequest r;
+        r.tokens = tokens + pos, r.n_tokens = n, r.pos = pos, r.row_tokens = picks + pos;
+        need(s.decode_window(r), "verify lookup");
+    };
+    for (int pos = 0; pos < 64; pos += 16) {
+        read(pos, 16);
+        for (int i = 0; i < 16; ++i) need(s.copy_logits(i, ref.data() + (size_t) (pos + i) * vocab), "copy block logits");
+    }
+    for (int n : {17, 31, 32, 32, 33, 48, 63, 64, 64}) {
+        if (n > widest) break;
+        read(0, n);
+        bool exact = true;
+        for (int i = 0; i < n; ++i) {
+            need(s.copy_logits(i, row.data()), "copy lookup logits");
+            exact &= std::memcmp(row.data(), ref.data() + (size_t) i * vocab, row.size() * sizeof(float)) == 0;
+        }
+        check(exact, "every logit matches the regular blocks at lookup width " + std::to_string(n));
+    }
+}
+
+// A greedy text by the drafter's windows: every step's offer and the tokens its window kept. The text before it is longer than
+// the drafter's window, so its rings have wrapped; then it goes back to where they lack a part of the window, reads on until
+// they hold it again, and starts over on an emptied slot.
+std::vector<int32_t> drafted_text(model::ModelSession& s) {
+    std::vector<int32_t> log;
+    int32_t next = -1;
+    int64_t pos = 0;
+    bool full = true;
+    const auto read = [&](int rows) {
+        for (int i = 0; i < rows; i += 16, pos += 16) {
+            int32_t tok[16];
+            for (int j = 0; j < 16; ++j) tok[j] = 1000 + (int32_t) ((pos + j) * 7919 % 100000);
+            model::DecodeRequest r;
+            r.tokens = tok, r.n_tokens = 16, r.pos = pos, r.next_token = &next;
+            need(s.decode_window(r), "read the text");
+        }
+    };
+    const auto draft = [&](int steps) {
+        for (int k = 0; k < steps; ++k) {
+            int32_t tok[16] = {next}, picks[16] = {};
+            float chance[16] = {};
+            int n = 0, kept = -1;
+            need(s.draft_begin(next, pos, 15), "draft a step");
+            need(s.draft_end(tok + 1, chance, 15, n, {}), "take a step's drafts");
+            full = full && n == 15;
+            model::DecodeRequest r;
+            r.tokens = tok, r.n_tokens = n + 1, r.pos = pos, r.row_tokens = picks, r.tree_accepted = &kept;
+            need(s.decode_window(r), "verify a step");
+            if (kept < 0)   // verified as a path
+                for (kept = 0; kept < n && picks[kept] == tok[kept + 1];) ++kept;
+            log.insert(log.end(), tok, tok + 16);
+            log.insert(log.end(), picks, picks + kept + 1);
+            next = picks[kept], pos += kept + 1;
+        }
+    };
+    read(2400);
+    draft(40);   // a window keeps 1 to 16 rows: some number of them comes a third time, so its commit replays too
+    pos -= 120, next = 323;
+    draft(4);
+    read(128);
+    draft(4);
+    s.kv_trim(0);
+    pos = 0;
+    read(16);
+    draft(4);
+    check(full, "every step offers a whole block");
+    return log;
+}
+
+// A lone session replays its drafter's passes from graphs, one beside another session launches them direct.
+void check_replay(model::ModelAdapter& adapter, model::LoadRequest req) {
+    req.max_context = 4096;
+    req.kv = "int8";
+    std::vector<int32_t> text[2];
+    for (int sessions : {1, 2}) {
+        req.sessions = sessions;
+        model::Started started;
+        need(adapter.start(req, started), "start for the drafted text");
+        model::ModelSession& s = *started.sessions.front();
+        need(s.prepare(), "prepare for the drafted text");
+        text[sessions - 1] = drafted_text(s);
+    }
+    check(text[0] == text[1], "replayed passes draft and write what direct ones do, after a rewind and on an emptied slot too");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -48,6 +160,16 @@ int main(int argc, char** argv) {
         return 77;
     }
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    bool own_rounding = false;   // an STQ or 8-bit pack: its own rounding, not the reference drafts' NVFP4
+    int widest = 64;             // the lookup rows of a lone session; an 8-bit pack has only its block's 16
+    {
+        models::museglimmer::Pack pk;
+        std::string perr;
+        if (models::museglimmer::open_pack(pack, pk, perr)) {
+            own_rounding = pk.has_stq || pk.mx8;
+            widest = pk.mx8 ? 16 : pk.has_stq ? 32 : 64;
+        }
+    }
     {
         program::CommonOptions o;
         o.model = pack;
@@ -62,6 +184,8 @@ int main(int argc, char** argv) {
     req.sessions = 2;
     req.draft = true;
     req.spec = 16;
+    if (widest > 16) check_lookup(*a, req, widest);
+    check_replay(*a, req);
     model::Started started;
     need(a->start(req, started), "start");
     check(started.sessions.size() == 2, "two sessions start");
@@ -88,16 +212,23 @@ int main(int argc, char** argv) {
     need(ss[0]->draft_batch(ss, next, pos, want_n, 2), "draft_batch");
     for (int k = 0; k < 2; ++k) need(ss[k]->draft_end(ids[k], conf[k], 15, n[k], {}), "draft_end");
     check(n[0] == 15, "the shared pass offers 15 drafts");
-    bool ids_ok = n[0] == 15;
-    double max_d = 0;
-    for (int i = 0; i < n[0]; ++i) {
-        ids_ok = ids_ok && ids[0][i] == want_ids[i];
-        max_d = std::max(max_d, (double) std::fabs(conf[0][i] - want_conf[i]));
-        std::printf("  %2d: %6d %.4f  (reference %6d %.4f)\n", i, ids[0][i], conf[0][i], want_ids[i], want_conf[i]);
+    if (!own_rounding) {
+        bool ids_ok = n[0] == 15;
+        double max_d = 0;
+        for (int i = 0; i < n[0]; ++i) {
+            ids_ok = ids_ok && ids[0][i] == want_ids[i];
+            max_d = std::max(max_d, (double) std::fabs(conf[0][i] - want_conf[i]));
+            std::printf("  %2d: %6d %.4f  (reference %6d %.4f)\n", i, ids[0][i], conf[0][i], want_ids[i], want_conf[i]);
+        }
+        check(ids_ok, "the path's draft ids are the reference's");
+        std::printf("confidences: max abs difference %.4g\n", max_d);
+        check(max_d < 0.018, "the path's confidences are within 0.018 of the reference's");
+    } else {
+        bool valid_stq = n[0] == 15;
+        for (int i = 0; i < n[0]; ++i)
+            valid_stq = valid_stq && ids[0][i] >= 0 && std::isfinite(conf[0][i]) && conf[0][i] >= 0.f && conf[0][i] <= 1.f;
+        check(valid_stq, "an STQ or 8-bit pack's drafter offers 15 valid draft ids and finite confidences");
     }
-    check(ids_ok, "the path's draft ids are the reference's");
-    std::printf("confidences: max abs difference %.4g\n", max_d);
-    check(max_d < 0.018, "the path's confidences are within 0.018 of the reference's");
     check(n[1] == n[0] && std::memcmp(ids[0], ids[1], sizeof ids[0]) == 0 && std::memcmp(conf[0], conf[1], sizeof conf[0]) == 0,
           "both sessions' paths are the same bit for bit");
     // the tree: one session's block alone, twice
@@ -112,8 +243,16 @@ int main(int argc, char** argv) {
     for (int i = 0; i < tn[0]; ++i) marked = marked && tconf[0][i] == 2.0f;
     std::printf("  tree: %d nodes after the root, first %d\n", tn[0], tids[0][0]);
     check(marked, "a lone block offers 15 tree nodes, each marked by the chance 2");
-    check(tn[0] > 0 && tids[0][0] == want_ids[0], "the tree's first node is the path's first draft");
+    check(tn[0] > 0 && tids[0][0] == (own_rounding ? ids[0][0] : want_ids[0]), "the tree's first node is the path's first draft");
     check(tn[1] == tn[0] && std::memcmp(tids[0], tids[1], sizeof tids[0]) == 0, "the same anchor drafts the same tree bit for bit");
+    // A picture has no logits of its own, but its rows are context for the next draft, just like prompt tokens.
+    constexpr int rows = 32;
+    std::vector<float> picture((size_t) rows * started.model->desc().n_embd);
+    for (size_t i = 0; i < picture.size(); ++i) picture[i] = (float) ((int) (i % 17) - 8) / 4;
+    need(ss[0]->prefill_embeddings(picture.data(), rows, 5, {}), "picture");
+    need(ss[0]->draft_begin(next[0], 5 + rows, 15), "draft after picture");
+    need(ss[0]->draft_end(tids[0], tconf[0], 15, tn[0], {}), "draft_end after picture");
+    check(tn[0] == 15, "the drafter can start immediately after a picture");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

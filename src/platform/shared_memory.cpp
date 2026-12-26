@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 
 #if defined(_WIN32)
@@ -156,6 +158,26 @@ bool SharedMemoryRegion::pid_alive(uint64_t pid) {
     return w == WAIT_TIMEOUT;
 #else
     if ((pid_t) pid == getpid()) return true;
+    // A zombie answers kill(pid, 0) but will never load anything: its state field is 'Z'. Read /proc
+    // until the entry is readable or the pid is gone -- a process that just exited may not have its
+    // /proc entry yet (or may still be mid-teardown), and treating that transient miss as "alive"
+    // would stall the attacher until its timeout. Only a readable non-Z state counts as alive here;
+    // if /proc is unavailable entirely, fall back to kill(pid, 0).
+    const std::string stat_path = "/proc/" + std::to_string(pid) + "/stat";
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        if (FILE* fh = std::fopen(stat_path.c_str(), "r")) {
+            char buf[512];
+            const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fh);
+            std::fclose(fh);
+            const std::string stat(buf, n);
+            const auto close_paren = stat.rfind(')');
+            if (close_paren != std::string::npos && close_paren + 2 < stat.size())
+                return stat[close_paren + 2] != 'Z';
+            return kill((pid_t) pid, 0) == 0 || errno != ESRCH;
+        }
+        if (errno != ENOENT) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
     return kill((pid_t) pid, 0) == 0 || errno != ESRCH;
 #endif
 }
@@ -188,10 +210,15 @@ std::unique_ptr<SharedMemoryRegion> SharedMemoryRegion::open_or_attach(const std
     sockaddr_un addr{};
     const socklen_t alen = make_abstract_addr(key, addr);
     if (bind(sock, reinterpret_cast<sockaddr*>(&addr), alen) == 0) {
+        // Listen before the memfd setup below: from here an attacher's connect queues in the backlog (and its
+        // recv_fd blocks until the fd is sent), instead of being refused while the owner is still preparing --
+        // under load that prep can take longer than an attacher's connect retries, which made it fall back to a
+        // private copy and read as a second owner.
+        if (listen(sock, 16) != 0) { ::close(sock); return nullptr; }
         int mfd = create_memfd("basalt-ram-table");
         if (mfd >= 0 && ftruncate(mfd, (off_t) total_bytes) == 0) {
             void* base = mmap(nullptr, (size_t) total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
-            if (base != MAP_FAILED && listen(sock, 16) == 0 && pipe(reg->impl_->wake_pipe) == 0) {
+            if (base != MAP_FAILED && pipe(reg->impl_->wake_pipe) == 0) {
                 fcntl(reg->impl_->wake_pipe[0], F_SETFD, FD_CLOEXEC);
                 fcntl(reg->impl_->wake_pipe[1], F_SETFD, FD_CLOEXEC);
                 reg->impl_->memfd = mfd;
@@ -231,7 +258,7 @@ std::unique_ptr<SharedMemoryRegion> SharedMemoryRegion::open_or_attach(const std
 
     if (errno == EADDRINUSE) {
         bool connected = false;
-        for (int attempt = 0; attempt < 50; ++attempt) {
+        for (int attempt = 0; attempt < 500; ++attempt) {  // up to ~10 s: the owner may be slow to reach listen() under load
             if (connect(sock, reinterpret_cast<sockaddr*>(&addr), alen) == 0) {
                 connected = true;
                 break;

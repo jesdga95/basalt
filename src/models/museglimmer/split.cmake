@@ -2,9 +2,9 @@
 # hooks; split_forward.cpp: the run over the cards) and its CPU test.
 # Included by museglimmer.cmake.
 target_sources(model_museglimmer PRIVATE src/models/museglimmer/split.cpp src/models/museglimmer/split_forward.cpp
-  src/models/museglimmer/split_blas.cpp)
+  src/models/museglimmer/split_blas.cpp src/models/museglimmer/split_heads.cpp)
 if(BUILD_TESTING)
   add_executable(museglimmer_split_test src/models/museglimmer/split_test.cpp)
-  target_link_libraries(museglimmer_split_test PRIVATE model_museglimmer)
+  target_link_libraries(museglimmer_split_test PRIVATE model_museglimmer kernels_cpu)
   basalt_cpu_test(NAME museglimmer_split_test COMMAND museglimmer_split_test)
 endif()
