@@ -140,9 +140,11 @@ public:
     /// `allow_mtp` lets prefill borrow the idle MTP arena first; KV growth keeps MTP resident.
     bool lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, bool allow_mtp = false);
     void lend_all(TpWorker& worker);
-    bool reclaim(TpWorker& worker, std::string& err, bool restore = false);
+    /// `later` (a live tier): the drafter layer's copies fill behind the next windows (issue_copies), not now.
+    bool reclaim(TpWorker& worker, std::string& err, bool restore = false, bool later = false);
     void shrink(TpWorker& worker);
-    void grow(TpWorker& worker);
+    /// `later` as reclaim's: the drafter layer's copies a refill takes on stay queued behind the next windows.
+    void grow(TpWorker& worker, bool later = false);
 
     /// Status / reporting / invariants.
     uint64_t closed_wanted(uint64_t free0, uint64_t free1) const;

@@ -18,7 +18,6 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/program/flag_rules.hpp"
-#include "basalt/spec/draft_vocab.hpp"
 
 #include <cuda_runtime.h>
 
@@ -402,7 +401,10 @@ bool Mistral5Model::moe_tp2(const std::string& b, int layer, core::LoadPlan& rea
         err = b + "shexp_up width is not divisible by 256 for gpu-mode tensor";
         return false;
     }
-    return small_rep_tp2(b + "moe_norm", (uint64_t) E, reads, file, w0.norm, w1.norm, err) &&
+    // a drafter without its own MoE norm routes after its mixer, on the shared expert's input
+    const bool after_mixer = b == "mtp." && !pack_.find(b + "moe_norm");
+    if (after_mixer) w0.norm = w1.norm = nullptr;
+    return (after_mixer || small_rep_tp2(b + "moe_norm", (uint64_t) E, reads, file, w0.norm, w1.norm, err)) &&
            small_rep_tp2(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, w0.bias, w1.bias, err) &&
            small_rep_tp2(b + "moe_lat_norm", (uint64_t) LT, reads, file, w0.lat_norm, w1.lat_norm, err) &&
            bf16_rep_tp2(b + "moe_router", g.n_expert, E, reads, file, w0.router, w1.router, err) &&
@@ -413,25 +415,21 @@ bool Mistral5Model::moe_tp2(const std::string& b, int layer, core::LoadPlan& rea
 }
 
 bool Mistral5Model::draft_vocab_tp2(std::string& err) {
-    std::string path = draft_vocab_file();
-    const bool given = !path.empty();
-    if (path == "none") {
+    if (draft_vocab_file() == "none") {
         err = "--gpu-mode tensor with MTP requires a subset draft vocabulary (omit --draft-vocab none)";
         return false;
     }
-    if (!given) path = platform::install_root() + "/data/draft-vocab/mistral5-mtp.txt";
     const int V = (int) pack_.geo.n_vocab;
     std::vector<int32_t> ids;
-    std::string note;
-    if (const std::string e = spec::read_draft_vocab(path, given, V, V, 16, ids, note); !e.empty()) {
-        err = "--draft-vocab " + path + ": " + e;
+    std::string path, note;
+    if (const std::string e = read_draft_ids(pack_.geo, ids, path, note); !e.empty()) {
+        err = e;
         return false;
     }
     if (ids.empty()) {
         err = "--gpu-mode tensor with MTP requires a valid draft vocabulary list (" + path + ")";
         return false;
     }
-    ids.resize(ids.size() / 16 * 16);
     dbase_ = (int64_t) ids.size();
     dctx_.init(V, ids.data(), dbase_, kDraftCtxRows, kDraftCtxPromptRows);
     ids.resize((size_t) (dbase_ + kDraftCtxRows), ids.back());
@@ -571,12 +569,11 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     if (!bk::tp_link_choose(device_, dev1_, tensor_link_mode(), tp_link_, err)) return fail(err);
 
     // Allocate decode (and MTP) TpSync pairs up front so their mailboxes are accounted for in free VRAM.
-    // Decode max_f32_elems = 131072 (>= 65536 enables head top-k inbox; holds up to 32 rows x (3072 + 768) = 122880 floats).
-    // Side-stream latent AR sync (tp_lat_) holds up to 32 rows x 768 = 24576 floats (128 KiB/card).
-    if (!bk::tp_sync_alloc(tp_dec_, device_, dev1_, 131072, 0, tp_link_, err)) return fail(err);
-    if (!bk::tp_sync_alloc(tp_lat_, device_, dev1_, 32768, 0, tp_link_, err)) return fail(err);
+    const TpInboxes inbox = tp_inboxes(g);
+    if (!bk::tp_sync_alloc(tp_dec_, device_, dev1_, inbox.dec, 0, tp_link_, err)) return fail(err);
+    if (!bk::tp_sync_alloc(tp_lat_, device_, dev1_, inbox.lat, 0, tp_link_, err)) return fail(err);
     const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
-    if (want_mtp && !bk::tp_sync_alloc(tp_mtp_, device_, dev1_, 4096, 0, tp_link_, err)) return fail(err);
+    if (want_mtp && !bk::tp_sync_alloc(tp_mtp_, device_, dev1_, inbox.mtp, 0, tp_link_, err)) return fail(err);
 
     const int64_t E = g.n_embd, V = g.n_vocab;
     // Token embedding MUST reside in portable mapped host RAM so both GPUs read it directly.

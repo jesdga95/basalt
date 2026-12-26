@@ -30,6 +30,7 @@ struct TpPrompt {
     bool sp_layout = false;     // this arena holds own-row streams + SP planes (FP8-wire P2P prompts)
     bool warmed = false;        // the sliced / SP exchange kernels are loaded (warm_tp_exchange)
     bool hold[2] = {false, false};
+    std::atomic<uint64_t> idx_met[2] = {};   // each rank's count of reached indexer rendezvous (sp_idx_share)
 };
 
 TpPromptPath::TpPromptPath(Mistral5Model& m) : m_(m) {}
@@ -49,7 +50,8 @@ bool TpPromptPath::init(std::string& err) {
             return false;
         }
         for (cudaEvent_t* e :
-             {&p.copied[0], &p.copied[1], &p.done[0], &p.done[1], &p.staged, &p.mtp_staged, &p.fork_ev, &p.moe_done})
+             {&p.copied[0], &p.copied[1], &p.done[0], &p.done[1], &p.staged, &p.mtp_staged, &p.fork_ev, &p.moe_done,
+              &p.idx_read, &p.idx_sent})
             if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
                 er = "cannot create tensor-mode prompt events";
                 return false;
@@ -66,6 +68,8 @@ bool TpPromptPath::init(std::string& err) {
 
     bool ok0 = false, ok1 = false;
     std::string e0, e1;
+    tp_->rk[0].idx_met = &tp_->idx_met[0];
+    tp_->rk[1].idx_met = &tp_->idx_met[1];
     m_.tp_worker().run_pair([&] { ok0 = init_rank(tp_->rk[0], e0); }, [&] { ok1 = init_rank(tp_->rk[1], e1); });
     if (!ok0 || !ok1) {
         err = !ok0 ? e0 : e1;
@@ -91,7 +95,8 @@ void TpPromptPath::destroy() {
         if (p.moe_st) cudaStreamSynchronize(p.moe_st);
         free_rank_pf(p);
         for (cudaEvent_t e :
-             {p.copied[0], p.copied[1], p.done[0], p.done[1], p.staged, p.mtp_staged, p.fork_ev, p.moe_done})
+             {p.copied[0], p.copied[1], p.done[0], p.done[1], p.staged, p.mtp_staged, p.fork_ev, p.moe_done, p.idx_read,
+              p.idx_sent})
             if (e) cudaEventDestroy(e);
         if (p.blas) cublasDestroy((cublasHandle_t) p.blas);
         if (p.copy) cudaStreamDestroy(p.copy);
@@ -176,7 +181,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     // Include extra pass_streams in the borrow target when rows > rows_ so multi-chunk prompts (16K..64K) amortize
     // cold-expert H2D staging across 2..4 chunks per pass; gracefully step want_p down (4->3->2->1) before shrinking chunk.
     // Sequence-parallel residual (own-row streams, every pass's chunks) on P2P: credit it in the working set it shrinks.
-    const bool sp = m_.tp_link() == bk::TpLink::P2P && g.idx_heads <= 4;
+    const bool sp = m_.tp_link() == bk::TpLink::P2P;
     const uint64_t rbytes = (uint64_t) kStreams * g.n_embd * 4u;
     auto st_rows = [&](int nr) -> uint64_t { return (uint64_t) (sp ? sp_stream_rows(nr) : nr); };
     auto init_want_p = [&](int r_chunk) -> int {
@@ -403,8 +408,9 @@ bool TpPromptPath::end(std::string& err) {
     tp_->pass_rows.clear();
     TpExpertStore* ex = m_.tp_experts();
     if (!ex) return true;
-    if (!ex->reclaim(worker, err, true)) return false;
-    ex->grow(worker);
+    // The drafter layer's lent copies fill behind the first decode windows, which do not wait for them.
+    if (!ex->reclaim(worker, err, true, true)) return false;
+    ex->grow(worker, true);
     if (!ex->prompt_begin(m_.stream(0), m_.stream(1), worker, err)) return false;
     bool s0 = false, s1 = false;
     worker.run_pair([&] { s0 = cudaStreamSynchronize(m_.stream(0)) == cudaSuccess; },
@@ -561,9 +567,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     }
                     if (can_preroute_next) {
                         const BlockWeights& nb = blocks[(size_t) next_bi];
-                        bk::RouterArgs ra;
-                        ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = g.routed_scale,
-                        ra.gate = bk::RouterGate::Sigmoid;
+                        const bk::RouterArgs ra = router_args(g);
                         route_pf(g, p, w.xr + (size_t) r0 * E, sn, nb.moe.router.w, nb.moe.bias, ra, nb.moe.lat_down.w,
                                  w.rlog + (size_t) r0 * NE, w.ids + (size_t) r0 * k, w.rw + (size_t) r0 * k,
                                  w.lat + (size_t) r0 * LT, st, p.xb + (size_t) r0 * E);
@@ -623,9 +627,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     if (!routed_already) {
                         const bool did_rd = read_only({{b.moe.read, b.moe.norm, w.xr, nullptr, nullptr, p.xb}, nullptr},
                                                       {{b.attn.read, b.attn_norm, w.xa, nullptr, nullptr, nullptr}, nullptr}, 2);
-                        bk::RouterArgs ra;
-                        ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = g.routed_scale,
-                        ra.gate = bk::RouterGate::Sigmoid;
+                        const bk::RouterArgs ra = router_args(g);
                         route_pf(g, p, w.xr, nr, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw,
                                  w.lat, st, did_rd ? p.xb : nullptr);
                         split_peer_ids(w.ids, p.pf_mask + (size_t) l * NE, p.ids_skip, p.ids_mine, nr * k, st);
@@ -771,10 +773,8 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                         const int gn = std::min(attn_pass, nr - g0);
                         for (int o = 0; o < gn; o += pass) {
                             const int nn = std::min(pass, gn - o);
-                            score_idx_subrange(g, sc, w.qf, q_panels, k_panels, w.qw, pos, g0 + o, nn, H, g.top_k,
-                                               pos_end, nr, kb, w.scores, st);
-                            idx_topk(w.scores, kb, pos + g0 + o, nn, g.top_k, kb, w.sel + (size_t) o * g.top_k,
-                                     w.top_scr, st);
+                            select_idx_subrange(g, w, sc, q_panels, k_panels, pos, g0 + o, nn, H, pos_end, nr, kb,
+                                                w.sel + (size_t) o * g.top_k, st);
                         }
                         sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale,
                                          sc, w.att + (size_t) g0 * qd, st);
@@ -880,6 +880,8 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
         return true;
     };
 
+    // The indexer split's rendezvous counts start at 0 for this pass on both ranks (the last pass has joined).
+    for (int r = 0; r < 2; ++r) tp_->idx_met[r].store(0, std::memory_order_relaxed), tp_->rk[r].idx_meets = 0;
     const bool ok = core::run_tp_prompt_pair(
         stop_fn,
         [&](std::function<void()> fn) { m_.tp_worker().launch(std::move(fn)); },

@@ -18,6 +18,7 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -65,6 +66,11 @@ struct TpRankPf {
     void* sp_plane[2] = {};         // sequence-parallel: two slice-compact MXFP8 planes [R][E] (sp_plane_bytes)
     float* sp_iq = nullptr;         // sequence-parallel: 1-slice indexer query scratch [sl_cap][idx_heads * idx_dim]
     uint8_t* sp_idx_pack = nullptr; // sequence-parallel: gathered 672B/row packed indexer keys/queries/weights [R]
+    // sequence-parallel, the indexer's rows split (sp_idx_share): this rank's attention of a group has read w.sel; its
+    // half of the group's selection is in the peer's w.sel; the host rendezvous it has reached (TpPrompt's counter)
+    cudaEvent_t idx_read = nullptr, idx_sent = nullptr;
+    std::atomic<uint64_t>* idx_met = nullptr;
+    uint64_t idx_meets = 0;
     uint16_t* sp_peer_ab = nullptr; // sequence-parallel: peer rank's head-sharded gdp.ab weights [n_gdp][abw][E]
     float* sp_ab_send = nullptr;    // sequence-parallel: own-row staging for peer rank's gdp.ab [sp_stream_rows][lab]
     const void** up_ptrs = nullptr;
@@ -194,7 +200,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
         p.sp_plane[0] = a(sp_plane_bytes(R, E));
         p.sp_plane[1] = a(sp_plane_bytes(R, E));
         p.sp_iq = (float*) a((size_t) sl_cap * g.idx_heads * g.idx_dim * 4);
-        p.sp_idx_pack = (uint8_t*) a((size_t) R * (size_t) kSpIdxPackBytes);
+        p.sp_idx_pack = (uint8_t*) a((size_t) R * (size_t) sp_idx_pack_bytes(g.idx_heads));
         int n_gdp = 0;
         for (const BlockWeights& bk_w : m.blocks(0))
             if (bk_w.b.kind == Kind::Gdp) ++n_gdp;
@@ -425,7 +431,7 @@ inline void start_rank_pf(const Mistral5Model& m, TpRankPf& p, cudaStream_t st) 
 
 // Reuse dead scratch buffers for paired-head SDSA indexer panels (zero permanent VRAM).
 // In SP mode, `pack_buf` (p.sp_idx_pack, dead after idx_prepare_unpack) holds query panels
-// (R * 512 <= R * 672 bytes). Key panels use w.go (dead after idx_prepare / unused in SP),
+// (R * 512 <= R * sp_idx_pack_bytes(4) bytes). Key panels use w.go (dead after idx_prepare / unused in SP),
 // falling back to w.upd (dead until sdsa_out) when key_bytes > go_bytes.
 inline bool prepare_tp_idx_panels(const Geometry& g, const Work& w, const SdsaCache& sc, int64_t pos_end,
                                   const float* qf, int nr, int heads, uint8_t* pack_buf, size_t pack_bytes,
@@ -481,11 +487,32 @@ inline void score_idx_subrange(const Geometry& g, const SdsaCache& sc, const flo
     }
 }
 
+// Sequence-parallel groups whose first row sees at least this many keys split the indexer's rows between the ranks
+// (sp_idx_share): half the selections a rank, then 8 KiB a row over P2P.
+constexpr int64_t kIdxShareMinKeys = 32768;
+
+// The indexer's top_k of a pass's rows [row_off, row_off + nn) into `sel`. Eight heads (no panel scorer) screen the
+// pass's whole groups of 32 rows once its first row sees kIdxScreenMinKeys keys; the other rows score and pick in full.
+inline void select_idx_subrange(const Geometry& g, const Work& w, const SdsaCache& sc, const float* q_panels,
+                                const uint32_t* k_panels, const int32_t* pos, int row_off, int nn, int heads,
+                                int64_t pos_end, int nr, int64_t kb, int32_t* sel, cudaStream_t st) {
+    int screened = heads == 8 && pos_end - nr + row_off + 1 >= kIdxScreenMinKeys ? nn / 32 * 32 : 0;
+    if (screened > 0 &&
+        !idx_select_screened(w.qf + (size_t) row_off * heads * g.idx_dim, w.qw + (size_t) row_off * heads, pos + row_off,
+                             screened, heads, g.top_k, sc, kb, pos_end - nr + row_off + 1, w.scores, kb, sel, w.top_scr, st))
+        screened = 0;
+    if (screened == nn) return;
+    score_idx_subrange(g, sc, w.qf, q_panels, k_panels, w.qw, pos, row_off + screened, nn - screened, heads, g.top_k, pos_end,
+                       nr, kb, w.scores, st);
+    idx_topk(w.scores, kb, pos + row_off + screened, nn - screened, g.top_k, kb, sel + (size_t) screened * g.top_k, w.top_scr,
+             st);
+}
+
 // The SDSA prefill kernels a long prompt picks by size, each launched once on zeroed caches in the first `cap` bytes of
 // warm_rank_pf's scratch (no extra VRAM): idx_scores_kernel<true> (over 32 MiB of scores), the decode scorer (<= 8
-// rows), the sampled top-k (>= 16 rows of >= 16K keys), the top-k with one cutoff for a row's chunks (few rows over >= 32K keys),
-// the chunked top-k with its one- and two-level merges (more rows than the cutoff's chunks have blocks for), and the attention
-// of 32 rows of top_k keys. Loading
+// rows), the eight-head screen, the sampled top-k (>= 16 rows of >= 16K keys), the top-k with one cutoff for a row's
+// chunks (few rows over >= 32K keys), the chunked top-k with its one- and two-level merges (more rows than the cutoff's
+// chunks have blocks for), and the attention of 32 rows of top_k keys. Loading
 // these modules during warming avoids stalling the context while cold-expert H2D copies are in flight.
 inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t* scratch, size_t cap, cudaStream_t st) {
     const Geometry& g = m.local_geo();
@@ -530,6 +557,7 @@ inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t*
         idx_panel_scores(qpan, qw, pos, SR, TK, kpan, (int) KB, scores, KB, st);
         idx_panel_scores(qpan, qw, pos, 32, TK, kpan, (int) KB, scores, KB, st);
     }
+    if (H == 8) idx_select_screened(qf, qw, pos, 32, H, TK, sc, KB, KB, scores, 4 * KB, sel, tscr, st);
     cudaMemsetAsync(scores, 0, (size_t) SR * KB * 4, st);
     idx_topk(scores, KB, pos, 16, TK, KB, sel, nullptr, st);
     idx_topk(scores, 4 * KB, pos + SR, 1, TK, 4 * KB, sel, tscr, st);
@@ -607,9 +635,7 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
     for (const BlockWeights& bk_w : m.blocks(r)) {
         if (bk_w.moe.layer < 0) continue;
         b_moe = &bk_w;
-        bk::RouterArgs ra;
-        ra.n_expert = g.n_expert, ra.n_embd = E, ra.k = g.n_used, ra.weight_scale = g.routed_scale,
-        ra.gate = bk::RouterGate::Sigmoid;
+        const bk::RouterArgs ra = router_args(g);
         route_pf(g, tmp, w.xa, W, bk_w.moe.router.w, bk_w.moe.bias, ra, bk_w.moe.lat_down.w, w.rlog, w.ids, w.rw,
                  w.lat, st);
         gemm_xb_pf(tmp, bk_w.moe.lat_up.w, E, g.n_latent / 2, W, w.routed, E, false, st,
@@ -641,11 +667,9 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
             kv_store(w.proj + qd, w.proj + qd + g.head_dim, bk_w.sdsa.qkv.rows, w.io, 1, sc, st);
             idx_prepare(w.iq, w.kw, bk_w.sdsa.idx_kw.rows, bk_w.sdsa.k_norm, bk_w.sdsa.k_norm_b, g.idx_eps, w.io, 1,
                         g.idx_heads, 0.1f, sc, w.qf, w.qw, st);
-            if (g.idx_heads <= 4) {
-                idx_prepare_pack(w.iq, w.kw, bk_w.sdsa.idx_kw.rows, bk_w.sdsa.k_norm, bk_w.sdsa.k_norm_b, g.idx_eps, 1,
-                                 g.idx_heads, 0.1f, reinterpret_cast<uint8_t*>(w.upd), st);
-                idx_prepare_unpack(reinterpret_cast<const uint8_t*>(w.upd), w.io, 1, g.idx_heads, sc, w.qf, w.qw, st);
-            }
+            idx_prepare_pack(w.iq, w.kw, bk_w.sdsa.idx_kw.rows, bk_w.sdsa.k_norm, bk_w.sdsa.k_norm_b, g.idx_eps, 1,
+                             g.idx_heads, 0.1f, reinterpret_cast<uint8_t*>(w.upd), st);
+            idx_prepare_unpack(reinterpret_cast<const uint8_t*>(w.upd), w.io, 1, g.idx_heads, sc, w.qf, w.qw, st);
             idx_scores(w.qf, w.qw, w.io, warm_r, g.idx_heads, g.top_k, sc, warm_kb, d_scores, warm_kb, st);
             idx_topk(d_scores, warm_kb, w.io, warm_r, g.top_k, warm_kb, w.sel, nullptr, st);
             sdsa_attend_rows(w.proj, bk_w.sdsa.qkv.rows, w.io, w.sel, 1, g.n_head, g.top_k, 0.0625f, sc, w.att, st);
@@ -674,13 +698,24 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
                                reinterpret_cast<uint16_t*>(w.upd), st);
     cudaStreamSynchronize(st);
     free_rank_pf(tmp);
-    // Warm large-N cuBLAS BF16 GEMM tile variants (sliced N=1856/2048 and full N=14856/16384) in a 240 MiB scratch buffer.
+    // Warm large-N cuBLAS BF16 GEMM tile variants (sliced N=1856/2048 and full N=14856/16384) in one scratch buffer: the
+    // full rows' BF16 input then the narrow products' output, or the latent's input then lat_up's model-wide output, and
+    // the workspace after the larger of the two (each part in whole 16 MiB).
+    constexpr int64_t kWarmRows = 16384;
+    auto mib16 = [](uint64_t b) { return (b + (16 * kMiB - 1)) / (16 * kMiB) * (16 * kMiB); };
+    const int64_t narrow = std::max<int64_t>({g.n_expert, g.n_latent, (int64_t) g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()),
+                                             b_sdsa ? b_sdsa->sdsa.idx_kw.rows : 0});
+    const uint64_t out_big_at = mib16((uint64_t) kWarmRows * E * 2);
+    const uint64_t out_lat_at = mib16((uint64_t) kWarmRows * (g.n_latent / 2) * 2);
+    const uint64_t ws_at =
+        mib16(std::max(out_big_at + (uint64_t) kWarmRows * narrow * 4, out_lat_at + (uint64_t) kWarmRows * E * 4));
+    const uint64_t scratch_bytes = ws_at + kBlasWorkspace;
     uint8_t* scratch = nullptr;
-    if (cudaMalloc(&scratch, 240 * kMiB) == cudaSuccess) {
-        cudaMemsetAsync(scratch, 0, 240 * kMiB, st);
-        tmp.blas_ws = scratch + 208 * kMiB;
+    if (cudaMalloc(&scratch, scratch_bytes) == cudaSuccess) {
+        cudaMemsetAsync(scratch, 0, scratch_bytes, st);
+        tmp.blas_ws = scratch + ws_at;
         const uint16_t* xb_big = reinterpret_cast<const uint16_t*>(scratch);
-        float* out_big = reinterpret_cast<float*>(scratch + 96 * kMiB);
+        float* out_big = reinterpret_cast<float*>(scratch + out_big_at);
         if (b_gdp) {
             const GdpShape& gs = g.gdp;
             const int64_t abw = (int64_t) gs.heads * (1 + gs.n), lab = abw + (int64_t) gs.heads * gs.rec_n();
@@ -693,7 +728,7 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
                 gemm_xb_pf(tmp, b_moe->moe.lat_down.w, g.n_latent, E, nr, out_big, g.n_latent, false, st, xb_big);
             }
             const uint16_t* xb_lat = reinterpret_cast<const uint16_t*>(scratch);
-            float* out_lat = reinterpret_cast<float*>(scratch + 16 * kMiB);
+            float* out_lat = reinterpret_cast<float*>(scratch + out_lat_at);
             for (int nr : {14856, 16384})
                 gemm_xb_pf(tmp, b_moe->moe.lat_up.w, E, g.n_latent / 2, nr, out_lat, E, false, st, xb_lat);
         }
@@ -701,7 +736,7 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
             for (int nr : {14856, 16384})
                 gemm_xb_pf(tmp, b_sdsa->sdsa.idx_kw.w, b_sdsa->sdsa.idx_kw.rows, E, nr, out_big,
                            b_sdsa->sdsa.idx_kw.rows, false, st, xb_big);
-        if (b_sdsa) warm_sdsa_pf(m, *b_sdsa, scratch, 208 * kMiB, st);
+        if (b_sdsa) warm_sdsa_pf(m, *b_sdsa, scratch, ws_at, st);
         cudaStreamSynchronize(st);
         cublasSetWorkspace((cublasHandle_t) tmp.blas, nullptr, 0);
         tmp.blas_ws = nullptr;

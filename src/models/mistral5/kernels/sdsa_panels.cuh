@@ -46,22 +46,6 @@ __global__ void idx_query_panels_kernel(const float4* __restrict__ src, uint4* _
     }
 }
 
-enum class PanelMode { Full, Sample, Filter };
-constexpr int kStripes = 16;
-constexpr int kSampleKeys = 8192;
-constexpr int kPanelTop = 2048;
-static_assert(kPanelTop == 2 * kTopThreads && kSampleKeys == 8 * kTopThreads);
-
-struct TopCut {
-    uint32_t key;
-    int equal_end;
-};
-struct PanelScreen {
-    const TopCut* cuts;
-    uint32_t* counts;
-    uint64_t* kept;
-};
-
 // Paired-head dot products in exact original rounding order (matching idx_scores_wide_stage):
 // fold head pairs (0+1, 2+3) in registers, exchange one partial via __shfl_xor_sync(..., 4),
 // split adjacent key stripes evenly between the two lane groups, and emit float2 stores

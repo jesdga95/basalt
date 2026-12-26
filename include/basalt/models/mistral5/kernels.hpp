@@ -22,7 +22,8 @@ constexpr int kRows = 16;            ///< rows of a decode window
 constexpr int kBatchCap = 128;       ///< rows of a batch window (every running slot's window side by side) at most
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
-constexpr int kSdsaMaxHeads = 16;    ///< its query heads
+constexpr int kSdsaHeadTile = 16;    ///< its query heads one block attends (the rows of an MMA tile)
+constexpr int kSdsaMaxHeads = 32;    ///< its query heads at most: whole tiles, a block each
 constexpr int kIdxDim = 128;         ///< the indexer's head width
 constexpr int kIdxMaxHeads = 8;      ///< its heads at most
 constexpr int kGdpK = 128;           ///< the DeltaProduct's key width
@@ -179,6 +180,7 @@ struct GdpShape {
     int64_t history_floats(int rows) const { return (int64_t) tiles(rows) * (conv - 1) * conv_cols(); }
     int heads = 24, n = 3;    ///< heads, Householder steps a token
     int conv = 4;             ///< the causal convolution's taps
+    float decay_lower_bound = -1e30f;   ///< the floor on the log decay (the pack's gdp.decay_lower_bound; none by default)
     int q_cols() const { return heads * kGdpK; }
     int k_cols() const { return heads * n * kGdpK; }
     int v_cols() const { return heads * n * kGdpV; }
@@ -310,6 +312,25 @@ void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos,
 /// selected positions and idx_topk_scratch_bytes(32, 2048, ld) bytes of scratch. False requests ordinary selection.
 bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int rows,
                       int live, float* scores, int ld, int32_t* sel, void* scratch, void* stream);
+/// Tensor mode's eight-head prompt passes whose first row sees at least this many keys select through
+/// idx_select_screened. `mistral5_sdsa_parity --screen --bench` times both per 32 rows: the screen loses below about
+/// 128Ki keys (0.95x at 98K) and wins from there on (1.03x at 131K, 1.07-1.6x at 196K-262K, 1.9x at 830K-1M) against
+/// idx_scores + idx_topk.
+constexpr int64_t kIdxScreenMinKeys = 131072;
+/// Bytes of the screen's lists for `rows` rows, at most rows * ld floats of the scores they share.
+size_t idx_screen_bytes(int rows);
+/// idx_scores + idx_topk for `rows` (a positive multiple of 32) prompt rows of consecutive positions, each 32-row group
+/// screened as idx_panel_select screens its panel: a cut from 8,192 sampled keys of the group's first row, every
+/// visible key scored, those at or above the cut kept, the exact top 2,048 of them ascending (ties to the lower
+/// position), so the same selection. A row whose lists come short or overflow runs the full selection again. Positions
+/// stay below 2^20 (max_keys at most 1,048,576). `scores` holds rows * ld floats (16-byte aligned; the lists, and the
+/// positions to select again in its last `rows` words), `topk_scratch` idx_topk_scratch_bytes(rows, top_k, max_keys).
+/// `first_keys`: the keys the first row sees (pos[0] + 1), at least two samples' worth (16,384), else the sample has no
+/// cut to give. False (nothing launched) when the shapes do not fit: top_k other than 2,048, a shorter first row or a
+/// buffer too small.
+bool idx_select_screened(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
+                         const SdsaCache& c, int64_t max_keys, int64_t first_keys, float* scores, int64_t ld, int32_t* sel,
+                         void* topk_scratch, void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
@@ -337,7 +358,7 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
                       const uint8_t* const* row_kv = nullptr);
 /// Row count for a full prompt pass within `limit`, leaving the last pass its remaining rows. When `decouple_scores`
 /// is true (outer attend loop over pre-scored `w.sel`), snaps cleanly to a full GPU wave of `sdsa_attend_rows`.
-int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaMaxHeads, KvFmt fmt = KvFmt::Bf16,
+int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaHeadTile, KvFmt fmt = KvFmt::Bf16,
                    bool decouple_scores = false);
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.
@@ -414,9 +435,9 @@ void tp_add_allreduce_f32(const float* a, const float* b, float* out, int n_elem
                           const basalt::kernels::TpSync& sync, void* stream);
 
 /// Fused MTP step all-reduce: exchanges `sdsa_partial` [rows][width_e] and masked MoE latent partial [rows][width_l] in
-/// one epoch (`width_e + width_l <= 4096`; rows > 1: a CTA per row, rows * (width_e + width_l) within the inbox),
-/// writing `res_out = x_in + (sdsa_r0 + sdsa_r1)` and `lat_out = rms_norm(lat_r0 + lat_r1, lat_norm, eps)` per row, each
-/// row's bits those of a 1-row call. Graph-capture & PDL safe.
+/// one epoch (rows * (width_e + width_l) within the inbox; rows > 1: a CTA per row), writing
+/// `res_out = x_in + (sdsa_r0 + sdsa_r1)` and `lat_out = rms_norm(lat_r0 + lat_r1, lat_norm, eps)` per row, each row's bits
+/// those of a 1-row call; width_l 0 sums the attention alone. Graph-capture & PDL safe.
 void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res_out, const float* ex_rows,
                         const float* rw, const int32_t* ids, const uint8_t* own_mask, int k, int width_e, int width_l,
                         const float* lat_norm, float eps, float* lat_out, const basalt::kernels::TpSync& sync,
@@ -424,7 +445,8 @@ void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res
 
 /// Fused MTP FFN all-reduce + residual add + RMSNorm + optional Q8_1 quantization:
 /// `sum = res + ((a_r0 + b_r0) + (a_r1 + b_r1))`, `out = rms_norm(sum, norm, eps)`, and when `out_q != nullptr`,
-/// `out_q = native_quantize_q8_1(out)`. Graph-capture & PDL safe. `width % 128 == 0`, `width <= 4096`.
+/// `out_q = native_quantize_q8_1(out)`. Graph-capture & PDL safe. `width % 4 == 0`: one launch for rows a multiple of
+/// 128 up to 4,096 or of 256 up to 8,192 wide (within the inbox), else the all-reduce, add and norm apart.
 void tp_mtp_ffn_ar_norm(const float* a, const float* b, const float* res, const float* norm, float eps, int rows,
                         int width, float* out, void* out_q, const basalt::kernels::TpSync& sync, void* stream);
 

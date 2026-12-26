@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <initializer_list>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -389,10 +390,10 @@ bool check_lat(const char* what, const LatCase& c, LatDev* d[2]) {
     return ok;
 }
 
-void test_latent_ar(Ranks& rk) {
+void test_latent_ar(Ranks& rk, int width = 768) {
     for (const int rows : {1, 4, 8, 16, 32}) {
         Rng g{(uint64_t) (100 + rows)};
-        LatCase c(g, rows, 10, 768);
+        LatCase c(g, rows, 10, width);
         LatDev d0(rk.dev[0], c), d1(rk.dev[1], c);
         LatDev* d[2] = {&d0, &d1};
         auto op = [&](int r, cudaStream_t s) {
@@ -403,20 +404,22 @@ void test_latent_ar(Ranks& rk) {
         for (int r = 0; r < 2; ++r) d[r]->up(c, r);
         rk.run(op);
         char what[160];
-        std::snprintf(what, sizeof what, "tp_latent_combine_allreduce_norm %s rows %d direct", rk.name(), rows);
+        std::snprintf(what, sizeof what, "tp_latent_combine_allreduce_norm %s width %d rows %d direct", rk.name(), width,
+                      rows);
         check_lat(what, c, d);
         // captured once, replayed with fresh inputs: 6 replays carry the epochs around the 4-slot ring
         Graphs gr(rk, op);
         bool all = true;
         for (int it = 0; it < 6; ++it) {
-            LatCase ci(g, rows, 10, 768);
+            LatCase ci(g, rows, 10, width);
             for (int r = 0; r < 2; ++r) d[r]->up(ci, r);
             gr.replay();
-            std::snprintf(what, sizeof what, "tp_latent_combine_allreduce_norm %s rows %d graph replay %d", rk.name(), rows, it);
+            std::snprintf(what, sizeof what, "tp_latent_combine_allreduce_norm %s width %d rows %d graph replay %d",
+                          rk.name(), width, rows, it);
             all = check_lat(what, ci, d) && all;
         }
-        expect(all && rk.healthy(), "tp_latent_combine_allreduce_norm %s rows %d: 6 graph replays, link healthy %d",
-               rk.name(), rows, (int) rk.healthy());
+        expect(all && rk.healthy(), "tp_latent_combine_allreduce_norm %s width %d rows %d: 6 graph replays, link "
+               "healthy %d", rk.name(), width, rows, (int) rk.healthy());
     }
 }
 
@@ -490,8 +493,8 @@ void test_add_ar(Ranks& rk, const char* tag) {
 
 // ---- 5. tp_mtp_sdsa_moe_ar ------------------------------------------------------------------------------------------
 
-void test_mtp(Ranks& rk, const char* tag) {
-    const int we = 3072, wl = 768, k = 10;
+void test_mtp(Ranks& rk, const char* tag, int we = 3072, int wl = 768) {
+    const int k = 10;
     for (const bool in_place : {false, true}) {
         Rng g{(uint64_t) (900 + in_place)};
         DBuf<float> x[2], sp[2], res[2];
@@ -946,10 +949,26 @@ int main(int argc, char** argv) {
             test_div_misc(dec, p2p, link == links.front());
         }
         {
+            // the 5632-wide release's pairs (model_tp2.cpp): decode [32][5632 + 1536], its drafter's one row of both
+            constexpr int kFe = 5632, kFl = 1536;
+            Ranks fdec(link, 32 * (kFe + kFl)), fmtp(link, kFe + kFl);
+            test_latent_ar(fdec, kFl);
+            test_ar_stream_step(fdec, kFe);
+            test_mtp_ffn_ar_norm(fdec, kFe);
+            test_mtp_rows(fdec, kFe, kFl);
+            test_mtp_attn(fdec, kFe, {1, 4, 32});
+            test_mtp(fmtp, " (drafter pair)", kFe, kFl);
+            test_mtp_attn(fmtp, kFe, {1});
+            test_mtp_ffn_ar_norm(fmtp, kFe);
+            if (bench_ar) bench_ar_wire(fdec, kFe, true);
+        }
+        {
             Ranks small(link, 2048);     // an inbox smaller than the payloads: chunked and fallback paths
             test_latent_fallback(small);
             test_add_ar(small, " (2048-float inbox, chunked)");
             test_mtp(small, " (2048-float inbox, fallback)");
+            test_mtp(small, " (2048-float inbox, fallback)", 5632, 1536);
+            test_mtp_attn(small, 5632, {1});
         }
     }
     std::printf("mistral5_tp_ops_test: %d passed, %d failed\n", g_pass, g_fail);

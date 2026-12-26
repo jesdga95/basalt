@@ -11,10 +11,12 @@
 // gather never lands in the plane the current exchange's products read.
 #pragma once
 
+#include "models/mistral5/idx_share.hpp"
 #include "models/mistral5/prompt_tp2_helpers.hpp"
 
 #include <cmath>
 #include <functional>
+#include <chrono>
 #include <stdexcept>
 #include <vector>
 
@@ -95,6 +97,8 @@ struct SpCtx {
     bk::TpSp deferred_op{};      // previous exchange closed at rendezvous 2; stream waits pipelined per peer slice
     uint32_t pending_mask = 0;   // bit s set for peer slice s not yet waited via tp_sp_wait_slice
     bool has_deferred = false;
+    bool failed = false;         // the indexer exchange failed or the pair aborted: the block stops before its attention
+    std::string err;
 };
 
 inline void sp_wait_slice(SpCtx& c, int s) {
@@ -115,6 +119,45 @@ inline void sp_finish_deferred(SpCtx& c, bool record_used) {
 }
 
 inline void sp_flush_pending(SpCtx& c) { sp_finish_deferred(c, true); }
+
+/// A rendezvous a peer does not reach within this long ends the prompt through the pair's abort: a phase mismatch or a
+/// rank stuck elsewhere, never a normal wait (one group's selection takes milliseconds).
+constexpr std::chrono::milliseconds kIdxMeetLimit{30000};
+// The indexer exchange stops: the pair's abort wakes a peer waiting at a rendezvous, the block returns before its attention.
+inline bool sp_idx_fail(SpCtx& c, const std::string& why) {
+    c.failed = true;
+    c.err = "tensor-mode prompt indexer exchange: " + why;
+    bk::tp_sync_abort(c.sync);
+    return false;
+}
+
+/// The pair's host rendezvous for the indexer's split (idx_pair_meet); false (c.failed) on an abort or a timeout.
+inline bool sp_idx_meet(SpCtx& c) {
+    switch (idx_pair_meet(*c.p.idx_met, *c.peer.idx_met, c.p.idx_meets,
+                          reinterpret_cast<const volatile uint32_t*>(c.sync.h_abort), kIdxMeetLimit)) {
+        case IdxMeet::Ok: return true;
+        case IdxMeet::Aborted: return sp_idx_fail(c, "the pair aborted");
+        case IdxMeet::TimedOut: return sp_idx_fail(c, "the other rank did not reach the rendezvous");
+    }
+    return false;
+}
+
+/// This rank's rows [lo, hi) of a group, selected into w.sel, into the same rows of the peer's w.sel once the peer's
+/// attention of the group before has read them; then the stream waits for the peer's half. False (c.failed) when the pair
+/// aborted or a call failed: the group's attention must not run.
+inline bool sp_idx_share(SpCtx& c, int lo, int hi, int top_k) {
+    if (!sp_idx_meet(c)) return false;   // the peer has queued its last idx_read record, and this rank its half
+    const size_t off = (size_t) lo * top_k;
+    cudaError_t ce = cudaStreamWaitEvent(c.st, c.peer.idx_read, 0);
+    if (ce == cudaSuccess)
+        ce = cudaMemcpyAsync(c.peer.w.sel + off, c.p.w.sel + off, (size_t) (hi - lo) * top_k * sizeof(int32_t),
+                             cudaMemcpyDefault, c.st);
+    if (ce == cudaSuccess) ce = cudaEventRecord(c.p.idx_sent, c.st);
+    if (ce != cudaSuccess) return sp_idx_fail(c, cudaGetErrorString(ce));
+    if (!sp_idx_meet(c)) return false;
+    if ((ce = cudaStreamWaitEvent(c.st, c.peer.idx_sent, 0)) != cudaSuccess) return sp_idx_fail(c, cudaGetErrorString(ce));
+    return true;
+}
 
 inline bool sp_own_row(const SpCtx& c, int r0) {
     return r0 >= c.plan.row0(c.rank) && r0 < c.plan.row0(c.rank) + c.plan.own_rows(c.rank);
@@ -181,21 +224,18 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
     } else {
         const SdsaWeights& sw = nb.sdsa;
         const int64_t kwr = sw.idx_kw.rows, iqr = sw.idx_q.rows;
-        if (g.idx_heads > 4) throw std::runtime_error("mistral5 tensor-mode SP: idx_heads > 4");
         if (iqr > (int64_t) g.idx_heads * g.idx_dim) throw std::runtime_error("mistral5 tensor-mode SP: idx_q rows");
         bf16_pf(p, sw.idx_kw.w, kwr, E, nullptr, sn, w.kw, kwr, st, 0, p.xb_slice);
         bk::layernorm_rows(w.xa, sw.q_norm, sw.q_norm_b, sn, E, g.idx_eps, w.xln, st);
         mx8_pf(p, sw.idx_q, w.xln, sn, p.sp_iq, st);
         const float hs = 1.0f / (std::sqrt((float) g.idx_dim) * std::sqrt((float) g.idx_heads));
-        const size_t p_off = (size_t) r0 * (size_t) kSpIdxPackBytes;
+        const size_t pack_b = (size_t) sp_idx_pack_bytes(g.idx_heads), p_off = (size_t) r0 * pack_b;
         idx_prepare_pack(p.sp_iq, w.kw, kwr, sw.k_norm, sw.k_norm_b, g.idx_eps, sn, g.idx_heads, hs,
                          p.sp_idx_pack + p_off, st);
-        add(q.sp_idx_pack + p_off, p.sp_idx_pack + p_off, (size_t) sn * (size_t) kSpIdxPackBytes);
+        add(q.sp_idx_pack + p_off, p.sp_idx_pack + p_off, (size_t) sn * pack_b);
     }
     if (nb.moe.layer >= 0) {
-        bk::RouterArgs ra;
-        ra.n_expert = (int) NE, ra.n_embd = (int) E, ra.k = (int) k, ra.weight_scale = g.routed_scale,
-        ra.gate = bk::RouterGate::Sigmoid;
+        const bk::RouterArgs ra = router_args(g);
         route_pf(g, p, w.xr, sn, nb.moe.router.w, nb.moe.bias, ra, nb.moe.lat_down.w, w.rlog + r0 * NE,
                  w.ids + r0 * k, w.rw + r0 * k, w.lat + r0 * LT, st, p.xb);
         // The latent's MXFP8 rows go to their place in the full [nr] planes (codes, then scales at scale_off(nr)).
@@ -238,7 +278,7 @@ inline void sp_pre_next(SpCtx& c, const SpNext& nx) {
             const int64_t cc = g.gdp.conv_cols(), oc = g.gdp.out_cols();
             gdp_in_pf_act(p, nx.nb->gdp.in, cc, oc, act, c.plan.nr[s], w.proj + r0 * cc, w.routed + r0 * oc, c.st);
         } else {
-            // SDSA qkv (2560 <= E = 3072) lands in w.routed so w.proj stays free for routed experts' xq_h at block start.
+            // SDSA qkv (no wider than E) lands in w.routed so w.proj stays free for routed experts' xq_h at block start.
             const Mx8& qkv = nx.nb->sdsa.qkv;
             float* qkv_dst = qkv.rows <= E ? w.routed : w.proj;
             mx8_pf_act(p, qkv, act, c.plan.nr[s], qkv_dst + r0 * qkv.rows, c.st);
@@ -473,21 +513,32 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         idx_prepare_unpack(p.sp_idx_pack, pos, nr, H, sc, w.qf, w.qw, st);
         uint32_t* k_panels = nullptr;
         float* q_panels = nullptr;
-        prepare_tp_idx_panels(g, w, sc, c.pos_end, w.qf, nr, H, p.sp_idx_pack, (size_t) w.R * (size_t) kSpIdxPackBytes,
-                              k_panels, q_panels, st);
+        prepare_tp_idx_panels(g, w, sc, c.pos_end, w.qf, nr, H, p.sp_idx_pack,
+                              (size_t) w.R * (size_t) sp_idx_pack_bytes(H), k_panels, q_panels, st);
         const float scale = 1.0f / std::sqrt((float) g.head_dim);
-        const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
+        // One group plan for both ranks (the smaller of their cards' passes): the indexer split's halves meet.
+        const int attn_pass = nr > w.pass ? idx_share_group_rows(sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true),
+                                                                 sdsa_pass_rows(w.pass, c.peer.moe_st, g.n_head, sc.fmt, true))
+                                          : w.pass;
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(c.kb, 1)));
         for (int g0 = 0; g0 < nr; g0 += attn_pass) {
             const int gn = std::min(attn_pass, nr - g0);
-            for (int o = 0; o < gn; o += pass) {
-                const int nn = std::min(pass, gn - o);
-                score_idx_subrange(g, sc, w.qf, q_panels, k_panels, w.qw, pos, g0 + o, nn, H, g.top_k, c.pos_end, nr,
-                                   c.kb, w.scores, st);
-                idx_topk(w.scores, c.kb, pos + g0 + o, nn, g.top_k, c.kb, w.sel + (size_t) o * g.top_k, w.top_scr, st);
+            // Eight heads over enough keys: each rank selects half the group's rows and sends them to the other.
+            const bool share = H == 8 && gn >= 64 && c.pos_end - nr + g0 + 1 >= kIdxShareMinKeys;
+            const IdxShareRows own = share ? idx_share_rows(gn, c.rank) : IdxShareRows{0, gn};
+            const int lo = own.lo, hi = own.hi;
+            for (int o = lo; o < hi; o += pass) {
+                const int nn = std::min(pass, hi - o);
+                select_idx_subrange(g, w, sc, q_panels, k_panels, pos, g0 + o, nn, H, c.pos_end, nr, c.kb,
+                                    w.sel + (size_t) o * g.top_k, st);
             }
+            if (share && !sp_idx_share(c, lo, hi, g.top_k)) return;   // sp_run_blocks reports c.err
             sdsa_attend_rows(qkv_buf + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale, sc,
                              w.att + (size_t) g0 * qd, st);
+            if (const cudaError_t ce = cudaEventRecord(p.idx_read, st); ce != cudaSuccess) {
+                (void) sp_idx_fail(c, cudaGetErrorString(ce));   // the peer would wait on the record before
+                return;
+            }
         }
         auto sdsa_out = [&](int r0, int sn) { mx8_pf(p, sw.out, w.att + (size_t) r0 * qd, sn, w.upd + (size_t) r0 * E, st); };
         const bool deferred_sdsa_moe = has_moe && !qkv_in_routed;
@@ -560,6 +611,10 @@ inline bool sp_run_blocks(SpCtx& c, const std::vector<BlockWeights>& blocks, int
                 nx.skip = true;
             }
             sp_run_block(c, blocks, bi, nx);
+            if (c.failed) {
+                er = c.err;
+                return false;
+            }
             if (nx.skip && next_bi < nb) {
                 sp_use_chunk(c, next_s, plans, kbs, pos_ends);
                 sp_exchange(c, nullptr, nullptr, nullptr, sp_next_of(blocks, next_bi), noop, [] {});
