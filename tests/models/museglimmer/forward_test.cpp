@@ -15,6 +15,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 
 #include <cstdio>
@@ -87,10 +88,21 @@ int main(int argc, char** argv) {
               "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
         check(att_off < att_on && (att_on - att_off) > (220ull << 20),
               "attach_bytes skips drafter scratch and session buffers when drafting is off");
-        const uint64_t att_split = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true, wide, false, -1, false, true);
-        check(att_split - att_on == core::cuda_malloc_bytes(mg::attn_scratch_floats(mg::kRows, g.n_head, g.hd) * 4) +
-                                        core::cuda_malloc_bytes((uint64_t) mg::draft_attn_floats(g.draft, mg::kRows) * 4),
-              "on one card both attention scratches lie in the head's raw rows");
+        // A lone session can verify wide but drafts one block. Four sessions draft a full batch.
+        for (int sessions : {1, 4}) {
+            const int verify = sessions == 1 ? wide : mg::kRows;
+            const int draft = sessions == 1 ? mg::kRows : mg::kBatchRows;
+            const uint64_t single = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, sessions, true, verify);
+            const uint64_t split = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, sessions, true, verify, false, -1, false, true);
+            const uint64_t target = core::cuda_malloc_bytes(mg::attn_scratch_floats(mg::kRows, g.n_head, g.hd) * 4);
+            const uint64_t block = core::cuda_malloc_bytes((uint64_t) mg::draft_attn_floats(g.draft, draft) * 4);
+            const uint64_t head = core::cuda_malloc_bytes((uint64_t) mg::kBatchRows * g.vocab_rows() * 4);
+            const uint64_t saved = target + block + head - std::max({target, block, head});
+            check(sessions == 1 ? head > std::max(target, block) : block > std::max(target, head),
+                  "the sizing cases exercise both head-dominated and drafter-dominated scratch");
+            check(split == single + saved, sessions == 1 ? "one session shares both attention buffers with the head"
+                                                        : "four sessions share full-batch drafter scratch with the head");
+        }
         check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
         g.draft.layers = 0;
         check(mg::PromptPath::bytes(g, false) == mg::PromptPath::bytes(g, true) &&
