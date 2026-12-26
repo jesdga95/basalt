@@ -227,7 +227,7 @@ void split_read(model::ModelSession& s, const model::PrefillRequest& p, const mo
     q.progress = [&](int n) { reached = n; };
     q.stop = [&] { return reached > 0; };
     need(s.prefill_chunk(q), "stop a split read");
-    check(reached == (ahead ? 2 : 1) * kChunk, "only the in-flight chunk drains after a stop");
+    check(reached == std::min((ahead ? 2 : 1) * kChunk, p.n_tokens), "only the in-flight chunk drains after a stop");
     q = p;
     q.pos = reached, q.tokens += reached, q.n_tokens -= reached;
     need(s.prefill_chunk(q), "resume a split read");
