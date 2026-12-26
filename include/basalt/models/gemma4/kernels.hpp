@@ -112,11 +112,11 @@ struct Attn {
 size_t attn_scratch_floats(int rows, int n_head, int hd);
 void attn_decode(const Attn& a, int rows, void* stream);
 
-/// A layer whose keys are its values (sh.one): its keys 0..n-1 as fp16 rotated keys, K = rope(V * k_norm), into k16
-/// ([cell][n_kv][hd], cell = key % kv.cap), and with an E4M3 cache its values as fp16 into v16 (null with an fp16
-/// cache). The prompt attention then reads them as an fp16 cache with stored keys, its tiles straight from memory.
+/// A layer whose keys are its values (sh.one): its keys key0..key0+n-1 (at most kv.cap of them) as fp16 rotated keys,
+/// K = rope(V * k_norm), into k16 ([key - key0][n_kv][hd]), and with an E4M3 cache its values as fp16 into v16 (null with
+/// an fp16 cache). The prompt attention then reads them as an fp16 cache with stored keys, its tiles straight from memory.
 void derive_keys(const SegKv& kv, const float* k_norm, RopeTab rope, const LayerShape& sh, KvType kv_type, int64_t n,
-                 void* k16, void* v16, void* stream);
+                 void* k16, void* v16, void* stream, int64_t key0 = 0);
 
 /// The prompt attention: `rows` consecutive positions pos0.. of one conversation, each over the keys attn_decode gives it,
 /// read from the cache (the rows' own keys written by attn_prep first: a window layer's ring holds the window and the
@@ -125,6 +125,12 @@ void derive_keys(const SegKv& kv, const float* k_norm, RopeTab rope, const Layer
 /// tiles sit on a fixed grid of positions, so a row's result does not depend on the call's other rows. With `span`, the
 /// call's rows are one picture's, read together: a window layer's row also sees the later rows of the call (the picture
 /// attends to itself both ways); a full layer's row stays causal.
+///
+/// `planes` (16-byte aligned, none of the call's other buffers) spares every block that derivation when a full layer of
+/// 512-wide heads keeps its values alone in an E4M3 cache: as many keys as the planes hold are derived once
+/// (derive_keys), every row reads them in place, and the next keys take their room. Between two such passes a row keeps
+/// its unnormalized output in `out` and its softmax's state in the planes, so its tiles, their order and its bits are
+/// those of the call without planes.
 struct AttnPrompt {
     const float* q = nullptr;            ///< [rows][n_head][hd], prepared
     int64_t pos0 = 0;
@@ -135,8 +141,16 @@ struct AttnPrompt {
     KvType kv_type = KvType::F16;
     SegKv kv;
     float* out = nullptr;                ///< [rows][n_head][hd]
+    void* planes = nullptr;              ///< scratch for the derived keys (null: each block derives its own tiles)
+    size_t plane_bytes = 0;              ///< its size: key_plane_bytes of the keys a pass is to hold
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
+/// What a (row, query head) keeps between two passes: its softmax's maximum, then its four partial sums (floats).
+constexpr int kPassCarry = 8;
+/// The bytes of planes whose passes hold `keys` keys: what the rows keep, then the keys and the values as fp16.
+inline size_t key_plane_bytes(const LayerShape& sh, int rows, int64_t keys) {
+    return (size_t) rows * sh.n_head * kPassCarry * sizeof(float) + (size_t) keys * sh.n_kv * sh.hd * 2 * sizeof(uint16_t);
+}
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
@@ -146,6 +160,13 @@ void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int widt
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// out[r][i] = gelu_tanh(g[r][i]) * u[r][i] for i < n, 0 for n <= i < ld (the padding the next product reads).
 void gelu_mul(const float* g, const float* u, int rows, int n, int64_t ld_gu, int64_t ld, float* out, void* stream);
+/// gelu_mul (ld_gu = ld) and the rounding of its rows for the prompt's down product in one kernel that reads g and u once
+/// and writes no fp32 row. The bytes of `act` are those of prefill::fp4_dense::quantize over gelu_mul's rows, the token
+/// scales in `gs`; with `gs` null, those of prefill::fp8::quantize. g, u and act are 16-byte aligned, act neither g nor u.
+void gelu_quantize(const float* g, const float* u, int rows, int n, int64_t ld, void* act, float* gs, void* stream);
+/// Whether the prompt path takes gelu_quantize for rows of `ld` values (`fp4`: into FP4 rows, else FP8): a width that gives
+/// each thread of a row's block one to three runs of 16 values. A narrow MLP beside experts keeps the two kernels.
+bool gelu_quantize_fits(int64_t ld, bool fp4);
 /// gelu_mul into the next product's bf16 rows (window_gemm.hpp) [rows][ld].
 void gelu_pack(const float* g, const float* u, int rows, int n, int64_t ld_gu, int64_t ld, void* act, void* stream);
 /// The experts' inputs: xr[r] = rms(x[r]) (unweighted: the router's), xq the q8_1 blocks (36 bytes, 32 values each) of
@@ -180,10 +201,10 @@ struct MoeBell {
     alignas(64) uint32_t done;
     uint32_t abort;
 };
-constexpr int kMoePairs = 128;   ///< a window's (row, slot) pairs at most
+constexpr int kMoePairs = 512;   ///< a window's (row, slot) pairs at most (kBatchRows * 8)
 /// When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs xr[r] * w of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
-/// rows <= kRows, rows * k <= kMoePairs.
+/// rows <= kBatchRows, rows * k <= kMoePairs.
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* xr, const float* w, int width,
               int layer, float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream);
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; the

@@ -1,4 +1,5 @@
 // src/program/serve/request_parse.cpp - request parse operations.
+#include "err_line.hpp"
 #include "request.hpp"
 #include "basalt/core/progress.hpp"
 #include "../cli/tokens.hpp"
@@ -15,7 +16,7 @@ Flow Request::parse() {
         runtime_.ram_stop_reason.clear();
     }
     runtime_.err.clear();
-    if (!parse_begin()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }   // (batch windows swap the draft K/V)
+    if (!parse_begin()) { emit_err("%s", runtime_.err.c_str()); return Flow::error; }   // (batch windows swap the draft K/V)
     geni = runtime_.line.rfind("GENI ", 0) == 0;
     if (!geni && runtime_.line.rfind("GEN ", 0) != 0) {
         std::printf("ERR expected: GEN <max_new> <id,id,...>, GENI <max_new> <file> <id,id,...> or GENT <max_new> <nbytes> + text\n");

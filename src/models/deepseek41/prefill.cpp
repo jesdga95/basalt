@@ -69,9 +69,7 @@ public:
         }
     }
     ~PrefillImpl() override {
-        sync_streams();
-        close_split_shares();
-        finish_reads(ahead_);
+        detach();
         for (int il = 0; il < g_.n_layers && (size_t) il * 3 + 2 < ev_.size(); ++il) {
             core::OnDevice here(dev_[(size_t) m_.card_of(il)]);
             for (int q = 0; q < 3; ++q)
@@ -83,18 +81,7 @@ public:
         }
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
-            if (cd_[c].batch_open) op_[c]->close_batch();
-            if (cd_[c].stage_st) cudaStreamSynchronize(cd_[c].stage_st);   // a copy still landing reads rows_all
-            cd_[c].ffn.reset();   // drain the ID stream before freeing its source, even if recording completion failed
-            for (void* p : cd_[c].allocs) cudaFree(p);
-            for (cudaEvent_t e : cd_[c].wait_ev)
-                if (e) cudaEventDestroy(e);
-            for (cudaEvent_t e : cd_[c].stage_host)
-                if (e) cudaEventDestroy(e);
-            if (cd_[c].stage_free) cudaEventDestroy(cd_[c].stage_free);
-            if (cd_[c].stage_ready) cudaEventDestroy(cd_[c].stage_ready);
-            if (cd_[c].stage_raw) cudaFree(cd_[c].stage_raw);
-            if (cd_[c].stage_st) cudaStreamDestroy(cd_[c].stage_st);
+            cd_[c].release_gpu();
         }
         if (ev_link_) {
             core::OnDevice here(dev_[0]);
@@ -399,6 +386,51 @@ public:
         split_share_skip_ = false;
     }
 
+    int capacity() const override { return cap_; }
+
+    void detach() override {
+        sync_streams();
+        close_split_shares();
+        cancel_ahead();
+        layer_tap = {};
+        chunk_done = {};
+        cut_ = 0;
+        left_rows_ = false;
+        err_.clear();
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(dev_[c]);
+            if (cd_[c].stage_st) cudaStreamSynchronize(cd_[c].stage_st);
+            if (cd_[c].ffn) cd_[c].ffn->detach();
+            if (cd_[c].batch_open && op_[c]) op_[c]->close_batch();
+            cd_[c].batch_open = false;
+            op_[c] = nullptr;
+            st_[c] = nullptr;
+        }
+    }
+
+    bool rebind(LayerOps* const ops[2], void* const stream[2], std::string& err) override {
+        if (op_[0] == ops[0] && st_[0] == (cudaStream_t) stream[0] &&
+            (nc_ < 2 || (op_[1] == ops[1] && st_[1] == (cudaStream_t) stream[1])) &&
+            cd_[0].batch_open && (nc_ < 2 || cd_[1].batch_open)) return true;
+        detach();
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(dev_[c]);
+            op_[c] = ops[c];
+            st_[c] = (cudaStream_t) stream[c];
+            if (cd_[c].ffn && !cd_[c].ffn->rebind(*op_[c], err)) {
+                detach();
+                return false;
+            }
+            cd_[c].batch_open = op_[c]->open_batch(cap_, err);
+            if (!cd_[c].batch_open) {
+                detach();
+                return false;
+            }
+            if (cd_[c].stage_free) cudaEventRecord(cd_[c].stage_free, st_[c]);
+        }
+        return true;
+    }
+
     bool left_rows() const override { return left_rows_; }
 
     // The first ratio-1 layer when it is the last to own compressed rows and no Engram sits past it, else -1.
@@ -465,41 +497,8 @@ public:
     }
 
 private:
-    // The Engram rows of a chunk, requested ahead of it into one of the host's two read sets (`set`). A ticket left open
-    // holds the reader's pointer into it.
-    struct EngramReads {
-        int64_t pos0 = -1;
-        int T = 0;
-        uint64_t hash = 0;
-        int set = -1;
-        std::vector<ngram::PleReader::Ticket> tickets;
-        std::vector<uint8_t> open;
-    };
-
-    static uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int64_t pos0,
-                                       const std::vector<int32_t>& hist) {
-        uint64_t h = 14695981039346656037ull;
-        auto mix = [&](uint64_t v) {
-            h ^= v;
-            h *= 1099511628211ull;
-        };
-        mix((uint64_t) pos0);
-        mix((uint64_t) T);
-        const int np = n_gram - 1;
-        for (int j = 0; j < np; ++j) {
-            const int64_t q = pos0 - np + j;
-            const int32_t p = (q >= 0 && q < (int64_t) hist.size()) ? hist[(size_t) q] : 0;
-            mix((uint32_t) p);
-        }
-        for (int t = 0; t < T; ++t) mix((uint32_t) tokens[t]);
-        return h;
-    }
-
-    /// Where a chunk's Engram staging went: the SSD wait, the CPU dequant, the CPU's copy and slot waits, and the GPU's
-    /// wait at the layer that reads the rows.
-    struct EngramTiming {
-        double io = 0, dequant = 0, host = 0, wait = 0;
-    };
+    using EngramReads = prefill_detail::EngramReads;
+    using EngramTiming = prefill_detail::EngramTiming;
 
     uint8_t* raw(const EngramReads& r, size_t layer) const {
         return host_->engram_raw[r.set].data() + layer * host_->engram_layer;
@@ -513,7 +512,7 @@ private:
         finish_reads(r);
         r.pos0 = pos0;
         r.T = T;
-        r.hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
+        r.hash = prefill_detail::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
         r.set = other.set == 0 ? 1 : 0;
         r.tickets.assign(en.layers.size(), {});
         r.open.assign(en.layers.size(), 1);
@@ -608,8 +607,11 @@ private:
         return t ? (const float*) t->ptr : nullptr;
     }
     void sync_streams() {
-        cudaStreamSynchronize(st_[0]);
-        if (nc_ > 1) cudaStreamSynchronize(st_[1]);
+        for (int c = 0; c < nc_; ++c) {
+            if (!st_[c]) continue;
+            core::OnDevice here(dev_[c]);
+            cudaStreamSynchronize(st_[c]);
+        }
     }
 
     // The chunk's rows and the last FFN's pre-mix cross to card 1, which runs layer `xcut_` on from here: over the
@@ -705,7 +707,7 @@ private:
             ~Close() { s->finish_reads(*r); }
         } close_reads{this, &cur};
         if (!en.layers.empty() && !embd) {
-            const uint64_t cur_hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
+            const uint64_t cur_hash = prefill_detail::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
             if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
                 cur = std::move(ahead_);
                 ahead_ = EngramReads{};
@@ -721,8 +723,11 @@ private:
         const int yl = skip_layer();
         const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
         const int n_run = cut == T ? yl + 1 : g_.n_layers;
+        // Nothing reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
+        // attention has written the cache, the chunk is done. A dump still gets all of it.
+        const int n_ffn = cut == T ? yl : g_.n_layers - (dump_dir_.empty() ? 1 : 0);
         {
-            std::vector<int> layer_tokens((size_t) (cut == T ? yl : g_.n_layers));
+            std::vector<int> layer_tokens((size_t) n_ffn);
             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
@@ -820,7 +825,7 @@ private:
             const int r0 = yl > 0 && il > yl ? cut : 0;
             const int r1 = yl > 0 && il >= yl ? cut : 0;
             const int Ta = T - r0, Tf = T - r1;
-            if (cd.ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
+            if (cd.ffn && il < n_ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
             if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
@@ -837,7 +842,7 @@ private:
             if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
                 return fail(err);
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
-            if (Tf > 0) {
+            if (Tf > 0 && il < n_ffn) {
                 dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
                 hc_post(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x2 + (size_t) r1 * 4 * n, st);
 
@@ -927,21 +932,8 @@ private:
         return true;
     }
 
-    // dev rows [T][width] -> `<dir>/<name>.<layer>.<pos>.bin` per token, as the single-token loop writes them
     void dump_rows(const char* name, int layer, int64_t pos0, int T, const float* dev, size_t width, int card) {
-        if (dump_dir_.empty()) return;
-        core::OnDevice here(dev_[card]);
-        std::vector<float> h((size_t) T * width);
-        cudaStreamSynchronize(st_[card]);
-        basalt::core::device_copy(h.data(), dev, h.size() * sizeof(float), cudaMemcpyDeviceToHost);
-        for (int t = 0; t < T; ++t) {
-            const std::string path = dump_dir_ + "/" + name + "." + std::to_string(layer) + "." +
-                                     std::to_string(pos0 + t) + ".bin";
-            if (FILE* f = std::fopen(path.c_str(), "wb")) {
-                std::fwrite(h.data() + (size_t) t * width, sizeof(float), width, f);
-                std::fclose(f);
-            }
-        }
+        prefill_detail::dump_rows_to_dir(dump_dir_, name, layer, pos0, T, dev, width, dev_[card], st_[card]);
     }
 
     // First layer: the collapse input is the stream 0 of each token.

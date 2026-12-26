@@ -66,4 +66,8 @@ LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool tak
 /// granules of `gran`. Counted beside `LateBytes::first`.
 uint64_t batch_first_bytes(bool slot_windows, int rows, uint64_t graph_budget, int batch, uint64_t ring_set, uint64_t gran);
 
+/// TP start and first use together. Room is what remains after the reserve and all aligned expert slots.
+uint64_t tensor_runtime_bytes(const LateAsk& a, int rows, uint64_t graphs, int batch, uint64_t ring_set,
+                              uint64_t gran, int64_t room);
+
 }  // namespace basalt::models::qwen4exp::generate

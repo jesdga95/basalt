@@ -10,6 +10,9 @@ namespace {
 using basalt::models::mistral5::grid_lead;
 using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::pass_serves;
+using basalt::models::mistral5::prompt_need;
+using basalt::models::mistral5::prompt_room_shortfall;
+using basalt::models::mistral5::protect_loan;
 using basalt::models::mistral5::room_after;
 using basalt::models::mistral5::room_chunks;
 using basalt::models::mistral5::staging_need;
@@ -167,6 +170,91 @@ int main() {
                         ++failures;
                     }
                 }
+    // prompt_need with direct peer staging: subtracts shared-layout savings and skips VMM-block expansion when free VRAM
+    // above the floor holds staging, while keeping the single-block fallback when free VRAM above the floor does not.
+    expect_mib(prompt_need(5103, 2037, 0, 2340, 2372, 6945, 0, 512, true), 5406, "15K direct staging fits with 0 lent");
+    expect_mib(prompt_need(5103, 2037, 0, 2340, 2372, 6945, 0, 512, false), 7443, "15K non-direct keeps unshared budget");
+    expect_mib(prompt_need(5103, 2037, 1152, 2340, 2372, 6945, 0, 512, true), 6558, "48K direct staging fits with 0 lent");
+    expect_mib(prompt_need(5103, 2037, 1224, 2340, 2372, 6945, 0, 512, true), 6630, "100K direct staging fits with 0 lent");
+    expect_mib(prompt_need(1000, 2000, 0, 2340, 2372, 6945, 0, 512, true), 2340, "savings > own clamps to zero");
+    expect_mib(prompt_need(5103, 4000, 0, 2340, 2372, 3500, 1500, 512, true), 2000 + 2372,
+               "direct staging tight VRAM: beside 2000 < 2372 triggers VMM-loan block fallback");
+    expect_mib(prompt_need(5103, 4000, 0, 2340, 2372, 3872, 1500, 512, true), 3443,
+               "direct staging beside == stage_room keeps base need without forcing loan growth");
+    expect_mib(prompt_need(5103, 2037, 0, 2340, 2372, 4000, 2000, 512, true), 5406,
+               "direct staging base > beside + stage_room keeps base need");
+    expect_mib(prompt_need(5103, 2037, 0, 2340, 2372, 4000, 2000, 512, false), 7443,
+               "non-direct beside + floor 2512 >= 2372 keeps base unshared need");
+    expect_mib(prompt_need(5103, 2037, 0, 0, 0, 2000, 0, 512, true), 3066, "all experts on card: no staging");
+    // protect_loan: direct staging requires outside VRAM to cover need_outside when loan <= savings.
+    const auto expect_bool = [&](bool got, bool want, const char* what) {
+        if (got != want) {
+            std::printf("FAIL: %s: %d, expected %d\n", what, (int) got, (int) want);
+            ++failures;
+        }
+    };
+    expect_bool(protect_loan(0, 2037, 7457, 7000, true), false, "no loan: nothing to protect");
+    expect_bool(protect_loan(2037, 2037, 7000, 7000, true), true, "direct loan == savings and outside fits");
+    expect_bool(protect_loan(1000, 2037, 6999, 7000, true), false, "direct loan <= savings but outside short by 1");
+    expect_bool(protect_loan(1000, 2037, 6000, 7000, false), true, "non-direct loan <= savings ignores outside check");
+    expect_bool(protect_loan(2038, 2037, 9000, 7000, true), false, "loan > savings never protected");
+    // Exhaustive invariant across 0..100K-style ranges, external-loan (direct=false), and low-VRAM boundaries.
+    for (uint64_t own = 0; own <= 6000; own += 1000)
+        for (uint64_t sav = 0; sav <= 3000; sav += 1000)
+            for (uint64_t extra = 0; extra <= 1400; extra += 700)
+                for (uint64_t staging = 0; staging <= 2400; staging += 1200)
+                    for (uint64_t avail = 0; avail <= 7000; avail += 1000)
+                        for (uint64_t loan = 0; loan <= avail; loan += 1000) {
+                            const uint64_t stage_room = staging > 0 ? staging + 32 : 0;
+                            const uint64_t got = prompt_need(own, sav, extra, staging, stage_room, avail, loan, 512, true);
+                            const uint64_t base = (own > sav ? own - sav : 0) + extra + staging;
+                            const bool fits = avail >= got;
+                            const bool want_fits = avail >= base && (loan >= stage_room || avail - loan >= stage_room);
+                            if (fits != want_fits) {
+                                std::printf("FAIL: direct invariant own=%llu sav=%llu extra=%llu st=%llu av=%llu ln=%llu\n",
+                                            (unsigned long long) own, (unsigned long long) sav, (unsigned long long) extra,
+                                            (unsigned long long) staging, (unsigned long long) avail, (unsigned long long) loan);
+                                ++failures;
+                            }
+                        }
+    // prompt_room_shortfall: checks total room + contiguous single-block staging after deducting KV growth (MiB).
+    expect_mib(prompt_room_shortfall(1500, 1800, 32, 3000, 512, 0, 0, 0, true, 300), 0,
+               "shared layout avoids needless parking for direct staging");
+    expect_mib(prompt_room_shortfall(1500, 1800, 32, 1800, 512, 0, 1500, 0, true, 300), 32,
+               "direct staging cannot count the floor as contiguous room");
+    expect_mib(prompt_room_shortfall(1500, 1800, 32, 4000, 512, 0, 0, 0), 0, "ample free room fits chunk and staging");
+    expect_mib(prompt_room_shortfall(1500, 3500, 32, 2000, 512, 0, 3000, 0), 532,
+               "total fits across free+arena, but neither single block fits contiguous staging");
+    expect_mib(prompt_room_shortfall(1500, 3500, 32, 2000, 512, 1100, 3000, 0), 0,
+               "dropping ext slots expands contiguous free room past staging");
+    expect_mib(prompt_room_shortfall(1500, 1000, 32, 3000, 512, 0, 0, 2000), 1500,
+               "homes-on-card: KV growth eats free room below own + staging");
+    expect_mib(prompt_room_shortfall(1500, 3500, 32, 1000, 512, 0, 4000, 2500), 2500,
+               "copies-only: KV growth consumes free room and shrinks arena below prompt need");
+    expect_mib(prompt_room_shortfall(1500, 1000, 32, 500, 512, 200, 300, 1800), 2500,
+               "KV growth exceeds all buckets");
+    expect_mib(prompt_room_shortfall(1500, 0, 32, 1500, 512, 0, 0, 0), 0, "no staging needed: no stage_room charged");
+    // Exhaustive equivalence: shortfall == 0 iff post-growth total fits AND (staging == 0 or one contiguous block holds it).
+    for (uint64_t own = 400; own <= 2000; own += 400)
+        for (uint64_t stg = 0; stg <= 2400; stg += 600)
+            for (uint64_t fr = 0; fr <= 3200; fr += 800)
+                for (uint64_t ext = 0; ext <= 1200; ext += 600)
+                    for (uint64_t ar = 0; ar <= 3200; ar += 800)
+                        for (uint64_t kv = 0; kv <= 2400; kv += 800) {
+                            const uint64_t got = prompt_room_shortfall(own, stg, 32, fr, 512, ext, ar, kv);
+                            uint64_t f = fr, e = ext, a = ar, r = kv;
+                            auto sub = [&](uint64_t& b) { const uint64_t u = std::min(b, r); b -= u; r -= u; };
+                            sub(f); sub(e); sub(a);
+                            const bool ok = r == 0 && (f + e + a >= own + stg) &&
+                                            (stg == 0 || f + e + 512 >= stg + 32 || a >= stg + 32);
+                            if ((got == 0) != ok) {
+                                std::printf("FAIL: shortfall(%llu,%llu,%llu,%llu,%llu,%llu)=%llu expected ok=%d\n",
+                                            (unsigned long long) own, (unsigned long long) stg, (unsigned long long) fr,
+                                            (unsigned long long) ext, (unsigned long long) ar, (unsigned long long) kv,
+                                            (unsigned long long) got, (int) ok);
+                                ++failures;
+                            }
+                        }
     if (failures == 0) std::printf("mistral5_pass_plan_test: all passed\n");
     return failures == 0 ? 0 : 1;
 }

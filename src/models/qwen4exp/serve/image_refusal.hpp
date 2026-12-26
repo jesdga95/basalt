@@ -24,6 +24,20 @@ int tensor_image_tokens(uint64_t free_bytes, int min_tokens, int max_tokens, Are
     return lo;
 }
 
+/// These are positive dimensions from validated input headers. Keep the two host decodes within one image's limit.
+inline bool pair_decode_fits(basalt::vision::Size a, basalt::vision::Size b) {
+    return (int64_t) a.w * a.h + (int64_t) b.w * b.h <= basalt::vision::kMaxImagePixels;
+}
+
+/// Two uploads cost more than serial reuse for small views. In ascending order the serial path can instead pay
+/// twice, first for a and again to grow the arena for b. Keep that case eligible when the second view is large.
+inline bool pair_worth_staging(int a, int b, int64_t attached) {
+    constexpr int min_tokens = 240;
+    const int smaller = std::min(a, b), larger = std::max(a, b);
+    if (smaller <= 0 || larger > 8ll * smaller || attached >= larger) return false;
+    return smaller >= min_tokens || (a > attached && b > a && b >= min_tokens);
+}
+
 /// The canvas limits with an image held to `limit` merged tokens (0: the model's own limit).
 inline basalt::vision::Geometry image_geometry(basalt::vision::Geometry geo, int limit) {
     if (limit > 0) geo.max_tokens = std::min(geo.max_tokens, limit);

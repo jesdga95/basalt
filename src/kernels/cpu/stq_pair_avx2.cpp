@@ -21,6 +21,10 @@
 // 5. Pair-major band pairing (`band` and `band + 1` together) reads each 2 KiB pair-major weight block and
 //    builds `qa`/`qb` once per 32 output rows instead of twice.  The g loop stays rolled to keep code compact in L1i;
 //    a group's four 2-tile quarters are unrolled so each quarter's extract + multiply overlaps the previous decode.
+// 6. Sixteen W16 codewords a register at two or more tokens (`accum_band_block16`): both chunks of an output group side
+//    by side in 16-bit lanes, ch0 in the even words and ch1 in the odd ones.  A dword then holds two codewords, so one
+//    vpdpwssd per weight of the pair serves 16 codewords, and the 32-bit product is made of 16-bit multiplies.  An int32
+//    lane still sums the same 8 products per quarter and the floats add in the same order: the same bits as points 2 to 4.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -207,56 +211,64 @@ STQ_FORCEINLINE __m256i stq_dpwssd(__m256i acc, __m256i w, __m256i q) {
 #endif
 }
 
-// NT >= 5: one decoded 2-tile quarter's weights, accumulated in two spill-free token groups (0..3 and 4..NT-1). The
-// 16 YMM registers cannot hold acc[NT] beside decode8_int_i16's temporaries, so each group keeps at most 4 accumulators.
+// One decoded 2-tile quarter's weights (w_pair[tile][0] meets qa, w_pair[tile][1] meets qb), accumulated in spill-free
+// token groups: 0..3, then 4..NT-1.  The 16 YMM registers cannot hold acc[NT] beside the decode's temporaries, so each
+// group keeps at most 4 accumulators.
 template<int NT>
 STQ_FORCEINLINE void accum_quarter(const __m256i (&w_pair)[2][2], const __m256i (&qa)[8][NT], const __m256i (&qb)[8][NT],
                                    int kh, __m256 (&bsum)[NT]) {
-    __m256i acc0[4];
-    for (int t = 0; t < 4; ++t) acc0[t] = _mm256_setzero_si256();
+    constexpr int kFirst = NT < 4 ? NT : 4;
+    __m256i acc0[kFirst];
+    for (int t = 0; t < kFirst; ++t) acc0[t] = _mm256_setzero_si256();
     for (int dk = 0; dk < 2; ++dk) {
         const int k = 2 * kh + dk;
-        for (int t = 0; t < 4; ++t) acc0[t] = stq_dpwssd(acc0[t], w_pair[dk][0], qa[k][t]);
-        for (int t = 0; t < 4; ++t) acc0[t] = stq_dpwssd(acc0[t], w_pair[dk][1], qb[k][t]);
+        for (int t = 0; t < kFirst; ++t) acc0[t] = stq_dpwssd(acc0[t], w_pair[dk][0], qa[k][t]);
+        for (int t = 0; t < kFirst; ++t) acc0[t] = stq_dpwssd(acc0[t], w_pair[dk][1], qb[k][t]);
     }
-    for (int t = 0; t < 4; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc0[t]));
-    __m256i acc1[NT - 4];
-    for (int t = 0; t < NT - 4; ++t) acc1[t] = _mm256_setzero_si256();
-    for (int dk = 0; dk < 2; ++dk) {
-        const int k = 2 * kh + dk;
-        for (int t = 4; t < NT; ++t) acc1[t - 4] = stq_dpwssd(acc1[t - 4], w_pair[dk][0], qa[k][t]);
-        for (int t = 4; t < NT; ++t) acc1[t - 4] = stq_dpwssd(acc1[t - 4], w_pair[dk][1], qb[k][t]);
+    for (int t = 0; t < kFirst; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc0[t]));
+    if constexpr (NT > 4) {
+        __m256i acc1[NT - 4];
+        for (int t = 0; t < NT - 4; ++t) acc1[t] = _mm256_setzero_si256();
+        for (int dk = 0; dk < 2; ++dk) {
+            const int k = 2 * kh + dk;
+            for (int t = 4; t < NT; ++t) acc1[t - 4] = stq_dpwssd(acc1[t - 4], w_pair[dk][0], qa[k][t]);
+            for (int t = 4; t < NT; ++t) acc1[t - 4] = stq_dpwssd(acc1[t - 4], w_pair[dk][1], qb[k][t]);
+        }
+        for (int t = 4; t < NT; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc1[t - 4]));
     }
-    for (int t = 4; t < NT; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc1[t - 4]));
 }
 
-// One group g's four codeword vectors of a 2-tile quarter (tiles k0 and k0 + 1, chunks ch0 and ch1), extracted and multiplied
-// before any of them is decoded, so the four long-latency extract + vpmulld chains overlap instead of each decode waiting
-// for its own.  p[0] / p[1]: tile k0's ch0 / ch1, p[2] / p[3]: tile k0 + 1's.  WRAP: group 0 of a rate whose first window
-// starts before the tile (tail-biting), read with the tile's last 4 bytes in front.
 struct GroupTables {
     __m256i bctl0, bshr0, bctl1, bshr1;
     int off0, off1;
     uint32_t mask;
 };
 
+// The 16 bytes of tile `tp` that hold a group's codewords of ch0 (v0) and of ch1 (v1), in both 128-bit lanes.  WRAP:
+// group 0 of a rate whose first window starts before the tile (tail-biting), read with the tile's last 4 bytes in front.
+template<int SH, bool WRAP>
+STQ_FORCEINLINE void load_chunks(const GroupTables& gt, const uint8_t* tp, size_t tile, __m256i& v0, __m256i& v1) {
+    if constexpr (WRAP) {
+        const __m128i last = _mm_loadu_si128((const __m128i*) (tp + tile - 16));
+        const __m256i first =
+            _mm256_broadcastsi128_si256(_mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp), last, 12));
+        v0 = gt.off0 < 0 ? first : bcast16(tp + gt.off0);
+        v1 = (SH == 2) ? v0 : (gt.off1 < 0 ? first : bcast16(tp + gt.off1));
+    } else {
+        v0 = bcast16(tp + gt.off0);
+        v1 = (SH == 2) ? v0 : bcast16(tp + gt.off1);
+    }
+}
+
+// One group g's four codeword vectors of a 2-tile quarter (tiles k0 and k0 + 1, chunks ch0 and ch1), extracted and multiplied
+// before any of them is decoded, so the four long-latency extract + vpmulld chains overlap instead of each decode waiting
+// for its own.  p[0] / p[1]: tile k0's ch0 / ch1, p[2] / p[3]: tile k0 + 1's.
 template<int SH, bool WRAP>
 STQ_FORCEINLINE void quarter_products(const GroupTables& gt, const uint8_t* tp0, size_t tile, size_t tile_stride,
                                       __m256i v_mult, __m256i (&p)[4]) {
     __m256i v[4];
-    for (int dk = 0; dk < 2; ++dk) {
-        const uint8_t* tp = tp0 + (size_t) dk * tile_stride;
-        if constexpr (WRAP) {
-            const __m128i last = _mm_loadu_si128((const __m128i*) (tp + tile - 16));
-            const __m256i first =
-                _mm256_broadcastsi128_si256(_mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp), last, 12));
-            v[2 * dk] = gt.off0 < 0 ? first : bcast16(tp + gt.off0);
-            v[2 * dk + 1] = (SH == 2) ? v[2 * dk] : (gt.off1 < 0 ? first : bcast16(tp + gt.off1));
-        } else {
-            v[2 * dk] = bcast16(tp + gt.off0);
-            v[2 * dk + 1] = (SH == 2) ? v[2 * dk] : bcast16(tp + gt.off1);
-        }
-    }
+    for (int dk = 0; dk < 2; ++dk)
+        load_chunks<SH, WRAP>(gt, tp0 + (size_t) dk * tile_stride, tile, v[2 * dk], v[2 * dk + 1]);
     const __m256i v_mask = _mm256_set1_epi32((int) gt.mask);
     for (int dk = 0; dk < 2; ++dk) {
         p[2 * dk] = _mm256_mullo_epi32(extract8(v[2 * dk], gt.bctl0, gt.bshr0, v_mask), v_mult);
@@ -458,6 +470,98 @@ STQ_FORCEINLINE void accum_band_block_split(const OddTables& tb, const StqPair& 
     }
 }
 
+// ---- sixteen W16 codewords a register ----
+
+// A rate's constants as 16-bit halves, mask1's halves swapped for rot == 19 as in the eight-codeword forms.
+struct Lane16 {
+    __m256i mult_lo, mult_hi, m0_lo, m0_hi, m1_lo, m1_hi;
+};
+
+STQ_FORCEINLINE __m256i set1_u16(uint32_t v) { return _mm256_set1_epi16((short) (v & 0xffffu)); }
+
+STQ_FORCEINLINE Lane16 lane16_of(const StqPair& p) {
+    const uint32_t m1 = p.rot == 19 ? ((p.mask1 >> 16) | (p.mask1 << 16)) : p.mask1;
+    return {set1_u16(p.mult), set1_u16(p.mult >> 16), set1_u16(p.mask0 & 0x0fffu), set1_u16((p.mask0 >> 16) & 0x0fffu),
+            set1_u16(m1 & 0x0fffu), set1_u16((m1 >> 16) & 0x0fffu)};
+}
+
+// One tile's codewords of an output group: ch0's in the even words, ch1's in the odd ones.  A shuffled dword holds its
+// codeword from bit bshr up: a right shift by bshr leaves it in the low half, a left shift by 16 - bshr (`bshl1`) in the
+// high half, and the blend drops what is beside either.
+template<int SH, bool WRAP>
+STQ_FORCEINLINE __m256i codewords16(const GroupTables& gt, __m256i bshl1, const uint8_t* tp, size_t tile) {
+    __m256i v0, v1;
+    load_chunks<SH, WRAP>(gt, tp, tile, v0, v1);
+    return _mm256_blend_epi16(_mm256_srlv_epi32(_mm256_shuffle_epi8(v0, gt.bctl0), gt.bshr0),
+                              _mm256_sllv_epi32(_mm256_shuffle_epi8(v1, gt.bctl1), bshl1), 0xAA);
+}
+
+// Sixteen codewords to their weights * 4096, w0 and w1 of word j's codeword in word j (|w| <= 15464).  The product
+// cw * mult mod 2^32 is two 16-bit halves, and rotl32(product, 3) comes from the same halves.
+STQ_FORCEINLINE void decode16(__m256i cw, const Lane16& c, __m256i& w0, __m256i& w1) {
+    const __m256i lo = _mm256_mullo_epi16(cw, c.mult_lo);
+    const __m256i hi = _mm256_add_epi16(_mm256_mulhi_epu16(cw, c.mult_lo), _mm256_mullo_epi16(cw, c.mult_hi));
+    w0 = _mm256_add_epi16(half_signed_from_raw(lo, c.m0_lo), half_signed_from_raw(hi, c.m0_hi));
+    const __m256i rlo = _mm256_or_si256(_mm256_slli_epi16(lo, 3), _mm256_srli_epi16(hi, 13));
+    const __m256i rhi = _mm256_or_si256(_mm256_slli_epi16(hi, 3), _mm256_srli_epi16(lo, 13));
+    w1 = _mm256_add_epi16(half_signed_from_raw(rlo, c.m1_lo), half_signed_from_raw(rhi, c.m1_hi));
+}
+
+// Output group g (rows g and g + 8 of a band) over a block's 8 tiles, into blk[t][g].
+template<int NT, int SH, bool WRAP>
+STQ_FORCEINLINE void group16(const GroupTables& gt, const Lane16& c, const uint8_t* blk_base, size_t tile,
+                             size_t tile_stride, const __m256i (&qe)[8][NT], const __m256i (&qo)[8][NT],
+                             __m256 (&blk)[NT][8], int g) {
+    const __m256i bshl1 = _mm256_sub_epi32(_mm256_set1_epi32(16), gt.bshr1);
+    __m256 bsum[NT];
+    for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
+    for (int kh = 0; kh < 4; ++kh) {
+        __m256i w[2][2];
+        for (int dk = 0; dk < 2; ++dk) {
+            const uint8_t* tp = blk_base + (size_t) (2 * kh + dk) * tile_stride;
+            decode16(codewords16<SH, WRAP>(gt, bshl1, tp, tile), c, w[dk][0], w[dk][1]);
+        }
+        accum_quarter<NT>(w, qe, qo, kh, bsum);
+    }
+    for (int t = 0; t < NT; ++t) blk[t][g] = bsum[t];
+}
+
+template<int NT, int SH, bool WRAP0>
+STQ_FORCEINLINE void accum_band_block16(const OddTables& tb, const StqPair& p, const uint8_t* blk_base, size_t tile,
+                                        size_t tile_stride, const __m256i (&qe)[8][NT], const __m256i (&qo)[8][NT],
+                                        const Exl3Act* const* a, int b, __m256 (&facc)[NT][2]) {
+    const Lane16 c = lane16_of(p);
+    __m256 blk[NT][8];
+    group16<NT, SH, WRAP0>(group_tables(tb, 0), c, blk_base, tile, tile_stride, qe, qo, blk, 0);
+    for (int g = 1; g < 8; ++g)
+        group16<NT, SH, false>(group_tables(tb, g), c, blk_base, tile, tile_stride, qe, qo, blk, g);
+    for (int t = 0; t < NT; ++t) {
+        __m256 s0, s1;
+        reduce8_f32(blk[t], s0, s1);
+        const __m256 d = _mm256_set1_ps(a[t]->d[b] * kInvBlockScale);
+        facc[t][0] = _mm256_fmadd_ps(s0, d, facc[t][0]);
+        facc[t][1] = _mm256_fmadd_ps(s1, d, facc[t][1]);
+    }
+}
+
+// The block's activations for decode16's words: qe the inputs of w0 (each pair's first), qo those of w1 (its second), a
+// dword holding ch0's input and then ch1's.
+template<int NT>
+STQ_FORCEINLINE void prep_block_q16(const Exl3Act* const* a, int b, __m256i (&qe)[8][NT], __m256i (&qo)[8][NT]) {
+    for (int k = 0; k < 8; ++k) {
+        const int base_i = 16 * (8 * b + k);
+        for (int t = 0; t < NT; ++t) {
+            const __m256i q15 = _mm256_loadu_si256((const __m256i*) (a[t]->qi + base_i));
+            const __m128i lo = _mm256_castsi256_si128(q15);
+            const __m128i hi = _mm256_extracti128_si256(q15, 1);
+            const __m128i qa = _mm_unpacklo_epi64(lo, hi);   // ch0's inputs 0 1 2 3 8 9 10 11
+            const __m128i qb = _mm_unpackhi_epi64(lo, hi);   // ch1's inputs 4 5 6 7 12 13 14 15
+            qe[k][t] = _mm256_broadcastsi128_si256(_mm_blend_epi16(qa, _mm_slli_epi32(qb, 16), 0xAA));
+            qo[k][t] = _mm256_broadcastsi128_si256(_mm_blend_epi16(_mm_srli_epi32(qa, 16), qb, 0xAA));
+        }
+    }
+}
+
 template<int NT>
 STQ_FORCEINLINE void prep_block_q(const Exl3Act* const* a, int b, __m256i (&qa)[8][NT], __m256i (&qb)[8][NT]) {
     for (int k = 0; k < 8; ++k) {
@@ -491,7 +595,8 @@ STQ_FORCEINLINE void prep_block_q_split(const Exl3Act* const* a, int b, __m256i 
     }
 }
 
-template<int NT, int SH, bool WRAP0>
+// L16: sixteen codewords a register (accum_band_block16), else eight.
+template<int NT, int SH, bool WRAP0, bool L16>
 void stq_rows_nt_wrap(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1,
                       const OddTables& tb) {
     const StqPair& p = stq_pair_row(n);
@@ -512,7 +617,13 @@ void stq_rows_nt_wrap(int n, const uint8_t* w, int n_in, const Exl3Act* const* a
         }
         for (int b = 0; b < it / 8; ++b) {
             const size_t blk_off = (size_t) (8 * b) * tile_stride;
-            if constexpr (NT <= 2) {
+            if constexpr (L16) {
+                __m256i qe[8][NT], qo[8][NT];
+                prep_block_q16<NT>(a, b, qe, qo);
+                for (int j = 0; j < n_bands; ++j)
+                    accum_band_block16<NT, SH, WRAP0>(tb, p, band_base[j] + blk_off, tile, tile_stride,
+                                                      qe, qo, a, b, facc[j]);
+            } else if constexpr (NT <= 2) {
                 __m256i qa0[8][NT], qa1[8][NT], qb0[8][NT], qb1[8][NT];
                 prep_block_q_split<NT>(a, b, qa0, qa1, qb0, qb1);
                 for (int j = 0; j < n_bands; ++j)
@@ -540,8 +651,17 @@ void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, flo
                  int window) {
     const OddTables& tb = odd_tables(n, window);
     const bool wrap0 = (tb.c[0].boff < 0 || (SH == 1 && tb.c[1].boff < 0));
-    if (wrap0) stq_rows_nt_wrap<NT, SH, true>(n, w, n_in, a, out, r0, r1, tb);
-    else stq_rows_nt_wrap<NT, SH, false>(n, w, n_in, a, out, r0, r1, tb);
+    // Eight codewords a register for W18, whose 18 bits do not fit a 16-bit lane, and for one token, where group_split
+    // needs no sum of the decoded halves.
+    if constexpr (NT >= 2) {
+        if (window == kStqPairWindow) {
+            if (wrap0) stq_rows_nt_wrap<NT, SH, true, true>(n, w, n_in, a, out, r0, r1, tb);
+            else stq_rows_nt_wrap<NT, SH, false, true>(n, w, n_in, a, out, r0, r1, tb);
+            return;
+        }
+    }
+    if (wrap0) stq_rows_nt_wrap<NT, SH, true, false>(n, w, n_in, a, out, r0, r1, tb);
+    else stq_rows_nt_wrap<NT, SH, false, false>(n, w, n_in, a, out, r0, r1, tb);
 }
 
 template<int SH>
