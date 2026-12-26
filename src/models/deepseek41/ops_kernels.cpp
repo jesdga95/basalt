@@ -613,7 +613,7 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
                                           prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::kMaxChunk, context())));
     // the projector's room rides on vision being on as well as the pack carrying one: with vision off the
     // encoder holds no memory of its own at rest -- its image buffers open with the flag alone -- so the homes take
-    // the 1536 MiB back and a text-only start plans what it always planned minus the room.
+    // the room back and a text-only start plans what it always planned minus the room.
     const uint64_t vision_term = vision_room(card, pack_.vision.bytes, tiers_.vision);
     r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + vision_term;
     r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;

@@ -13,8 +13,8 @@ constexpr uint64_t kVisionRoom = 3ull << 29;
 
 /// The projector's room in a card's homes reserve: card 0 only -- the image encoder opens with the first card's tier
 /// alone -- and only when the pack carries a projector and vision is on. Every other combination gives the room back
-/// to the homes: with vision off nothing allocates against it at rest, so a text-only start plans its homes 1536 MiB
-/// larger.
+/// to the homes: with vision off nothing allocates against it at rest, so a text-only start plans its homes larger
+/// by that room.
 inline uint64_t vision_room(int card, uint64_t pack_vision_bytes, bool vision_on) {
     return (card == 0 && pack_vision_bytes != 0 && vision_on) ? kVisionRoom : 0;
 }

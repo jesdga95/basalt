@@ -18,9 +18,9 @@ static int g_fail = 0;
 
 int main() {
     constexpr uint64_t MiB = 1ull << 20;
-    // the room itself: the 1536 MiB the gate reclaims with vision off
+    // the room itself: the value the gate reclaims with vision off
     CHECK(kVisionRoom == 1536 * MiB);
-    // a real pack's projector section (prod's mmproj is 972208288 bytes); any nonzero count carries one
+    // a real pack's projector section; any nonzero count carries one
     const uint64_t projector = 972208288;
     // vision on, pack carries a projector: card 0's homes keep the room -- the plan is what it always was
     CHECK(vision_room(0, projector, true) == kVisionRoom);
