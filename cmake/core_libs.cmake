@@ -2,10 +2,10 @@
 # Included from the top-level CMakeLists.txt at its place in the order.
 
 # ---- plan ----------------------------------------------------------
-# Also header-only: the planner holds no state, so its decision is arithmetic you can check by hand.
+# Also header-only: the planner holds no state, so its decision is arithmetic you can check by hand. `platform` prints its refusals.
 add_library(plan INTERFACE)
 target_include_directories(plan INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(plan INTERFACE warnings)
+target_link_libraries(plan INTERFACE platform warnings)
 
 if(BASALT_MODEL_QWEN4EXP)
 add_executable(basalt-plan src/models/qwen4exp/plan/plan_main.cpp)
