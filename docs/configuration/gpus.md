@@ -311,8 +311,11 @@ expert's rows on each, summed across the cards after each half layer. Every expe
   the other's memory; without it (most consumer boards) they go through pinned host memory. The start line says which
   (`link over P2P` or `link over host memory`). `--diag-tensor-link host|p2p` picks one. In every mode the start copies test
   data over each pair's direct link first; a pair that returns wrong data is named in a warning and uses host memory.
-- **Room:** the first card must hold its half of every expert. When it cannot, the start is refused with the count it fits and
-  the settings to lower (`vram-reserve-mib`, `max-context`, `max-running`).
+- **Room:** both cards must hold their half of every expert. With several slots the start estimates both cards before
+  it reads the weights, takes the largest count estimated to fit and says which card was short. Reserving the memory can
+  lower that count again. One slot is tried as it is: when its experts do not fit, the start is refused. Lower
+  `vram-reserve-mib` or `max-context` then. The prompt buffers are sized after the load from the memory left, so a start whose halves all fit can still
+  stop there; a shorter `max-context` leaves them more room.
 - **Drafting:** DFlash 2 and `--drafter mtp` draft on the first card, whole, from the first card's rows; greedy output is the
   same with drafting on or off. `--drafter dmtp` is refused.
 - **Prompts:** each card reads every prompt token through its half of the weights. After each half layer each card packs
