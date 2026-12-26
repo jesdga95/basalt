@@ -36,6 +36,14 @@ class StreamingInput:
     multi_modal_data: dict | None = None
 
 
+def validate_multi_modal_data(mm) -> None:
+    """Validate the one-image data-URI shape shared by HTTP and direct stream callers."""
+    if not isinstance(mm, dict) or set(mm) != {"image"} or not isinstance(mm["image"], str):
+        raise ValueError('multi_modal_data: {"image": "data:..."} - one image, a data URI')
+    if not mm["image"].startswith("data:"):
+        raise ValueError("multi_modal_data: this route reads data: URIs only")
+
+
 class StreamError(Exception):
     """A streaming input's base error."""
 
