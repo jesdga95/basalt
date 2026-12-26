@@ -151,6 +151,21 @@ class ChannelRules(unittest.TestCase):
                     self.assertEqual([(ch, e["token"]) for ch, e, _ in out],
                                      [("reasoning", "plan"), ("reasoning", gap), ("content", "answer")])
 
+    def test_held_literal_before_a_complete_reasoning_close(self):
+        from serve.models.mistral5 import Mistral5Parser
+
+        for literal in ("<", "</", "</s"):
+            with self.subTest(literal=literal):
+                parser = Mistral5Parser()
+                parser.feed("[THINK]a")
+                channels = logprobs.Channels(True)
+                events = parser.feed(literal)
+                self.assertEqual(channels.token(lp(literal), "reasoning", parser.state, events), [])
+                events = parser.feed("[/THINK]")
+                self.assertEqual([(ev.kind, ev.text) for ev in events], [("reasoning", literal)])
+                out = channels.token(lp("[/THINK]"), "reasoning", parser.state, events)
+                self.assertEqual([(ch, e["token"]) for ch, e, _ in out], [("reasoning", literal)])
+
     def test_calls_and_their_markup(self):
         a, b = ToolCall("read", {}), ToolCall("bash", {})
         c, out = logprobs.Channels(thinking=False), []
