@@ -1,5 +1,6 @@
 // src/program/serve/session_request_read.cpp - a session server request's prompt: its room at admission, its images, and
 // the read of its windows.
+#include "err_line.hpp"
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
 
@@ -22,7 +23,7 @@ Flow SessionRequest::admit_room() {
         return Flow::proceed;
     }
     if (r.status != basalt::model::Status::Refused) {
-        std::printf("ERR %s\n", r.message.c_str());
+        emit_err("%s", r.message.c_str());
         return Flow::error;
     }
     // nothing runs that could give room back, the idle conversations and the reads that gave way are out: the pool can
@@ -555,7 +556,7 @@ Flow SessionRequest::read_to(int64_t to) {
         if (pos > 0 && pos > root_at && !runtime_.halted() &&
             runtime_.capture_admit(runtime_.check_bytes + 2 * pos * sizeof(int32_t), runtime_.untiered_park_floor()) &&
             !rt_.checkpoint_at(pos, ConvCheckpoint::kPeriodic, ids)) {
-            std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+            emit_err("saving a conversation checkpoint failed: %s", runtime_.err.c_str());
             return Flow::error;
         }
     }
@@ -563,7 +564,7 @@ Flow SessionRequest::read_to(int64_t to) {
         !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot
                                   : (ck_to == turn_at || ck_to == document_at || ck_to == media_at || ck_to == media_prefix_at)
                                         ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic, ids)) {
-        std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+        emit_err("saving a conversation checkpoint failed: %s", runtime_.err.c_str());
         return Flow::error;
     }
     if (ck_to >= 0 && ck_to == turn_at && ck_to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, ck_to);
