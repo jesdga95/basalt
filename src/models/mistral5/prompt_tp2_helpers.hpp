@@ -71,6 +71,7 @@ struct TpRankPf {
     const void** dn_ptrs = nullptr;
     int32_t *ids_skip = nullptr, *ids_mine = nullptr;
     uint8_t* pf_mask = nullptr;
+    int32_t* picks = nullptr;       // [n_moe][n_expert]: the prompt's pairs this rank computed, by expert
     uint8_t* staging = nullptr;
     int stage_n = 0;
     std::vector<std::vector<TpStaged>> ram;
@@ -93,6 +94,8 @@ inline int sp_slice_cap(int rows) {
 inline size_t sp_plane_bytes(int64_t R, int64_t E) {
     return mx::act_bytes(R, E) + (size_t) bk::TpSync::kMaxSlices * 512;
 }
+
+inline size_t picks_bytes(const Geometry& g) { return (size_t) g.n_moe * (size_t) g.n_expert * sizeof(int32_t); }
 
 // Aliased TP=2 prefill scratch layout: buffers dead during gdp_scan_prompt_tp2 (xr, xa, upd, routed, latn, xq, xb)
 // sit contiguously in dead_pool so the side-stream expert_products aliases (gdp_xq_h, gdp_ex_rows) over them with
@@ -186,6 +189,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     p.ids_skip = (int32_t*) a((size_t) P * 4);
     p.ids_mine = (int32_t*) a((size_t) P * 4);
     p.pf_mask = (uint8_t*) a((size_t) g.n_moe * g.n_expert);
+    p.picks = (int32_t*) a(picks_bytes(g));
     // 1-slice BF16 buffer (<= 2048 rows in SP mode, <= 4096 in replicated) for fused stream_step -> preab_slice.
     const int64_t xb_sl_cap = sp ? sl_cap : std::min<int64_t>(R, 4096);
     p.xb_slice = (uint16_t*) a((size_t) xb_sl_cap * E * 2);
@@ -667,6 +671,8 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
     expert_products(g, tmp.eb, reinterpret_cast<const unsigned long long*>(tmp.up_ptrs),
                     reinterpret_cast<const unsigned long long*>(tmp.dn_ptrs), tmp.xq_lat, W, w.ids, W,
                     (int64_t) W * g.n_used, w.lat, st, colmajor_dn, false, w.rw);
+    clear_expert_counts(tmp.picks, g.n_expert, st);
+    add_expert_counts(tmp.eb.bounds, g.n_expert, tmp.picks, st);
     latent_peer_sum(w.ex_rows, w.rw, w.ids, 1, g.n_used, g.n_latent, w.lat, st);
     rms_norm_bf16_halves_kshard(tmp.xb, tmp.xb + g.n_latent / 2, m.output_norm(r), 1, g.n_latent, r, g.rms_eps,
                                 reinterpret_cast<uint16_t*>(w.upd), st);
