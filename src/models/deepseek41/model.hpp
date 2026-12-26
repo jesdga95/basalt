@@ -7,7 +7,10 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/router.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -26,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::core {
@@ -64,8 +68,8 @@ constexpr int kMaxSecondCards = 4;
 /// The drafter's weights ride with the card that runs it (context_policy.hpp's choose_drafter_card): its scratch takes
 /// this much beside them whatever the session count.
 constexpr uint64_t kDrafterScratch = 1ull << 30;
-/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32).
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
+/// The device bytes `name` takes as it loads (BF16 routers stay BF16; verified exact-BF16 F32 routers pack to BF16).
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exact_bf16_router = false);
 /// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark
 /// section's tensors at their payload sizes, each expert matrix scaled to the kept experts when a ranking profile trims
 /// it and padded as dspark_load.cpp allocates it.
@@ -104,6 +108,10 @@ public:
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
+    /// True when router tensor `name` is stored natively as BF16 on the device (either BF16 in pack or verified exact F32).
+    bool router_stored_bf16(const std::string& name, const TensorRef& t) const {
+        return is_router_weight(name) && (t.type == 30 || router_bf16_.count(name) != 0);
+    }
     /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
@@ -238,6 +246,7 @@ private:
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
     adapter::Bank bank_;
+    std::unordered_set<std::string> router_bf16_;   ///< F32 router tensors verified exact BF16 at open/plan time
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
     void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
     std::string diag_dump_, path_;
@@ -276,5 +285,27 @@ private:
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
 };
+
+/// Routes `T` normalized rows of layer `il`, dispatching BF16 (type 30) or F32 (type 0) gate weights identically.
+inline void route_tokens(const DsModel& m, int il, const float* x, const float* bias, int T,
+                         const kernels::RouterArgs& ra, float* logits, int32_t* ids, float* rw, void* st,
+                         bool prompt_rows_dot = false) {
+    const DevTensor* gate = m.tensor(il, "ffn_gate_inp.weight");
+    if (!gate || !gate->ptr) {
+        basalt::log::error("basalt deepseek41", "missing blk.%d.ffn_gate_inp.weight", il);
+        std::exit(1);
+    }
+    if (prompt_rows_dot) {
+        if (gate->type == 30)
+            kernels::f32_rows_dot(x, (const uint16_t*) gate->ptr, logits, T, ra.n_expert, ra.n_embd, st);
+        else
+            kernels::f32_rows_dot(x, (const float*) gate->ptr, logits, T, ra.n_expert, ra.n_embd, st);
+        kernels::router_select(logits, bias, T, ra, ids, rw, st);
+    } else if (gate->type == 30) {
+        kernels::router_bf16(x, (const uint16_t*) gate->ptr, bias, T, ra, logits, ids, rw, st);
+    } else {
+        kernels::router(x, (const float*) gate->ptr, bias, T, ra, logits, ids, rw, st);
+    }
+}
 
 }  // namespace basalt::models::deepseek41

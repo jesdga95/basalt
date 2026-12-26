@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -962,6 +963,29 @@ int main() {
             cudaFree(dy_1023);
             cudaFree(dy_1024);
             cudaFree(dy_long);
+        }
+        {   // BF16-weight f32_rows_dot: exact 0-ULP bitwise match to F32 f32_rows_dot across fallback (K=48) and all cpasync tiles
+            bool bf16_ok = true;
+            for (const auto& [TR, NR, KR] : std::vector<std::tuple<int, int, int>>{{65, 67, 48}, {1023, 130, 64}, {1024, 130, 64}, {3072, 130, 64}, {3073, 385, 5120}}) {
+                auto x = randn((size_t) TR * KR);
+                std::vector<uint16_t> wb((size_t) NR * KR);
+                std::vector<float> wf((size_t) NR * KR);
+                const float wscale = KR == 5120 ? 0.005f : 0.2f;
+                for (size_t i = 0; i < wb.size(); ++i) { wb[i] = bf(wscale * nd(rng)); wf[i] = fb(wb[i]); }
+                float *dx = up(x), *dwf = up(wf), *dyf = nullptr, *dyb = nullptr;
+                uint16_t* dwb = up(wb);
+                cudaMalloc(&dyf, (size_t) TR * NR * 4);
+                cudaMalloc(&dyb, (size_t) TR * NR * 4);
+                basalt::kernels::f32_rows_dot(dx, dwf, dyf, TR, NR, KR, S);
+                basalt::kernels::f32_rows_dot(dx, dwb, dyb, TR, NR, KR, S);
+                const auto yf = down(dyf, (size_t) TR * NR), yb = down(dyb, (size_t) TR * NR);
+                const bool same = std::memcmp(yf.data(), yb.data(), yf.size() * 4) == 0;
+                if (!same) std::printf("f32_rows_dot bf16     T=%d N=%d K=%d: FAIL\n", TR, NR, KR);
+                bf16_ok = bf16_ok && same;
+                cudaFree(dx); cudaFree(dwf); cudaFree(dwb); cudaFree(dyf); cudaFree(dyb);
+            }
+            std::printf("f32_rows_dot bf16     K=48 + T=1023/1024/3072 vs F32: %s\n", bf16_ok ? "bitwise" : "FAIL");
+            if (!bf16_ok) ++fails;
         }
     }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
