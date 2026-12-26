@@ -263,11 +263,14 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     float* att = w.att;
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
         uint32_t* k_panels = nullptr;
+        uint32_t* k_panels_hi = nullptr;
+        int64_t k_split = 0;
         float* q_panels = nullptr;
         const int64_t pos_end = std::min(kb, backed_);
         float* scores = w.scores;
         bool screen = false;
-        if (!use_q8 && prompt_ && row0 == 0 && segs_.empty() && &w == &prompt_->work()) {
+        const bool panel_ctx = !use_q8 && prompt_ && row0 == 0 && segs_.empty() && &w == &prompt_->work();
+        if (panel_ctx) {
             // Only QKV remains live in the projection after idx_prepare. Lay out attention just past
             // QKV, followed by a whole score panel for retries, then the packed keys and queries.
             const int64_t width = g_.gdp.conv_cols() + g_.gdp.out_cols();
@@ -301,8 +304,80 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const int pass = screen ? 32 : !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
         // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
         // launch of one pass's rows (few of them deep into a long prompt) leaves most of the card idle.
+        const bool kc_eligible = !screen && panel_ctx && prompt_->began() && nr_panel >= 32 && pos_end > g_.top_k &&
+                                 pos_end <= INT32_MAX && H == 4 && g_.idx_dim == kIdxDim && w.scores == w.upd;
+        const int kc_g = kc_eligible ? idx_kchunk_rows(w.pass, stream_) : 0;
+        const int64_t k_chunk = kc_g >= 32 ? (((w.score_cap / kc_g) / 1024) * 1024) : 0;
+        const int kc_n = k_chunk >= g_.top_k && (k_chunk % 128 == 0) ? (int) ((pos_end + k_chunk - 1) / k_chunk) : 0;
+        const int kc_grps = kc_n > kIdxTopkMergeFan ? (kc_n + kIdxTopkMergeFan - 1) / kIdxTopkMergeFan : 0;
+        const size_t kc_item = (size_t) g_.top_k * sizeof(uint64_t) + sizeof(int);
+        const size_t kc_list = (((size_t) kc_g * kc_n * kc_item) + 255) & ~(size_t) 255;
+        const size_t kc_gbytes = kc_grps ? ((((size_t) kc_g * kc_grps * kc_item) + 255) & ~(size_t) 255) : 0;
+        const size_t kc_score_b = (size_t) w.score_cap * sizeof(float);
+        const size_t kc_upd_b = (size_t) w.R * (size_t) g_.n_embd * sizeof(float);
+        const bool kc_fit = kc_eligible && kc_g >= 32 && pass < kc_g && kc_n >= 2 &&
+                            kc_upd_b >= kc_score_b + kc_list + kc_gbytes;
+        if (!k_panels && kc_fit) {
+            // Above ~699K keys, all k_panels plus q_panels exceed w.go (96 MiB). Keep q_panels and the first
+            // <= 5 k_chunks in w.go, and spill the upper k_panels slice into the dead tail of w.upd past scores +
+            // kc_scr so K-chunking stays active through 1M with zero extra VRAM.
+            const auto align256_b = [](size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; };
+            const size_t q_aligned = align256_b(idx_panel_query_bytes(nr_panel));
+            const size_t go_bytes =
+                (size_t) w.R * (size_t) std::max<int64_t>(g_.gdp.out_cols(), (int64_t) H * g_.idx_dim) * 4u;
+            const int64_t split = std::min<int64_t>(kc_n - 1, 5) * k_chunk;
+            const size_t lo_bytes = idx_panel_key_bytes((int) split);
+            const size_t hi_off = align256_b(kc_score_b + kc_list + kc_gbytes);
+            const size_t hi_bytes = idx_panel_key_bytes((int) (pos_end - split));
+            const uintptr_t go0 = reinterpret_cast<uintptr_t>(w.go), go1 = go0 + go_bytes;
+            const uintptr_t qf0 = reinterpret_cast<uintptr_t>(w.qf);
+            const uintptr_t qf1 = qf0 + (size_t) nrows * (size_t) H * (size_t) g_.idx_dim * 4u;
+            const bool disjoint = !(qf0 < go1 && qf1 > go0);
+            auto* q_p = reinterpret_cast<float*>(w.go);
+            auto* lo_p = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(w.go) + q_aligned);
+            auto* hi_p = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(w.upd) + hi_off);
+            if (disjoint && q_aligned + lo_bytes <= go_bytes && hi_off + hi_bytes <= kc_upd_b &&
+                (((uintptr_t) q_p | (uintptr_t) lo_p | (uintptr_t) hi_p | (uintptr_t) w.qf) & 15u) == 0u) {
+                idx_panels_split(sc, (int) split, (int) pos_end, w.qf, nr_panel, q_p, lo_p, hi_p, stream_);
+                q_panels = q_p;
+                k_panels = lo_p;
+                k_panels_hi = hi_p;
+                k_split = split;
+            }
+        }
+        const bool use_kchunk = k_panels && q_panels && kc_fit;
+        int start_row = row0;
+        if (use_kchunk) {
+            // Flip the loop over key chunks so one L2-resident 64 MiB score buffer serves kc_g aligned rows at a time,
+            // removing unaligned fallback launches, cutting k_panels re-reads, and halving merge waves.
+            const int kgroup = std::max(kc_g, (w.pass / kc_g) * kc_g);
+            void* const kc_scr = reinterpret_cast<uint8_t*>(w.scores) + kc_score_b;
+            for (int g0 = 0; g0 < nr_panel; g0 += kgroup) {
+                const int gn = std::min(kgroup, nr_panel - g0);
+                for (int r0 = g0; r0 < g0 + gn; r0 += kc_g) {
+                    const int n = std::min(kc_g, g0 + gn - r0);
+                    for (int kc = 0; kc < kc_n; ++kc) {
+                        const int k0 = (int) ((int64_t) kc * k_chunk);
+                        const int kcnt = (int) std::min<int64_t>(k_chunk, pos_end - k0);
+                        const bool use_hi = k_panels_hi && k0 >= k_split;
+                        idx_panel_scores_kchunk(q_panels + (size_t) r0 * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0,
+                                                n, g_.top_k, use_hi ? k_panels_hi : k_panels, k0, kcnt, w.scores,
+                                                k_chunk, stream_, use_hi ? (int) k_split : 0);
+                        idx_topk_kchunk(w.scores, k_chunk, pos + r0, n, g_.top_k, (int) k_chunk, kc, kc_n, kc_scr,
+                                        stream_);
+                    }
+                    idx_topk_kchunk_merge(pos + r0, n, g_.top_k, (int) k_chunk, kc_n,
+                                          w.sel + (size_t) (r0 - g0) * g_.top_k, kc_scr, stream_);
+                }
+                prompt_->stage_kv_wait(stream_);
+                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
+                                 att + (size_t) g0 * qd, stream_);
+            }
+            if (k_panels_hi) { k_panels = nullptr; q_panels = nullptr; }   // tail rows fall back safely to idx_scores
+            start_row = nr_panel;
+        }
         const int group = use_q8 ? pass : std::max(pass, w.pass / pass * pass);
-        for (int g0 = row0; g0 < row0 + nrows; g0 += group) {
+        for (int g0 = start_row; g0 < row0 + nrows; g0 += group) {
             const int gn = std::min(group, row0 + nrows - g0);
             for (int r0 = g0, n = 0; r0 < g0 + gn; r0 += n) {
                 n = std::min(pass, g0 + gn - r0);

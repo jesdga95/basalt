@@ -4,28 +4,75 @@ Tencent's Hy4.1-flash (`tencent/Hy4.1-flash`) runs on the `hy4flash` architectur
 and tools work as on [Hy4-flash](hy4-flash.md). This page covers what differs: the pack, the DFly2.1 drafter and the thinking levels.
 
 - [Precision](../precision/hy41-flash.md): quality against BF16, KV cache formats and long-context checks.
-- [Benchmarks and checks](hy41-flash-benchmarks.md): the standard benchmark, tuning runs and port checks.
+- [Speed](#speed): decode and prompt read on one and two cards.
 
 ## Choosing a pack
 
 Experts that do not fit in GPU memory run from system RAM, which is slower. If NVFP4 fits on your card, it avoids that. If experts
 run from RAM with either pack, the standard one keeps more quality.
 
-| Your machine | Pack | Conversion option | Loaded weights | Top-1 against BF16 |
+| Your machine | Pack | Conversion option / source | Loaded weights | Top-1 against BF16 |
 | --- | --- | --- | ---: | ---: |
+| One 96 GB card (more context headroom) or 96–128 GB RAM + smaller cards | [STQ-Trellis 4.000 bpw](#community-stq-packs) | [Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt) | about 78.2 GiB | 87.36% |
+| One 96 GB card (more context headroom) or 96 GB RAM + smaller cards | [STQ-Trellis 3.500 bpw](#community-stq-packs) | [Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt) | about 69.5 GiB | 86.32% |
+| One 96 GB card (maximum context headroom) or 64–96 GB RAM + smaller cards | [STQ-Trellis 3.000 bpw](#community-stq-packs) | [Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt) | about 60.9 GiB | 83.79% |
 | One 96 GB card | NVFP4 | `--nvfp4` | about 85.4 GiB | 85.97% |
 | Smaller cards with the experts mostly in RAM | Q6_K and Q5_K (standard) | none | 110.3 GiB | 89.32% |
 
 The standard pack does not fit a 96 GB card, so part of its experts would run from RAM there. With NVFP4, an RTX PRO 6000
 [held every expert](https://github.com/jesdga95/basalt/pull/4492#issuecomment-8042188543) at an 8K context, using a pack of a
-modified Hy4.1-flash. Longer contexts take GPU memory from the experts. NVFP4 is also the faster choice on smaller cards, at
+modified Hy4.1-flash. Longer contexts take GPU memory from the experts. The community STQ-Trellis packs leave additional VRAM
+headroom on 96 GB cards (and keep active RAM + VRAM lower on smaller-GPU hosts) while scoring higher top-1 agreement than NVFP4
+in [the WikiText-2 check](../precision/hy41-flash.md#stq-trellis-pair1-v8-packs). NVFP4 is also a faster choice than Q6_K/Q5_K on smaller cards, at
 [lower agreement with BF16](../precision/hy41-flash.md#against-the-bf16-reference). The NVFP4 size is its measured 86.4 GiB less
 what the [smaller drafter](#drafting) saves. Decoding speed at long context has not been measured for either pack.
+
+The NVFP4 pack is on [Hugging Face](https://huggingface.co/jesdga/Hy4.1-flash-Basalt). The standard pack is built [from BF16](#convert-from-bf16).
+
+```sh
+hf download jesdga/Hy4.1-flash-Basalt Hy4.1-flash-NVFP4.basalt --local-dir models
+```
+
+### Community STQ packs
+
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each of the 41 × 512 routed experts individually —
+Hessian-calibrated trellis coding over Hadamard-rotated tiles — directly from
+[Tencent's BF16 checkpoint](https://huggingface.co/tencent/Hy4.1-flash/tree/e08355106a4203e212bc512c809912a28d2509ff).
+The dense trunk (Q8_0 / BF16), the E4M3 Engram table (`59.01 GiB`, kept in the file and read by row by default via
+`--ple-io direct`), the SigLIP2 vision tower and the DFly2.1 drafter stay as published. Published on
+[Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt)
+([precision](../precision/hy41-flash.md#stq-trellis-pair1-v8-packs)):
+
+| Pack | Routed experts avg bpw | Routed experts | Disk | Loaded (`--ple-io direct`) | System RAM |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `Hy4.1-Flash-STQ-4.000bpw-exp.basalt` | 4.000 | 69.55 GiB | 139.57 GiB | ~78.2 GiB (`137.2 GiB` with `--ple-io ram`) | 96 to 128 GB (or 1× 96 GB VRAM) |
+| `Hy4.1-Flash-STQ-3.500bpw-exp.basalt` | 3.500 | 60.90 GiB | 130.92 GiB | ~69.5 GiB (`128.5 GiB` with `--ple-io ram`) | 96 GB (or 1× 96 GB VRAM) |
+| `Hy4.1-Flash-STQ-3.000bpw-exp.basalt` | 3.000 | 52.25 GiB | 122.27 GiB | ~60.9 GiB (`119.9 GiB` with `--ple-io ram`) | 64 to 96 GB (or 1× 96 GB VRAM) |
+
+SHA-256 checksums:
+- `Hy4.1-Flash-STQ-4.000bpw-exp.basalt`: `fc8a68baeb5908e95226367b7f31e92d17c5c2efb420d5bcde4eefb9ac0f8178`
+- `Hy4.1-Flash-STQ-3.500bpw-exp.basalt`: `e493fa3a3b9baebdf66f2e29f95cc6f5595b778b48ee90e6e1f8969e5b7b73f1`
+- `Hy4.1-Flash-STQ-3.000bpw-exp.basalt`: `3b4586ab65f61f8952434ae34e5720f5a1eae97e5207e3a3f81298081285bf10`
+
+```sh
+hf download florian862-art/Hy4.1-flash-STQ-Basalt \
+    Hy4.1-Flash-STQ-4.000bpw-exp.basalt Hy4.1-Flash-STQ-4.000bpw-exp.basalt.sha256 --local-dir models
+(cd models && sha256sum -c Hy4.1-Flash-STQ-4.000bpw-exp.basalt.sha256)
+```
+
+Runs on one GPU, two GPUs in `split` mode, or multi-GPU `peer` mode — on `peer`, compact per-expert slots hold each
+expert at its own size, and prompt chunks of 64 rows or more run through `StqPeerPrefill` beside the main card:
+
+```sh
+bin/basalt serve models/Hy4.1-Flash-STQ-4.000bpw-exp.basalt
+bin/basalt serve models/Hy4.1-Flash-STQ-4.000bpw-exp.basalt --gpu 0,1 --gpu-mode split
+bin/basalt serve models/Hy4.1-Flash-STQ-4.000bpw-exp.basalt --gpu 0,1 --gpu-mode peer
+```
 
 ## Convert from BF16
 
 **The default keeps routed experts at Q6_K in layers 17–33 and stores the other 24 expert layers as Q5_K.** On an RTX 5090
-with an 8 GB RTX 5060 Ti it decoded [about 13 to 17% faster](hy41-flash-benchmarks.md#q5_k-experts) than all Q6_K. The two ran in
+with an 8 GB RTX 5060 Ti it decoded about 13 to 17% faster than all Q6_K. The two ran in
 different sessions, and one pack's speed moved by up to 15% within the later one. Top-1 agreement stayed
 [within noise](../precision/hy41-flash.md#against-the-bf16-reference), with slightly higher KLD. Dense projections stay Q8_0,
 Engram tables use E4M3 and the DFly2.1 drafter stays BF16 in the file. The engine rounds it to
@@ -34,8 +81,7 @@ on disk and loads 110.3 GiB of weights. It loaded 111.3 GiB, with a BF16 drafter
 Allow additional room for the context and working buffers. The KV cache defaults to FP16.
 For a smaller sparse cache, experimental `--kv int8` kept 88.79% top-1 agreement on the short WikiText-2 check.
 `--kv fp8` and `--kv nvfp4` save more memory with [larger losses in agreement](../precision/hy41-flash.md#cache-precision).
-Image preprocessing and the encoder run, but the projector output has not been compared with BF16
-([check](hy41-flash-benchmarks.md#long-prompts-and-images)).
+Image preprocessing and the encoder run, but the projector output has not been compared with BF16.
 
 From the Basalt checkout, set `LLAMA` to a llama.cpp checkout with Hy4.1 support (tested with
 `3a4d30417`). Install the Python dependencies for both converters. Start with
@@ -124,8 +170,23 @@ previous token. A later early stop skips the remaining corrections. The shared t
 
 As with DFly2, the attention's gate and output and the MLP matrices are rounded to Q4_0 on load and the other projections
 to Q8_0. The KV expansion stays BF16. The drafter then takes 0.56 GiB of GPU memory instead of 1.59 GiB in BF16, which
-made decoding [about 7% faster](hy41-flash-benchmarks.md#drafter-precision) with no measurable loss in acceptance.
+made decoding about 7% faster with no measurable loss in acceptance.
 The target checks every draft, so the drafter's rounding affects speed only. Packs converted earlier need no rebuild.
+
+## Speed
+
+`basalt-bench -t conv,struct,prose --seed 1` with FP16 KV, DFly2.1 on and `--suffix-draft 0`, on an RTX 5090 alone or with an
+RTX 5060 Ti at 180 W as `--gpu-mode peer`. Tokens/s; a range is the lowest and highest of two runs:
+
+| Pack | Cards | Conversation | Structured | Prose | Prompt read, 16K |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Q6_K and Q5_K (standard) | RTX 5090 + RTX 5060 Ti 8 GB | 60.8 | 96.7 | 67.5 | not measured |
+| NVFP4 | RTX 5090 | 51 to 58 | 95 | 62 to 64 | 3,679 |
+| NVFP4 | RTX 5090 + RTX 5060 Ti 16 GB | 87 to 89 | 169 | 87 to 88 | 3,903 |
+
+The standard row is the mean of four runs with the RTX 5090 at 475 W. The NVFP4 rows come from another machine, with the
+RTX 5090 at 400 W and 121 GiB of RAM, on engine `c7d05afe2`, so the packs do not compare exactly. Every expert was in RAM or on a card
+in the NVFP4 runs. At 120K, NVFP4 read 4,691 tokens/s on one card and 4,199 with the peer.
 
 ## Chat
 

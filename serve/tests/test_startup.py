@@ -2,6 +2,7 @@
 tokenizers and the parallel engine probes."""
 from __future__ import annotations
 
+import contextlib
 import http.client
 import io
 import json
@@ -597,6 +598,30 @@ class EffortPosition(unittest.TestCase):
             svc.effort_tiers()
             self.assertGreater(len(calls), n_first)
             self.assertEqual(svc._effort_probe[0][-1], True)
+
+    def test_effort_position_defaults_to_start_and_command_line_wins(self):
+        parser = config.build_parser()
+        self.assertEqual(config.parse_settings(parser, [])[0].effort_position, "start")
+        with tempfile.TemporaryDirectory() as d:
+            cfg_path = Path(d) / "cfg.json"
+            cfg_path.write_text(json.dumps({
+                "version": config.CONFIG_VERSION, "engine": {"effort-position": "end"}, "models": [
+                    {"model": "a.basalt"}, {"model": "b.basalt", "effort-position": "start"},
+                    {"model": "c.basalt", "effort-position": "end"},
+                ]}), encoding="utf-8")
+            cli = ["--config", str(cfg_path)]
+            self.assertEqual([a.effort_position for a, *_ in config.model_settings(parser, cli)], ["end", "start", "end"])
+            self.assertEqual(
+                [a.effort_position for a, *_ in config.model_settings(parser, cli + ["--effort-position", "start"])],
+                ["start", "start", "start"])
+            bad_path = Path(d) / "bad.json"
+            bad_path.write_text(json.dumps({
+                "version": config.CONFIG_VERSION, "server": {"effort-position": "end"},
+                "models": [{"model": "a.basalt"}]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, '"engine" or in a model entry'):
+                config.load_config_file(str(bad_path), parser)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            config.parse_settings(parser, ["--effort-position", "middle"])
 
 
 if __name__ == "__main__":

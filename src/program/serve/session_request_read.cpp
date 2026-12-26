@@ -48,29 +48,43 @@ int64_t SessionRequest::held_tokens() {
     const bool in_own = runtime_.slot0_solo() && own > 0;
     const bool copies = runtime_.slots_copy_checkpoints();
     int64_t most = 0;
-    const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, int copied_from) {
-        if ((int64_t) held.size() > most && starts_with(held, imgs) &&
-            (copied_from < 0 || runtime_.slot_copy_possible(copied_from, (int64_t) held.size())))
-            most = (int64_t) held.size();
+    HeldMeet spelled;   // the one respell_prompt() will take: the longest held, the first of equals in its order
+    // `respells`: respell_prompt() looks at it, so it may also spell the prompt's start in other pieces
+    const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, int copied_from, bool respells) {
+        const int64_t len = (int64_t) held.size();
+        if (len <= (respells ? spelled.held : most) || (copied_from >= 0 && !runtime_.slot_copy_possible(copied_from, len))) return;
+        if (!respells) {
+            if (starts_with(held, imgs)) most = len;
+            return;
+        }
+        int64_t shared;
+        const HeldMeet m = meets(held, imgs, shared);
+        if (m.held > spelled.held) spelled = m;
     };
     const auto chain = [&](const std::vector<ConvCheckpoint>& checks, int copied_from) {
-        for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from);
+        for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from, copied_from < 0);
     };
+    const auto offer_parked = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) { offer(held, imgs, -1, true); };
     if (runtime_.adapter_cached == adapter) {
-        if (!in_own && runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, -1);
+        if (!in_own && runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, -1, true);
         if (!in_own || copies) chain(runtime_.checks, in_own ? 0 : -1);
     }
     for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
         const BSlot& sl = runtime_.bs[(size_t) b];
         const bool mine = in_own ? b == own : runtime_.slot0_solo() && b == 0;
         if (sl.adapter != adapter || !(mine ? sl.cached && !sl.active : copies && (sl.cached || sl.active))) continue;
-        if (mine || (!in_own && !sl.active && runtime_.slots_share_cells())) offer(sl.ids, sl.imgs, mine ? -1 : b);
+        if (mine || (!in_own && !sl.active && runtime_.slots_share_cells())) offer(sl.ids, sl.imgs, mine ? -1 : b, true);
         chain(sl.checks, mine ? -1 : b);
     }
     most = std::max(most, runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens);
-    if (runtime_.disk.enabled())
+    runtime_.conversations->each_live(adapter, offer_parked);
+    if (runtime_.disk.enabled()) {
         most = std::max(most, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
-    return most;
+        runtime_.disk.each_live(adapter, offer_parked);
+    }
+    runtime_.conversations->each_checkpoint(adapter, offer_parked);
+    // The held ids replace the prompt's: what matched it by ids past them no longer does.
+    return spelled.respelled() ? spelled.resume : std::max(most, spelled.resume);
 }
 
 // The refusal of a request that names pictures a read from `from` on needs the rows of: their places, for the server to
@@ -109,6 +123,7 @@ Flow SessionRequest::prepare_image() {
     for (int64_t i = 0; bad.empty() && i < n;) {
         if (!is_pad(ids[(size_t) i])) { ++i; continue; }
         Block b;
+        bool retained = false;
         int32_t hdr[5] = {};
         if (manifest) {
             std::string handle;
@@ -129,7 +144,18 @@ Flow SessionRequest::prepare_image() {
                 head = {};
                 part = 0;
                 ++item;
-                if (got == 1 && hdr[0] == kMediaMagic) {
+                if (got == 1 && hdr[0] == kMediaHandle) {
+                    uint32_t length = 0;
+                    if (std::fread(&length, sizeof length, 1, ef) != 1 || length == 0 || length > 256) {
+                        bad = "bad media handle"; break;
+                    }
+                    std::string handle(length, '\0');
+                    if (std::fread(handle.data(), 1, length, ef) != length) { bad = "short media handle"; break; }
+                    if (!rt_.media_cache.get(handle, b)) { bad = "media rows needed " + std::to_string(item); break; }
+                    if (b.n_rows < 1) { bad = "bad media handle"; break; }
+                    retained = true;
+                    hdr[1] = b.n_rows;
+                } else if (got == 1 && hdr[0] == kMediaMagic) {
                     if (std::fread((char*) &head + sizeof head.magic, sizeof head - sizeof head.magic, 1, ef) != 1 ||
                         head.parts < 1 || head.rows < 0) {
                         bad = "bad embeddings file"; break;
@@ -138,9 +164,9 @@ Flow SessionRequest::prepare_image() {
                 }
             }
             b.item = item;
-            if (head.rows > 0) {
+            if (!retained && head.rows > 0) {
                 hdr[1] = head.rows;
-            } else {
+            } else if (!retained) {
                 const int had = hdr[0] != 0 ? 1 : 0;   // a bare record's magic is read already
                 if (std::fread(hdr + had, sizeof(int32_t), (size_t) (5 - had), ef) != (size_t) (5 - had) ||
                     hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
@@ -153,7 +179,7 @@ Flow SessionRequest::prepare_image() {
         b.at = i;
         if (head.parts > 0) b.hash = fnv1a(&part, sizeof part, head.id);
         if (!manifest) b.n_rows = hdr[1];
-        if (!manifest && head.rows == 0) {
+        if (!manifest && !retained && head.rows == 0) {
             if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
                 bad = "bad embeddings file"; break;
             }
@@ -572,38 +598,58 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     req.beside = true;
     std::atomic<bool> done{false};
     basalt::model::Result res;
-    std::thread worker([&] {   // (a session makes its own card current for a prompt read, on any thread)
+    auto& credit = basalt::model::beside_credit();
+    auto& need = basalt::model::beside_need();
+    auto& unpaced = basalt::model::beside_unpaced();
+    const auto share = [&, step = ses.beside_step_tokens()] { return basalt::model::step_tokens(rt_.last_round_rows, step); };
+    const bool ready0 = !failed && rt_.read_window_ready();
+    credit.store(basalt::model::beside_initial_credit(share(), ready0), std::memory_order_release);
+    need.store(0, std::memory_order_release);
+    unpaced.store(!ready0, std::memory_order_release);
+    basalt::model::batch_capture_held().store(true, std::memory_order_release);
+    struct BesideScope {
+        std::thread worker;
+        ~BesideScope() {
+            basalt::model::beside_unpaced().store(true, std::memory_order_release);
+            if (worker.joinable()) worker.join();
+            basalt::model::beside_unpaced().store(false, std::memory_order_release);
+            basalt::model::beside_need().store(0, std::memory_order_release);
+            basalt::model::beside_credit().store(0, std::memory_order_release);
+            basalt::model::batch_capture_held().store(false, std::memory_order_release);
+        }
+    } scope;
+    scope.worker = std::thread([&] {   // (a session makes its own card current for a prompt read, on any thread)
         res = ses.prefill_chunk(req);
         done.store(true, std::memory_order_release);
     });
-    basalt::model::batch_capture_held().store(true);
-    struct Release {
-        ~Release() { basalt::model::batch_capture_held().store(false); }
-    } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
-    auto& credit = basalt::model::beside_credit();
-    const auto share = [&, step = ses.beside_step_tokens()] { return basalt::model::step_tokens(rt_.last_round_rows, step); };
-    credit.store(share());
-    basalt::model::beside_waiting().store(false);
+    int64_t baseline_round_us = 0;
+    auto last_round = Clock::now();
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.read_window_ready()) {
-            // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
-            // overlap the round
-            if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
-                credit.load(std::memory_order_acquire) > share() / 4) {
+            unpaced.store(false, std::memory_order_release);
+            const int64_t s = share();
+            const int64_t waited_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - last_round).count();
+            if (!basalt::model::beside_should_run_round(credit.load(std::memory_order_acquire), s,
+                                                        need.load(std::memory_order_acquire), waited_us,
+                                                        basalt::model::beside_wait_budget_us(baseline_round_us))) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
+            const auto t0 = Clock::now();
             if (!rt_.next_batch_window()) failed = true;
-            credit.fetch_add(share());
+            const auto t1 = Clock::now();
+            const int64_t round_us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            baseline_round_us = basalt::model::beside_update_round_us(baseline_round_us, round_us);
+            last_round = t1;
+            basalt::model::beside_grant(share());
             basalt::core::progress_beat();
         } else {
-            credit.store(INT64_MAX / 2);   // nothing decodes: the chunk runs on unpaced
+            unpaced.store(true, std::memory_order_release);   // nothing decodes: the chunk runs on unpaced
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
     }
-    worker.join();
-    credit.store(0);
+    scope.worker.join();
     if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);
     return res;
 }
@@ -612,6 +658,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
 // prompt read so far (cells and running state at `at`, a chunk boundary of the canonical grid), marked partial, and the
 // same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
 bool SessionRequest::yield_admission() {
+    runtime_.answer_left();
     const int b = runtime_.admit_slot;
     if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
     {

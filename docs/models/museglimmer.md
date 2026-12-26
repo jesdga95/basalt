@@ -68,7 +68,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
   and merges them, so a row's result does not depend on the rows beside it.
-- **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece that ends within its chunk's
+- **Prompt:** chunks of up to 4,096 positions, ending on a 4,096-token grid (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
   part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
@@ -92,7 +92,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 ## Memory
 
 Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of
-4,096 positions (the window and a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with
+6,144 positions (the window and a chunk, 234 MiB with fp16 keys and values), and the 13 global layers grow with
 `--max-context`, up to 1,048,576:
 
 | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
@@ -112,14 +112,14 @@ quantized) and a tree window's kept path. A conversation on disk belongs to the 
 in another order, so it is not used there and the prompt is read again.
 
 For late corrections to a long tool result, `--late-edit-checkpoint` (off by default) saves the last complete
-2,048-token chunk boundary before the turn when it is still in the sliding rings. The boundary must cover at least
-8,192 new tokens and lie at most 2,048 tokens behind the completed read. The extra save copies the window state
+4,096-token chunk boundary before the turn when it is still in the sliding rings. The boundary must cover at least
+8,192 new tokens and lie at most 4,096 tokens behind the completed read. The extra save copies the window state
 and prefix IDs using spare checkpoint capacity. It adds no prompt stop. An edit can reuse it only when the
 whole saved prefix matches. The ordinary turn and root checkpoints have priority.
 
 This applies to single-slot text on one card with `--kv-resident host`, prompt caching enabled and no RAM or
 disk conversation tier. Automatic KV placement keeps the normal checkpoint schedule.
-A nonzero `--prompt-cache-every` takes precedence. At 2,048 that interval can stop the
+A nonzero `--prompt-cache-every` takes precedence. Intervals that fall between full chunks use a 2,048-token grid. At 2,048 that interval can stop the
 read up to four times and covers earlier edits, but skips boundaries within 1,024 tokens of the turn.
 For example, with a turn at position 66,558, the single late save can keep 65,536 and the interval ends at 63,488.
 
@@ -152,6 +152,7 @@ pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); 
 so greedy output is the target's token for token. With one slot and the NVFP4 pack, a greedy request at
 `--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. This works on a
 single card and on a two-card split when both cards have room for the wider windows at the same layer cut.
+An STQ pack on one card checks up to 32 rows of either.
 These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
 leaves the choice between a repeated passage and the neural drafts to the usual policy.
 When a whole series window matches and the series fills
