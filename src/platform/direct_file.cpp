@@ -123,6 +123,14 @@ struct DirectFile::Impl {
     bool stop = false;
     std::vector<std::thread> pool;
     std::vector<HANDLE> sync_handles;   // one non-overlapped handle per pool thread in `sync_reads` mode
+    bool nudged = false;
+
+    // With mu held, keep at most one notification outstanding. A waiter that takes only part of
+    // the batch must leave a notification for another thread already asleep on the port.
+    void notify_ready() {
+        if (!nudged && !immediate.empty())
+            nudged = PostQueuedCompletionStatus(port, 0, NUDGE_KEY, nullptr) != FALSE;
+    }
 
     Req* take() {
         if (free_reqs.empty()) {
@@ -158,7 +166,7 @@ struct DirectFile::Impl {
                 // at or past end of file: a zero-byte completion; anything else: a failed one
                 const bool eof = e == ERROR_HANDLE_EOF;
                 immediate.push_back(Completion{p.tag, 0, eof, eof ? 0u : (uint32_t) e});
-                PostQueuedCompletionStatus(port, 0, NUDGE_KEY, nullptr);   // tell a waiter the buffer has work
+                notify_ready();
                 return;
             }
         }
@@ -212,13 +220,9 @@ struct DirectFile::Impl {
                 c.os_error = (uint32_t) e;
             }
         }
-        bool nudge = false;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            nudge = immediate.empty();
-            immediate.push_back(c);
-        }
-        if (nudge) PostQueuedCompletionStatus(port, 0, NUDGE_KEY, nullptr);
+        std::lock_guard<std::mutex> lk(mu);
+        immediate.push_back(c);
+        notify_ready();
     }
 
     void worker(size_t idx) {
@@ -361,22 +365,22 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
         return false;
     }
     const int n = workers == 0 ? 16 : workers;
-    if (!impl_->no_buffering) {
-        impl_->sync_handles.reserve((size_t) n);
-        for (int i = 0; i < n; ++i) {
-            HANDLE h = CreateFileW(impl_->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-            if (h == INVALID_HANDLE_VALUE) break;
-            impl_->sync_handles.push_back(h);
-        }
-        if ((int) impl_->sync_handles.size() == n) {
-            impl_->sync_reads = true;
-        } else {
-            for (HANDLE h : impl_->sync_handles) CloseHandle(h);
-            impl_->sync_handles.clear();
-        }
-    }
     try {
+        if (!impl_->no_buffering) {
+            impl_->sync_handles.reserve((size_t) n);
+            for (int i = 0; i < n; ++i) {
+                HANDLE h = CreateFileW(impl_->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                if (h == INVALID_HANDLE_VALUE) break;
+                impl_->sync_handles.push_back(h);
+            }
+            if ((int) impl_->sync_handles.size() == n) {
+                impl_->sync_reads = true;
+            } else {
+                for (HANDLE h : impl_->sync_handles) CloseHandle(h);
+                impl_->sync_handles.clear();
+            }
+        }
         impl_->pool.reserve(n);
         for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this, i] { impl_->worker((size_t) i); });
     } catch (const std::exception& e) {
@@ -400,6 +404,7 @@ void DirectFile::close() {
     impl_->size.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->immediate.clear();
+    impl_->nudged = false;
     impl_->queue.clear();
     impl_->inflight = 0;   // the port is gone, so no packet is left to retrieve
 }
@@ -550,6 +555,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
                 out[n++] = impl_->immediate.front();
                 impl_->immediate.pop_front();
             }
+            impl_->notify_ready();
         }
         if (n > 0 || !is_open()) return n;   // hand out whatever is ready rather than waiting to fill `max`
         DWORD t = INFINITE;
@@ -568,6 +574,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
             if (entries[i].lpOverlapped == nullptr) {
                 // The nudge of an immediate completion is already represented by the buffered completion, so it
                 // is swallowed here; only a real wake is turned into a completion of its own.
+                if (entries[i].lpCompletionKey == NUDGE_KEY) impl_->nudged = false;
                 if (entries[i].lpCompletionKey == WAKE_KEY) {
                     Completion w{WAKE_TAG, 0, true};
                     if (n < max) out[n++] = w;
@@ -595,7 +602,10 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         }
         // A batch of nothing but nudges hands the caller nothing: keep waiting until the deadline instead of
         // reporting a completion-less wait that had time left.
-        if (n > 0) return n;
+        if (n > 0) {
+            impl_->notify_ready();
+            return n;
+        }
     }
 }
 
