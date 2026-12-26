@@ -165,6 +165,27 @@ bool Dflash2Drafter::map_selector_codebooks(const uint16_t* pred, const uint16_t
     return true;
 }
 
+bool Dflash2Drafter::release_selector_pins() {
+    if (!pred_host_ || !succ_host_) return false;
+    const size_t bytes = (size_t) sel_rows_ * c_.rank * sizeof(uint16_t);
+    bool ok = true;
+    auto* tables = static_cast<uint16_t*>(dev(2 * bytes, ok));
+    if (!tables) return false;
+    auto* next = tables + bytes / sizeof(uint16_t);
+    if (cudaMemcpy(tables, pred_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(next, succ_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    // Keep the listed rows. No graph has captured the unlisted rows' addresses yet.
+    pred_all_ = tables;
+    succ_all_ = next;
+    if (cudaFreeHost(pred_host_) != cudaSuccess) return false;
+    pred_host_ = nullptr;
+    if (cudaFreeHost(succ_host_) != cudaSuccess) return false;
+    succ_host_ = nullptr;
+    basalt::log::warn("basalt dflash2", "moved selector codebooks to the device to release %.1f MiB for verify staging",
+                      (double) (2 * bytes) / 1048576.0);
+    return true;
+}
+
 bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,
                                         std::string& err) {
     const size_t rank = (size_t) c_.rank, n = listed.size();

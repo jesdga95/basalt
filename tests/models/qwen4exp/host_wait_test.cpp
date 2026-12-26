@@ -7,6 +7,7 @@
 // Given up: the plan the GPU reads is all zeros (no groups), and the verifier refuses the window and every later one.
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/wait_abort.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -28,6 +29,18 @@ namespace k = basalt::kernels;
 
 namespace basalt::core {
 struct VerifierDiskTestAccess {   // the verifier's test friend
+    static bool release_selector() {
+        Dflash2Drafter d;
+        d.sel_rows_ = 2;
+        d.c_.rank = 2;
+        const uint16_t pred[] = {1, 2, 3, 4}, succ[] = {5, 6, 7, 8};
+        if (!d.map_selector_codebooks(pred, succ, sizeof(pred)) || !d.release_selector_pins()) return false;
+        uint16_t p[4], s[4];
+        return !d.pred_host_ && !d.succ_host_ && !d.release_selector_pins() &&
+               cudaMemcpy(p, d.pred_all_, sizeof(p), cudaMemcpyDeviceToHost) == cudaSuccess &&
+               cudaMemcpy(s, d.succ_all_, sizeof(s), cudaMemcpyDeviceToHost) == cudaSuccess &&
+               !std::memcmp(p, pred, sizeof(p)) && !std::memcmp(s, succ, sizeof(s));
+    }
     static void bind(Verifier& v, SessionState* ss, ModelGeometry* g, cudaStream_t s, uint32_t* flag) {
         v.device_ = 0;
         v.ss_ = ss;
@@ -213,6 +226,7 @@ int main(int argc, char** argv) {
         bench(r);
         return 0;
     }
+    check(Access::release_selector(), "verifier can reclaim selector pins once and both tables survive on device");
     for (const bool device_plan : {false, true}) {
         const std::string name = device_plan ? "device-planned" : "host-planned";
         ready_path(r, device_plan, name);
