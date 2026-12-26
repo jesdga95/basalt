@@ -47,7 +47,7 @@ constexpr uint64_t kBlobRate56W18 = 3115008;
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     const Geometry g = geo();
     const uint64_t section = 1ull << 30;
     std::vector<ExpertLayer> out;
@@ -205,6 +205,35 @@ int main() {
             plan_stq_peer_split(0.0, link, rows, rows, 4096, 1536, 24, false, 2000.0, 0.0, peer_light, ram_heavy);
         check(s_zero.pull_from_peer == 0 && s_zero.give_from_ram == 0 && !s_zero.peer_f16_ok,
               "split: a zero rate returns a safe empty split");
+    }
+    // Optional real packs exercise the same offsets and per-expert formats used by the RAM tier.
+    for (int i = 1; i < argc; ++i) {
+        Pack pack;
+        err.clear();
+        if (!open_pack(argv[i], pack, err)) {
+            check(false, err);
+            continue;
+        }
+        const Geometry& pg = pack.geo;
+        int count = 0, stq = 0;
+        for (const ExpertLayer& layer : pack.experts) {
+            if (!layer.present) continue;
+            for (int e = 0; e < pg.n_expert; ++e) {
+                basalt::kernels::cpu::NativeFmt fmt;
+                const uint64_t off = layer.blob_offset(e);
+                if (!basalt::kernels::cpu::native_fmt(layer.gu_type_of(e), layer.d_type_of(e), pg.n_latent,
+                                                       pg.n_ff_exp, fmt, err, 0.f) ||
+                    fmt.bytes != layer.blob_size(e) || off > pack.experts_range.bytes ||
+                    fmt.bytes > pack.experts_range.bytes - off) {
+                    std::printf("FAIL: %s expert %d at offset %llu: %s\n", argv[i], e, (unsigned long long) off, err.c_str());
+                    return 1;
+                }
+                ++count;
+                if (layer_is_exl3(layer)) ++stq;
+            }
+        }
+        std::printf("%s: %d experts, %d EXL3/STQ\n", argv[i], count, stq);
+        check(count == (pg.n_layers - pg.n_dense) * pg.n_expert, "all routed expert layouts match the CPU formats");
     }
     return failures ? 1 : 0;
 }
