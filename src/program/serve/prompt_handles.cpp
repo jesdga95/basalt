@@ -39,7 +39,8 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         // the client never sends back (its thinking), so the ids part but the bytes of the reply do not.  Counted only
         // inside what the slot's ids share, so a system prompt both conversations start with names neither.
         const auto& cks = solo0 ? checks : bs[b].checks;
-        for (const ConvCheckpoint& c : cks) {
+        for (auto it = cks.rbegin(); it != cks.rend(); ++it) {
+            const ConvCheckpoint& c = *it;
             const int64_t cl = (int64_t) c.ids.size();
             // a prompt that parts from the conversation inside a message is another version of it: where its start can be
             // copied into another slot, it names this one no more than a shared system prompt does, and both are kept
@@ -47,8 +48,16 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
             if (cl > match && cl <= shared && cl < n &&
                 basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), prompt.data()))
                 match = cl;
+            // the restore respells a reply sent back in other tokens against the slot's checkpoints too
+            // (Request::respell_prompt): the slot meets the prompt there, not only at the ids before that reply
+            else if (cl > match && cl > shared && shared > 0 && !media && c.imgs.empty() &&
+                     text_tokenizer_note.empty()) {
+                const HeldMeet m = meet_held(prompt.data(), n, c.ids.data(), cl, true, bytes);
+                if (m.respelled() && respell_cap(respell_grown(m, n), n, 1, slot_context((int) b), false) > 0)
+                    match = cl;
+            }
         }
-        out[b].match = match;
+        out[b].match = n > 0 ? std::min(match, n - 1) : 0;
         out[b].turn = !media && match > 0 && match < out[b].held &&
                       (basalt::core::conversation_keeps_latest_turn(cks, match) ||
                        basalt::core::conversation_keeps_anchor(cks, match));

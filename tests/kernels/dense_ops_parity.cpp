@@ -881,19 +881,20 @@ int main() {
             cudaFree(dw);
             cudaFree(dy);
         }
-        {
-            const int TMAX = 3072, NR = 130, KR = 64;
-            auto x = randn((size_t) TMAX * KR), w = randn((size_t) NR * KR, 0.2f);
-            float *dx = up(x), *dw = up(w), *dy_1023 = nullptr, *dy_1024 = nullptr, *dy_3072 = nullptr;
+        // Exercise the last partial row and output tiles at the router's full reduction width.
+        for (const int TMAX : {3072, 3073}) {
+            const int NR = TMAX == 3072 ? 130 : 385, KR = TMAX == 3072 ? 64 : 5120;
+            auto x = randn((size_t) TMAX * KR), w = randn((size_t) NR * KR, KR == 64 ? 0.2f : 0.005f);
+            float *dx = up(x), *dw = up(w), *dy_1023 = nullptr, *dy_1024 = nullptr, *dy_long = nullptr;
             cudaMalloc(&dy_1023, (size_t) 1023 * NR * 4);
             cudaMalloc(&dy_1024, (size_t) 1024 * NR * 4);
-            cudaMalloc(&dy_3072, (size_t) TMAX * NR * 4);
+            cudaMalloc(&dy_long, (size_t) TMAX * NR * 4);
             basalt::kernels::f32_rows_dot(dx, dw, dy_1023, 1023, NR, KR, S);
             basalt::kernels::f32_rows_dot(dx, dw, dy_1024, 1024, NR, KR, S);
-            basalt::kernels::f32_rows_dot(dx, dw, dy_3072, TMAX, NR, KR, S);
+            basalt::kernels::f32_rows_dot(dx, dw, dy_long, TMAX, NR, KR, S);
             auto y1023 = down(dy_1023, (size_t) 1023 * NR);
             auto y1024 = down(dy_1024, (size_t) 1024 * NR);
-            auto y3072 = down(dy_3072, (size_t) TMAX * NR);
+            auto y_long = down(dy_long, (size_t) TMAX * NR);
             auto cpu_check = [&](const char* label, const std::vector<float>& yv, const std::vector<int>& rows) {
                 std::vector<double> want;
                 std::vector<float> got;
@@ -908,16 +909,17 @@ int main() {
             };
             cpu_check("f32_rows_dot T=1023", y1023, {0, 15, 16, 1008, 1022});
             cpu_check("f32_rows_dot T=1024", y1024, {0, 31, 32, 992, 1022, 1023});
-            cpu_check("f32_rows_dot T=3072", y3072, {0, 47, 48, 1022, 1023, 1024, 3024, 3071});
-            const bool bit_1023 = std::memcmp(y1023.data(), y3072.data(), y1023.size() * 4) == 0;
-            const bool bit_1024 = std::memcmp(y1024.data(), y3072.data(), y1024.size() * 4) == 0;
-            std::printf("f32_rows_dot tiles    T=1023/1024/3072 %s\n", (bit_1023 && bit_1024) ? "bitwise" : "FAIL");
+            cpu_check(TMAX == 3072 ? "f32_rows_dot T=3072" : "f32_rows_dot T=3073", y_long,
+                      {0, 47, 48, 63, 64, 127, 128, 1022, 1023, 1024, 3024, TMAX - 2, TMAX - 1});
+            const bool bit_1023 = std::memcmp(y1023.data(), y_long.data(), y1023.size() * 4) == 0;
+            const bool bit_1024 = std::memcmp(y1024.data(), y_long.data(), y1024.size() * 4) == 0;
+            std::printf("f32_rows_dot tiles    T=1023/1024/%d %s\n", TMAX, (bit_1023 && bit_1024) ? "bitwise" : "FAIL");
             if (!(bit_1023 && bit_1024)) ++fails;
             cudaFree(dx);
             cudaFree(dw);
             cudaFree(dy_1023);
             cudaFree(dy_1024);
-            cudaFree(dy_3072);
+            cudaFree(dy_long);
         }
     }
     std::printf("%s\n", fails ? "FAIL" : "PASS");

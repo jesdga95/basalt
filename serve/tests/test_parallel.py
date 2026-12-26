@@ -84,6 +84,40 @@ class PickSlot(unittest.TestCase):
         e.claim_slot(0, "s1")
         self.assertEqual(e.pick_slot([6700, 0, 0], 6750, "s1"), 1)
 
+    def test_a_short_shared_head_takes_an_empty_slot(self):
+        e = self.engine(4)
+        e.slot_held = [9000, 0, 137000, 111000]     # three long chats share a 2400-token start; one lost its slot
+        e.slot_used = [5.0, 0.0, 1.0, 2.0]
+        self.assertEqual(e.pick_slot([0, 0, 2400, 2400], 135000), 1)
+        self.assertEqual(e.pick_slot([0, 0, 137000, 2400], 138000), 2)     # a continuation keeps its slot
+        self.assertEqual(e.pick_slot([0, 0, 2400, 0], 2500), 2)            # most of the prompt: its checkpoint
+        e.slot_cancelled = [False, False, True, False]
+        self.assertEqual(e.pick_slot([0, 0, 2400, 2400], 135000), 2)       # a cancelled slot is reused as before
+        e.slot_cancelled = [False] * 4
+        e.slot_busy[1] = True
+        self.assertEqual(e.pick_slot([0, 0, 2400, 2400], 135000), 2)       # nothing empty: the older of the two
+        e.slot_busy[1] = False
+        e.slot_owner = {0: "a", 1: "b", 2: "c", 3: "d"}
+        self.assertEqual(e.pick_slot([0, 0, 2400, 2400], 135000), 1)       # every slot owned, no session named
+
+    def test_an_empty_slot_waits_for_half_a_start_and_for_the_last_pass(self):
+        e = self.engine(2)
+        for held, size in ((10000, 11000), (11000, 10000)):
+            e.slot_held = [held, 0]
+            self.assertEqual(e.pick_slot([4999, 0], size), 1)              # under half of the shorter one
+            self.assertEqual(e.pick_slot([5000, 0], size), 0)
+        e.slot_held = [10000, 0]
+        for meet in (1023, 1024):
+            self.assertEqual(e.pick_slot([meet, 0], 11000, prefer=0), 0)   # the slot its last pass ended in
+        e.slot_owner = {0: "a", 1: "b"}
+        self.assertEqual(e.pick_slot([1024, 0], 11000, prefer=0), 1)       # not when another session owns it
+
+    def test_a_kept_turn_beats_an_empty_slot(self):
+        e = self.engine(2)
+        e.slot_held = [22000, 0]                    # the chat came back cut to under half of what its slot holds
+        self.assertEqual(e.pick_slot([10000, 0], 21000, turns={0}), 0)
+        self.assertEqual(e.pick_slot([10000, 0], 21000), 1)                # a shared start alone
+
     def test_a_cancelled_slot_reuses_its_checkpoint(self):
         e = self.engine(3)
         e.slot_held = [400, 0, 400]                 # below SHARED_HEAD_MIN: slot 0 ended cancelled, slot 2 ended normally
