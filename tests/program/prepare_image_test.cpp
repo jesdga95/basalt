@@ -7,12 +7,14 @@
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -51,8 +53,13 @@ struct FakeSession final : basalt::model::ModelSession {
     bool throw_image = false, throw_image_begin = false;
 
     int grid = 0;
+    int64_t media_cut = -1;
+    std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const override {
+        if (media_cut <= from || media_cut > before) return std::nullopt;
+        return media_cut;
+    }
     int64_t lag = 0, interval = 0;
-    std::vector<int64_t> saved;
+    std::vector<int64_t> saved, restored;
 
     bool document_checkpoints() const override { return lag == 0; }
     int prefill_window_rows() const override { return grid; }
@@ -62,6 +69,13 @@ struct FakeSession final : basalt::model::ModelSession {
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& state) override {
         if (save) saved.push_back(pos);
         state.head = {1};
+        return {};
+    }
+
+    basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override {
+        // running_state also handles size probes. Only this callback confirms a mount.
+        restored.push_back(pos);
+        if (pos == 8192) CHECK(head && head[0] == 1);
         return {};
     }
 
@@ -224,6 +238,97 @@ int main() {
         std::filesystem::path p;
         ~Cleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
     } cleanup{dir};
+
+    // The shared reader asks the model for a complete text cut before the first picture. An explicit interval,
+    // no spare checkpoint, a model that declines or multiple slots leave the original partition alone.
+    for (int mode = 0; mode < 5; ++mode) {
+        Harness h(false, -1, 4);
+        h.opts.max_context = 32768;
+        h.opts.batch = mode == 4 ? 2 : 1;
+        h.opts.prompt_cache_every = mode == 1 ? 16384 : 0;
+        h.rt->bs.resize(1);
+        h.rt->check_pool = mode == 2 ? 4 : 7;
+        h.rt->check_bytes = 1;
+        h.rt->conversations.emplace(0, 0);
+        h.sess->lag = 1;
+        h.sess->media_cut = mode == 3 ? -1 : 8192;
+        const auto file = dir / "text_cut.sve";
+        write_media(file, {{0xA1, 1, 3, 1.0f, false}});
+        std::vector<int64_t> ids(9251, 1);
+        ids.insert(ids.end(), {kImagePad, kImagePad, kImagePad, 4, 5});
+        CHECK(h.run_geni(file, ids) == Flow::next);
+        CHECK(h.sess->decode_calls == 1 && h.sess->embeds.size() == 1);
+        CHECK(std::count(h.sess->saved.begin(), h.sess->saved.end(), 8192) == (mode == 0 ? 1 : 0));
+        int cuts = 0;
+        for (const auto& c : h.rt->checks) {
+            if (c.ids.size() != 8192) continue;
+            ++cuts;
+            CHECK(c.imgs.empty() && c.source == basalt::core::ConversationCheckpoint::kPeriodic);
+        }
+        CHECK(cuts == (mode == 0 ? 1 : 0));
+    }
+
+    // The reply before a changed first image comes back with "ab" in one piece. Save an actual media-free cut,
+    // park the old image behind it, then restore the cut when the new image's rows arrive.
+    {
+        const auto file = dir / "changed_first.sve";
+        Harness original(false, -1, 4);
+        original.opts.max_context = 32768;
+        original.opts.batch = 1;
+        original.rt->bs.resize(1);
+        original.rt->check_pool = 7;
+        original.rt->check_bytes = 1;
+        original.rt->conversations.emplace(0, 0);
+        original.sess->lag = 1;
+        original.sess->media_cut = 8192;
+        std::vector<int64_t> ids(8189, 8);
+        ids[0] = 7;
+        ids.insert(ids.end(), {1, 2, 5, kImagePad, kImagePad, 8, 6});
+        write_media(file, {{0xA1, 1, 2, 1.0f, false}});
+        CHECK(original.run_geni(file, ids) == Flow::next);
+        CHECK(original.sess->decode_calls == 1 && original.rt->req_imgs.size() == 1);
+        basalt::core::SavedConversation s;
+        s.live.ids.assign(ids.begin(), ids.end());
+        s.live.imgs = original.rt->req_imgs;
+        s.live.state_a.resize(1, 0x55);
+        basalt::core::ConversationCheckpoint root;
+        root.source = basalt::core::ConversationCheckpoint::kRoot;
+        root.ids = {7};
+        root.state_a.resize(1, 0x77);
+        s.checkpoints.push_back(root);
+        for (const auto& c : original.rt->checks) {
+            if (c.ids.size() == 8192 && c.imgs.empty() && c.source == basalt::core::ConversationCheckpoint::kPeriodic)
+                s.checkpoints.push_back(c);
+        }
+        CHECK(s.checkpoints.size() == 2);
+
+        Harness h(false, -1, 4);
+        h.opts.max_context = 32768;
+        h.opts.batch = 1;
+        h.sess->lag = 1;
+        h.rt->check_pool = 7;
+        h.rt->check_bytes = 1;
+        std::string terr;
+        CHECK(h.rt->text_tokenizer.load(R"({"a":1,"b":2,"ab":3,"\n":5,"c":6,"<sys>":7,"hi":8})", "", "[1,1,1,1,1,1,1,1,1]", terr));
+        CHECK(h.rt->conversations->put(std::move(s)));
+        ids.erase(ids.begin() + 8189);
+        ids[8189] = 3;
+        write_media(file, {{0xC3, 1, 2, 0.0f, true}});
+        CHECK(h.run_geni(file, ids) == Flow::next);
+        CHECK(h.sess->prefill_calls == 0 && h.sess->decode_calls == 0 && h.sess->restored.empty());
+        CHECK(h.rt->req_imgs.size() == 1 && h.rt->req_imgs[0].start == 8191);
+        const auto fresh = h.rt->req_imgs;
+        CHECK(h.rt->conversations->best(std::vector<int32_t>(ids.begin(), ids.end()), fresh, 0).tokens == 1);
+        write_media(file, {{0xC3, 1, 2, 2.0f, false}});
+        CHECK(h.run_geni(file, ids) == Flow::next);
+        CHECK(h.sess->decode_calls == 1 && h.sess->embeds.size() == 1);
+        CHECK(std::count(h.sess->restored.begin(), h.sess->restored.end(), 8192) == 1);
+        CHECK(h.rt->req_imgs.size() == 1 && h.rt->req_imgs[0].start == 8192);
+        CHECK(fresh.size() == 1 && h.rt->req_imgs.size() == 1 && original.rt->req_imgs.size() == 1 &&
+              h.rt->req_imgs[0].hash == fresh[0].hash && fresh[0].hash != original.rt->req_imgs[0].hash);
+        CHECK(h.sess->embeds.size() == 1 && h.sess->embeds[0].pos == 8192 &&
+              h.sess->embeds[0].n_rows == 2 && h.sess->embeds[0].first == 2.0f);
+    }
 
     // A text document keeps the same cuts with either setting. Without a callback, a model cannot
     // hand off an intermediate state for transfer. The final question never receives the callback.
