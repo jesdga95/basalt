@@ -131,13 +131,13 @@ __global__ void __launch_bounds__(128) gemm_bf16_kernel(const uint16_t* __restri
 
 // The 32-column index projection uses two warps per 16 tokens.
 // Form the three bf16 operands in m16n8k16 lane order and keep them resident across columns.
-__global__ void __launch_bounds__(32) index_weights_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x,
-                                                          int T, int in, float* __restrict__ y) {
+__device__ __forceinline__ void index_weights_stage(const uint16_t* __restrict__ w, const float* __restrict__ x,
+                                                    int T, int in, float* __restrict__ y, int tile, int lane) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using basalt::kernels::mxmma::mma_bf16_k16;
-    const int lane = threadIdx.x, group = lane >> 2, pair = (lane & 3) * 2;
-    const int m0 = blockIdx.y * 16;
-    const int n0 = blockIdx.x * 16;
+    const int group = lane >> 2, pair = (lane & 3) * 2;
+    const int m0 = (tile >> 1) * 16;
+    const int n0 = (tile & 1) * 16;
     float acc[2][4] = {};
 #pragma unroll 2
     for (int k = 0; k < in; k += 16) {
@@ -183,6 +183,11 @@ __global__ void __launch_bounds__(32) index_weights_kernel(const uint16_t* __res
         }
     }
 #endif
+}
+
+__global__ void __launch_bounds__(32) index_weights_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x,
+                                                          int T, int in, float* __restrict__ y) {
+    index_weights_stage(w, x, T, in, y, blockIdx.x, threadIdx.x);
 }
 
 // A row of blockDim.x 16-byte words per block.
