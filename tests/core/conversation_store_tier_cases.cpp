@@ -530,7 +530,7 @@ void kept_apart_by_adapter(const std::string& dir, uint64_t id) {
             SavedConversation got;
             CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err) && got.adapter == r.adapter && same_kv(got.kv, r.kv));
             size_t seen = 0;
-            st.each_live_ids(r.adapter, [&](const std::vector<int32_t>&) { ++seen; });
+            st.each_live(r.adapter, [&](const std::vector<int32_t>&, const auto& imgs) { seen += imgs == r.live.imgs; });
             CHECK(seen == 1);
         }
         CHECK(st.best(prompt.data(), prompt.size(), {}, 5).tokens == 0);

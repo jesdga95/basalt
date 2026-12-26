@@ -17,6 +17,21 @@ bool has(const std::string& s, const char* part) { return s.find(part) != std::s
 
 int main() {
     using basalt::models::qwen4exp::serve::image_lend_refusal;
+    using basalt::models::qwen4exp::serve::pair_worth_staging;
+    using basalt::models::qwen4exp::serve::pair_decode_fits;
+    using basalt::vision::Size;
+    constexpr Size half{8192, 4096}, below{8191, 4096}, above{8193, 4096};
+    check(pair_decode_fits(half, half), "combined source at the pixel limit", "equal halves");
+    check(pair_decode_fits(below, half) && pair_decode_fits(half, below), "combined source below the limit", "both orders");
+    check(!pair_decode_fits(above, half) && !pair_decode_fits(half, above), "combined source over the limit", "both orders");
+    auto pair = [](int a, int b, int64_t attached = 0) { return pair_worth_staging(a, b, attached); };
+    check(pair(256, 2048) && pair(2048, 256), "fitted pair at the ratio limit", "both orders");
+    check(!pair(256, 2049) && !pair(2049, 256), "fitted pair over the ratio limit", "both orders");
+    check(!pair(0, 0) && !pair(1, 0) && !pair(-1, 240), "empty fitted image", "declined");
+    check(!pair(239, 239) && pair(240, 240), "staging threshold", "equal views");
+    check(!pair(128, 239) && !pair(512, 128) && pair(128, 512), "second serial upload", "order matters");
+    check(!pair(128, 512, 128) && pair(128, 512, 127), "small first view", "already fits or grows");
+    check(!pair(512, 512, 512) && pair(512, 512, 511), "reuse both views", "only if both fit");
     constexpr uint64_t gib = 1ull << 30;
     // more than the live slots hold: cache_slots_for answers live + 1, and the line gives the bytes, not that count
     const std::string over = image_lend_refusal(446, 445, (uint64_t) (3.53 * gib), 445, (int64_t) (2.5 * gib));

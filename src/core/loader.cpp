@@ -173,7 +173,7 @@ void LoadPlan::add(LoadItem it) {
         // only host items join: two device allocations that happen to touch are still two (one copy cannot span them)
         const bool same_dst = p.host != nullptr && it.host != nullptr && p.host + out == it.host;
         const bool same_src = p.from == nullptr && it.from == nullptr && p.file == it.file && p.off + p.bytes == it.off;
-        if (same_src && same_dst && p.conv == it.conv && p.part == it.part && p.ready == it.ready) {
+        if (same_src && same_dst && p.conv == it.conv && p.part == it.part && p.span == it.span && p.ready == it.ready) {
             p.bytes += it.bytes;
             p.count += it.count;
             return;
@@ -310,7 +310,7 @@ std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
             gpu.emplace(std::make_pair(it.file, it.off), i);
             continue;
         }
-        if (it.count != it.bytes) continue;
+        if (it.count != it.bytes || it.span) continue;   // a span may not be backed yet when the device read lands
         run.clear();
         uint64_t offset = 0;
         while (offset < it.bytes) {
@@ -837,6 +837,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 convert(it.conv, it.from + t.off, t.len, it.host + out_off);
             } else if (it.host != nullptr) {
                 uint8_t* dst = it.host + out_off;
+                if (it.span && (dst = it.span->at(dst)) == nullptr) { fail("cannot allocate the host memory of a read"); break; }
                 const FileHandle& f = *handles[(size_t) it.file];
                 if (it.conv == Conv::Copy && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
                     if (!read_direct(f, dst, pos, t.len, m.buffered_bytes)) { fail("short read at file offset " + std::to_string(pos)); break; }

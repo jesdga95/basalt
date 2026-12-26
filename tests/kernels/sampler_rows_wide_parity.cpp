@@ -3,6 +3,7 @@
 // row, bit for bit, over random logits, seeds and counters and several param sets; --bench also times N one-row calls
 // against the one batched call (one-row, batched, batched, one-row).
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/sampler_compact.hpp"
 
 #include <cuda_runtime.h>
 
@@ -44,7 +45,7 @@ int main(int argc, char** argv) {
     const std::vector<Set> sets = {{"top_k 0, top_p 0.95, t 1.0", 0, 0.95f, 0.0f, 1.0f},
                                    {"top_k 0, top_p 1, min_p 0.05, t 0.7", 0, 1.0f, 0.05f, 0.7f},
                                    {"top_k 200, top_p 0.9, t 1.0", 200, 0.9f, 0.0f, 1.0f}};
-    const int RMAX = *std::max_element(row_counts.begin(), row_counts.end());
+    const int RMAX = std::max(*std::max_element(row_counts.begin(), row_counts.end()), 128);
     cudaStream_t s;
     cudaStreamCreate(&s);
     if (!basalt::kernels::sampler_wide_reserve(V, s)) {
@@ -199,6 +200,100 @@ int main(int argc, char** argv) {
         std::printf("sampler_rows_wide_parity: row_offsets over %d rows: %ld of %ld picks identical to the one-row calls %s\n", R,
                     same, total, ok ? "ok" : "FAIL");
         failures += !ok;
+    }
+    if (V == 262144) {   // compact min_p, nucleus, and bounded top_k samplers with per-row seeds/counters up to 128 rows
+        const size_t scr_bytes = (size_t) 128 * 3072 * sizeof(float);
+        void* d_scr = nullptr;
+        const bool scr_ok = cudaMalloc(&d_scr, scr_bytes) == cudaSuccess;
+        if (!scr_ok) {
+            std::printf("sampler_rows_wide_parity: compact scratch cudaMalloc failed\n");
+            failures += 1;
+        } else {
+            SamplerParams rej;
+            rej.top_k = 200, rej.top_p = 0.9f, rej.temperature = 0.9f;
+            rej.row_seeds = d_seed, rej.row_counters = d_ctr;
+            if (basalt::kernels::try_sample_compact(d_l, 1, V, rej, d_out, d_scr, scr_bytes, s)) {
+                std::printf("sampler_rows_wide_parity: compact unexpectedly accepted top_k=200 FAIL\n");
+                failures += 1;
+            }
+            const std::vector<int> c_rows = {1, 8, 16, 21, 32, 64, 128};
+            const struct {
+                const char* name;
+                int top_k;
+                float top_p, min_p, temp;
+                bool force_ovf;
+            } c_sets[] = {{"min_p=0.005", 0, 1.0f, 0.005f, 0.8f, true},
+                          {"nucleus top_p=0.9 min_p=0.005", 0, 0.9f, 0.005f, 0.9f, false},
+                          {"top_k=64", 64, 0.9f, 0.0f, 0.9f, false}};
+            for (const auto& cs : c_sets) {
+                long same = 0, total = 0;
+                int ovf_seen = 0, bad_neg = 0;
+                for (int R : c_rows) {
+                    for (int tr = 0; tr < 4; ++tr) {
+                        for (float& v : h) v = nd(rng);
+                        for (int t = 0; t < R; ++t) {
+                            if (cs.force_ovf && tr == 3 && t == R / 2) {
+                                for (int v = 0; v < 1200; ++v) h[(size_t) t * V + v] = 20.0f;   // force overflow > 1024
+                            } else if (tr % 2 == 0) {
+                                const int a = (int) (rng() % V), b = (int) (rng() % V);
+                                h[(size_t) t * V + a] = h[(size_t) t * V + b] = 14.0f;
+                            } else if (cs.min_p > 0.f) {
+                                // Keep random min_p rows comfortably below the 1024-candidate compact cap.
+                                h[(size_t) t * V + (int) (rng() % V)] = 14.5f;
+                            }
+                            seeds[t] = rng();
+                            ctrs[t] = rng() % 1000000;
+                        }
+                        cudaMemcpy(d_l, h.data(), (size_t) R * V * 4, cudaMemcpyHostToDevice);
+                        cudaMemcpy(d_seed, seeds.data(), R * 8, cudaMemcpyHostToDevice);
+                        cudaMemcpy(d_ctr, ctrs.data(), R * 8, cudaMemcpyHostToDevice);
+                        cudaMemsetAsync(d_out, 0xfe, R * 4, s);
+                        SamplerParams p;
+                        p.top_k = cs.top_k, p.top_p = cs.top_p, p.min_p = cs.min_p, p.temperature = cs.temp;
+                        p.row_seeds = d_seed;
+                        p.row_counters = d_ctr;
+                        if (cs.top_k > 0 && cs.top_k <= 64) {
+                            // sample_tokens rejects row_seeds/row_counters on the narrow path (list <= 64).
+                            for (int t = 0; t < R; ++t) {
+                                SamplerParams one = p;
+                                one.seed = seeds[t];
+                                one.counter = ctrs[t];
+                                one.row_seeds = nullptr;
+                                one.row_counters = nullptr;
+                                basalt::kernels::sample_tokens(d_l + (size_t) t * V, 1, V, nullptr, 0, one, d_ref + t, s);
+                            }
+                        } else {
+                            basalt::kernels::sample_tokens(d_l, R, V, nullptr, 0, p, d_ref, s);
+                        }
+                        const bool took = basalt::kernels::try_sample_compact(d_l, R, V, p, d_out, d_scr, scr_bytes, s);
+                        cudaStreamSynchronize(s);
+                        std::vector<int> a(R), b(R);
+                        cudaMemcpy(a.data(), d_ref, R * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(b.data(), d_out, R * 4, cudaMemcpyDeviceToHost);
+                        for (int t = 0; t < R; ++t) {
+                            if (!took) continue;
+                            if (cs.force_ovf && tr == 3 && t == R / 2) {
+                                ovf_seen += (b[t] < 0);
+                                continue;
+                            }
+                            if (b[t] < 0) {
+                                ++bad_neg;
+                                continue;
+                            }
+                            same += (a[t] == b[t]);
+                            ++total;
+                        }
+                        failures += !took;
+                    }
+                }
+                const int want_ovf = cs.force_ovf ? (int) c_rows.size() : 0;
+                const bool ok = same == total && ovf_seen == want_ovf && bad_neg == 0 && cudaGetLastError() == cudaSuccess;
+                std::printf("sampler_rows_wide_parity: compact %s per-row seeds (1..128 rows): %ld of %ld ok, overflow %d/%d, bad_neg %d %s\n",
+                            cs.name, same, total, ovf_seen, want_ovf, bad_neg, ok ? "ok" : "FAIL");
+                failures += !ok;
+            }
+            cudaFree(d_scr);
+        }
     }
     std::printf("sampler_rows_wide_parity: %d failures\n", failures);
     return failures ? 1 : 0;

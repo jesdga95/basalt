@@ -18,23 +18,18 @@ namespace basalt::kernels {
 namespace {
 
 // These counters are local to a single device. The producers fence before atomicAdd.
-__device__ __forceinline__ unsigned int dm_counter(const unsigned int* word) {
+__device__ __forceinline__ unsigned int dm_ld(const unsigned int* word) {
     return cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(*const_cast<unsigned int*>(word))
         .load(cuda::memory_order_relaxed);
 }
 
 __device__ __forceinline__ void dm_wait_count(const unsigned int* word, unsigned int want) {
-    while (dm_counter(word) < want) __nanosleep(20);
+    while (dm_ld(word) < want) __nanosleep(20);
     cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
 }
 
 constexpr int kDmTileEnt = 12;            // entries of one group the down phase holds at a time (a group has at most one per token; more run as tiles)
 constexpr int kDmSpan = 64;               // down rows per work item
-
-__device__ __forceinline__ unsigned int dm_ld(const unsigned int* word) {
-    return cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(*const_cast<unsigned int*>(word))
-        .load(cuda::memory_order_relaxed);
-}
 
 constexpr int kDmTileEnt8 = 8;   // entries of one expert an item of the tensor-core experts takes (dm_tile_experts)
 
@@ -108,10 +103,10 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
                                            unsigned int want, uint32_t phase, int g, bool limit) {
     unsigned int v, spins = 0;
     unsigned long long t0 = 0;
-    while ((v = dm_counter(word)) < want) {
+    while ((v = dm_ld(word)) < want) {
         __nanosleep(20);
         if ((++spins & 255u) != 0u) continue;
-        if (dm_counter(w.abort) != 0u) return false;
+        if (dm_ld(w.abort) != 0u) return false;
         if (blockIdx.x == 0 && doorbell_load_relaxed(const_cast<const uint32_t*>(w.seq_m)) == 0xffffffffu) { dm_abort(w, sm, 3u, phase, g, v, want); return false; }
         if (!limit) continue;
         const unsigned long long t = dm_now();
@@ -247,7 +242,9 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
     X(22, 7) X(18, 7) X(21, 7) \
     X(40, 40) X(46, 46) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8) \
-    X(12, 14) X(13, 14) X(14, 14) X(12, 13) X(23, 13) X(23, 12) X(12, 12) X(14, 12) X(13, 12)   // IQ3_S / IQ4_XS gate/up, Q8_0 down; Q4_K / Q5_K / Q6_K gate/up, Q6_K down; Q4_K, IQ4_XS gate/up, Q5_K down; IQ4_XS / Q4_K / Q5_K / Q6_K gate/up, Q4_K down
+    X(12, 14) X(13, 14) X(14, 14) \
+    X(12, 13) X(23, 13) X(8, 13) X(13, 13) \
+    X(23, 12) X(12, 12) X(14, 12) X(13, 12)
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
 

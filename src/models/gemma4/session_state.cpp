@@ -190,10 +190,72 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
     if (pooled_.empty()) return {};
-    bool refused = false;
-    std::string err;
-    if (pooled_.back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(), m_.clear_stream(), refused, err)) return {};
-    return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
+    const int64_t want = std::min<int64_t>(positions, m_.context());
+    core::ExpertTier* tier = m_.tier();
+    bool lent = false;
+    bool lent_all = false;
+    for (int attempt = 0;; ++attempt) {
+        bool refused = false;
+        std::string err;
+        if (pooled_.back(want, m_.kv_pool(), m_.clear_stream(), refused, err, m_.pool_spare())) {
+            if (lent_all && tier) {
+                std::string r;
+                if (!tier->reclaim(r))
+                    basalt::log::warn("basalt gemma4", "the KV caches took expert slots at %lld positions: %s", (long long) want, r.c_str());
+            }
+            return {};
+        }
+        if (!pooled_.usable() || pooled_.growth(want) > m_.kv_pool().pool.free() || !tier || tier->frozen() ||
+            tier->main_card_homes() > 0 || attempt == 3 || lent_all) {
+            if (lent && tier) {
+                std::string r;
+                tier->reclaim(r);
+            }
+            return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
+        }
+        core::window_sync::host_sync(stream_);
+        tier->settle();
+        if (attempt == 0) {
+            tier->shrink();
+        } else if (attempt == 1 && tier->partial_lend()) {
+            const uint64_t need_b = pooled_.growth(want);
+            if (tier->lend(need_b)) lent = true;
+            else {
+                tier->lend_all();
+                lent = lent_all = true;
+            }
+        } else {
+            tier->lend_all();
+            lent = lent_all = true;
+        }
+    }
+}
+
+uint64_t Session::kv_room_wanted(int64_t) {
+    core::ExpertTier* t = m_.tier();
+    if (!t || t->main_card_homes() > 0) return 0;
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return 0;
+    return t->closed_wanted(free_b);
+}
+
+void Session::kv_room_take() {
+    core::ExpertTier* t = m_.tier();
+    if (!t || t->main_card_homes() > 0) return;
+    const uint64_t need = t->closed_wanted(0);
+    const uint64_t closed = need > t->free_floor() ? need - t->free_floor() : 0;
+    if (closed == 0) return;
+    size_t free_b = 0, total_b = 0;
+    const uint64_t need_full = t->free_floor() + closed;
+    const uint64_t need_one = t->free_floor() + (256ull << 20);
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && t->partial_lend() &&
+        free_b < std::min(need_full, need_one))
+        return;
+    cudaDeviceSynchronize();
+    t->settle();
+    std::string e;
+    if (!t->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt gemma4", "the expert tier stays small: %s", e.c_str());
+    t->grow();
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)

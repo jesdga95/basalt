@@ -499,7 +499,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
-        if (std::atomic_ref<uint32_t>(*h_flagA_).load(std::memory_order_acquire) != want) {        // the pool did not publish a plan: an empty one
+        if (std::atomic_ref<uint32_t>(*h_flagA_).load(std::memory_order_acquire) < want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;

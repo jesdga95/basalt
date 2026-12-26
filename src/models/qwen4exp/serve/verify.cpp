@@ -198,7 +198,10 @@ int Engine::init_verify() {
         }
         ver.set_tp_rank0(&tp.ver, &tp.dec_sync[0], tp.head_r0, tp.head_r1);
     }
-    if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
+    if (peer.valid()) {
+        const uint64_t growth = xcache.segmented() ? basalt::core::session_kv_grow_bytes(ss, ss.max_cells) : 0;
+        ver.set_peer(&peer, growth > 0 && growth > (uint64_t) room_above_reserve());
+    }
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);

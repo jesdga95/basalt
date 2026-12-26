@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import queue
 import time
+from dataclasses import dataclass, field
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
@@ -13,8 +14,50 @@ from serve.prompt import ADAPTER_KEY, PromptText, room_error
 SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond prompt and answer
 
 
+@dataclass
+class BatchStats:
+    """The request owns its DONE figures, even when another thread closes its stream."""
+    last: dict = field(default_factory=dict)
+    request_passes: list | None = None
+    read_ms: float = 0.0
+    read_tokens: int | None = None
+    net_read: tuple[float, int] | None = None
+
+
+@dataclass
+class BatchRuns:
+    """Request counters that survive a handover from solo to a slot or back."""
+    last0: dict | None
+    state: object
+    carry: list[int] = field(default_factory=lambda: [0, 0, 0])  # accepted drafts, offered drafts, windows
+    first: list[int] = field(default_factory=list)              # initial cached prefix, furthest prompt position
+    totals: dict = field(default_factory=lambda: {
+        "prompt_tokens": None, "generated": 0, "decode_ms": 0.0, "carried_last": None,
+    })
+
+    def has_result(self) -> bool:
+        return isinstance(self.state.last, dict) and self.state.last is not self.last0
+
+
+@dataclass(frozen=True)
+class SlotDrain:
+    """Only this child can finish the interrupted slot, including the whole last BT window."""
+    slot: int
+    owner: object
+    generation: int
+    prompt_size: int
+    received: int
+
+
 class EngineBatch:
     """ProcessEngine's batched generation."""
+
+    @property
+    def _batch_stats(self) -> BatchStats:
+        tl = self._tl
+        if not hasattr(tl, "stats"):
+            tl.stats = BatchStats()
+        return tl.stats
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
                          pin_session=False, stamps=None):
@@ -60,7 +103,6 @@ class EngineBatch:
         eff_prompt: int | None = None
         eff_cap_seen = False
         resume_synced = False
-        totals = {"prompt_tokens": None, "generated": 0, "decode_ms": 0.0, "carried_last": None, "echoed": False}
         extra: list[int] = []         # the tokens an earlier run of this request generated: the held prompt, then these
         meet, epoch = [], []          # per slot: the tokens of the prompt it covers, and the slot's epoch when it said so
         turns = set()                 # a match of the latest turn belongs to this prompt and epoch only
@@ -120,7 +162,7 @@ class EngineBatch:
             resume_synced = True
             if pp.get("prompt"):
                 eff_prompt = max(1, int(pp["prompt"]) - base_out)
-                totals["prompt_tokens"] = eff_prompt
+                runs.totals["prompt_tokens"] = eff_prompt
             if pp.get("cap"):
                 cap_limit = min(cap_limit, base_out + int(pp["cap"]))
                 eff_cap_seen = True
@@ -128,11 +170,12 @@ class EngineBatch:
             stamp_eff()
 
         def stamp_eff() -> None:
-            if isinstance(self.last, dict) and self.last is not last0:
+            if runs.has_result():
+                last = runs.state.last
                 if eff_cap_seen:
-                    self.last["effective_cap"] = cap_limit
+                    last["effective_cap"] = cap_limit
                 if eff_prompt is not None:
-                    self.last["effective_prompt"] = eff_prompt
+                    last["effective_prompt"] = eff_prompt
 
         holding, born = False, self.gen
         # A failed start can replace the queues without advancing gen. Pin the child when we claim
@@ -177,9 +220,13 @@ class EngineBatch:
         place = self.admission.arrive()   # this request's place in the line for KV room
         solo_again = 0
         whole, passed, passing = 0, 0, 0   # tokens this request had to read, of the reads that passed it, of the one passing now
-        carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
-        first = []                     # [initial cached prefix, furthest prompt position] across this request's runs
-        last0 = self.last              # `last` before this request's first DONE
+        # _start clears batch while loading. Keep the request's counters through a restart or a
+        # close on another thread, without looking them up again on the thread doing the cleanup.
+        last0 = self.last
+        state = self
+        if self.batch:
+            state = self._tl.stats = BatchStats(last0, getattr(self._tl, "request_passes", None))
+        runs = BatchRuns(last0, state)
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
         self.read_tokens = None        # ... and the prompt tokens read across every run
         self.net_read = None           # ... and the time and tokens of the runs that report a net read
@@ -264,7 +311,7 @@ class EngineBatch:
                     phase = "none"                          # DONE was read
                     if self._yielded is None:
                         sync_resume(run0)
-                    self._note_first_reused(first, last0, totals)
+                    self._note_first_reused(runs.first, runs.last0, runs.totals, base=runs.state.last)
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -282,14 +329,12 @@ class EngineBatch:
                                 self.slot_cv.notify_all()
                         reserved, reserved_gen = None, None
                     if slot is None:
-                        finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
+                        finish = runs.state.last.get("finish") if runs.has_result() else None
                         left = cap_limit - len(out)
                         soft = stop_soon is not None and stop_soon.is_set()
                         if cancel.is_set() or soft or left <= 0 or finish in ("stop", "length", "error") or (out and out[-1] in self.eos_ids()):
-                            self._carry_run(carry, first, last0, True, totals=totals)
-                            stamp_eff()
                             return
-                        self._carry_run(carry, first, last0, False, totals=totals)
+                        self._carry_run(runs.carry, runs.first, runs.last0, False, totals=runs.totals, state=runs.state)
                         extra = list(out)                   # continues in a batch slot
                 ticket = None
                 yielded_read = None
@@ -378,8 +423,8 @@ class EngineBatch:
                             pp = self.prompt_progress()
                             reached = max(yielded[1], pp.get("read", 0))
                             # PP/PL and DONE prompt_ms share a clock, rounded to different precisions.
-                            elapsed = max(self.read_ms, pp.get("ms", 0))
-                            yielded_read = (first[0] if first else pp.get("cache", 0), reached, elapsed)
+                            elapsed = max(runs.state.read_ms, pp.get("ms", 0))
+                            yielded_read = (runs.first[0] if runs.first else pp.get("cache", 0), reached, elapsed)
                             passed += max(passing, self.PASS_MIN)
                             self._release_control()
                             holding = False
@@ -398,8 +443,6 @@ class EngineBatch:
                         left = cap_limit - len(out)
                         if left < 1 or room < 1:
                             if out or left < 1:
-                                self._carry_run(carry, first, last0, True, totals=totals)
-                                stamp_eff()
                                 return
                             raise room_error(size(), slot_ctx)
                         left = min(left, room)                  # the slot's room
@@ -491,7 +534,7 @@ class EngineBatch:
                                         and not cancel.is_set())
                         if not yielded_here:
                             sync_resume(admit0)
-                        self._note_first_reused(first, last0, totals)
+                        self._note_first_reused(runs.first, runs.last0, runs.totals, base=runs.state.last)
                         phase = "slot" if cont else "none"
                         # Count this admission's T before another request takes the control channel.
                         received = len(out) - admit0 + len(pending)
@@ -513,8 +556,6 @@ class EngineBatch:
                 self._release_control()
                 holding = False
                 if not cont:
-                    self._carry_run(carry, first, last0, True, totals=totals)
-                    stamp_eff()
                     return
                 going_solo = False
                 slot_lp: list = []                       # BP lines waiting for their BT line
@@ -581,11 +622,11 @@ class EngineBatch:
                             self._send(f"BSTOP {slot}", target=target)         # alone now: continue solo
                             going_solo = True
                     elif line.startswith("BDONE "):
-                        phase = "none"
                         f = line.split()
                         with self.slot_cv:
                             if not owns(slot, slot_gen):
                                 raise EngineDied("the engine restarted during the request")
+                            phase = "none"
                             self._note_bdone(slot, f)
                             self._bdone_last(f)
                             self._check_bdone(slot, f, received, cancel.is_set(), stop_sent or going_solo)
@@ -596,10 +637,8 @@ class EngineBatch:
                         again = (going_solo and f[3] == "cancel" and not cancel.is_set() and len(out) < cap_limit
                                  and not (out and out[-1] in self.eos_ids())
                                  and not (stop_soon is not None and stop_soon.is_set()))
-                        self._carry_run(carry, first, last0, not again, totals=totals)
-                        if not again:
-                            stamp_eff()
                         if again:
+                            self._carry_run(runs.carry, runs.first, runs.last0, False, totals=runs.totals, state=runs.state)
                             # continue on the solo path
                             with self.slot_cv:
                                 if owns(slot, slot_gen):
@@ -614,11 +653,12 @@ class EngineBatch:
         except EngineDied:
             if phase == "slot":                   # the admission DONE predates every BT window
                 phase = "none"
-                if isinstance(self.last, dict) and self.last is not last0:
-                    self.last = self._slot_result(self.last, received, "error")
+                if runs.has_result():
+                    runs.state.last = self._slot_result(runs.state.last, received, "error")
             raise
         finally:
-            drain_slot = False
+            drain = None
+            delivered = len(out) - run0 if phase == "solo" else len(out) - admit0 if phase == "admit" else 0
             try:
                 # A closed stream can leave _control suspended. Clear before giving up control,
                 # never from a decoding slot while another request could be reading.
@@ -634,10 +674,10 @@ class EngineBatch:
                     admit_line = None
                     if phase == "solo":
                         self._send("STOP")
-                        self._drain_control("DONE", born=born)
+                        self._drain_control("DONE", born=born, state=runs.state)
                     elif phase == "admit":
                         self._send("STOP")
-                        admit_line = self._drain_control(("BADM", "BWAIT"), born=born)
+                        admit_line = self._drain_control(("BADM", "BWAIT"), born=born, state=runs.state)
                         if admit_line and admit_line.startswith("BADM ") and admit_line.split()[2:3] in (["1"], ["2"]):
                             sync_resume(admit0)
                             # The control drain can consume the admission token before BADM.
@@ -649,8 +689,6 @@ class EngineBatch:
                         )
                         if not waited and self._yielded is None:
                             sync_resume(run0 if phase == "solo" else admit0)
-                        self._carry_run(carry, first, last0, True, totals=totals)     # a request that ran in earlier runs too
-                        stamp_eff()
                 except EngineDied:
                     pass
             finally:
@@ -667,40 +705,59 @@ class EngineBatch:
                         self.slot_used[slot] = time.time()
                         if phase == "slot":
                             self._hold(slot, 0)
-                            drain_slot = True
+                            drain = SlotDrain(slot, run, slot_gen, size(), received)
                         else:
                             self.slot_busy[slot] = False
                             self.slot_cv.notify_all()
-            if drain_slot:                         # wait outside slot_cv, the reader needs it too
-                self._note_first_reused(first, last0, totals)
-                def incomplete(count, deferred):
-                    if not isinstance(self.last, dict) or self.last is last0:
-                        return None
-                    self.last = self._slot_result(self.last, count, "cancel")
-                    if not deferred:
-                        return None
-                    # Settle what the caller knows now. Only the log line waits for BDONE.
-                    self._merge_final(self.last, first, totals, self.read_ms, self.net_read)
+                    elif phase == "slot" and runs.has_result():
+                        # A restart while suspended at yield leaves only the old child's admission and BT windows.
+                        runs.state.last = self._slot_result(runs.state.last, received, "cancel")
+            # A restarted child cannot send DONE for a continuation. Count the tokens
+            # already delivered only if the last record still belongs to the previous pass.
+            if delivered and runs.state.last is runs.totals["carried_last"]:
+                runs.totals["generated"] += delivered
+                runs.state.last["finish"] = "cancel" if cancel.is_set() else "error"
+            # Wait outside slot_cv. The reader needs it to deliver BDONE.
+            self._finish_batch(runs, drain, cancel, stamp_eff)
+
+    def _finish_batch(self, runs: BatchRuns, drain: SlotDrain | None, cancel, stamp_eff) -> None:
+        """Settle the request once. A late BDONE owns only the final log, never the caller's next request."""
+        if drain is not None:
+            self._note_first_reused(runs.first, runs.last0, runs.totals, base=runs.state.last)
+
+            def incomplete(count, deferred):
+                if not runs.has_result():
+                    return None
+                runs.state.last = self._slot_result(runs.state.last, count, "cancel")
+                if deferred:
                     stamp_eff()
-                    totals["echoed"] = True
-                    prior_passes = getattr(self._tl, "request_passes", None) or []
-                    self._tl.request_passes = None
-                    snap = dict(self.last)
-                    read_tokens = self.read_tokens
-                    earlier = totals["generated"]
+                    return self._defer_batch_log(runs)
 
-                    def finish_bg(fields, drained):
-                        # BDONE replaces the slot's count and adds its time to the admission and earlier runs.
-                        merged = self._bdone_last(fields, base=snap) if fields else dict(snap, generated=drained)
-                        merged["generated"] += earlier
-                        self._echo_request(merged, prompt_read=read_tokens, prior_passes=prior_passes)
+            fields = self._release_slot_when_done(
+                drain.slot, drain.prompt_size, wait_s=self.BDONE_WAIT_S, cancel=cancel,
+                born=drain.generation, received=drain.received, owner=drain.owner, on_incomplete=incomplete,
+            )
+            if fields is not None:
+                runs.state.last = self._bdone_last(fields, base=runs.state.last)
+        if not runs.totals.get("echoed") and runs.has_result():
+            self._carry_run(runs.carry, runs.first, runs.last0, True, totals=runs.totals, state=runs.state)
+            stamp_eff()
 
-                    return finish_bg
+    def _defer_batch_log(self, runs: BatchRuns):
+        """Snapshot the admission before adding earlier runs to the caller's known counts."""
+        admission = dict(runs.state.last)
+        read_ms, net_read, read_tokens = runs.state.read_ms, runs.state.net_read, runs.state.read_tokens
+        passes = getattr(runs.state, "request_passes", None)
+        prior_passes = list(passes or ())
+        if passes is not None:
+            passes.clear()
+        self._merge_final(runs.state.last, runs.first, runs.totals, read_ms, net_read)
+        runs.totals["echoed"] = True
 
-                f = self._release_slot_when_done(slot, size(), wait_s=self.BDONE_WAIT_S, cancel=cancel,
-                                                 born=slot_gen, received=received, owner=run, on_incomplete=incomplete)
-                if f is not None:
-                    self._bdone_last(f)
-            if not totals["echoed"] and isinstance(self.last, dict) and self.last is not last0:
-                self._carry_run(carry, first, last0, True, totals=totals)
-                stamp_eff()
+        def finish(fields, drained):
+            last = self._bdone_last(fields, base=admission) if fields else dict(admission, generated=drained)
+            self._merge_final(last, runs.first, runs.totals, read_ms, net_read)
+            self._carry_drafts(runs.carry, True, base=last)
+            self._echo_request(last, prompt_read=read_tokens, prior_passes=prior_passes)
+
+        return finish

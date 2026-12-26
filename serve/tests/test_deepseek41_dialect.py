@@ -156,6 +156,13 @@ class Render(unittest.TestCase):
 
 
 class Parse(unittest.TestCase):
+    def test_gap_before_call_is_trimmed_only_when_a_call_follows(self):
+        block = CALLS + invoke("run", x="ok") + CALLS_END
+        calls = [("run", {"x": "ok"})]
+        self.all_splits("OK \n\n\n" + block, False, ("", "OK ", calls))
+        self.all_splits("plan \t\n\n\n" + block, True, ("plan", "", calls))
+        self.all_splits("plan \t\n</think>OK\n\n\n", True, ("plan \t\n", "OK\n\n\n", []))
+
     def all_splits(self, text, thinking, want):
         """The same result for one piece, every single cut, one character at a time and random cuts."""
         n = len(text)
@@ -352,6 +359,19 @@ class Parse(unittest.TestCase):
                 result = parse(text, False, cuts)
                 self.assertEqual(result, ("", expected, [], []))
         self.assertEqual(parse(broken, False, tools=None)[1], broken)
+
+    def test_damaged_leading_dsml_headers_do_not_publish_arguments(self):
+        for head in ('<｜DSML｜<parameter name="', '<｜DSML｜ name="run">\n<｜DSML｜ parameter name="'):
+            broken = head + 'path" string="true">private</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+            for suffix, expected in (("", ""), (CALLS_END + "After.", "After.")):
+                text = "Thinking</think>\n\n" + broken + suffix
+                for cuts in ([], list(range(1, len(text)))):
+                    self.assertEqual(parse(text, True, cuts), ("Thinking", expected, [], []))
+            self.assertEqual(parse(broken, False, tools=None)[1], broken)
+            for text in ("Example: " + broken, "```\n" + broken + "```", head[:-1], head + "not a tag",
+                         head + "x" * 600 + 'path" string="true">example'):
+                for cuts in ([], list(range(1, len(text)))):
+                    self.assertEqual(parse(text, False, cuts)[1], text)
 
     def test_malformed_invoke_does_not_stall_or_drop_tail(self):
         # malformed parameter tag inside invoke recovers cleanly and preserves trailing text

@@ -192,17 +192,14 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
     @property
     def last(self):
         if self.batch:
-            tl = self._tl
-            if not hasattr(tl, "last"):
-                tl.last = {}
-            return tl.last
+            return self._batch_stats.last
         return self.__dict__.get("_last", {})
 
     @last.setter
     def last(self, value):
         self.__dict__["_last"] = value
         if self.batch:
-            self._tl.last = value
+            self._batch_stats.last = value
 
     # The batch windows of the engine run in progress on this thread: (windows, tokens in them), counted from its
     # `BT` lines. Only the live figure of the status page; a finished request's windows are the engine's own (`windows`
@@ -223,39 +220,39 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
     @property
     def read_ms(self) -> float:
         if self.batch:
-            return getattr(self._tl, "read_ms", 0.0)
+            return self._batch_stats.read_ms
         return self.__dict__.get("_read_ms", 0.0)
 
     @read_ms.setter
     def read_ms(self, value: float):
         self.__dict__["_read_ms"] = value
         if self.batch:
-            self._tl.read_ms = value
+            self._batch_stats.read_ms = value
 
     # `read_tokens`: prompt tokens actually read by the request in progress, summed over its engine runs.
     @property
     def read_tokens(self) -> int | None:
         if self.batch:
-            return getattr(self._tl, "read_tokens", None)
+            return self._batch_stats.read_tokens
         return self.__dict__.get("_read_tokens")
 
     @read_tokens.setter
     def read_tokens(self, value: int | None):
         self.__dict__["_read_tokens"] = value
         if self.batch:
-            self._tl.read_tokens = value
+            self._batch_stats.read_tokens = value
 
     # Net read milliseconds and tokens across the request's reporting runs. None means no run reported them.
     @property
     def net_read(self) -> tuple[float, int] | None:
         if self.batch:
-            return getattr(self._tl, "net_read", None)
+            return self._batch_stats.net_read
         return self.__dict__.get("_net_read")
 
     @net_read.setter
     def net_read(self, value: tuple[float, int] | None):
         if self.batch:
-            self._tl.net_read = value
+            self._batch_stats.net_read = value
         else:
             self.__dict__["_net_read"] = value
 
@@ -745,43 +742,46 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
                 self.starting = False
                 self.slot_cv.notify_all()
 
-    def _parse_done(self, line):
+    def _parse_done(self, line, *, state=None):
+        # A control drain can run on behalf of a request on another thread.
+        if state is None or (self.batch and state is self._batch_stats):
+            state = self
         f = line.split()
-        self.read_ms = getattr(self, "read_ms", 0.0) + float(f[3])
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
-        pp = self.prompt_progress() if hasattr(self, "prompt_progress") else {}
+        state.read_ms = getattr(state, "read_ms", 0.0) + float(f[3])
+        state.last = last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
+                             "decode_ms": float(f[4]), "finish": f[5]}
+        pp = self.prompt_progress() if state is self and hasattr(self, "prompt_progress") else {}
         if pp.get("cap"):
-            self.last["effective_cap"] = pp["cap"]
+            last["effective_cap"] = pp["cap"]
         if pp.get("prompt"):
-            self.last["effective_prompt"] = pp["prompt"]
+            last["effective_prompt"] = pp["prompt"]
         if len(f) >= 9:                                   # conversation cache fields
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+            last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
+            last.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 13:                                  # decode lookups read from the expert file
-            self.last.update(file_reads=int(f[12]))
+            last.update(file_reads=int(f[12]))
         if len(f) >= 15:                                  # prompt tokens actually read
             read_n = int(f[14])
-            self.last.update(prompt_read=read_n)
-            self.read_tokens = (getattr(self, "read_tokens", None) or 0) + read_n
+            last.update(prompt_read=read_n)
+            state.read_tokens = (getattr(state, "read_tokens", None) or 0) + read_n
         if len(f) >= 16:                                  # experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
+            last.update(offloaded=int(f[15]))
         if len(f) >= 17:                                  # decode windows of this run
-            self.last.update(windows=int(f[16]))
+            last.update(windows=int(f[16]))
         if len(f) >= 18:                                  # the run's net prompt read: RESUME to the read's end
-            read_ms, read_n = float(f[17]), self.last["prompt_read"]
-            self.last.update(read_ms=read_ms, read_n=read_n)
-            prior_ms, prior_n = self.net_read or (0.0, 0)
-            self.net_read = prior_ms + read_ms, prior_n + read_n
-        if REQUEST_LINES and not getattr(self, "batch", 0):
+            read_ms, read_n = float(f[17]), last["prompt_read"]
+            last.update(read_ms=read_ms, read_n=read_n)
+            prior_ms, prior_n = state.net_read or (0.0, 0)
+            state.net_read = prior_ms + read_ms, prior_n + read_n
+        if REQUEST_LINES and state is self and not getattr(self, "batch", 0):
             self._echo_request()
 
     def request_lines(self):
         return request_lines(self._tl, REQUEST_LINES)
 
     def _echo_request(self, d: dict | None = None, *, prompt_read: int | None = None,
-                      prior_passes: list | None = None) -> None:
+                      prior_passes: list | None = None, batch_stats=None) -> None:
         if not REQUEST_LINES:
             return
         d = self.last if d is None else d
@@ -792,7 +792,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
             record["prompt_read"] = prompt_read
         if prior_passes is not None:             # the slot drain owns the final line
             print_request([*prior_passes, record])
-        elif (passes := getattr(self._tl, "request_passes", None)) is not None:
+        elif (passes := getattr(batch_stats or self._tl, "request_passes", None)) is not None:
             passes.append(record)
         else:                                    # a direct engine call is one request
             print_request([record])

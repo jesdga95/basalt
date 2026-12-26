@@ -11,7 +11,8 @@ from serve.engine.process_lines import request_err
 
 
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
-# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds.
+# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds - unless the
+# shared start is short beside the prompt and that conversation (`pick_slot`).
 SHARED_HEAD_MIN = 1024
 
 
@@ -166,10 +167,10 @@ class EngineSlots:
             self.last = merged
         return merged
 
-    def _carry_drafts(self, carry: list[int], final: bool):
+    def _carry_drafts(self, carry: list[int], final: bool, *, base: dict | None = None):
         """Draft counts and windows of a request that ran in several engine runs (solo, then a slot, ...): the run
         just read adds to `carry`; at the request's last run `carry` joins its counts."""
-        last = self.last
+        last = self.last if base is None else base
         if not isinstance(last, dict):
             last = {}
         drafts = last.get("drafts_offered") is not None and last.get("drafts_accepted") is not None
@@ -198,11 +199,11 @@ class EngineSlots:
             except ValueError:
                 pass
 
-    def _note_first_reused(self, first: list, last0, totals: dict | None = None):
+    def _note_first_reused(self, first: list, last0, totals: dict | None = None, *, base: dict | None = None):
         """Keep the first engine run's prompt length and reused-prefix progress: later runs of the same request
         (solo, then a slot; a read that gave way) find its own prompt and tokens in the slot, which is not an
         earlier cache."""
-        last = self.last
+        last = self.last if base is None else base
         if not isinstance(last, dict) or last is last0:
             return
         if totals is not None and totals.get("prompt_tokens") is None and last.get("prompt_tokens") is not None:
@@ -244,16 +245,17 @@ class EngineSlots:
                     last["decode_ms"] = totals["decode_ms"] + float(last["decode_ms"])
         return last
 
-    def _carry_run(self, carry: list[int], first: list, last0, final: bool, *, totals: dict | None = None):
+    def _carry_run(self, carry: list[int], first: list, last0, final: bool, *, totals: dict | None = None, state=None):
         """After an engine run: carry draft, window and output totals and, at the request's last run, report the
         first run's reuse, the prompt-read time of all its runs, and the --request-lines summary once."""
-        self._note_first_reused(first, last0, totals)
-        last = self.last
+        state = self if state is None else state
+        last = state.last
+        self._note_first_reused(first, last0, totals, base=last)
         fresh = isinstance(last, dict) and last is not last0
         already = bool(totals is not None and fresh and last is totals.get("carried_last"))
         if final:
             if fresh:
-                self._merge_final(last, first, totals, self.read_ms, self.net_read, already_carried=already)
+                self._merge_final(last, first, totals, state.read_ms, state.net_read, already_carried=already)
                 first.clear()
             if already:
                 if last.get("drafts_offered") is not None and last.get("drafts_accepted") is not None:
@@ -262,7 +264,7 @@ class EngineSlots:
                     last["windows"] = carry[2]
                 carry[:] = [0, 0, 0]
             else:
-                self._carry_drafts(carry, True)
+                self._carry_drafts(carry, True, base=last)
             if totals is not None:
                 totals["generated"] = 0
                 totals["decode_ms"] = 0.0
@@ -270,9 +272,9 @@ class EngineSlots:
             if fresh and (totals is None or not totals.get("echoed")):
                 if totals is not None:
                     totals["echoed"] = True
-                self._echo_request(last, prompt_read=self.read_tokens)
+                self._echo_request(last, prompt_read=state.read_tokens, batch_stats=None if state is self else state)
         else:
-            self._carry_drafts(carry, False)
+            self._carry_drafts(carry, False, base=last)
             if totals is not None and fresh and not already:
                 totals["generated"] += int(last.get("generated") or 0)
                 totals["decode_ms"] += float(last.get("decode_ms") or 0.0)
@@ -524,7 +526,8 @@ class EngineSlots:
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
         slot (the longest held prefix, else an empty one, then the least recently used), then a free empty slot before
-        displacing an idle conversation of our own. Other sessions' occupied slots come last. None when none is free.
+        displacing an idle conversation of our own. A parallel agent can reclaim a shorter spare conversation
+        from an older, entirely idle session first. None when none is free.
         With `pin_session` (per-request `x-session-conversations: 1`), the session stays on its own slot: waits if
         that slot is busy and reuses it on a new conversation rather than taking an unowned slot.
         A session may also continue its own latest turn checkpoint when the client omits the reply's thinking.
@@ -547,7 +550,8 @@ class EngineSlots:
 
         def held_prefix(b):
             m = meet[b]
-            own_turn = b in turns and session is not None and self.slot_owner.get(b) == session
+            # Rank an unowned turn for a sessionless chat before choosing the best slot.
+            own_turn = b in turns and self.slot_owner.get(b) == session
             return m if 0 < m < size and (m >= self.slot_held[b] or own_turn) else 0
 
         def shared_head(b):
@@ -567,6 +571,17 @@ class EngineSlots:
                 return prefer
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
+        def place(pool: list[int]) -> int:
+            # a short shared start is not worth the longer conversation it would overwrite while a slot is empty
+            # (the slot this request's last pass ended in stays its choice)
+            top = best(pool)
+            own_pass = top == prefer and self.slot_owner.get(top) in (None, session)
+            head = 0 if own_pass or held_prefix(top) > 0 or is_cancelled(top) else shared_head(top)
+            empty = [b for b in pool if self.slot_held[b] == 0]
+            if empty and 0 < head * 2 < min(self.slot_held[top], size):
+                return min(empty, key=lambda b: self.slot_used[b])
+            return top
+
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if mine:
@@ -578,13 +593,30 @@ class EngineSlots:
                     or hinted:
                 return top
         if unowned:
-            return best(unowned)
+            return place(unowned)
         if mine:
             # An idle slot holding no tokens has no conversation to protect.
             empty = [b for b in free if self.slot_held[b] == 0]
             if empty:
                 return min(empty, key=lambda b: (self.slot_owner.get(b) != session, self.slot_used[b]))
-        return best(mine or free)
+            # A subagent need not displace its parent for a short common prefix. Protect the last
+            # slot of every other session and all slots of sessions still running or more recent.
+            if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
+                top = place(mine)
+                head = shared_head(top)
+                if head * 2 < min(size, self.slot_held[top]):
+                    protected = {self.slot_owner.get(b) for b in self.slot_order
+                                 if self.slot_busy[b] or self.slot_used[b] >= self.slot_used[top]}
+                    spare = {}
+                    for b in free:
+                        owner = self.slot_owner[b]
+                        if owner not in protected:
+                            spare.setdefault(owner, []).append(b)
+                    candidates = [b for group in spare.values() if len(group) > 1 for b in group
+                                  if self.slot_held[b] + head < self.slot_held[top]]
+                    if candidates:
+                        return min(candidates, key=lambda b: self.slot_used[b])
+        return place(mine or free)
 
     def stamp_slot(self, stamps, slot: int) -> None:
         """A request's pass ended in `slot` (which `_hold` just updated): the next pass finds its conversation there.

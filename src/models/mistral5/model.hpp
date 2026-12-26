@@ -228,6 +228,7 @@ private:
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes, int rank = 0);
+    void* dense_buf(uint64_t bytes);
     bool pack_paired_downs(int rank, std::string& err);
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
@@ -286,6 +287,9 @@ private:
     bool kv_host_vmm_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_[2];
+    uint8_t* dense_arena_ = nullptr;
+    uint64_t dense_arena_bytes_ = 0;
+    uint64_t dense_at_ = 0;
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Mx8 head_[2];
@@ -378,5 +382,7 @@ std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& 
 uint64_t draft_head_bytes(const Geometry& g, size_t ids);
 /// The dry run (--gpu-plan's memory section): the main card's start and, in gpu-mode peer, the experts' blocks on the others.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+/// Sum of 256-byte-aligned dense tensor bytes packed into the main card's single dense weight arena.
+uint64_t dense_weight_bytes(const Pack& pack, bool mtp, std::string& missing);
 
 }  // namespace basalt::models::mistral5

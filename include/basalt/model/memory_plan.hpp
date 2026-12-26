@@ -91,6 +91,8 @@ struct CardMemory {
     int64_t experts = 0;           ///< routed experts resident here at start
     int64_t experts_full = 0;      ///< resident once the whole context is in use (elastic KV takes their room)
     uint64_t expert_bytes = 0;
+    int sessions = 0;              ///< tensor mode: the slots planned here, each card holding a half of every expert
+    uint64_t tensor_keep = 0;      ///< tensor mode: what comes after the slot states, with the reserve and all halves
     uint64_t used() const { return weights + kv + workspace + runtime + vision + expert_bytes; }
 };
 

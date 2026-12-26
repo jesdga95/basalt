@@ -61,6 +61,7 @@ int main(int argc, char** argv) {
           "a later call is a message of its own, after <|eom|>");
     check(tf.call_start == "<atem" && tf.call_open.starts_with(tf.call_start) && tf.trigger.starts_with(tf.call_start),
           "a call is held from its opening tag's first characters");
+    check(tf.think_to == "self", "a message to self holds the thinking");
     check(a->reply_form().answer_header == " to=user<|message|>", "a JSON answer is held from the answer's message on");
     check(a->max_slots() > 1, "slots");
     {
@@ -191,7 +192,9 @@ int main(int argc, char** argv) {
         // The late check measures free VRAM with just the input table and its device scale still to allocate.
         const uint64_t mapped_need = ws_bytes + res_bytes + conv_bytes + core::cuda_malloc_bytes(sizeof(float));
         const uint64_t resident_need = mapped_need + embd_vram;
-        const auto spill = [&](uint64_t free) { return mg::embedding_spill_fits(te_bytes, ws_bytes + res_bytes + conv_bytes, free); };
+        const auto spill = [&](uint64_t free) {
+            return mg::embedding_spill_fits(te_bytes, ws_bytes + res_bytes + conv_bytes, free, /*has_scale=*/true);
+        };
         check(!spill(resident_need) && spill(resident_need - 1), "only spill a table that no longer fits on the card");
         check(spill(mapped_need) && !spill(mapped_need - 1), "a mapped table still needs its device scale");
 
@@ -312,7 +315,7 @@ int main(int argc, char** argv) {
         const mg::SingleCardPlacement mx8_tight =
             mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, 1, true, te_bytes * 4);
         check(!mx8_tight.map_embd_host && mx8_tight.host_embedding == 0,
-              "MXFP8 pack does not map token_embd to host");
+              "an MXFP8 pack cannot map a mismatched NVFP4 token_embd");
     }
     if (!pack.empty()) {
         mg::Pack real;

@@ -15,7 +15,7 @@ int64_t Prefill::hand_rows() const { return impl_->hand[0] != nullptr && impl_->
 
 bool Prefill::reserve_hand_off(int64_t rows, std::string& err) {
     Impl& m = *impl_;
-    if (m.hand[0] != nullptr && m.hand[1] != nullptr && m.hand_rows >= rows) return true;
+    if (m.hand[0] != nullptr && m.hand[1] != nullptr && m.hand_rows >= rows && m.hand_row_bytes >= (size_t) D * 4) return true;
     for (int b = 0; b < 2; ++b) {
         if (m.hand[b] != nullptr) cudaFreeHost(m.hand[b]);
         m.hand[b] = nullptr;
@@ -28,6 +28,7 @@ bool Prefill::reserve_hand_off(int64_t rows, std::string& err) {
             return false;
         }
     m.hand_rows = rows;
+    m.hand_row_bytes = (size_t) D * 4;
     return true;
 }
 

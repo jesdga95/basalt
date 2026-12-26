@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "models/mistral5/decode_copies_state.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -139,6 +140,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         prompt_->use(0);
     } catch (const std::exception& e) {
+        if (join_pending_) {
+            cudaStreamSynchronize(side_);
+            join_pending_ = false;
+        }
+        scan_fork_ = -1;
         prompt_->hold(false);
         err = e.what();
         return false;
@@ -160,9 +166,9 @@ int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGri
 // Keep the prompt path stable across placement changes. Chunks and windows round differently.
 int Session::chunk_from() const { return m_.tp2() && !m_.experts_off() ? 2 * kRows : 320; }
 
-// The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
-// conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
-// beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
+// The bytes the expert copies a lend closed need to open again, or that PromptPath::begin() lacks for its work
+// buffers and contiguous staging, before a read that runs as chunks: the server's idle conversations leave VRAM for
+// them first (pool_yield_read). 0 while a read holds the copies.
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
     if (m_.tp2()) return 0;   // the tensor pair's prompt borrows from its expert store as it begins
     if (tokens <= chunk_from() || prompt_->began()) return 0;
@@ -171,7 +177,37 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
         cudaGetLastError();
         return 0;
     }
-    return m_.tier()->closed_wanted(free_b);
+    const uint64_t avail = decode_copies_available_vram(free_b, m_.experts()->copy_bytes(), m_.idle_kept_bytes(this));
+    return std::max(m_.tier()->closed_wanted(avail), prompt_->room_shortfall(tokens, avail));
+}
+
+uint64_t PromptPath::room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_t kv_grow_bytes) const {
+    if (began_ || m_.vram_loan() || tokens <= 0) return 0;
+    core::ExpertTier* const tier = m_.tier();
+    if (!tier) return 0;
+    const Geometry& g = m_.geo();
+    const int want = (int) std::min<int64_t>(
+        kHomeChunk, (std::max<int64_t>(tokens, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+    const uint64_t own = work_bytes(want) + kMargin;
+    int most = 0;
+    for (int l = 0; l < g.n_moe; ++l) {
+        int off = 0;
+        for (int e = 0; e < g.n_expert; ++e) off += tier->locate(l, e).dev == nullptr;
+        most = std::max(most, off);
+    }
+    const uint64_t staging = 2ull * (uint64_t) most * m_.stage_slot();
+    const uint64_t floor = tier->free_floor();
+    const uint64_t lent_b = tier->lent_bytes();
+    const uint64_t free_total = free_bytes + lent_b;
+    const uint64_t free_above = free_total > floor ? free_total - floor : 0;
+    const auto card_slots = tier->slots_by_card();
+    const uint64_t base_b = (uint64_t) std::max<int64_t>(0, tier->mapped_base());
+    const uint64_t main_b = card_slots.empty() ? 0 : card_slots[0].bytes + lent_b;
+    const uint64_t ext_bytes = main_b > base_b ? main_b - base_b : 0;
+    const uint64_t arena_bytes = tier->partial_lend() ? base_b : 0;
+    const bool direct = std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
+    return prompt_room_shortfall(own, staging, kStageRoom, free_above, floor, ext_bytes, arena_bytes, kv_grow_bytes,
+                                 direct, direct ? layout_savings(want) : 0);
 }
 
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
@@ -281,10 +317,12 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::memcpy(o + i, &u, 4);
         }
     }
+    std::string err;
+    Picture pic;
+    if (!enc.prepare(data, bytes, pic, err)) return {model::Status::Error, "mistral5: " + err};
     // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends (copies) or
     // grown ext slots it shrinks (homes) for the encode and restores after it (idea from #3055 by fortun8te)
-    std::string err;
-    const uint64_t room = enc.region_bytes();
+    const uint64_t room = ImageEncoder::region_bytes(m_.geo(), pic.plan.cols, pic.plan.rows);
     if (m_.tp2()) {
         TpExpertStore* ex = m_.tp_experts();
         size_t free_b = 0, total_b = 0;
@@ -299,25 +337,34 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                 cudaStreamSynchronize(stream_);
                 ex->lend(room, 0, m_.tp_worker(), /*allow_mtp=*/true);
             },
-            [&] { return enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err); },
+            [&] { return enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err); },
             [&] { return ex->reclaim(m_.tp_worker(), rerr, true); });
         if (rc == 2) return {model::Status::Error, "mistral5: " + rerr};
         if (rc != 0) return {model::Status::Error, "mistral5: " + err};
         return {};
     }
     core::ExpertTier* tier = m_.tier();
-    size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
     // During an external loan the reserved bytes may already be in use. Pay for the
     // encoder from the remaining copies and return only the segments it closed.
     const int64_t boundary = tier && m_.vram_loan() ? tier->mapped_base() : -1;
-    const bool borrow = tier && (boundary >= 0 || free_b < tier->free_floor() + room);
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+    const uint64_t required = tier ? room + (boundary >= 0 ? 0 : tier->free_floor()) : 0;
+    bool borrow = tier && (boundary >= 0 || free_b < required);
     if (borrow) {
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
         tier->settle();
-        const uint64_t required = room + (boundary >= 0 ? 0 : tier->free_floor());
+        if (boundary < 0) {
+            if (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+                if (free_b >= required) borrow = false;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
+    if (borrow) {
         bool tier_ok = true;
         if (tier->partial_lend()) {
             // Desktop use on WDDM (or another card owner) can take back part of the room a lend just freed. Lend in
@@ -354,12 +401,12 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             const uint64_t floor_b = required - room;
             return {model::Status::Error,
                     "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) + " MiB" +
-                        (floor_b > 0 ? " + " + std::to_string(floor_b >> 20) + " MiB reserved" : "") + ", " +
+                        (floor_b > 0 ? " + " + std::to_string(floor_b >> 20) + " MiB --vram-reserve-mib" : "") + ", " +
                         std::to_string(free_b >> 20) + " MiB free)"};
         }
     }
     grid = {};
-    const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err);
+    const bool encoded = enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err);
     if (borrow) {
         std::string rerr;
         if (!prompt_->restore_tier(stream_, rerr, boundary)) return {model::Status::Error, "mistral5: " + rerr};

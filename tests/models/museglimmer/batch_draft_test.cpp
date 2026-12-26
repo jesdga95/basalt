@@ -102,7 +102,15 @@ int main(int argc, char** argv) {
         need(s[(size_t) i]->kv_back(256), "kv_back");
         model::DecodeRequest r;
         r.tokens = p.data(), r.n_tokens = (int) p.size(), r.pos = 0, r.next_token = &next[i];
+        if (i >= kSlots && !split) {
+            // The twin reads all but the last token on the side scratch. Its taps must reach the same draft ring.
+            model::PrefillRequest prefix;
+            prefix.tokens = p.data(), prefix.n_tokens = prefix.total_tokens = r.n_tokens - 1, prefix.pos = 0, prefix.beside = true;
+            need(s[(size_t) i]->prefill_chunk(prefix), "side prefill");
+            r.tokens = p.data() + prefix.n_tokens, r.pos = prefix.n_tokens, r.n_tokens = 1;
+        }
         need(s[(size_t) i]->decode_window(r), "prompt");
+        if (i >= kSlots) check(next[i] == next[i - kSlots], "the twins pick the same token after the prompt");
         pos[i] = (int64_t) p.size();
     }
     // a window of three rows each: the pick and two fixed tokens; the first four together, their twins alone

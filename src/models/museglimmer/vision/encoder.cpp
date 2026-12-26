@@ -379,7 +379,7 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
     src.px = std::move(img.rgb);
     composite_white(src, alpha);
     const ImagePlan p = plan_image(src.w, src.h, impl_->g.max_image_tokens);
-    const Rgb pic = resize_lanczos(src, p.w(), p.h());
+    const Rgb pic = resize_lanczos(std::move(src), p.w(), p.h());
     if (!run(pic, nullptr, 1, rows, err)) return false;
     w = p.w();
     h = p.h();

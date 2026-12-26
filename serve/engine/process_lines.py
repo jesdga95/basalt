@@ -21,14 +21,15 @@ def request_lines(local: threading.local, enabled: bool):
     if not enabled:
         yield
         return
-    prev = getattr(local, "request_passes", None)
-    local.request_passes = []
+    owner = vars(local)     # the generator can close on another thread
+    prev = owner.get("request_passes")
+    owner["request_passes"] = passes = []
     try:
         yield
     finally:
-        passes = local.request_passes     # None if a background slot drain took over
-        local.request_passes = prev
-        if passes:
+        if owner.get("request_passes") is passes:
+            owner["request_passes"] = prev
+        if passes:          # a background drain clears the list when it takes over
             print_request(passes)
 
 

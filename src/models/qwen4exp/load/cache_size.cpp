@@ -15,6 +15,7 @@
 #include "context.hpp"
 #include "pin_plan.hpp"
 #include "split_budget.hpp"
+#include "tensor_budget.hpp"
 #include <chrono>
 #include <thread>
 
@@ -368,10 +369,9 @@ int cache_size(Context& context) {
         // tensor mode holds every expert: the batch windows' graphs took what was left beside them before the first
         // requests' rings and the page-locked mapping were counted, so they give back what the experts are short, down
         // to the room the slots' first use needs anyway
-        if (tp_on && !profile.empty() && slots < (int64_t) profile.size() && o.window_graph_bytes > graph_floor) {
-            const int64_t short_b = (int64_t) bytes_for_slot_count(profile_blobs, (int64_t) profile.size(), cache_slot_bytes) -
-                                    ((int64_t) free_b - reserve);
-            const int64_t give = std::min<int64_t>(short_b, o.window_graph_bytes - graph_floor);
+        if (tp_on && !profile.empty() && o.window_graph_bytes > graph_floor) {
+            const int64_t short_b = (int64_t) tensor_cache_bytes(cache_slot_bytes, profile.size()) - ((int64_t) free_b - reserve);
+            const int64_t give = tensor_graph_refund(o.window_graph_bytes, graph_floor, short_b);
             o.window_graph_bytes -= give;
             late_b -= give;
             reserve -= give;
