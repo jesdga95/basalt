@@ -21,9 +21,9 @@ static void shared_lookup_tail() {
         sl.active = true;
         sl.drawn0 = 10 + b;
         sl.produced = 3;
-        sl.max_new = b == 0 ? 18 : 10;
+        sl.max_new = b == 0 ? 10 : 7;
         sl.pen_n = 3;
-        // Both replies quote a prompt span, but one has only seven draws left.
+        // Both replies quote a prompt span, but only one has room beyond the neural window.
         const int base = 100 * b;
         for (int j = 1; j <= 48; ++j) sl.ids.push_back(base + j);
         for (int j = 1; j < 24; ++j) sl.ids.push_back(base + j);
@@ -54,30 +54,44 @@ static void shared_lookup_tail() {
     plan_quote(70, 0.5f);
     const auto& sibling = wins[0];
     check(rows[0] == 2 && sibling.T == 2 && sibling.d.drawn_drafts && sibling.win == std::vector<int32_t>{124, 170} &&
+          sibling.d.sampling && sibling.d.sampling->counter == 14 && sibling.d.output_remaining == 4 &&
           sibling.out == std::vector<int32_t>{-1, -1} && sibling.history == std::vector<int32_t>{122, 123, 124, 123, 124, 170},
           "a short output budget preserves the sibling's neural window and penalty rows");
     auto& wide = wins[1];
     const auto& d = wide.d;
-    check(rows[1] == 8 && wide.T == 8 && wide.from_sfx && wide.match == 24 && d.n_tokens == 8 &&
-          !d.drawn_drafts && !d.tree_accepted && !d.next_token && d.row_tokens == wide.out.data() && wide.out.size() == 8,
+    check(rows[1] == 7 && wide.T == 7 && wide.from_sfx && wide.match == 24 && d.n_tokens == 7 &&
+          !d.drawn_drafts && !d.tree_accepted && !d.next_token && d.row_tokens == wide.out.data() && wide.out.size() == 7,
           "a long match replaces the neural draft with independently verified rows");
-    check(d.pos == 71 && d.output_remaining == 15 && d.sampling && d.sampling->counter == 13 &&
-          d.tokens == wide.win.data() && wide.win.size() == 8 && d.history_len == 3 &&
-          d.history == wide.history.data() && wide.history.size() == 24,
+    check(d.pos == 71 && d.output_remaining == 7 && d.sampling && d.sampling->counter == 13 &&
+          d.tokens == wide.win.data() && wide.win.size() == 7 && d.history_len == 3 &&
+          d.history == wide.history.data() && wide.history.size() == 21,
           "the widened request resumes its own draw stream and history");
+    // With more draws available, a nine-row batch must still leave the neural sibling its two rows.
+    rt.bs[0].max_new = 14;
+    rt.slot_window_begin(0, wide, 2);
+    rows[1] = wide.T;
+    rt.plan_shared_lookups(slots, wins, rows, 9);
+    check(rows[0] == 2 && sibling.d.drawn_drafts && sibling.d.sampling && sibling.d.sampling->counter == 14 &&
+          rows[1] == 7 && wide.T == 7 && wide.from_sfx && d.n_tokens == 7 && !d.drawn_drafts &&
+          d.output_remaining == 11 && d.sampling && d.sampling->counter == 13 && d.tokens == wide.win.data() &&
+          d.row_tokens == wide.out.data() && wide.out.size() == 7 && d.history_len == 3 &&
+          d.history == wide.history.data() && wide.history.size() == 21,
+          "a shortened copy retains independent draws and the sibling keeps its neural draft");
     for (int t = 0; t < d.n_tokens; ++t) {
         check(d.tokens[t] == 24 + t, "the anchor is followed by the quoted continuation");
         for (int j = 0; j < d.history_len; ++j)
             check(d.history[t * d.history_len + j] == 22 + t + j, "penalties see only the prefix through this row");
         d.row_tokens[t] = 25 + t;
     }
-    check(rt.slot_window_accept(0, wide) && wide.kept == 8 && rt.bs[0].x == 32,
+    check(rt.slot_window_accept(0, wide) && wide.kept == 7 && rt.bs[0].x == 31 && rt.bs[0].produced == 10,
           "verified copies advance through the bonus pick");
     rt.slot_window_begin(0, wide, 2);
     rows[1] = wide.T;
     rt.plan_shared_lookups(slots, wins, rows, 16);
-    check(wide.match >= 24 && wide.T <= 2 && d.output_remaining == 7 && d.sampling && d.sampling->counter == 21 &&
-          d.tokens[0] == 32, "a continuing match stops borrowing once fewer than eight draws remain");
+    check(wide.match >= 24 && wide.T <= 2 && d.output_remaining == 4 && d.sampling && d.sampling->counter == 20 &&
+          d.tokens[0] == 31 && d.history && d.history[0] == 29 && d.history[1] == 30 && d.history[2] == 31 &&
+          sibling.d.sampling && sibling.d.sampling->counter == 14,
+          "a continuing match stops borrowing inside the normal window without consuming sibling draws");
 }
 
 int main(int argc, char** argv) {

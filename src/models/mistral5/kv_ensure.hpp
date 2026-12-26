@@ -5,12 +5,17 @@
 
 namespace basalt::models::mistral5 {
 
-/// The normal reservation owns page crossings. Probe only the full copy widths that fit the existing verifier.
+/// The normal reservation owns page crossings. Find the longest prefix covered by every mapped cache.
 template<class Growth>
 int mapped_lookup_rows(int neural, int verifier, int64_t pos, const Growth& growth) {
-    for (int rows = verifier; rows > neural; rows /= 2)
-        if (growth(pos + rows) == 0) return rows;
-    return neural;
+    if (growth(pos + verifier) == 0) return verifier;
+    int low = neural, high = verifier;
+    while (low + 1 < high) {
+        const int mid = (low + high) / 2;
+        if (growth(pos + mid) == 0) low = mid;
+        else high = mid;
+    }
+    return low;
 }
 
 /// Combine two populated pools' kv_pool_fits_after results. A pool already fitting (-1) needs no release.

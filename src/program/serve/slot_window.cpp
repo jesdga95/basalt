@@ -198,10 +198,23 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.line = line;
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
-    // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
-    // (the token test is the window's own room up to the drafter's fill cap: a lookup proposal never holds more than
-    // max_window() - 1 tokens, so a window of 8 skips on the 7 it can carry; above that the cap decides)
-    if (w.want > 0 && sl.sfx && lone_round) {
+    w.sfx_skip = w.sfx_skip_k = 0;
+    // A fully verified window inside a long exact match can continue from the copy even if the previous
+    // tokens came from MTP. The new suffix must independently fill the normal window, without borrowed rows.
+    const auto shared_copy = [&] {
+        if (w.solo || !w.cost_planned || !w.confident || !dcost.ready() || w.from_grammar ||
+            T < 2 || w.kept != T || w.match < 2 * basalt::spec::SuffixDrafter::LONG_ORDER ||
+            (sl.guard && sl.guard->on()) || sl.script_guard.on || bpolicy->lookup_rate(w.match, sampled_copies(b)) < 0.90)
+            return false;
+        const int neural = s.max_window();
+        if (std::min(ctx - sl.p - 1, sl.max_new - sl.produced) < neural || s.batch_lookup_window(sl.p) <= s.max_lookup_window())
+            return false;
+        const int boundary = s.window_limit(sl.p);
+        return boundary <= 0 || boundary >= neural;
+    };
+    if (w.want > 0 && sl.sfx && (lone_round || shared_copy())) {
+        // A small cost share may have provisioned scratch for fewer rows than the next window can hold.
+        if (sl.sbuf.size() < (size_t) (s.max_window() - 1)) sl.sbuf.resize((size_t) (s.max_window() - 1));
         const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf.data());
         const int m = sl.sfx->last_match();
         // a request whose grammar is on never skips: refine_drafts may prune every lookup proposal, and the launch is
@@ -211,7 +224,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             w.want = 0;
             w.sfx_skip = m;
             w.sfx_skip_k = k;
-        } else if (w.from_sfx && !w.match && !grammar_window && w.kept == T && s.skip_draft_for_series(T) &&
+        } else if (lone_round && w.from_sfx && !w.match && !grammar_window && w.kept == T && s.skip_draft_for_series(T) &&
                    series_continues(s, *sl.sfx, (size_t) sl.produced, T, sl.p,
                                     std::min<int64_t>(ctx - sl.p, sl.max_new - sl.produced), sl.sbuf.data())) {
             w.want = 0;
@@ -361,7 +374,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         if (!w.solo && borrowing && w.from_sfx) {
             // A shared round teaches acceptance, never the cost of an isolated window of this width.
             if (!w.from_grammar) bpolicy->observe_lookup(T, a, w.match, sampled_copies(b));
-        } else if (w.solo || !w.drafting) {
+        } else if (w.solo || (!borrowing && !w.drafting)) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms, sampled_copies(b));

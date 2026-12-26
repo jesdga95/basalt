@@ -289,9 +289,11 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   matching suffix, a cycle or numbers with a constant step. Without `--reproducible`, three numbers can identify a
   unique next number in the last 2,048 prompt tokens. Three complete table rows can identify columns in the last
   4,096 prompt tokens if the mapping is unique and fits the unfinished row.
-  With multiple slots, three drafts and all experts on the card, reliable copies can use 8 then 16 rows on mapped
-  device KV. Shared rounds use spare rows only when the measured cost justifies them, without taking another slot's
-  rows. An early miss backs off that request. The model verifies every copy and keeps only the matching prefix.
+  With multiple slots, three drafts and all experts on the card, reliable copies can use up to 8 rows, then up
+  to 16 after a successful trial, within already mapped device KV. Shared rounds weigh neural drafts against
+  copied prefixes using measured costs. Every request keeps its next draw. A reliable matching continuation can
+  replace the next neural draft pass for that request. The model verifies every copy, keeps only the matching
+  prefix and backs off after an early miss.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <iterator>
-#include <numeric>
 #include <span>
 
 namespace basalt::program::serve {
@@ -20,7 +19,7 @@ struct Copy {
 };
 
 Copy borrowed_copy(Runtime& rt, int b, int neural, int limit, bool fields) {
-    if (limit < 2 * neural) return {};
+    if (limit <= neural) return {};
     auto& sl = rt.bs[(size_t) b];
     const bool sampled = rt.sampled_copies(b);
     const int trial = sl.wide_copy.borrowed_rows(neural, limit, limit, 0);
@@ -42,16 +41,30 @@ Copy borrowed_copy(Runtime& rt, int b, int neural, int limit, bool fields) {
     return width > neural ? Copy{width, 0} : Copy{};
 }
 
-// Price the ordinary plan as it would run, including short lookups and grammar-forced rows.
-double expected_tokens(const Runtime& rt, int b, const SlotWin& w) {
-    if (w.from_grammar) return w.T;
-    double expected = 1.0, joint = 1.0;
-    const double copy = w.from_sfx ? rt.bpolicy->lookup_rate(w.match, rt.sampled_copies(b)) : 0.0;
-    for (int j = 0; j < w.T - 1; ++j) {
-        joint *= w.from_sfx ? copy : rt.bpolicy->chance_rate(w.chance[j]);
-        expected += joint;
+// Price the ordinary window and all available neural prefixes, including drafts that did not win a row
+// in the first allocation. Never extend a guarded window past the prefix the grammar has checked.
+void price_window(const Runtime& rt, int b, const SlotWin& w, int available, LookupOffer& o) {
+    o.rows = w.T;
+    if (w.from_grammar) {
+        o.tokens = w.T;
+        return;
     }
-    return expected;
+    const auto& sl = rt.bs[(size_t) b];
+    const int limit = sl.guard && sl.guard->on() ? w.n_neural + 1 : std::min(available, sl.n_dr + 1);
+    double joint = 1.0;
+    o.prefix[1] = 1.0;
+    for (int t = 2; t <= limit; ++t) {
+        joint *= rt.bpolicy->chance_rate(sl.dprob[t - 2]);
+        o.prefix[t] = o.prefix[t - 1] + joint;
+    }
+    if (w.from_sfx) {
+        const double q = rt.bpolicy->lookup_rate(w.match, rt.sampled_copies(b));
+        o.tokens = 1.0;
+        for (int t = 2; t <= w.T; ++t) o.tokens = 1.0 + q * o.tokens;
+    } else {
+        // The last window can contain more neural rows than the remaining output budget.
+        o.tokens = o.prefix[std::min(w.T, available)];
+    }
 }
 
 }  // namespace
@@ -60,24 +73,21 @@ void Runtime::plan_shared_lookups(const std::vector<int>& slots, std::vector<Slo
     const auto& model = slot_session(slots.front());
     const int neural = model.max_window();
     if (model.batch_lookup_window(std::nullopt) <= model.max_lookup_window()) return;
-    const int spare = cap - std::accumulate(rows.begin(), rows.end(), 0);
-    if (spare < neural) return;
-
-    LookupOffer offers[basalt::kernels::kWindowSegsMax];
+    LookupOffer offers[basalt::kernels::kWindowSegsMax]{};
     int matches[basalt::kernels::kWindowSegsMax];
     for (size_t i = 0; i < slots.size(); ++i) {
         const int b = slots[i];
         BSlot& sl = bs[(size_t) b];
         const SlotWin& w = wins[i];
         if (w.reading) return;
-        offers[i] = {w.T, expected_tokens(*this, b, w), 0, 0.0};
-        if (!sl.sfx || w.T + spare < 2 * neural) continue;
-        const int64_t room = std::min(slot_context(b) - sl.p - 1, sl.max_new - sl.produced);
-        if (room < 2 * neural) continue;
         const auto& session = slot_session(b);
-        const int mapped = session.batch_lookup_window(sl.p);
         const int boundary = session.window_limit(sl.p);
-        const int limit = (int) std::min<int64_t>({room, mapped, w.T + spare, boundary > 0 ? boundary : INT64_MAX});
+        const int64_t room = std::min({slot_context(b) - sl.p - 1, sl.max_new - sl.produced,
+                                       boundary > 0 ? int64_t{boundary} : INT64_MAX});
+        price_window(*this, b, w, (int) std::clamp<int64_t>(room, 1, neural), offers[i]);
+        if (!sl.sfx || room <= neural) continue;
+        const int mapped = session.batch_lookup_window(sl.p);
+        const int limit = (int) std::min<int64_t>(room, mapped);
         Copy offer = borrowed_copy(*this, b, neural, limit, false);
         if (!offer.rows) continue;
         if (sl.guard && sl.guard->on()) {
@@ -90,15 +100,16 @@ void Runtime::plan_shared_lookups(const std::vector<int>& slots, std::vector<Slo
         offers[i].limit = offer.rows;
         offers[i].chance = offer.match ? bpolicy->lookup_rate(offer.match, sampled_copies(b)) : sl.wide_copy.series_rate();
     }
-    plan_lookups(dcost, std::span(offers, slots.size()), neural, cap, (size_t) dc_rounds_);
+    if (!plan_lookups(dcost, std::span(offers, slots.size()), neural, cap, (size_t) dc_rounds_)) return;
     for (size_t i = 0; i < slots.size(); ++i) {
-        if (offers[i].rows == rows[i]) continue;
+        const LookupOffer& o = offers[i];
         SlotWin& w = wins[i];
-        w.T = rows[i] = offers[i].rows;
-        w.from_sfx = true;
+        if (!o.copy && o.rows == rows[i] && !(w.from_sfx && o.prefix[o.rows] > o.tokens)) continue;
+        w.T = rows[i] = o.rows;
+        w.from_sfx = o.copy;
         w.from_grammar = false;
-        w.match = matches[i];
-        // The grammar has already checked the whole offer; a shorter winning prefix is legal too.
+        w.match = o.copy ? matches[i] : 0;
+        // The grammar has already checked any guarded prefix. Rebind even at equal width if the source changed.
         slot_window_bind(slots[i], w, 0);
     }
 }
@@ -175,7 +186,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const int widest = lone_round ? s.batch_lookup_window(sl.p) : s.max_lookup_window();
         const bool borrowing = widest > s.max_lookup_window();
         Copy copy;
-        if (borrowing && available >= 2 * s.max_window())
+        if (borrowing && available > s.max_window())
             copy = borrowed_copy(*this, b, s.max_window(), (int) std::min<int64_t>(widest, available), fields);
         if (!copy.rows) {
             int copy_cap = 0, series_cap = 0;
@@ -200,7 +211,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         }
         w.match = copy.match;
         const bool allow_override = lone_round && w.match >= SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
-        if (copy.rows > 1 && !w.match) {
+        if (copy.rows > 1 && (!w.match || (w.cost_planned && !sl.n_dr && w.match >= 2 * SuffixDrafter::LONG_ORDER))) {
             w.T = copy.rows;
             w.from_sfx = true;
         } else if (copy.rows > 1 && SuffixDrafter::lookup_adopt_allowed(

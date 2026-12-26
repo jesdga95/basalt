@@ -51,8 +51,8 @@ constexpr double kPlainSure = 1.5;
 
 }  // namespace
 
-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool stabilize_width, int dense_rows)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), dense_rows_(dense_rows), margin_(margin), timed_(timed),
+DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool stabilize_width)
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed),
       stabilize_width_(timed && stabilize_width) {
     const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
     shape_[0] = 0.0;
@@ -179,13 +179,11 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     p.t = t;
     const double q = lookup_rate(match, sampled);
     double e = 1.0, qi = 1.0, best = 0.0;
-    int best_t = 0, t_full = 1;
-    for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
+    int best_t = 0;
+    const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
+    for (int k = 1; k < t_full; ++k) {
         qi *= q;
         e += qi;
-        // Count every row's chance, but only compare and probe shapes the verifier will actually run.
-        if (k + 1 > dense_rows_ && k + 1 != 2 * t_full) continue;
-        t_full = k + 1;
         const double r = e / cost_ms(k + 1);
         if (r > best) { best = r; best_t = k + 1; }
     }
@@ -415,9 +413,8 @@ int WideCopy::series_cap(int neural, int lookup) const {
 
 int WideCopy::borrowed_rows(int neural, int lookup, int room, int match) const {
     if (wide_cooldown_ > 0 || (match ? match < SuffixDrafter::LONG_ORDER : series_misses_ >= kSeriesMisses)) return neural;
-    const int available = std::min(lookup, room);
-    if (available >= 4 * neural && wide_cap_ >= 4 * neural) return 4 * neural;
-    return available >= 2 * neural ? 2 * neural : neural;
+    const int earned = std::clamp(wide_cap_, 2 * neural, 4 * neural);
+    return std::clamp(std::min(lookup, room), neural, earned);
 }
 
 void WideCopy::observe(int neural, int lookup, bool copied, int match, int t, int accepted, bool borrowing) {
@@ -439,6 +436,8 @@ void WideCopy::observe(int neural, int lookup, bool copied, int match, int t, in
     if (clean && match == 0) series_misses_ = 0;
     // Only solo copies can end the wait early on a long match.
     if (clean && (wide_cooldown_ == 0 || wide || match >= 2 * SuffixDrafter::LONG_ORDER)) {
+        // A shorter prefix can teach series acceptance, but cannot prove the double-width trial.
+        if (borrowing && t < 2 * neural) return;
         const int next = borrowing ? 4 * neural : 2 * std::clamp(std::max(wide_cap_, t), neural, lookup);
         wide_cap_ = std::min(lookup, next);
         wide_cooldown_ = 0;

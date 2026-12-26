@@ -14,12 +14,13 @@ int g_fail = 0;
 }  // namespace
 
 int main() {
-    // A page ending at 4096 holds exactly a full or half verifier, but not one row more.
+    // A borrowed prefix may end exactly at the page boundary, never beyond it.
     const auto growth = [](int64_t end) -> uint64_t { return end > 4096 ? 2ull << 20 : 0; };
     CHECK(mapped_lookup_rows(4, 16, 4080, growth) == 16);
-    CHECK(mapped_lookup_rows(4, 16, 4081, growth) == 8);
+    CHECK(mapped_lookup_rows(4, 16, 4081, growth) == 15);
     CHECK(mapped_lookup_rows(4, 16, 4088, growth) == 8);
-    CHECK(mapped_lookup_rows(4, 16, 4089, growth) == 4);
+    CHECK(mapped_lookup_rows(4, 16, 4089, growth) == 7);
+    CHECK(mapped_lookup_rows(4, 16, 4091, growth) == 5);
     CHECK(mapped_lookup_rows(4, 16, 4095, growth) == 4);
     CHECK(mapped_lookup_rows(4, 8, 4000, growth) == 8);
 

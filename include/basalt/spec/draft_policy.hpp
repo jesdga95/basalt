@@ -45,9 +45,8 @@ public:
     /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
     /// unmeasured prior from resident GPU Tensor Core scaling (0) to CPU-spilled MoE scaling (1).
     /// `stabilize_width` favors the last measured size in near ties between neural windows of up to four rows.
-    /// Up to `dense_rows` the verifier takes any width. Beyond it, it borrows only successive doublings.
     explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0,
-                         bool stabilize_width = false, int dense_rows = kMaxT);
+                         bool stabilize_width = false);
 
     struct Pick {
         bool lookup = false;
@@ -115,7 +114,6 @@ private:
     double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
 
     int max_t_;
-    int dense_rows_;
     double margin_;
     bool timed_;
     bool stabilize_width_;
@@ -157,7 +155,8 @@ public:
     int cap(int neural, int lookup, int match) const;
     /// The same for a periodic series, which has no match length: three observed periods stand behind it.
     int series_cap(int neural, int lookup) const;
-    /// Borrow complete widths only. A periodic proposal (match zero) or long suffix earns a first double-width trial.
+    /// Long suffixes and periodic series (match zero) may borrow any prefix up to twice `neural`, then four times
+    /// after a clean double-width trial. Returns `neural` if no extra row fits.
     int borrowed_rows(int neural, int lookup, int room, int match) const;
     /// This request's acceptance rate for borrowed periodic drafts, starting with three hits and one miss.
     double series_rate() const { return series_ok_ / (series_ok_ + series_bad_); }
