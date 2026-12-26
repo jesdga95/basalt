@@ -240,7 +240,7 @@ public:
     bool copies_cells() const override { return m_.sessions() > 1; }
     bool can_copy_cells_from(const ModelSession& from, int64_t positions) const override;
     model::Result copy_cells_from(ModelSession& from, int64_t positions) override;
-    int64_t idle_copy_limit() const override { return m_.sessions() > 1 ? kChunk : 0; }
+    int64_t idle_copy_limit() const override { return m_.sessions() > 1 ? kRows : 0; }   // (and prompt_fold_at)
     model::Result copy_idle_end(ModelSession& from, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
@@ -251,7 +251,7 @@ public:
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return 1; }
     // Fold short prompts staying inside a chunk's first kRows positions, matching prefill_chunk's decode-window cut.
-    int prompt_fold_window() const override { return kRows; }
+    int prompt_fold_window() const override { return m_.sessions() > 1 ? kRows : 1; }
     int prompt_fold_rows() const override { return kRows; }
     bool prompt_fold_with_company() const override { return true; }
     int64_t prompt_fold_read_limit() const override { return kRows; }

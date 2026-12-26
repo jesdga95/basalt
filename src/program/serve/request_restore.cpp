@@ -487,8 +487,9 @@ Flow Request::restore() {
             if (!held) runtime_.err = "its checkpoint is gone";
         }
         const BSlot& source = runtime_.bs[(size_t) slot_source];
+        const int64_t suffix = (int64_t) ids32.size() - 1 - slot_tokens;
         const bool copied_tail = held && slot_ck && slot_chain == &source.checks && !geni && ppl == nullptr && runtime_.req_imgs.empty() &&
-                      idle_tail(source, slot_source, slot_tokens, ids32, runtime_.idle_copy_limit(), eligible);
+                      idle_tail(source, slot_source, slot_tokens, ids32, runtime_.idle_copy_limit(slot_tokens, suffix), eligible);
         if (!held || !runtime_.copy_from_slot(slot_source, copied_tail ? nullptr : slot_ck, runtime_.err)) {
             // the main session may be half written: read this prompt from the start
             basalt::log::warn("basalt batch", "restoring slot %d failed (%s); reading the prompt",

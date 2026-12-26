@@ -58,6 +58,9 @@ struct FakeSession final : basalt::model::ModelSession {
     int prefill_window_rows() const override { return grid; }
     int64_t checkpoint_lag_rows() const override { return lag; }
     int64_t prompt_checkpoint_rows() const override { return interval; }
+    int fold = 1;
+    int prompt_fold_window() const override { return fold; }
+    bool prompt_fold_with_company() const override { return fold > 1; }
     size_t running_bytes() const override { return lag > 0 ? 1 : 0; }
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& state) override {
         if (save) saved.push_back(pos);
@@ -249,10 +252,11 @@ int main() {
     }
 
     // A retained window can save behind a completed read. Both settings preserve the turn checkpoint
-    // and the prefill calls. Explicit intervals have their own cuts and take precedence.
-    enum class Mode { Off, On, Periodic, NoRoom, Tier, Device, Auto, Split, Reproducible, LowRam };
+    // and the prefill calls. Explicit intervals have their own cuts and take precedence. A model that folds short tails
+    // beside other requests reads a lone prompt in the same one call.
+    enum class Mode { Off, On, Periodic, NoRoom, Tier, Device, Auto, Split, Reproducible, LowRam, Fold };
     for (Mode mode : {Mode::Off, Mode::On, Mode::Periodic, Mode::NoRoom, Mode::Tier, Mode::Device, Mode::Auto,
-                      Mode::Split, Mode::Reproducible, Mode::LowRam}) {
+                      Mode::Split, Mode::Reproducible, Mode::LowRam, Mode::Fold}) {
         Harness h(false, -1, 4);
         h.opts.late_edit_checkpoint = mode != Mode::Off;
         h.opts.max_context = 32768;
@@ -271,6 +275,7 @@ int main() {
         h.sess->lag = 2048;
         h.sess->grid = mode == Mode::Split ? 0 : 2048;
         h.sess->interval = h.opts.prompt_cache_every;
+        h.sess->fold = mode == Mode::Fold ? 16 : 1;
         h.rt->line = "GEN 1 temperature=0 1,3";
         for (int i = 2; i < 9214; ++i) h.rt->line += ",1";
         h.rt->line += ",3,4";
@@ -281,7 +286,7 @@ int main() {
             CHECK(h.sess->saved == std::vector<int64_t>({2048, 4096, 6144, 9214}));
         } else {
             CHECK(h.sess->text_parts == std::vector<int>({9215}));
-            const bool admitted = mode == Mode::On &&
+            const bool admitted = (mode == Mode::On || mode == Mode::Fold) &&
                 h.rt->capture_admit(1 + 2 * 8192 * sizeof(int32_t), h.rt->untiered_park_floor());
             CHECK(h.sess->saved == (admitted ? std::vector<int64_t>{8192, 9214} : std::vector<int64_t>{9214}));
         }
