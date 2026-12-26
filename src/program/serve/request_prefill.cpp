@@ -1,4 +1,5 @@
 // src/program/serve/request_prefill.cpp - request read_prompt operations.
+#include "err_line.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
@@ -9,7 +10,7 @@ Flow Request::read_prompt() {
     yielded_slot = -1;
 
     if (!prompt_begin()) {
-        std::printf("ERR an adaptive refill failed\n");
+        emit_err("an adaptive refill failed");
         return Flow::error;
     }
 
@@ -149,27 +150,34 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : stops) {
-        if (to <= at) continue;
-        if (!stride_checkpoint(at)) {
-            part_from = at;
-            part_end = *std::find_if(stops.begin(), stops.end(), [&](int64_t s) { return s > at && !stride_checkpoint(s); });
+    {
+        struct SfxSyncGuard {
+            Request& self;
+            explicit SfxSyncGuard(Request& r) : self(r) { self.prompt_sfx_begin(); }
+            ~SfxSyncGuard() { self.prompt_sfx_end(); }
+        } sfx_guard{*this};
+        for (const int64_t to : stops) {
+            if (to <= at) continue;
+            if (!stride_checkpoint(at)) {
+                part_from = at;
+                part_end = *std::find_if(stops.begin(), stops.end(), [&](int64_t s) { return s > at && !stride_checkpoint(s); });
+            }
+            const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
+            const auto start = time_media ? Clock::now() : Clock::time_point{};
+            const int64_t begin = at;
+            const Flow flow = read_to(to);
+            if (time_media && flow == Flow::proceed && at > begin) {
+                const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                const auto pads = std::count_if(ids.begin() + begin, ids.begin() + at, is_pad);
+                if (pads) basalt::log::info("basalt serve", "prompt part: %lld media rows in %lld tokens, read %.1f ms",
+                                           (long long) pads, (long long) (at - begin), ms);
+            }
+            if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
+            if (flow != Flow::proceed) return flow;
         }
-        const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
-        const auto start = time_media ? Clock::now() : Clock::time_point{};
-        const int64_t begin = at;
-        const Flow flow = read_to(to);
-        if (time_media && flow == Flow::proceed && at > begin) {
-            const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            const auto pads = std::count_if(ids.begin() + begin, ids.begin() + at, is_pad);
-            if (pads) basalt::log::info("basalt serve", "prompt part: %lld media rows in %lld tokens, read %.1f ms",
-                                       (long long) pads, (long long) (at - begin), ms);
-        }
-        if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
-        if (flow != Flow::proceed) return flow;
+        mark_first_phase(FirstTokenTiming::Other);
+        if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     }
-    mark_first_phase(FirstTokenTiming::Other);
-    if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     mark_first_phase(FirstTokenTiming::PromptEnd);
     if (!cancelled && req_decode_only) {
         if (runtime_.o.prompt_cache > 0 && n > 1) {

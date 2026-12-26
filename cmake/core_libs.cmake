@@ -135,17 +135,26 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
+                        src/kernels/cuda/tp_rows.cu
+                        src/kernels/cuda/tp_packed.cu
                         src/kernels/cuda/tp_head.cu
                         src/kernels/cuda/adapter.cu
                         src/kernels/cuda/adapter_experts.cu
                         src/ngram/ple_reader.cpp)
 # Tensor-core tiles and GQA's packed E2M1 KV conversion require architecture-specific instructions.
-add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu
-  src/kernels/cuda/gqa_attn.cu)
+add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu
+  src/kernels/cuda/head_topk_screen.cu src/kernels/cuda/q8_mma.cu src/kernels/cuda/gqa_attn.cu)
 set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
 target_link_libraries(kernels PUBLIC core artifact kernels_tile)
+# Dense STQ-Trellis (PAIR1) decode and prompt kernels: mma tiles and block-scaled MXFP8 mma require
+# architecture-specific instructions.
+add_library(stq_dense_kernels STATIC src/kernels/cuda/stq_dense.cu src/kernels/cuda/stq_dense_ws.cu
+  src/kernels/cuda/stq_prompt.cu src/kernels/cuda/stq_prompt_mxfp8.cu)
+set_target_properties(stq_dense_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(stq_dense_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(stq_dense_kernels PUBLIC ${_gpu_runtime_target})
 # the session core: what every model's session answers the same way (a head row's requests)
 add_library(session_core STATIC src/core/head_draws.cpp)
 target_include_directories(session_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
@@ -226,7 +235,8 @@ target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
 add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_lookup.cpp
-  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/tier_reports.cpp)
+  src/core/expert_tier_peer.cpp src/core/expert_tier_places.cpp src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp
+  src/core/expert_tier_share.cpp src/core/expert_tier_split.cpp src/core/tier_reports.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
@@ -239,12 +249,24 @@ if(BUILD_TESTING)
   basalt_embed_manifest(file_expert_source_test)
   basalt_cpu_test(NAME file_expert_source_test COMMAND file_expert_source_test)
   set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 60)
+  # both expert sources count every blob() call made from several threads (GPU)
+  add_executable(expert_source_reads_test tests/core/expert_source_reads_test.cpp)
+  target_link_libraries(expert_source_reads_test PRIVATE model_qwen4exp_engine)
+  basalt_embed_manifest(expert_source_reads_test)
+  basalt_gpu_test(NAME expert_source_reads_test COMMAND expert_source_reads_test)
+  set_tests_properties(expert_source_reads_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   # the victim quota reserve: prompt-lend experts left unbacked stay promotion victims (GPU)
   add_executable(victim_quota_test tests/core/victim_quota_test.cpp)
   target_link_libraries(victim_quota_test PRIVATE model_qwen4exp_engine)
   basalt_embed_manifest(victim_quota_test)
   basalt_gpu_test(NAME victim_quota_test COMMAND victim_quota_test)
   set_tests_properties(victim_quota_test PROPERTIES TIMEOUT 60)
+  # an arena's blob addresses after the global expert layout changes (GPU)
+  add_executable(arena_opening_layout_test tests/core/arena_opening_layout_test.cpp)
+  target_link_libraries(arena_opening_layout_test PRIVATE model_qwen4exp_engine)
+  basalt_embed_manifest(arena_opening_layout_test)
+  basalt_gpu_test(NAME arena_opening_layout_test COMMAND arena_opening_layout_test)
+  set_tests_properties(arena_opening_layout_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
 
   add_executable(peer_adapters_test tests/core/peer_adapters_test.cpp)
@@ -327,7 +349,8 @@ if(BUILD_TESTING)
   add_executable(conversation_store_test
     tests/core/conversation_store_test.cpp
     tests/core/conversation_store_write_cases.cpp
-    tests/core/conversation_store_tier_cases.cpp)
+    tests/core/conversation_store_tier_cases.cpp
+    tests/core/conversation_store_lock_cases.cpp)
   target_link_libraries(conversation_store_test PRIVATE model_qwen4exp_engine)
   basalt_cpu_test(NAME conversation_store_test COMMAND conversation_store_test)
   # The tier and write cases do real file I/O. CI: 23 s on ubuntu-24.04, 27 s on windows-11-arm, and over the

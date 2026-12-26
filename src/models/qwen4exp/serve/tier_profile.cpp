@@ -21,7 +21,7 @@ void Engine::save_profile(const char* why) {
     std::string e;
     const auto ranked = basalt::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
                                                            profile_loaded);
-    if (basalt::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
+    if (basalt::core::write_expert_profile(o.expert_profile_save, o.model, g.n_layers, g.n_expert, ranked, e))
         basalt::log::info("basalt serve", "expert profile saved to %s (%s)", o.expert_profile_save.c_str(),
                      why);
     else

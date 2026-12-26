@@ -65,13 +65,16 @@ class ChatRoutes:
         if not req.get("stream"):
             return self._json(200, openai_collect(chunks))
         self._sse()
+        more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
             for c in chunks:
                 if c is None:
                     self.wfile.write(b": keep-alive\n\n")      # SSE comment
-                else:
-                    self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                self.wfile.flush()
+                    self.wfile.flush()
+                    continue
+                self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                if more is None or not more():
+                    self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except OSError:
@@ -150,6 +153,7 @@ class ChatRoutes:
             self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
                              json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
 
+        more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
             self._sse()
             for e in items:
@@ -160,10 +164,13 @@ class ChatRoutes:
                         last = time.monotonic()
                     else:
                         self.wfile.write(b": keep-alive\n\n")
-                else:
-                    send(e)
-                    last = time.monotonic()
-                self.wfile.flush()
+                    self.wfile.flush()
+                    continue
+                send(e)
+                last = time.monotonic()
+                if more is None or not more():
+                    self.wfile.flush()
+            self.wfile.flush()
         except OSError:
             cancel.set()                                 # client left: stop the engine
         except EngineDied as e:                          # mid-stream: response.failed
@@ -297,15 +304,19 @@ class ChatRoutes:
         if not req.get("stream"):
             return self._json(200, anthropic_collect(events))
         self._sse()
+        more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
             for item in events:
                 if item is None:
                     self.wfile.write(b": keep-alive\n\n")
-                else:
-                    name, e = item
-                    self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                self.wfile.flush()
+                    self.wfile.flush()
+                    continue
+                name, e = item
+                self.wfile.write(f"event: {name}\n".encode() + b"data: " +
+                                 json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                if more is None or not more():
+                    self.wfile.flush()
+            self.wfile.flush()
         except OSError:
             cancel.set()
             events.close()

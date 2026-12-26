@@ -1,5 +1,21 @@
 # Hy4-flash packs
 
+## Hy4.1-flash Q6_K and Q5_K pack
+
+[Convert from Tencent BF16](../models/hy41-flash.md#convert-from-bf16) to build
+`Hy4.1-flash-Q6_K-Q5_K.basalt`. The standard stores the 512 routed experts of each layer as Q6_K in layers 17–33 and as
+Q5_K in layers 1–16 and 34–41. Each expert contains gate, up and down matrices in that order. Each row holds whole
+256-value blocks, 210 bytes in Q6_K and 176 in Q5_K. There is no per-expert scale tail. The three 1,536 × 1,536 matrices
+take 5,806,080 bytes per Q6_K expert, 4,866,048 per Q5_K expert and 110,330,118,144 bytes in total. The layout records
+type 14 (Q6_K) or 13 (Q5_K) for both gate/up and down. The dense projections stay Q8_0, the head stays BF16 on disk and the Engram
+tables use E4M3. The optional `dfly` section holds the original BF16 DFly2.1 shard.
+
+`meta.quantized_from.expert_variant` selects the rounding used by verification, independently of
+`dense_variant`. A pack without this field has NVFP4 experts. The `--nvfp4` option
+retains that expert format for Hy4.1. `--experts-q5k LAYERS` names other Q5_K layers and `--experts-q5k none`
+stores all of them as Q6_K. Both formats use ggml's reference rounding. `expert_variant` is `Q5_K` when that covers every
+layer. Otherwise it stays `Q6_K` and `expert_q5k_layers` lists them. Already quantized GGUFs follow the existing import path.
+
 ## Hy4-flash NVFP4 pack
 
 The NVFP4 pack (`Hy4-flash-NVFP4.basalt`) comes from Tencent's

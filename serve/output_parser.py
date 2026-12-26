@@ -11,10 +11,9 @@ from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK
 
 class JsonPrefix:
     """A JSON value read as it streams. `safe` is the length of the longest prefix read so far that text appended after
-    it closes into valid JSON without inventing a key or a value, and `closer` is that text: a point inside a string
-    (not inside an escape), after a whole value, or right after an opening bracket. A dangling key, colon or comma and a
-    number or literal not yet ended are not such points, so a value cut off there loses them (vLLM #53739). The value's
-    own end is the last point: what follows it is not the value's."""
+    it closes into valid JSON without inventing a key or a value: a point inside a string (not inside an escape), after a
+    whole value, or right after an opening bracket. A dangling key, colon or comma and a number or literal not yet ended
+    are not such points. The value's own end is the last point: what follows it is not the value's."""
 
     _PLAIN = re.compile(r'[^"\\]*')
     _WORD = re.compile(r"[0-9A-Za-z.+-]*")
@@ -27,15 +26,10 @@ class JsonPrefix:
         self.hex = 0                    # digits of a \u escape read
         self.pos = 0                    # characters read
         self.safe = 0
-        self.closer = ""
-
-    def _mark(self, at: int, open_string: bool = False) -> None:
-        self.safe = at
-        self.closer = ('"' if open_string else "") + "".join("}" if c == "{" else "]" for c in reversed(self.stack))
 
     def _after_value(self, at: int) -> None:
         self.state = "after" if self.stack else "end"
-        self._mark(at)
+        self.safe = at
 
     def feed(self, text: str) -> None:
         base, i, n = self.pos, 0, len(text)
@@ -47,7 +41,7 @@ class JsonPrefix:
                 if j > i:
                     i = j
                     if not self.key:
-                        self._mark(base + i, True)
+                        self.safe = base + i
                 elif c == '"':
                     i += 1
                     if self.key:
@@ -67,7 +61,7 @@ class JsonPrefix:
                     continue
                 self.state = "string"
                 if not self.key:
-                    self._mark(base + i, True)
+                    self.safe = base + i
                 continue
             if st == "unicode":
                 if c not in "0123456789abcdefABCDEF":
@@ -78,7 +72,7 @@ class JsonPrefix:
                 if self.hex == 4:
                     self.state = "string"
                     if not self.key:
-                        self._mark(base + i, True)
+                        self.safe = base + i
                 continue
             if st == "word":
                 j = self._WORD.match(text, i).end()
@@ -101,10 +95,10 @@ class JsonPrefix:
                 elif c in "{[":
                     self.stack.append(c)
                     self.state = "first_key" if c == "{" else "first_value"
-                    self._mark(base + i + 1)
+                    self.safe = base + i + 1
                 elif c == '"':
                     self.state, self.key = "string", False
-                    self._mark(base + i + 1, True)
+                    self.safe = base + i + 1
                 elif c in "-0123456789tfn":
                     self.state, self.word = "word", ""
                     continue
@@ -798,7 +792,7 @@ class OutputParser(CodeTracker):
                 self._buf = self._buf[i + len(self.call_close):]
                 name = body.strip()[len("<function="):].split(">", 1)[0]
                 try:
-                    call = parse_tool_call(body, self.schemas.get(name))
+                    call = parse_tool_call(body, self.schemas.get(name), self.call_close, self.call_open)
                 except ValueError:
                     out.append(Event("reasoning" if self.think_open else "content", self.call_open + body + self.call_close))
                     self._reset_scan()
@@ -818,7 +812,8 @@ class OutputParser(CodeTracker):
         if self.state == "call" and self.stream_tools and self.scall is not None:
             if self.ss == "done":               # only </tool_call> is missing
                 try:
-                    call = parse_tool_call(self.buf, self.schemas.get(self.scall.name))
+                    call = parse_tool_call(self.buf, self.schemas.get(self.scall.name), self.call_close,
+                                           self.call_open)
                     call.id = self.scall.id
                 except ValueError:
                     call = self.scall

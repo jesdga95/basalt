@@ -62,6 +62,7 @@ struct StqMat {
     const uint8_t* blob = nullptr;
     int64_t rows = 0, K = 0;
     int rate_n = 0;
+    int window = 16;   ///< codeword width: 16 (any rate) or 18 (W18, rates 44..64)
     uint64_t bytes = 0;
     const uint8_t* trellis() const { return blob; }
     const uint16_t* suh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128); }
@@ -81,11 +82,18 @@ struct Pack {
     }
 };
 
-/// Whether `type_id` is an STQ-PAIR1 dense type (192..212), and its rate n (0 otherwise).
+/// Whether `type_id` is an STQ-PAIR1 dense type — 192..212 (W16, n 24..64) or 217..227 (W18, n 44..64) — and its
+/// rate n (0 otherwise). The dense kernels' rates start at 24, so the W16 n16..22 ids (213..216) are not dense types.
 inline bool stq_pair_type(int type_id, int& n) {
-    if (type_id < 192 || type_id > 212) return false;
-    n = 24 + 2 * (type_id - 192);
-    return true;
+    if (type_id >= 192 && type_id <= 212) {
+        n = 24 + 2 * (type_id - 192);
+        return true;
+    }
+    if (type_id >= 217 && type_id <= 227) {
+        n = 44 + 2 * (type_id - 217);
+        return true;
+    }
+    return false;
 }
 /// Bytes of an STQ-PAIR1 blob: pair-major trellis plus suh[K] and svh[rows] fp16.
 inline uint64_t stq_pair_blob_bytes(int64_t rows, int64_t K, int n) {

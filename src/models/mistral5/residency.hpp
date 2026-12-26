@@ -5,12 +5,30 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <initializer_list>
+#include <string>
 #include <vector>
 
 namespace basalt::models::mistral5 {
 
-// Single-slot Nano. Finish the drafter first, then the early layers most often
+// A posted job owns the peer's single mailbox even when all experts are resident.
+// Settle it before deciding whether this window needs the off-card choice log.
+template<class Window, class Stream>
+bool finish_peer_window(Window& w, Stream stream) {
+    if (w.direct_on) {
+        if (std::string err; !w.pd->settle(err)) w.fail(err);
+        try {
+            w.pd->end(stream);
+        } catch (const std::exception& ex) {
+            w.fail(ex.what());
+        }
+        w.direct_on = false;
+    }
+    return w.off;
+}
+
+// Sustained decode layer copies. Finish the drafter first, then the early layers most often
 // waiting for the CPU. A layer must fit in full, including its read-ahead pad.
 struct DecodePlan {
     static constexpr int kExperts = 512, kDraft = 28;
@@ -116,9 +134,9 @@ inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head
 
 inline int64_t single_window_graph_keys(uint64_t key) { return (int64_t) (key >> 18); }
 
-constexpr int kDraftGraphSuffixBits = 9;   // eight bits for step count and one for the RAM policy
-inline uint64_t draft_graph_key(int64_t keys, int steps, bool ram) {
-    return ((uint64_t) keys << kDraftGraphSuffixBits) | ((uint64_t) steps << 1) | (uint64_t) ram;
+constexpr int kDraftGraphSuffixBits = 10;   // eight bits for step count, RAM policy and doorbell use
+inline uint64_t draft_graph_key(int64_t keys, int steps, bool ram, bool off_card) {
+    return ((uint64_t) keys << kDraftGraphSuffixBits) | ((uint64_t) steps << 2) | ((uint64_t) off_card << 1) | (uint64_t) ram;
 }
 
 inline int64_t draft_graph_keys(uint64_t key) { return (int64_t) (key >> kDraftGraphSuffixBits); }

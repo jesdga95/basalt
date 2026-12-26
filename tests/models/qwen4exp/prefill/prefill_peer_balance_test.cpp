@@ -1,0 +1,227 @@
+// CPU-only unit tests for qwen4exp per-layer peer prefill load balancing (`peer_balance.hpp`).
+#include "models/qwen4exp/prefill/peer_balance.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <vector>
+
+namespace {
+
+using basalt::prefill::detail::PeerCand;
+using basalt::prefill::detail::PeerDecision;
+using basalt::prefill::detail::PeerRates;
+using basalt::prefill::detail::analytical_peer_rates;
+using basalt::prefill::detail::balance_peer_layer;
+using basalt::prefill::detail::peer_pad_fp4_rows;
+
+int g_fail = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        ++g_fail;
+    }
+}
+
+void test_empty_and_invalid() {
+    const PeerRates r = analytical_peer_rates(28e9, 4e11, 1.8e12, 26e9, 3.2e11, 1.0e12, true, true, 2048, 512, 1'800'000);
+    check(r.valid(), "analytical_peer_rates must produce valid rates");
+    check(peer_pad_fp4_rows(0) == 0 && peer_pad_fp4_rows(1) == 64 && peer_pad_fp4_rows(64) == 64 &&
+              peer_pad_fp4_rows(65) == 128,
+          "peer_pad_fp4_rows must round up to 64-row tiles");
+
+    std::vector<PeerCand> empty;
+    const PeerDecision d0 = balance_peer_layer(r, true, false, 1000, 10, 640, 0, 8192, 0, empty);
+    check(d0.take == 0, "empty candidates must take 0");
+
+    PeerRates bad;
+    std::vector<PeerCand> one{{3, 8, 1'800'000}};
+    const PeerDecision d1 = balance_peer_layer(bad, true, false, 1000, 10, 640, 0, 8192, 0, one);
+    check(d1.take == 0, "invalid rates must take 0");
+
+    PeerRates nan_r = r;
+    nan_r.peer_mmq_b = std::numeric_limits<double>::quiet_NaN();
+    check(!nan_r.valid(), "NaN rate must be rejected");
+    PeerRates neg_r = r;
+    neg_r.main_fp4_a = -1e-6;
+    check(!neg_r.valid(), "negative rate must be rejected");
+    PeerRates inf_r = r;
+    inf_r.link0 = std::numeric_limits<double>::infinity();
+    check(!inf_r.valid(), "Inf rate must be rejected");
+}
+
+void test_analytical_hardware_scaling() {
+    const PeerRates no_fp4 = analytical_peer_rates(28e9, 4e11, 1.8e12, 26e9, 3.2e11, 1.0e12, true, true, 2048, 512, 1'800'000);
+    const PeerRates with_fp4 = analytical_peer_rates(28e9, 4e11, 1.8e12, 26e9, 3.2e11, 1.0e12, true, false, 2048, 512, 1'800'000);
+    const PeerRates slow_bw = analytical_peer_rates(28e9, 4e11, 4.5e11, 26e9, 3.2e11, 4.5e11, true, false, 2048, 512, 1'800'000);
+    check(no_fp4.peer_mmq_b > with_fp4.peer_mmq_b * 2.5,
+          "peer without FP4 instructions must pay higher NVFP4 MMQ per-row cost");
+    check(slow_bw.main_fp4_a > with_fp4.main_fp4_a && slow_bw.peer_mmq_a > with_fp4.peer_mmq_a,
+          "lower device VRAM bandwidth must increase fixed per-expert read cost");
+}
+
+void test_high_ram_spill_takes_all_peer() {
+    const PeerRates r = analytical_peer_rates(28e9, 4e11, 1.8e12, 26e9, 3.2e11, 1.0e12, true, true, 2560, 512, 2'500'000);
+    std::vector<PeerCand> cands;
+    for (int i = 0; i < 60; ++i) cands.push_back({i, 12 + (i % 10), 2'500'000});
+    const PeerDecision d = balance_peer_layer(r, true, false, 32768, 120, 120 * 64, 200'000'000,
+                                              2560 * 4, 2048ull * 2880ull, cands);
+    check(d.take == 60, "when main is heavily PCIe-bound on RAM misses, peer should take all 60 experts");
+    check(d.best_s < d.none_s, "taking all peer experts must beat k=0");
+}
+
+void test_slow_peer_partial_split_beats_both_extremes() {
+    PeerRates r;
+    r.link0 = 28e9;
+    r.link1 = 26e9;
+    r.main_fp4_a = 10e-6;
+    r.main_fp4_b = 0.2e-6;
+    r.peer_mmq_a = 15e-6;
+    r.peer_mmq_b = 1.5e-6;
+    r.peer_fixed = 100e-6;
+
+    std::vector<PeerCand> cands;
+    for (int i = 0; i < 120; ++i) {
+        const int rows = (i < 80) ? (4 + (i % 17)) : (80 + (i - 80) * 3);
+        cands.push_back({1000 - i, rows, 1'800'000});
+    }
+    const PeerDecision d = balance_peer_layer(r, true, false, 32768, 128, 128 * 64, 0,
+                                              2048 * 4, 2048ull * 2304ull, cands);
+    check(d.take > 0 && d.take < 120, "slow peer with skewed routing must pick a partial split (0 < take < P)");
+    check(d.best_s < d.none_s, "partial split must beat 0% peer");
+    check(d.best_s < d.all_s, "partial split must beat 100% peer");
+    for (int i = 0; i < d.take; ++i)
+        for (int j = d.take; j < (int) cands.size(); ++j)
+            check(cands[(size_t) i].rows <= cands[(size_t) j].rows,
+                  "taken peer experts must have <= rows of spilled experts");
+}
+
+void test_fp4_tile_padding_prices_light_experts() {
+    PeerRates r;
+    r.link0 = 100e9;
+    r.link1 = 100e9;
+    r.main_fp4_a = 0.0;
+    r.main_fp4_b = 1.0e-6;
+    r.peer_mmq_a = 0.0;
+    r.peer_mmq_b = 4.0e-6;
+    r.peer_fixed = 0.0;
+
+    std::vector<PeerCand> cands;
+    for (int i = 0; i < 100; ++i) cands.push_back({i, 4, 1'000'000});
+    const PeerDecision d = balance_peer_layer(r, true, false, 32768, 0, 0, 0, 8192, 0, cands);
+    check(d.take > 50, "64-row FP4 tile padding should make offloading light experts to peer strongly preferred");
+    check(d.none_s > 6.0e-3, "k=0 main FP4 cost must reflect 100 * 64 padded rows (~6.4 ms)");
+}
+
+void test_heavy_rows_exceed_blob_return_bandwidth() {
+    PeerRates r;
+    r.link0 = 28e9;
+    r.link1 = 26e9;
+    r.main_fp4_a = 5e-6;
+    r.main_fp4_b = 0.1e-6;
+    r.peer_mmq_a = 15e-6;
+    r.peer_mmq_b = 1.0e-6;
+    r.peer_fixed = 100e-6;
+
+    std::vector<PeerCand> c_pcie{{7, 300, 2'000'000}};
+    const PeerDecision dp = balance_peer_layer(r, true, false, 32768, 200, 10000, 80'000'000,
+                                               2560 * 4, 4096ull * 2880ull, c_pcie);
+    check(dp.take == 0, "PCIe-bound main must reject expert whose return rows exceed blob bytes");
+
+    std::vector<PeerCand> c_comp{{7, 300, 2'000'000}};
+    const PeerDecision dc = balance_peer_layer(r, true, false, 32768, 200, 10000, 50'000'000,
+                                               2560 * 4, 4096ull * 2880ull, c_comp);
+    check(dc.take == 1 && dc.best_s < dc.none_s,
+          "compute-bound main with spare PCIe headroom should still offload to idle peer");
+}
+
+void test_cap_rows_and_determinism() {
+    const PeerRates r = analytical_peer_rates(28e9, 4e11, 1.8e12, 26e9, 3.2e11, 1.0e12, true, true, 2048, 512, 1'800'000);
+    std::vector<PeerCand> c1{{5, 10, 1'800'000}, {2, 10, 1'800'000}, {9, 10, 1'800'000}, {1, 20, 1'800'000}};
+    std::vector<PeerCand> c2{{1, 20, 1'800'000}, {9, 10, 1'800'000}, {5, 10, 1'800'000}, {2, 10, 1'800'000}};
+    const PeerDecision d1 = balance_peer_layer(r, true, false, 25, 100, 100 * 64, 100'000'000, 8192, 0, c1);
+    const PeerDecision d2 = balance_peer_layer(r, true, false, 25, 100, 100 * 64, 100'000'000, 8192, 0, c2);
+    check(d1.take == 2 && d2.take == 2, "cap_rows=25 must cap take to 2 experts (20 rows <= 25)");
+    check(d1.all_s == 0.0, "all_s must remain 0 when cap_rows stops before k == P");
+    check(c1[0].expert == 2 && c1[1].expert == 5, "tie-breaking must sort ascending by expert ID");
+    check(c2[0].expert == 2 && c2[1].expert == 5, "input permutation must produce identical sorted prefix");
+}
+
+void test_non_fp4_main_mmq_path() {
+    PeerRates r;
+    r.link0 = 100e9;
+    r.link1 = 100e9;
+    r.main_mmq_a = 0.0;
+    r.main_mmq_b = 1.0e-6;
+    r.main_fp4_a = 100.0e-6;
+    r.main_fp4_b = 50.0e-6;
+    r.peer_mmq_a = 5.0e-6;
+    r.peer_mmq_b = 2.0e-6;
+    r.peer_fixed = 0.0;
+
+    std::vector<PeerCand> light;
+    for (int i = 0; i < 100; ++i) light.push_back({i, 4, 100'000});
+    const PeerDecision d = balance_peer_layer(r, false, false, 32768, 0, 0, 0, 8192, 0, light);
+    check(std::fabs(d.none_s - 0.4e-3) < 1e-9,
+          "main_is_fp4=false must price 100 * 4 unpadded rows (0.4 ms) via main_mmq_b");
+    check(d.take == 23, "main_is_fp4=false compute-bound split must balance at exact take == 23");
+}
+
+void test_peer_exclusive_and_cpu_share() {
+    PeerRates r;
+    r.link0 = 50e9;
+    r.link1 = 12e9;
+    r.main_fp4_a = 10e-6;
+    r.main_fp4_b = 0.2e-6;
+    r.peer_mmq_a = 15e-6;
+    r.peer_mmq_b = 1.2e-6;
+    r.peer_fixed = 50e-6;
+
+    std::vector<PeerCand> c_norm, c_excl;
+    for (int i = 0; i < 60; ++i) {
+        c_norm.push_back({i, 32, 2'500'000});
+        c_excl.push_back({i, 32, 2'500'000});
+    }
+    const uint64_t act_bytes = 4096ull * 2304ull;
+    const PeerDecision dn = balance_peer_layer(r, true, false, 32768, 128, 128 * 64, 0, 8192, act_bytes, c_norm);
+    const PeerDecision de = balance_peer_layer(r, true, true, 32768, 128, 128 * 64, 0, 8192, act_bytes, c_excl);
+    const double t_peer_act = (double) act_bytes * (1.0 / r.link0 + 1.0 / r.link1);
+    const double expected_excl_48 = t_peer_act + r.peer_fixed + 48.0 * (r.peer_mmq_a + 32.0 * r.peer_mmq_b);
+    check(dn.take == 43, "non-exclusive baseline should balance at take == 43");
+    check(de.take == 48, "peer-exclusive concurrent D2H spill must balance at exact take == 48");
+    check(de.none_s > dn.none_s, "peer-exclusive k=0 must price peer D2H transfer of spilled blobs");
+    check(std::fabs(de.best_s - expected_excl_48) < 1e-6,
+          "peer-exclusive best_s must match concurrent D2H timing (~3.59 ms)");
+
+    // CPU share reduces effective RAM streaming pressure on link0.
+    std::vector<PeerCand> c_no_cpu, c_cpu;
+    for (int i = 0; i < 40; ++i) {
+        c_no_cpu.push_back({i, 48, 2'000'000});
+        c_cpu.push_back({i, 48, 2'000'000});
+    }
+    const PeerDecision d_nc = balance_peer_layer(r, true, false, 32768, 128, 128 * 64, 200'000'000, 8192, act_bytes, c_no_cpu, 0.0);
+    const PeerDecision d_wc = balance_peer_layer(r, true, false, 32768, 128, 128 * 64, 200'000'000, 8192, act_bytes, c_cpu, 0.6);
+    check(d_wc.best_s < d_nc.best_s && d_wc.take <= d_nc.take,
+          "positive cpu_share must lower main RAM streaming cost and take no more peer experts");
+}
+
+}  // namespace
+
+int main() {
+    test_empty_and_invalid();
+    test_analytical_hardware_scaling();
+    test_high_ram_spill_takes_all_peer();
+    test_slow_peer_partial_split_beats_both_extremes();
+    test_fp4_tile_padding_prices_light_experts();
+    test_heavy_rows_exceed_blob_return_bandwidth();
+    test_cap_rows_and_determinism();
+    test_non_fp4_main_mmq_path();
+    test_peer_exclusive_and_cpu_share();
+    if (g_fail > 0) {
+        std::fprintf(stderr, "prefill_peer_balance_test: %d failure(s)\n", g_fail);
+        return 1;
+    }
+    std::printf("prefill_peer_balance_test: PASS\n");
+    return 0;
+}

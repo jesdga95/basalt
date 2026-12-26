@@ -29,6 +29,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
+#include "basalt/models/qwen4exp/decode/slot_draws.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify_types.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -52,6 +53,7 @@ namespace basalt::core {
 class LoadPlan;
 
 class NativeHead;
+class Dflash2Drafter;
 class PeerExperts;
 struct DecMoe;
 
@@ -92,7 +94,10 @@ public:
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     /// Before init, assign the expert tier that the verifier drives through a persistent kernel and mapped rings.
-    void set_peer(PeerExperts* peer) { peer_ = peer; }
+    void set_peer(PeerExperts* peer, bool kv_loan_expected = false) {
+        peer_ = peer;
+        kv_loan_expected_ = kv_loan_expected;
+    }
     /// After set_peer and before init, add a peer with its own ring and kernel for the device-planned MoE tail.
     void add_peer(PeerExperts* peer) { xpeers_.push_back(peer); }
     /// Before init, enable CPU expert prefetch for the device-planned tail. Between doorbells, parked workers use
@@ -124,7 +129,7 @@ public:
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err, int max_seg = basalt::kernels::kSegMaxT,
-              int max_solo = basalt::kernels::kVerifySegMaxT);
+              int max_solo = basalt::kernels::kVerifySegMaxT, Dflash2Drafter* drafter = nullptr);
     /// Device bytes for one session with max_cells cells, max_t rows and k experts per token. Both startup cache
     /// sizing and --gpu-plan use this estimate from the model geometry, head format and flags.
     static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
@@ -382,9 +387,7 @@ public:
         if (next_) next_->set_slot_adapter(slot, adapter);
     }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
-        if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
-        // a phased request runs one slot (the loop adapter does too): the last request's split is the active one
-        phase_.reset(sp.think_temperature, sp.think_close_id, sp.think_close_seq, sp.think_close_seq_n);
+        basalt::models::qwen4exp::set_slot_params(slot_sp_, slot, sp);
         if (next_) next_->set_slot_sampling(slot, sp);
     }
     /// The next batch window's penalty histories: one row of `len` int32 per window row (penalty_rows), on the last
@@ -485,9 +488,10 @@ private:
     void size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t);
     // lays the arena out from `base` (null: counts only) for the head of form `head_form_`; its bytes
     uint64_t carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t);
-    /// The windows run the tail now: always when the stage started with experts out of VRAM, and on a stage that started
-    /// with every expert resident only while some are out (ar_off_); its zero-doorbell windows use nothing of the tail.
-    bool tail_on() const { return dm_ != nullptr && !ar_on(); }
+    bool kv_loan_expected_ = false;   // the configured KV would take memory from the expert cache
+    /// Plan a peer-only tail on the host while any expert has no copy on either card.
+    bool peer_only_tail_ = false;
+    bool tail_on() const { return dm_ != nullptr && !ar_on() && !(peer_only_tail_ && ar_off_); }
     /// An R-row batch window plans its experts on the device. The peers' persistent kernels take no adapter: with one that
     /// has factors for routed experts the host plans the window, and the peer computes its share by plain launches.
     bool batch_tail(int R) const;

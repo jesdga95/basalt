@@ -12,6 +12,7 @@
 
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/core/weights.hpp"
+#include "basalt/core/start_refusal.hpp"
 
 #include <cuda_runtime.h>
 
@@ -94,7 +95,8 @@ basalt::core::PackFiles pack_of(const fs::path& dir) {
 }
 
 // the generate driver's order (src/program/generate): served_names, keep_unquantized_ple_key, pool_bytes, load, NativeDense::load.
-void load(const fs::path& pack, const std::string& shard, Loaded& l) {
+void load(const fs::path& pack, const std::string& shard, Loaded& l,
+          NativeDense::LoadRole role = NativeDense::LoadRole::Required) {
     const std::vector<std::string> shards{shard};
     if (!NativeDense::served_names(shards, true, l.skip, l.err)) return;
     if (!NativeDense::keep_unquantized_ple_key(pack_of(pack), l.skip, l.err)) return;
@@ -102,7 +104,7 @@ void load(const fs::path& pack, const std::string& shard, Loaded& l) {
     if (!WeightTable::pool_bytes(pack_of(pack), pool, l.err, &l.skip)) return;
     if (cudaMalloc(&l.arena, pool ? pool : 256) != cudaSuccess) { l.err = "cudaMalloc"; return; }
     if (!l.wt.load(pack_of(pack), l.arena, pool ? pool : 256, l.err, &l.skip)) return;
-    l.ok = l.dense.load(shards, l.wt, l.err, true);
+    l.ok = l.dense.load(shards, l.wt, l.err, true, 0, -1, nullptr, 0, nullptr, role);
 }
 }  // namespace
 
@@ -157,6 +159,23 @@ int main() {
         const auto* k = l.wt.find(KEY);
         check(k && !k->resident && k->native_data && k->native_type == 8, "the key is served natively");
         check(l.dense.tensor_count() == 2, "two native matrices");
+    }
+
+    // Check the optional path first because a settings refusal lasts until process exit.
+    {
+        check(basalt::core::start_exit_code(1) == 1, "ordinary failures remain retryable");
+        const std::string shard = (tmp.path / "mismatch.gguf").string();
+        fixture::write(shard, arch_keys(), {{QKV, {NE0, NE1 + 1}, 8, 1}, {KEY, {NE0, NE1}, 8, 2}});
+        Loaded optional;
+        load(tmp.path / "q8", shard, optional, NativeDense::LoadRole::Optional);
+        check(!optional.ok && basalt::core::start_exit_code(1) == 1,
+              "an optional prompt split can fall back without marking the process refused");
+        Loaded l;
+        load(tmp.path / "q8", shard, l);
+        check(!l.ok && l.err == std::string("native dense: incompatible matrix ") + QKV,
+              "a matrix with an extra row reports the incompatible tensor");
+        check(basalt::core::start_exit_code(1) == basalt::core::kExitSettingsRefused,
+              "the server will not retry the same incompatible pack");
     }
 
     std::printf("3. index_code_bits edge cases\n");

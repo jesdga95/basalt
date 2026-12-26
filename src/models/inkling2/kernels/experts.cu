@@ -2,6 +2,7 @@
 // kernels/cuda/expert_tile.cuh) with the experts' finish in the down's blocks: each segment's experts' sum, its
 // convolution over the rows before it in the window (the ring before the window) and the residual, run by the down block
 // that completes the segment's ticket for a range of channels: the same arithmetic whichever block runs it.
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "kernels/cuda/expert_tile.cuh"
@@ -177,14 +178,8 @@ xt::Plan plan_of(const ExpertCall& e) {
 
 template<int TY, class C>
 void gate_up_one(const ExpertCall& e, cudaStream_t s) {
-    auto* kern = xt::gate_up_kernel<TY, kWidth, C>;
-    static thread_local int set_dev = -1;
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (set_dev != dev) {
-        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
-        set_dev = dev;
-    }
+    constexpr auto kern = xt::gate_up_kernel<TY, kWidth, C>;
+    (void) bk::cuda_launch::ensure_dynamic_smem<kern>(C::SMEM);
     const int tiles = xt::max_tiles(e.pairs, e.n_expert, C::TT);
     const dim3 grid((unsigned) (tiles * (2 * kFf / C::ROWS)));
     bk::launch_pdl(kern, grid, dim3(C::NT), (size_t) C::SMEM, s, plan_of(e), e.L, static_cast<const uint16_t*>(e.x),
@@ -193,14 +188,8 @@ void gate_up_one(const ExpertCall& e, cudaStream_t s) {
 
 template<int TY, class C>
 void down_one(const ExpertCall& e, const Finish& f, bool fin, cudaStream_t s) {
-    auto* kern = xt::down_kernel<TY, kFf, C, Finish>;
-    static thread_local int set_dev = -1;
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (set_dev != dev) {
-        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
-        set_dev = dev;
-    }
+    constexpr auto kern = xt::down_kernel<TY, kFf, C, Finish>;
+    (void) bk::cuda_launch::ensure_dynamic_smem<kern>(C::SMEM);
     const int tiles = xt::max_tiles(e.pairs, e.n_expert, C::TT);
     const dim3 grid((unsigned) (tiles * (kWidth / C::ROWS)));
     bk::launch_pdl(kern, grid, dim3(C::NT), (size_t) C::SMEM, s, plan_of(e), e.L, static_cast<const uint16_t*>(e.h),

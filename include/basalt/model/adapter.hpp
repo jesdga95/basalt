@@ -12,6 +12,7 @@
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/model/beside.hpp"
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
@@ -103,6 +104,8 @@ struct LoadRequest {
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
+    std::string expert_profile_save;  ///< nonempty: learn from the serving session's decode lookups
+    double expert_profile_save_min = 0;
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
@@ -155,6 +158,8 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// Upper bound on reply tokens left including this window, or zero if unknown. A scheduling hint only.
+    int64_t output_remaining = 0;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
@@ -162,6 +167,13 @@ struct DecodeRequest {
 struct ImageGrid {
     int nx = 0, ny = 0;
     int w = 0, h = 0;
+};
+
+struct ImageEncoding {
+    std::vector<float> rows;
+    int n_rows = 0;
+    ImageGrid grid{};
+    int encoder_ms = -1;  ///< For concurrent pictures, measure each one's preparation and encoding without its peer's wait.
 };
 
 /// One encoded picture or video block embedded inside a mixed text + image PrefillRequest.
@@ -223,6 +235,9 @@ public:
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
+    /// The prompt tokens such a read may take between two rounds of the running slots (beside.hpp). A model whose chunk holds the
+    /// card long for its tokens returns fewer than the default, so that the slots do not wait for it.
+    virtual int64_t beside_step_tokens() const { return kStepTokens; }
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }
@@ -238,6 +253,9 @@ public:
     virtual bool prefill_mixed_images() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
     virtual int prefill_mixed_chunk_rows() const { return 0; }
+    /// True when prefill_chunk takes pictures wherever they lie among its tokens, also part of one: the server then cuts,
+    /// paces and resumes a read with pictures as it does a text's, and never calls prefill_embeddings.
+    virtual bool prefill_pictures_as_text() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between
@@ -323,6 +341,8 @@ public:
     virtual Result prepare() { return {}; }
     /// Called once on the first session when a request finishes with no slot still decoding.
     virtual void between_requests() {}
+    /// Once on clean serving shutdown, after any split work has drained.
+    virtual void end_serving() {}
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.
@@ -567,6 +587,18 @@ public:
     /// when none. Without them the read borrows from the experts (and gives them back after it), so while it is above 0
     /// idle conversations leave VRAM before the read starts, as for kv_room_wanted.
     virtual uint64_t prompt_room_wanted(int64_t tokens) { (void) tokens; return 0; }
+    /// The device bytes a cold prompt of `prompt_tokens` tokens (backing up to `positions` positions; 0 when called
+    /// right before a read) needs to reclaim from unripe idle conversations (`idle[0..n_idle)`) before the prompt
+    /// starts, to avoid shrinking the prompt chunk, collapsing the expert cache, or falling back to decode windows;
+    /// 0 when the prompt runs cleanly beside them (preserving their idle grace).
+    virtual uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                           const ModelSession* const* idle = nullptr, int n_idle = 0) {
+        (void) positions;
+        (void) prompt_tokens;
+        (void) idle;
+        (void) n_idle;
+        return 0;
+    }
     /// Between windows, once caches gave room back: the experts take what is free.
     virtual void kv_room_take() {}
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
@@ -586,6 +618,15 @@ public:
         (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
+    /// Two independent pictures from one request. Implementations may encode them concurrently, but must leave `first`
+    /// and `second` in request order. NotImplemented means neither picture was started and the caller may encode serially.
+    virtual Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
+                                     size_t second_bytes, ImageEncoding& first, ImageEncoding& second) {
+        (void) first_data; (void) first_bytes; (void) second_data; (void) second_bytes; (void) first; (void) second;
+        return {Status::NotImplemented, "this model has no paired image encoder"};
+    }
+    /// Whether shared serving should read the next image before completing this one, to offer both to encode_image_pair.
+    virtual bool pairs_images() const { return false; }
     /// For a model whose encoder reads the shared preprocessor's patches (basalt/vision/preprocess.hpp and video.hpp):
     /// one picture's [n][768] or one two-frame video group's [n][1536] patch rows, in merge order, of a w x h canvas,
     /// to n / 4 embedding rows.  What lets the server send it video.

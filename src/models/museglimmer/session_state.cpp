@@ -73,9 +73,12 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     keep_before(pos);
+    mirrored_ = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
+    const bool was_stale = stale_;
     stale_ = false;
-    draft_reset(pos);   // the drafter's rings are not part of a checkpoint: its context starts again here
+    if (was_stale) draft_reset(pos);
+    else if (ds_) note_rewind(*ds_, pos);   // restore_cells already reset a parked or swapped slot
     return {};
 }
 
@@ -179,6 +182,7 @@ model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     keep_before(0);
+    mirrored_ = 0;
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     if (cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -228,16 +232,36 @@ model::Result Session::kv_back(int64_t positions) {
 void Session::clear_graphs() {
     graphs_.clear();
     direct_.clear();
+    nocapture_.clear();
     split_graphs_.clear();
+    drop_draft_graphs();
+    heads_.reset();
+    mirrored_ = 0;
+    tried_heads_ = false;
+}
+
+void Session::evict_graphs(uint64_t keep_bucket) {
+    for (auto it = graphs_.begin(); it != graphs_.end();) {
+        if (((it->first >> 40) & 0x3fffffull) != keep_bucket) it = graphs_.erase(it);
+        else ++it;
+    }
+    for (auto it = direct_.begin(); it != direct_.end();) {
+        if (((*it >> 40) & 0x3fffffull) != keep_bucket) it = direct_.erase(it);
+        else ++it;
+    }
 }
 
 void Session::kv_trim(int64_t positions) {
     keep_before(positions);
+    mirrored_ = std::clamp<int64_t>(positions, 0, mirrored_);
+    nocapture_.clear();   // each request may find the memory for a graph that an earlier one did not
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
         split_sync();
         clear_graphs();
         draft_reset(0);   // the drafter's rings go with the fixed region
+    } else if (ds_ && positions < ds_->end) {
+        ds_->rewind(positions);
     }
     for (int c = 0; c < m_.cut().cards(); ++c) {
         const core::OnDevice on(m_.device_of(c));

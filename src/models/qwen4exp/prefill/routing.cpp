@@ -104,17 +104,42 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
         ++m.cnt[(size_t) e];
     }
-    // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K)
+    // multi-GPU: balance the peer's resident experts against main GPU compute + PCIe streaming; the peer's rows go
+    // last (before any CPU rows) as one contiguous block [rows_local, rows_local + rows_peer).
     if (ppc && pre_mmq) {
         on_peer.assign((size_t) m.g->n_expert, 0);
+        int64_t n_main_exp = 0, main_comp_rows = 0;
+        uint64_t ram_bytes = 0;
+        std::vector<PeerCand> cands;
+        cands.reserve((size_t) m.g->n_expert);
+        const bool ahead_ok = ahead_n > 0 && m.ahead_layer[l & 1] == l;
+        const bool peer_excl = m.ring_peer != nullptr && m.ring_peer->exclusive();
+        const double cpu_share = (cpu_maybe && m.cpu_share_now > 0.0) ? m.cpu_share_now : 0.0;
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
-            if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) ||
-                !ppc->peer || !ppc->peer->has(l, e))
+            if (c == 0) continue;
+            const bool on_main = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
+            if (on_main) {
+                ++n_main_exp;
+                main_comp_rows += fp4_l ? peer_pad_fp4_rows(c) : (int64_t) c;
                 continue;
-            if (rows_peer + c > ppc->cap_rows) { continue; }
-            on_peer[(size_t) e] = 1;
-            rows_peer += c;
+            }
+            const uint64_t eb = (uint64_t) lay.blob_size(l, e);
+            if (ppc->peer && ppc->peer->has(l, e)) {
+                cands.push_back(PeerCand{e, c, eb});
+            } else {
+                const bool in_ahead = ahead_ok && m.ahead_slot[l & 1][(size_t) e] >= 0;
+                ++n_main_exp;
+                main_comp_rows += fp4_l ? peer_pad_fp4_rows(c) : (int64_t) c;
+                if (!in_ahead) ram_bytes += eb;
+            }
+        }
+        const PeerDecision dec = balance_peer_layer(
+            ppc->rates, fp4_l, peer_excl, ppc->cap_rows, n_main_exp, main_comp_rows, ram_bytes,
+            N * (int64_t) sizeof(float), peer_act_payload_bytes(T, N), cands, cpu_share);
+        for (int i = 0; i < dec.take; ++i) {
+            on_peer[(size_t) cands[(size_t) i].expert] = 1;
+            rows_peer += cands[(size_t) i].rows;
         }
         rows_local = T * K - rows_peer;
     }

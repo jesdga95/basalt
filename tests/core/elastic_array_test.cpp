@@ -1,6 +1,7 @@
 // core::ElasticArray: growing by steps keeps every byte already backed at its address, zeroes the new bytes, and `growth`
 // names exactly what a grow maps; a trim followed by a grow zeroes again; a grow or a session's back that fails part way
 // gives back what it mapped. Needs a CUDA device; skips (77) without one.
+#include "basalt/core/device.hpp"
 #include "basalt/core/elastic_array.hpp"
 #include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/pooled_kv.hpp"
@@ -263,6 +264,36 @@ int main() {
         check(d.ensure(gran * 5, 0, err, nullptr, &res) && d.backed() == gran * 5, "the grow succeeds once the pages come");
         d.trim(0, &res);
         check(res.owned_pages() == 0, "a trim releases them");
+    }
+    if (int dev = 0; cudaGetDevice(&dev) == cudaSuccess && !basalt::core::device_is_integrated(dev)) {
+        // a grow past what the card has is out of memory wherever the driver says so (making the pages, or giving access to
+        // them): nothing stays mapped, and the array still grows
+        uint64_t free_b = 0, total_b = 0;
+        check(basalt::core::device_memory(-1, free_b, total_b, err), "read the card's memory");
+        const uint64_t past = (total_b / gran + 1) * gran;
+        ElasticArray d;
+        check(d.open(past, err, 1), "open a range larger than the card");
+        check(!d.ensure(past, 0, err) && d.out_of_memory(), "a grow past the card's memory is out of memory");
+        check(d.backed() == 0 && d.usable(), "what it mapped went back");
+        check(d.ensure(gran, 0, err) && d.backed() == gran, "the array still grows");
+    }
+    if (int dev = 0; cudaGetDevice(&dev) == cudaSuccess && !basalt::core::device_is_integrated(dev)) {
+        // the copy of a shared page the card lacks the memory for is out of memory too: the page stays shared, and the copy
+        // works once there is room (the card is filled with real pages: a driver may refuse to map a part of a larger one)
+        uint64_t free_b = 0, total_b = 0;
+        check(basalt::core::device_memory(-1, free_b, total_b, err), "read the card's memory");
+        const uint64_t all = (total_b / gran + 1) * gran;
+        ElasticArray src, dst, fill;
+        check(src.open(gran, err, 1, true) && dst.open(gran, err, 1, true) && fill.open(all, err, 1),
+              "open two arrays and one larger than the card");
+        check(src.ensure(gran, 0, err) && dst.share_prefix_from(src, gran, err) == gran, "share one granule");
+        for (uint64_t step = all; step >= gran; step = step / 2 / gran * gran)
+            while (fill.backed() + step <= all && fill.ensure(fill.backed() + step, 0, err)) {}
+        check(fill.out_of_memory() && fill.usable() && fill.backed() > 0, "fill the card");
+        check(!dst.privatize_from(0, 0, err) && dst.out_of_memory() && dst.usable(), "a copy on a full card is out of memory");
+        check(dst.shared_bytes() == gran, "the page stays shared");
+        fill.trim(0);
+        check(dst.privatize_from(0, 0, err) && dst.shared_bytes() == 0, "the copy works once the card has the page");
     }
     {   // a session's back that maps its first cache and fails on its second gives the first one's pages back, so nothing
         // stays pinned that a trim could not reach; pages_growth counts from nothing, growth from what is backed

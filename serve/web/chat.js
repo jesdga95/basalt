@@ -566,14 +566,23 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     });
     while (log.children.length > parts.length) log.lastElementChild.remove();
   }
+  // the log stays at its end while a reply grows, until the reader scrolls up by any amount; close to the end again, it follows again
+  let atEnd = true, wasTop = 0;
+  const left = () => log.scrollHeight - log.scrollTop - log.clientHeight;
+  function scrolled() {
+    const up = log.scrollTop < wasTop;
+    wasTop = log.scrollTop;
+    atEnd = left() <= 1 || !up && (atEnd || left() < 60);
+  }
   function draw(follow = true) {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
-      const near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
       const loc = S.msgs.length ? localeSig() : "";
+      if (left() <= 1) atEnd = true;
       patch(S.msgs.length ? turns().map(g => msgHtml(g, loc)) : [`<p class="nil">${chatEsc(t("chat.empty"))}</p>`]);
-      if (follow && near) log.scrollTop = log.scrollHeight;
-      usage(); buddy();
+      if (!follow) atEnd = left() < 60;                 // a row was opened or shut: the reader stays with it
+      else if (atEnd) log.scrollTop = log.scrollHeight;
+      buddy(); usage();
       if (typeof BTConfig !== "undefined") BTConfig.cards();
     });
   }
@@ -642,15 +651,30 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   }
   const saltyTokens = chatTokens(SALTY_PROMPT) + chatTokens(JSON.stringify(SALTY_TOOLS));
   const kfmt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(n % 1e6 ? 1 : 0)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}K` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
-  // Salty the ninja, at the drawer's foot while Salty is on and the chat is empty: a tip, the next one on a click; the first
-  // message sends him away (he fades out)
+  // Salty stands on the message field and shows what goes on (buddy.js). While Salty is on and the chat is empty he has a tip in a bubble,
+  // the next one on a click; the first message takes the bubble away
   const TIPS = ["chat.buddyHello", "chat.buddyTipSlow", "chat.buddyTipKv", "chat.buddyTipReads"];
-  let tip = 0;
+  let tip = 0, ended = false;            // ended: a reply ended on this page, so its end is news
+  const DOING = { live_state: "look", search_docs: "search", read_doc: "read", suggest_config: "write" };
+  function mood() {
+    const M = BTBar.snapshot() || {}, live = M.live || {}, of = r => S.msgs.findLast(m => m.role === r), m = of("assistant");
+    if (live.state === "loading") { if (!streaming) ended = false; return "load"; }
+    if (streaming) {
+      const call = m && (m.tool_calls || []).find(c => !S.msgs.some(x => x.role === "tool" && x.tool_call_id === c.id));
+      if (call) return DOING[call.function.name] || "look";
+      if (m && m.content && !(m.content.startsWith("<think>") && !m.content.includes("</think>"))) return "write";
+      return m && !m.reasoning && !m.content && S.msgs[S.msgs.length - 2] === of("user") ? "send" : "think";
+    }
+    const card = S.msgs.slice(S.msgs.findLastIndex(x => x.role === "user") + 1).findLast(x => x.card && !x.card.p.paste);
+    if (card && card.card.state !== "saved") return "waiting";
+    if (ended && m && !m.stopped) return m.error ? "failed" : "done";
+    return live.state === "asleep" || M.models && !target() ? "sleep" : "idle";
+  }
   function buddy() {
-    const b = root.querySelector(".buddy"), show = on() && !S.msgs.length;
-    b.classList.toggle("gone", !show); root.classList.toggle("buddy-on", show);
-    const bub = b.querySelector(".bub"), text = t(TIPS[tip]);
+    const show = on() && !S.msgs.length && !BTBuddy.hidden(), bub = root.querySelector(".bub"), text = t(TIPS[tip]);
+    root.classList.toggle("buddy-on", show);
     if (bub.textContent !== text) bub.textContent = text;
+    BTBuddy.update({ open: S.open, empty: !S.msgs.length, talk: show, mood: mood() });
   }
   function nextTip() { tip = (tip + 1) % TIPS.length; buddy(); }
   function usage() {
@@ -663,7 +687,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const clock = () => { const d = new Date(), p = x => String(x).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
   const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("basalt.bench"), clock(), sending || target()));
   function chrome() {
-    buddy();                                          // Salty switched on or off: the ninja comes and goes with it
+    buddy();                                          // Salty switched on or off: his tip comes and goes with it
     const th = root.querySelector("[data-think]"), tl = t(S.think ? "chat.thinkOn" : "chat.thinkOff");
     th.title = tl; th.setAttribute("aria-label", tl);
     th.setAttribute("aria-pressed", String(S.think));
@@ -689,7 +713,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const label = chatEsc(t("chat.pickModel"));
     const h = !many ? "" : `<button type="button" class="pkb" data-pick aria-haspopup="menu" aria-expanded="${picking}" aria-label="${label}" title="${label}"${streaming ? " disabled" : ""}>`
       + `<span>${chatEsc(model)}</span><i class="chev" aria-hidden="true"></i></button>`
-      + (picking ? `<div class="pp sm" role="menu" aria-label="${label}">${opts.map(m => `<button type="button" class="mi" role="menuitemradio" aria-checked="${m.id === model}" data-pm="${chatEsc(m.id)}"${m.asleep ? ` aria-label="${chatEsc(`${m.id}, ${t("ui.asleep")}`)}"` : ""}>`
+      + (picking ? `<div class="pp sm" role="menu" aria-label="${label}">${opts.map(m => `<button type="button" class="mi" role="menuitemradio" title="${chatEsc(m.id)}" aria-checked="${m.id === model}" data-pm="${chatEsc(m.id)}"${m.asleep ? ` aria-label="${chatEsc(`${m.id}, ${t("ui.asleep")}`)}"` : ""}>`
         + `<span class="tx"><span>${chatEsc(m.id)}</span></span>${m.asleep ? ZZZ : ""}${m.id === model ? CHAT_CHECK : ""}</button>`).join("")}</div>` : "");
     if (pk._h !== h) { pk.innerHTML = h; pk._h = h; }     // a frame that changes nothing keeps the menu's focus
   }
@@ -697,6 +721,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function sync() {
     if (S.pick && BTBar.snapshot() && !choices().some(m => m.id === S.pick)) { S.pick = ""; save(); }
     if (root) header();
+    if (root && S.open) buddy();
   }
   function pickMenu(open) {
     picking = open; header();
@@ -762,7 +787,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     if (!text) return;
     if (!model) return;
     sending = model;
-    S.msgs.push({ role: "user", content: text });
+    S.msgs.push({ role: "user", content: text }); ended = false;
     ta.value = ""; S.draft = ""; resize();
     streaming = true; ctl = new AbortController();
     const signal = ctl.signal, salty = on();
@@ -772,7 +797,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       stream: (m, messages, last) => { draw(); return streamOnce(m, messages, signal, last ? undefined : chatTools(salty)); },
       exec: c => runTool(c, signal), change: () => draw(),
       capText: t("chat.toolsCap"), failText: e => t("chat.failed", { error: e.message }) });
-    streaming = false; streamingSalty = false; ctl = null;
+    streaming = false; streamingSalty = false; ctl = null; ended = true;
     save(); chrome(); draw();
   }
 
@@ -780,9 +805,9 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function setOpen(v) {
     S.open = !!v; picking = false; root.classList.toggle("open", S.open); root.inert = !S.open; save();
     if (typeof BTBar !== "undefined") BTBar.refresh();
-    if (S.open) { probeDocs(); chrome(); draw(); setTimeout(() => ta.focus(), 0); }
+    if (S.open) { probeDocs(); chrome(); draw(); setTimeout(() => ta.focus(), 0); } else buddy();
   }
-  function newChat() { ctl?.abort(); S.msgs = []; S.draft = ""; ta.value = ""; resize(); save(); chrome(); draw(); ta.focus(); }
+  function newChat() { ctl?.abort(); ended = false; S.msgs = []; S.draft = ""; ta.value = ""; resize(); save(); chrome(); draw(); ta.focus(); }
 
   function build() {
     root = document.createElement("aside");
@@ -791,13 +816,15 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       + `<button type="button" class="x nw" data-new data-i18n-aria-label="chat.newChat" data-i18n-title="chat.newChat"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
       + `<button type="button" class="x" data-close data-i18n-aria-label="chat.close" data-i18n-title="chat.close"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
-      + `<div class="buddy gone"><div class="bub"></div><button type="button" class="nin" data-buddy aria-label="Salty"><img src="web/salty.png" alt="" width="72" height="72"></button></div>`
+      + `<button type="button" class="bub" data-buddy></button>`
       + `<div class="cin"><div class="cbox"><textarea rows="1" data-i18n-aria-label="chat.message" data-i18n-placeholder="chat.placeholder"></textarea></div><button type="button" class="btn sm" data-send></button></div><div class="copt"><button type="button" class="tg" data-think aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg><span data-i18n="chat.thinking"></span></button><button type="button" class="tg" data-ctx aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.48 9.21L22.11 10.72L22.11 13.76L19.48 15.27L16.85 13.76L16.85 10.72Z M15.74 15.69L18.37 17.20L18.37 20.24L15.74 21.75L13.12 20.24L13.12 17.20Z M8.26 15.69L10.88 17.20L10.88 20.24L8.26 21.75L5.63 20.24L5.63 17.20Z M4.52 9.21L7.15 10.72L7.15 13.76L4.52 15.27L1.89 13.76L1.89 10.72Z M8.26 2.73L10.88 4.24L10.88 7.28L8.26 8.79L5.63 7.28L5.63 4.24Z M15.74 2.73L18.37 4.24L18.37 7.28L15.74 8.79L13.12 7.28L13.12 4.24Z" stroke-linejoin="round"/><path d="M12.00 9.21L14.62 10.72L14.62 13.76L12.00 15.27L9.38 13.76L9.38 10.72Z" fill="currentColor" stroke-linejoin="round"/></svg><span>Salty</span></button><span class="grow"></span><span class="cu" data-i18n-title="chat.ctxUse"></span></div>`;
     document.body.append(root);
     BTI18N.apply(root);
     log = root.querySelector(".clog"); ta = root.querySelector("textarea");
+    BTBuddy.attach(root, { log, box: root.querySelector(".cbox"), send: root.querySelector("[data-send]"), bub: root.querySelector(".bub"), tip: nextTip, changed: buddy });
+    log.addEventListener("scroll", scrolled, { passive: true });
     ta.value = S.draft || "";
-    ta.addEventListener("input", () => { S.draft = ta.value; save(); resize(); usage(); });
+    ta.addEventListener("input", () => { S.draft = ta.value; save(); resize(); usage(); BTBuddy.typed(ta); });
     ta.addEventListener("keydown", e => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!streaming) send(); }
     });

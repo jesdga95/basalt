@@ -52,10 +52,14 @@ bool __wrap__ZN6basalt4core3vmm8map_onlyEPhmy(uint8_t* va, uint64_t bytes, unsig
     if (g_fail_map_only_at > 0 && --g_fail_map_only_at == 0) { ++g_map_only_hits; return false; }
     return __real__ZN6basalt4core3vmm8map_onlyEPhmy(va, bytes, handle);
 }
-bool __real__ZN6basalt4core3vmm10set_accessEPhmb(uint8_t* va, uint64_t bytes, bool read_only);
-bool __wrap__ZN6basalt4core3vmm10set_accessEPhmb(uint8_t* va, uint64_t bytes, bool read_only) {
-    if (g_fail_set_access_at > 0 && --g_fail_set_access_at == 0) { ++g_set_access_hits; return false; }
-    return __real__ZN6basalt4core3vmm10set_accessEPhmb(va, bytes, read_only);
+bool __real__ZN6basalt4core3vmm10set_accessEPhmbPb(uint8_t* va, uint64_t bytes, bool read_only, bool* out_of_memory);
+bool __wrap__ZN6basalt4core3vmm10set_accessEPhmbPb(uint8_t* va, uint64_t bytes, bool read_only, bool* out_of_memory) {
+    if (g_fail_set_access_at > 0 && --g_fail_set_access_at == 0) {
+        ++g_set_access_hits;
+        if (out_of_memory) *out_of_memory = false;
+        return false;
+    }
+    return __real__ZN6basalt4core3vmm10set_accessEPhmbPb(va, bytes, read_only, out_of_memory);
 }
 unsigned long long __real__ZN6basalt4core3vmm8map_hostEPhmPb(uint8_t* va, uint64_t bytes, bool* out_of_memory);
 unsigned long long __wrap__ZN6basalt4core3vmm8map_hostEPhmPb(uint8_t* va, uint64_t bytes, bool* out_of_memory) {

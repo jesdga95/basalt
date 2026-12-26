@@ -457,6 +457,7 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
 
 void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
+    const uint64_t saved_turn = c.source == ConvCheckpoint::kTurnEnd ? c.used : 0;
     checks.push_back(std::move(c));
     for (;;) {   // the strides have a count of their own: --prompt-cache counts the others
         size_t victim = chain_stride_victim(checks);
@@ -484,7 +485,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
         }
         checks.erase(checks.begin() + (std::ptrdiff_t) victim);
     }
-    trim_check_pool();
+    trim_check_pool(false, saved_turn);
 }
 
 bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
@@ -598,7 +599,7 @@ bool Runtime::slot_turn_checkpoint(int b) {
         for (ConvCheckpoint& k : sl.checks) k.anchor = false;
     const bool has_anchor = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.anchor; });
     const size_t strides = (size_t) std::count_if(sl.checks.begin(), sl.checks.end(), is_stride<ConvCheckpoint>);
-    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) +
+    const size_t most = basalt::program::conv_cache::slot_checkpoints(o.prompt_cache) + (has_media_prefix ? 1 : 0) +
                         (has_media_end ? 1 : 0) + (has_anchor ? 1 : 0) + strides;
     while (sl.checks.size() >= most) {
         const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);
@@ -606,7 +607,7 @@ bool Runtime::slot_turn_checkpoint(int b) {
     }
     c.anchor = sl.pend_anchor;
     sl.checks.push_back(std::move(c));
-    trim_check_pool();
+    trim_check_pool(false, sl.checks.back().used);
     return true;
 }
 
@@ -619,7 +620,7 @@ uint64_t state_bytes(const ConvCheckpoint& c) {
 }
 }  // namespace
 
-void Runtime::trim_check_pool(bool strides_only) {
+void Runtime::trim_check_pool(bool strides_only, uint64_t saved_turn) {
     if (checks_read) return;
     for (;;) {   // the pool every chain shares: the solo session's, the one a request in another slot set aside, every slot's
         std::vector<std::vector<ConvCheckpoint>*> chains{&checks};
@@ -641,7 +642,14 @@ void Runtime::trim_check_pool(bool strides_only) {
         if (held <= most && (check_bytes == 0 || held_bytes <= check_pool * check_bytes)) return;
         auto [chain, at] = pool_stride_victim(chains);
         if (chain == chains.size() && strides_only) return;
-        if (chain == chains.size()) std::tie(chain, at) = basalt::program::conv_cache::pool_victim(stamps, roots);
+        if (chain == chains.size()) {
+            std::vector<bool> idle;
+            if (saved_turn) {
+                idle.resize(chains.size() - bs.size(), false);   // solo and set-aside chains
+                for (const BSlot& s : bs) idle.push_back(s.cached && !s.active && !s.partial);
+            }
+            std::tie(chain, at) = basalt::program::conv_cache::pool_victim(stamps, roots, idle, saved_turn);
+        }
         std::vector<ConvCheckpoint>& ch = *chains[chain];
         if (ckd_inflight(ch[at].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again

@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 from serve.api.logprobs import REQUEST_KEY  # noqa: E402
 from serve.engine.process import ProcessEngine, WakeEvent  # noqa: E402
 from tools.batch_identity import fixture_ids  # noqa: E402
-from tools.greedy_identity import set_args  # noqa: E402
+from tools.greedy_identity import arch_fixtures, set_args  # noqa: E402
 from tools.model_file import ModelFile  # noqa: E402
 
 SLOTS, PROMPT_TOKENS, OUTPUT_TOKENS = 6, 97171, 32
@@ -43,9 +43,7 @@ def fixture_seed(pack):
     model = ModelFile(str(pack))
     meta = json.loads(model.read("meta"))
     arch = (meta.get("gguf_kv") or {}).get("general.architecture", "")
-    folder = ROOT / "data" / "bench"
-    if arch and (folder / arch).is_dir():
-        folder /= arch
+    folder = arch_fixtures(ROOT / "data" / "bench", arch)
     vocab = set(json.loads(model.read("tokenizer/vocab.json")).values())
     types = json.loads(model.read("tokenizer/token_type.json"))
     ids = [int(token) for token in fixture_ids(folder, "prose").split(",")]

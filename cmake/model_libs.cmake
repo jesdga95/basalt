@@ -237,19 +237,25 @@ if(BUILD_TESTING)
   target_link_libraries(head_split_plan_test PRIVATE warnings)
   basalt_cpu_test(NAME head_split_plan_test COMMAND head_split_plan_test)
 
+  add_executable(prefill_peer_balance_test tests/models/qwen4exp/prefill/prefill_peer_balance_test.cpp)
+  target_include_directories(prefill_peer_balance_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(prefill_peer_balance_test PRIVATE warnings)
+  basalt_cpu_test(NAME prefill_peer_balance_test COMMAND prefill_peer_balance_test)
+
 endif()
 endif()
 
 if(BASALT_MODEL_HY4FLASH)
 add_library(hy4flash_kernels STATIC src/models/hy4flash/kernels/mla.cu src/models/hy4flash/kernels/ops.cu
   src/models/hy4flash/kernels/indexer.cu)
+set_target_properties(hy4flash_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(hy4flash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hy4flash_kernels PUBLIC prefill_q8 ${_gpu_runtime_target})
 add_library(model_hy4flash STATIC src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp src/models/hy4flash/pack.cpp
   src/models/hy4flash/model.cpp src/models/hy4flash/memory_plan.cpp src/models/hy4flash/session.cpp src/models/hy4flash/session_attention.cpp src/models/hy4flash/session_batch.cpp src/models/hy4flash/session_bufs.cpp
-  src/models/hy4flash/session_decode.cpp src/models/hy4flash/session_engram.cpp src/models/hy4flash/session_moe.cpp src/models/hy4flash/session_moe_prompt.cpp src/models/hy4flash/session_ops.cpp
+  src/models/hy4flash/session_decode.cpp src/models/hy4flash/session_engram.cpp src/models/hy4flash/session_moe.cpp src/models/hy4flash/session_moe_prompt.cpp src/models/hy4flash/session_moe_stq.cpp src/models/hy4flash/session_ops.cpp
   src/models/hy4flash/session_prompt.cpp src/models/hy4flash/session_ring.cpp src/models/hy4flash/session_run.cpp src/models/hy4flash/session_state.cpp
-  src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp)
+  src/models/hy4flash/stq_peer_prefill.cpp src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp)
 target_include_directories(model_hy4flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels expert_tier tiers window_gemm mmq prefill_fp4 prefill_q8 peer_share session_core kernels core vision_cuda ${_gpu_runtime_target})
 # the DFly2 drafter (src/models/hy4flash/dfly*)
@@ -260,7 +266,8 @@ target_sources(model_hy4flash PRIVATE src/models/hy4flash/dfly.cpp src/models/hy
 target_link_libraries(model_hy4flash PUBLIC hy4flash_dfly_kernels)
 if(BUILD_TESTING)
   add_executable(hy4flash_dfly_test src/models/hy4flash/dfly_test.cpp src/models/hy4flash/dfly_meta.cpp)
-  target_include_directories(hy4flash_dfly_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(hy4flash_dfly_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/core)
   target_link_libraries(hy4flash_dfly_test PRIVATE core)
   basalt_cpu_test(NAME hy4flash_dfly_test COMMAND hy4flash_dfly_test)
   add_executable(hy4flash_dfly_parity src/models/hy4flash/dfly_parity.cpp)
@@ -279,6 +286,7 @@ if(BUILD_TESTING)
   target_include_directories(hy4flash_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(hy4flash_kernels_parity PRIVATE hy4flash_kernels window_gemm mmq prefill_fp4 prefill_q8 kernels ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME hy4flash_kernels_parity COMMAND hy4flash_kernels_parity)
+  set_tests_properties(hy4flash_kernels_parity PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(hy4flash_context_policy_test src/models/hy4flash/context_policy_test.cpp)
   target_include_directories(hy4flash_context_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME hy4flash_context_policy_test COMMAND hy4flash_context_policy_test)
@@ -290,6 +298,11 @@ if(BUILD_TESTING)
   target_include_directories(hy4flash_pretok_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
   target_link_libraries(hy4flash_pretok_test PRIVATE tokenizer)
   basalt_cpu_test(NAME hy4flash_pretok_test COMMAND hy4flash_pretok_test)
+  # the experts.layout parser (v6/v7/v8) and the CPU experts' PAIR1 format (no GPU)
+  add_executable(hy4flash_pack_test src/models/hy4flash/pack_test.cpp src/models/hy4flash/pack.cpp)
+  target_include_directories(hy4flash_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(hy4flash_pack_test PRIVATE model_file kernels_cpu warnings)
+  basalt_cpu_test(NAME hy4flash_pack_test COMMAND hy4flash_pack_test)
 endif()
 endif()
 
@@ -309,12 +322,21 @@ if(BUILD_TESTING)
   add_executable(gemma4_kernels_parity src/models/gemma4/kernels/kernels_parity.cpp
                  src/models/gemma4/kernels/kernels_parity_experts.cpp)
   target_include_directories(gemma4_kernels_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(gemma4_kernels_parity PRIVATE gemma4_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
+  # prefill_fp4 and prefill_fp8: the quantizers gelu_quantize must match byte for byte; --bench times the prompt kernels
+  target_link_libraries(gemma4_kernels_parity PRIVATE gemma4_kernels kernels prefill_mxfp8 prefill_fp4 prefill_fp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME gemma4_kernels_parity COMMAND gemma4_kernels_parity)
   add_executable(gemma4_vision_test src/models/gemma4/vision_test.cpp src/models/gemma4/vision.cpp)
   target_include_directories(gemma4_vision_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gemma4_vision_test PRIVATE vision_core warnings)
   basalt_cpu_test(NAME gemma4_vision_test COMMAND gemma4_vision_test)
+  # the experts off the card with some in the pack's file: the CPU's rows match a tier with every expert in RAM (needs a GPU)
+  add_executable(gemma4_experts_test src/models/gemma4/experts_test.cpp)
+  target_include_directories(gemma4_experts_test PRIVATE ${_gpu_include_directories})
+  target_compile_definitions(gemma4_experts_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(gemma4_experts_test PRIVATE model_gemma4 warnings)
+  basalt_embed_manifest(gemma4_experts_test)
+  basalt_gpu_test(NAME gemma4_experts_test COMMAND gemma4_experts_test)
+  set_tests_properties(gemma4_experts_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the encoder on the real projector: plans, times and the rows for an outside reference (not a ctest: needs the pack)
   add_executable(gemma4_vision_parity src/models/gemma4/vision_parity.cpp src/models/gemma4/vision.cpp)
   target_include_directories(gemma4_vision_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -458,7 +480,7 @@ add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models
   src/models/deepseek41/model.cpp src/models/deepseek41/memory_plan.cpp src/models/deepseek41/session.cpp src/models/deepseek41/session_batch.cpp src/models/deepseek41/session_decode.cpp src/models/deepseek41/session_prompt.cpp
   src/models/deepseek41/session_state.cpp src/models/deepseek41/session_step.cpp src/models/deepseek41/layer_ops.cpp
   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/ops_kernels_attn.cpp src/models/deepseek41/ops_kernels_routed.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
-  src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
+  src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_cpu.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
   src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu src/models/deepseek41/dspark_moe.cu src/models/deepseek41/dspark_markov.cu)
 target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_deepseek41 PUBLIC adapter_bank model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share session_core kernels core ${_gpu_runtime_target})

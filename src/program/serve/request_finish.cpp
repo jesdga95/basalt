@@ -1,4 +1,5 @@
 // src/program/serve/request_finish.cpp - request complete operations.
+#include "err_line.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
@@ -168,7 +169,7 @@ Flow Request::complete() {
     std::fflush(stdout);
     // Drain the main adaptive pipeline once the reply is out. A peer refill can still own an unpublished slot.
     if (!tiers_settle()) {
-        std::printf("ERR an adaptive refill failed\n");
+        emit_err("an adaptive refill failed");
         return Flow::error;
     }
     if (!runtime_.batch_on()) runtime_.stats_peer_slots();
@@ -251,6 +252,13 @@ Flow Request::complete() {
             if (req_decode_only) decode_adapter_on = false;
             sl.imgs = runtime_.live_imgs;
             sl.lp_top = req_logprobs;
+            if (ppl != nullptr) {
+                sl.gate = std::move(ppl_own);
+                sl.gate_t = std::max(1, req_ppl_t);
+                sl.gate_score = req_ppl_score != 0;
+                basalt::log::info("basalt ppl", "slot %d gate at p=%lld x=%d first=%lld gate-token=%d", runtime_.admit_slot,
+                                  (long long) sl.p, (int) sl.x, (long long) sl.gate->first(), (int) sl.gate->token(sl.gate->first()));
+            }
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
                             sl.grammar_resamples = grammar_resamples;
                             sl.script_guard = script_guard;
@@ -262,7 +270,8 @@ Flow Request::complete() {
                                         return basalt::core::conversation_ids_equal(a, n_ids, b);
                                     },
                                     sl.checks, runtime_.req_imgs.size() > 1 ? runtime_.req_imgs.back().start : -1,
-                                    media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id));
+                                    media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id),
+                                    basalt::program::conv_cache::slot_checkpoints(runtime_.o.prompt_cache));
             basalt::log::info("basalt batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
                          (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
         }
@@ -301,7 +310,7 @@ Flow Request::complete() {
     }
     if (in_slot) {   // the solo session and its bookkeeping again
         if (!leave_in_slot()) {
-            std::printf("ERR %s\n", runtime_.err.c_str());
+            emit_err("%s", runtime_.err.c_str());
             return Flow::error;
         }
     } else {

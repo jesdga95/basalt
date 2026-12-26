@@ -5,6 +5,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/platform/file.hpp"
+#include "model_file_fixture.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -25,42 +26,8 @@ void check(bool ok, const std::string& what) {
     if (!ok) ++g_fail;
 }
 
-struct TempDir {
-    fs::path path;
-    TempDir() {
-        path = fs::temp_directory_path() /
-               ("basalt-model-file-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        fs::create_directories(path);
-    }
-    ~TempDir() { std::error_code ignored; fs::remove_all(path, ignored); }
-};
-
-struct Sec { std::string name; std::string data; };
-
-/// Writes a model file with the given sections, each at a multiple of kSectionAlign.
-std::string write_model(const fs::path& path, const std::vector<Sec>& secs, bool truncate = false,
-                        uint32_t version = kModelVersion) {
-    std::vector<char> file((size_t) kHeaderBytes, 0);
-    FileHeader h{};
-    std::memcpy(h.magic, kModelMagic, 8);
-    h.version = version;
-    h.n_sections = (uint32_t) secs.size();
-    for (size_t i = 0; i < secs.size(); ++i) {
-        const uint64_t off = (file.size() + kSectionAlign - 1) / kSectionAlign * kSectionAlign;
-        file.resize((size_t) off, 0);
-        file.insert(file.end(), secs[i].data.begin(), secs[i].data.end());
-        SectionEntry e{};
-        std::memcpy(e.name, secs[i].name.data(), secs[i].name.size());
-        e.offset = off;
-        e.bytes = secs[i].data.size();
-        std::memcpy(file.data() + sizeof h + i * sizeof e, &e, sizeof e);
-    }
-    h.file_bytes = file.size();
-    std::memcpy(file.data(), &h, sizeof h);
-    if (truncate) file.resize(file.size() - 10);
-    std::ofstream(path, std::ios::binary).write(file.data(), (std::streamsize) file.size());
-    return path.string();
-}
+using fixture::TempDir;
+using fixture::write_model;
 
 /// An hc8 section holding one copy (the layout model_file.hpp describes).
 std::string hc8_section(const Hc8Copy& c) {

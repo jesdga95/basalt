@@ -349,12 +349,28 @@ struct Reader {
     }
 };
 
+// The stored frame `c`, turned to be upright.
+Image upright(Image c, const Turn& t) {
+    if (!t.transpose && !t.flip_x && !t.flip_y) return c;
+    Image u;
+    u.w = t.transpose ? c.h : c.w;
+    u.h = t.transpose ? c.w : c.h;
+    u.rgb.resize(c.rgb.size());
+    uint8_t* up = u.rgb.data();
+    for (int y = 0; y < u.h; ++y)
+        for (int x = 0; x < u.w; ++x, up += 3) {
+            const int cx = t.transpose ? y : x, cy = t.transpose ? x : y;
+            std::memcpy(up, &c.rgb[((size_t) (t.flip_y ? c.h - 1 - cy : cy) * c.w + (t.flip_x ? c.w - 1 - cx : cx)) * 3], 3);
+        }
+    return u;
+}
+
 // The sampled frames' conversion: worker threads, each with its own swscale context, take (frame, slot) jobs from a
 // short queue (a few frames in flight bound the memory), convert to RGB with the frame's colour matrix and range as
 // PyAV does, resize to the canvas and write the slot, upright. The first error stops the rest.
 class Converters {
 public:
-    Converters(const Ffmpeg& f, const ff::AbiRow& a, Video& v, int n) : F(f), A(a), V(v), n_(n) {}
+    Converters(const Ffmpeg& f, const ff::AbiRow& a, const VideoOptions& o, Video& v, int n) : F(f), A(a), O(o), V(v), n_(n) {}
     Converters(const Converters&) = delete;
     Converters& operator=(const Converters&) = delete;
     ~Converters() { finish(); }
@@ -509,22 +525,15 @@ private:
                 std::memmove(img.rgb.data() + (size_t) r * w * 3, img.rgb.data() + (size_t) r * stride, (size_t) w * 3);
         img.rgb.resize((size_t) w * h * 3);
         const Turn t = j.turn;
-        const Image c = video_frame_to_canvas(img, t.transpose ? Size{V.canvas.h, V.canvas.w} : V.canvas);
-        uint8_t* up = &V.frames[j.slot * c.rgb.size()];
-        if (!t.transpose && !t.flip_x && !t.flip_y) {
-            std::memcpy(up, c.rgb.data(), c.rgb.size());
-            return "";
-        }
-        for (int y = 0; y < V.canvas.h; ++y)
-            for (int x = 0; x < V.canvas.w; ++x, up += 3) {
-                const int cx = t.transpose ? y : x, cy = t.transpose ? x : y;
-                std::memcpy(up, &c.rgb[((size_t) (t.flip_y ? c.h - 1 - cy : cy) * c.w + (t.flip_x ? c.w - 1 - cx : cx)) * 3], 3);
-            }
+        if (O.resize) img = O.resize(upright(std::move(img), t), V.canvas);
+        else img = upright(video_frame_to_canvas(img, t.transpose ? Size{V.canvas.h, V.canvas.w} : V.canvas), t);
+        std::memcpy(&V.frames[j.slot * img.rgb.size()], img.rgb.data(), img.rgb.size());
         return "";
     }
 
     const Ffmpeg& F;
     const ff::AbiRow& A;
+    const VideoOptions& O;
     Video& V;
     int n_;
     size_t cap_ = 2;
@@ -632,7 +641,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     const int64_t n = (int64_t) out.indices.size();
     // Sampled frames go to converters on worker threads (to RGB with the frame's own colour matrix, then resized
     // to the canvas); a frame NVDEC decoded is copied to the host first, the others never leave the device.
-    Converters conv(*F, a, out, (int) n);
+    Converters conv(*F, a, o, out, (int) n);
     size_t k = 0;
     // The next sample's slot takes frame `f`, turned by `turn`; false with `err` when it cannot.
     const auto place = [&](ff::AVFrame* f, Turn turn) {
@@ -650,7 +659,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
             out.decoder = ff::field<int>(f, ff::kFrameFormat) == a.pix_fmt_cuda ? "nvdec"
                         : o.gpu < 0 ? "cpu"
                         : "cpu, " + (rd.nvdec_why.empty() ? std::string("NVDEC refused the stream") : rd.nvdec_why);
-            out.canvas = o.source_size ? Size{w, h} : fit_video((int) n, w, h, o);
+            out.canvas = o.canvas ? o.canvas(w, h) : fit_video((int) n, w, h, o);
             if (out.canvas.w == 0) { err = "the video's frames are " + std::to_string(w) + "x" + std::to_string(h) + ", too narrow"; return false; }
             if (n * out.canvas.w * (int64_t) out.canvas.h > o.max_held_pixels) {
                 err = "the video's sampled frames would hold " + std::to_string((long long) (n * out.canvas.w * (int64_t) out.canvas.h >> 20)) +
