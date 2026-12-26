@@ -180,9 +180,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     constexpr int kWarpsPerM = RS / (16 * MW);        // warps per matrix
     constexpr int kThreads = 32 * NM * kWarpsPerM * CS;
     extern __shared__ __align__(16) uint8_t smem_raw[];
-    // TM: the tensor copies' 128-byte swizzle needs stages on 1024-byte boundaries (the allowance has room for the shift)
-    // (an offset from smem_raw, not a rounded integer cast back: the reads stay shared loads, not generic ones)
-    uint8_t* const smem = TM ? smem_raw + ((1024u - (smem_u32(smem_raw) & 1023u)) & 1023u) : smem_raw;
+    // TM: the tensor copies' 128-byte swizzle needs stages on 1024-byte boundaries; else a cp.async's 32-byte sector
+    // stays in one shared line (make_kernel's sizes have room for the shift). An offset from smem_raw, not a rounded
+    // integer cast back: the reads stay shared loads, not generic ones.
+    uint8_t* const smem = smem_raw + ((0u - smem_u32(smem_raw)) & (TM ? 1023u : 31u));
     __shared__ int last;
     __shared__ float xchg[NM == 2 && !kPair ? RS * kRows : 1];   // SwiGLU: the up rows for the gate warps
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;

@@ -43,7 +43,7 @@ __global__ void __launch_bounds__(256, 2)
     using S = SplitNv4Smem;
     constexpr int N = S::N;
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    S& s = *reinterpret_cast<S*>(smem_raw);
+    S& s = *reinterpret_cast<S*>(smem_raw + smem_shift(smem_raw));
     const int qi = blockIdx.x, head = blockIdx.z;
     if (qi >= n_q) return;
     const int end = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);

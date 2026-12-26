@@ -20,7 +20,7 @@ const Kernel& nvfp4_swiglu_wide(int nt);
 
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false> Kernel make_kernel() {
     using C = Cfg<F, RS, NM, CH, ST>;
-    constexpr int smem = TM ? ST * NM * (RS * C::CB + (CH / 64) * 512) + 1024 : C::kSmem;
+    constexpr int smem = TM ? ST * NM * (RS * C::CB + (CH / 64) * 512) + 1024 : C::kSmem + 16;   // + the shift to the boundary
     // beside the stages: the SwiGLU hand-off rows (xchg) of unpaired warps, and the flags
     constexpr int fixed = (NM == 2 && !(TM && RS == 128) ? RS * kRows * 4 : 0) + 48;
     static_assert(smem + fixed <= 99 * 1024, "window gemm: more shared memory than a block can have");
