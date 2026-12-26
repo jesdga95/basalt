@@ -222,11 +222,10 @@ about 14,100, 13,300, 12,200 and 8,900 tok/s.
 On when the pack has the DSpark drafter. One block pass drafts up to seven tokens: three dense layers over the anchor and seven
 mask rows, reading keys and values made from the target's visits 5, 23 and 41 and its final state, then a recurrent Markov
 head over the target's head (screened through 2-bit copies of its rows). The draft policy picks each window by expected
-tokens per millisecond (`include/basalt/spec/draft_policy.hpp`). `--spec N` caps the window (default 8: the last accepted token
-plus the block); `--spec 1` turns it off. The target checks every draft: output is plain decoding's.
-A window also takes a draft copied from an earlier repeat of at least 3 tokens of the context when the policy expects
-more from it than from the block: a 2,405-token copy prompt decodes 13 % faster. The model takes no `--suffix-draft` flag, so the
-threshold stays 3.
+tokens per millisecond (`include/basalt/spec/draft_policy.hpp`). `--spec N` caps the window (default 16; 8, the last accepted
+token plus the block, with `--suffix-draft 0`); `--spec 1` turns it off. The target checks every draft: output is plain decoding's.
+A window also takes a draft copied from an earlier repeat of at least `--suffix-draft` tokens (default 3) of the context when
+the policy expects more from it than from the block: a 2,405-token copy prompt decodes 13 % faster.
 
 ## Parallel slots
 
@@ -272,8 +271,8 @@ checkerboard (8 x 8 squares of 204 and 153), as the model saw in training; the m
   (`<invoke name="..."><parameter name="...">...</parameter></invoke>`, bare or inside `<tool_call><function_calls>`, with
   or without `string="true"`, or the same parameters under `<functions.name>`) or as a JSON object holding the name and
   the arguments (`{"name": "...", "arguments" | "args": {...}}`, bare or inside `<tool_call>`) when it names one of the
-  request's tools. Tags quoted in code, or naming no tool of the request, stay text. A call cut off by `max_tokens` is not a call (the finish is `length`), but the arguments it streamed
-  are closed into valid JSON.
+  request's tools. Tags quoted in code, or naming no tool of the request, stay text. A call cut off by `max_tokens` is not a call (the finish is `length`), and the arguments it streamed
+  stay open.
 
 ## Limits
 

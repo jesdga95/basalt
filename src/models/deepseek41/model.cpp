@@ -26,6 +26,7 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
@@ -283,10 +284,20 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.pool_affinity_given = tiers_.pool_affinity_given;
     // the profile ranks the 40 layers; a split card's tier holds a slice of them and takes its slice of the ranking
     s.expert_profile = tiers_.expert_profile;
+    s.learn_profile = !tiers_.expert_profile_save.empty();
     if (cards() > 1) {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
     }
+    // For compact IQ experts the GPU stages ready RAM misses over PCIe through non-evicting scratch under the
+    // adaptive PCIe/CPU split while the CPU handles its share and any file reads.
+    const auto compact_iq = [](int type) {
+        return type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M || type == GGML_TYPE_IQ2_XXS ||
+               type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S;
+    };
+    s.fetch_spill_hits = gpus_.cards.size() <= 1 && std::all_of(s.layers.begin(), s.layers.end(), [&](const auto& layer) {
+        return layer.expert_gu_type.empty() && compact_iq(layer.gu_type) && compact_iq(layer.d_type);
+    });
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
@@ -868,6 +879,8 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
     }
+    if (cards() == 1 && !shared_tier_.empty() && shared_tier_[0].tier)
+        warm_cpu_prefill_rates(*this, *shared_tier_[0].tier, card_device(0), tier_lo(0), tier_layers(0));
     // Allocate and pack the optional 2-bit Q6_K verify-head proxy strictly after expert-tier attachment so zero
     // expert slots are ever displaced and tight or partially GPU-resident cards pay 0 bytes.
     const DevTensor* head = tensor("output.weight");

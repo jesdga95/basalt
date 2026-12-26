@@ -82,6 +82,11 @@ promotions from peers) and evictions back to RAM, not refills of the peer cache.
 shared verify timings and the engine's adaptive totals while the slot was active. These may include
 other slots' work and must not be summed across slots.
 
+When a decoding slot makes room for its KV by moving idle conversations out of VRAM, its timing report
+also gives the count and total wall time of completed parks. The time includes any overlapping work and
+is already part of the requesting slot's elapsed decode time. Parks during prompt admission and refused
+moves are excluded.
+
 Each request pass also prints `basalt serve: to the first token`, ahead of its `prompt` line: the time from the
 engine taking the request to the first token it writes, from the request's own loop or the batch slot it moves to.
 The phases sum to the total: `wait` (a save the previous request left), `match` (prefix matching), `ram` (the RAM
@@ -186,10 +191,10 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 | `--set "FLAG VALUE"` | | Replace or add engine arguments (repeatable). |
 | `--engine PATH`, `--fixtures DIR` | `basalt` beside the bench, `data/bench` | Binary and fixtures. |
 | `-o md` or `json` | md | Output format. |
-| `--power-label W` | read from the GPU | The power limit to print. |
+| `--power-label W` | read from the GPU | The power limit to print. With `--community`, supply the system limit in watts for an [integrated GPU](../arm64.md). Discrete cards require the limit read by NVML. |
 | `--logs DIR`, `--no-windows`, `--print-command` | | Logs, window stats, command printing. |
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
-| `--community`, `--submitter NAME`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
+| `--community`, `--submitter NAME`, `--notes TEXT`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
 
 `basalt-device` (the build folder, or an unpacked release's `bin/`): `--max-context N`, `--list-devices`, `--link-rates`, `--integrated`, `--selftest`.
 

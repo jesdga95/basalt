@@ -7,6 +7,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/shipped_profiles.hpp"
@@ -317,6 +318,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         dr.tokens = window.data();
         dr.n_tokens = T;
         dr.pos = pos;
+        dr.output_remaining = max_new - made;
         dr.sampling = &window_sp;
         window_sp.counter = (uint64_t) made;   // row 0 draws token number `made`, so a seed gives one text at any window
         (T > 1 ? dr.row_tokens : dr.next_token) = rows.data();
@@ -412,11 +414,19 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
+    if (o.serve && !o.expert_profile_save.empty()) {
+        if (!basalt::core::check_profile_save_path(o.expert_profile_save, o.model, err)) return false;
+        lreq.expert_profile_save = o.expert_profile_save;
+        lreq.expert_profile_save_min = o.expert_profile_save_min;
+        uint64_t bytes = 0;
+        if (lreq.expert_profile.empty() && basalt::platform::file_size(o.expert_profile_save, bytes) && bytes > 0)
+            lreq.expert_profile = o.expert_profile_save;
+    }
     const std::string key = profile_key(model_file.meta());
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
         std::vector<std::string> need;
         for (const std::string& name : adapter.shipped_profiles(key)) {
-            if (!(name == key + ".prof" && !o.expert_profile.empty())) need.push_back(name);
+            if (!(name == key + ".prof" && !lreq.expert_profile.empty())) need.push_back(name);
         }
         const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", need);
         if (!miss.empty()) {

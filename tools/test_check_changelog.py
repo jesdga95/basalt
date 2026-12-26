@@ -174,6 +174,15 @@ class Structure(unittest.TestCase):
         rest = INTRO + "\n" + HIGHLIGHTS + "\n```\n## Upgrading\n```\n\n" + TAIL
         self.assertEqual(self.found(rest), [])
 
+    def test_example_fences_do_not_expose_headings_or_hide_the_real_sections(self):
+        for block in (
+            "````markdown\n```\n## Upgrading\n```\n````",
+            "  ~~~md\n```\n## Contributors\n   ~~~~  ",
+            "```markdown\n```text\n## Highlights\n```",
+        ):
+            with self.subTest(block=block):
+                self.assertEqual(self.found(INTRO + "\n" + HIGHLIGHTS + "\n" + block + "\n\n" + TAIL), [])
+
 
 OLD_FLAGS = """
 [engine]

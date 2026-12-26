@@ -29,6 +29,7 @@ using basalt::program::conv_cache::pool_checkpoints;
 using basalt::program::conv_cache::pool_most;
 using basalt::program::conv_cache::pool_victim;
 using basalt::program::conv_cache::pool_only_fits_roots;
+using basalt::program::conv_cache::slot_checkpoints;
 
 namespace {
 int g_fail = 0;
@@ -153,8 +154,10 @@ int run_conv_cache_test() {
         check(pool_checkpoints(4096 * mib, 128 * mib, 6, 0) == 6, "one chain: never past --prompt-cache");
         check(pool_checkpoints(4096 * mib, 128 * mib, 6, 1) == 9, "one slot: the solo chain and slot 0's three, no chain set aside");
         check(pool_checkpoints(4096 * mib, 128 * mib, 6, 2) == 18, "two slots: two chains of --prompt-cache, three per slot");
+        check(slot_checkpoints(1) == 3 && slot_checkpoints(6) == 6 && slot_checkpoints(12) == 12,
+              "a slot keeps at least three checkpoints, and up to --prompt-cache");
         check(pool_most(6, 0) == 6 && pool_most(6, 1) == 9 && pool_most(6, 2) == 18 && pool_most(0, 1) == 0,
-              "the chains' limit: more slots never hold fewer");
+              "the chains' pool bound stays unchanged for default two-slot startup");
         check(pool_checkpoints(200 * mib, 128 * mib, 6, 8) == 0, "a pool of fewer than two checkpoints: 0");
         check(pool_checkpoints(0, 0, 6, 4) == 24, "checkpoints of no bytes: the chains' own limit");
         check(pool_checkpoints(4096 * mib, 128 * mib, 0, 4) == 0, "--prompt-cache 0: none");
@@ -191,6 +194,48 @@ int run_conv_cache_test() {
         check(room == 5 && !pool_only_fits_roots(room, 4), "one turn fits past the roots and the save block");
         check(pool_only_fits_roots(3, 4) && !pool_only_fits_roots(2, 1) && !pool_only_fits_roots(0, 4),
               "a smaller active pool can fill with roots; solo and disabled pools stay quiet");
+    }
+    {
+        // Default two-slot pool bound (18 checkpoints for prompt-cache 6) stays unchanged, while a slot uses spare
+        // capacity up to slot_checkpoints(6) so shortening an older message still finds an earlier turn checkpoint.
+        const uint64_t mib = 1ull << 20;
+        const size_t pool_cap = pool_checkpoints(4096 * mib, 41 * mib, 6, 2);
+        const size_t per_slot = slot_checkpoints(6);
+        check(pool_cap == 18 && per_slot == 6, "default two-slot pool stays 18 while a slot may keep up to 6");
+        std::vector<std::vector<uint64_t>> chains = {{1}, {2}};   // two roots, plenty of spare room inside pool_cap
+        uint64_t stamp = 3;
+        const auto total = [&] {
+            size_t n = 0;
+            for (const auto& c : chains) n += c.size();
+            return n;
+        };
+        for (int turn = 0; turn < 5; ++turn) {
+            while (chains[1].size() >= per_slot)
+                chains[1].erase(chains[1].begin() + (std::ptrdiff_t) eviction_victim(chains[1].data(), chains[1].size(), (int64_t) per_slot));
+            chains[1].push_back(stamp++);
+            while (total() > pool_cap) {
+                const auto [vc, vi] = pool_victim(chains);
+                chains[vc].erase(chains[vc].begin() + (std::ptrdiff_t) vi);
+            }
+        }
+        // Shorten history three turns back (dropping the 3 newest turn ends): an earlier turn end remains past root.
+        check(chains[1].size() == 6 && chains[1].size() - 3 > 1, "slot keeps earlier turns inside spare pool capacity");
+        // Under a tight cap (e.g. 5 checkpoints total), pool_victim still holds the total at or below the cap.
+        std::vector<std::vector<uint64_t>> tight = {{1}, {2}};
+        const size_t tight_cap = 5;
+        for (int turn = 0; turn < 5; ++turn) {
+            while (tight[1].size() >= per_slot)
+                tight[1].erase(tight[1].begin() + (std::ptrdiff_t) eviction_victim(tight[1].data(), tight[1].size(), (int64_t) per_slot));
+            tight[1].push_back(stamp++);
+            size_t tn = tight[0].size() + tight[1].size();
+            while (tn > tight_cap) {
+                const auto [vc, vi] = pool_victim(tight);
+                tight[vc].erase(tight[vc].begin() + (std::ptrdiff_t) vi);
+                --tn;
+            }
+        }
+        check(tight[0].size() + tight[1].size() == tight_cap && tight[1].size() == 4,
+              "under a capped pool the slot uses spare room without exceeding the cap");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

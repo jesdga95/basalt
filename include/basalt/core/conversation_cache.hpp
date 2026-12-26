@@ -652,13 +652,13 @@ public:
         return drop_superseded(ids, images, checkpoints, adapter, /*recycle_limit=*/0, /*keep_newest=*/true);
     }
 
-    /// Each parked conversation with no pictures read with `adapter`: its live tokens, the model's own
-    /// pieces.  A prompt that spells a reply in other pieces is respelled against these before `best` matches it by
+    /// Each parked conversation read with `adapter`: its live tokens, the model's own pieces, and its pictures.
+    /// A prompt that spells a reply in other pieces is respelled against these before `best` matches it by
     /// ids (Request::respell_prompt); the references hold until the cache next changes.
     template <class F>
-    void each_live_ids(uint64_t adapter, F&& f) const {
+    void each_live(uint64_t adapter, F&& f) const {
         for (const auto& e : entries_)
-            if (e.adapter == adapter && e.live.imgs.empty() && !e.live.ids.empty()) f(e.live.ids);
+            if (e.adapter == adapter && !e.live.ids.empty()) f(e.live.ids, e.live.imgs);
     }
 
     /// True when `m` matches a shallower checkpoint than the entry's deepest (shared start, another conversation).

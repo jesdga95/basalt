@@ -129,9 +129,11 @@ if(BUILD_TESTING)
                COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order APPEND PROPERTY LABELS cpu)
     endif()
-    if(BASALT_MODEL_MUSEGLIMMER)   # Muse Glimmer's own kernels, against the same list
+    if(BASALT_MODEL_MUSEGLIMMER)   # Muse Glimmer's own kernels and the shared dense STQ kernels, against the same list
+      find_program(_museglimmer_cuobjdump NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}" NO_CACHE)
       add_test(NAME pdl_order_museglimmer COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
-               --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump $<TARGET_OBJECTS:museglimmer_kernels> COMMAND_EXPAND_LISTS)
+               --cuobjdump ${_museglimmer_cuobjdump} $<TARGET_OBJECTS:museglimmer_kernels>
+               $<TARGET_OBJECTS:stq_dense_kernels> COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order_museglimmer APPEND PROPERTY LABELS cpu)
     endif()
   endif()

@@ -10,6 +10,7 @@
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"          // lend(), the card room a window borrows back from the tier's copies
 #include "basalt/core/tier_reports.hpp"
+#include "basalt/program/expert_spill.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
 #include "basalt/core/cell_copy.hpp"
@@ -282,6 +283,13 @@ std::vector<model::ModelSession::CardExperts> GlmSession::experts_by_card() cons
 bool GlmSession::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     core::ExpertTier* const t = model_.tier();
     return core::tier_map({&t, 1}, total, homes, routed);
+}
+
+std::string GlmSession::info_words() const {
+    const std::string kv = "kv=f32";   // cache_buf.hpp: every cache is float
+    core::ExpertTier* const tiers[] = {model_.tier(), model_.draft_tier()};
+    const std::string words = core::tier_info_words(tiers, kv);
+    return words.empty() ? kv + " " + program::spill_words({}) : words;
 }
 
 model::Result GlmSession::draft_begin(int32_t anchor, int64_t pos, int n) {

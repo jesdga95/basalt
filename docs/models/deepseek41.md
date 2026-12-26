@@ -97,10 +97,11 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
   (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
-- **Experts in the file:** with experts left in the file, the RAM tier is also a cache of it. A decode step that routes to a file
-  expert reads it whole into the place of the layer's pinned expert used longest ago, around the OS file cache, while the CPU
-  computes the experts already in RAM; the CPU then computes the ones read. A pinned expert the CPU keeps computing takes a VRAM
-  slot. `TIER final: N experts read into the RAM tier` counts the reads at exit.
+- **Experts in the file:** The pinned RAM tier caches file experts. A decode step starts each file read in a RAM slot that
+  holds a least recently used expert outside the lookup. On a single card with compact IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS or IQ2_S experts,
+  ready RAM hits can be staged over PCIe through non-evicting fetch scratch under the adaptive PCIe/CPU split while preserving delayed
+  VRAM promotions. The CPU handles its share and waits for the read before computing each file miss. The final TIER report gives the
+  share of GPU bus copies and the count of experts read into RAM.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.
@@ -142,8 +143,9 @@ modes it runs.
 
 - Chunks are 16,384 tokens, halved down to 256 to fit memory.
 - A read of more than 2,048 tokens normally gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
-  a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills from routing
-  order; if the card can no longer hold them, that is an error, not a smaller tier.
+  a main card without homes gives back all its slots. Afterwards the planned slots reopen, empty, and refill from routing
+  order; if the card cannot hold them all beside the prompt workspaces and KV growth, it opens the number that fits and
+  leaves the rest closed until room returns.
 - On one integrated GPU with all-STQ experts spilling directly to SSD, the read keeps the extra experts that fit beside
   its workspace, KV growth and memory reserve. With virtual memory it can release just the tail of that allocation.
   Returning to decode reuses the weights in compatible slots and reads the remaining experts from disk.
@@ -156,8 +158,16 @@ modes it runs.
   bandwidth: largest on multi-channel workstations (quad- or octa-channel DDR5 with dual x16 PCIe links and ample VRAM headroom),
   and smaller on dual-channel desktop systems or x8+x8 split topologies where host RAM or shared PCIe root bandwidth caps
   concurrent expert streaming.
+- On one discrete card, prompt chunks of at least 128 tokens below the read-ahead threshold can split pinned RAM
+  experts between the GPU and CPU. The planner measures CPU costs once per format during model attach (and again only
+  if the active worker count changes), so the first eligible prompt incurs no calibration latency. It considers experts
+  with fewer rows first, copies only distinct input tokens and charges for each returned output row. Peer or split
+  configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the fixed
+  small-row rule. Read-ahead and decode use their own schedules.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
+- Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache, as decode reads those it
+  brings into RAM: a prompt goes through them once, and their copies in the cache would only cost CPU time and free RAM.
 - `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
@@ -193,8 +203,8 @@ and conversation without changing the output distribution; seeded and greedy run
 window takes the drafts that pay: of the windows of 1 to 6 rows, the one with the most expected tokens per millisecond, from those
 chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
-`--spec N` caps the window (default 6: the last accepted token plus the whole block; at most 8). `--spec 0` turns it off. Each
-drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
+`--spec N` caps the window (default 8, the most; 6, the last accepted token plus the whole block, with `--suffix-draft 0`).
+`--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
 `data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own. The start line:
 
 ```

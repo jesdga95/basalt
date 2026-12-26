@@ -17,15 +17,20 @@ fixed. Flags passed after the tool's options replace these defaults.
   python3 tools/ppl_gate.py --model F --base B --out D --architecture other --chunks 1 --repeat 2
       # one chunk scored twice in the same process: the spread between the passes answers in a minute whether a
       #   reused session restarts its recurrent state for every request (a nat says it does not)
+  python3 tools/ppl_gate.py --model F --base B --out D --architecture other --chunks 32 --parallel 16
+      # chunks scored K at a time in batch slots (BGEN), so lossy settings are judged under real concurrency
 """
 from __future__ import annotations
 
 import argparse
 import math
+import queue
 import struct
 import subprocess
 import sys
+import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 ENGINE_BIN = Path(__file__).resolve().parents[1] / "bin" / "basalt"
@@ -184,12 +189,35 @@ def carryover(rows_path: str, repeat: int) -> str:
             f"previous one's caches")
 
 
+def read_rows(path) -> dict[tuple[int, int, int], list[str]]:
+    """Rows by (chunk, pos, pass). The file is append-written, so a repeated (chunk, pos) is the next pass."""
+    rows, seen = {}, Counter()
+    with open(path) as fh:
+        for line in fh:
+            f = line.rstrip("\n").split("\t")
+            if len(f) < 10:
+                continue
+            key = int(f[0]), int(f[1])
+            rows[(*key, seen[key])] = f
+            seen[key] += 1
+    return rows
+
+
+def paired_keys(a: dict, b: dict) -> list[tuple[int, int, int]]:
+    """The rows two runs share. Refuses runs that scored another target or used another reference."""
+    keys = sorted(set(a) & set(b))
+    for k in keys:
+        x, y = a[k], b[k]
+        # the reference NLL is quantised far more coarsely than 1e-5, which only allows for float rounding
+        if x[2] != y[2] or x[8] != y[8] or not math.isclose(float(x[4]), float(y[4]), rel_tol=0, abs_tol=1e-5):
+            sys.exit(f"chunk {k[0]} pos {k[1]} pass {k[2] + 1}: the runs differ in target or reference "
+                     f"(target {x[2]} / {y[2]}, reference nll {x[4]} / {y[4]}, reference top-1 {x[8]} / {y[8]})")
+    return keys
+
+
 def diff(pa: str, pb: str) -> str:
-    def load(p):
-        with open(p) as fh:
-            return {(f[0], f[1]): f for f in (l.rstrip("\n").split("\t") for l in fh) if len(f) >= 10}
-    a, b = load(pa), load(pb)
-    keys = sorted(set(a) & set(b), key=lambda k: (int(k[0]), int(k[1])))
+    a, b = read_rows(pa), read_rows(pb)
+    keys = paired_keys(a, b)
     if not keys:
         return "no common rows"
     def row_same(k):
@@ -201,7 +229,7 @@ def diff(pa: str, pb: str) -> str:
     first = next((k for k in keys if not row_same(k)), None)
     return (f"rows {len(keys)}: identical {same} ({100.0 * same / len(keys):.2f}%), same top-1 {top}, "
             f"max |dNLL| {dn:.6f}, max |dKLD| {dk:.6f}, first difference "
-            f"{'none' if first is None else 'chunk %s pos %s' % first}")
+            f"{'none' if first is None else 'chunk %d pos %d pass %d' % (*first[:2], first[2] + 1)}")
 
 
 def gpu_count() -> int:
@@ -235,6 +263,91 @@ def set_args(args: list[str], extra: list[str]) -> list[str]:
     return out
 
 
+def chunk_waves(nc, parallel):
+    return [list(range(w, min(w + parallel, nc))) for w in range(0, nc, parallel)]
+
+
+def batch_replies(stream):
+    """Read the pipe on a thread so an idle engine can time out on Windows too."""
+    replies = queue.Queue()
+
+    def read():
+        try:
+            for line in stream:
+                replies.put(line)
+        finally:
+            replies.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    return replies
+
+
+def run_wave(commands, send, replies, timeout=300):
+    """Let admitted requests finish before retrying slots for which the engine had no room."""
+    hits = look = off = 0
+    pp_ms = dec_ms = 0.0
+    pending = list(commands)
+    while pending:
+        send("".join(commands[b] for b in pending))
+        outstanding = set(pending)
+        waited = set()
+        deadline = time.monotonic() + timeout
+        while outstanding:
+            left = deadline - time.monotonic()
+            try:
+                if left <= 0:
+                    raise queue.Empty
+                line = replies.get(timeout=left)
+            except queue.Empty:
+                raise RuntimeError(f"no batch progress for {timeout}s, outstanding slots {sorted(outstanding)}") from None
+            if line is None:
+                raise RuntimeError("engine exited during a batch")
+            f = line.split()
+            if not f:
+                continue
+            if f[0] == "ERR":
+                raise RuntimeError(line.strip())
+            if f[0] == "DONE" and len(f) > 4:
+                pp_ms += float(f[3])
+            if f[0] not in ("BADM", "BWAIT", "BDONE"):
+                continue
+            b = int(f[1])
+            if b not in outstanding:
+                raise RuntimeError(f"unexpected slot response: {line.strip()}")
+            deadline = time.monotonic() + timeout
+            if f[0] == "BADM":
+                if f[2] == "0":
+                    raise RuntimeError(f"slot {b} was not admitted")
+                continue
+            outstanding.remove(b)
+            if f[0] == "BWAIT":
+                waited.add(b)
+                continue
+            if f[3] != "length":
+                raise RuntimeError(f"slot {b} ended early: {f[3]}")
+            hits += int(f[8]); look += int(f[9]); off += int(f[10])
+            dec_ms += float(f[4])
+        if len(waited) == len(pending):
+            raise RuntimeError(f"all slots waiting with no request left to release room: {pending}")
+        pending = [b for b in pending if b in waited]
+    return hits, look, off, pp_ms, dec_ms
+
+
+def complete_rows(rows, nc, first, end, passes):
+    """A truncated slot or duplicate row must not count as a successful quality run."""
+    counts = Counter()
+    if not rows.is_file():
+        return False
+    with rows.open() as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) != 10:
+                return False
+            counts[int(fields[0]), int(fields[1])] += 1
+    return len(counts) == nc * (end - first) and all(
+        counts[k, pos] == passes for k in range(nc) for pos in range(first, end))
+
+
 def run(a) -> int:
     n_ctx, n_vocab, n_chunk, chunks = read_base(a.base)
     first = n_ctx // 2
@@ -257,6 +370,9 @@ def run(a) -> int:
     rows = out / "rows.tsv"
     rows.unlink(missing_ok=True)
     args = set_args(args, ["--ppl-out", str(rows)])
+    parallel = max(1, int(getattr(a, "parallel", 1)))
+    if parallel > 1:
+        args = set_args(args, ["--max-running", str(parallel)])
     with open(out / "engine.log", "w") as log:
         log.write(f"ppl_gate: engine={a.engine_bin} T={a.t} chunks={a.chunks} args={' '.join(args)}\n")
         log.flush()
@@ -278,7 +394,33 @@ def run(a) -> int:
             passes = max(1, getattr(a, "repeat", 1))
             t1 = time.time()
             sent = 0
+            if parallel > 1:
+                replies = batch_replies(eng.stdout)
+
+                def send(text):
+                    eng.stdin.write(text)
+                    eng.stdin.flush()
+
             for p in range(passes):
+                if parallel > 1:
+                    max_new = n_ctx - 1 - first
+                    for ks in chunk_waves(nc, parallel):
+                        wave_lines = {}
+                        for slot, k in enumerate(ks):
+                            ids = ",".join(str(t) for t in chunks[k][:first + 1])
+                            wave_lines[slot] = f"BGEN {slot} {max_new} ppl={k} ppl_t={a.t} {ids}\n"
+                        try:
+                            wave_hits, wave_look, wave_off, pp, dec = run_wave(wave_lines, send, replies)
+                        except (RuntimeError, BrokenPipeError) as error:
+                            print(f"pass {p + 1} wave {ks}: {error}; see", out / "engine.log")
+                            eng.kill()
+                            return 1
+                        hits += wave_hits; look += wave_look; off += wave_off
+                        pp_ms += pp; dec_ms += dec
+                        sent += len(ks)
+                        if a.progress and sent % a.progress < len(ks):
+                            print(f"  {sent}/{passes * nc} windows, {time.time() - t1:.0f} s", flush=True)
+                    continue
                 for k in range(nc):
                     ids = ",".join(str(t) for t in chunks[k][:first + 1])
                     eng.stdin.write(f"GEN {n_ctx - 1 - first} ppl={k} ppl_t={a.t} {ids}\n")
@@ -314,17 +456,21 @@ def run(a) -> int:
                     eng.stdin.flush()
                 except OSError:
                     pass
+            # While the reader drains stdout, closing the pipe from this thread can block on readline.
+            try:
+                eng.wait(timeout=SHUTDOWN_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                eng.kill()
+                eng.wait()
             for pipe in (eng.stdin, eng.stdout):
                 if pipe is not None:
                     try:
                         pipe.close()
                     except OSError:
                         pass
-            try:
-                eng.wait(timeout=SHUTDOWN_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                eng.kill()
-                eng.wait()
+    if parallel > 1 and not complete_rows(rows, nc, first, n_ctx - 1, passes):
+        print(f"incomplete or repeated batch scores in {rows}")
+        return 1
     extra = {"T": a.t, "load s": f"{t_load:.0f}", "run s": f"{t_run:.1f}", "passes": f"{passes}",
              "prompt ms/chunk": f"{pp_ms / max(1, sent):.0f}", "decode ms/chunk": f"{dec_ms / max(1, sent):.0f}",
              "decode routed experts": f"{look + off}: VRAM hits {100.0 * hits / max(1, look + off):.1f}%, "
@@ -353,6 +499,8 @@ def main() -> int:
                          "between the passes: 2 answers in a minute whether a reused session restarts its state "
                          "for every request")
     ap.add_argument("--t", type=int, default=3, help="tokens per verify window")
+    ap.add_argument("--parallel", type=int, default=1,
+                    help="chunks scored at once in batch slots (BGEN waves; needs --max-running slots)")
     ap.add_argument("--progress", type=int, default=10, help="a progress line every N chunks (0: none)")
     ap.add_argument("--report", help="print the summary of an existing rows.tsv and exit")
     ap.add_argument("--base-stats", metavar="BASE", help="print what the base file alone says (llama.cpp's "
