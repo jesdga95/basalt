@@ -36,7 +36,8 @@ class ServiceStream:
         ("done", {...}) for the session: finish, completion_tokens over all chunks, the last prompt's
         prompt_tokens, chunks (how many ran), reused. `max_new` caps each chunk unless its sampling
         carries `max_new`; the session's chunks are text or token ids, not both. ValueError when the
-        stream carried no chunks or mixed the two."""
+        stream carried no chunks or mixed the two. If the producer raises StreamTimeout,
+        propagate it instead of sending keep-alives for a failed input stream."""
         mode = None                       # "text" or "ids": the session's chunks are one or the other
         context = ""                      # everything fed so far and everything the model wrote (text mode)
         ids_so_far: list[int] = []        # ... and the session's tokens so far (ids mode)
@@ -135,7 +136,9 @@ class ServiceStream:
                 return
             try:
                 chunk = stream.get(timeout=INPUT_BEAT_S)
-            except StreamTimeout:
+            except StreamTimeout as exc:
+                if stream.failed_with(exc):
+                    raise
                 yield "ping", None
                 continue
             except StreamCancelled:
