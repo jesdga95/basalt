@@ -157,12 +157,8 @@ int Session::prefill_alone_rows() const {
 
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
-int Session::chunk_from() const {
-    constexpr int kCopiedFrom = 320;
-    return m_.experts_off() ? kCopiedFrom : 2 * kRows;
-}
+// Keep the prompt path stable across placement changes. Chunks and windows round differently.
+int Session::chunk_from() const { return m_.tp2() && !m_.experts_off() ? 2 * kRows : 320; }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
@@ -355,8 +351,11 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             if (status != cudaSuccess) (void) cudaGetLastError();
             if (!prompt_->restore_tier(stream_, err, boundary)) return {model::Status::Error, "mistral5: " + err};
             if (status != cudaSuccess) return {model::Status::Error, "mistral5: cannot query free memory for the image encoder"};
-            return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
-                                              " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
+            const uint64_t floor_b = required - room;
+            return {model::Status::Error,
+                    "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) + " MiB" +
+                        (floor_b > 0 ? " + " + std::to_string(floor_b >> 20) + " MiB reserved" : "") + ", " +
+                        std::to_string(free_b >> 20) + " MiB free)"};
         }
     }
     grid = {};

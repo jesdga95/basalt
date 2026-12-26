@@ -486,10 +486,12 @@ int guard_reclaim_cases() {
         return -1.0;
 #endif
     };
-    // half a GiB under the reading: inside the guard's lead without reading as low; set again on every poll, so the
-    // machine's own drift does not carry the reading out of the lead
+    // half a GiB under the physical-RAM reading the guard compares against: inside the guard's lead without reading as
+    // low (even when Windows commit charge is lower than free physical RAM); set again on every poll so drift does not
+    // carry the reading out of the lead
     auto near_floor = [] {
-        const uint64_t a = available_memory();
+        HostMemory hm;
+        const uint64_t a = host_available_memory(hm) ? hm.physical().available : available_memory();
         return a > (512ull << 20) ? a - (512ull << 20) : 0;
     };
     auto report = [&](const char* what, double share, bool ok) {

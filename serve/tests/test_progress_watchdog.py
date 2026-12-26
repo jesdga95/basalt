@@ -439,10 +439,10 @@ class FakeAdmission:
     def room_may_ask(self, *args):
         return True
 
-    def join(self, session, size=0):
+    def join(self, session, blocked=None):
         return 1
 
-    def may_go(self, ticket, busy, behind=None):
+    def may_go(self, ticket, busy):
         return True
 
     def room_refused(self, *args):

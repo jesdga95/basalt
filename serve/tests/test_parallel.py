@@ -266,7 +266,7 @@ class ParallelCase(unittest.TestCase):
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
               nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0,
-              continuous=False, share_head=False, prefix=False, prefill_gate=False):
+              continuous=False, share_head=False, prefix=False, prefill_gate=False, left=False):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -274,6 +274,7 @@ class ParallelCase(unittest.TestCase):
         real = subprocess.Popen
         extra = ["--max-running", str(slots)] + (["--fit", str(fit)] if fit is not None else []) + ["--log", str(self.log)]
         extra += ["--slotcache"] if slot_cache else []
+        extra += ["--left"] if left else []
         extra += ["--fail-window"] if fail else []
         extra += ["--bdone-drafts"] if drafts else []
         extra += ["--draft-counts"] if counts else []
@@ -486,7 +487,7 @@ class ParallelService(ParallelCase):
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_long_read_gives_way_a_bounded_number_of_times(self):
-        """Short requests keep arriving: the read gives way at most YIELDS_MAX times, then runs to the end."""
+        """Short requests keep arriving: the read gives way a bounded number of times (PASS_MIN), then runs to the end."""
         self.start(3, nopp=True)
         long_q = "long " * 700
         out, errors = {}, []
@@ -511,7 +512,7 @@ class ParallelService(ParallelCase):
         self.assertEqual([out[f"short {i}"] for i in range(8)], ["ok, done."] * 8)
         yields = [x for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
         self.assertGreaterEqual(len(yields), 1)
-        self.assertLessEqual(len(yields), ProcessEngine.YIELDS_MAX, yields)
+        self.assertLessEqual(len(yields), max(1, len(long_q) // ProcessEngine.PASS_MIN), yields)
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_long_request_waiting_its_turn_does_not_block_the_free_slot(self):

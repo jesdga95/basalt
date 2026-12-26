@@ -66,6 +66,11 @@ def _chunks_of(lines):
         own = dict(sampling) if sampling else None
         if obj.get("max_tokens") is not None:
             own = {**(own or {}), "max_new": _checked_max_tokens(obj, "max_tokens")}
+        elif own and own.get("max_new") is not None:
+            try:
+                _checked_max_tokens(own, "max_new")
+            except ValueError:
+                raise ValueError("sampling.max_new: expected an integer >= -1") from None
         yield StreamingInput(prompt, own)
 
 
@@ -275,16 +280,19 @@ class RawRoutes:
         self.svc.load()
         cancel = self._client_cancel()
         inp = InputStream()
-        inp.feed(_chunks_of(lines))
-        gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
-                                  live=self.live, pin_session=self._pin_session())
+        self._start_body_feed(inp, _chunks_of(lines))
         try:
+            gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
+                                      live=self.live, pin_session=self._pin_session())
             if stream:
                 self._stream_session(gen, cancel)
             else:
                 self._json(200, self._session_answer(gen))
         finally:
-            inp.cancel()                                  # the pump stops at its next push: the session is over
+            try:
+                inp.cancel()                              # the pump stops at its next push: the session is over
+            finally:
+                self._stop_body_feed()
 
     def _stream_session(self, gen, cancel):
         """The session as SSE: {"chunk": i, "text": ...} per piece, {"chunk": i, "done": ...} at each chunk's
