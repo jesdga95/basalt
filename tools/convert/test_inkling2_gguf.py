@@ -55,7 +55,7 @@ def _random_blocks(rng: np.random.RandomState, type_name: str, n_values: int) ->
 
 def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head: str = "BF16",
                                    exp_modes: list[str] | None = None, pre: str | None = None,
-                                   ud_gate_up: str = "IQ2_XXS", ud_down: str = "Q2_0") -> None:
+                                   ud_gate_up: str = "IQ2_XXS", ud_down: str = "Q2_0", padded: bool = False) -> None:
     """Create a tiny valid inkling2_loop GGUF (2 layers, 2 experts, hidden=64 (MIXED: 256), inter=64).
 
     `head` sets the embedding/head type (unsloth's UD GGUFs ship Q8_0), `exp_modes` gives a type per expert layer
@@ -187,6 +187,9 @@ def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head:
         if l == 1:
             add_mat(f"blk.{l}.loop_q_ctrl_down.weight", [2 * hidden, 16], "F32")
 
+    if padded:
+        for tensor in gw.tensors:
+            tensor.shape.extend([1] * (4 - len(tensor.shape)))
     gw.write(path)
 
 
@@ -197,6 +200,23 @@ class Inkling2GgufTest(unittest.TestCase):
              "--gguf", str(gguf_path), "--out", str(out_path), "--workers", "2", "--force", *extra],
             capture_output=True, text=True,
         )
+
+    @needs_regex
+    def test_four_axis_padding_preserves_inkling_weights(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = pathlib.Path(d) / "tiny.gguf"
+            packs = []
+            for padded in (False, True):
+                out = pathlib.Path(d) / f"tiny-{padded}.basalt"
+                _write_synthetic_inkling2_gguf(src, "UD", padded=padded)
+                r = self._run_convert(src, out)
+                self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+                packs.append(ModelFile(out))
+            for section in ("experts", "experts.layout", "gguf"):
+                self.assertTrue(packs[0].read(section) == packs[1].read(section), section)
+            tensors = json.loads(packs[1].read("meta"))["tensors"]
+            self.assertEqual(tensors["token_embd.weight"]["shape"], [256, 12])
+            self.assertEqual(tensors["blk.0.attn_rel_bias.weight"]["shape"], [64, 8])
 
     @needs_regex
     def test_bf16_gguf_to_nvfp4_basalt(self):
