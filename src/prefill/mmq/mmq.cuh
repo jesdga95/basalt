@@ -250,111 +250,111 @@ struct ggml_cuda_mmq_util_funcs {
         load_tiles(load_tiles), vec_dot(vec_dot), write_back(write_back) {}
 };
 
+// `if constexpr`: a switch would instantiate every format's functions for each tile of this one.
 template <ggml_type type, int J, bool fallback>
 static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_funcs() {
-    switch (type) {
-        case GGML_TYPE_Q2_0:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_q2_0<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_Q8_0:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_q8_0<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_Q5_0:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_q5_0<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_Q5_1:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_q5_1<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_Q2_K:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma<type, J, fallback>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_Q3_K:    // one scale per 16 values: the Q3_K-layout dot
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_q3_K<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_Q4_K:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_q4_K<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_Q5_K:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_q5_K<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_Q6_K:    // one scale per 16 values: the Q3_K-layout dot
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_q6_K<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_IQ1_S:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_iq1_s<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_IQ1_M:   // one scale per 16 values: the Q3_K-layout dot
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_iq1_m<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_IQ2_XXS:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_iq2_xxs<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_IQ2_XS:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_iq2_xs<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_IQ2_S:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_iq2_s<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_IQ3_XXS:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_iq3_xxs<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_IQ3_S:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_iq3_s<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_IQ4_XS:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_iq4_xs<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_IQ4_NL:
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_iq4_nl<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_MXFP4:   // one float scale per 32 values: the IQ4_NL tile layout and dot
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_mxfp4<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        case GGML_TYPE_NVFP4:   // one scale per 16 values: the Q3_K-layout dot
-            return ggml_cuda_mmq_util_funcs(
-                ggml_cuda_mmq_load_tiles_nvfp4<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
-                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
-        default:
-            return ggml_cuda_mmq_util_funcs(nullptr, nullptr, nullptr);
+    if constexpr (type == GGML_TYPE_Q2_0) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_q2_0<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_q8_0<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_Q5_0) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_q5_0<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_Q5_1) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_q5_1<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_Q2_K) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma<type, J, fallback>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_Q3_K) { // one scale per 16 values: the Q3_K-layout dot
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_q3_K<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_Q4_K) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_q4_K<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_Q5_K) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_q5_K<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_Q6_K) { // one scale per 16 values: the Q3_K-layout dot
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_q6_K<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_IQ1_S) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_iq1_s<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_IQ1_M) { // one scale per 16 values: the Q3_K-layout dot
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_iq1_m<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_iq2_xxs<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_iq2_xs<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_IQ2_S) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_iq2_s<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_iq3_xxs<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_iq3_s<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_iq4_xs<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_IQ4_NL) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_iq4_nl<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_MXFP4) { // one float scale per 32 values: the IQ4_NL tile layout and dot
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_mxfp4<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_NVFP4) { // one scale per 16 values: the Q3_K-layout dot
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_nvfp4<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else {
+        return ggml_cuda_mmq_util_funcs(nullptr, nullptr, nullptr);
     }
 }
 
