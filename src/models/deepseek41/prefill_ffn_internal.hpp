@@ -113,7 +113,7 @@ using namespace prefill_ffn_detail;
 class PrefillFfnImpl final : public PrefillFfn {
 public:
     PrefillFfnImpl(const DsModel& m, LayerOps& ops, int cap, int card)
-        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
+        : m_(m), g_(m.geo()), ops_(&ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
     bool init(std::string& err);
@@ -127,6 +127,8 @@ public:
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
+    void detach() override;
+    bool rebind(LayerOps& ops, std::string& err) override;
 private:
     friend struct PromptShared;   // adapter_parity.cpp
     // prefill_ffn_stq.cpp
@@ -195,6 +197,9 @@ private:
                     std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err,
                     void* input_ready_event = nullptr);
     bool finish_share(Share& s, void* stream, std::string& err, void* rows_over = nullptr);
+    bool lab_skip(int il, int T, const float* w, bool staged, std::vector<std::vector<int32_t>>& by, std::vector<int>& used, int32_t* map_h,
+                  cudaStream_t st, std::string& err);
+    void lab_order(int il, const std::vector<std::vector<int32_t>>& by, std::vector<int>& used);
     static double lab_cpu_row_ms();
     bool lab_cpu_share(int il, int T, const float* w, const std::vector<std::vector<int32_t>>& by, const std::vector<int>& used, Share& s,
                        std::vector<uint8_t>& stays, std::vector<int32_t>& tok_row, std::string& err);
@@ -235,7 +240,7 @@ private:
 
     const DsModel& m_;
     const Geometry& g_;
-    LayerOps& ops_;
+    LayerOps* ops_ = nullptr;
     core::ExpertTier* tier_ = nullptr;
     bool tier_tried_ = false;
     prefill::PeerShare* split_share_ = nullptr;
@@ -393,6 +398,7 @@ private:
     void next_free(int stage) { for (auto& n : next_) if (n->drain == stage) n->drain = -1; }
     int next_piece(int il, int e) const;
     void next_end();
+    void lab_detach();
     // The file's experts one layer of a short chunk routes to, read into the pinned ring in the order its launches take them.
     struct LayerFiles {
         std::vector<int> experts;

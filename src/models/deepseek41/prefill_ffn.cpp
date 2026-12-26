@@ -85,7 +85,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     // the host buffers were allocated with the tier, before it took the free RAM
     tier_tried_ = true;
-    tier_ = ops_.expert_tier(err);
+    tier_ = ops_->expert_tier(err);
     if (!tier_) {
         if (err.empty()) err = "deepseek41: the prompt path needs the expert tier";
         return false;
@@ -247,6 +247,66 @@ bool PrefillFfnImpl::init(std::string& err) {
     return true;
 }
 
+void PrefillFfnImpl::detach() {
+    core::OnDevice here(device_);
+    stop_prefetch();
+    if (stq_reads_.busy()) {
+        std::string ignored;
+        stq_reads_.wait(ignored);
+    }
+    primed_.clear();
+    if (copy_) cudaStreamSynchronize(copy_);
+    lab_detach();
+    for (auto ev : file_free_)
+        if (ev) cudaEventSynchronize(ev);
+    if (dq_st_) cudaStreamSynchronize(dq_st_);
+    if (ids_st_) cudaStreamSynchronize(ids_st_);
+    if (cpu_hrows_pending_ && cpu_hrows_done_ev_) {
+        cudaEventSynchronize(cpu_hrows_done_ev_);
+        cpu_hrows_pending_ = false;
+    }
+    for (int i = 0; i < 2; ++i)
+        if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
+    for (const auto& o : pf_out_) pf_events_.push_back(o.first);
+    pf_out_.clear();
+    pf_ready_ = 0;
+    pf_released_ = 0;
+    pf_failed_ = false;
+    pf_stop_ = false;
+    issued_ = 0;
+    consumed_ = 0;
+    ahead_blob_issued_ = 0;
+    std::fill(std::begin(ahead_slot_owner_), std::end(ahead_slot_owner_), int64_t{-1});
+    ops_ = nullptr;
+    tier_ = nullptr;
+    tier_tried_ = false;
+    split_share_ = nullptr;
+    split_rates_ = {};
+    split_stq_ = nullptr;
+    split_stq_rates_ = {};
+    ahead_ = false;
+    ahead_primed_ = false;
+    ids_staged_layer_ = -1;
+    ids_staged_tokens_ = 0;
+    ids_x_f16_ready_ = false;
+    early_layer_ = -1;
+    for (auto& s : early_.slots) s = {};
+}
+
+bool PrefillFfnImpl::rebind(LayerOps& ops, std::string& err) {
+    detach();
+    ops_ = &ops;
+    tier_tried_ = true;
+    tier_ = ops_->expert_tier(err);
+    if (!tier_) {
+        if (err.empty()) err = "deepseek41: the prompt path needs the expert tier";
+        ops_ = nullptr;
+        tier_tried_ = false;
+        return false;
+    }
+    return true;
+}
+
 void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     core::OnDevice here(device_);
     if (ids_staged_layer_ >= 0) {
@@ -338,10 +398,10 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     const int K = g_.n_used;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     cudaStream_t st = (cudaStream_t) stream;
-    if (!tier_ && !tier_tried_) {
+    if (!tier_ && !tier_tried_ && ops_) {
         tier_tried_ = true;
         std::string terr;
-        tier_ = ops_.expert_tier(terr);
+        tier_ = ops_->expert_tier(terr);
         if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
     }
     auto& pc = lab::PromptClock::get();
@@ -444,65 +504,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         tier_->heat_add(il - tier_lo_, h_ids_, T, K, lab_mark_.size() >= (size_t) T ? lab_mark_.data() + (lab_mark_.size() - (size_t) T) : nullptr);
         tier_->heat_plan_card(il - tier_lo_, card_in, card_out);
     }
-    // lab: LAB_PROMPT_SKIP=P: of the experts that would have to be read from the file, those that carry the least routed
-    // weight are left out (their entries add nothing), up to the part P of the layer's weight. No word may lose more than
-    // the part LAB_PROMPT_LOSS of its own, a mark or first word LAB_PROMPT_MARK. Changes the output.
-    many_hw_.clear();
-    if (prompt_skip() > 0.0 && tier_) {
-        std::vector<float>& hw = many_hw_;
-        hw.resize((size_t) T * K);
-        if (staged && w_staged_) std::copy(h_w_, h_w_ + hw.size(), hw.begin());   // (they came with the ids: the card goes on with the shared expert and the votes meanwhile)
-        else if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
-        // LAB_PROMPT_SKIP_RAM=r: experts that RAM holds may go too, judged by their price: one costs the part r of what a read from the drive costs (0.1: 0.25 against 2.5 ms), so it has to be that much lighter. The part P stays the same for both together
-        static const double ram_price = [] { const char* v = std::getenv("LAB_PROMPT_SKIP_RAM"); return v != nullptr ? std::atof(v) : 0.0; }();
-        struct Light {
-            double key, s;
-            int e;
-            bool ram;
-        };
-        std::vector<Light> file;
-        double all = 0.0, lost = 0.0, weight = 0.0, weight_lost = 0.0, fourth = 0.0, fourth_lost = 0.0;
-        int left = 0, left_ram = 0, of_file = 0;
-        std::vector<double> sum((size_t) T, 0.0), gone((size_t) T, 0.0), one((size_t) g_.n_expert, 0.0), four((size_t) g_.n_expert, 0.0);
-        for (int p = 0; p < T * K; ++p) sum[(size_t) (p / K)] += hw[(size_t) p];
-        for (int e : used) {
-            double s = 0.0;
-            for (int32_t p : by[(size_t) e]) {
-                const double w1 = hw[(size_t) p], part = w1 / (sum[(size_t) (p / K)] + 1e-30);
-                one[(size_t) e] += w1, four[(size_t) e] += part * part * part * part;
-                double worth = part;
-                for (int i = 1; i < prompt_power(); ++i) worth *= part;
-                s += prompt_power() == 1 ? w1 : worth;
-            }
-            weight += one[(size_t) e], fourth += four[(size_t) e];
-            all += s;
-            const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, e);
-            if (!src.dev && !src.pinned && !src.peer && next_piece(il, e) < 0) file.push_back({s, s, e, false}), ++of_file;
-            else if (ram_price > 0.0 && !src.dev && src.pinned && crossed(il, e) == nullptr) file.push_back({s / ram_price, s, e, true});   // (one that has crossed already costs nothing more)
-        }
-        std::sort(file.begin(), file.end(), [](const Light& a, const Light& b) { return a.key != b.key ? a.key < b.key : a.e < b.e; });
-        const size_t shift = lab_mark_.size() > (size_t) T ? lab_mark_.size() - (size_t) T : 0;   // late layers take the chunk's last rows only
-        const auto most = [&](int t) { return (size_t) t + shift < lab_mark_.size() && lab_mark_[(size_t) t + shift] ? prompt_mark() : prompt_loss(); };
-        for (const auto& [key, s, e, ram] : file) {
-            if (lost + s > skip_ * all) break;
-            bool fits = true;
-            for (int32_t p : by[(size_t) e]) {
-                const int t = p / K;
-                if (gone[(size_t) t] + hw[(size_t) p] > most(t) * sum[(size_t) t] + 1e-9) { fits = false; break; }
-            }
-            if (!fits) continue;
-            for (int32_t p : by[(size_t) e]) gone[(size_t) (p / K)] += hw[(size_t) p];
-            lost += s;
-            weight_lost += one[(size_t) e], fourth_lost += four[(size_t) e];
-            ++(ram ? left_ram : left);
-            for (int32_t p : by[(size_t) e]) map_h[(size_t) p] = -1;
-            by[(size_t) e].clear();
-        }
-        used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return by[(size_t) e].empty(); }), used.end());
-        if (il % 10 == 0)
-            basalt::log::info("basalt deepseek41", "lab prompt skip: layer %d, %d tokens: %d of %d experts from the file left out, %d of RAM's, %.2f%% of the weight, %.2f%% of its fourth powers", il, T,
-                              left, of_file, left_ram, 100.0 * weight_lost / weight, 100.0 * fourth_lost / fourth);
-    }
+    if (!lab_skip(il, T, w, staged, by, used, map_h, st, err)) return false;
     // The reads of all the layer's file experts start now, in launch order: the drive works while the launches run.
     // lab: LAB_NEXT's reads have the ring to themselves, and an order that changes below starts them there.
     files_ = {};
@@ -528,42 +530,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         for (int e : used) stays[(size_t) e] = 0;
     }
 
-    // lab: LAB_TILES=1: a launch computes tiles of one width for all of its experts, as wide as the most used one asked for: with 42 rows an expert on average and one of 120 among eight, two thirds of the
-    // columns were empty. The experts go by use, so that those of a launch are alike, card and RAM mixed evenly as before (the bus is busy all the time), and each launch takes the width that costs least
-    if (lab_tiles() > 0 && tier_) {
-        std::vector<int> there, here, later;   // on the card; to be copied to it; still to come from the drive: with LAB_TILES=2 those go last, so that the drive reads while the card computes the others
-        for (int e : used) {
-            const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, e);
-            const int k = src.dev || src.pinned || src.peer || lab_tiles() < 2 ? -1 : next_piece(il, e);
-            const bool waits = lab_tiles() >= 2 && !src.dev && !src.pinned && !src.peer && (k < 0 || next_[(size_t) k]->job.state.load(std::memory_order_acquire) == 0);
-            (src.dev ? there : waits ? later : here).push_back(e);
-        }
-        const auto more = [&](int a, int b) { const size_t x = by[(size_t) a].size(), y = by[(size_t) b].size(); return x != y ? x > y : a < b; };
-        for (std::vector<int>* v : {&there, &here, &later}) std::sort(v->begin(), v->end(), more);
-        used.clear();
-        for (size_t i = 0, k = 0; i < there.size() || k < here.size();) {
-            const bool card = k == here.size() || (i < there.size() && i * here.size() <= k * there.size());
-            used.push_back(card ? there[i++] : here[k++]);
-        }
-        used.insert(used.end(), later.begin(), later.end());
-    }
-    // lab: LAB_EARLY_UP: the experts that have crossed already come first, those of a stage in the group that takes it; the rest behind them in their order
     const bool ups = up_layer_ == il && !up_.empty();
-    if (ups) {
-        std::vector<int> part[2], rest;
-        for (int e : used) {
-            const Up* const u = crossed(il, e);
-            if (u != nullptr) part[(size_t) ((uint64_t) u->stage ^ (launch_ & 1))].push_back(e);
-            else rest.push_back(e);
-        }
-        used.clear();
-        size_t r = 0;
-        for (int g = 0; g < 2; ++g) {
-            used.insert(used.end(), part[g].begin(), part[g].end());
-            for (int i = (int) part[g].size(); i < stage_n_ && r < rest.size(); ++i) used.push_back(rest[r++]);
-        }
-        used.insert(used.end(), rest.begin() + (ptrdiff_t) r, rest.end());
-    }
+    lab_order(il, by, used);
     std::vector<uint8_t> passed((size_t) g_.n_expert, 0);   // the experts of the groups so far
     if (!rolling && reorders && !start_layer()) return false;
     next_need(il, used);
@@ -915,16 +883,18 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         dense(gt, nf, n, xq1_, nc, sg, stream);
         if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
         dense(up, nf, n, xq1_, nc, su, stream);
-        ops_.adapt_chunk(il, At::Gate, x + (size_t) t0 * n, sg, nc, stream);
-        ops_.adapt_chunk(il, At::Up, x + (size_t) t0 * n, su, nc, stream);
+        if (ops_) {
+            ops_->adapt_chunk(il, At::Gate, x + (size_t) t0 * n, sg, nc, stream);
+            ops_->adapt_chunk(il, At::Up, x + (size_t) t0 * n, su, nc, stream);
+        }
         mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
         dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
-        if (ops_.adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
+        if (ops_ && ops_->adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
             float* h = su + (size_t) kSharedRows * nf;
             kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
-            ops_.adapt_chunk(il, At::Down, h, out + (size_t) t0 * n, nc, stream);
+            ops_->adapt_chunk(il, At::Down, h, out + (size_t) t0 * n, nc, stream);
         }
-        ops_.adapt_chunk(il, At::DownAfter, out + (size_t) t0 * n, out + (size_t) t0 * n, nc, stream);
+        if (ops_) ops_->adapt_chunk(il, At::DownAfter, out + (size_t) t0 * n, out + (size_t) t0 * n, nc, stream);
     }
     return true;
 }

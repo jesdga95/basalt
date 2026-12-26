@@ -369,6 +369,31 @@ int main() {
         CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
     }
 
+    // Shared short-prompt workspace reuse and AttnBatch cacheability boundaries.
+    {
+        CHECK(short_prefill_reusable(true, kShortChunk, 256));
+        CHECK(short_prefill_reusable(true, kShortChunk, kShortChunk));
+        // Prompts in (kShortChunk, kShortPrompt] chunk at kShortChunk and reuse the standing kShortChunk workspace.
+        CHECK(short_prefill_reusable(true, kShortChunk, 1536));
+        CHECK(short_prefill_reusable(true, kShortChunk, kShortPrompt));
+        // A shrunk cached workspace reuses for smaller prompts and reallocates when a larger short chunk arrives.
+        CHECK(short_prefill_reusable(true, 512, 256));
+        CHECK(short_prefill_reusable(true, 512, 512));
+        CHECK(!short_prefill_reusable(true, 512, 1024));
+        CHECK(!short_prefill_reusable(true, 512, kShortPrompt));
+        // Long prompts and empty/zero states never reuse.
+        CHECK(!short_prefill_reusable(false, kShortChunk, 512));
+        CHECK(!short_prefill_reusable(true, 0, 256));
+        CHECK(!short_prefill_reusable(true, kShortChunk, 0));
+
+        CHECK(!attn_batch_cacheable(0));
+        CHECK(!attn_batch_cacheable(-1));
+        CHECK(attn_batch_cacheable(256));
+        CHECK(attn_batch_cacheable(kShortChunk));
+        CHECK(!attn_batch_cacheable(kShortChunk + 1));
+        CHECK(!attn_batch_cacheable(kMaxChunk));
+    }
+
     // One split card can still have a peer. A single STQ layer rules out the whole mixed pack.
     CHECK(adaptive_cpu_allowed(1, false, false, false, 0));
     CHECK(adaptive_cpu_allowed(1, false, false, false, 2));

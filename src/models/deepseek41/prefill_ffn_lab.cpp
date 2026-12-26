@@ -154,6 +154,109 @@ bool PrefillFfnImpl::lab_cpu_share(int il, int T, const float* w, const std::vec
     return true;
 }
 
+// lab: LAB_PROMPT_SKIP=P: of the experts that would have to be read from the file, those that carry the least routed
+// weight are left out (their entries add nothing), up to the part P of the layer's weight. No word may lose more than
+// the part LAB_PROMPT_LOSS of its own, a mark or first word LAB_PROMPT_MARK. Changes the output.
+bool PrefillFfnImpl::lab_skip(int il, int T, const float* w, bool staged, std::vector<std::vector<int32_t>>& by, std::vector<int>& used,
+                              int32_t* map_h, cudaStream_t st, std::string& err) {
+    many_hw_.clear();
+    if (prompt_skip() <= 0.0 || !tier_) return true;
+    const int K = g_.n_used;
+    std::vector<float>& hw = many_hw_;
+    hw.resize((size_t) T * K);
+    if (staged && w_staged_) std::copy(h_w_, h_w_ + hw.size(), hw.begin());   // (they came with the ids: the card goes on with the shared expert and the votes meanwhile)
+    else if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
+    // LAB_PROMPT_SKIP_RAM=r: experts that RAM holds may go too, judged by their price: one costs the part r of what a read from the drive costs (0.1: 0.25 against 2.5 ms), so it has to be that much lighter. The part P stays the same for both together
+    static const double ram_price = [] { const char* v = std::getenv("LAB_PROMPT_SKIP_RAM"); return v != nullptr ? std::atof(v) : 0.0; }();
+    struct Light {
+        double key, s;
+        int e;
+        bool ram;
+    };
+    std::vector<Light> file;
+    double all = 0.0, lost = 0.0, weight = 0.0, weight_lost = 0.0, fourth = 0.0, fourth_lost = 0.0;
+    int left = 0, left_ram = 0, of_file = 0;
+    std::vector<double> sum((size_t) T, 0.0), gone((size_t) T, 0.0), one((size_t) g_.n_expert, 0.0), four((size_t) g_.n_expert, 0.0);
+    for (int p = 0; p < T * K; ++p) sum[(size_t) (p / K)] += hw[(size_t) p];
+    for (int e : used) {
+        double s = 0.0;
+        for (int32_t p : by[(size_t) e]) {
+            const double w1 = hw[(size_t) p], part = w1 / (sum[(size_t) (p / K)] + 1e-30);
+            one[(size_t) e] += w1, four[(size_t) e] += part * part * part * part;
+            double worth = part;
+            for (int i = 1; i < prompt_power(); ++i) worth *= part;
+            s += prompt_power() == 1 ? w1 : worth;
+        }
+        weight += one[(size_t) e], fourth += four[(size_t) e];
+        all += s;
+        const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, e);
+        if (!src.dev && !src.pinned && !src.peer && next_piece(il, e) < 0) file.push_back({s, s, e, false}), ++of_file;
+        else if (ram_price > 0.0 && !src.dev && src.pinned && crossed(il, e) == nullptr) file.push_back({s / ram_price, s, e, true});   // (one that has crossed already costs nothing more)
+    }
+    std::sort(file.begin(), file.end(), [](const Light& a, const Light& b) { return a.key != b.key ? a.key < b.key : a.e < b.e; });
+    const size_t shift = lab_mark_.size() > (size_t) T ? lab_mark_.size() - (size_t) T : 0;   // late layers take the chunk's last rows only
+    const auto most = [&](int t) { return (size_t) t + shift < lab_mark_.size() && lab_mark_[(size_t) t + shift] ? prompt_mark() : prompt_loss(); };
+    for (const auto& [key, s, e, ram] : file) {
+        if (lost + s > skip_ * all) break;
+        bool fits = true;
+        for (int32_t p : by[(size_t) e]) {
+            const int t = p / K;
+            if (gone[(size_t) t] + hw[(size_t) p] > most(t) * sum[(size_t) t] + 1e-9) { fits = false; break; }
+        }
+        if (!fits) continue;
+        for (int32_t p : by[(size_t) e]) gone[(size_t) (p / K)] += hw[(size_t) p];
+        lost += s;
+        weight_lost += one[(size_t) e], fourth_lost += four[(size_t) e];
+        ++(ram ? left_ram : left);
+        for (int32_t p : by[(size_t) e]) map_h[(size_t) p] = -1;
+        by[(size_t) e].clear();
+    }
+    used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return by[(size_t) e].empty(); }), used.end());
+    if (il % 10 == 0)
+        basalt::log::info("basalt deepseek41", "lab prompt skip: layer %d, %d tokens: %d of %d experts from the file left out, %d of RAM's, %.2f%% of the weight, %.2f%% of its fourth powers", il, T,
+                          left, of_file, left_ram, 100.0 * weight_lost / weight, 100.0 * fourth_lost / fourth);
+    return true;
+}
+
+// The order in which the launches take a layer's experts.
+void PrefillFfnImpl::lab_order(int il, const std::vector<std::vector<int32_t>>& by, std::vector<int>& used) {
+    // lab: LAB_TILES=1: a launch computes tiles of one width for all of its experts, as wide as the most used one asked for: with 42 rows an expert on average and one of 120 among eight, two thirds of the
+    // columns were empty. The experts go by use, so that those of a launch are alike, card and RAM mixed evenly as before (the bus is busy all the time), and each launch takes the width that costs least
+    if (lab_tiles() > 0 && tier_) {
+        std::vector<int> there, here, later;   // on the card; to be copied to it; still to come from the drive: with LAB_TILES=2 those go last, so that the drive reads while the card computes the others
+        for (int e : used) {
+            const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, e);
+            const int k = src.dev || src.pinned || src.peer || lab_tiles() < 2 ? -1 : next_piece(il, e);
+            const bool waits = lab_tiles() >= 2 && !src.dev && !src.pinned && !src.peer && (k < 0 || next_[(size_t) k]->job.state.load(std::memory_order_acquire) == 0);
+            (src.dev ? there : waits ? later : here).push_back(e);
+        }
+        const auto more = [&](int a, int b) { const size_t x = by[(size_t) a].size(), y = by[(size_t) b].size(); return x != y ? x > y : a < b; };
+        for (std::vector<int>* v : {&there, &here, &later}) std::sort(v->begin(), v->end(), more);
+        used.clear();
+        for (size_t i = 0, k = 0; i < there.size() || k < here.size();) {
+            const bool card = k == here.size() || (i < there.size() && i * here.size() <= k * there.size());
+            used.push_back(card ? there[i++] : here[k++]);
+        }
+        used.insert(used.end(), later.begin(), later.end());
+    }
+    // lab: LAB_EARLY_UP: the experts that have crossed already come first, those of a stage in the group that takes it; the rest behind them in their order
+    if (up_layer_ == il && !up_.empty()) {
+        std::vector<int> part[2], rest;
+        for (int e : used) {
+            const Up* const u = crossed(il, e);
+            if (u != nullptr) part[(size_t) ((uint64_t) u->stage ^ (launch_ & 1))].push_back(e);
+            else rest.push_back(e);
+        }
+        used.clear();
+        size_t r = 0;
+        for (int g = 0; g < 2; ++g) {
+            used.insert(used.end(), part[g].begin(), part[g].end());
+            for (int i = (int) part[g].size(); i < stage_n_ && r < rest.size(); ++i) used.push_back(rest[r++]);
+        }
+        used.insert(used.end(), rest.begin() + (ptrdiff_t) r, rest.end());
+    }
+}
+
 int PrefillFfnImpl::next_piece(int il, int e) const {
     for (size_t k = 0; k < next_.size(); ++k)
         if (next_[k]->expert == e && next_[k]->layer == il) return (int) k;
@@ -363,6 +466,20 @@ void PrefillFfnImpl::next_end() {
         if (n->job.state.load(std::memory_order_acquire) == 0 && !next_reads_->drop(&n->job)) (void) next_reads_->wait(&n->job);
         n->expert = n->drain = -1;
     }
+}
+
+// The workspaces go to another chat: nothing of the last one's prompt stays (detach() has stopped the reads).
+void PrefillFfnImpl::lab_detach() {
+    if (back_) cudaStreamSynchronize(back_);
+    up_.clear(), up_layer_ = -1;
+    votes_layer_ = -1;
+    for (int& l : votes_layers_) l = -1;
+    for (Fresh& f : fresh_) f.layer = -1;
+    many_hw_.clear();
+    w_staged_ = false;
+    lab_mark_.clear();
+    message_seen_ = false;
+    start_end_ = -1;
 }
 
 double PrefillFfnImpl::link_rate() const {

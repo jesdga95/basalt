@@ -184,8 +184,17 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     }
     const uint64_t asked_free = (uint64_t) s_.vram_reserve_mib << 20;
     p.vram_floor = p.unified ? std::max(asked_free, p.eff_ram_reserve) : asked_free;
-    p.copies = copies_in(p, free_b + floor_credit(p, reserve.copies));
-    p.main_homes = main_homes_in(p, free_b + floor_credit(p, reserve.homes));
+    uint64_t pin_map_reserve = 0;
+    {
+        platform::HostMemory hm0;
+        if (s_.diag_tier_ram != 0 && platform::host_available_memory(hm0)) {
+            const uint64_t room = core::ram_tier_room(hm0, p.ram_reserve, true, core::plan_reserve(p.ram_reserve) - p.ram_reserve);
+            pin_map_reserve = core::pin_map_reserve_bytes(room, s_.resident_budget, p.compact_ram_total);
+        }
+    }
+    const auto main_room = [&](uint64_t room) { return room > pin_map_reserve ? room - pin_map_reserve : 0; };
+    p.copies = copies_in(p, main_room(free_b + floor_credit(p, reserve.copies)));
+    p.main_homes = main_homes_in(p, main_room(free_b + floor_credit(p, reserve.homes)));
     start_floor_ = free_floor_ = p.vram_floor;
     if (s_.expert_cache > 0) {
         cap_per_layer_ = s_.expert_cache / n_layers_;
@@ -206,8 +215,8 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     main_homes_ = p.main_homes;
     peer_compact_ = false;
     peer_init_room_.clear();
-    if (!peer_open(s_.gpus, err)) return false;
-    for (const auto& peer : peers_) peer_init_room_.push_back(peer->room());
+    if (!peer_open(s_.gpus, err, pin_map_reserve)) return false;
+    for (const auto& peer : peers_) peer_init_room_.push_back(peer->room() > pin_map_reserve ? peer->room() - pin_map_reserve : 0);
     p.uniform_peer_slots = peers_.empty() ? 0 : split_.on() ? split_.total() : peer_placement().homes;
     p.peer_slots = p.uniform_peer_slots;
     if (p.any_per_expert && !peers_.empty()) {

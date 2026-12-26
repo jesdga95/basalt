@@ -56,10 +56,12 @@ def whole_calls():
         yield dialect, reply
 
 
-def read(dialect, reply):
+def read(dialect, reply, *, capped=False):
     """(the arguments of the calls the reply made, what the streamed arguments of the others parse to)."""
     parser = dialect.parser(False, TOOLS)
-    events = parser.feed(reply) + parser.finish()
+    events = parser.feed(reply)
+    # A cut just after a recipient header differs from a naturally empty tool message.
+    events += parser.finish(capped=True) if capped and dialect.capped_finish else parser.finish()
     calls = {e.call.id: e.call.arguments for e in events if e.kind == "tool_call"}
     try:
         rest = json.loads("".join(e.text for e in events if e.kind == "tool_args" and e.call.id not in calls))
@@ -76,7 +78,8 @@ class CutCalls(unittest.TestCase):
         for dialect, reply in whole_calls():
             for n in range(1, len(reply) + 1):
                 with self.subTest(dialect=type(dialect).__name__, cut_after=reply[max(0, n - 30):n]):
-                    self.assertIn(read(dialect, reply[:n]), (([], None), ([], ARGS), ([ARGS], None)))
+                    self.assertIn(read(dialect, reply[:n], capped=n < len(reply)),
+                                  (([], None), ([], ARGS), ([ARGS], None)))
                 with self.subTest(dialect=type(dialect).__name__, stray_text_after=reply[max(0, n - 30):n]):
                     self.assertIn(read(dialect, reply[:n] + "oops" + reply[n:])[1], (None, ARGS))
             self.assertEqual(read(dialect, reply), ([ARGS], None), type(dialect).__name__)
