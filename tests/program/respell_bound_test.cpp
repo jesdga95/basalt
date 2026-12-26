@@ -316,7 +316,7 @@ int main() {
         for (const Case& c : {Case{{10, 12, 3, 12, 6}, {10, 12, 1, 2}, 1, 1, 3, 4, {10, 12, 1, 2, 12, 6}},
                               Case{{10, 3, 12, 11, 12, 6}, {10, 1, 2, 12, 11}, 2, 3, 4, 5, {10, 1, 2, 12, 11, 12, 6}},
                               Case{{10, 3, 12, 1, 2, 12, 6}, {10, 1, 2, 12, 3}, 2, 3, 5, 5, {10, 1, 2, 12, 3, 12, 6}}}) {
-            for (int where = 0; where < 3; ++where) {
+            for (int where = 0; where < 4; ++where) {
                 Harness h(c.prompt, 16);
                 h.opts.image_pad_id = 12;
                 h.req.geni = true;
@@ -339,6 +339,14 @@ int main() {
                     root.ids = {10};
                     root.state_a.resize(64, 7);
                     s.checkpoints = {root};
+                    if (where == 3) {   // the prompt leaves it past a checkpoint
+                        ConvCheckpoint ck;
+                        ck.ids = c.held;
+                        ck.imgs = s.live.imgs;
+                        ck.state_a.resize(64, 7);
+                        s.checkpoints.push_back(std::move(ck));
+                        s.live.ids.insert(s.live.ids.end(), {11, 11, 11});
+                    }
                     h.rt.conversations->put(std::move(s));
                 }
                 h.req.respell_prompt();
@@ -409,6 +417,23 @@ int main() {
         s.checkpoints = {root};
         return s;
     };
+    {   // A parked chat returns with an earlier reply in other tokens and its last reply cut: only its checkpoints
+        // meet the prompt, and the deepest one is not the last of the chain.
+        Harness h({10, 11, 3, 3, 5, 6}, 8);
+        auto s = make_parked({10, 11, 1, 2, 1, 2, 6, 6});
+        for (int len : {6, 4}) {
+            ConvCheckpoint c;
+            c.ids.assign(s.live.ids.begin(), s.live.ids.begin() + len);
+            c.state_a.resize(64, 7);
+            s.checkpoints.push_back(std::move(c));
+        }
+        h.rt.conversations->put_slot(std::move(s), 4);
+        CHECK(h.rt.conversations->best(h.req.ids32, {}, 0).tokens == 1);
+        h.req.respell_prompt();
+        CHECK(h.req.ids32 == std::vector<int32_t>({10, 11, 1, 2, 1, 2, 5, 6}));
+        const auto m = h.rt.conversations->best(h.req.ids32, {}, 0);
+        CHECK(m.tokens == 6 && !m.live);
+    }
     {   // Deferred admit_room() parks a third conversation and evicts the initially selected RAM entry:
         // restore() must reselect after admission instead of taking the wrong shifted index.
         Harness h({1, 2, 3, 4}, 0, 1000);
