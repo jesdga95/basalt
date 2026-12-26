@@ -285,7 +285,7 @@ bool format(Rig& rig, ggml_type t, bool list) {
         }
         const int many = std::max(rig.sms, FEW);
         const Weights w(t, W, std::max(many, GROUP), rng);
-        mmq::load((int) t, W, true);
+        mmq::load((int) t, W);
         rig.quantize(t);
         for (int opt = 8; opt <= 128; opt += 8) {
             // stream-k: a full tile, no rows, one row, a row less than the tile, two rows
@@ -328,7 +328,7 @@ void bench(cudaStream_t s) {
     mmq::Context ctx;
     for (ggml_type t : kFormats) {
         const Weights w(t, W, N, rng, COLS, false);
-        mmq::load((int) t, W, true);
+        mmq::load((int) t, W);
         mmq::quantize(x_dev.as<float>(), nullptr, xq.p, (int) t, COLS, COLS, ROWS, s);
         std::printf("%s 1280 x 2560, 16 experts:", ggml_type_name(t));
         for (int per : {256, 100}) {
