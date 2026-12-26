@@ -3,6 +3,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "admission.hpp"
 #include "prompt_read.hpp"
@@ -310,16 +311,23 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
     return false;
 }
 
-// What a read of `tokens` tokens on an idle card lacks for buffers of its own (lend's own-memory test, its chunk at the
-// full ring depth): the free memory it wants beyond what the card has.  0 where lend would not take memory of its own.
+PromptHead Engine::prompt_head(bool beside) const {
+    if (beside || !stages.empty() || !o.prefill_auto_fit) return PromptHead::None;
+    const bool overlap_ple = !o.reproducible && shape_index() == kA3bShape &&
+        ss.ple.ready() && ss.ple.table && ss.ple.table->mode() == basalt::kernels::PleIo::Direct &&
+        xcache.slots() < g.n_layers * g.n_expert && src.complement_ready() && !pf_parts.empty() &&
+        can_overlap_ple(o.gpus.mode, src.resident_bytes(), src.pinned_bytes(), src.resident_backed_top(),
+                        xcache.full_slots() - pf_parts.front().first) && sp.uses_fused_fp4(kHeadChunk / 2);
+    return overlap_ple ? PromptHead::OverlapPle : PromptHead::LongOnly;
+}
+
 uint64_t Engine::read_room_wanted(int64_t tokens) {
     if (tokens <= 0 || pf_parts.size() != 1 || !stages.empty() || pf_parts[0].first < 0) return 0;
     // A part the verify windows read lays out no prompt buffers.
     if (tokens <= o.short_read) return 0;
     // A parked conversation only releases room for the prompt above the held KV floor.
     if (!park_frees_vram(0)) return 0;
-    const int64_t chunk = serve_loans::one_card_chunks(tokens, read_cap(), true, o.prefill_auto_fit).first;
-    return own_chunk_shortfall(chunk).value_or(0);
+    return own_chunk_shortfall(admission_chunk(tokens, read_cap(), prompt_head(false))).value_or(0);
 }
 
 // What a cold prompt of `prompt_tokens` tokens (backing up to `positions` positions; 0 before a read) needs from
@@ -397,7 +405,7 @@ uint64_t Engine::slot_preempt_room_wanted(int b, int64_t positions, int64_t prom
                 int64_t c_best = 0;
                 (void) loan_plan(*part, slots_best, c_best);
                 (void) loan_plan(*part, slots_after, chunk_after);
-                want_chunk = serve_loans::one_card_chunks(prompt_tokens, c_best, stages.empty(), o.prefill_auto_fit).first;
+                want_chunk = admission_chunk(prompt_tokens, c_best, prompt_head(false));
             }
         }
         const int64_t base_floor = cache_floor_slots_side(sd);
@@ -465,13 +473,6 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // the full depth is restored on the way out for the sizing done elsewhere
     basalt::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
     struct RingReset { ~RingReset() { basalt::prefill::Prefill::set_ring_depth(kFullRing); } } ring_reset;
-    // what this segment needs, capped by the configured chunk: a request lends only what its own
-    // prompt needs, so a large chunk costs a short prompt nothing
-    // A bare `auto` reads a prompt in equal chunks of at most this many tokens: past a few thousand tokens
-    // a chunk's cost per token stops falling (its experts stream once whatever its size) and then rises
-    // with the chunk, so the rule is the fewest equal parts of at most this size, never a small tail.
-    // `auto:N` and a fixed N keep the operator's number.  (Chunking changes the GEMM tiles and so the rounding of
-    // a prompt's K/V; the answers can differ from another chunking by greedy near-ties.)
     int64_t cap = rt_.read_cap();
     // Loan limits beside decoding slots: the loan stays within kLendCapDecoding slots (they keep their experts in
     // the cache) and takes only slots whose expert has a RAM copy (a lent slot is refilled from RAM, never read
@@ -501,8 +502,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             basalt::prefill::Prefill::set_ring_depth(kFullRing);
         }
     }
-    auto [want_full, head_tok] = serve_loans::one_card_chunks(tokens, cap, !beside_ && rt_.stages.empty(),
-                                                           rt_.o.prefill_auto_fit);
+    auto [want_full, head_tok] = serve_loans::one_card_chunks(tokens, cap, rt_.prompt_head(beside_));
     // a chunk the read must have: a split read's, or the one the read this continues had (if it fits)
     const int64_t fixed_chunk = chunk > 0 ? chunk : (resumed_chunk > 0 && resumed_chunk <= cap) ? resumed_chunk : 0;
     if (fixed_chunk > 0) {

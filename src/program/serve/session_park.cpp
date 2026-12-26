@@ -147,10 +147,7 @@ bool SessionRuntime::park_idle_slot(int b) {
         untiered_park_floor(), disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
     const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
     const bool disk_can_stream = disk.enabled() && positions >= disk_min_floor() && session().streams_cells();
-    // --conversation-cache-park-mode stream: the disk tier takes the park when it can stream this conversation, so no
-    // RAM is asked for its image first. An idle slot's park is outside the RAM tier's byte budget, so only the mode
-    // keeps it out of RAM here.
-    const bool stream_park = basalt::program::serve::idle_slot_prefers_stream(park_mode_route(), disk_can_stream);
+    const bool stream_park = basalt::program::serve::idle_slot_prefers_stream(park_mode_route(), disk_can_stream, integrated_gpu);
     const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter;
     basalt::core::Admission ram_why;
     size_t bytes = 0;

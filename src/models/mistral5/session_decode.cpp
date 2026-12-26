@@ -176,6 +176,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         }
     } else if (core::window_sync::host_sync(stream_) != cudaSuccess) {
         return {model::Status::Error, "mistral5: the window failed"};
+    } else if (m_.experts()->failed(err)) {   // the window ran on, past an expert it did not get
+        return {model::Status::Error, err};
     }
     stale_ = false;
     cells_valid_ = r.pos + r.n_tokens;

@@ -147,7 +147,7 @@ struct Scratch {
     // slot, and the stream and events that overlap the dequant with the GEMMs (build_scratch)
     void *stq_dq_gu[2] = {nullptr, nullptr}, *stq_dq_dn[2] = {nullptr, nullptr};
     void *stq_gu = nullptr, *stq_fused_scr = nullptr;
-    uint8_t *stq_stage_dev[2] = {nullptr, nullptr}, *stq_stage_host[2] = {nullptr, nullptr};
+    uint8_t* stq_stage_dev[2] = {nullptr, nullptr};
     StqFusedPlan *stq_fused_plan = nullptr;    // device: [layer parity][expert] plans of the fused prompt path
     StqFusedPlan *h_stq_fused_plan = nullptr;  // pinned host twin
     cudaStream_t stq_dq_stream = nullptr;

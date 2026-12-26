@@ -171,6 +171,11 @@ and 3 higher, within the 95% interval), so the suite cannot show a small effect 
 Rates are derived from hardware properties and startup host-link measurements (driver-only link facts under `--reproducible`),
 with no startup kernel micro-probing, so the per-layer split is deterministic across starts.
 
+On layers where peer-side FP32 reduction (`PeerShare::Reduce`) strictly lowers modeled layer time at the fixed raw-return
+expert split, the peer sums its weighted expert outputs before returning them, changing FP32 summation order without moving
+experts between cards; paired 417-conversation quality-suite results are in
+[peer-side prompt reduction](qwen4-35b-a3b-peer-reduce.md).
+
 ```sh
 basalt-bench --model Qwen4-35B-A3B-NVFP4.basalt --quality ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 -o json -- --gpu 0,1 --gpu-mode peer --expert-cache 5120 --prefill 2048 --adapt-swaps 0 --peer-adapt-swaps 0
 ```
