@@ -326,6 +326,11 @@ async function main() {
     await tick(); await tick();
     assert.ok(state.urls.includes("models/unload"), state.urls.join(","));
     assert.ok(state.posted.some(b => b && b.model === "Alpha-NVFP4"), JSON.stringify(state.posted));
+    const clickLocal = (act, alias) => els.local.click({ target: { closest: () => ({ getAttribute: n =>
+      ({ "data-act": act, "data-serve": alias })[n] }) } });
+    clickLocal("load", "Swift-Qwen4-35B-A3B-MXFP8");
+    await tick(); await tick();
+    assert.ok(state.posted.some(b => b && b.model === "Swift-Qwen4-35B-A3B-MXFP8"), "a local pack loads from its section");
     view.stop();
     console.log("models view: load and unload pass");
   }
