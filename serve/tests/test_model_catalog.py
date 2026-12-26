@@ -373,6 +373,25 @@ class Api(unittest.TestCase):
             else:
                 shared.model_dir = old_dir
 
+    def test_the_delete_route_refuses_a_pack_loaded_under_another_alias(self):
+        router = self.httpd.router
+        front, shared = router.front, router.shared
+        pack = Path(self.tmp.name) / "Twin-Delete.basalt"
+        pack.write_bytes(b"x" * 10)
+        old_model = front.model
+        front.model = "second"
+        old = (getattr(shared, "config_entries", None), getattr(shared, "config_dir", None))
+        shared.config_entries = [{"alias": "first", "model": str(pack)}, {"alias": "second", "model": str(pack)}]
+        shared.config_dir = self.tmp.name
+        try:
+            status, body = self._post("/api/model-catalog/delete", {"file": pack.name})
+            self.assertEqual(status, 409, body)
+            self.assertIn("second is loaded: unload it first", body["error"]["message"])
+            self.assertTrue(pack.exists())
+        finally:
+            front.model = old_model
+            shared.config_entries, shared.config_dir = old
+
     def test_the_delete_route_refuses_the_only_model_of_the_config(self):
         pack = Path(self.tmp.name) / "Only-Delete.basalt"
         pack.write_bytes(b"x" * 10)
