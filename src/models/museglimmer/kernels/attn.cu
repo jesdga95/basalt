@@ -78,15 +78,22 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     const int64_t len = kv_cell_bytes(p.kv_type, p.sh.n_kv, kHeadDim);
     const int64_t codes = p.kv_type == KvType::N4 ? len : (int64_t) p.sh.n_kv * kHeadDim * (p.kv_type == KvType::F16 ? 2 : 1);
     const int64_t ks = c.cs ? c.cs : codes, vs = c.vcs ? c.vcs : codes;
-    const int L = (int) ((len + 127) / 128) + 1;   // a cell's lines, one more for a cell across a line
-    const int64_t n = (pos - lo) * 2 * L;
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const int64_t key = lo + i / (2 * L);
-        const int kind = (int) (i / L) & 1, j = (int) (i % L);
-        const int64_t cell = key % c.cap;
-        const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
-        const uint8_t* a = static_cast<const uint8_t*>(kind ? c.v : c.k) + cell * (kind ? vs : ks) + off;
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
+    // A key and its value share the cell index. Walk the ring once from lo.
+    const int64_t first = lo % c.cap;
+    const int64_t count = min(pos - lo, c.cap);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < count; i += (int64_t) gridDim.x * blockDim.x) {
+        int64_t cell = first + i;
+        if (cell >= c.cap) cell -= c.cap;
+        const auto* k = static_cast<const uint8_t*>(c.k) + cell * ks;
+        const auto* v = static_cast<const uint8_t*>(c.v) + cell * vs;
+        for (int64_t off = 0; off < len; off += 128) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(k + off));
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(v + off));
+        }
+        // The final byte can straddle one additional line for an unaligned cell.
+        const int tail = (int) ((len - 1) & 127);
+        if (((uintptr_t) k & 127) + tail >= 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(k + len - 1));
+        if (((uintptr_t) v & 127) + tail >= 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(v + len - 1));
     }
 }
 
@@ -99,8 +106,6 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     const LayerShape& sh = p.sh;
     if (item >= sh.n_head + 2 * sh.n_kv || r >= rows) return;
     const int pos = p.pos[r];
-    const SegKv& c = seg_kv(p.kv, r);
-    const int64_t cell = tree_cell(p.tree ? p.tree + (size_t) r * kTreeSlots : nullptr, pos) % c.cap;
     float x[D];
     const float* src;
     int kind;   // 0 q, 1 k, 2 v
@@ -129,6 +134,9 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         *reinterpret_cast<float4*>(o) = make_float4(x[0], x[1], x[2], x[3]);
         return;
     }
+    const SegKv& c = seg_kv(p.kv, r);
+    const int64_t key = tree_cell(p.tree ? p.tree + (size_t) r * kTreeSlots : nullptr, pos);
+    const int64_t cell = key < c.cap ? key : key % c.cap;
     const int64_t cs = kind == 2 ? c.vcs : c.cs;
     uint8_t* base = static_cast<uint8_t*>(kind == 2 ? c.v : c.k);
     if (p.kv_type == KvType::F16) {
