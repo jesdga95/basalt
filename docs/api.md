@@ -7,8 +7,8 @@ then have no UI to draw). The browser checks the scripts and stylesheet against 
 `serve/api/openapi.py`. When updating a UI version, refresh its hashes from the matching npm package and
 check that both pages still render.
 
-- The document names the generation routes (`/v1/chat/completions`, `/v1/completions`, `/v1/messages` and
-  `/v1/messages/count_tokens`, `/v1/responses`), the model list (`/v1/models`, `/v1/models/{model}`), the
+- The document names the generation routes (`/v1/chat/completions`, `/v1/completions`, `/v1/completions/stream`,
+  `/v1/messages` and `/v1/messages/count_tokens`, `/v1/responses`), the model list (`/v1/models`, `/v1/models/{model}`), the
   tokenizer (`/tokenize`, `/detokenize`), the server's own figures (`/health`, `/metrics`, `/props`, `/slots`,
   `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, `/pause`, `/v1/vram`,
   `/v1/trace`, `/v1/cache/clear`, `/v1/answer_now`), with the llama.cpp and KoboldCpp compatibility routes
@@ -24,6 +24,9 @@ check that both pages still render.
   `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can
   include the matching schemas. Expanded references together may take up to 64 MiB per request.
   The grammar and reply parser use the full tool list.
+- A [video part](running.md#video) can set `timestamp_offset` to the clip's start time in seconds (finite,
+  nonnegative, default 0). With `"timestamp_offset": 450`, a group at 3 seconds is labelled 453 seconds in the
+  prompt. Sampling and cached video embeddings are unchanged.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
@@ -33,9 +36,55 @@ check that both pages still render.
 - To serialize requests for one conversation on a batched engine, send `x-session-conversations: 1` alongside
   a stable session identifier such as `x-opencode-session-id`. This also applies to raw completions and Kobold
   generation. Give independent workers distinct identifiers to let them run concurrently.
+- A session identifier also pins Muse Glimmer's `Current date:` line: the date of the session's first render is
+  kept for the session, so the prompt prefix survives midnight. An explicit `chat_template_kwargs.current_date`
+  wins and becomes the pin; a request with no session identity uses the current date each render.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
+- `POST /v1/completions/stream` is a streaming-input session: its NDJSON body's first line is the request
+  object, and every line after is one input chunk (`{"prompt": text}` or `{"prompt_tokens": [ids]}`, optionally
+  with `"sampling"` overrides or a `"max_tokens"` cap). The body is read as it arrives - chunked or by
+  `Content-Length` - and each chunk continues the session's context while the session generates; the body's
+  end ends the input. A chunk's sampling overrides apply to that chunk alone. The same sampler limits
+  and `--more-samplers` setting as on `/v1/completions` apply. A bad override ends the session before
+  that chunk generates, with HTTP 400 before the answer starts or an error event after it starts.
+  Each chunk uses the first non-null cap in this order: the chunk's `max_tokens`,
+  its `sampling.max_new`, then the request's cap. The cap must be an integer of at least -1. With no
+  cap, or with a cap of 0 or -1, the reply can use the space left after all inputs and previous replies.
+  The answer streams as SSE (`{"chunk": i, "text": ...}` per piece, `{"chunk": i, "done": ...}`
+  at each chunk's end, `{"done": ...}` for the session); `"stream": false` answers the whole session as one
+  JSON object. A session runs raw, as `/v1/completions` does: no chat template, no tool parsing. A token-id
+  session (`prompt_tokens`) takes no string `stop`: a stop can cut a token, and the session continues with
+  token ids, which cannot represent that prefix exactly - such a request is refused. The model's own end
+  tokens still end each chunk, and text sessions take string stops as `/v1/completions` does.
+
+  ```bash
+  { printf '%s\n' '{"max_tokens": 64}'
+    printf '%s\n' '{"prompt": "The capital of France is"}'
+    printf '%s\n' '{"prompt": " and its largest city is"}'
+  } | curl -N -X POST http://127.0.0.1:8080/v1/completions/stream \
+        -H 'Content-Type: application/x-ndjson' -H "Authorization: Bearer $KEY" --data-binary @-
+  # data: {"chunk": 0, "text": "..."} per piece, {"chunk": 0, "done": {...}} at the chunk's end,
+  # {"done": {...}} for the session, data: [DONE] last. curl sends stdin whole (Content-Length);
+  # the chunks continue the session either way. A client that streams the body (chunked) instead
+  # feeds the session while it runs - the route reads both encodings alike.
+  ```
+- When `max_tokens` cuts off a tool call, the server leaves partial streamed arguments open. Check the finish reason
+  before running a tool. The arguments may already be valid JSON when the stream ends before the call's closing marker.
+  A truncated reply ends with `length` (`max_tokens` on `/v1/messages`, `incomplete` on `/v1/responses`).
+  A non-streaming reply omits the unfinished call.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
+- On `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/messages/count_tokens`, an image part may
+  name a `uuid`. On Responses use `input_image` in a message or in a function or custom tool's output.
+  Send its data or URL on the first request. Later requests may send `{"type":"image_url","image_url":null,"uuid":"frame-1"}`.
+  This also works for an image in a tool result's content.
+  With an API key the references belong to that key. Without a key, save the response's
+  `X-Basalt-Image-Session` header and send it on later requests. Knowing an image UUID alone grants no access.
+  The server retains up to 64 images and 64 MiB per loaded service in an LRU. A retained UUID always names its
+  original pixels, including when a client resends different data; give a changed frame a new UUID.
+  One request may resolve at most 64 MiB of UUID image bytes, counting each repeated reference.
+  Eviction or a server restart makes a reference return HTTP 400 with `Cache miss for image at index N but data
+  is not provided.` Resend the image data in that case. Image file and URL access checks apply on upload.
 - Basalt's fields beyond OpenAI's (the reasoning effort tiers, `thinking`, `repetition_penalty`,
   `penalty_last_n`, `session_id`) are named in each request's schema and kept where the model takes them.
 - The three routes answer on both listeners of `--web-port`, as `/health` does: the API's documentation belongs

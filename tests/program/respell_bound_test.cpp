@@ -7,6 +7,7 @@
 #include "basalt/core/conversation_cache.hpp"
 
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,8 @@ int g_fail = 0;
     } while (0)
 
 struct FakeSession final : basalt::model::ModelSession {
+    int trim_zero_calls = 0;
+    void kv_trim(int64_t pos) override { if (pos == 0) ++trim_zero_calls; }
     basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
 };
@@ -38,11 +41,14 @@ struct TestRuntime final : Runtime {
     bool vram_command(const std::string&, std::string&, bool, std::string*) override { return false; }
     void sleep_command(bool, std::string&, std::string&) override {}
     Flow run_request() override { return Flow::quit; }
-    bool park_current(size_t, int64_t) override { return false; }
-    bool copy_from_slot(int, const ConvCheckpoint*, std::string&) override { return false; }
-    int64_t slot_context(int) const override { return 4096; }
+    bool park_current(size_t, int64_t) override { return true; }
+    int64_t slot_ctx = 4096;
+    std::function<bool(int, const ConvCheckpoint*, std::string&)> on_copy;
+    bool copy_from_slot(int s, const ConvCheckpoint* ck, std::string& e) override { return on_copy ? on_copy(s, ck, e) : false; }
+    int64_t slot_context(int) const override { return slot_ctx; }
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }
-    bool slot0_solo() const override { return false; }
+    bool solo0 = false;
+    bool slot0_solo() const override { return solo0; }
     void enc_command(const std::string&) override {}
     size_t spill_to_disk(bool, size_t) override { return 0; }
     bool park_idle_engine(std::string&) override { return false; }
@@ -54,16 +60,37 @@ struct TestRequest final : Request {
     using Request::Request;
     using Request::prepare_prompt;
     using Request::respell_prompt;
+    using Request::restore;
+    using Request::leave_in_slot;
+    using Request::geni;
+    using Request::ppl;
     using Request::ids;
     using Request::ids32;
     using Request::n;
+    using Request::req_reply;
+    using Request::reply_drawn;
     using Request::max_new;
+    using Request::resume;
+    using Request::resumed_partial;
+    using Request::resumed_from0;
+    using Request::resumed_chunk;
+    int shift_calls = 0;
+    int64_t shift_delta = 0;
+    void shift_media(int64_t delta) override { ++shift_calls; shift_delta = delta; }
+    std::function<Flow()> on_admit;
+    std::function<bool(const ConvCheckpoint&)> on_mount;
+    int32_t restored_first = -1;
+    Flow admit_room() override { return on_admit ? on_admit() : Flow::proceed; }
+    Flow restore_image() override {
+        if (incoming && !incoming->live.ids.empty()) restored_first = incoming->live.ids.front();
+        return Flow::proceed;
+    }
     Flow prepare_image() override { return Flow::proceed; }
     Flow decode() override { return Flow::proceed; }
     Flow set_sampling() override { return Flow::proceed; }
     Flow read_to(int64_t) override { return Flow::proceed; }
     bool release_room() override { return true; }
-    bool checkpoint_mount(const ConvCheckpoint&) override { return true; }
+    bool checkpoint_mount(const ConvCheckpoint& c) override { return on_mount ? on_mount(c) : true; }
 };
 
 // The request as restore() leaves it before the respell: the prompt in both views, its own current ids.
@@ -123,7 +150,7 @@ int main() {
         SavedConversation s;
         s.live.ids = {10, 1, 2, 3};     // one split, the rest exact: grows to 5
         s.live.state_a.resize(64, 7);
-        s.cvec = false;
+        s.adapter = 0;
         ConversationCheckpoint root;
         root.source = ConversationCheckpoint::kRoot;
         root.ids = {10};
@@ -143,6 +170,482 @@ int main() {
         h.rt.live = {10, 11, 1, 2};
         h.req.respell_prompt();
         CHECK(h.req.n == 6);
+    }
+    {   // A longer spelling before the first image shifts both image positions and preserves their hashes.
+        Harness h({10, 11, 3, 4, 5, 4, 6}, 8);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}, {5, 43}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 8);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 1, 2, 4, 5, 4, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}, {6, 43}}));
+        CHECK(h.req.shift_calls == 1 && h.req.shift_delta == 1);
+    }
+    {   // GENI shrink before first image: req_imgs shifts back by -1, hash preserved.
+        Harness h({10, 11, 1, 2, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{4, 42}};
+        h.rt.live = {10, 11, 3};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 1 && h.req.shift_delta == -1);
+    }
+    {   // GENI continues a two-token reply. Growing or shrinking its prompt preserves the draw index.
+        for (bool grow : {true, false}) {
+            const std::vector<int32_t> joined = {10, 11, 3, 4, 5, 6, 1, 2};
+            const std::vector<int32_t> split = {10, 11, 1, 2, 4, 5, 6, 1, 2};
+            Harness h(grow ? joined : split, 9);
+            h.opts.image_pad_id = 4;
+            h.req.geni = true;
+            h.req.req_reply = h.req.n - 2;
+            h.rt.req_imgs = {{grow ? 3 : 4, 42}};
+            h.rt.live = grow ? std::vector<int32_t>{10, 11, 1, 2} : std::vector<int32_t>{10, 11, 3};
+            h.req.respell_prompt();
+            CHECK(h.req.n == (grow ? 9 : 8));
+            CHECK(h.req.reply_drawn() == 2);
+            CHECK(h.rt.req_imgs.front().start == (grow ? 4 : 3));
+        }
+    }
+    {   // The held token ab would join the last prompt token a to the first reply token b.
+        Harness h({10, 11, 1, 2, 4, 5}, 6);
+        h.req.req_reply = 3;
+        h.rt.live = {10, 11, 3};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.req.reply_drawn() == 3);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 1, 2, 4, 5}));
+    }
+    {   // A prefix ending exactly at the boundary may move it. An empty reply stays empty too.
+        for (int64_t reply : {3, 6}) {
+            Harness h({10, 11, 3, 4, 5, 6}, 7);
+            h.req.req_reply = reply;
+            h.rt.live = {10, 11, 1, 2};
+            h.req.respell_prompt();
+            CHECK(h.req.n == 7);
+            CHECK(h.req.reply_drawn() == 6 - reply);
+        }
+    }
+    {   // GENI with multiple images after respelled text: all image starts shift consistently and keep hashes.
+        Harness h({10, 11, 3, 4, 5, 4, 6}, 8);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}, {5, 99}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 8);
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}, {6, 99}}));
+        CHECK(h.req.shift_calls == 1 && h.req.shift_delta == 1);
+    }
+    {   // GENI refusal when media starts earlier than meet.resume: no splice, no shift.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{2, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{2, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when admit_backed is insufficient: no splice, no shift.
+        Harness h({10, 11, 3, 4, 5, 6}, 6);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when PPL gate is active: no splice, no shift.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        basalt::program::PplGate::Session gate(basalt::program::PplGate::get());
+        h.req.ppl = &gate;
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        h.req.ppl = nullptr;
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when held text introduces a configured media pad token.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 1;   // ordinary token "a" appears in held={10, 11, 1, 2}
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when an earlier media pad appears before req_imgs.front().start.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.video_pad_id = 11;
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when req_imgs is empty but ids contain a configured media pad token.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // Partial/yield resume after respell before first image matches partial_prompt and partial_imgs post-respell.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.opts.prompt_cache = 2;
+        h.rt.solo0 = true;
+        h.rt.bs.resize(1);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].adapter = 0;
+        h.rt.bs[0].ids = {10, 11, 1, 2};
+        h.rt.bs[0].partial = true;
+        h.rt.bs[0].partial_from0 = true;
+        h.rt.bs[0].partial_chunk = 2;
+        h.rt.bs[0].partial_prompt = {10, 11, 1, 2, 4, 5, 6};
+        h.rt.bs[0].partial_imgs = {{4, 42}};
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.resume == 4);
+        CHECK(h.req.resumed_partial);
+        CHECK(h.req.resumed_from0);
+        CHECK(h.req.resumed_chunk == 2);
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}}));
+        CHECK(h.req.shift_calls == 1 && h.req.shift_delta == 1);
+    }
+    auto make_parked = [](std::vector<int32_t> toks) {
+        basalt::core::SavedConversation s;
+        s.live.ids = std::move(toks);
+        s.live.state_a.resize(64, 7);
+        s.adapter = 0;
+        basalt::core::ConversationCheckpoint root;
+        root.source = basalt::core::ConversationCheckpoint::kRoot;
+        root.ids = {s.live.ids.front()};
+        root.state_a.resize(64, 7);
+        s.checkpoints = {root};
+        return s;
+    };
+    {   // Deferred admit_room() parks a third conversation and evicts the initially selected RAM entry:
+        // restore() must reselect after admission instead of taking the wrong shifted index.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.bs.resize(2);
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.rt.conversations = basalt::core::ConversationCache(1 << 20, 2);
+        h.rt.conversations->put_slot(make_parked({1, 2, 3}), 2);
+        h.rt.conversations->put_slot(make_parked({9, 8, 7}), 2);
+        int admit_calls = 0;
+        h.req.on_admit = [&] {
+            ++admit_calls;
+            h.rt.conversations->put_slot(make_parked({5, 6, 7}), 2);   // evicts {1,2,3}, shifts {9,8,7} to index 0
+            h.rt.admit_backed = h.req.n + 4;
+            return Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(admit_calls == 0);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(admit_calls == 1);
+        CHECK(h.req.resume == 0);
+        CHECK(h.rt.live.empty());
+        CHECK(h.req.restored_first == -1);
+    }
+    {   // Deferred admit_room() evicts an unrelated older entry, shifting the matching entry from index 1 to 0:
+        // reselecting after admission takes the matching conversation at its new index.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.bs.resize(2);
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.rt.conversations = basalt::core::ConversationCache(1 << 20, 2);
+        h.rt.conversations->put_slot(make_parked({9, 8, 7}), 2);
+        h.rt.conversations->put_slot(make_parked({1, 2, 3}), 2);
+        h.req.on_admit = [&] {
+            h.rt.conversations->put_slot(make_parked({5, 6, 7}), 2);   // evicts {9,8,7}, shifts {1,2,3} to index 0
+            h.rt.admit_backed = h.req.n + 4;
+            return Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.resume == 3);
+        CHECK(h.rt.live == std::vector<int32_t>({1, 2, 3}));
+        CHECK(h.req.restored_first == 1);
+    }
+    {   // Deferred path clears admit_backed before respell_prompt(): a growing spelling must not be refused
+        // as PastCells, and deferred admit_room() must see and back the grown prompt length.
+        Harness h({10, 3, 4}, 0, 1000);   // "<sys> ab <end>" -> 3 tokens; held {10, 1, 2} grows it to 4 tokens
+        h.opts.prompt_cache = 4;
+        h.rt.bs.resize(2);
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.rt.conversations = basalt::core::ConversationCache(1 << 20, 2);
+        h.rt.conversations->put_slot(make_parked({10, 1, 2}), 2);
+        int64_t saw_n = 0;
+        h.req.on_admit = [&] {
+            saw_n = h.req.n;
+            h.rt.admit_backed = h.req.n + 4;
+            return Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.rt.admit_backed == 0);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.n == 4);
+        CHECK(saw_n == 4);
+        CHECK(h.rt.admit_backed == 8);
+        CHECK(h.req.ids32 == std::vector<int32_t>({10, 1, 2, 4}));
+        CHECK(h.req.resume == 3);
+        CHECK(h.rt.live == std::vector<int32_t>({10, 1, 2}));
+        CHECK(h.req.restored_first == 10);
+    }
+    {   // Already-admitted non-empty slot whose copy_from_slot fails and falls back to resume=0 must re-run
+        // admit_room() (and fail closed if the slot's backing is unusable).
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.solo_slot = -1;
+        h.rt.solo0 = true;
+        h.rt.bs.resize(2);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].adapter = 0;
+        h.rt.bs[0].ids = {1, 2, 3, 9};
+        ConvCheckpoint ck;
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[0].checks = {ck};
+        h.rt.bs[1].cached = true;
+        h.rt.bs[1].adapter = 0;
+        h.rt.bs[1].ids = {9, 9};
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        int admit_calls = 0;
+        h.req.on_admit = [&] {
+            ++admit_calls;
+            h.rt.admit_backed = h.req.n + 4;
+            return admit_calls == 2 ? Flow::error : Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(admit_calls == 1);
+        CHECK(h.req.restore() == Flow::error);
+        CHECK(admit_calls == 2);
+        CHECK(h.req.resume == 0);
+    }
+    {   // Already-admitted slot whose checkpoint_mount fails and falls back to resume=0 must re-run admit_room()
+        // and fail closed if backing cannot be restored.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.solo_slot = -1;
+        h.rt.solo0 = true;
+        h.rt.bs.resize(2);
+        h.rt.bs[1].cached = true;
+        h.rt.bs[1].adapter = 0;
+        h.rt.bs[1].ids = {1, 2, 3, 9};
+        ConvCheckpoint ck;
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[1].checks = {ck};
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        int admit_calls = 0;
+        h.req.on_admit = [&] {
+            ++admit_calls;
+            h.rt.admit_backed = h.req.n + 4;
+            return admit_calls == 2 ? Flow::error : Flow::proceed;
+        };
+        h.req.on_mount = [&](const ConvCheckpoint&) {
+            h.rt.err = "injected mount failure";
+            return false;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(admit_calls == 1);
+        CHECK(h.req.restore() == Flow::error);
+        CHECK(admit_calls == 2);
+        CHECK(h.req.resume == 0);
+        CHECK(h.rt.checks.empty());
+    }
+    {   // Slot 0 failed checkpoint_mount followed by Refused -> Flow::next must clear runtime_.checks before
+        // returning so release_unheld_slots() drops slot 0, a follow-up request excludes the failed checkpoint,
+        // and a fresh slot can reuse cleanly.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.solo_slot = -1;
+        h.rt.solo0 = true;
+        h.rt.bs.resize(2);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].adapter = 0;
+        h.rt.bs[0].ids = {1, 2, 3, 9};
+        ConvCheckpoint ck;
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[0].checks = {ck};
+        h.rt.admit_slot = 0;
+        h.rt.admit_max_new = 4;
+        int admit_calls = 0, mount_calls = 0;
+        h.req.on_admit = [&] {
+            ++admit_calls;
+            h.rt.admit_backed = h.req.n + 4;
+            return admit_calls == 2 ? Flow::next : Flow::proceed;
+        };
+        h.req.on_mount = [&](const ConvCheckpoint&) {
+            ++mount_calls;
+            h.rt.err = "injected mount failure";
+            return false;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.req.restore() == Flow::next);
+        CHECK(admit_calls == 2 && mount_calls == 1);
+        CHECK(h.req.resume == 0 && h.rt.checks.empty() && !h.rt.live_ok);
+        CHECK(h.req.leave_in_slot());
+        h.rt.release_unheld_slots();
+        CHECK(h.rt.sess.trim_zero_calls >= 1 && !h.rt.bs[0].cached && h.rt.checks.empty() && !h.rt.live_ok);
+        // Follow-up request on slot 0 must not match the failed checkpoint.
+        TestRequest req2(h.rt);
+        req2.ids = {1, 2, 3, 4};
+        req2.ids32 = {1, 2, 3, 4};
+        req2.n = 4;
+        req2.max_new = 4;
+        req2.on_admit = [&] { h.rt.admit_backed = req2.n + 4; return Flow::proceed; };
+        req2.on_mount = [&](const ConvCheckpoint&) { ++mount_calls; return true; };
+        CHECK(req2.prepare_prompt() == Flow::proceed);
+        CHECK(req2.restore() == Flow::proceed);
+        CHECK(req2.resume == 0 && mount_calls == 1);
+        CHECK(req2.leave_in_slot());
+        // Fresh slot 1 admits and proceeds cleanly.
+        h.rt.admit_slot = 1;
+        TestRequest req3(h.rt);
+        req3.ids = {1, 2, 3, 4};
+        req3.ids32 = {1, 2, 3, 4};
+        req3.n = 4;
+        req3.max_new = 4;
+        req3.on_admit = [&] { h.rt.admit_backed = req3.n + 4; return Flow::proceed; };
+        CHECK(req3.prepare_prompt() == Flow::proceed);
+        CHECK(req3.restore() == Flow::proceed);
+        CHECK(req3.resume == 0);
+        CHECK(req3.leave_in_slot());
+    }
+    {   // Cross-slot copy_from_slot failure followed by Refused -> Flow::next drops the destination slot without
+        // retaining stale live_ok/checks, leaves the source intact, and lets a fresh slot reuse the source.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.solo_slot = -1;
+        h.rt.solo0 = true;
+        h.rt.bs.resize(3);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].adapter = 0;
+        h.rt.bs[0].ids = {1, 2, 3, 9};
+        ConvCheckpoint ck;
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[0].checks = {ck};
+        h.rt.bs[1].cached = true;
+        h.rt.bs[1].adapter = 0;
+        h.rt.bs[1].ids = {9, 9};
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        int admit_calls = 0;
+        h.req.on_admit = [&] {
+            ++admit_calls;
+            h.rt.admit_backed = h.req.n + 4;
+            return admit_calls == 2 ? Flow::next : Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.req.restore() == Flow::next);
+        CHECK(admit_calls == 2 && h.req.resume == 0 && h.rt.sess.trim_zero_calls >= 1);
+        CHECK(h.req.leave_in_slot());
+        h.rt.release_unheld_slots();
+        CHECK(h.rt.bs[0].cached && !h.rt.bs[0].checks.empty() && !h.rt.bs[1].cached);
+        // Fresh slot 2 reuses slot 0's intact checkpoint cleanly.
+        h.rt.admit_slot = 2;
+        int copied_from = -1;
+        h.rt.on_copy = [&](int src, const ConvCheckpoint*, std::string&) { copied_from = src; return true; };
+        TestRequest req_fresh(h.rt);
+        req_fresh.ids = {1, 2, 3, 4};
+        req_fresh.ids32 = {1, 2, 3, 4};
+        req_fresh.n = 4;
+        req_fresh.max_new = 4;
+        req_fresh.on_admit = [&] { h.rt.admit_backed = req_fresh.n + 4; return Flow::proceed; };
+        CHECK(req_fresh.prepare_prompt() == Flow::proceed);
+        CHECK(req_fresh.restore() == Flow::proceed);
+        CHECK(copied_from == 0 && req_fresh.resume == 3);
+        CHECK(req_fresh.leave_in_slot());
+        // Mirror case: slot 0 receives from slot 1, copy fails, Refused -> Flow::next drops slot 0 cleanly.
+        h.rt.bs[0].cached = false;
+        h.rt.bs[0].checks.clear();
+        h.rt.live = {8, 8};
+        h.rt.live_ok = true;
+        h.rt.checks.clear();
+        h.rt.bs[1].cached = true;
+        h.rt.bs[1].adapter = 0;
+        h.rt.bs[1].ids = {1, 2, 3, 9};
+        h.rt.bs[1].checks = {ck};
+        h.rt.admit_slot = 0;
+        h.rt.on_copy = [&](int, const ConvCheckpoint*, std::string& e) { e = "injected copy fail"; return false; };
+        int admit0 = 0;
+        TestRequest req0(h.rt);
+        req0.ids = {1, 2, 3, 4};
+        req0.ids32 = {1, 2, 3, 4};
+        req0.n = 4;
+        req0.max_new = 4;
+        req0.on_admit = [&] { ++admit0; h.rt.admit_backed = req0.n + 4; return admit0 == 2 ? Flow::next : Flow::proceed; };
+        CHECK(req0.prepare_prompt() == Flow::proceed);
+        CHECK(req0.restore() == Flow::next);
+        CHECK(admit0 == 2 && req0.resume == 0 && !h.rt.live_ok && h.rt.checks.empty());
+        CHECK(req0.leave_in_slot());
+        h.rt.release_unheld_slots();
+        CHECK(!h.rt.live_ok && h.rt.checks.empty() && h.rt.bs[1].cached && !h.rt.bs[1].checks.empty());
+    }
+    {   // Deferred empty second slot at 131072 context with +749-token growing respell: admit_room() must see and
+        // back the full post-respell length.
+        std::vector<int32_t> prompt(751, 3);   // <sys> + 749 x "ab" + <end>
+        prompt.front() = 10;
+        prompt.back() = 4;
+        std::vector<int32_t> held;
+        held.reserve(1 + 2 * 749);
+        held.push_back(10);
+        for (int i = 0; i < 749; ++i) { held.push_back(1); held.push_back(2); }
+        Harness h(prompt, 0, 1000);
+        h.opts.max_context = 131072;
+        h.opts.prompt_cache = 4;
+        h.rt.solo_slot = -1;
+        h.rt.solo0 = true;
+        h.rt.slot_ctx = 131072;
+        h.rt.bs.resize(2);
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 64;
+        h.rt.conversations = basalt::core::ConversationCache(1 << 20, 2);
+        h.rt.conversations->put_slot(make_parked(held), 2);
+        int64_t saw_n = 0;
+        h.req.on_admit = [&] {
+            saw_n = h.req.n;
+            h.rt.admit_backed = h.req.n + 64;
+            return Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(saw_n == 0);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.n == (int64_t) prompt.size() + 749);
+        CHECK(saw_n == (int64_t) prompt.size() + 749);
+        CHECK(h.req.resume == (int64_t) held.size());
     }
     if (g_fail) return 1;
     std::printf("respell_bound_test: ok\n");

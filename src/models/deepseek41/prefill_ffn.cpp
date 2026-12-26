@@ -13,6 +13,10 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     for (auto ev : file_free_) if (ev) cudaEventDestroy(ev);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
+    if (cpu_hrows_pending_ && cpu_hrows_done_ev_) {
+        cudaEventSynchronize(cpu_hrows_done_ev_);
+        cpu_hrows_pending_ = false;
+    }
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
     for (int i = 0; i < 2; ++i) {
@@ -33,6 +37,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     }
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventDestroy(h_done_[i]);
+    if (cpu_hrows_done_ev_) cudaEventDestroy(cpu_hrows_done_ev_);
     if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
     if (ids_ev_out_) cudaEventDestroy(ids_ev_out_);
     if (x_f16_ev_) cudaEventDestroy(x_f16_ev_);
@@ -71,7 +76,7 @@ bool PrefillFfnImpl::init(std::string& err) {
         if (stride * prefillp::kFileBanks * prefillp::kFileBatch <= slot_ * host.ring_pieces) file_stride_ = stride;
     }
     const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
-    max_rows_ = prefillp::stage_rows(K, cap_);
+    max_rows_ = prefillp::stage_rows(K, cap_, g_.n_expert);
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
@@ -132,7 +137,8 @@ bool PrefillFfnImpl::init(std::string& err) {
          cudaStreamCreateWithFlags(&ids_st_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) == cudaSuccess &&
-         cudaEventCreateWithFlags(&x_f16_ev_, cudaEventDisableTiming) == cudaSuccess;
+         cudaEventCreateWithFlags(&x_f16_ev_, cudaEventDisableTiming) == cudaSuccess &&
+         cudaEventCreateWithFlags(&cpu_hrows_done_ev_, cudaEventDisableTiming) == cudaSuccess;
     if (!ok) {
         err = "out of memory for the prefill expert buffers";
         return false;
@@ -255,9 +261,9 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
             ahead_ = start_ahead();
             if (ahead_) {
-                const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-                const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
-                while (issued_ < target)
+                const int lim =
+                    (has_share() && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20)) ? 0 : -1;
+                while (can_issue_next(lim))
                     if (!issue_next(err)) return false;
             }
         }
@@ -325,6 +331,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (!stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
     if (layer_is_exl3(el)) {
         ahead_primed_ = false;
+        if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
+            return false;
         return routed_stq(il, T, x, staged && ids_x_f16_ready_, w, out, st, err);
     }
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
@@ -335,7 +343,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
         stop_prefetch();
         ahead_ = false;
-        if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+        if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
     }
     ahead_primed_ = false;
     const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
@@ -511,6 +519,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     // The other card reuses the pinned staging once these copies finish.
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1 && !stage_ok(cudaStreamSynchronize(copy_), err)) return false;
     if (!finish_share(share, stream, err)) return false;
+    if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
+        return false;
     if (!stage_ok(cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st), err) ||
         !stage_ok(cudaEventRecord(h_done_[buf], st), err)) return false;
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, share.peer_acc);
@@ -542,8 +552,16 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         dense(gt, nf, n, xq1_, nc, sg, stream);
         if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
         dense(up, nf, n, xq1_, nc, su, stream);
+        ops_.adapt_chunk(il, At::Gate, x + (size_t) t0 * n, sg, nc, stream);
+        ops_.adapt_chunk(il, At::Up, x + (size_t) t0 * n, su, nc, stream);
         mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
         dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+        if (ops_.adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
+            float* h = su + (size_t) kSharedRows * nf;
+            kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
+            ops_.adapt_chunk(il, At::Down, h, out + (size_t) t0 * n, nc, stream);
+        }
+        ops_.adapt_chunk(il, At::DownAfter, out + (size_t) t0 * n, out + (size_t) t0 * n, nc, stream);
     }
     return true;
 }

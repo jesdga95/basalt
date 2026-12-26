@@ -230,16 +230,15 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(calls[0].arguments, {"expr": "x"})
 
     def test_non_call_block_falls_back_to_content(self):
-        r, c, calls, _ = parse(f"{THINK_END}{CALL}not an invoke", thinking=True)
+        r, c, calls, _ = parse(f"{THINK_END}{CALL}not an invoke", thinking=True, tools=self.TOOLS)
         self.assertEqual(r, "")
         self.assertEqual(c, f"{CALL}not an invoke")
         self.assertEqual(calls, [])
 
-    def test_truncated_call_closes_streamed_json(self):
+    def test_truncated_call_stays_open(self):
         text = f'{THINK_END}{CALL}\n<invoke name="calc"><parameter name="expr">hel'
         r, c, calls, streamed = parse(text, thinking=True, tools=self.TOOLS)
-        self.assertEqual(calls, [])
-        self.assertEqual(json.loads(streamed[0]), {"expr": "hel"})
+        self.assertEqual((calls, streamed), ([], ['{"expr":"hel']))
 
     def test_reopened_and_stray_think_tags_never_leak(self):
         # Redundant opening <ernie:think> inside reasoning, reopened <ernie:think> in content, and stray </ernie:think>.
@@ -312,27 +311,27 @@ class ParserTests(unittest.TestCase):
         stray_cases = [
             (
                 f'{CALL}\n<invoke name="calc"><parameter name="expr">1+1</parameter>oops stray text',
-                {"expr": "1+1"},
+                '{"expr":"1+1"',
                 "oops stray text",
             ),
             (
                 f'{CALL}\n<invoke name="calc"><parameter bad="1">1</parameter>Hello after.',
-                {},
+                "{",
                 '<parameter bad="1">1</parameter>Hello after.',
             ),
             (
                 f'{CALL}\n<invoke name="calc"><parameter name="expr">1</parameter></extra>Hello',
-                {"expr": "1"},
+                '{"expr":"1"',
                 "</extra>Hello",
             ),
             (
                 f'{CALL}\n<invoke name="calc"><parameter name="expr">1</parameter></invalid>Hello',
-                {"expr": "1"},
+                '{"expr":"1"',
                 "</invalid>Hello",
             ),
             (
                 f'{CALL}\n<invoke name="calc"><parameter name="expr">1</parameter><impossible>Hello',
-                {"expr": "1"},
+                '{"expr":"1"',
                 "<impossible>Hello",
             ),
         ]
@@ -340,9 +339,7 @@ class ParserTests(unittest.TestCase):
             for cuts in ([], list(range(1, len(text))), list(range(4, len(text), 4))):
                 with self.subTest(want_content=want_content, n_cuts=len(cuts)):
                     _, c, calls, streamed = parse(text, thinking=False, cuts=cuts, tools=self.TOOLS)
-                    self.assertEqual(calls, [])
-                    self.assertEqual(len(streamed), 1)
-                    self.assertEqual(json.loads(streamed[0]), want_streamed)
+                    self.assertEqual((calls, streamed), ([], [want_streamed]))
                     self.assertEqual(c, want_content)
                     self.assertNotIn(CALL, c)
             _, c_ns, calls_ns, streamed_ns = parse(text, thinking=False, tools=self.TOOLS, stream_tools=False)
@@ -357,7 +354,7 @@ class ParserTests(unittest.TestCase):
             with self.subTest(case="second_invoke", n_cuts=len(cuts)):
                 _, c, calls, streamed = parse(second, thinking=False, cuts=cuts, tools=self.TOOLS)
                 self.assertEqual([(x.name, x.arguments) for x in calls], [("calc", {"expr": "2"})])
-                self.assertEqual([json.loads(s) for s in streamed], [{}, {"expr": "2"}])
+                self.assertEqual(streamed, ["{", '{"expr":"2"}'])
                 self.assertEqual(c, "")
 
     def test_missing_call_end_after_invoke_does_not_leak_opener(self):
@@ -398,7 +395,7 @@ class ParserTests(unittest.TestCase):
         # Uncalled block preserves literal text across all splits
         uncalled = f"{THINK_END}{CALL}not a call"
         for cuts in ([], list(range(1, len(uncalled)))):
-            _, c, calls, _ = parse(uncalled, thinking=True, cuts=cuts)
+            _, c, calls, _ = parse(uncalled, thinking=True, cuts=cuts, tools=self.TOOLS)
             self.assertEqual((c, calls), (f"{CALL}not a call", []))
 
         # Prose opener before a real call block preserves the prose and parses the real call

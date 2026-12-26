@@ -227,6 +227,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
         double sum = 0.0;
         if (lane == 0) ordered_scan(ts.e1, n_keep, [&](int, double acc) { sum = acc; return false; });
         sum = __shfl_sync(kFullMask, sum, 0);
+        __syncwarp();
         if (mine) ts.e1[lane] = ts.e1[lane] / sum;
         __syncwarp();
         int cut = k;
@@ -238,6 +239,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
         cut = __shfl_sync(kFullMask, cut, 0);
         if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut < n_keep ? cut : n_keep;
+        __syncwarp();                            // ts.e1 is written again below
     }
     if (p.min_p > 0.0f) {
         const float thresh = ts.x[0] + logf(p.min_p);
@@ -357,9 +359,9 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        const unsigned prior = atomicAdd(&done[t], 1u);
-        last = prior == (unsigned) (n_blocks - 1);
-        if (last) done[t] = 0u;              // every block of the row has counted: ready for the next launch
+        // Wrap in the arrival itself. The winner fences before reading the lists.
+        const unsigned limit = (unsigned) n_blocks - 1;
+        last = atomicInc(&done[t], limit) == limit;
     }
     __syncthreads();
     if (!last) return;

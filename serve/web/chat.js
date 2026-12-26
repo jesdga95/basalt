@@ -59,10 +59,11 @@ function chatFrames(onData) {
     }
   };
 }
-/* ---- Salty: a short system prompt and three read-only tools the model calls. live_state is built here from the console's
+/* ---- Salty: a short system prompt and four tools the model calls, none of which writes anything. live_state is built here from the console's
    state object (the snapshot below, every configured model's status and rate) plus what the server was started with from
    /api/salty/config (the --config file and the command line); search_docs and read_doc ask /api/docs/search and
-   /api/docs/read. With Salty off a request carries no system message and no tools. ---- */
+   /api/docs/read; suggest_config has the server work out a config change (/api/salty/propose), drawn as a card in the answer:
+   its Apply opens the change in the config editor (config.js), and only the person's Save there changes the file (/api/salty/save). With Salty off a request carries no system message and no tools. ---- */
 const chatOk = v => typeof v === "number" && Number.isFinite(v);
 const chatPos = v => chatOk(v) && v > 0;
 const chatTxt = v => typeof v === "string" && v.trim() !== "" && v !== "undefined" && v !== "null" ? v.trim() : "";
@@ -203,7 +204,8 @@ const SALTY_PROMPT = [
   "You are Salty, the assistant built into Basalt's web console. Basalt is an LLM inference server.",
   "Be friendly and a little playful, without emoji.",
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
-  "Suggest config changes as a JSON snippet of the model entry, using only keys you saw in the docs or in the server's config file and command line, which live_state shows.",
+  "To change the config, call suggest_config; never write config JSON in your answer. It sets most keys and adds, renames or removes a model. Look keys up in the docs. The user sees the change in a card; Apply there opens it in the config editor, and only Save in the editor writes it. You cannot, so never say it is done. Name the model or block you are changing in your answer: the card does not.",
+  "Access settings are set by hand. An API key: only on the command line, with --api-key or --api-key-file, never in the config file. host, allowed-host, cors-origin and the others: in the config file under \"server\", or on the command line.",
   "If the tools do not show it, say you do not know.",
   "For questions about yourself, the chat, the Benchmark or the Requests page, read console.md.",
   "You get at most 6 rounds of tool calls per question. Plan them: call several tools in one round when you can. When the budget runs out you will be told, and then you answer from what you have.",
@@ -211,7 +213,11 @@ const SALTY_PROMPT = [
 const SALTY_TOOLS = [
   { type: "function", function: { name: "live_state", description: "The live state of this server: version, GPUs and VRAM, every configured model with its status, cards, slots, own decode speed and recent requests, the combined decode speed, the model the chat talks to, the shown model's context, slots, decode and prefill speed, last prompt and expert tier shares, the last Benchmark, and the whole config file and command line the server was started with.", parameters: { type: "object", properties: {} } } },
   { type: "function", function: { name: "search_docs", description: "Search Basalt's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
-  { type: "function", function: { name: "read_doc", description: "Read one documentation page, or only the section under a heading.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path relative to docs/, for example configuration/gpus.md" }, section: { type: "string", description: "Heading text of one section" } }, required: ["path"] } } }];
+  { type: "function", function: { name: "read_doc", description: "Read one documentation page, or only the section under a heading.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path relative to docs/, for example configuration/gpus.md" }, section: { type: "string", description: "Heading text of one section" } }, required: ["path"] } } },
+  { type: "function", function: { name: "suggest_config", description: "Suggest a change to one block of the config file. The user sees it in a card, whose Apply opens it in the config editor to save; this writes nothing. Put keys that belong together, like gpu and gpu-mode, in one call. Rename a model by setting its alias. API keys, hosts and other access settings can't be changed here.", parameters: { type: "object", properties: {
+    target: { type: "string", description: "A model's name for that model only, \"engine\" for every model, \"server\" for the server's own options, or \"new\" to add a model" },
+    changes: { type: "object", additionalProperties: true, description: "The keys to set and their new values, for example {\"max-context\": 65536}. null removes a key. A new model needs \"model\", the path of its .basalt file" },
+    remove: { type: "boolean", description: "true removes the whole model entry; leave changes out then" } }, required: ["target"] } } }];
 const SALTY_MAX_ROUNDS = 6;
 // sent as the last message of the request after the final tool round, which offers no tools: the model answers from what it has
 const SALTY_LAST_ROUND = "Tool budget used up. Answer the question now from the tool results above, without calling any tools. If something is still unknown, say so.";
@@ -278,18 +284,20 @@ async function chatRun({ msgs, on, stream, exec, max = SALTY_MAX_ROUNDS, capText
     if (last) { m.error = capText; return "capped"; }        // offered no tools and still called one
     m.tool_calls = calls;
     for (let i = 0; i < calls.length; i++) {
-      let content;
+      let content;                                             // text, or { content, card }: a config change to draw
       try { content = await exec(calls[i]); }
       catch (e) {
         if (!e || e.name !== "AbortError") content = `Error: ${e && e.message || e}`;
         else { for (const c of calls.slice(i)) msgs.push({ role: "tool", tool_call_id: c.id, content: "Stopped." }); m.stopped = true; return "stopped"; }
       }
-      msgs.push({ role: "tool", tool_call_id: calls[i].id, content: String(content ?? "") });
+      const card = content && content.card;
+      msgs.push({ role: "tool", tool_call_id: calls[i].id, content: String((card ? content.content : content) ?? ""), ...(card ? { card } : {}) });
       if (change) change();
     }
   }
 }
 // the tool results, as text for the model
+const chatCards = cards => cards.map(c => `${c.index} ${c.name}${c.gib ? ` (${c.gib} GiB)` : ""}`).join(", ");
 // `cfg`: /api/salty/config's answer (the config file as written and the command line, no secrets), or { error }
 function chatLiveState(snapshot, cfg) {
   cfg = cfg || {};
@@ -297,14 +305,54 @@ function chatLiveState(snapshot, cfg) {
   const cli = Array.isArray(cfg.command_line) ? `Command line: ${cfg.command_line.length ? cfg.command_line.map(w => word(String(w))).join(" ") : "(no flags)"}` : "";
   const c = cfg.config && typeof cfg.config === "object" ? `Config file${chatTxt(cfg.config_path) ? ` ${cfg.config_path}` : ""}, as written:\n${JSON.stringify(cfg.config)}`
     : cli ? "Started without a config file." : `Server settings: not available (${chatTxt(cfg.error) || "unknown"})`;
-  return [snapshot, c, cli].filter(Boolean).join("\n\n");
+  const disk = cfg.config_on_disk ? `The config file on disk is newer than the settings the server runs with. After a restart it runs with:\n${JSON.stringify(cfg.config_on_disk)}` : "";
+  const cards = cfg.cards && cfg.cards.length ? `Cards a gpu setting can name, used or not: ${chatCards(cfg.cards)}` : "";
+  const packs = Array.isArray(cfg.packs) && cfg.packs.length ? `Model files on disk that the config does not use:\n${cfg.packs.join("\n")}` : "";
+  return [snapshot, cards, c, disk, cli, packs].filter(Boolean).join("\n\n");
+}
+/* ---- a config change: `p` is /api/salty/propose's answer ---- */
+const chatChanges = p => (p.op === "add" ? `a new entry for ${p.name}: ` : `${p.op === "remove" ? "remove " : ""}${p.block === "entry" ? `the entry of ${p.name}` : p.block === "command-line" ? "the command line" : `the ${p.block} block`}${p.op === "remove" ? "" : ": "}`)
+  + (p.op === "remove" ? [] : p.changes).map(c => c.to === null ? `remove ${c.key}` : `${c.key} ${c.from == null ? "" : `from ${JSON.stringify(c.from)} `}to ${JSON.stringify(c.to)}`).join(", ");
+// what the model is told: the card is on screen, and nothing is saved yet
+function chatProposalText(p) {
+  const why = { "no-file": "the server was started without a config file", "read-only": "the server can't write the file", remote: "this browser may not save" }[p.paste];
+  return [`Not applied yet. The user now sees this change in a card: ${chatChanges(p)}.`,
+    p.paste ? `It can't be applied from here (${why}), so the card shows what to add by hand.` : "Apply there opens it in the config editor, and nothing is written until they press Save in it.",
+    ...p.notes.map(n => n.kind === "own" ? `${n.names.join(", ")} set ${n.key} in their own entry and keep that value.` : `--${n.key} on the server's command line wins over the file, so this has no effect until it is removed there.`),
+    ...(p.pack && p.pack.gib ? [`The model file is ${p.pack.gib} GiB${p.pack.cards.length ? `; the cards: ${chatCards(p.pack.cards)}. Warn the user if it is much larger than the card it would run on` : ""}.`] : []),
+    "It takes a restart of the server to work. Say in a sentence or two what it does; do not repeat the settings."].join(" ");
+}
+// the card of the tool message at `i`, in the answer's bubble: the settings that change, and a bar with Apply, which opens
+// the change in the config editor.
+// `c`: { p, state: open, saving or saved, changed, error }
+const CHAT_CHECK = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`;
+function chatCard(c, i, t) {
+  const p = c.p, notes = [], say = (text, cls = "") => notes.push(`<p${cls}>${chatEsc(text)}</p>`);
+  const name = p.block === "entry" ? t({ add: "chat.cfgAdd", remove: "chat.cfgDrop" }[p.op] || "chat.cfgEntry", { name: p.name }) : t({ engine: "chat.cfgEngine", server: "chat.cfgServer" }[p.block] || "chat.cfgCli");
+  const val = v => Array.isArray(v) ? `[${v.map(val).join(", ")}]` : JSON.stringify(v);
+  const row = (cls, op, x, v) => `<span class="${cls}">${op} ${chatEsc(`${JSON.stringify(x.key)}: ${val(v)}`)}</span>`;
+  const code = p.paste && p.op !== "remove" ? chatEsc(p.add) : p.changes.map(x => (x.from === null ? "" : row("rm", "-", x, x.from)) + (x.to === null ? "" : row("ad", "+", x, x.to))).join("");
+  if (p.paste) {
+    const gone = p.op === "remove" ? [] : p.changes.filter(x => x.to === null).map(x => x.key);
+    say(t({ "no-file": "chat.cfgNoFile", "read-only": "chat.cfgReadOnly" }[p.paste] || "chat.cfgRemote", { file: p.file }));
+    if (gone.length) say(t("chat.cfgRemove", { keys: gone.join(", ") }));
+  }
+  for (const n of p.notes) say(n.kind === "own" ? t("chat.cfgOwn", { names: n.names.join(", "), key: n.key }) : t("chat.cfgCliWins", { key: n.key }));
+  if (c.changed) say(t("chat.cfgChanged"));
+  if (c.error) say(t("chat.cfgNotApplied", { error: c.error }), ' class="er"');
+  const button = (data, key) => `<button type="button" class="btn sm" ${data}>${chatEsc(t(key))}</button>`;
+  const end = c.state === "saved" ? `<span class="cfr">${chatEsc(t("chat.cfgRestart"))}</span><span class="cfs" data-cf="${i}" tabindex="-1">${CHAT_CHECK}${chatEsc(t("chat.cfgApplied"))}</span>`
+    : p.paste ? (p.add ? button("data-copy", "monitor.copy") : "")
+    : button(`data-cs="${i}" data-cf="${i}"${c.state === "saving" ? ' aria-disabled="true"' : ""}`, "chat.cfgApply");
+  return `<div class="cfg" role="group" title="${chatEsc(name)}" aria-label="${chatEsc(name)}">${code ? `<pre><code>${code}</code></pre>` : ""}`
+    + `${notes.length ? `<div class="cft">${notes.join("")}</div>` : ""}${end ? `<div class="cfb">${end}</div>` : ""}</div>`;
 }
 const chatSearchText = r => (r && r.results && r.results.length) ? r.results.map(x => `${x.path}#${x.heading}\n${x.snippet}`).join("\n\n") : "No matching documentation sections.";
 const chatToolArgs = c => { try { const a = JSON.parse(c.function.arguments || "{}"); return a && typeof a === "object" ? a : {}; } catch (_) { return null; } };
 const chatClip = (s, n) => { s = String(s ?? ""); return s.length > n ? `${s.slice(0, n)}...` : s; };
 const chatTokens = text => Math.ceil(String(text || "").length / 4);
 if (typeof module !== "undefined") module.exports = { chatEsc, chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens, chatTools, chatToolDeltas, chatCalls, chatRun,
-  chatLiveState, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND };
+  chatLiveState, chatProposalText, chatCard, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND };
 
 const BTChat = typeof document === "undefined" ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p);
@@ -324,7 +372,6 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const choices = () => { const M = BTBar.snapshot(); return M ? (M.models || []).filter(m => m.status.value === "loaded" && m.parked_mib == null) : []; };
   // the model the chat sends to: the one picked while it stays loaded, else the first loaded and awake
   const target = () => (S.pick && choices().some(m => m.id === S.pick) ? S.pick : BTBar.model());
-  const CHECK = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`;
   // the top bar's sleep icon, lit as on its model rows: an asleep model's mark (the row's label says it)
   const ZZZ = `<svg class="ic zz" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h4.5L2 14h4.5M8.5 5H12L8.5 9H12M13 2h2l-2 2.6h2"/></svg>`;
 
@@ -332,7 +379,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function statLine(s) {
     if (!s) return "";
     const p = [];
-    if (s.tokens != null) p.push(t("chat.statTokens", { n: num(s.tokens, 0) }));
+    if (s.prompt != null) p.push(t("chat.statIn", { n: num(s.prompt, 0) }));
+    if (s.tokens != null) p.push(t(s.prompt != null ? "chat.statOut" : "chat.statTokens", { n: num(s.tokens, 0) }));
     if (s.rate != null) p.push(t("chat.statRate", { n: num(s.rate, 1) }));
     if (s.ttft != null) p.push(t("chat.statTtft", { n: num(Math.round(s.ttft), 0) }));
     return p.join(" · ");
@@ -345,6 +393,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     live_state: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h2.5l1.5-4 3 8 1.5-4H14"/></svg>',
     search_docs: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="M10.2 10.2L13.5 13.5"/></svg>',
     read_doc: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2h5.5L12 4.5V14H4z"/><path d="M9.5 2v2.5H12M6 8h4M6 10.5h4"/></svg>',
+    suggest_config: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 2.5l3 3L6 13H3v-3z"/><path d="M8.5 4.5l3 3"/></svg>',
     other: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 4L2 8l3.5 4M10.5 4L14 8l-3.5 4"/></svg>'
   };
   function toolParts(c) {
@@ -352,6 +401,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     if (n === "live_state") return { verb: t("chat.tvState"), arg: "" };
     if (n === "search_docs") return { verb: t("chat.tvSearch"), arg: String(a.query ?? "") };
     if (n === "read_doc") return { verb: t("chat.tvRead"), arg: `docs/${a.path ?? ""}` + (a.section ? ` · ${a.section}` : "") };
+    if (n === "suggest_config") return { verb: t("chat.tvConfig"), arg: String(a.target ?? "") };
     return { verb: n, arg: "" };
   }
   function toolOutcome(c, res) {
@@ -372,7 +422,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const HEXRUN = () => `<span class="hx" role="img" aria-label="${chatEsc(t("chat.tsRunning"))}">`
     + `<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M5 .8l3.6 2.1v4.2L5 9.2 1.4 7.1V2.9z"/></svg>`.repeat(3) + `</span>`;
   const turnCache = new WeakMap();
-  const localeSig = () => `${BTI18N.lang || ""}\0${BTI18N.tag || ""}\0${t("chat.copyCode")}\0${t("chat.thinking")}\0${t("chat.worked")}\0${t("chat.stopped")}\0${t("chat.tvState")}\0${t("chat.tvSearch")}\0${t("chat.tvRead")}\0${t("chat.tsError")}\0${t("chat.statTokens", { n: "0" })}\0${t("chat.statRate", { n: "0" })}\0${t("chat.statTtft", { n: "0" })}`;
+  const localeSig = () => `${BTI18N.lang || ""}\0${BTI18N.tag || ""}\0${t("chat.copyCode")}\0${t("chat.thinking")}\0${t("chat.worked")}\0${t("chat.stopped")}\0${t("chat.tvState")}\0${t("chat.tvSearch")}\0${t("chat.tvRead")}\0${t("chat.tsError")}\0${t("chat.statTokens", { n: "0" })}\0${t("chat.statIn", { n: "0" })}\0${t("chat.statOut", { n: "0" })}\0${t("chat.statRate", { n: "0" })}\0${t("chat.statTtft", { n: "0" })}`;
   function turnSnapshot(g, loc) {
     const first = S.msgs[g[0]];
     if (g.length === 1 && first.role === "user") {
@@ -389,13 +439,13 @@ const BTChat = typeof document === "undefined" ? null : (function () {
           const ri = S.msgs.findIndex((x, j) => j > i && x.role === "tool" && x.tool_call_id === c.id);
           if (ri < 0 || ri > lastIdx) return null;
           const res = S.msgs[ri];
-          csnap.push({ id: c.id, name: c.function && c.function.name, args: c.function && c.function.arguments, ri, res, resOpen: !!res.open, resContent: res.content });
+          csnap.push({ id: c.id, name: c.function && c.function.name, args: c.function && c.function.arguments, ri, res, resOpen: !!res.open, resContent: res.content, card: res.card });
         }
       }
       items.push({
         i, m, role: m.role, content: m.content, reasoning: m.reasoning, toolCallId: m.tool_call_id,
         open: !!m.open, wopen: !!m.wopen, error: m.error, stopped: !!m.stopped,
-        hasStats: !!st, stTokens: st ? st.tokens : undefined, stRate: st ? st.rate : undefined, stTtft: st ? st.ttft : undefined,
+        hasStats: !!st, stPrompt: st ? st.prompt : undefined, stTokens: st ? st.tokens : undefined, stRate: st ? st.rate : undefined, stTtft: st ? st.ttft : undefined,
         calls: csnap,
       });
     }
@@ -412,7 +462,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (s.i !== i || s.m !== m || s.role !== m.role || s.content !== m.content || s.reasoning !== m.reasoning || s.toolCallId !== m.tool_call_id
         || s.open !== !!m.open || s.wopen !== !!m.wopen || s.error !== m.error || s.stopped !== !!m.stopped) return false;
       const st = m.stats;
-      if (s.hasStats !== !!st || (st && (s.stTokens !== st.tokens || s.stRate !== st.rate || s.stTtft !== st.ttft))) return false;
+      if (s.hasStats !== !!st || (st && (s.stPrompt !== st.prompt || s.stTokens !== st.tokens || s.stRate !== st.rate || s.stTtft !== st.ttft))) return false;
       const calls = Array.isArray(m.tool_calls) ? m.tool_calls : null;
       const clen = calls ? calls.length : 0;
       if ((s.calls ? s.calls.length : 0) !== clen) return false;
@@ -421,7 +471,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
           const c = calls[ci], cs = s.calls[ci], res = S.msgs[cs.ri];
           if (c.id !== cs.id || (c.function && c.function.name) !== cs.name || (c.function && c.function.arguments) !== cs.args
             || !res || res !== cs.res || res.role !== "tool" || res.tool_call_id !== c.id
-            || cs.resOpen !== !!res.open || cs.resContent !== res.content) return false;
+            || cs.resOpen !== !!res.open || cs.resContent !== res.content || cs.card !== res.card) return false;
         }
       }
     }
@@ -440,7 +490,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       const m = S.msgs[asst[asst.length - 1]];
       const pending = (m && m.tool_calls || []).find(c => !S.msgs.some(x => x.role === "tool" && x.tool_call_id === c.id));
       const name = pending ? pending.function.name : "think";
-      const verb = t({ think: "chat.tpThink", live_state: "chat.tpState", search_docs: "chat.tpSearch", read_doc: "chat.tpRead" }[name] || "chat.tpThink");
+      const verb = t({ think: "chat.tpThink", live_state: "chat.tpState", search_docs: "chat.tpSearch", read_doc: "chat.tpRead", suggest_config: "chat.tpConfig" }[name] || "chat.tpThink");
       const err = m && m.error ? `<p class="er">${chatEsc(m.error)}</p>` : "";
       return `<div class="cm a"><div class="bb"><div class="tch wkl"><span class="ti">${TICON[name] || TICON.think}</span>`
         + `<span class="tv">${chatEsc(verb)}</span>${HEXRUN()}</div>${err}</div></div>`;
@@ -467,6 +517,9 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (m.error) h += `<p class="er">${chatEsc(m.error)}</p>`;
       else if (m.stopped && !live) h += `<p class="mu">${chatEsc(t("chat.stopped"))}</p>`;
     }
+    // the config changes this turn proposed: a card each, under the answer's words
+    const cards = g.filter(i => S.msgs[i].card).map(i => chatCard(S.msgs[i].card, i, t)).join("");
+    h += cards;
     if (work) {
       const open = !!first.wopen;
       const wk = `<div class="wk${open ? " open" : ""}"><button type="button" class="tch wkh" data-wk="${g[0]}" aria-expanded="${open}">`
@@ -476,7 +529,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       h = wk + h;
     }
     if (!live && tail) st = statLine(tail.stats);
-    return `<div class="cm a">${h ? `<div class="bb">${h}</div>` : ""}${st ? `<div class="st">${chatEsc(st)}</div>` : ""}</div>`;
+    return `<div class="cm a${cards ? " wc" : ""}">${h ? `<div class="bb">${h}</div>` : ""}${st ? `<div class="st">${chatEsc(st)}</div>` : ""}</div>`;
   }
   function msgHtml(g, loc) {
     const first = S.msgs[g[0]];
@@ -513,14 +566,24 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     });
     while (log.children.length > parts.length) log.lastElementChild.remove();
   }
+  // the log stays at its end while a reply grows, until the reader scrolls up by any amount; close to the end again, it follows again
+  let atEnd = true, wasTop = 0;
+  const left = () => log.scrollHeight - log.scrollTop - log.clientHeight;
+  function scrolled() {
+    const up = log.scrollTop < wasTop;
+    wasTop = log.scrollTop;
+    atEnd = left() <= 1 || !up && (atEnd || left() < 60);
+  }
   function draw(follow = true) {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
-      const near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
       const loc = S.msgs.length ? localeSig() : "";
+      if (left() <= 1) atEnd = true;
       patch(S.msgs.length ? turns().map(g => msgHtml(g, loc)) : [`<p class="nil">${chatEsc(t("chat.empty"))}</p>`]);
-      if (follow && near) log.scrollTop = log.scrollHeight;
-      usage(); buddy();
+      if (!follow) atEnd = left() < 60;                 // a row was opened or shut: the reader stays with it
+      else if (atEnd) log.scrollTop = log.scrollHeight;
+      buddy(); usage();
+      if (typeof BTConfig !== "undefined") BTConfig.cards();
     });
   }
   const key = () => (typeof BTLock !== "undefined" && BTLock ? BTLock.key() : get("basalt.key")) || "";
@@ -534,11 +597,32 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     }, () => {});
   }
   const on = () => S.ctx && !docsErr;
-  async function getJson(url, signal) {
-    const r = await fetch(url, { headers: auth(), signal });
+  async function getJson(url, signal, body) {
+    const r = await fetch(url, body ? { method: "POST", signal, headers: { "Content-Type": "application/json", ...auth() }, body: JSON.stringify(body) } : { headers: auth(), signal });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw Object.assign(new Error((j.error || {}).message || `HTTP ${r.status}`), { http: true });
+    if (!r.ok) throw Object.assign(new Error((j.error || {}).message || `HTTP ${r.status}`), { http: true, body: j });
     return j;
+  }
+  const setCard = (m, c) => { m.card = { ...m.card, changed: false, error: "", ...c }; save(); draw(); };
+  // a card's change is in the file: the tool's result says so from here on, so the model knows too
+  function applied(m, backup) {
+    m.content = `The user applied this change: ${chatChanges(m.card.p)}. The server runs with it after a restart; unloading and loading the model is not enough. The file from before is ${backup}.`;
+    setCard(m, { state: "saved" });
+  }
+  const change = p => p.op === "remove" ? { remove: true } : { changes: Object.fromEntries(p.changes.map(c => [c.key, c.to])) };
+  // Save in the config editor with a card's change in it: the server makes the edit it proposed, unless the file changed since;
+  // then the card and the editor show the change against the new file and wait for another press
+  async function applyCard(m) {
+    if (m.card.state !== "open") return;
+    const p = m.card.p;
+    setCard(m, { state: "saving" });
+    try {
+      const done = await getJson("api/salty/save", undefined, { target: p.target, revision: p.revision, ...change(p) });
+      applied(m, done.backup);
+    } catch (e) {
+      const next = e.body && e.body.proposal;
+      setCard(m, next ? { state: "open", p: next, changed: true } : { state: "open", error: e.message });
+    }
   }
   // run one tool call: live_state here, the docs tools against the server; a failure is the result the model reads
   async function runTool(c, signal) {
@@ -555,6 +639,10 @@ const BTChat = typeof document === "undefined" ? null : (function () {
         return chatSearchText(await getJson(`api/docs/search?q=${encodeURIComponent(q)}`, signal));
       }
       if (c.function.name === "read_doc") return (await getJson(`api/docs/read?path=${encodeURIComponent(String(a.path ?? ""))}${a.section ? `&section=${encodeURIComponent(String(a.section))}` : ""}`, signal)).content;
+      if (c.function.name === "suggest_config") {
+        const p = await getJson("api/salty/propose", signal, { target: a.target, changes: a.changes, remove: a.remove });
+        return { content: chatProposalText(p), card: { p, state: "open" } };
+      }
       return `Error: unknown tool ${c.function.name}`;
     } catch (e) {
       if (e.name === "AbortError") throw e;
@@ -563,15 +651,30 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   }
   const saltyTokens = chatTokens(SALTY_PROMPT) + chatTokens(JSON.stringify(SALTY_TOOLS));
   const kfmt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(n % 1e6 ? 1 : 0)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}K` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
-  // Salty the ninja, at the drawer's foot while Salty is on and the chat is empty: a tip, the next one on a click; the first
-  // message sends him away (he fades out)
+  // Salty stands on the message field and shows what goes on (buddy.js). While Salty is on and the chat is empty he has a tip in a bubble,
+  // the next one on a click; the first message takes the bubble away
   const TIPS = ["chat.buddyHello", "chat.buddyTipSlow", "chat.buddyTipKv", "chat.buddyTipReads"];
-  let tip = 0;
+  let tip = 0, ended = false;            // ended: a reply ended on this page, so its end is news
+  const DOING = { live_state: "look", search_docs: "search", read_doc: "read", suggest_config: "write" };
+  function mood() {
+    const M = BTBar.snapshot() || {}, live = M.live || {}, of = r => S.msgs.findLast(m => m.role === r), m = of("assistant");
+    if (live.state === "loading") { if (!streaming) ended = false; return "load"; }
+    if (streaming) {
+      const call = m && (m.tool_calls || []).find(c => !S.msgs.some(x => x.role === "tool" && x.tool_call_id === c.id));
+      if (call) return DOING[call.function.name] || "look";
+      if (m && m.content && !(m.content.startsWith("<think>") && !m.content.includes("</think>"))) return "write";
+      return m && !m.reasoning && !m.content && S.msgs[S.msgs.length - 2] === of("user") ? "send" : "think";
+    }
+    const card = S.msgs.slice(S.msgs.findLastIndex(x => x.role === "user") + 1).findLast(x => x.card && !x.card.p.paste);
+    if (card && card.card.state !== "saved") return "waiting";
+    if (ended && m && !m.stopped) return m.error ? "failed" : "done";
+    return live.state === "asleep" || M.models && !target() ? "sleep" : "idle";
+  }
   function buddy() {
-    const b = root.querySelector(".buddy"), show = on() && !S.msgs.length;
-    b.classList.toggle("gone", !show); root.classList.toggle("buddy-on", show);
-    const bub = b.querySelector(".bub"), text = t(TIPS[tip]);
+    const show = on() && !S.msgs.length && !BTBuddy.hidden(), bub = root.querySelector(".bub"), text = t(TIPS[tip]);
+    root.classList.toggle("buddy-on", show);
     if (bub.textContent !== text) bub.textContent = text;
+    BTBuddy.update({ open: S.open, empty: !S.msgs.length, talk: show, mood: mood() });
   }
   function nextTip() { tip = (tip + 1) % TIPS.length; buddy(); }
   function usage() {
@@ -584,7 +687,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const clock = () => { const d = new Date(), p = x => String(x).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
   const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("basalt.bench"), clock(), sending || target()));
   function chrome() {
-    buddy();                                          // Salty switched on or off: the ninja comes and goes with it
+    buddy();                                          // Salty switched on or off: his tip comes and goes with it
     const th = root.querySelector("[data-think]"), tl = t(S.think ? "chat.thinkOn" : "chat.thinkOff");
     th.title = tl; th.setAttribute("aria-label", tl);
     th.setAttribute("aria-pressed", String(S.think));
@@ -610,14 +713,15 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const label = chatEsc(t("chat.pickModel"));
     const h = !many ? "" : `<button type="button" class="pkb" data-pick aria-haspopup="menu" aria-expanded="${picking}" aria-label="${label}" title="${label}"${streaming ? " disabled" : ""}>`
       + `<span>${chatEsc(model)}</span><i class="chev" aria-hidden="true"></i></button>`
-      + (picking ? `<div class="pp sm" role="menu" aria-label="${label}">${opts.map(m => `<button type="button" class="mi" role="menuitemradio" aria-checked="${m.id === model}" data-pm="${chatEsc(m.id)}"${m.asleep ? ` aria-label="${chatEsc(`${m.id}, ${t("ui.asleep")}`)}"` : ""}>`
-        + `<span class="tx"><span>${chatEsc(m.id)}</span></span>${m.asleep ? ZZZ : ""}${m.id === model ? CHECK : ""}</button>`).join("")}</div>` : "");
+      + (picking ? `<div class="pp sm" role="menu" aria-label="${label}">${opts.map(m => `<button type="button" class="mi" role="menuitemradio" title="${chatEsc(m.id)}" aria-checked="${m.id === model}" data-pm="${chatEsc(m.id)}"${m.asleep ? ` aria-label="${chatEsc(`${m.id}, ${t("ui.asleep")}`)}"` : ""}>`
+        + `<span class="tx"><span>${chatEsc(m.id)}</span></span>${m.asleep ? ZZZ : ""}${m.id === model ? CHAT_CHECK : ""}</button>`).join("")}</div>` : "");
     if (pk._h !== h) { pk.innerHTML = h; pk._h = h; }     // a frame that changes nothing keeps the menu's focus
   }
   // a state frame: a picked model that is no longer loaded gives way to the default, and the header follows
   function sync() {
     if (S.pick && BTBar.snapshot() && !choices().some(m => m.id === S.pick)) { S.pick = ""; save(); }
     if (root) header();
+    if (root && S.open) buddy();
   }
   function pickMenu(open) {
     picking = open; header();
@@ -643,6 +747,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       const reader = r.body.getReader(), dec = new TextDecoder();
       const feed = chatFrames(d => {
         if (!d) return;
+        if (d.error) throw new Error(d.error.message);       // a failure after the headers: the status was already 200
         if (d.usage) usage = d.usage;
         if (d.timings) timings = d.timings;
         const ch = d.choices && d.choices[0];
@@ -666,7 +771,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     } finally {
       const n = usage && usage.completion_tokens != null ? usage.completion_tokens : chunks;
       const s = {};
-      if (n) s.tokens = n;
+      if (usage && Number.isInteger(usage.prompt_tokens) && usage.prompt_tokens >= 0) s.prompt = usage.prompt_tokens;
+      if (n || (usage && usage.completion_tokens === 0)) s.tokens = n;
       if (timings && timings.predicted_per_second > 0) s.rate = timings.predicted_per_second;
       else if (first && end > first && n > 1) s.rate = (n - 1) / ((end - first) / 1000);
       if (timings && timings.prompt_ms >= 0) s.ttft = timings.prompt_ms; else if (first) s.ttft = first - t0;
@@ -681,7 +787,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     if (!text) return;
     if (!model) return;
     sending = model;
-    S.msgs.push({ role: "user", content: text });
+    S.msgs.push({ role: "user", content: text }); ended = false;
     ta.value = ""; S.draft = ""; resize();
     streaming = true; ctl = new AbortController();
     const signal = ctl.signal, salty = on();
@@ -691,7 +797,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       stream: (m, messages, last) => { draw(); return streamOnce(m, messages, signal, last ? undefined : chatTools(salty)); },
       exec: c => runTool(c, signal), change: () => draw(),
       capText: t("chat.toolsCap"), failText: e => t("chat.failed", { error: e.message }) });
-    streaming = false; streamingSalty = false; ctl = null;
+    streaming = false; streamingSalty = false; ctl = null; ended = true;
     save(); chrome(); draw();
   }
 
@@ -699,9 +805,9 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function setOpen(v) {
     S.open = !!v; picking = false; root.classList.toggle("open", S.open); root.inert = !S.open; save();
     if (typeof BTBar !== "undefined") BTBar.refresh();
-    if (S.open) { probeDocs(); chrome(); draw(); setTimeout(() => ta.focus(), 0); }
+    if (S.open) { probeDocs(); chrome(); draw(); setTimeout(() => ta.focus(), 0); } else buddy();
   }
-  function newChat() { ctl?.abort(); S.msgs = []; S.draft = ""; ta.value = ""; resize(); save(); chrome(); draw(); ta.focus(); }
+  function newChat() { ctl?.abort(); ended = false; S.msgs = []; S.draft = ""; ta.value = ""; resize(); save(); chrome(); draw(); ta.focus(); }
 
   function build() {
     root = document.createElement("aside");
@@ -710,13 +816,15 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       + `<button type="button" class="x nw" data-new data-i18n-aria-label="chat.newChat" data-i18n-title="chat.newChat"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
       + `<button type="button" class="x" data-close data-i18n-aria-label="chat.close" data-i18n-title="chat.close"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
-      + `<div class="buddy gone"><div class="bub"></div><button type="button" class="nin" data-buddy aria-label="Salty"><img src="web/salty.png" alt="" width="72" height="72"></button></div>`
+      + `<button type="button" class="bub" data-buddy></button>`
       + `<div class="cin"><div class="cbox"><textarea rows="1" data-i18n-aria-label="chat.message" data-i18n-placeholder="chat.placeholder"></textarea></div><button type="button" class="btn sm" data-send></button></div><div class="copt"><button type="button" class="tg" data-think aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg><span data-i18n="chat.thinking"></span></button><button type="button" class="tg" data-ctx aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.48 9.21L22.11 10.72L22.11 13.76L19.48 15.27L16.85 13.76L16.85 10.72Z M15.74 15.69L18.37 17.20L18.37 20.24L15.74 21.75L13.12 20.24L13.12 17.20Z M8.26 15.69L10.88 17.20L10.88 20.24L8.26 21.75L5.63 20.24L5.63 17.20Z M4.52 9.21L7.15 10.72L7.15 13.76L4.52 15.27L1.89 13.76L1.89 10.72Z M8.26 2.73L10.88 4.24L10.88 7.28L8.26 8.79L5.63 7.28L5.63 4.24Z M15.74 2.73L18.37 4.24L18.37 7.28L15.74 8.79L13.12 7.28L13.12 4.24Z" stroke-linejoin="round"/><path d="M12.00 9.21L14.62 10.72L14.62 13.76L12.00 15.27L9.38 13.76L9.38 10.72Z" fill="currentColor" stroke-linejoin="round"/></svg><span>Salty</span></button><span class="grow"></span><span class="cu" data-i18n-title="chat.ctxUse"></span></div>`;
     document.body.append(root);
     BTI18N.apply(root);
     log = root.querySelector(".clog"); ta = root.querySelector("textarea");
+    BTBuddy.attach(root, { log, box: root.querySelector(".cbox"), send: root.querySelector("[data-send]"), bub: root.querySelector(".bub"), tip: nextTip, changed: buddy });
+    log.addEventListener("scroll", scrolled, { passive: true });
     ta.value = S.draft || "";
-    ta.addEventListener("input", () => { S.draft = ta.value; save(); resize(); usage(); });
+    ta.addEventListener("input", () => { S.draft = ta.value; save(); resize(); usage(); BTBuddy.typed(ta); });
     ta.addEventListener("keydown", e => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!streaming) send(); }
     });
@@ -734,9 +842,11 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       else if (b.dataset.tl != null) { const m = S.msgs[+b.dataset.tl]; if (m) { m.open = !m.open; save(); draw(false); } }
       else if (b.dataset.th != null) { const m = S.msgs[+b.dataset.th]; if (m) { m.open = !m.open; save(); draw(false); } }
       else if (b.dataset.wk != null) { const m = S.msgs[+b.dataset.wk]; if (m) { m.wopen = !m.wopen; save(); draw(false); } }
+      else if (b.dataset.cs != null) { const m = S.msgs[+b.dataset.cs]; if (m && m.card && m.card.state === "open") BTConfig.open(m); }
       else if (b.hasAttribute("data-copy")) {
-        const txt = b.closest(".cc").querySelector("code").textContent;
-        BTBar.copy(txt).then(ok => { if (!ok) return; b.classList.add("ok"); setTimeout(() => b.classList.remove("ok"), 1200); });
+        const txt = b.closest(".cc, .cfg").querySelector("code").textContent;
+        const word = k => { if (b.closest(".cfb")) b.textContent = t(k); };      // a card's Copy is a word, a code block's an icon
+        BTBar.copy(txt).then(ok => { if (!ok) return; b.classList.add("ok"); word("monitor.copied"); setTimeout(() => { b.classList.remove("ok"); word("monitor.copy"); }, 1200); });
       }
     });
     document.addEventListener("keydown", e => {
@@ -758,8 +868,11 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   // a language switch: the drawer's words (data-i18n) were re-applied by BTI18N; the controls and the turns redraw from the state
   // held here, so the draft, the messages, the scroll and a reply still streaming stay as they are
   BTI18N.onChange(() => { if (!root) return; chrome(); draw(false); });
-  // an interrupted stream in a stored copy is a stopped reply
+  // an interrupted stream in a stored copy is a stopped reply, and a save cut off by a reload can be pressed again
+  S.msgs.forEach(m => { if (m.card && m.card.state === "saving") m.card.state = "open"; });
   S.msgs.forEach(m => { if (m.role === "assistant" && !m.stats && !m.error && !m.stopped && !m.content && !m.reasoning) m.stopped = true; });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build); else build();
-  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync };
+  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync, auth, change, apply: applyCard, applied,
+    focus: m => log.querySelector(`[data-cf="${S.msgs.indexOf(m)}"]`)?.focus({ preventScroll: true }),
+    card: () => [...S.msgs].reverse().find(m => m.card && m.card.state !== "saved" && m.card.p.paste !== "no-file") || null };
 })();

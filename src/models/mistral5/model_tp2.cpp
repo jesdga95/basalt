@@ -542,7 +542,13 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const Geometry& g = pack_.geo;
     if (req.gpus.cards.size() != 2) return fail("--gpu-mode tensor requires exactly 2 GPUs");
     if (req.sessions > 1) return fail("--gpu-mode tensor supports --max-running 1 only");
-    if (req.vision) return fail("--gpu-mode tensor does not support --vision");
+    if (req.vision) {
+        if (!g.vision) return fail("--vision: the pack has no image encoder");
+        if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
+        basalt::log::info("basalt mistral5",
+                          "image encoder (tp2): %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of GPU 0 while read",
+                          (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
+    }
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
@@ -712,10 +718,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     }
 
     // one slot: its verification window (kSoloRows drafting kMaxDrafts) sizes the head's rows
-    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
     slots_ = 1;
     batch_rows_ = 0;
-    verify_rows_ = sz.verify_rows;
+    verify_rows_ = verify_window_rows(req, drafts_);
     // the main head's 2-bit verify proxy, split as the head is
     const bool want_vhead = bk::mx_vhead_supported((int) E, (int) head_[0].rows, verify_rows_) &&
                             bk::mx_vhead_supported((int) E, (int) head_[1].rows, verify_rows_);
@@ -845,7 +850,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
                       (double) tp_experts_->gpu_bytes(0) / (double) kGiB, (double) tp_experts_->gpu_bytes(1) / (double) kGiB,
                       (long long) tp_experts_->gpu_slots(0), (long long) tp_experts_->gpu_slots(1),
                       (double) tp_experts_->ram_bytes() / (double) kGiB, (double) V * E * 2 / (double) kGiB,
-                      (long long) ctx_, kv_ == KvFmt::Fp8 ? "fp8" : "int8",
+                      (long long) ctx_, kv_name(kv_),
                       mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
 }

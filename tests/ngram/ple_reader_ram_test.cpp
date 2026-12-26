@@ -177,7 +177,14 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
     // Reopen in Direct mode directly from RAM mode without explicit close().
     CHECK(rd.open(spath, kHeader, n_rows, 8, 64, err, rb), "rb=%u: direct reopen: %s", rb, err.c_str());
     CHECK(rd.ram_bytes() == 0, "rb=%u: direct reopen state", rb);
+    CHECK(rd.cache_capacity() == 64, "rb=%u: direct cache capacity", rb);
     check_batch(rd, probe, n_rows, rb, nullptr, "direct reopen");
+
+    CHECK(rd.open(spath, kHeader, n_rows, 8, 0, err, rb), "rb=%u: direct cache disabled: %s", rb, err.c_str());
+    CHECK(rd.cache_capacity() == 0, "rb=%u: zero cache rows", rb);
+    check_batch(rd, {0}, n_rows, rb, nullptr, "uncached first");
+    check_batch(rd, {0}, n_rows, rb, nullptr, "uncached repeat");
+    CHECK(rd.snapshot().cache_hits == 0 && rd.snapshot().reads == 2, "rb=%u: disabled cache must read twice", rb);
 
     rd.close();
     CHECK(!rd.is_open() && rd.ram_bytes() == 0, "rb=%u: closed state", rb);
@@ -205,6 +212,14 @@ void test_errors() {
     for (uint8_t b : zout) CHECK(b == 0, "zero-row: an out-of-range row must read as zeros");
 }
 
+void test_cache_index_bytes() {
+    CHECK(ng::PleReader::cache_index_bytes(0) == 0 && ng::PleReader::cache_index_bytes(7) == 0, "zero rounded cache");
+    const uint64_t block = ng::PleReader::cache_index_bytes(4096);
+    CHECK(block >= 4096 * 8 && ng::PleReader::cache_index_bytes(4097) == block, "cache rounds down to eight rows");
+    CHECK(ng::PleReader::cache_index_bytes(8192) == 2 * block, "cache directory grows with the index");
+    CHECK(ng::PleReader::cache_index_bytes(UINT32_MAX) > (32ull << 30), "large valid cache size does not wrap");
+}
+
 }  // namespace
 
 int main() {
@@ -219,6 +234,7 @@ int main() {
 
     for (uint32_t rb : {ng::ROW_BYTES, 96u, 176u}) test_row_size(dir, rb);
     test_errors();
+    test_cache_index_bytes();
 
     std::filesystem::remove_all(dir, ec);
     if (g_fail == 0) std::printf("ple_reader_ram_test: ok\n");

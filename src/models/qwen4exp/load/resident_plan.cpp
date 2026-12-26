@@ -253,6 +253,7 @@ int resident_plan(Context& context) {
             uint64_t base_ram = have_hm ? hm.pinnable : basalt::platform::pinnable_memory();
             if (base_ram == 0) base_ram = basalt::platform::available_memory();
             in.ram_available = base_ram;
+            if (have_hm && hm.commit_short()) in.ram_physical = hm.physical().pinnable;
         } else {
             const uint64_t host_tot = in.ram_total > 0 ? in.ram_total
                                                        : (have_hm ? hm.host_available : basalt::platform::available_memory());
@@ -264,10 +265,15 @@ int resident_plan(Context& context) {
         in.worker_cores = (int) topo.worker_cores.size();
         in.p_cores = topo.p_cores;
         in.e_cores = topo.e_cores;
+        in.cpus = topo.cpus;
         in.hybrid = topo.is_hybrid;
         in.cpu_quota = cpu::cgroup_cpu_quota();
         const uint64_t lent_bytes =
-            (lend_from >= 0 ? (uint64_t) (xcache.slots() - lend_from) * basalt::kernels::cpu::expert_layout().max_blob : 0) +
+            (lend_from >= 0
+                 ? (xcache.slot_offsets()
+                        ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[lend_from])
+                        : (uint64_t) (xcache.slots() - lend_from) * basalt::kernels::cpu::expert_layout().max_blob)
+                 : 0) +
             stage_lent_bytes;
         file_cache.prompt_file_bytes = std::min<uint64_t>(lent_bytes, basalt::platform::kPromptFileReadBytes);
         in.file_cache = file_cache;

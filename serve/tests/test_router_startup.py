@@ -121,6 +121,16 @@ class Startup(unittest.TestCase):
         self.assertEqual([s.state for s in reg.slots], ["ready", "failed"])
         self.assertIn("unknown argument: --spec", reg.slots[1].error)
 
+    def test_a_name_that_cannot_name_a_totals_file_leaves_only_that_model_out(self):
+        names = ["Qwen4", "千问", "智谱", "\U0001f642", "千 问"]
+        code, err, _, reg = self.run_main({"models": [{"model": f"{i}.basalt", "alias": n} for i, n in enumerate(names)]})
+        self.assertEqual(code, 0, err)
+        self.assertEqual([s.state for s in reg.slots], ["ready", "ready", "ready", "failed", "failed"])
+        self.assertEqual([Path(s.svc.totals_path).name for s in reg.slots[:3]],
+                         ["c.totals.qwen4.json", "c.totals.千问.json", "c.totals.智谱.json"])
+        self.assertIn("no letters or digits", reg.slots[3].error)
+        self.assertIn("would share the totals file", reg.slots[4].error)
+
     def test_the_kv_formats_in_the_engines_plan_reach_the_models_row(self):
         kv = {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}
 

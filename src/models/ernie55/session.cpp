@@ -1,4 +1,5 @@
 // src/models/ernie55/session.cpp - ERNIE-5.5-Flash session: setup of the cards, card switching, the hand-off between them, release and the history buffer.
+#include "basalt/core/card_link.hpp"
 #include "models/ernie55/session_internal.hpp"
 
 namespace basalt::models::ernie55 {
@@ -12,19 +13,9 @@ bool ErnieSession::init(std::string& err) {
     if (split_) {
         cs_[(size_t) 1].dev = m_.card_device(1);
         same_dev_ = cs_[(size_t) 0].dev == cs_[(size_t) 1].dev;
-        int can = 0;
-        if (cudaDeviceCanAccessPeer(&can, cs_[(size_t) 0].dev, cs_[(size_t) 1].dev) != cudaSuccess) can = 0;
-        (void) cudaGetLastError();
-        peer_ = can != 0 && !same_dev_;
-        if (peer_) {   // the cut's copy crosses the link in both directions: enable it once per direction
-            cudaSetDevice(cs_[(size_t) 0].dev);
-            const cudaError_t e0 = cudaDeviceEnablePeerAccess(cs_[(size_t) 1].dev, 0);
-            cudaSetDevice(cs_[(size_t) 1].dev);
-            const cudaError_t e1 = cudaDeviceEnablePeerAccess(cs_[(size_t) 0].dev, 0);
-            peer_ = (e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled) &&
-                    (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled);
-            (void) cudaGetLastError();
-        }
+        peer_ = !same_dev_ &&
+                core::enable_peer_access_pair(cs_[(size_t) 0].dev, cs_[(size_t) 1].dev) &&
+                core::enable_peer_access_pair(cs_[(size_t) 1].dev, cs_[(size_t) 0].dev);
     }
     // One pass per card: the first builds card 0's state in the members, set_card keeps it while the second
     // builds card 1's, and the session is back on card 0 when they are done.

@@ -11,7 +11,8 @@ basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::C
     if (from.size() != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};
     std::string e;
     const uint8_t* at = from.data() + rs.head.size();
-    if (!ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e)) return {basalt::model::Status::Error, e};
+    if (!rs.regions.empty() && !ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e))
+        return {basalt::model::Status::Error, e};
     if (!rs.peer_regions.empty()) {
         const basalt::core::OnDevice on(rs.peer_device);
         if (!ckd_peer.restore({{at + rs.regions_bytes(), rs.peer_regions}}, (cudaStream_t) rs.peer_stream, e))
@@ -73,9 +74,10 @@ bool SessionRuntime::reserve_checkpoints() {
     if (pool < 2) {
         basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
                            "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
-                           "fewer than two with the load's headroom",
+                           "fewer than two with the load's headroom%s",
                            (unsigned long long) (free_ram >> 20), (double) bytes / 1048576.0,
-                           (unsigned long long) (eff_reserve >> 20), (long long) o.checkpoint_pool_mib);
+                           (unsigned long long) (eff_reserve >> 20), (long long) o.checkpoint_pool_mib,
+                           hm.commit_short() ? basalt::platform::commit_headroom_note().c_str() : "");
         check_pool = 0;
         check_bytes = 0;
     } else if (pool + 1 > held &&
@@ -86,6 +88,10 @@ bool SessionRuntime::reserve_checkpoints() {
         pinned = bytes * (pool + 1);
         basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
                           check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
+        if (basalt::program::conv_cache::pool_only_fits_roots(check_pool, o.batch))
+            basalt::log::warn("basalt serve", "%zu checkpoints for %lld slots (limited by %s): one root checkpoint "
+                              "per slot can fill the pool and force later turns to reread context",
+                              check_pool, (long long) o.batch, check_pool < asked ? "host RAM" : "--checkpoint-pool-mib");
     }
     if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
     basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part
@@ -143,13 +149,13 @@ std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool sol
 /// in VRAM, as park_idle_slot keeps it, noted for its idle spell (park_refused). True when the conversation left VRAM.
 /// Written from the session outside a window, the batch slots decode beside the write (write_beside); `failed`, when
 /// given, is set when one of those windows failed (the conversation has left VRAM then, too).
-bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
+bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     const auto t0 = Clock::now();
     std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : live;
     std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : live_imgs;
     std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : checks;
-    const bool cvec = b >= 0 ? bs[(size_t) b].cvec : cvec_cached;
+    const uint64_t adapter = b >= 0 ? bs[(size_t) b].adapter : adapter_cached;
     const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
     const int active = active_;
     set_active(b >= 0 ? b : 0);
@@ -164,7 +170,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     // --conversation-cache-park-mode stream: the disk tier takes the park, so no RAM is asked for its image. A pool
     // slot's park is outside the RAM tier's byte budget, so only the mode keeps it out of RAM here.
     const bool stream_park = park_prefers_stream();
-    const bool merge_solo = b == 0 && slot0_solo() && solo_cvec() == cvec;
+    const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter;
     basalt::core::Admission ram_why;
     bool to_ram = keep && !stream_park && slot_park_fits(est, cks, merge_solo, warm_credit) &&
         capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor, &ram_why);
@@ -176,7 +182,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     if (to_ram) {
         basalt::core::SavedConversation image;
         std::string e;
-        if (capture(image, ids, imgs, {}, cvec, e) && slot_park_fits(image.bytes(), cks, merge_solo)) {
+        if (capture(image, ids, imgs, {}, adapter, e) && slot_park_fits(image.bytes(), cks, merge_solo)) {
             image.checkpoints = std::move(cks);
             if (merge_solo) {
                 merge_prefix_checkpoints(
@@ -194,7 +200,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                                   (unsigned long long) ((lock.locked + lock.skipped) >> 20),
                                   (unsigned long long) (lock.skipped >> 20));
             for (auto& sc : conversations->take_spilled())
-                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
+                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
             release_park_heap();
         } else {
             if (!e.empty()) basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
@@ -206,12 +212,12 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     // floor, not the RAM tier's.
     const basalt::core::ConversationFloor guard = guard_park_floor();
     bool to_disk = false, written = false, beside_failed = false;
-    const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
+    const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, adapter);
     if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_floor()) {
         bool refused_before = false;
         if (session().streams_cells()) {
             std::string se;
-            written = write_streamed(ids, imgs, cks, cvec, guard, "disk write", se, true,
+            written = write_streamed(ids, imgs, cks, adapter, guard, "disk write", se, true,
                                      in_window_ ? nullptr : &beside_failed, &refused_before);
         }
         // a model that copies its cells gets the image, and so does a stream refused before it began: the route of
@@ -220,7 +226,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
             disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
             basalt::core::SavedConversation image;
             std::string e;
-            if (capture(image, ids, imgs, {}, cvec, e)) {
+            if (capture(image, ids, imgs, {}, adapter, e)) {
                 image.checkpoints = cks;
                 bytes = image.bytes();
                 to_disk = disk.put(std::move(image), disk_queue_cap());
@@ -259,8 +265,17 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     else if (written) std::snprintf(where, sizeof where, "to disk from the session");
     else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
     else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (no RAM or disk park)" : "dropped (below the token minimum)");
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    // A write can run windows beside it. Only charge the requester if its decode still spans this park.
+    if (requester >= 0 && (size_t) requester < bs.size()) {
+        BSlot& sl = bs[(size_t) requester];
+        if (sl.active && sl.decode_timing && sl.t0 <= t0) {
+            sl.decode_timing->kv_park_ms += ms;
+            ++sl.decode_timing->kv_parks;
+        }
+    }
     basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
-                      (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                      (long long) tokens, where, ms,
                       sessions_[0]->kv_pool_line().c_str());
     if (to_ram || written || to_disk) report_conversations();
     return true;
@@ -317,7 +332,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             if (now - it.first < kParkAfterBusy && !idle_expired(it.second)) continue;
             if (park_refused(it.second) && !idle_expired(it.second)) continue;
             bool beside_failed = false;
-            if (pool_park(it.second, true, &beside_failed)) ++parked;
+            if (pool_park(it.second, true, &beside_failed, b)) ++parked;
             failed = beside_failed;
             if (failed) return {basalt::model::Status::Error, kBesideFailed};
             r = s.kv_back(positions);
@@ -352,7 +367,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         }
         noted = true;
         bool beside_failed = false;
-        pool_park(idle.second, false, &beside_failed);
+        pool_park(idle.second, false, &beside_failed, b);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
         if (r.status != basalt::model::Status::Refused) {
@@ -397,7 +412,7 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
         if (s.kv_room_wanted(positions) == 0) break;
         if (park_refused(it.second) && !idle_expired(it.second)) continue;
         bool beside_failed = false;
-        if (pool_park(it.second, true, &beside_failed)) ++parked;
+        if (pool_park(it.second, true, &beside_failed, b)) ++parked;
         failed = beside_failed;
         if (failed) break;
     }

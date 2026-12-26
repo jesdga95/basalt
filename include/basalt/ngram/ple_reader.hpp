@@ -70,6 +70,8 @@ public:
     bool is_open() const;
     /// Bytes of the table `open_ram` reads from memory (0 in direct mode or when closed).
     uint64_t ram_bytes() const;
+    /// Eager row-cache index and block-directory bytes, excluding lazily allocated row data.
+    static uint64_t cache_index_bytes(uint32_t cache_rows);
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
     /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).

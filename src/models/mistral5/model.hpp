@@ -4,6 +4,7 @@
 // core::ExpertTier (one card, peer) or TpExpertStore (tensor) places them.
 #pragma once
 
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
@@ -27,6 +28,8 @@ namespace basalt::models::mistral5 {
 
 // A single session can use a wider verification window. Batch windows keep the per-slot record stride.
 constexpr int kSoloRows = 2 * kRows;
+// The logits below a row's best that mx_vhead scores exactly for a min_p list without a top_k: min_p down to exp(-7), 0.0009.
+constexpr float kVheadDepth = 7.0f;
 static_assert(kSoloRows <= 32);
 
 constexpr int64_t kDefaultContext = 32768;
@@ -88,11 +91,15 @@ struct MtpWeights {
     MoeWeights moe;
 };
 
+/// The refusal of --adapter with --gpu-mode tensor, whose pair holds the projections in halves.
+inline constexpr const char* kNoAdapters = "--adapter: this model's --gpu-mode tensor takes no adapter";
+
 struct Sizing;
 class TierExperts;
 class PromptPath;
 class TpPromptPath;
 struct BatchScratch;
+class Session;
 
 class Mistral5Model final : public model::LoadedModel {
 public:
@@ -106,6 +113,8 @@ public:
     model::PeerHooks* peer() const override;
 
     const Pack& pack() const { return pack_; }
+    /// The adapters served beside the weights; null: none.
+    const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const Geometry& geo() const { return pack_.geo; }
     /// A card's share of the geometry: geo() on one card or peer; in --gpu-mode tensor the DeltaProduct heads, the attention
     /// heads and the MLP width halved.
@@ -123,8 +132,10 @@ public:
     const Mx8& draft_head(int rank = 0) const { return dmap_[rank] ? dhead_[rank] : head_[rank]; }
     const int32_t* draft_map(int rank = 0) const { return dmap_[rank]; }
     const uint8_t* head_screen(int rank = 0) const { return head_screen_[rank]; }
-    /// The main head's 2-bit verify proxy (mx_vhead, tensor mode only; null: none).
+    /// The main head's 2-bit verify proxy (mx_vhead; null: none).
     const uint8_t* vproxy(int rank = 0) const { return vproxy_[rank]; }
+    /// mx_vhead's scratch on one card, which the slots' windows share (the tensor pair's sessions hold their own).
+    void* vhead_scratch() const { return vhead_scr_; }
     /// The draft head's context rows (a subset head): a request's prompt (`prompt`, may be null) and the target's pick
     /// (`pick`, -1 none) noted, the tokens the subset lacks given spare rows (their head rows, their 2-bit copy and their
     /// map entries rewritten on `stream`). Rows only ever hold a token's own row, so a slot's draft read alongside picks
@@ -133,6 +144,7 @@ public:
     const float* readout(int rank = 0) const { return readout_[rank]; }
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
     KvFmt kv_fmt() const { return kv_; }
+    bool kv_host_vmm() const { return kv_host_vmm_; }
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
@@ -171,10 +183,19 @@ public:
     /// --gpu-mode tensor each card of the pair has its own, of the same cells.
     core::SharedKvPool& kv_pool(int rank = 0) const { return kv_pool_[rank]; }
     int reserve_mib() const { return reserve_mib_; }
+    // Unified memory can raise the initial floor above the configured VRAM reserve without a loan.
+    bool vram_loan() const { return tier_->above_start_floor(); }
     /// Soft device-byte reserve KV growth tries to leave free for a prompt chunk: a full-width chunk's buffers and the
     /// staging of the experts off the card, less what the open prompt path already holds; 0 when the card holds only
     /// copies, which a prompt borrows instead. KV growth drops this down to free_floor() before refusing a conversation.
     uint64_t prompt_room() const;
+    void register_session(Session* s);
+    void unregister_session(Session* s);
+    std::mutex& sessions_mu() const { return sessions_mu_; }
+    bool claim_idle_kv(Session* s);
+    bool reclaim_idle_kv(Session* except, uint64_t need_pool, uint64_t need_vram, uint64_t keep_free,
+                         bool count_reservoir = false);
+    uint64_t idle_kept_bytes(const Session* except = nullptr, const Session* except2 = nullptr) const;
 
     // --gpu-mode tensor: the pair's link, the second card's thread, the launch gate and the exchanges' sync pairs (decode
     // window, the routed latent beside it, the drafter, the prompt).
@@ -243,6 +264,7 @@ private:
     bool upload_ksplit_tp2(std::string& err);
 
     Pack pack_;
+    adapter::Bank bank_;
     Geometry local_geo_;
     model::ModelDesc desc_;
     model::LoadRequest flags_;
@@ -261,6 +283,7 @@ private:
     std::vector<BlockWeights> blocks_[2];
     MtpWeights mtp_w_[2];
     bool mtp_ = false;
+    bool kv_host_vmm_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_[2];
     uint16_t* embd_host_ = nullptr;
@@ -269,7 +292,8 @@ private:
     Mx8 dhead_[2];
     int32_t* dmap_[2] = {};
     uint8_t* head_screen_[2] = {};       // the draft head's 2-bit copy (mx_screen)
-    uint8_t* vproxy_[2] = {};            // the main head's 2-bit verify proxy (mx_vhead, tensor mode)
+    uint8_t* vproxy_[2] = {};            // the main head's 2-bit verify proxy (mx_vhead)
+    void* vhead_scr_ = nullptr;          // its scratch on one card
     spec::DraftCtx dctx_;                // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;
     int32_t* dctx_ids_[2] = {};          // the spare rows' tokens, staged for their gather
@@ -299,8 +323,12 @@ private:
     std::unique_ptr<TpPromptPath> tp_prompt_;
     std::unique_ptr<BatchScratch> batch_[2];
     mutable core::SharedKvPool kv_pool_[2];
+    mutable std::mutex sessions_mu_;
+    std::vector<Session*> sessions_;
 };
 
+/// A K/V format by the name --kv gives it.
+constexpr const char* kv_name(KvFmt kv) { return kv == KvFmt::Fp8 ? "fp8" : "int8"; }
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
 /// --diag-tensor-link p2p|host (empty: p2p when the cards reach each other), set while the flags are read.
@@ -329,12 +357,19 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t con
 struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
+    uint64_t kv_per_token = 0, kv_host_bytes = 0;
+    uint64_t slot = 0, prompt_room = 0;
 };
-Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req);
-/// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.
-uint64_t expert_slot(const std::vector<ExpertLayer>& layers);
-/// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve) for `sizing` at `context`.
-core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot);
+int verify_window_rows(const model::LoadRequest& req, int drafts);
+Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
+                  const std::vector<ExpertLayer>& layers, uint64_t free_b);
+/// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve).
+core::ExpertTier::Reserve tier_reserve(const Sizing& sizing);
+/// Card bytes of the verify head's 2-bit copy and scratch on one card, 0 when the start skips them: the head's shape has no
+/// such kernel, or beside them the `free` bytes the weights leave would not hold the reserve, the context and the fewest
+/// expert slots the tier opens with (or the `expert_cache` the user gave).
+uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing,
+                     int expert_cache, uint64_t free, uint64_t reserve);
 /// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
 /// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.
 std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& path, std::string& note);

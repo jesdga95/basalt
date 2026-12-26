@@ -257,11 +257,11 @@ LINES = ("[server] warning: model 76.9 GiB\nbasalt generate: error: boom\n[serve
 
 
 class Color(unittest.TestCase):
-    def wrapped(self, stream, env=None):
+    def wrapped(self, stream, env=None, mode="auto"):
         with mock.patch.dict(os.environ, {"TERM": "xterm", "COLORTERM": "", **(env or {})}, clear=False):
             if env is None:
                 os.environ.pop("NO_COLOR", None)
-            return ColorStream.wrap(stream)
+            return ColorStream.wrap(stream, mode=mode)
 
     def test_plain_off_a_terminal(self):
         out = io.StringIO()
@@ -297,6 +297,21 @@ class Color(unittest.TestCase):
 
     def test_empty_no_color_still_colors(self):
         self.assertIsInstance(self.wrapped(Tty(), {"NO_COLOR": ""}), ColorStream)
+
+    def test_on_forces_wrapping_and_off_bypasses(self):
+        out = io.StringIO()
+        w = self.wrapped(out, {"TERM": "dumb", "NO_COLOR": "1"}, mode="on")
+        self.assertIsInstance(w, ColorStream)
+        w.write("[server] warning: x\n")
+        self.assertEqual(out.getvalue(), "\x1b[1;93m[server] warning: x\x1b[0m\n")
+        b = LogBuffer()
+        t = TeeStream(self.wrapped(io.StringIO(), {"NO_COLOR": "1"}, mode="on"), b, "srv")
+        t.write("[server] warning: x\n")
+        self.assertEqual(b.since(0)[0][0]["msg"], "warning: x")
+        tty = Tty()
+        self.assertIs(self.wrapped(tty, mode="off"), tty)
+        with self.assertRaises(ValueError):
+            ColorStream.wrap(io.StringIO(), mode="bogus")
 
     def test_redraw_passes_through_at_once(self):
         out = Tty()

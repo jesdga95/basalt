@@ -215,6 +215,8 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
             // host RAM plus any dedicated carve-out NVML reports (which the OS excludes from total physical memory),
             // and its power is the submitter's to state, since the SoC's limit is not the GPU's
             const bool integrated = g.vram_gib <= 0 || hw.is_integrated(id);
+            gpu_err = community_power_error(id, integrated, o.community_power_w);
+            if (!gpu_err.empty()) break;
             if (integrated) {
                 const double carveout_gib = g.vram_gib > 0 ? g.vram_gib : 0.0;
                 g.vram_gib = host_ram_gib + carveout_gib;
@@ -226,15 +228,6 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
                 }
                 g.power_enforced_w = o.community_power_w;
                 g.pcie_gen = g.pcie_width = -1;   // no PCIe link: NVML's answer for one is not a link
-                if (g.power_enforced_w <= 0) {
-                    gpu_err = "the GPU at " + id + " is integrated and NVML reads no power limit for it: pass --power-label W "
-                              "with the system's power limit";
-                    break;
-                }
-            }
-            if (!integrated && !o.power_label.empty()) {   // a discrete card's row takes the limit NVML reads, never a label
-                gpu_err = "--power-label is for an integrated GPU; NVML reads the limit of the GPU at " + id;
-                break;
             }
             if (g.vram_gib <= 0 || g.power_enforced_w <= 0) {
                 gpu_err = "NVML could not read the GPU at " + id;
@@ -266,6 +259,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         char day[16] = {};
         std::strftime(day, sizeof day, "%Y-%m-%d", std::localtime(&now));
         crow.submitter = o.submitter;
+        crow.notes = o.notes;
         crow.date = day;
         crow.commit = BASALT_BENCH_GIT;
         crow.engine_version = BASALT_VERSION;
@@ -528,7 +522,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         if (added && edit.replaced) {
             basalt::log::info("basalt-bench", "%s already held a run of this setup (submitter, model, quant, GPUs, mode, shares, CPU, RAM, system): it was overwritten",
                               edit.path.c_str());
-            if (!edit.notes.empty())
+            if (!edit.notes.empty() && o.notes.empty())
                 basalt::log::info("basalt-bench", "its notes were kept: \"%s\". Check they still apply to this run", edit.notes.c_str());
             basalt::log::info("basalt-bench", "review the file, commit it and open a pull request (docs/community.md)");
         } else if (added) {

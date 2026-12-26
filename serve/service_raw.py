@@ -21,12 +21,14 @@ class ServiceRaw:
 
 
     def run_raw(self, text, max_new, sampling, cancel, session=None, live=None,
-                pin_session=False) -> Iterator[tuple[str, object]]:
+                pin_session=False, generated=None) -> Iterator[tuple[str, object]]:
         """The raw-completion path (/v1/completions, /api/v1/generate): `text` is the model's prompt as sent -
         no template, no thinking, no tool parsing; what the model writes is what the client gets.  Yields
         ("piece", str) per decoded piece, ("ping", None) as heartbeat, ("done", {...}) last (finish,
         completion_tokens, prompt_tokens, reused, timings).  `text` may be a PromptText (the engine tokenizes)
-        or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path."""
+        or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path.
+        `generated`, when a list, collects the reply's token ids (the stop token excluded) as they are generated -
+        the streaming session continues its context with them."""
         sampling = self.with_defaults(sampling)
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
@@ -91,6 +93,8 @@ class ServiceRaw:
                                    "prompt_tokens": len(ids)}
                     return
             with turn:
+                if hasattr(self.engine, "request_lines"):
+                    turn.enter_context(self.engine.request_lines())
                 try:
                     with self.status_lock:
                         self.status["queued"] -= 1
@@ -136,6 +140,7 @@ class ServiceRaw:
                                             and st.get("prompt_tokens") != ids.n:
                                         with self.status_lock:
                                             st.update(prompt_tokens=ids.n, max_tokens=ids.max_new or max_new)
+                                    self._note_read_reused(st)
                                     last_out = time.monotonic()
                                     yield "ping", None
                                     continue
@@ -193,6 +198,8 @@ class ServiceRaw:
                                 self._say_died(e)
                                 if not cancel.is_set():
                                     raise
+                        if generated is not None:
+                            generated.extend(seg)      # the reply's ids, stop excluded: a session continues with them
                         run_last = getattr(self.engine, "last", None)
                         _, _, hit_cap = pass_effective(
                             self.engine, pass_last0, cap, max_new, n, len(seg), drained=drained,

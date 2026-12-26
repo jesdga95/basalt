@@ -92,6 +92,16 @@ Finding check_wsl(const std::string& os_name) {
             true, "wsl"};
 }
 
+Finding check_video(const std::string& version, const std::string& path, const std::string& why) {
+    if (!version.empty())
+        return {false, "video input: " + version + (path.empty() ? "" : " from " + path), false, "video"};
+    const std::string reason = why.empty() ? "FFmpeg's libraries did not load" : why;
+    return {false,
+            "video input is off (" + reason + "): install FFmpeg 6, 7, 8 or 9 to read video "
+            "(docs/platforms.md#ffmpeg-for-video); images and text work without it",
+            true, "video"};
+}
+
 std::string machine_json(const MachineReport& r) {
     std::string out = "{\"driver\":";
     if (!r.queried) out += "null";

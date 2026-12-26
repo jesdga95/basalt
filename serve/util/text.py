@@ -72,12 +72,13 @@ class Detokenizer:
         self.tok, self.ids, self.sent = tok, [], 0
         self.marks = marks or {}
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
+        self._pending = False
 
     def pending(self) -> bool:
         """A character is split across the tokens so far: its first bytes are held."""
         if self.inc is not None:
             return bool(self.inc.getstate()[0])
-        return self.tok.decode(self.ids).endswith("\ufffd")
+        return self._pending
 
     def push(self, t: int) -> str:
         mark = self.marks.get(t)
@@ -85,14 +86,16 @@ class Detokenizer:
             if self.inc is not None:
                 return self.inc.decode(b"", final=True) + mark
             held = self.tok.decode(self.ids)[self.sent:]
-            self.ids, self.sent = [], 0
+            self.ids, self.sent, self._pending = [], 0, False
             return held + mark
         if self.inc is not None:
             return self.inc.decode(self.tok.token_bytes(t))
         self.ids.append(t)
         text = self.tok.decode(self.ids)
         if text.endswith("�"):
+            self._pending = True
             return ""
+        self._pending = False
         delta, self.sent = text[self.sent:], len(text)
         return delta
 

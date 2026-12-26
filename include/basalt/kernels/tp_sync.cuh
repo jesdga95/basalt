@@ -1,7 +1,6 @@
 // include/basalt/kernels/tp_sync.cuh - device-side flag, store and load helpers the two-GPU TP=2 kernels share
 // (src/kernels/cuda/tp_allreduce.cu, tp_allreduce_fp8.cu, tp_head.cu, and model-specific TP kernels).
 #pragma once
-
 #include "basalt/kernels/doorbell.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -48,7 +47,16 @@ __device__ __forceinline__ void give_up(const uint32_t* abort_flag, uint32_t* ti
     doorbell_store_release(const_cast<uint32_t*>(abort_flag), 1u);
 }
 
-__device__ __forceinline__ void spin_wait_gpu_sig(const uint64_t* sig, uint64_t target,
+// The arrival publishes this block's stores and acquires prior arrivals. Wrap
+// in the same operation. Only the winner needs a system release to the peer.
+__device__ __forceinline__ bool last_arrival(uint32_t* count, uint32_t blocks) {
+    uint32_t old;
+    asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;"
+                 : "=r"(old) : "l"(count), "r"(blocks - 1) : "memory");
+    return old == blocks - 1;
+}
+
+__device__ __forceinline__ bool spin_wait_gpu_sig(const uint64_t* sig, uint64_t target,
                                                   const uint32_t* abort_flag, uint32_t* timeout_flag) {
     const uint64_t t0 = global_ns();
     uint32_t spins = 0;
@@ -57,10 +65,11 @@ __device__ __forceinline__ void spin_wait_gpu_sig(const uint64_t* sig, uint64_t 
             if (doorbell_load_relaxed(abort_flag) != 0u ||
                 (global_ns() - t0) > kTimeoutNs) {
                 give_up(abort_flag, timeout_flag);
-                break;
+                return false;
             }
         }
     }
+    return true;
 }
 
 __device__ __forceinline__ void st_wt_v4_f32(float4* ptr, float4 val) {
@@ -128,7 +137,7 @@ __device__ __forceinline__ uint64_t warp_max_u64(uint64_t v) {
     return v;
 }
 
-__device__ __forceinline__ void spin_wait_sig(const uint64_t* sig, uint64_t target,
+__device__ __forceinline__ bool spin_wait_sig(const uint64_t* sig, uint64_t target,
                                               const uint32_t* abort_flag, uint32_t* timeout_flag) {
     const uint64_t t0 = global_ns();
     uint32_t spins = 0;
@@ -137,10 +146,11 @@ __device__ __forceinline__ void spin_wait_sig(const uint64_t* sig, uint64_t targ
             if (doorbell_load_relaxed(abort_flag) != 0u ||
                 (global_ns() - t0) > kTimeoutNs) {
                 give_up(abort_flag, timeout_flag);
-                break;
+                return false;
             }
         }
     }
+    return true;
 }
 
 }  // namespace basalt::kernels::tp_detail

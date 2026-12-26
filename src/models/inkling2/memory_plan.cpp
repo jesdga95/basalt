@@ -201,7 +201,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const auto ring = session_ring_bytes(g, want, fp8, int8, nvfp4, 0, 0);
     const uint64_t own = session_bytes(g, want, fp8, int8, nvfp4, 0, 0) - ring + (drafter ? dspark_session_bytes(pack) : 0);
     const auto one_at = [&](int64_t positions, uint64_t round) {
-        return pool_bytes(g, positions, fp8, int8, nvfp4, round, 0, 0) + (drafter ? dspark_pool_bytes(pack, positions, round, int8) : 0);
+        return pool_bytes(g, positions, fp8, int8, nvfp4, round, 0, 0) + (drafter ? dspark_pool_bytes(pack, positions, round, fp8 || int8 || nvfp4) : 0);
     };
     const auto pool_at = [&](int64_t positions) { return one_at(positions, gran) + ring; };
     const core::KvFloorShape floor_shape = kv_floor_shape(g, want, fp8, int8, nvfp4, gran, 0, 0, n_sess_asked, "");

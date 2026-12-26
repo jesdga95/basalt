@@ -17,7 +17,9 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/request_prefill.cpp
             src/program/serve/request_restore.cpp
             src/program/serve/prompt_handles.cpp
+            src/program/serve/shared_prompt.cpp
             src/program/serve/session_engine.cpp
+            src/program/serve/session_copy.cpp
             src/program/serve/session_park.cpp
             src/program/serve/session_pool.cpp
             src/program/serve/session_request.cpp
@@ -27,7 +29,7 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/cli/tokens.cpp
             src/program/cli/help.cpp)
 target_include_directories(serve_shared PUBLIC include PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(serve_shared PUBLIC tiers model engine_session grammar tokenizer spec trace_recorder ${_gpu_runtime_target})
+target_link_libraries(serve_shared PUBLIC adapter_files tiers model engine_session grammar tokenizer spec trace_recorder ${_gpu_runtime_target})
 
 add_executable(basalt src/program/generate.cpp
                        src/program/generate/adapter.cpp
@@ -106,7 +108,8 @@ add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/g
             src/program/grammar/schema.cpp src/program/grammar/schema_tools.cpp src/program/grammar/schema_tool_params.cpp
             src/program/grammar/schema_free_text.cpp src/program/grammar/json_schema.cpp
             src/program/grammar/schema_convert.cpp src/program/grammar/schema_convert_rules.cpp
-            src/program/grammar/schema_convert_pattern.cpp src/program/grammar/schema_convert_visit.cpp
+            src/program/grammar/schema_convert_pattern.cpp src/program/grammar/schema_convert_charset.cpp
+            src/program/grammar/schema_convert_visit.cpp
             src/program/grammar/guard.cpp src/program/script_guard.cpp)
 target_include_directories(grammar PUBLIC include)
 target_link_libraries(grammar PRIVATE warnings)

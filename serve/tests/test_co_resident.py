@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest import mock
 
-from serve import handler, server
+from serve import handler, server, start_checks
 from serve.config import build_parser
 from serve.frontend import ChatTemplate
 from serve.router import Router
@@ -224,6 +224,23 @@ class Control(CoResident):
         self.assertEqual(self.loaded(), ["A", "B"])
         self.assertEqual(self.chat("B")[0], 200)
         self.assertEqual(self.order(), [("start", "A"), ("start", "B")])
+
+    def test_cache_clear_reaches_the_loaded_model_while_another_loads(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        clear = self.engines["A"].clear_cache = mock.Mock(return_value={"conversations": 2})
+        self.engines["B"].hold_start = True
+        t = self.chat_later("B")
+        try:
+            self.wait_until(lambda: ("start", "B") in self.events)
+            status, out = self.control("/v1/cache/clear")
+            self.assertEqual(status, 200)
+            clear.assert_called_once_with()
+            self.assertEqual(out["conversations"], 2)
+            clear.side_effect = TimeoutError("late")
+            self.assertEqual(self.control("/v1/cache/clear")[0], 504)
+        finally:
+            self.engines["B"].gate.set()
+            t.join(10)
 
     def test_vram_applies_to_every_loaded_model(self):
         self.chat("A")
@@ -599,9 +616,8 @@ class StartChecks(unittest.TestCase):
         for argv in (["--max-loaded-models", "0"], ["--max-queue", "-1"], ["--queue-timeout", "-2"],
                      ["--queue-timeout", "nan"]):
             a = build_parser().parse_args(argv)
-            with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()), \
-                    mock.patch("builtins.print"):
-                server.check_router_limits(a)
+            with self.assertRaises(ValueError):
+                start_checks.check_router_limits(a)
 
 
 if __name__ == "__main__":

@@ -82,7 +82,7 @@ class DeepseekParser:
         self.reasoned = False
         self.pending: list[str] | None = None
         self.buf = ""
-        self.tools_offered = bool(tools)
+        self.tools_offered = bool(tools)    # none offered: a call is text as written
         self.stream_tools = stream_tools
         self.sub = "between"            # inside a call block: between | invoke | value
         self.call: ToolCall | None = None
@@ -117,7 +117,7 @@ class DeepseekParser:
             out.append(Event("reasoning", buf))
             self.buf = ""
             return False
-        end, calls = buf.find(THINK_END), buf.find(CALLS_START)
+        end, calls = buf.find(THINK_END), buf.find(CALLS_START) if self.tools_offered else -1
         if end >= 0 and (calls < 0 or end < calls):
             if end:
                 out.append(Event("reasoning", buf[:end]))
@@ -152,7 +152,7 @@ class DeepseekParser:
           - anything else, including a space on one side only (`draft </think>answer`): a boundary.
         A second close that ends the reply after a space or quote waits for the next character."""
         buf = self.buf
-        end, calls = buf.find(THINK_END), buf.find(CALLS_START)
+        end, calls = buf.find(THINK_END), buf.find(CALLS_START) if self.tools_offered else -1
         if calls >= 0 and (end < 0 or calls < end):
             self.buf = "".join(self.pending) + buf
             self.pending = None
@@ -189,7 +189,7 @@ class DeepseekParser:
             out.append(Event("content", buf))
             self.buf = ""
             return False
-        calls = buf.find(CALLS_START)
+        calls = buf.find(CALLS_START) if self.tools_offered else -1
         if calls >= 0:
             text = buf[:calls].rstrip("\n")
             if text:
@@ -252,7 +252,7 @@ class DeepseekParser:
                 self.buf, self.state = s[len(CALLS_END):], "content"
                 return True
             # A parameter outside an invoke has no recipient. Never infer a tool from its arguments.
-            if self.tools_offered and s:
+            if s:
                 if s.startswith(PARAM_PREFIX):
                     self.sub = "orphan"
                     return True
@@ -295,8 +295,7 @@ class DeepseekParser:
         if not s or INVOKE_END.startswith(s) or PARAM_PREFIX.startswith(s) or (
                 s.startswith(PARAM_PREFIX) and ">" not in s and "\n" not in s):
             return False                # a tag still arriving
-        # malformed tag or unexpected text inside an invoke: close streamed JSON (no tool_call) and recover
-        self._args(out, "}")
+        # malformed tag or unexpected text inside an invoke: drop the call, its arguments stay open, and recover
         self.call = None
         if s.startswith(CALLS_END) or CALLS_END.startswith(s) or s.startswith(INVOKE_START) or INVOKE_START.startswith(s):
             self.buf, self.sub = s, "between"
@@ -333,26 +332,14 @@ class DeepseekParser:
                 return out
 
     def finish(self) -> list[Event]:
-        """End of generation: flush what is held. A call cut off mid-way is closed without a "tool_call"; text
-        that was only the start of a marker is text."""
+        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call" and its arguments stay
+        open; text that was only the start of a marker is text."""
         out: list[Event] = []
         if self.pending is not None:
             self.buf = "".join(self.pending) + self.buf
             self.pending = None
         if self.state == "call":
-            if self.call is not None:
-                if self.sub == "value":
-                    if self.buf:
-                        self._pvalue_parts.append(self.buf)
-                    if self.stream_tools:
-                        if self.pstring:
-                            self._args(out, _encode_str(self.buf)[1:-1] + '"')
-                        else:
-                            self._args(out, json.dumps("".join(self._pvalue_parts)))
-                    self._pvalue_parts = []
-                self._args(out, "}")
-                self.call = None
-            elif not self.block_called and self.sub != "orphan":
+            if self.call is None and not self.block_called and self.sub != "orphan":
                 out.append(Event("content", CALLS_START + self.buf))
         elif self.buf:
             out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))

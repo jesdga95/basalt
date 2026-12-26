@@ -74,7 +74,7 @@ void test_peer_exchange() {
     cudaSetDevice(0);
     (void) cudaGetLastError();   // an access that was enabled before is not an error here
     for (const int width : {1024, 3072}) {
-        const int rows_list[] = {1, 3, 8, 16, 17, 33, 64};
+        const int rows_list[] = {1, 3, 8, 16, 17, 33, 64, 65, 100, 128};
         // main card (device 0)
         cudaSetDevice(0);
         cudaStream_t sm;
@@ -185,7 +185,7 @@ void test_peer_exchange() {
         std::snprintf(what, sizeof what, "peer exchange, width %d: the second card holds the choices that were sent", width);
         expect(bad_ids == 0, what);
         expect(*lost == 0, "peer exchange: no wait gave up");
-        std::printf("peer exchange, width %d: %d windows of 1..64 rows, %d layers each, %d bad rows, %d bad choice lists\n", width,
+        std::printf("peer exchange, width %d: %d windows of 1..128 rows, %d layers each, %d bad rows, %d bad choice lists\n", width,
                     windows, kLayers, bad_rows, bad_ids);
         cudaSetDevice(0);
         for (void* q : {(void*) done, (void*) sent, (void*) arrive, (void*) back, (void*) has, (void*) tab, (void*) host_rows,
@@ -654,7 +654,7 @@ void test_dual_exchange() {
     cudaSetDevice(0);
     (void) cudaGetLastError();
     const int width = 1024;
-    const int rows_list[] = {1, 3, 8, 17, 33, 64};
+    const int rows_list[] = {1, 3, 8, 17, 33, 64, 65, 100, 128};
     cudaStream_t sm, sp[2];
     unsigned long long *sent, *done[2], *go[2], *last[2];
     unsigned* arrive;
@@ -797,7 +797,7 @@ void test_dual_exchange() {
     expect(bad_rows == 0 && cudaGetLastError() == cudaSuccess, "dual peer exchange: every pair's row comes from the card its expert belongs to");
     expect(bad_ids == 0, "dual peer exchange: both cards hold the choices that were sent");
     expect(*lost == 0, "dual peer exchange: no wait gave up");
-    std::printf("dual peer exchange: %d windows of 1..64 rows, %d layers each, %d pairs from card 1, %d from card 2, %d bad rows, %d bad choice lists\n",
+    std::printf("dual peer exchange: %d windows of 1..128 rows, %d layers each, %d pairs from card 1, %d from card 2, %d bad rows, %d bad choice lists\n",
                 windows, kLayers, from[0], from[1], bad_rows, bad_ids);
     cudaFreeHost(lost);
 }
@@ -857,7 +857,7 @@ void bench_exchange(int n_cards) {
         cudaMemcpy(p_ng[c], &one, 4, cudaMemcpyHostToDevice);
     }
     cudaSetDevice(0);
-    for (const int rows : {1, 8, 64}) {
+    for (const int rows : {1, 8, 64, 128}) {
         const int pairs = rows * kK;
         std::vector<int32_t> idh((size_t) pairs);
         std::mt19937 g(5u + rows);
