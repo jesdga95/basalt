@@ -184,20 +184,61 @@ __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids
     }
 }
 
+constexpr int kSplitWords = kSplitExperts / 32;
+
+// The card's part of the window's distinct experts off it, a bit each in `own`: of m of them the first take[m], by their
+// number, that have a RAM copy the card can read. Every window writes the layer's table. How many it takes.
+__device__ __forceinline__ int split_ram(const int32_t* __restrict__ ids, int n, const unsigned long long* __restrict__ tab,
+                                         const RamSplit& split, uint32_t* own) {
+    __shared__ uint32_t missed[kSplitWords], readable[kSplitWords];
+    const int t = threadIdx.x;
+    if (t < kSplitWords) missed[t] = readable[t] = own[t] = 0;
+    __syncthreads();
+    for (int i = t; i < n; i += kRingThreads) {
+        const int e = ids[i];
+        if (e < 0 || tab[e]) continue;
+        atomicOr(&missed[e / 32], 1u << (e % 32));
+        if (split.ram[e]) atomicOr(&readable[e / 32], 1u << (e % 32));
+    }
+    __syncthreads();
+    int m = 0, have = 0, before = 0;
+    for (int w = 0; w < kSplitWords; ++w) {
+        if (w == t) before = have;
+        m += __popc(missed[w]);
+        have += __popc(readable[w]);
+    }
+    const int take = min((int) split.take[m], have);
+    if (t < kSplitWords) {
+        uint32_t left = readable[t], mine = 0;
+        for (int i = before; left && i < take; ++i) {
+            mine |= left & (0u - left);
+            left &= left - 1;
+        }
+        own[t] = mine;
+    }
+    __syncthreads();
+    for (int e = t; e < split.n_expert; e += kRingThreads)
+        split.tab[e] = tab[e] ? tab[e] : own[e / 32] >> (e % 32) & 1u ? split.ram[e] : 0ull;
+    return take;
+}
+
 __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* __restrict__ ids, int rows, int k,
                                                                 const unsigned long long* __restrict__ tab,
                                                                 const float* __restrict__ x, int width, int layer, float* x_m,
                                                                 int32_t* ids_m, MoeBell* bell, uint32_t* seq, uint32_t mode,
-                                                                const uint8_t* __restrict__ has) {
+                                                                const uint8_t* __restrict__ has, RamSplit split) {
     namespace bk = basalt::kernels;
-    __shared__ uint32_t off_rows[kBatchCap / 32], stopped;
+    __shared__ uint32_t off_rows[kBatchCap / 32], stopped, own[kSplitWords];
     const int n = rows * k;
+    const int taken = split.tab ? split_ram(ids, n, tab, split, own) : 0;
+    // The pairs the host does not compute: the peer card's, where `has` says so, and those of the experts this card took.
+    const auto carded = [&](int e) { return (has && has[e]) || (split.tab && (own[e / 32] >> (e % 32) & 1u)); };
     if (threadIdx.x < kBatchCap / 32) off_rows[threadIdx.x] = 0;
     int any = 0;
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
         const int e = ids[i];
-        if (e >= 0 && !tab[e] && !(has && has[e])) {   // (the peer card's pairs, where `has` says so, do not ring)
+        if (e >= 0 && !tab[e] && !carded(e)) {
             atomicOr(&off_rows[i / k / 32], 1u << (i / k % 32));
             any = 1;
         }
@@ -215,7 +256,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     if (stopped) return;
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
         const int e = ids[i];
-        ids_m[i] = has && e >= 0 && has[e] ? -1 : e;   // the peer card's pairs are not the host's
+        ids_m[i] = e >= 0 && carded(e) ? -1 : e;
     }
     for (int r = 0; r < rows; ++r) {
         if (!(off_rows[r / 32] >> (r % 32) & 1)) continue;
@@ -229,7 +270,10 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
             for (int c = threadIdx.x; c < width; c += kRingThreads) dst[c] = src[c];
         }
     }
-    if (threadIdx.x == 0) bk::doorbell_store_relaxed(&bell->ticket, ticket);
+    if (threadIdx.x == 0) {
+        if (split.tab) bk::doorbell_store_relaxed(&bell->taken, (uint32_t) taken);
+        bk::doorbell_store_relaxed(&bell->ticket, ticket);
+    }
     // The barrier orders every writer before thread zero publishes the ring. Its system-scope
     // release makes those stores visible to the host thread that acquires ring.
     __syncthreads();
@@ -241,7 +285,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
                                                                  const unsigned long long* __restrict__ tab,
                                                                  const float* host_rows, float* __restrict__ out, int width,
                                                                  MoeBell* bell, const uint32_t* seq, int n,
-                                                                 const char* warm, size_t warm_bytes, PeerLink link) {
+                                                                 const char* warm, size_t warm_bytes, PeerLink link, bool split) {
     namespace bk = basalt::kernels;
     const int p = blockIdx.x;
     if (p >= n) {   // a warming block: the next weights into L2 while a pair waits on the host
@@ -257,9 +301,11 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     if (e < 0 || tab[e]) return;
     const int peer = link.has != nullptr ? link.has[e] : 0;   // a peer card's pair (1: the link's card, 2: its second): the flag was waited for (peer_wait)
     __shared__ uint32_t taken;
-    if (threadIdx.x == 0)
+    if (threadIdx.x == 0) {
+        if (split) bk::doorbell_store_relaxed(&bell->reached, *seq);
         taken = peer ? load_flag(peer == 2 ? link.second.done : link.done) >= load_flag(link.sent)
                      : bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
+    }
     __syncthreads();
     if (!taken) return;
     const float* src = peer == 2 ? link.second.rows : peer ? link.rows : host_rows;
@@ -294,25 +340,28 @@ void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, co
 }
 
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
-              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only, const uint8_t* peer_has) {
+              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only, const uint8_t* peer_has,
+              const RamSplit& split) {
     if (rows <= 0) return;
     if (rows > kBatchCap || rows * k > 16 * kBatchCap || layer < 0 || layer > 0xff)
         throw std::runtime_error("mistral5 moe_ring: rows, pairs or layer");
+    if (split.tab && (peer_only || peer_has || split.n_expert > kSplitExperts))
+        throw std::runtime_error("mistral5 moe_ring: a split beside a second card, or of too many experts");
     moe_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, tab, x, width, layer, x_m, ids_m, bell, seq,
-                                                                   peer_only ? 3u : 1u, peer_only ? nullptr : peer_has);
+                                                                   peer_only ? 3u : 1u, peer_only ? nullptr : peer_has, split);
     check("moe_ring");
 }
 
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm, size_t warm_bytes,
-               const PeerLink& link) {
+               const PeerLink& link, bool split) {
     if (rows <= 0) return;
     // The return buffer is shared by the layers: wait once on this stream even for a layer without peer picks, so the next
     // layer's copy cannot overwrite it while an earlier one is still in flight.
     if (link.has) peer_wait(link, stream, warm, warm_bytes);
     const int n = rows * k, warmers = warm && warm_bytes ? kWarmBlocks : 0;
     moe_merge_kernel<<<(unsigned) (n + warmers), kRingThreads, 0, (cudaStream_t) stream>>>(
-        ids, tab, host_rows, out, width, bell, seq, n, static_cast<const char*>(warm), warm_bytes, link);
+        ids, tab, host_rows, out, width, bell, seq, n, static_cast<const char*>(warm), warm_bytes, link, split);
     check("moe_merge");
 }
 

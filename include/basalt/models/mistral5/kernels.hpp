@@ -86,12 +86,24 @@ void mtp_concat(const float* e, const float* h, const float* we, const float* wh
 
 /// The hand-off's words (mapped host memory): `ring` is 1 | layer << 8 | rows << 16 once a layer's rows and choices are
 /// out, `ticket` its sequence number; the host sets `done` to the ticket once the rows of the pairs off the card are in;
-/// `abort` (non-zero) releases every wait.
+/// `abort` (non-zero) releases every wait. With a RamSplit, `taken` is how many of the layer's experts in RAM the card
+/// computes beside the host, and the card sets `reached` to the ticket when it starts to wait for `done`.
 struct MoeBell {
     alignas(64) uint32_t ring;
     uint32_t ticket;
+    uint32_t taken;
+    uint32_t reached;
     alignas(64) uint32_t done;
     uint32_t abort;
+};
+constexpr int kSplitExperts = 512;   ///< experts of a layer RamSplit takes at most
+/// The experts off the card, shared between the host and the card: moe_ring picks the card's part of a window's, which the
+/// card reads from the RAM tier over PCIe and computes with its own while the host computes the rest. `tab` null: no split.
+struct RamSplit {
+    const unsigned long long* ram = nullptr;   ///< [n_expert] an expert's RAM copy as the card addresses it, 0 where it cannot
+    const uint16_t* take = nullptr;            ///< [n_expert + 1] of that many distinct experts off the card, how many the card takes
+    unsigned long long* tab = nullptr;         ///< [n_expert] out: the layer's table with the taken experts' RAM copies in it
+    int n_expert = 0;                          ///< at most kSplitExperts
 };
 constexpr int kMoePairs = kRows * 16;   ///< a session window's (row, slot) pairs at most (a batch window's: rows x 16)
 constexpr int kPeerRowsBase = 64;            ///< rows of a window the card-to-card exchange always takes
@@ -156,16 +168,19 @@ void peer_return(const PeerChain& c, const float* out, float* rows, const int32_
 /// `peer_only`: the ring asks for the second card's pairs alone (a drafter's layer, whose table marks only those).
 /// With `peer_has` ([n_expert], non-zero: the peer card computes the expert, see PeerLink; not with `peer_only`) the pairs of
 /// those experts are neither rung nor published (their ids_m entries are -1): the host only sees the pairs the CPU computes.
+/// With `split` (not beside a second card) the same goes for the pairs of the experts the card takes, and the window's plan and
+/// merge read split.tab in place of `tab`.
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false,
-              const uint8_t* peer_has = nullptr);
+              const uint8_t* peer_has = nullptr, const RamSplit& split = RamSplit{});
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; with
 /// `link` (link.has non-null) a pair the peer card computes takes its row from link.rows instead (the peer's flag has been
 /// waited for by peer_wait, which the caller launches first). With
 /// `warm`, while some pair waits on the host, more blocks pull `warm_bytes` from `warm` into L2 (the next weights to read).
+/// `split`: `tab` is the layer's RamSplit::tab, and a pair that waits on the host says so in the bell's `reached`.
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
-               size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
+               size_t warm_bytes = 0, const PeerLink& link = PeerLink{}, bool split = false);
 /// Fused on-card expert plan (k=10, 512 experts, rows <= 32) and latent q8_1 quantization (width 768), bit-identical
 /// to native_quantize_q8_1 followed by moe_plan.
 void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,

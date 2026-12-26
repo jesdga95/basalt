@@ -53,7 +53,9 @@ What it changes depends on the model:
 - Flash-Next and Qwen4-35B-A3B only: adaptive swaps take their next phase at each round, the expert split plans with the link
   rate the driver reports instead of a probe, the prompt split's stage cut is not retuned, and the elastic KV plans from the
   free VRAM at startup.
-- Mistral 5 skips temporary decode copies because each layer becomes available when its transfers finish.
+- Mistral 5 skips temporary decode copies because each layer becomes available when its transfers finish. On one card, it
+  computes half of the experts in RAM that a layer of a window needs there, not the part that measured waits pick
+  ([Mistral 5](../models/mistral5.md#memory)).
 - Other models: no further effect.
 
 Limits:

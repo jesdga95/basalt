@@ -97,8 +97,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   subsequent windows resume the hand-off as needed. Fully resident windows count one hit per selected
   expert per verification row, including rejected rows. The host path counts each distinct expert once
   per layer and window. Absolute lookup counts can therefore differ with drafting. Rows routed to the CPU pool go
-  through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
-  routing to can replace cached copies of experts it stopped using.
+  through mapped memory while the card computes its own. When a layer of a window misses two or more experts and no
+  second card holds any, the card also reads part of them from pinned RAM over PCIe and computes those beside the
+  pool. The part starts at half, grows while the pool finishes last and shrinks while the card does. When there is room
+  for copies, experts a conversation keeps routing to can replace cached copies of experts it stopped using.
   For sustained drafting on one discrete GPU with automatic placement, spare VRAM can
   temporarily hold the drafter's remaining RAM experts, then those of up to four early routed layers.
   Each layer switches over after its copies finish. Prompt staging, KV pressure and sleep return the space.

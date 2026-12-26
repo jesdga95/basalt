@@ -89,6 +89,17 @@ int main() {
     CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 1);
     CHECK(adaptive_bus_count(10, 0, kBusShareMin) >= 1);  // the floor share still keeps a pinned miss on the bus
 
+    // what a card reads from RAM itself: the bus's part, with work on both sides from two misses up and none for the card of one
+    CHECK(card_read_count(7, kBusShareInit) == 3);
+    for (int i = 0; i <= 100; ++i) {
+        const float s = 0.01f * (float) i;
+        CHECK(card_read_count(0, s) == 0 && card_read_count(1, s) == 0);
+        for (int m = 2; m <= 512; ++m) {
+            const int n = card_read_count(m, s);
+            CHECK(n >= 1 && n < m && n == std::min(adaptive_bus_count(m, 0, s), m - 1));
+        }
+    }
+
     // one fetch observation nudges one step toward the idle side and the share never leaves the band
     CHECK(update_bus_share(kBusShareInit, true) == kBusShareInit - kBusShareStep);
     CHECK(update_bus_share(kBusShareInit, false) == kBusShareInit + kBusShareStep);

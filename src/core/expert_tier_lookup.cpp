@@ -305,6 +305,12 @@ const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
     return pinned(layer, e) && cuda_pinned(layer) ? blob_of(layer, e) : nullptr;
 }
 
+const uint8_t* ExpertTier::pinned_device(int layer, int e) const {
+    const uint8_t* at = (size_t) layer < ram_device_.size() ? ram_device_[(size_t) layer] : nullptr;
+    const uint8_t* blob = at ? pinned_blob(layer, e) : nullptr;
+    return blob ? at + (blob - ram_[(size_t) layer]) : nullptr;
+}
+
 bool ExpertTier::all_on_main() const {
     if (tier_failed_ || n_layers_ <= 0 || n_expert_ <= 0 || !pending_.empty() || !queue_.empty() || !bulk_pending_.empty() ||
         ext_zero_pending_)

@@ -663,6 +663,13 @@ inline float update_bus_share(float share, bool bus_busy, uint32_t obs = kBusSha
     return next < kBusShareMin ? kBusShareMin : next > kBusShareMax ? kBusShareMax : next;
 }
 
+/// Of the `missed` experts a layer's window waits for, how many the card reads from RAM and computes itself while the CPU
+/// computes the rest: the bus's part at `share` (adaptive_bus_count), with one always left to the CPU. A layer that misses
+/// two or more therefore has work on both sides and shows which side was later (update_bus_share).
+inline int card_read_count(int missed, float share) {
+    return missed < 2 ? 0 : std::min(adaptive_bus_count(missed, 0, share), missed - 1);
+}
+
 /// The second card's share is queued before its plan, so its grouped kernels run this many groups side by side and stride
 /// over the rest: `2 * n_tok + 1` for slower or banded peers (`peer_share <= 0`), scaling up to `min(24, 8 * n_tok)`
 /// when bandwidth-proportional striping routes a substantial share of each window to the peer.

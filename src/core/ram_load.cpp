@@ -272,6 +272,16 @@ void unpin_ram(void* base, const RamPin& p) {
     }
 }
 
+const uint8_t* pinned_ram_device(const RamPin& p, const uint8_t* base) {
+    if (p.allocation_backed) return base;   // host VMM: one address on both sides
+    void* device = nullptr;
+    if (p.registered_bytes > 0 && cudaHostGetDevicePointer(&device, const_cast<uint8_t*>(base), 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    return static_cast<const uint8_t*>(device);
+}
+
 bool hold_ram(void* base, uint64_t bytes, std::string& note) {
     if constexpr (platform::kBoundHostRegistration) {
         const platform::LockResult lr = platform::lock_resident(base, bytes);

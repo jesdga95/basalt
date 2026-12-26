@@ -26,7 +26,9 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
   A second card quantizes an expert's input with the main card's own instruction sequence, so an expert gives the same rows on
   either card. A greedy reply can depend on expert placement because the CPU and GPU products round differently.
-  This also applies when automatic placement moves work to temporary GPU copies during a reply.
+  This also applies when automatic placement moves work to temporary GPU copies during a reply. On one card a reply can
+  also depend on the windows, because the card computes part of the experts in RAM that a window needs
+  ([memory](../models/mistral5.md#memory)); `--diag-tier-frozen` leaves all of them to the CPU.
   Copying the drafter's RAM experts can change its proposals. The target still verifies every token.
 - **Output head in decode:** a greedy pick or a list of at most 64 tokens, on one card or a tensor pair, reads two stages.
   Every row is scored from a 2-bit copy, then the rows within 4 logits of the position's 64th best approximate score are
@@ -54,7 +56,7 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   the whole window with the original logits and draw counters.
 - **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
-  and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
+  and at any window width when each expert is computed in the same place. A start with `--spec 0` loads no drafter, so its expert cache
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
 - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
@@ -151,6 +153,25 @@ kernel reduces 16-element half-blocks in lane-interleaved order), this is not bi
 diverge on mixed homes (4 of 6 prompts diverged at `150/362`; copies-only `512` RAM / `150` copies matched all 747
 tokens). Pinned ABBA decode latency at 475 W (ms/window): conversation `7.343 → 5.778`, structured `9.908 → 7.340`,
 prose `5.813 → 4.362`.
+
+### Experts in RAM on the card
+
+On one RTX 5090 at 402 W, the same 417 conversations were scored with 3,360 GPU expert copies across 28 layers, int8 KV,
+`--spec 0` and a 34,000-token context, with the same reference, top 256 and bootstrap. In the first row the CPU computes
+every expert that has no copy. In the next two, separate runs of the same setup, the card takes part of them. The last
+is the first with 7,336 copies.
+
+| Experts in RAM | Computed on the card | Mean KLD | Top-1 agreement | PPL ratio |
+| --- | ---: | ---: | ---: | ---: |
+| CPU | 66.7% | 0.005458 ± 0.000147 | 97.439% ± 0.059% | 1.004615 ± 0.000182 |
+| Card and CPU | 86.4% | 0.005494 ± 0.000145 | 97.445% ± 0.056% | 1.004868 ± 0.000187 |
+| Card and CPU, again | 87.0% | 0.005464 ± 0.000147 | 97.430% ± 0.058% | 1.004754 ± 0.000184 |
+| CPU, 7,336 copies | 92.1% | 0.005489 ± 0.000147 | 97.446% ± 0.057% | 1.004624 ± 0.000188 |
+
+Against the first row, the paired changes in KLD were +0.000036 ± 0.000019, +0.000006 ± 0.000018 and +0.000031 ±
+0.000019, and in top-1 agreement +0.006 ± 0.016, −0.008 ± 0.017 and +0.007 ± 0.018 percentage points. The card's part
+follows the timing of a run, so its two runs also differ, by 0.000030 ± 0.000021 KLD. The card rounds the down
+projection's input to q8_1 where the sparse CPU kernel reads FP32, so what an expert loses follows where it is computed.
 
 ## Reproduce
 
