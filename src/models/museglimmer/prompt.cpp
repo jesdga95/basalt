@@ -252,7 +252,7 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
 }
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
-                       int l1, int adapter) {
+                       int l1, int adapter, std::span<const PictureRows> pics) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     cudaEventSynchronize(staged_);
@@ -271,6 +271,8 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     } else {
         embed_tokens(m, io_, rows, x_, st);
     }
+    for (const PictureRows& p : pics)
+        cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * 4, cudaMemcpyHostToDevice, st);
     const int32_t* pos = io_ + kChunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter);
 }
