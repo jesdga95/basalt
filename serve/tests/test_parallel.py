@@ -723,6 +723,35 @@ class ParallelService(ParallelCase):
 class SessionAffinity(PickSlot):
     """A session header keeps a conversation in its own slot, so the next turn continues the K/V already there."""
 
+    def test_subagent_spares_parent_when_an_older_session_holds_spare_slots(self):
+        e = self.engine(4)
+        for i, owner in enumerate(("old", "old", "live", "live")):
+            e.claim_slot(i, owner)
+        e.slot_used = [1, 2, 3, 4]
+        e.slot_held = [16000, 16000, 200000, 150000]
+        e.slot_busy[3] = True
+        meet = [0, 0, 7000, 7000]
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 0)
+        self.assertEqual(e.slot_owner[0], "old")  # selection is read-only
+        self.assertEqual(e.pick_slot(meet, 30000, "live", turns={2}), 2)
+        self.assertEqual(e.pick_slot(meet, 30000, "live", prefer=2), 2)
+        self.assertIsNone(e.pick_slot(meet, 30000, "live", pin_session=True))
+        self.assertEqual(e.pick_slot([0, 0, 20000, 7000], 30000, "live"), 2)
+        e.slot_held[0:2] = [210000, 210000]
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+        e.slot_held[0:2] = [16000, 16000]
+        e.slot_busy[3] = False
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+        e.slot_busy[3] = True
+        e.slot_busy[1] = True
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+        e.slot_busy[1] = False
+        e.slot_used[1] = 5
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+        e.slot_used[1] = 2
+        e.claim_slot(1, "other")
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+
     def test_a_client_can_omit_the_replys_thinking(self):
         e = self.engine(3)
         e.claim_slot(0, "s")
