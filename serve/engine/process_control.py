@@ -413,12 +413,14 @@ class EngineControl:
 
     ENC_TIMEOUT_S = 300.0
 
-    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
+    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False,
+                      keep: bool = False) -> list[str]:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
         `OK <n> <nx> <ny> <ms>` line per image. Caller holds the service FIFO; with batch slots the control lines are
-        taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal."""
+        taken here too (a decoding slot pauses for the encode). `keep`: rows the engine holds itself get a `media=<handle>`
+        in their line and no output file. ValueError carries the engine's refusal."""
         fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in jobs)
-        return self._encode(("ENCM " if register else "ENC ") + fields, len(jobs), "image", timeout)
+        return self._encode(("ENCM " if register else "ENCK " if keep else "ENC ") + fields, len(jobs), "image", timeout)
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its

@@ -2,13 +2,14 @@
 import builtins
 import hashlib
 import shutil
+import struct
 import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from serve.engine import media_file, vision
-from serve.engine.media_file import MEDIA_HEAD, MEDIA_MAGIC, Media, ReadMedia, VideoRows
+from serve.engine.media_file import MEDIA_HANDLE, MEDIA_HEAD, MEDIA_MAGIC, Media, ReadMedia, VideoRows
 from serve.engine.vision import EngineVision, Vision
 
 SVE = b"sve"
@@ -370,6 +371,56 @@ class VisionCache(BothPaths):
         self.assertIsInstance(current, Path)
         self.assertEqual(current.read_bytes(), SVE)
         self.assertEqual(old.legacy_path().read_bytes(), SVE)
+
+    def test_engine_keeps_rows_without_a_file_and_a_refusal_goes_handle_then_file(self):
+        class Keeping(Eng):
+            info = {"media_kept": 1}
+            keeps = []
+
+            def encode_images(self, jobs, *, keep=False):
+                self.keeps.append(keep)
+                lines = super().encode_images(jobs)
+                if keep:
+                    for _, out in jobs:
+                        Path(out).unlink()
+                    lines = [line + f" media=epoch:{i}" for i, line in enumerate(lines)]
+                return lines
+
+        v = EngineVision({})
+        self.addCleanup(shutil.rmtree, v.dir, ignore_errors=True)
+        v.attach(Keeping())
+        name = int(key("a")[:16], 16)
+        head = MEDIA_HEAD.pack(MEDIA_MAGIC, 1, 0, 0, name)
+        handle = struct.pack("<II", MEDIA_HANDLE, 7) + b"epoch:0"
+        first, counts = v.encode(blobs(["a"]))
+        self.assertEqual((Path(first).read_bytes(), counts), (head + handle, [7]))
+        self.assertEqual(list(v.dir.glob("*.sve")), [Path(first)])          # nothing but the request's own file
+        first.read()
+        again, _ = v.encode(blobs(["a"]))                                   # read once: its name alone
+        self.assertEqual(Path(again).read_bytes(), MEDIA_HEAD.pack(MEDIA_MAGIC, 1, 7, 0, name))
+        self.assertTrue(again.supply("media rows needed 0"))                # its conversation is gone: the rows still held
+        self.assertEqual(Path(again).read_bytes(), head + handle)
+        self.assertTrue(again.supply("media rows needed 0"))                # not held either: encoded into a file
+        self.assertEqual(Path(again).read_bytes(), head + SVE)
+        self.assertFalse(again.supply("media rows needed 0"))
+        self.assertEqual(v.engine.keeps, [True, False])
+
+    def test_rows_past_the_engines_budget_come_in_files(self):
+        class Full(Eng):
+            info = {"media_kept": 1}
+
+            def encode_images(self, jobs, *, keep=False):
+                lines = super().encode_images(jobs)
+                Path(jobs[0][1]).unlink()
+                return [lines[0] + " media=epoch:0", *lines[1:]]
+
+        v = EngineVision({})
+        self.addCleanup(shutil.rmtree, v.dir, ignore_errors=True)
+        v.attach(Full())
+        combined, _ = v.encode(blobs(["a", "b"]))
+        heads = [MEDIA_HEAD.pack(MEDIA_MAGIC, 1, 0, 0, int(key(k)[:16], 16)) for k in "ab"]
+        self.assertEqual(Path(combined).read_bytes(),
+                         heads[0] + struct.pack("<II", MEDIA_HANDLE, 7) + b"epoch:0" + heads[1] + SVE)
 
     def test_old_engine_uses_verified_legacy_media(self):
         v = EngineVision({"media_cache": True})

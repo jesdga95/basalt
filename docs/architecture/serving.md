@@ -139,6 +139,10 @@ The engine looks for the longest start of the prompt it holds before anything mo
 rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
 and the server sends the request again with those rows, from its cache or encoded again.
 
+`INFO media_kept=1` offers `ENCK`: `ENC` without a file for the rows the engine keeps. Their reply line carries `media=<handle>`,
+and in the request's file an `SVH1` reference stands behind the picture's head in place of its record. A picture kept this way
+is known by the digest of its image bytes. Rows past the engine's 256 MiB go to files, as do those of a handle it has dropped.
+
 ### Image embedding handles
 
 The server's opt-in diagnostic `--media-cache` reuses immutable image embeddings with

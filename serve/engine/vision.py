@@ -28,6 +28,7 @@ from serve.util.console import tagged
 # starts a fresh one.
 VISION_READY_S = 300.0
 VISION_ENCODE_S = 300.0
+KEPT_MAX = 512                                  # images the engine keeps the rows of, remembered by key
 VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
 IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImagePixels
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
@@ -458,8 +459,15 @@ class Vision:
         """A cached picture or video with its bytes. Encoded again it keeps the name the engine has read it under."""
         _, tokens, _, digest = self.cache[key]
         known = self.seen.get(key)
+        if key not in self.videos and self._keeps():     # the name it has when the engine keeps its rows
+            digest = key
         return Media(key, known.name if known else digest, self.videos.get(key, tokens), blob,
                      getattr(self, "_fits", {}).get(key))
+
+    def _keeps(self) -> bool:
+        """Whether the engine keeps an image's rows itself, so that they need not go through files."""
+        return not getattr(self, "media_cache", False) and \
+            getattr(getattr(self, "engine", None), "info", {}).get("media_kept") == 1
 
     def _video_references(self) -> bool:
         return getattr(getattr(self, "engine", None), "info", {}).get("media_references") == 1
@@ -736,6 +744,7 @@ class EngineVision(Vision):
         self.media_cache = bool(cfg.get("media_cache", False))
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}
+        self.kept: dict[str, Media] = {}                # images whose rows the engine keeps, by key
         self.pinned: dict[str, int] = {}
         self.videos: dict[str, VideoRows] = {}
         self.raw_keys: dict[str, str] = {}
@@ -745,6 +754,7 @@ class EngineVision(Vision):
 
     def attach(self, engine) -> None:
         with self.lock:
+            self.kept.clear()
             self._media_handles.clear()
             self.seen.clear()
             self.engine = engine
@@ -824,6 +834,9 @@ class EngineVision(Vision):
             for k in dict.fromkeys(k for i, k in enumerate(keys) if i not in named):
                 if k in results:
                     continue
+                if (held := self.kept.get(k)) is not None:
+                    results[k] = held
+                    continue
                 blob = self._read_verified(k)
                 if blob is None:
                     todo.append(k)
@@ -840,15 +853,23 @@ class EngineVision(Vision):
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
                 register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
-                lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
+                keep = not need and self._keeps()
+                lines = (self.engine.encode_images(jobs, register=True) if register else
+                         self.engine.encode_images(jobs, keep=True) if keep else self.engine.encode_images(jobs))
                 for k, (_, part), line in zip(todo, jobs, lines):
                     info = debug.encoded(line)
+                    parsed[k] = info
+                    handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
+                    if keep and handle:                    # no file: the engine holds the rows
+                        known = self.seen.get(k)
+                        self.kept[k] = results[k] = Media(k, known.name if known else k, info.tokens, None, info.fit, handle)
+                        while len(self.kept) > KEPT_MAX:
+                            del self.kept[next(iter(self.kept))]
+                        continue
                     out = directory / f"{k}.sve"
                     os.replace(part, out)                 # published whole: a reader never sees half of it
                     blob, _ = self._remember(k, out, info.tokens, info.fit)
                     results[k] = self._carried(k, blob)
-                    parsed[k] = info
-                    handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
                     if register and handle:
                         self._media_handles[k] = handle
             finally:

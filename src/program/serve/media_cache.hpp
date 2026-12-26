@@ -23,6 +23,8 @@ class MediaCache {
 public:
     explicit MediaCache(size_t budget = 256ull << 20) : budget_(budget) {}
 
+    size_t budget() const { return budget_; }
+
     std::string put(Block block) {
         const size_t bytes = block.rows->size() * sizeof(float);
         if (bytes > budget_) return {};

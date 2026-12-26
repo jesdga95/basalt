@@ -156,6 +156,15 @@ Flow SessionRequest::prepare_image() {
     const int64_t vpad = runtime_.o.video_pad_id;
     const int64_t expected_embd = rt_.desc().n_embd;
     const auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (vpad >= 0 && id == vpad); };
+    const auto take_handle = [&](Block& b, int item) {   // after a kMediaHandle: the rows the media cache holds under it
+        uint32_t length = 0;
+        if (std::fread(&length, sizeof length, 1, ef) != 1 || length == 0 || length > 256) { bad = "bad media handle"; return false; }
+        std::string handle(length, '\0');
+        if (std::fread(handle.data(), 1, length, ef) != length) { bad = "short media handle"; return false; }
+        if (!rt_.media_cache.get(handle, b)) { bad = "media rows needed " + std::to_string(item); return false; }
+        if (b.n_rows < 1) { bad = "bad media handle"; return false; }
+        return true;
+    };
     MediaHead head;   // of the picture or video the next record belongs to; a bare record has none
     int part = 0, item = -1;
     for (int64_t i = 0; bad.empty() && i < n;) {
@@ -183,14 +192,7 @@ Flow SessionRequest::prepare_image() {
                 part = 0;
                 ++item;
                 if (got == 1 && hdr[0] == kMediaHandle) {
-                    uint32_t length = 0;
-                    if (std::fread(&length, sizeof length, 1, ef) != 1 || length == 0 || length > 256) {
-                        bad = "bad media handle"; break;
-                    }
-                    std::string handle(length, '\0');
-                    if (std::fread(handle.data(), 1, length, ef) != length) { bad = "short media handle"; break; }
-                    if (!rt_.media_cache.get(handle, b)) { bad = "media rows needed " + std::to_string(item); break; }
-                    if (b.n_rows < 1) { bad = "bad media handle"; break; }
+                    if (!take_handle(b, item)) break;
                     retained = true;
                     hdr[1] = b.n_rows;
                 } else if (got == 1 && hdr[0] == kMediaMagic) {
@@ -205,8 +207,14 @@ Flow SessionRequest::prepare_image() {
             if (!retained && head.rows > 0) {
                 hdr[1] = head.rows;
             } else if (!retained) {
-                const int had = hdr[0] != 0 ? 1 : 0;   // a bare record's magic is read already
-                if (std::fread(hdr + had, sizeof(int32_t), (size_t) (5 - had), ef) != (size_t) (5 - had) ||
+                const bool had = hdr[0] != 0;   // a bare record's magic is read already
+                if (!had && std::fread(hdr, sizeof(int32_t), 1, ef) != 1) { bad = "bad embeddings file"; break; }
+                if (!had && hdr[0] == kMediaHandle) {   // a named picture's rows, kept by ENCK
+                    if (!take_handle(b, item)) break;
+                    b.item = item;
+                    retained = true;
+                    hdr[1] = b.n_rows;
+                } else if (std::fread(hdr + 1, sizeof(int32_t), 4, ef) != 4 ||
                     hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
                     (expected_embd > 0 && (int64_t) hdr[4] != expected_embd)) { bad = "bad embeddings file"; break; }
             }

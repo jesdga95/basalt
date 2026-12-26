@@ -136,13 +136,14 @@ def video_rows(line: str) -> VideoRows:
 
 class Media(NamedTuple):
     """A picture or video of a request: its key in the server's cache, its name for the engine (the digest of its rows as
-    they were first encoded), its rows (an image's token count or a video's VideoRows) and their verified bytes, None
-    when its name stands for them."""
+    they were first encoded, or its key when the engine kept them), its rows (an image's token count or a video's
+    VideoRows) and their verified bytes, None when its name stands for them or the engine holds them under `handle`."""
     key: str
     name: str
     rows: object
     blob: bytes | None
     fit: tuple[int, int] | None = None   # debug canvas survives when only the name remains
+    handle: str | None = None
 
 
 class ReadMedia:
@@ -178,6 +179,7 @@ class MediaFile(os.PathLike):
     def __init__(self, vision, jobs: list, media: list[Media], handles: dict | None = None):
         self.vision, self.jobs, self.path = vision, jobs, None
         self.handles, self.supplied = handles, set()
+        self.held = set()                               # places sent by the engine's own handle
         self._write(media)
 
     def __fspath__(self):
@@ -203,7 +205,12 @@ class MediaFile(os.PathLike):
                             f.write(m.blob)
                         continue
                     parts, rows = (m.rows.groups, m.rows.rows) if isinstance(m.rows, VideoRows) else (1, m.rows)
-                    f.write(MEDIA_HEAD.pack(MEDIA_MAGIC, parts, rows if m.blob is None else 0, 0, int(m.name[:16], 16)))
+                    named = m.blob is None and m.handle is None
+                    f.write(MEDIA_HEAD.pack(MEDIA_MAGIC, parts, rows if named else 0, 0, int(m.name[:16], 16)))
+                    if m.handle is not None:
+                        self.held.add(i)
+                        encoded = m.handle.encode("ascii")
+                        f.write(struct.pack("<II", MEDIA_HANDLE, len(encoded)) + encoded)
                     if m.blob is not None:
                         f.write(m.blob)
         except BaseException:
@@ -211,7 +218,7 @@ class MediaFile(os.PathLike):
             raise
         if self.path is not None:
             _unlink_quietly(self.path)
-        self.path, self.media = path, [m._replace(blob=None) for m in media]
+        self.path, self.media = path, [m._replace(blob=None, handle=None) for m in media]
         self.with_rows = {i for i, m in enumerate(media) if m.blob is not None and i not in retained}
 
     def read(self) -> None:
@@ -229,6 +236,9 @@ class MediaFile(os.PathLike):
         print(f"[server] media={len(self.jobs)} read again: {len(need - self.with_rows)} (their conversation is gone)", flush=True)
         pins = []
         raw_keys = getattr(self.vision, "raw_keys", {})
+        with self.vision.lock:
+            for i in need & self.held:                                  # the engine no longer has these: through a file now
+                self.vision.kept.pop(self.media[i].key, None)
         with self.vision.lock:            # an image whose bytes are still as they came has to be normalized: its key says so,
             if self.handles is not None:
                 current = self.vision._media_handles

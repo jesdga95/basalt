@@ -282,11 +282,12 @@ bool SessionRuntime::next_batch_window() {
 
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
 // <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
+// ENCK is ENC with no file for the rows the media cache takes: the reply's `media=<handle>` stands for them.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
 void SessionRuntime::enc_command(const std::string& cmd) {
     const bool video = cmd.rfind("ENCV ", 0) == 0;
-    const bool retain = cmd.rfind("ENCM ", 0) == 0;
+    const bool retain = cmd.rfind("ENCM ", 0) == 0, keep = cmd.rfind("ENCK ", 0) == 0;
     std::vector<std::string> replies;
     std::string fail;
     std::vector<basalt::model::ModelSession::ImageKvHold> holds(sessions_.size());
@@ -404,27 +405,35 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             }
             return !bytes.empty();
         };
+        size_t kept = 0;   // bytes of this command's rows the media cache holds: past its budget they go to files
         const auto finish_image = [&](size_t i, basalt::model::ImageEncoding image, Clock::time_point start) {
             // A serial image uses its original start. A concurrent image already carries its own encode time.
             const auto elapsed = [&] { return ms_since(start) + std::max(0, image.encoder_ms); };
             if (basalt::core::diagnostics().decode_timing)
                 basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
                                   i / 2 + 1, words.size() / 2, image.grid.nx, image.grid.ny, image.n_rows, elapsed());
-            std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
-            const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
-            const bool ok = fo && write_record(fo, image.rows, image.n_rows, image.grid);
-            if (fo) std::fclose(fo);
-            if (!ok) { fail = "cannot write " + words[i + 1] + (fo ? "" : " (errno " + std::to_string(we) + ")"); return; }
+            const size_t bytes = image.rows.size() * sizeof(float);
+            const bool stay = keep && kept + bytes <= media_cache.budget();
+            if (!stay) {
+                std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
+                const int we = errno;                       // the code from the failed open, before write_record/fclose touch it
+                const bool ok = fo && write_record(fo, image.rows, image.n_rows, image.grid);
+                if (fo) std::fclose(fo);
+                if (!ok) { fail = "cannot write " + words[i + 1] + (fo ? "" : " (errno " + std::to_string(we) + ")"); return; }
+            }
             std::string handle;
-            if (retain) {
+            if (retain || stay) {
                 Block block;
                 block.n_rows = image.n_rows;
                 block.grid = image.grid;
-                const int64_t dims[3] = {image.n_rows, image.grid.nx, image.grid.ny};
-                block.hash = fnv1a(dims, sizeof dims);
-                block.hash = fnv1a(image.rows.data(), image.rows.size() * sizeof(float), block.hash);
+                if (retain) {   // kept rows are known by the name the server gives them
+                    const int64_t dims[3] = {image.n_rows, image.grid.nx, image.grid.ny};
+                    block.hash = fnv1a(dims, sizeof dims);
+                    block.hash = fnv1a(image.rows.data(), image.rows.size() * sizeof(float), block.hash);
+                }
                 block.rows = std::make_shared<const std::vector<float>>(std::move(image.rows));
                 handle = media_cache.put(std::move(block));
+                kept += bytes;
             }
             const std::string fit = image.grid.w > 0 && image.grid.h > 0
                 ? " fit=" + std::to_string(image.grid.w) + "x" + std::to_string(image.grid.h) : "";
