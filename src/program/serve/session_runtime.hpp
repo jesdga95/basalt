@@ -83,14 +83,14 @@ public:
     bool read_window_ready();
     bool next_batch_window() override;
     bool swap_out(int b);
-    bool swap_in(int b);
+    model::KvPressure swap_in(int b);
     basalt::model::Result preempt_for(int b, int64_t positions, basalt::model::Result refused);
     void sched_note();
     int sched_running_ = -1, sched_swapped_ = -1;
     int64_t preempted_total_ = 0, sched_preemptions_ = 0;   // preemptions since the start; as the last INFO line said
     std::string sched_which_;                                // the preempted slots the last INFO line named
     Clock::time_point swapped_room_since_{};                 // every active slot swapped with no room: grace before `room`
-    bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
+    bool slot_ready(int b) override { return (size_t) b >= pool_wait_.size() || pool_wait_[(size_t) b] == model::KvPressure::None; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
@@ -185,7 +185,7 @@ public:
     bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
-    int pool_waiting() const;
+    model::KvPressure pool_waiting() const;
     bool batch_running() const;
 
     basalt::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
@@ -208,7 +208,7 @@ private:
     bool memory_reply(long long reserve, int64_t slots, std::string* reply);
 
     std::optional<basalt::program::grammar::PackVocab> vocab_;
-    std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
+    std::vector<model::KvPressure> pool_wait_;   // Why each slot sat out this round (None: ready).
     Clock::time_point room_beat_{};     // when the last bounded `WAIT` heartbeat went out while no slot could run
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;

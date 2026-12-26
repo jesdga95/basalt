@@ -34,9 +34,30 @@ uint64_t page_growth(const core::PooledKv& pk, int64_t positions) {
 }
 }
 
-bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
-    if (m_.tp2()) return ensure_tp2(positions, refused, err);
-    refused = false;
+bool Mistral5Model::host_kv_room(Session* except, uint64_t growth) {
+    if (!growth) return true;
+    const auto fits = [&] {
+        return kv_host_satisfied(growth, kv_pool_[0].host_reservoir.free_bytes(), platform::ram_budget);
+    };
+    if (fits()) return true;
+    const std::lock_guard<std::mutex> lk(sessions_mu_);
+    for (Session* s : sessions_) {
+        if (s == except || !s->idle_kept()) continue;
+        if (fits()) return true;
+        // A trim can return pages to either the host reservoir or the OS. Read both again, never add the trim.
+        s->release_idle_kv_locked();
+    }
+    return fits();
+}
+
+bool Session::ensure(int64_t positions, model::KvPressure& pressure, std::string& err) {
+    pressure = model::KvPressure::None;
+    if (m_.tp2()) {
+        bool refused = false;
+        const bool ok = ensure_tp2(positions, refused, err);
+        if (refused) pressure = model::KvPressure::Device;
+        return ok;
+    }
     if (positions <= backed_) return true;
     if (positions > m_.context()) {
         err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
@@ -49,18 +70,10 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             if (armed && s.backed_ == 0 && s.pk_.backed() > 0) s.pk_.trim(0, s.m_.kv_pool());
         }
     } idle_guard{*this, m_.claim_idle_kv(this)};
-    // The host ranges grow independently of the device pool. Check the current RAM and cgroup headroom
-    // only on page boundaries; lending expert copies cannot pay for pinned host pages.
-    if (const uint64_t gran = m_.host_granularity(); gran && positions > pk_.backed()) {
-        uint64_t growth = 0;
-        for (const uint64_t stride : kv_layer_cs_)
-            growth += core::kv_pages(stride * (uint64_t) positions, gran) - core::kv_pages(stride * (uint64_t) pk_.backed(), gran);
-        bool known = false;
-        if (growth && growth > platform::ram_budget(&known) && known) {
-            refused = true;
-            err = "--kv-resident host: not enough pinned RAM to back " + std::to_string(positions) + " positions";
-            return false;
-        }
+    if (m_.kv_host_vmm() && !m_.host_kv_room(this, pk_.host_growth(positions))) {
+        pressure = model::KvPressure::Host;
+        err = "--kv-resident host: not enough pinned RAM to back " + std::to_string(positions) + " positions";
+        return false;
     }
     core::SharedKvPool& pool = m_.kv_pool();
     const auto pool_short_for = [&] {
@@ -72,7 +85,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         const std::lock_guard<std::mutex> lk(pool.mu);
         const uint64_t need = pk_.growth(positions);
         if (need > pool.pool.free()) {
-            refused = true;
+            pressure = model::KvPressure::Device;
             err = "the KV pool has no room for " + std::to_string(positions) + " positions in this slot (" +
                   std::to_string(pool.pool.free() >> 20) + " MiB free, " + std::to_string(need >> 20) + " MiB needed)";
             return false;
@@ -95,9 +108,10 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             const std::lock_guard<std::mutex> lk(pool.mu);
             pool_short = pk_.growth(positions) > pool.pool.free();
         }
-        if (pool_short || !pk_.usable()) {   // the pool is short (refused), or a map failed for another reason than room
+        const bool host_short = pk_.host_out_of_memory();
+        if (host_short || pool_short || !pk_.usable()) {
             if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
-            refused = pool_short;
+            if (pk_.usable()) pressure = host_short ? model::KvPressure::Host : model::KvPressure::Device;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
         }
@@ -115,7 +129,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         }
         if (step == KvEnsureStep::Refuse) {
             if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
-            refused = true;
+            pressure = model::KvPressure::Device;
             size_t fr = 0, tot = 0;
             if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
             err = "the caches cannot grow to " + std::to_string(positions) + " positions (" +
@@ -149,10 +163,11 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
 }
 
 model::Result Session::ensured(int64_t positions) {
-    bool refused = false;
+    model::KvPressure pressure;
     std::string err;
-    if (ensure(positions, refused, err)) return {};
-    return {refused ? model::Status::Refused : model::Status::Error, "mistral5: " + err};
+    if (ensure(positions, pressure, err)) return {};
+    const auto status = pressure == model::KvPressure::None ? model::Status::Error : model::Status::Refused;
+    return {status, "mistral5: " + err, pressure};
 }
 
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
@@ -193,18 +208,21 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
     }
     core::ExpertTier* const t = m_.tier();
     if (!t) return 0;
+    if (m_.kv_host_vmm() && !m_.host_kv_room(this, pk_.host_growth(positions))) return 0;
     const core::OnDevice on(m_.device());
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();
         return 0;
     }
-    const uint64_t available = decode_copies_available_vram(free_b, m_.experts()->copy_bytes(), 0);
     const auto& reservoir = m_.kv_pool().reservoir;
     const uint64_t idle = m_.idle_kept_bytes(this, nullptr, true);
     const uint64_t floor = reservoir.floor_bytes();
-    const auto [grow, avail] = kv_device_room(page_growth(pk_, positions), available, idle,
-                                              floor ? reservoir.free_bytes() : 0, floor ? reservoir.owned_bytes() : 0, floor);
+    const auto [grow, released, can_yield] = kv_device_room(page_growth(pk_, positions), idle,
+                                                           floor ? reservoir.free_bytes() : 0,
+                                                           floor ? reservoir.owned_bytes() : 0, floor);
+    if (!can_yield) return 0;
+    const uint64_t avail = decode_copies_available_vram(free_b, m_.experts()->copy_bytes(), released);
     const uint64_t after = avail > grow ? avail - grow : 0;
     if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;
     if (!t->frozen() && grow > 0 && avail < t->free_floor() + grow) return t->free_floor() + grow - avail;
@@ -217,9 +235,8 @@ uint64_t Session::release_idle_kv_locked() {
     pk_.trim(0, m_.kv_pool());
     idle_kept_ = false;
     backed_ = 0;
-    const uint64_t freed = had > pk_.pool_held() ? had - pk_.pool_held() : 0;
-    if (freed > 0 && m_.experts()) m_.experts()->rearm_copies();
-    return freed;
+    if (had > 0 && m_.experts()) m_.experts()->rearm_copies();
+    return had;
 }
 
 void Session::kv_trim(int64_t positions) {
@@ -257,6 +274,13 @@ void Session::kv_trim(int64_t positions) {
     backed_ = positions;
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
     if (pk_.backing() < had && m_.experts()) m_.experts()->rearm_copies();
+}
+
+bool Session::kv_trim_released(int64_t positions) {
+    const auto mapped = [&] { return pk_.backing() + (m_.tp2() ? r1_.pk.backing() : 0); };
+    const uint64_t before = mapped();
+    kv_trim(positions);
+    return mapped() < before;
 }
 
 bool Session::evict_graphs(int64_t keep_keys) {
@@ -329,7 +353,7 @@ void Session::kv_room_take() {
     }
     core::ExpertTier* const t = m_.tier();
     if (!t || !m_.experts()) return;
-    const uint64_t wanted = t->closed_wanted(0);
+    const uint64_t wanted = t->restore_wanted();
     if (!wanted) {
         m_.experts()->rearm_copies();
         return;

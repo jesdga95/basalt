@@ -5,7 +5,6 @@
 
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
-#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/platform/memory.hpp"
@@ -21,6 +20,8 @@ constexpr uint64_t blob = 3342336;   // two MXFP4 matrices of 768 x 4096
 constexpr uint64_t unit = layers * blob;
 uint64_t available = 50 * GiB;
 bool have_vmm = true;
+bool unified = false;
+uint64_t proxy = 0;
 }  // namespace
 
 namespace basalt::platform {
@@ -30,27 +31,22 @@ bool host_available_memory(HostMemory& h, const std::string&, const std::string&
 }
 uint64_t total_physical_memory() { return 64 * GiB; }
 uint64_t ram_reserve() { return 2 * GiB; }
+uint64_t ram_budget(bool*, bool) { std::abort(); }
 }  // namespace basalt::platform
 
 namespace basalt::core {
 uint64_t ram_padded(uint64_t) { std::abort(); }
 void PeerExperts::set_capacity(int64_t) {}
 uint64_t PeerExperts::device_overhead_bytes(int64_t, int64_t) { return 0; }
-uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reserve) {
-    return reserve.copies + (uint64_t) spec.vram_reserve_mib * MiB + (uint64_t) spec.top_k * unit;
-}
-bool vmm::supported() { return have_vmm; }
-uint64_t vmm::granularity() { return have_vmm ? 2 * MiB : 0; }
-uint64_t vmm::host_granularity() { return 2 * MiB; }
 }  // namespace basalt::core
 
-// The single-card and peer dry runs must never enter the tensor-mode path.
+// Only the single-card verify proxy is available; the tensor-mode draft path must not run.
 namespace basalt::kernels {
 bool mx_screen_supported(int) noexcept { std::abort(); }
 size_t mx_screen_bytes(int, int64_t) { std::abort(); }
-size_t mx_vproxy_bytes(int, int64_t) { std::abort(); }
-size_t mx_vhead_scratch_bytes() { std::abort(); }
-bool mx_vhead_supported(int, int, int) { std::abort(); }
+size_t mx_vproxy_bytes(int, int64_t) { return proxy; }
+size_t mx_vhead_scratch_bytes() { return 0; }
+bool mx_vhead_supported(int, int, int) { return proxy != 0; }
 }  // namespace basalt::kernels
 
 namespace basalt::models::mistral5 {
@@ -59,7 +55,15 @@ std::vector<float> tp_layer_slot_weights(int) { std::abort(); }
 uint64_t tp_cache_side_bytes(uint64_t, uint64_t, int, int, int) { std::abort(); }
 uint64_t tp_slot_bytes(const Geometry&, bool, int) { std::abort(); }
 
-bool open_pack(const std::string&, Pack& p, std::string&) {
+bool open_pack(const std::string& path, Pack& p, std::string&) {
+    if (path == "embedding") {
+        p.tensors["token_embd"].bytes = 1536 * MiB;
+        p.geo.vision = true;
+        p.geo.n_embd = 4096;
+        p.geo.v_width = 1024;
+        p.geo.v_ff = 4096;
+        p.geo.v_layers = 2;
+    }
     p.geo.n_moe = layers;
     p.geo.n_expert = experts;
     p.geo.n_used = 10;
@@ -76,12 +80,15 @@ bool open_pack(const std::string&, Pack& p, std::string&) {
     return true;
 }
 
-bool peer_lazy_kv(const model::LoadRequest& req) { return !req.gpus.cards.empty() && have_vmm; }
+void device_limits(const model::LoadRequest& req, StartMemory& mem) {
+    mem.unified = unified;
+    if (have_vmm) mem.gran = 2 * MiB;
+    if (req.kv_host_vmm) mem.host_gran = mem.gran;
+}
 uint64_t slot_bytes(const Geometry&, bool, int rows) { return (rows == kSoloRows ? 351 : 319) * MiB + kSlotGraphs; }
 uint64_t cell_bytes(const Geometry&, KvFmt, bool) { return 5376; }
 uint64_t batch_bytes(const Geometry&, int rows, int, int64_t, bool, bool, bool) { return (rows ? 469 : 213) * MiB; }
 uint64_t PromptPath::reserve_bytes(const Geometry&, int64_t) { return 5 * GiB; }
-uint64_t vhead_bytes(const Geometry&, const std::vector<ExpertLayer>&, const Sizing&, int, uint64_t, uint64_t) { return 0; }
 uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool) {
     return batch_bytes(g, rows, verify_rows, context);
 }
@@ -104,6 +111,7 @@ int main() {
         ask.req.resident_budget = budget;
         ask.req.expert_cache = cache;
         ask.host_available = available;
+        ask.reads = std::make_shared<basalt::model::PackReads>();
         basalt::model::MemoryPlan p;
         basalt::models::mistral5::plan_memory(ask, p);
         // A spill here needs the 4 GiB floor (two full layers are smaller). Count the spare and its pins too.
@@ -121,33 +129,33 @@ int main() {
                      gpu * layers, peer * layers, cache_fits ? "" : "cache floor lost. ", p.reason.c_str(), p.why.c_str());
         ++failures;
     };
-    // One byte short of full RAM coverage switches from 143 copies to 53 homes (two staging blobs per
-    // off-card expert). After staging, 33 more temporary copies bring the starting count to 86.
-    check(GiB, 11, 86);
-    check(30 * GiB, 344, 86);
-    check(unit - 1, 0, 86);
-    check(experts * unit - 1, experts - 53, 86);
-    check(experts * unit, experts, 143);
-    check(64 * GiB, experts, 143);
-    check(0, experts, 143);
+    // Give the tier room for the RAM mapping's page tables before sizing the base and extension arenas.
+    // One byte short of full RAM coverage switches from copies to homes plus temporary copies.
+    check(GiB, 11, 85);
+    check(30 * GiB, 344, 85);
+    check(unit - 1, 0, 85);
+    check(experts * unit - 1, experts - 52, 85);
+    check(experts * unit, experts, 142);
+    check(64 * GiB, experts, 142);
+    check(0, experts, 142);
     check(0, experts, 16, 448);
     check(30 * GiB, 344, 16, 448);
 
     // Keep the file cache beside both reserves, pin tracking and one spare, even with a large cap.
     available = 12 * GiB;
-    check(0, 43, 86);
-    check(GiB, 11, 86);
-    check(4 * GiB, 43, 86);   // 45 slots fit the cap alone
-    check(30 * GiB, 43, 86);
+    check(0, 43, 85);
+    check(GiB, 11, 85);
+    check(4 * GiB, 43, 85);   // 45 slots fit the cap alone
+    check(30 * GiB, 43, 85);
 
-    // A second card holds another 86 experts per layer. The resident cap still applies to the remaining experts.
+    // Both cards must map the RAM tier. The resident cap still applies to the remaining experts.
     ask.req.gpus.mode = basalt::program::GpuMode::Peer;
     ask.req.gpus.cards = {{0, {}, 0, "main", 14 * GiB}, {1, {}, 1, "peer", 8 * GiB}};
     ask.req.peer_reserve_mib = 512;
     ask.cards.push_back({1, 1, 8 * GiB, 8 * GiB});
-    check(0, 43, 86, 0, 86);
-    check(GiB, 11, 86, 0, 86);
-    check(4 * GiB, 43, 86, 0, 86);
+    check(0, 43, 85, 0, 85);
+    check(GiB, 11, 85, 0, 85);
+    check(4 * GiB, 43, 85, 0, 85);
 
     namespace m = basalt::models::mistral5;
     constexpr auto full = basalt::core::kKvFloorFull;
@@ -156,6 +164,7 @@ int main() {
     pool.context = 32769;   // 168 MiB plus one token, separately rounded from the 319 MiB state
     const auto plan = [](basalt::model::MemoryAsk& a, int64_t floor) {
         a.req.kv_floor = floor;
+        a.reads = std::make_shared<basalt::model::PackReads>();
         basalt::model::MemoryPlan p;
         m::plan_memory(a, p);
         return p;
@@ -189,7 +198,25 @@ int main() {
     layout(full, 1074, 432);
     layout(1000000, 1074, 432);
     available = 2 * GiB + 431 * MiB;
-    expect(plan(pool, full).why.find("pinned RAM") != std::string::npos, "host floor respects the RAM reserve");
+    const auto short_host = plan(pool, full);
+    // Two 144 MiB conversations and eight more 16 MiB ranges; another token needs eight extra pages.
+    constexpr int64_t host_limit = 2 * 32769 + 16 * MiB / 528;
+    expect(short_host.why.find("pinned RAM") != std::string::npos &&
+               short_host.why.find("limit is --kv-pool " + std::to_string(host_limit)) != std::string::npos &&
+               plan(pool, host_limit).why.empty() && !plan(pool, host_limit + 1).why.empty(),
+           "the reported host limit starts and is maximal");
+    auto embedded = pool;
+    embedded.req.paths = {"embedding"};
+    embedded.req.sessions = 1;
+    embedded.context = 262144;
+    available = 4 * GiB;
+    expect(plan(embedded, full).why.find("512 MiB available") != std::string::npos,
+           "the mapped token embedding has already taken 1536 MiB of the host budget");
+    available = (2048 + 1536 + 1056) * MiB;
+    expect(plan(embedded, full).why.empty(), "one full host context fits exactly beside the embedding");
+    embedded.req.vision = true;
+    expect(plan(embedded, full).why.find("pinned RAM") != std::string::npos,
+           "the pinned image encoder competes for the same RAM");
     available = 50 * GiB;
     pool.req.kv_host_vmm = false;
 
@@ -203,12 +230,12 @@ int main() {
     pool.context = 262145;
     expect(plan(pool, full).why.find("--max-context") != std::string::npos, "the pool cannot extend one conversation");
 
-    // Exactly one conversation plus the top ten copies: 168 cells + 12 slack + 383 state/graphs +
-    // 469 batch + 256 modules = 1288 MiB, beside the driver's 4 MiB and the 512 MiB VRAM reserve.
+    // One conversation plus the top ten copies: 168 cells + 12 slack + 383 state/graphs + 469 batch + 256 modules.
+    // All 512 experts are pinned in RAM, so the card's page tables take 512 * unit / 512 bytes as well.
     pool.context = 32768;
     const auto base = plan(pool, 0);
     if (base.cards.empty()) return 1;
-    pool.cards[0].free = base.cards[0].weights + (1288 + 4 + 512) * MiB + 10 * unit;
+    pool.cards[0].free = base.cards[0].weights + (1288 + 4 + 512) * MiB + 10 * unit + unit;
     const auto exact = plan(pool, pool.context);
     expect(exact.why.empty() && exact.cards.size() == 1 && exact.cards[0].experts == 10 * layers &&
                exact.cards[0].kv == 488 * MiB, "one conversation must not cost twice");
@@ -224,13 +251,65 @@ int main() {
     --pool.cards[0].free;
     expect(plan(pool, pool.context).why.find("--kv-pool 32768") != std::string::npos, "one byte below least placement");
 
+    auto fixed = pool;
+    fixed.req.expert_cache = 16 * layers;
+    fixed.cards[0].free += 6 * unit + 1;
+    const auto fixed_limit = plan(fixed, full);
+    const auto at_limit = plan(fixed, 32768);
+    expect(fixed_limit.why.find("limit is --kv-pool 32768") != std::string::npos &&
+               at_limit.why.empty() && at_limit.cards.front().experts == 16 * layers &&
+               !plan(fixed, 32769).why.empty(), "an affordable floor must preserve the exact expert cache");
+    fixed.req.diag_tier_vram = 15;
+    expect(!plan(fixed, 0).why.empty() && plan(fixed, full).why.find("even without a floor") != std::string::npos,
+           "a lower diagnostic cap cannot silently reduce the requested count");
+
+    auto homes = pool;
+    homes.req.sessions = 1;
+    homes.req.mmap_experts = true;
+    homes.cards[0].free = base.cards.front().weights + (2400 + 4) * MiB;
+    const auto nine = plan(homes, 1);
+    expect(nine.why.empty() && nine.cards.front().experts == 9 * layers,
+           "nine permanent homes do not need ten copy slots");
+    auto mapped = homes;
+    mapped.req.paths = {"embedding"};
+    mapped.req.expert_cache = 9 * layers;
+    // The 1.5 GiB embedding maps 3 MiB of page tables, in two 2 MiB pages, before the tier opens.
+    mapped.cards[0].free = base.cards.front().weights + (1024 + 512 + 4 + 4) * MiB + 9 * unit;
+    expect(plan(mapped, full).why.empty(), "the last nine homes fit beside the mapped embedding");
+    --mapped.cards[0].free;
+    expect(!plan(mapped, full).why.empty(), "mapping the embedding takes VRAM as well as RAM");
+    unified = true;
+    proxy = 240 * MiB;
+    homes.cards[0].free = base.cards.front().weights + (1024 + 2048 + 4) * MiB + 10 * unit;
+    const auto shared = plan(homes, full);
+    expect(shared.why.empty() && shared.cards.front().reserve == 2 * GiB &&
+               shared.cards.front().weights == base.cards.front().weights && shared.cards.front().experts == 10 * layers,
+           "the verify head must not consume the unified-memory reserve");
+    homes.cards[0].free += proxy;
+    expect(plan(homes, full).cards.front().weights == base.cards.front().weights + proxy,
+           "the verify head fits with another 240 MiB");
+    unified = false;
+    proxy = 0;
+
+    auto many = pool;
+    many.cards[0].free = 14 * GiB;
+    many.req.sessions = 8;
+    const auto all = plan(many, full);
+    expect(all.why.empty() && all.cards.front().experts > 0 && all.cards.front().experts_full == all.cards.front().experts,
+           "eight covered graphs do not displace an extra expert at full context");
+    const auto half = plan(many, 4 * many.context);
+    constexpr int64_t give = (4 * (488 + 64) * MiB + unit - 1) / unit;
+    expect(half.why.empty() && half.cards.front().experts_full == half.cards.front().experts - give * layers,
+           "four unheld slots still need both pages and graphs");
+
     m::Pack pack;
     std::string err;
     m::open_pack("metadata", pack, err);
     const auto sized = [&](int64_t floor, bool frozen, int drafts = 0) {
         pool.req.kv_floor = floor;
         pool.req.diag_tier_frozen = frozen;
-        return m::size_start(pack.geo, m::KvFmt::Fp8, drafts > 0, drafts, pool.context, pool.req, pack.experts, 14 * GiB, 512);
+        return m::size_start(pack.geo, m::KvFmt::Fp8, drafts > 0, drafts, pool.context, pool.req, pack.experts,
+                             14 * GiB, 512, m::start_memory(pool.req));
     };
     expect(sized(0, false).need == 1288 * MiB && sized(0, true).need == 2054 * MiB, "frozen tier reserves all slot states");
     expect(sized(full, false).need == 1416 * MiB && sized(full, true).need == 1416 * MiB,
@@ -241,5 +320,10 @@ int main() {
     expect(sized(0, false, m::kMaxDrafts).verify_rows == m::kSoloRows, "solo verify window");
     expect(sized(0, false).lendable == 168 * MiB && !sized(0, true).lendable && !sized(full, false).lendable,
            "only automatic copies can borrow the unheld context tail");
+    pool.req.gpus = ask.req.gpus;
+    expect(sized(0, false).lendable == 168 * MiB && !sized(full, false).lendable,
+           "automatic peer copies may borrow the tail only without a floor");
+    have_vmm = false;
+    expect(!sized(0, false).lendable, "eager peer caches have no tail to lend");
     return failures ? 1 : 0;
 }

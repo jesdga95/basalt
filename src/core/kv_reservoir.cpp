@@ -4,9 +4,9 @@
 
 namespace basalt::core {
 
-PageSource vmm_page_source() {
+PageSource vmm_page_source(bool host) {
     PageSource s;
-    s.create = [](uint64_t bytes, bool* oom) { return vmm::create(bytes, oom); };
+    s.create = host ? vmm::create_host : vmm::create;
     s.release = [](unsigned long long h) { vmm::release(h); };
     return s;
 }

@@ -120,6 +120,7 @@ struct MemoryPlan {
     /// "ram": it starts with experts off the cards at start or at full context. "no": the start refuses.
     std::string verdict;
     std::string why;               ///< for "no": what is short, in the start's own words
+    int64_t packed_floor = 0;      ///< fixed tokens packed across req.sessions; rounding can make smaller contexts cost more
     /// Whether every expert stays on the cards with the whole context in use.
     bool fits_full() const;
 };
@@ -162,6 +163,9 @@ struct TierAsk {
     uint64_t host_physical = 0;   ///< the RAM alone where host_available is bounded by the commit charge, else 0
     uint64_t cgroup_available = ~uint64_t{0}, cgroup_limit = ~uint64_t{0};
     uint64_t resident_budget = 0;   ///< byte cap for resident experts across all layers (0: automatic)
+    std::optional<uint64_t> kv_growth;  ///< whole-context growth net of all reserves; absent: subtract caches from kv_full - kv
+    bool keep_homes = false;       ///< keep main-card homes even when RAM could hold all experts twice
+    int64_t exact = 0;           ///< required slots per layer at start, independent of any diagnostic cap
 };
 
 /// What ExpertTier::open and plan_ext size from a TierAsk: homes per layer on each place (the main card's `main` 0 when its
@@ -172,6 +176,7 @@ struct TierFit {
     int main = 0, peer = 0, ram = 0, file = 0;
     int64_t base = 0, start = 0;
     uint64_t one_each = 0, one_each_ram = 0;
+    bool satisfies(const TierAsk& t) const { return (main || base >= t.top_k) && start >= t.exact; }
 };
 TierFit plan_tier(const TierAsk& a);
 

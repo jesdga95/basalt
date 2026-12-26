@@ -33,13 +33,36 @@ int main() {
     CHECK(kv_fresh_bytes(32, 12) == 20);
     CHECK(kv_fresh_bytes(32, 48) == 0);
 
+    // Already pinned pages are reusable even at zero headroom. Only the uncovered portion needs a budget check.
+    const auto budget = [](bool* known, bool pinned) -> uint64_t {
+        CHECK(pinned);
+        *known = true;
+        return 12;
+    };
+    CHECK(kv_host_satisfied(0, 0, nullptr));
+    CHECK(kv_host_satisfied(32, 32, nullptr));
+    CHECK(!kv_host_satisfied(32, 19, budget));
+    CHECK(kv_host_satisfied(32, 20, budget));
+    CHECK(kv_host_satisfied(32, 0, [](bool* known, bool) -> uint64_t { *known = false; return 0; }));
+
     // Of 40 idle page bytes, only 10 above the floor can fund experts. The other 30 can back KV.
-    const auto mixed = kv_device_room(50, 100, 40, 0, 170, 160);
-    CHECK(mixed.grow == 20 && mixed.avail == 110);
-    const auto held = kv_device_room(10, 100, 40, 20, 160, 160);
-    CHECK(held.grow == 0 && held.avail == 100);
-    const auto elastic = kv_device_room(50, 100, 40, 0, 0, 0);
-    CHECK(elastic.grow == 50 && elastic.avail == 140);
+    const auto mixed = kv_device_room(50, 40, 0, 170, 160);
+    CHECK(mixed.grow == 20 && mixed.released == 10 && mixed.can_yield);
+    const auto held = kv_device_room(10, 40, 20, 160, 160);
+    CHECK(held.grow == 0 && held.released == 0 && !held.can_yield);
+    const auto elastic = kv_device_room(50, 40, 0, 0, 0);
+    CHECK(elastic.grow == 50 && elastic.released == 40 && elastic.can_yield);
+    CHECK(kv_device_room(1, 0, 0, 160, 160).can_yield);
+
+    // A prompt needs raw VRAM. Do not park a conversation for bytes already recoverable from idle slots.
+    CHECK(!kv_device_room(0, 0, 0, 140, 160).can_yield);
+    CHECK(!kv_device_room(0, 0, 0, 160, 160).can_yield);
+    CHECK(kv_device_room(0, 0, 0, 170, 160).can_yield);
+    CHECK(kv_device_room(0, 0, 0, 0, 0).can_yield);
+    const auto prompt = kv_device_room(0, 40, 0, 170, 160);
+    CHECK(prompt.released == 10 && !prompt.can_yield);
+    CHECK(!kv_device_room(0, 10, 0, 170, 160).can_yield);
+    CHECK(kv_device_room(0, 9, 0, 170, 160).can_yield);
 
     // A small KV extension must not evict and refill a whole decode allocation
     // when the next prompt can recover all the room it needs from the copies.

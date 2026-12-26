@@ -320,6 +320,8 @@ public:
     /// The bytes beyond `free_bytes` (the card's free memory) that the slots a shrink, a lend or a cache's grow closed
     /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
     uint64_t closed_wanted(uint64_t free_bytes) const;
+    /// Total free VRAM needed for reclaim() then grow(), including their reserves. Zero if nothing is closed.
+    uint64_t restore_wanted() const;
     uint64_t free_floor() const { return free_floor_; }
     bool above_start_floor() const { return free_floor_ > start_floor_; }
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
@@ -677,6 +679,14 @@ private:
     uint64_t tiered_base_bytes(int64_t per_layer, bool allow_weighted = true) const;
     /// True iff any layer in this tier has per-expert v8 sizes.
     bool any_per_expert() const;
+    static constexpr uint64_t kVmmHeadroom = 4ull << 20;
+    // A copies-only base can borrow the reserve down to module room. After the first v8 token
+    // modules and graphs are resident, leaving only scratch headroom to protect.
+    uint64_t base_room(bool tiered) const {
+        const uint64_t mod = tiered && token_ > 0 ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
+        return homes_.main > 0 || !mod ? reserve_ : std::min(reserve_, mod);
+    }
+    uint64_t extension_room() const { return reserve_ + (token_ > 0 ? 0 : modules_); }
     /// Maximum average base slots per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
     int64_t fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap,
                              bool allow_weighted = true) const;

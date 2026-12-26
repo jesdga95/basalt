@@ -53,13 +53,13 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basa
     for (const int y : order) {
         if (!swap_out(y)) continue;
         r = pool_back(b, positions, b != 0);
-        if (r.status != basalt::model::Status::Refused) break;
+        if (pool_pressure(r) != model::KvPressure::Device) break;
     }
     return r;
 }
 
-// A preempted slot back on the card when the pool backs its cells and its next window; false while it cannot.
-bool SessionRuntime::swap_in(int b) {
+// A preempted slot back on the card when the pool backs its cells and next window; report why it still waits.
+model::KvPressure SessionRuntime::swap_in(int b) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
@@ -84,7 +84,7 @@ bool SessionRuntime::swap_in(int b) {
             basalt::log::warn("basalt serve", "KV pool: slot %d cannot resume at %lld positions (%s)%s", b, (long long) sl.p,
                               backed.message.c_str(), owners.c_str());
         }
-        return false;
+        return pool_pressure(backed);
     }
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
     basalt::core::RunningState rs;
@@ -96,13 +96,13 @@ bool SessionRuntime::swap_in(int b) {
     if (r.ok()) s.set_adapter(sl.active_adapter());
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "KV pool: slot %d could not resume (%s)", b, r.message.c_str());
-        return false;
+        return pool_pressure(r) == model::KvPressure::Host ? model::KvPressure::Host : model::KvPressure::Device;
     }
     sl.swap.clear();
     sl.swap_state.clear();
     sl.swapped = false;
     basalt::log::info("basalt serve", "KV pool: slot %d resumes at %lld positions (%s)", b, (long long) sl.p, s.kv_pool_line().c_str());
-    return true;
+    return model::KvPressure::None;
 }
 
 void SessionRuntime::sched_note() {
@@ -153,6 +153,8 @@ bool SessionRuntime::next_batch_window() {
     for (int b = 0; b < (int) bs.size(); ++b)
         if (bs[(size_t) b].active) order.push_back(b);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return bs[(size_t) a].t0 < bs[(size_t) b].t0; });
+    auto was = std::move(pool_wait_);
+    pool_wait_.assign(bs.size(), model::KvPressure::None);
     for (const int b : order) {   // preempted slots resume oldest first; a younger one waits behind an older one
         BSlot& sl = bs[(size_t) b];
         if (!sl.swapped) continue;
@@ -160,10 +162,8 @@ bool SessionRuntime::next_batch_window() {
             end_slot(b, "cancel");
             continue;
         }
-        if (!swap_in(b)) continue;   // a younger (smaller) one may still fit: do not wait behind it
+        pool_wait_[(size_t) b] = swap_in(b);   // a younger (smaller) one may still fit
     }
-    std::vector<uint8_t> was = std::move(pool_ready_);
-    pool_ready_.assign(bs.size(), 1);
     int ready = 0, newest = -1, newest_swapped = -1;
     for (const int b : order) {
         if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
@@ -173,14 +173,14 @@ bool SessionRuntime::next_batch_window() {
         const BSlot& sl = bs[(size_t) b];
         if (!sl.active) continue;
         if (sl.swapped) {
-            pool_ready_[(size_t) b] = 0;
+            if (slot_ready(b)) pool_wait_[(size_t) b] = model::KvPressure::Device;   // preempted earlier this round
             newest_swapped = b;
             continue;
         }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
         basalt::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
-        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
+        for (auto it = order.rbegin(); pool_pressure(r) == model::KvPressure::Device && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
             if (!y.active || y.swapped) continue;
             // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
@@ -189,12 +189,12 @@ bool SessionRuntime::next_batch_window() {
             if (!drain_split_pipeline()) return false;
             if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
                 r = pool_back(b, want, true);
-                if (r.status != basalt::model::Status::Refused) continue;
+                if (pool_pressure(r) != model::KvPressure::Device) break;
             }
             if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
             r = pool_back(b, want, true);
         }
-        const bool waited = (size_t) b < was.size() && !was[(size_t) b];
+        const bool waited = (size_t) b < was.size() && was[(size_t) b] != model::KvPressure::None;
         if (r.ok()) {
             if (waited) basalt::log::info("basalt serve", "KV pool: slot %d goes on at %lld positions", b, (long long) sl.p);
             ++ready;
@@ -208,7 +208,7 @@ bool SessionRuntime::next_batch_window() {
             end_slot(b, "cancel");
             continue;
         }
-        pool_ready_[(size_t) b] = 0;
+        pool_wait_[(size_t) b] = pool_pressure(r);
         newest = b;
         if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
                                        r.message.c_str());
@@ -223,7 +223,7 @@ bool SessionRuntime::next_batch_window() {
         if (room_beat_.time_since_epoch().count() == 0 || now - room_beat_ >= std::chrono::seconds(10)) {
             room_beat_ = now;
             for (const int b : order)
-                if (bs[(size_t) b].active && !pool_ready_[(size_t) b]) {
+                if (bs[(size_t) b].active && !slot_ready(b)) {
                     basalt::log::info("basalt serve", "KV pool: slot %d still waits at %lld positions for room (write in progress)",
                                       b, (long long) bs[(size_t) b].p);
                     std::printf("WAIT %d %lld\n", b, (long long) bs[(size_t) b].p);
@@ -250,7 +250,7 @@ bool SessionRuntime::next_batch_window() {
         basalt::log::warn("basalt serve", "KV pool: every active slot waits for room; slot %d's request ends at %lld positions",
                           newest, (long long) bs[(size_t) newest].p);
         end_slot(newest, "room");
-        pool_ready_[(size_t) newest] = 1;
+        pool_wait_[(size_t) newest] = model::KvPressure::None;
         // The last active slot left: the next batch must start its own grace, not inherit the expired one. While other
         // slots remain blocked in this batch the timer stays expired so they end newest-first without another wait.
         if (!batch_running()) swapped_room_since_ = Clock::time_point{};

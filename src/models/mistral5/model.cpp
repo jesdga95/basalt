@@ -15,6 +15,7 @@
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
@@ -48,32 +49,23 @@ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t
 
 }  // namespace
 
-// The lendable tail is only usable when the KV array can back lazily (VMM); an eagerly backed
-// array would have to fit the whole context beside the copies at startup. Any failure (no cards,
-// no device, unsupported VMM, device restore) means no grant: the full reserve is the safe sizing.
-bool peer_lazy_kv(const model::LoadRequest& req) {
-    if (req.gpus.cards.empty()) return false;
+// The dry run can be called from a different card. A failed probe or restore must never grant a peer KV loan.
+void device_limits(const model::LoadRequest& req, StartMemory& mem) {
     int cur = 0;
-    if (cudaGetDevice(&cur) != cudaSuccess) return false;
-    const int dev = req.gpus.cards[0].device;
-    if (dev == cur) return core::vmm::supported();
-    if (cudaSetDevice(dev) != cudaSuccess) return false;
-    const bool ok = core::vmm::supported();
-    return cudaSetDevice(cur) == cudaSuccess && ok;
-}
-
-uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing,
-                     int expert_cache, uint64_t free, uint64_t reserve) {
-    if (experts.empty() || !basalt::kernels::mx_vhead_supported(g.n_embd, g.n_vocab, 1)) return 0;
-    const uint64_t slot = sizing.slot, layers = experts.size();
-    const uint64_t bytes = basalt::kernels::mx_vproxy_bytes(g.n_embd, g.n_vocab) + basalt::kernels::mx_vhead_scratch_bytes();
-    uint64_t room = sizing.need + (uint64_t) g.n_used * layers * slot;   // the fewest slots the tier opens with
-    if (expert_cache > 0) {   // a given count, with what the tier keeps free beside homes (the larger of its reserves)
-        const uint64_t n = std::min<uint64_t>((uint64_t) expert_cache / layers, (uint64_t) g.n_expert);
-        const core::ExpertTier::Reserve res = tier_reserve(sizing);
-        room = std::max(room, res.homes + ((uint64_t) g.n_expert - n) * res.per_off + n * layers * slot);
+    if (req.gpus.cards.empty() || cudaGetDevice(&cur) != cudaSuccess) return;
+    const int dev = req.gpus.cards.front().device;
+    if (dev != cur && cudaSetDevice(dev) != cudaSuccess) return;
+    mem.unified = core::current_device_unified_memory();
+    if (core::vmm::supported()) {
+        mem.gran = core::vmm::granularity();
+        if (req.kv_host_vmm) mem.host_gran = core::vmm::host_granularity();
     }
-    return free >= room + reserve + bytes ? bytes : 0;
+    if constexpr (platform::kBoundHostRegistration) {
+        uint64_t limit = 0;
+        std::string why;
+        if (mem.host_gran && core::host_vmm_pin_budget(limit, why)) mem.pin_limit = limit;
+    }
+    if (cur != dev && cudaSetDevice(cur) != cudaSuccess) mem.gran = mem.host_gran = 0;
 }
 
 Mistral5Model::Mistral5Model() = default;
@@ -511,9 +503,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
-    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b, reserve.mib);
+    StartMemory mem = start_memory(req);
+    mem.pinned = (embd_host_ ? (uint64_t) V * E * 2 : 0) + vis_.weights_bytes();
+    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b, reserve.mib, mem);
     if (!sz.why.empty()) return fail(core::refuse_settings(sz.why));
-    host_gran_ = sz.host_gran;
+    kv_host_vmm_ = mem.host_gran != 0;
     if (req.kv_host_vmm && !kv_host_vmm())
         basalt::log::warn("basalt mistral5", "--kv-resident host requested, but host NUMA VMM is unavailable; using VRAM KV cells");
     slots_ = sz.slots;
@@ -526,11 +520,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       "shared scratch %.0f MiB, kv-pool %s", slots_, slots_ > 1 ? "s" : "", (double) sz.pool / kMiB,
                       (double) sz.cells / kMiB, kv_host_vmm() ? " host-VMM" : "", (double) slot_bytes(g, mtp_, verify_rows_) / kMiB,
                       (double) batch_bytes(g, batch_rows_, verify_rows_, want) / kMiB, core::kv_floor_text(req.kv_floor).c_str());
-    if (need + (uint64_t) reserve.mib * kMiB > free_b)
+    if (need + sz.tier.vram_floor > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
     if (req.kv_floor && !core::hold_kv_floor(kv_pool_[0], req.kv_floor, sz.floor, sz.page_budget(), err)) return fail(err);
+    if (sz.host_held) {
+        if (!kv_pool_[0].hold_host_floor(sz.host_held, err)) return fail("--kv-pool: " + err);
+        basalt::log::info("basalt kv", "%.2f MiB of pinned host KV held from start", (double) sz.host_held / kMiB);
+    }
     ctx_ = want;
     // the verify head's 2-bit copy (mx_vhead), before the tier takes the card
     if (sz.vhead) {
@@ -624,11 +622,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.profile_layer_lo = 0;
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
-    if (sizing.kv_host_bytes > 0) {
-        const uint64_t kv_host = sizing.kv_host_bytes;
-        s.host.bytes = [kv_host] { return kv_host; };
-        reads.planned_ram_bytes += kv_host;
-    }
+    // The OS reading already excludes the held host pages. Only a still-unbacked part of the first context
+    // competes with this tier's future RAM allocations; the total-capacity test counts all host buffers.
+    s.host.bytes = [buffers = sizing.tier.host_buffers] { return buffers; };
+    reads.planned_ram_bytes += sizing.kv_host_bytes - sizing.host_held;
     s.sparse_down = true;
     // The final layer is the drafter. Its weights keep the pack layout.
     if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&

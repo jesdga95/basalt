@@ -738,10 +738,30 @@ bool ExpertTier::any_per_expert() const {
     return false;
 }
 
+uint64_t ExpertTier::restore_wanted() const {
+    const bool tiered = any_per_expert();
+    const int64_t want = std::max(lent_per_layer_, planned_per_layer_);
+    uint64_t base = 0, keep = 0;
+    if (partial_lend() && cache_.mapped_bytes() < cache_.full_bytes()) {
+        base = (uint64_t) (cache_.full_bytes() - cache_.mapped_bytes());
+    } else if (per_layer_ < want) {
+        // A whole uniform base fits down to the floor; fit_tiered_slots also protects room and VMM headroom.
+        const bool mixed = tiered && homes_.main == 0;
+        const uint64_t full = mixed ? tiered_base_bytes(want) : (uint64_t) want * one_each_;
+        base = full - std::min(full, (uint64_t) cache_.mapped_bytes());
+        if (mixed) keep = base_room(tiered) + kVmmHeadroom;
+    }
+    if (ext_per_layer_ < ext_n_) {
+        const uint64_t full = tiered ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_;
+        const uint64_t need = full + extension_room(), open = (uint64_t) ext_.mapped_bytes();
+        keep = std::max(keep, need > open ? need - open : 0);
+    }
+    return base || keep ? base + keep + free_floor_ : 0;
+}
+
 int64_t ExpertTier::fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap,
                                      bool allow_weighted) const {
     if (cap <= 0 || free_b <= room_reserve + floor_b) return 0;
-    const uint64_t kVmmHeadroom = 4ull << 20;
     const uint64_t room = free_b - (room_reserve + floor_b);
     const uint64_t avail_b = room > kVmmHeadroom ? room - kVmmHeadroom : 0;
     if (cap >= n_expert_ && tiered_base_bytes(n_expert_, allow_weighted) <= avail_b) return n_expert_;
