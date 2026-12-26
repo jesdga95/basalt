@@ -50,30 +50,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 
 ## Tensor mode
 
-`--gpu-mode tensor` ([GPUs](../configuration/gpus.md#tensor-mode)) splits each product between two cards and sums the halves:
-
-- **Where the sums round:** each card's half of a product stays FP32; the two are added card 0's first and rounded to BF16
-  once, where one card rounds the whole product once. A prompt half layer's sum is split by columns: each card sums its
-  half of every row and sends the other the BF16 result, so both cards hold the same bits.
-- **Activation scales:** a product whose input rows are split between the cards (GDN's output norm, the QSA o-projection,
-  the shared expert's down product, the routed experts' down input) takes each row's int8 or FP4 scale from the whole
-  row's amax, exchanged between the cards, so its codes are one card's codes.
-- **What differs:** the halves split each product's dot products in another order than one card's kernels, so a few
-  elements of the first sum land one BF16 ulp apart, and later layers carry that difference as any reordering would.
-  Every replicated step is bitwise the same on both cards.
-
-Forced KL over the decode fixtures and the 3,800-token prompt fixture `k38`, against an RTX 5090 alone (every expert in
-VRAM), `--kv int8`, RTX 5090 + RTX 5060 Ti over host memory, each card listed first in turn:
-
-| Fixture | Tensor, 5090 first | Tensor, 5060 Ti first | 5060 Ti alone | 5090, one BF16 ulp nudged in layer 0 |
-| --- | ---: | ---: | ---: | ---: |
-| `k38` (prompt path) | 0.026 | 0.023 | 0.041 | 0.233 |
-| `conv` (decode) | 0.030 | 0.024 | 0.044 | |
-| `prose` (decode) | 0.017 | 0.018 | 0.026 | |
-| `struct` (decode) | 0.031 | 0.028 | 0.027 | |
-
-The 5060 Ti alone holds about two thirds of the experts; its decode computes the rest on the CPU with 8-bit activations,
-so a 16 GB card alone is a reference on another path than tensor mode's, which holds every expert on the GPUs.
+How `--gpu-mode tensor` rounds the sums of the two cards, and what it costs: [tensor mode](qwen4-35b-a3b-tensor.md).
 
 ## Quality against BF16
 
@@ -168,6 +145,34 @@ raised KLD over the whole suite from 0.0718 to 0.1074 and lowered top-1 from 93.
 multilingual, so decode keeps A16. Prompt reads of 1,024 tokens or more run the experts as FP4 products, which costs nothing
 measurable on the short kinds; on the long conversations' prompt reads it is KLD 0.0611 against 0.0537 with 16-bit
 activations, at about twice the prompt-read speed.
+
+### Prompt rows on a peer
+
+With `--gpu-mode peer`, each layer of a routed-only prompt chunk (up to 6,143 tokens) divides the peer's experts between the two
+cards. With NVFP4 experts, the expert's card sets its activation precision in chunks of 1,024 tokens or more: the peer computes
+with 8-bit activations (q8_1), the main card with FP4 activations (W4A4). Below 1,024 tokens both cards use 8-bit activations. An
+expert that moves to the other card can then change only the rounding. Decode does not change.
+
+The published NVFP4 pack over the whole quality suite (417 conversations, 205,459 assistant rows), `--kv fp16`, `--prefill 2048`,
+RTX 5090 with an RTX 4090 peer, half of the experts on each card. The baseline (`62a3710b7`) gives the peer all of its experts in
+chunks of up to 767 tokens and none in larger chunks. The balanced build uses hardware-derived analytical rates:
+
+| Prompt rows on the peer | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| fixed limit, 767 tokens | 0.07188 ± 0.00364 | 93.625 ± 0.243% | 1.04716 ± 0.00259 |
+| balanced per layer | 0.07159 ± 0.00364 | 93.642 ± 0.249% | 1.04761 ± 0.00263 |
+
+Paired on the same rows (2,000 conversation-bootstrap resamples, 1 SE), the balanced build changes KLD by -0.00029 ± 0.00025 and
+top-1 by +0.017 ± 0.034 points: no measurable difference. Only the 7 long conversations (4,011 rows) have prompts of 1,024 tokens
+or more, where the precision can change. On those, KLD changes by -0.00336 ± 0.00195 and top-1 by +0.025 ± 0.410 points (4 lower
+and 3 higher, within the 95% interval), so the suite cannot show a small effect there.
+
+Rates are derived from hardware properties and startup host-link measurements (driver-only link facts under `--reproducible`),
+with no startup kernel micro-probing, so the per-layer split is deterministic across starts.
+
+```sh
+basalt-bench --model Qwen4-35B-A3B-NVFP4.basalt --quality ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 -o json -- --gpu 0,1 --gpu-mode peer --expert-cache 5120 --prefill 2048 --adapt-swaps 0 --peer-adapt-swaps 0
+```
 
 ### KV cache
 

@@ -109,6 +109,7 @@ Flow SessionRequest::prepare_image() {
     for (int64_t i = 0; bad.empty() && i < n;) {
         if (!is_pad(ids[(size_t) i])) { ++i; continue; }
         Block b;
+        bool retained = false;
         int32_t hdr[5] = {};
         if (manifest) {
             std::string handle;
@@ -129,7 +130,18 @@ Flow SessionRequest::prepare_image() {
                 head = {};
                 part = 0;
                 ++item;
-                if (got == 1 && hdr[0] == kMediaMagic) {
+                if (got == 1 && hdr[0] == kMediaHandle) {
+                    uint32_t length = 0;
+                    if (std::fread(&length, sizeof length, 1, ef) != 1 || length == 0 || length > 256) {
+                        bad = "bad media handle"; break;
+                    }
+                    std::string handle(length, '\0');
+                    if (std::fread(handle.data(), 1, length, ef) != length) { bad = "short media handle"; break; }
+                    if (!rt_.media_cache.get(handle, b)) { bad = "media rows needed " + std::to_string(item); break; }
+                    if (b.n_rows < 1) { bad = "bad media handle"; break; }
+                    retained = true;
+                    hdr[1] = b.n_rows;
+                } else if (got == 1 && hdr[0] == kMediaMagic) {
                     if (std::fread((char*) &head + sizeof head.magic, sizeof head - sizeof head.magic, 1, ef) != 1 ||
                         head.parts < 1 || head.rows < 0) {
                         bad = "bad embeddings file"; break;
@@ -138,9 +150,9 @@ Flow SessionRequest::prepare_image() {
                 }
             }
             b.item = item;
-            if (head.rows > 0) {
+            if (!retained && head.rows > 0) {
                 hdr[1] = head.rows;
-            } else {
+            } else if (!retained) {
                 const int had = hdr[0] != 0 ? 1 : 0;   // a bare record's magic is read already
                 if (std::fread(hdr + had, sizeof(int32_t), (size_t) (5 - had), ef) != (size_t) (5 - had) ||
                     hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
@@ -153,7 +165,7 @@ Flow SessionRequest::prepare_image() {
         b.at = i;
         if (head.parts > 0) b.hash = fnv1a(&part, sizeof part, head.id);
         if (!manifest) b.n_rows = hdr[1];
-        if (!manifest && head.rows == 0) {
+        if (!manifest && !retained && head.rows == 0) {
             if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
                 bad = "bad embeddings file"; break;
             }
@@ -201,8 +213,12 @@ Flow SessionRequest::read_to(int64_t to) {
         to = n - 1;
     }
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
-    // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1.
-    const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();
+    // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1. A read also parks
+    // at a chunk's end on a model that cannot yield inside one (yield_admission); it resumes on the terms of a fresh read.
+    const bool yieldable = rt_.session().prefill_yieldable();
+    const bool first_turn_resumed = prompt_first_windows_before_resume(
+        at == read_from, resumed_partial, yieldable, rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
+        rt_.session().prefill_between_min_rows(), rt_.session().prefill_beside_rows());
     const bool first_turn_fresh =
         at == read_from && !resumed_partial &&
         prompt_first_windows_before_read(rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
@@ -210,7 +226,8 @@ Flow SessionRequest::read_to(int64_t to) {
     if (first_turn_resumed || first_turn_fresh) {
         mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
-                                  [&] { return first_turn_fresh ? rt_.read_window_ready() : rt_.prompt_window_ready(); },
+                                  [&] { return prompt_first_turn_takes_lines(first_turn_resumed, yieldable) ? rt_.prompt_window_ready()
+                                                                                                   : rt_.read_window_ready(); },
                                   [&] { return rt_.next_batch_window(); })) return Flow::error;
         if (!rt_.drain_split_pipeline()) return Flow::error;
         mark_first_phase(FirstTokenTiming::Slots);
@@ -577,19 +594,20 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
     auto& credit = basalt::model::beside_credit();
-    credit.store(basalt::model::step_tokens(rt_.last_round_rows));
+    const auto share = [&, step = ses.beside_step_tokens()] { return basalt::model::step_tokens(rt_.last_round_rows, step); };
+    credit.store(share());
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.read_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
             if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
-                credit.load(std::memory_order_acquire) > basalt::model::step_tokens(rt_.last_round_rows) / 4) {
+                credit.load(std::memory_order_acquire) > share() / 4) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
             if (!rt_.next_batch_window()) failed = true;
-            credit.fetch_add(basalt::model::step_tokens(rt_.last_round_rows));
+            credit.fetch_add(share());
             basalt::core::progress_beat();
         } else {
             credit.store(INT64_MAX / 2);   // nothing decodes: the chunk runs on unpaced
@@ -606,6 +624,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
 // prompt read so far (cells and running state at `at`, a chunk boundary of the canonical grid), marked partial, and the
 // same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
 bool SessionRequest::yield_admission() {
+    runtime_.answer_left();
     const int b = runtime_.admit_slot;
     if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
     {

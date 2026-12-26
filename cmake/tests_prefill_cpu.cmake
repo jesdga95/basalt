@@ -215,6 +215,11 @@ if(BUILD_TESTING)
   target_link_libraries(exl3_band_pair_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME exl3_band_pair_parity COMMAND exl3_band_pair_parity)
   set_tests_properties(exl3_band_pair_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(exl3_mul1_bp_parity tests/kernels/exl3_mul1_bp_parity.cpp)
+  target_include_directories(exl3_mul1_bp_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(exl3_mul1_bp_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME exl3_mul1_bp_parity COMMAND exl3_mul1_bp_parity)
+  set_tests_properties(exl3_mul1_bp_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   if(BASALT_MODEL_QWEN4EXP)
   # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
   add_executable(dec_moe_parity
@@ -404,8 +409,8 @@ if(BUILD_TESTING)
   target_link_libraries(pool_native_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME pool_native_test COMMAND pool_native_test)
   set_tests_properties(pool_stress pool_shared_test pool_native_test PROPERTIES SKIP_RETURN_CODE 77)
-  # Inkling 2's GSQ-RCO expert types (IQ gate/up over Q2_0 / IQ4_NL down, softcapped SwiGLU) on the pool against a double
-  # reference of the dequantized blob, and batch independence
+  # Inkling 2's GSQ-RCO and mixed i-quant/NVFP4 expert types (IQ gate/up over Q2_0 / IQ4_NL / NVFP4 down, softcapped
+  # SwiGLU) on the pool against a double reference of the dequantized blob, and batch independence
   add_executable(inkling2_native_expert_cpu_parity tests/models/inkling2/native_expert_cpu_parity.cpp)
   target_link_libraries(inkling2_native_expert_cpu_parity PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME inkling2_native_expert_cpu_parity COMMAND inkling2_native_expert_cpu_parity)
@@ -421,6 +426,10 @@ if(BUILD_TESTING)
   target_link_libraries(iq1_avx2_test PRIVATE kernels_cpu)
   basalt_cpu_test(NAME iq1_avx2_test COMMAND iq1_avx2_test)
   set_tests_properties(iq1_avx2_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+  add_executable(native_down_single_token_test tests/kernels/cpu/native_down_single_token_test.cpp)
+  target_link_libraries(native_down_single_token_test PRIVATE kernels_cpu)
+  basalt_cpu_test(NAME native_down_single_token_test COMMAND native_down_single_token_test --parity-only)
+  set_tests_properties(native_down_single_token_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
   # the AVX-512 i-quant rows: frozen output hashes, token-count independence and a double reference
   add_executable(iq_avx512_test tests/kernels/cpu/iq_avx512_test.cpp)
   target_link_libraries(iq_avx512_test PRIVATE kernels_cpu platform)

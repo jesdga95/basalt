@@ -18,6 +18,7 @@
 #include "models/glm5next/prefill_plan.hpp"
 #include "models/glm5next/prompt_moe.hpp"
 #include "models/glm5next/session.hpp"
+#include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/loader.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -107,6 +108,8 @@ int main() {
     req.paths = {path};
     req.spec = 2;
     req.draft = true;   // the drafted window is what this section is about (--spec is what asks for one)
+    // The session-copy checks compare draft confidence bits. Keep expert placement fixed across the two calls.
+    req.diag_tier_frozen = true;
     const auto pr = model.plan(req, reads, sessions);
     if (!pr.ok()) {
         std::printf("FAIL: plan: %s\n", pr.message.c_str());
@@ -121,6 +124,20 @@ int main() {
     if (sessions.empty() || g_failures) return 1;
     auto* sess = static_cast<basalt::models::glm5next::GlmSession*>(sessions[0].get());
     const int vocab = model.desc().n_vocab;
+
+    // --- the INFO words a benchmark row needs: the cache format, and the spill summed over both expert tiers
+    {
+        const std::string words = " " + sess->info_words() + " ";
+        const basalt::core::ExpertTier *mt = model.tier(), *dt = model.draft_tier();
+        check(mt && dt, "the fixture has the model's expert tier and the drafter's");
+        if (mt && dt) {
+            const auto has = [&](const std::string& w) { return words.find(" " + w + " ") != std::string::npos; };
+            check(has("kv=f32"), "the INFO words name the cache format");
+            check(has("spill_total=" + std::to_string(mt->spill().total + dt->spill().total)), "both tiers' experts are counted");
+            check(has("spill_bytes=" + std::to_string(mt->spill().bytes + dt->spill().bytes)), "the spilled bytes are reported");
+            check(dt->spill().total > 0, "the drafter's tier has experts of its own to count");
+        }
+    }
 
     // --- one token at position 0: the shortest path through every layer, including the pool-less first token
     const std::vector<int32_t> one = {0};
@@ -480,6 +497,7 @@ int main() {
         basalt::core::LoadPlan split_reads;
         std::vector<std::unique_ptr<basalt::model::ModelSession>> split_sessions;
         basalt::model::LoadRequest split_req = req;
+        split_req.diag_tier_frozen = false;
         split_req.diag_tier_vram = model.geo().n_used;   // the fewest slots the tier accepts; the rest live in RAM
         const auto sr = split_model.plan(split_req, split_reads, split_sessions);
         check(sr.ok(), "a start with a capped card plans");

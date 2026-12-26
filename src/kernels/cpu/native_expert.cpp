@@ -303,7 +303,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     f.down_off = f.up_off + f.up_row * (size_t) n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
     if (!native_scales_supported(gu_type, up_type, d_type)) {
-        err = "native experts: NVFP4 projections can share an expert with Q8_0 only";
+        err = "native experts: NVFP4 projections can share an expert with Q8_0 or i-quant gate/up only";
         return false;
     }
     f.tail = native_scale_bytes(gu_type, d_type);
@@ -562,6 +562,11 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     const int n = (int) f.n_ff;
+    // On AVX2 without VNNI, single-token IQ1_S and selected IQ2 formats benefit from the existing kernels.
+    // IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, and IQ1_M remain on the scalar path at nt=1.
+    const bool single_token_iq1s = nt == 1 && !avxvnni && f.d_type == GGML_TYPE_IQ1_S;
+    const bool single_token_iq256 = nt == 1 && !avxvnni &&
+        (f.d_type == GGML_TYPE_IQ2_XXS || f.d_type == GGML_TYPE_IQ2_XS);
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
     if (kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni, avxvnni_int8)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
@@ -570,7 +575,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     float sd = 1.f;
     if (f.d_type == GGML_TYPE_NVFP4) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
-    if (!avx512 && avx2 && !f.tail && (nt >= 2 || avxvnni) && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
+    if (!avx512 && avx2 && !f.tail && (nt >= 2 || avxvnni || single_token_iq1s) && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
         iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
@@ -608,7 +613,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
+    if (!avx512 && cpu_avx2_ok() && !f.tail && (nt >= 2 || single_token_iq256) && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
         iq_exact_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }

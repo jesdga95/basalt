@@ -2,6 +2,7 @@
 
 Where Hy4-flash rounds and how its output compares. Guide: [Hy4-flash](../models/hy4-flash.md).
 Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
+Hy4.1-flash has [its own page](hy41-flash.md).
 
 ## Summary
 
@@ -39,7 +40,7 @@ down on 19 layers).
 | Output head | Q8_0 | q8_1 activations, fp32 logits |
 | Engram rows | E4M3 | decoded to fp32; the per-head norms and everything after in fp32, every norm with FP32's machine epsilon ([below](#the-engram-gates-epsilon)) |
 | Norms, router, hyper-connections | F32 | fp32 |
-| Sparse layers' rows | fp16 (`--kv fp8`: FP8 row, [below](#attention-caches)) | decode: fp32 scores, softmax and accumulation; prompt: fp16 tensor cores, fp32 accumulation |
+| Sparse layers' rows | fp16 or [packed rows](#attention-caches) | decode: fp32 scores, softmax and accumulation; prompt: fp16 tensor cores, fp32 accumulation |
 | Window layers' rings | fp16 | as the sparse layers' rows |
 | Indexer pooled keys | fp16 | a prompt scores them on tensor cores with the query in two fp16 halves |
 
@@ -50,6 +51,13 @@ A decode row's arithmetic does not depend on how many rows share its window.
 - **`--kv fp16` (default):** the rows as fp16, as Basalt's other models keep theirs and as llama.cpp's BF16 reference run kept
   its cache. The values fit fp16 with room: the latent is at most sqrt(512) x 0.652 = 14.8 and the rope values at most 89 over
   all 42 layers' weights, and fp16 has 3 more mantissa bits than BF16.
+- **`--kv int8` (experimental)** stores 512 signed bytes, 16 FP32 scales (one per 32 values) and
+  64 BF16 rotary values. Each sparse row occupies 704 bytes.
+- **`--kv nvfp4` (experimental)** packs 512 E2M1 values into 256 bytes, even indices in the low nibble,
+  followed by 32 E4M3 scales (one per 16 values) and 64 BF16 rotary values. Each sparse row occupies 416 bytes.
+  Both formats encode the computed latent directly. They leave the expert weights, FP16 window rings
+  and FP16 pooled keys unchanged. DFly expands the selected rows to FP16 for draft attention.
+  Their cost against BF16 is measured on [Hy4.1-flash](hy41-flash.md#cache-precision) only.
 - **`--kv fp8`:** vLLM's `fp8_ds_mla` row of 656 bytes for the sparse layers. Bytes 0 to 511 are E4M3 codes of the 512 latent
   values, rounded to BF16 first; bytes 512 to 527 four fp32 scales, one per 128 values, each
   `2^ceil(log2(max(amax / 448, 1e-4)))`; bytes 528 to 655 the 64 roped values in BF16. A code is `E4M3(v / scale)`, to nearest
@@ -88,7 +96,7 @@ Prompt chunks run 2D dense Q8_0 projections via `prefill::q8` (int8 tensor cores
 
 ## Drafting
 
-`--spec` verifies up to 6 rows at once (the default). Each verify row equals plain decode's, including the indexer's pooled keys,
+`--spec` verifies up to 8 rows at once (the default; 6 with `--suffix-draft 0`). Each verify row equals plain decode's, including the indexer's pooled keys,
 which are built from the same raw rows whichever window completes a group. The drafter reads the target's caches without writing
 them and keeps its block's rows in scratch, so a rejected block leaves nothing behind. With the tiers pinned, drafted output is
 plain decoding's token for token. The drafter's own rounding (Q8_0 and Q4_0 projections, the head's 2-bit screen, FP8 block

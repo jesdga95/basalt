@@ -49,9 +49,10 @@ struct PrimaryCtxFns {
            f.primary_ctx_state(cu, &flags, &active) == CUDA_SUCCESS && active != 0;
 }
 
-bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only,
+bool query_host_pin_budget(uint64_t& limit, std::string& why, bool host_vmm, bool current_only,
                            const std::vector<int>* mapped = nullptr) {
     if constexpr (!platform::kBoundHostRegistration) {
+        (void) host_vmm;
         (void) current_only;
         (void) mapped;
         return platform::pin_budget(limit, why);
@@ -99,8 +100,8 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only,
             }
         }
         using platform::PinMapping;
-        const auto mapping = current_only ? PinMapping::SingleVmm :
-                             devices.size() > 1 ? PinMapping::Shared : PinMapping::Portable;
+        const auto mapping = devices.size() > 1 ? PinMapping::Shared :
+                             host_vmm ? PinMapping::SingleVmm : PinMapping::Portable;
         bool known = false;
         for (size_t i = 0; i < devices.size(); ++i) {
             if (!valid[i]) continue;
@@ -122,11 +123,11 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only,
 }  // namespace
 
 bool host_pin_budget(uint64_t& limit, std::string& why) {
-    return query_host_pin_budget(limit, why, /*current_only=*/false);
+    return query_host_pin_budget(limit, why, /*host_vmm=*/false, /*current_only=*/false);
 }
 
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices, const std::vector<int>* devices) {
-    return query_host_pin_budget(limit, why, /*current_only=*/!all_devices, devices);
+    return query_host_pin_budget(limit, why, /*host_vmm=*/true, /*current_only=*/!all_devices, devices);
 }
 
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target) {
