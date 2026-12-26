@@ -656,7 +656,7 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
+    return ggml_type == 1 || ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
            ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 30 || ggml_type == 46 ||
@@ -682,6 +682,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 14: block_elems = 256; block_bytes = 210; break;
     case 23: block_elems = 256; block_bytes = 136; break;
     case 42: block_elems = 64; block_bytes = 18; break;
+    case 1:
     case 30: block_elems = 32; block_bytes = 64; break;
     case 46: block_elems = 128; block_bytes = 132; break;
     case 16: case 17: case 18: case 21: case 22: case 29:
@@ -704,6 +705,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     if (ggml_type == kNativeI8Row) return native_i8row_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     if (ggml_type == 46) return native_mxfp8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     if (ggml_type == 30) return native_bf16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+    if (ggml_type == 1) return native_f16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&
                        ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
     if (tiled) {

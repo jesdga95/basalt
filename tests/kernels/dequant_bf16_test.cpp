@@ -23,6 +23,7 @@ namespace {
 bool cpu_block(int type, const uint8_t* b, float* out) {
     using namespace basalt;
     switch (type) {
+    case 1: out[0] = fp16_to_fp32(read_u16(b)); return true;
     case 2: dequantize_q4_0(b, out); return true;
     case 6: dequantize_q5_0(b, out); return true;
     case 7: dequantize_q5_1(b, out); return true;
