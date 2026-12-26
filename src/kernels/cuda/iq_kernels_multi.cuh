@@ -198,7 +198,7 @@ struct IqGridWords {
 template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>>
 __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                          const block_q8_1* __restrict__ x, float* __restrict__ y,
-                                                         int n_in, int n_out, int ncols) {
+                                                         int n_in, int n_out, int ncols, int ld_y) {
     __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TY, STAGE_GRID>::value];
     const uint32_t* s_grid = stage_iq_grid<TY, STAGE_GRID>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 128);
     pdl_wait();   // the grid table above is constant
@@ -216,7 +216,7 @@ __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restri
         row_dot_multi<TY, NC, false, STAGE_GRID>(wr, x, off, n, nb, lane, s, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
-            if (c < n && lane == c) y[(size_t) (c0 + c) * n_out + row] = s[c];
+            if (c < n && lane == c) y[(size_t) (c0 + c) * ld_y + row] = s[c];
     }
 }
 
