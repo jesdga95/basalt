@@ -153,7 +153,7 @@ including text and any interleaved work. Reusing cached embeddings skips the enc
 
 ### CPU expert pool measurements
 
-On a hybrid CPU, look in the engine log for `expert pool: comparing`. The comparison counts
+On a hybrid or SMT CPU, look in the engine log for `expert pool: comparing`. The comparison counts
 CPU decode batches that have work. A generated token can account for several batches or none.
 The final `active workers` line names the chosen count. If the pool shuts down early, the log
 gives the batch count reached. Qwen4's `pool_workers` in the startup information counts created

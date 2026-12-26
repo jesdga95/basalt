@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace basalt::kernels::cpu {
@@ -93,7 +95,7 @@ inline std::vector<std::vector<int>> plan_l3_worker_groups(int n_workers, int ho
     std::vector<int> quota(active.size(), 0);
     int total_quota = 0;
     for (size_t gi = 0; gi < active.size(); ++gi) {
-        quota[gi] = (int) active[gi].size() - (gi == host_g ? 1 : 0);
+        quota[gi] = (int) active[gi].size() - (found_host_g && gi == host_g ? 1 : 0);
         if (quota[gi] < 1) quota[gi] = 1;
         total_quota += quota[gi];
     }
@@ -121,6 +123,55 @@ inline std::vector<std::vector<int>> plan_l3_worker_groups(int n_workers, int ho
         plan[(size_t) i] = active[best];
     }
     return plan;
+}
+
+/// Extends plan_l3_worker_groups for SMT auto-tuned pools (`low_workers > 1` and `n_workers >= phys_allowed.size()`):
+/// workers `0 .. low_workers - 1` keep their exact physical-core L3-group masks (preserving identical placement if the
+/// tuner settles on `low_workers`), while extra SMT workers `low_workers .. n_workers - 1` are balanced across the
+/// SMT siblings of the same L3 groups.  If SMT siblings cannot form valid multi-core masks (e.g. asymmetric SMT or a
+/// 64-CPU processor-group boundary), returns only the `low_workers` physical masks so extra workers remain unpinned.
+inline std::vector<std::vector<int>> plan_l3_smt_worker_groups(int n_workers, int low_workers, int host_cpu,
+                                                               const std::vector<std::vector<int>>& l3_groups,
+                                                               const std::vector<int>& phys_allowed) {
+    if (low_workers <= 0 || n_workers < (int) phys_allowed.size())
+        return plan_l3_worker_groups(n_workers, host_cpu, l3_groups, phys_allowed);
+    if (low_workers <= 1 || low_workers > (int) phys_allowed.size() || l3_groups.size() < 2) return {};
+    std::vector<std::vector<int>> lo = plan_l3_worker_groups(low_workers, host_cpu, l3_groups, phys_allowed);
+    if (lo.empty()) return {};
+    int max_cpu = -1;
+    for (int c : phys_allowed)
+        if (c > max_cpu) max_cpu = c;
+    for (const auto& g : l3_groups)
+        for (int c : g)
+            if (c > max_cpu) max_cpu = c;
+    if (max_cpu < 0) return lo;
+    std::vector<char> is_phys((size_t) max_cpu + 1, 0);
+    for (int c : phys_allowed)
+        if (c >= 0) is_phys[(size_t) c] = 1;
+    std::vector<int> smt_allowed;
+    for (const auto& g : l3_groups)
+        for (int c : g)
+            if (c >= 0 && !is_phys[(size_t) c]) smt_allowed.push_back(c);
+    const int extra = n_workers - low_workers;
+    if (extra == 1 && !smt_allowed.empty()) {
+        std::vector<int> best;
+        for (const auto& g : l3_groups) {
+            std::vector<int> cur;
+            for (int c : g)
+                if (c >= 0 && !is_phys[(size_t) c]) cur.push_back(c);
+            if (cur.size() < 2) continue;
+            const int pgrp = cur.front() / 64;
+            bool same_pgrp = true;
+            for (int c : cur)
+                if (c / 64 != pgrp) same_pgrp = false;
+            if (same_pgrp && cur.size() > best.size()) best = std::move(cur);
+        }
+        if (!best.empty()) lo.push_back(std::move(best));
+    } else if (extra > 1 && !smt_allowed.empty()) {
+        std::vector<std::vector<int>> hi = plan_l3_worker_groups(extra, -1, l3_groups, smt_allowed);
+        for (auto& mask : hi) lo.push_back(std::move(mask));
+    }
+    return lo;
 }
 
 }  // namespace basalt::kernels::cpu

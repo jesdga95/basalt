@@ -68,10 +68,13 @@ AutoPlan choose_auto(const AutoInputs& in) {
         p.pool_workers = g.pool_workers_value;
         p.pool_workers_src = AutoSource::Given;
     } else {
-        p.pool_workers = auto_pool_workers(in, p.pool_affinity);
-        if (!g.pool_affinity)
-            p.pool_workers_low =
-                basalt::kernels::cpu::auto_pool_low_workers(in.worker_cores, in.p_cores, in.e_cores, in.hybrid, in.cpu_quota, in.cpus);
+        const auto aff = p.pool_affinity == AutoAffinity::All    ? basalt::kernels::cpu::PoolAffinity::All
+                       : p.pool_affinity == AutoAffinity::PCores ? basalt::kernels::cpu::PoolAffinity::PCores
+                                                                 : basalt::kernels::cpu::PoolAffinity::Auto;
+        const auto cnt = basalt::kernels::cpu::auto_pool_count(
+            in.worker_cores, in.p_cores, in.p_threads, in.e_cores, in.hybrid, in.cpu_quota, g.pool_affinity, aff, in.cpus);
+        p.pool_workers = cnt.workers;
+        p.pool_workers_low = cnt.low;
     }
     return p;
 }
