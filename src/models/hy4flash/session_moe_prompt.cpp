@@ -522,12 +522,11 @@ bool Session::await_ids(std::string& err) {
 
 void Session::read_ahead(int l, uint32_t word, cudaStream_t st) {
     if (ra_.empty()) {   // every layer's ranges, once
-        // Cap read-ahead to 7/12 of the card's L2 cache
-        // so the tail of the prefetch does not evict its own head or active KV/expert lines.
+        // Leave room for the active KV and expert traffic alongside the projections.
         int l2 = 0;
         uint64_t cap = kReadAheadBytes;
         if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, m_.card_device(card_)) == cudaSuccess && l2 > 0)
-            cap = std::min<uint64_t>(kReadAheadBytes, ((uint64_t) l2 * 7 / 12) & ~15ull);
+            cap = std::min<uint64_t>(kReadAheadBytes, ((uint64_t) l2 * 5 / 6) & ~15ull);
         ra_.resize((size_t) g_.n_layers);
         for (int k = 0; k < g_.n_layers; ++k) {
             L2Ranges& r = ra_[(size_t) k];
@@ -543,6 +542,7 @@ void Session::read_ahead(int l, uint32_t word, cudaStream_t st) {
             if (k + 1 < g_.n_layers) {
                 if (m_.card_of(k + 1) == m_.card_of(k)) {
                     add(T(k + 1, "attn_gate.weight"));
+                    add(T(k + 1, "attn_q_b.weight"));
                     add(T(k + 1, "attn_output.weight"));
                 }
             } else if (m_.card_of(k) == m_.head_card()) {

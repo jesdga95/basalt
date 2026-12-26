@@ -505,10 +505,9 @@ private:
     bool await_ids(std::string& err);
 
     // While a layer's weighted sum waits for the CPU's and the second card's rows, the card's memory idles once its own experts
-    // are done: the next layer's two largest products, its attention gate and output (the head after the last layer), are read
-    // into L2 meanwhile, up to kReadAheadBytes, so those products read L2 instead of memory. The requests start behind the
-    // card's experts and stop once the wait is over; they change no result.
-    static constexpr uint64_t kReadAheadBytes = 56ull << 20;
+    // are done. Read the next layer's attention gate, query expansion and output weights into L2 in order of use, up to
+    // kReadAheadBytes. The final layer reads the vocabulary head. The requests stop once the wait is over.
+    static constexpr uint64_t kReadAheadBytes = 80ull << 20;
     void read_ahead(int l, uint32_t word, cudaStream_t st);
     bool moe_group(int l, int tl, const kernels::NativeExpertLayout& lay, int g0, int G, std::string& err);
     template <class Put>
