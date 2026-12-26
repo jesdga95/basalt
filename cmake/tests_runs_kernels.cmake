@@ -393,6 +393,13 @@ target_include_directories(mmvq_mx_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mmvq_mx_parity PRIVATE kernels mmq ${_gpu_runtime_target})
 basalt_gpu_test(NAME mmvq_mx_parity COMMAND mmvq_mx_parity)
 set_tests_properties(mmvq_mx_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# shared CUDA launch cache (capture-safe stream_device, device_attrs, ensure_dynamic_smem, persistent_blocks) and
+# PTX async/mbarrier/bulk helpers (synthetic, GPU, no model)
+add_executable(cuda_launch_test tests/kernels/cuda_launch_test.cu)
+target_include_directories(cuda_launch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+target_link_libraries(cuda_launch_test PRIVATE kernels_tile ${_gpu_runtime_target})
+basalt_gpu_test(NAME cuda_launch_test COMMAND cuda_launch_test)
+set_tests_properties(cuda_launch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 # native_mmvq wide exact MMA path (ncols > 8) for Q8_0, Q6_K, Q5_K, Q4_K: bitwise vs T single-column calls,
 # position/width invariance, CUDA Graph capture, and L2-cold microbench (--bench)
 add_executable(mmvq_wide_parity tests/kernels/mmvq_wide_parity.cpp)

@@ -1,4 +1,5 @@
 // src/kernels/cuda/expert_plan.cu - moe_plan and moe_sort (basalt/kernels/expert_plan.hpp).
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_plan.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -214,22 +215,10 @@ sort_scatter_kernel(const int32_t* __restrict__ ids, int pairs, int k, int n_exp
 
 void moe_plan_warm(int n_expert) {
     if (n_expert <= 256 || n_expert > 512) return;
-    // The shared-memory limit belongs to the card the kernel runs on: each card sets its own, once (setting it again
-    // is harmless, so two threads racing on one card need no lock).
-    int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        cudaGetLastError();
-        dev = -1;
-    }
-    static std::atomic<uint64_t> set_on{0};
-    const uint64_t bit = dev >= 0 && dev < 64 ? uint64_t(1) << dev : 0;
-    if (bit != 0 && (set_on.load(std::memory_order_acquire) & bit)) return;
     const size_t max_smem = (size_t) 512 * (2 * sizeof(unsigned long long) + (2 + 512 / 32) * sizeof(int32_t)) +
                             (size_t) kPlanMaxPairs * sizeof(int32_t);
-    if (cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) max_smem) !=
-        cudaSuccess)
+    if (cuda_launch::ensure_dynamic_smem<moe_plan_kernel<512>>(max_smem) != cudaSuccess)
         throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
-    if (bit != 0) set_on.fetch_or(bit, std::memory_order_release);
 }
 
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
