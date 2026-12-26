@@ -87,11 +87,17 @@ def summary_of(version: str, entry: str) -> str:
 def sections(entry: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
     """The lines between the Summary line and the first `## ` heading, and each `## ` section as (name, lines).
     Lines inside a fenced code block are never headings."""
-    intro, out, fenced = [], [], False
+    intro, out, fence = [], [], None
     for line in entry.split("\n")[3:]:
-        if line.startswith("```"):
-            fenced = not fenced
-        if not fenced and line.startswith("## "):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if marker:
+            run, rest = marker.groups()
+            if fence is None:
+                if run[0] == "~" or "`" not in rest:
+                    fence = run
+            elif run.startswith(fence) and not rest.strip(" \t"):
+                fence = None
+        if fence is None and line.startswith("## "):
             out.append((line[3:].strip(), []))
         else:
             (out[-1][1] if out else intro).append(line)

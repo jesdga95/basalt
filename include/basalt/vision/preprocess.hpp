@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,20 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
 /// The picture over white where `alpha` (as decode_image gives it) is below 255, with the arithmetic of Pillow's paste
 /// under a mask.  An empty `alpha` leaves it as it is.
 void over_white(Image& img, const std::vector<uint8_t>& alpha);
+
+/// One axis of a separable resample: output sample i is the sum of the count[i] source samples from start[i] on, times
+/// their weights from w[i * ksize] on, rounded and clamped to a byte. The weights are in units of 2^-kBits; the sizes of
+/// one sample's sum to less than 2, so a sum fits 32 bits.
+struct Taps {
+    static constexpr int kBits = 22;
+    int ksize = 0;
+    int max_count = 0;
+    std::vector<int> start, count;
+    std::vector<int32_t> w;
+};
+
+/// `src` resampled to w x h, each axis that changes by the taps `taps(in, out)` gives for it: the width first, in bytes.
+Image resample(const Image& src, int w, int h, const std::function<Taps(int in, int out)>& taps);
 
 /// `src` resampled to w x h (Pillow-style bicubic).
 Image resize_bicubic_to(const Image& src, int w, int h);

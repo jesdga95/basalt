@@ -66,6 +66,11 @@ def _chunks_of(lines):
         own = dict(sampling) if sampling else None
         if obj.get("max_tokens") is not None:
             own = {**(own or {}), "max_new": _checked_max_tokens(obj, "max_tokens")}
+        elif own and own.get("max_new") is not None:
+            try:
+                _checked_max_tokens(own, "max_new")
+            except ValueError:
+                raise ValueError("sampling.max_new: expected an integer >= -1") from None
         yield StreamingInput(prompt, own)
 
 
@@ -108,6 +113,13 @@ class RawRoutes:
             raise ValueError("grammar, grammar_schema: a request cannot hold both tools and a grammar")
         return explicit
 
+    def _check_raw_sampling(self, s):
+        lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
+        if _num(lo) and _num(hi) and float(lo) > float(hi):
+            raise ValueError("dynatemp_min must not exceed dynatemp_max")
+        checked_sampling(s)
+        self.svc.require_more_samplers(s)
+
     def _sampling_from_raw(self, req, kobold: bool) -> dict:
         """The raw APIs' sampling fields into the engine's sampling dict; checked_sampling validates it.
         `kobold` adds the KoboldCpp/Horde field names (rep_pen, max_length as max_tokens elsewhere...)."""
@@ -137,11 +149,7 @@ class RawRoutes:
                     temp = 1.0 if t is None else float(t)
                     s["dynatemp_min"] = max(0.0, temp - float(dr))
                     s["dynatemp_max"] = max(0.0, temp + float(dr))
-        lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
-        if _num(lo) and _num(hi) and float(lo) > float(hi):
-            raise ValueError("dynatemp_min must not exceed dynatemp_max")
-        checked_sampling(s)
-        self.svc.require_more_samplers(s)
+        self._check_raw_sampling(s)
         # koboldcpp's field is singular, the horde's plural; both name the same thing
         order = g("samplers_order")
         if order is None:
@@ -274,17 +282,33 @@ class RawRoutes:
         self._take_turn(stream, prompt="")
         self.svc.load()
         cancel = self._client_cancel()
+
+        def check_override(merged):
+            # Chunks pass their fields straight to the engine, including ones outside the raw request's subset.
+            if merged.get("samplers_order") is None and merged.get("sampler_order") is not None:
+                merged = {**merged, "samplers_order": merged["sampler_order"]}
+            try:
+                self._check_raw_sampling(merged)
+            except (ValueError, OverflowError) as exc:
+                field = str(exc).partition(":")[0]
+                where = f"sampling.{field}" if field.isidentifier() and field in merged else "sampling"
+                raise ValueError(f"{where}: invalid or disabled sampler in input chunk") from None
+
         inp = InputStream()
-        inp.feed(_chunks_of(lines))
-        gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
-                                  live=self.live, pin_session=self._pin_session())
+        self._start_body_feed(inp, _chunks_of(lines))
         try:
+            gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
+                                      live=self.live, pin_session=self._pin_session(),
+                                      check_override=check_override)
             if stream:
                 self._stream_session(gen, cancel)
             else:
                 self._json(200, self._session_answer(gen))
         finally:
-            inp.cancel()                                  # the pump stops at its next push: the session is over
+            try:
+                inp.cancel()                              # the pump stops at its next push: the session is over
+            finally:
+                self._stop_body_feed()
 
     def _stream_session(self, gen, cancel):
         """The session as SSE: {"chunk": i, "text": ...} per piece, {"chunk": i, "done": ...} at each chunk's
