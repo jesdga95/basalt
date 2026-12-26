@@ -483,8 +483,9 @@ inline void score_idx_subrange(const Geometry& g, const SdsaCache& sc, const flo
 
 // The SDSA prefill kernels a long prompt picks by size, each launched once on zeroed caches in the first `cap` bytes of
 // warm_rank_pf's scratch (no extra VRAM): idx_scores_kernel<true> (over 32 MiB of scores), the decode scorer (<= 8
-// rows), the sampled top-k (>= 16 rows of >= 16K keys), the chunked top-k with its one- and two-level merges and its
-// over-8K-key chunks (a tail group of few rows over >= 32K keys), and the attention of 32 rows of top_k keys. Loading
+// rows), the sampled top-k (>= 16 rows of >= 16K keys), the top-k with one cutoff for a row's chunks (few rows over >= 32K keys),
+// the chunked top-k with its one- and two-level merges (more rows than the cutoff's chunks have blocks for), and the attention
+// of 32 rows of top_k keys. Loading
 // these modules during warming avoids stalling the context while cold-expert H2D copies are in flight.
 inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t* scratch, size_t cap, cudaStream_t st) {
     const Geometry& g = m.local_geo();
@@ -494,6 +495,7 @@ inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t*
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
         (void) cudaGetLastError();
     const int few = std::clamp(sms / 3, 1, 64);   // sms / few >= 3 chunks of over 8K keys each at 64K keys
+    const int nine = std::clamp(sms / 9, 1, 63);  // sms / nine >= 9 chunks at 256K keys: the merge in two levels
     size_t cur = 0;
     auto take = [&](size_t bytes) {
         uint8_t* q = scratch + cur;
@@ -504,20 +506,20 @@ inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t*
     float* qf = reinterpret_cast<float*>(take((size_t) SR * H * g.idx_dim * 4));
     float* qw = reinterpret_cast<float*>(take((size_t) SR * H * 4));
     int32_t* pos = reinterpret_cast<int32_t*>(take((size_t) (SR + 128) * 4));
-    int32_t* sel = reinterpret_cast<int32_t*>(take((size_t) std::max(AR, few) * TK * 4));
+    int32_t* sel = reinterpret_cast<int32_t*>(take((size_t) std::max({AR, few, nine}) * TK * 4));
     float* q = reinterpret_cast<float*>(take((size_t) AR * ld_q * 4));
     float* att = reinterpret_cast<float*>(take((size_t) AR * qd * 4));
     uint8_t* kv = take((size_t) KB * kv_row_bytes(m.kv_fmt()));
     uint8_t* idx = take((size_t) KB * kIdxRowBytes);
     uint32_t* kpan = reinterpret_cast<uint32_t*>(take(idx_panel_key_bytes((int) KB)));
     float* qpan = reinterpret_cast<float*>(take(idx_panel_query_bytes(SR)));
-    void* tscr = take(std::max({idx_topk_scratch_bytes(1, TK, 4 * KB), idx_topk_scratch_bytes(1, TK, 8 * KB),
+    void* tscr = take(std::max({idx_topk_scratch_bytes(1, TK, 4 * KB), idx_topk_scratch_bytes(nine, TK, 16 * KB),
                                 idx_topk_scratch_bytes(few, TK, 4 * KB)}));
     if (cur > cap || TK >= KB) return;
-    // pos: [0, SR) the last of 16K keys, [SR, SR + 64) of 64K, SR + 64 of 128K.
+    // pos: [0, SR) the last of 16K keys, [SR, SR + 64) of 64K, the rest of 256K.
     std::vector<int32_t> pos_h((size_t) SR + 128, (int32_t) KB - 1);
     std::fill(pos_h.begin() + SR, pos_h.begin() + SR + 64, (int32_t) (4 * KB - 1));
-    pos_h[(size_t) SR + 64] = (int32_t) (8 * KB - 1);
+    std::fill(pos_h.begin() + SR + 64, pos_h.end(), (int32_t) (16 * KB - 1));
     cudaMemsetAsync(scratch, 0, cur, st);
     cudaMemcpyAsync(pos, pos_h.data(), pos_h.size() * 4, cudaMemcpyHostToDevice, st);
     const SdsaCache sc{kv, idx, m.kv_fmt(), 0};
@@ -531,7 +533,7 @@ inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t*
     cudaMemsetAsync(scores, 0, (size_t) SR * KB * 4, st);
     idx_topk(scores, KB, pos, 16, TK, KB, sel, nullptr, st);
     idx_topk(scores, 4 * KB, pos + SR, 1, TK, 4 * KB, sel, tscr, st);
-    idx_topk(scores, 8 * KB, pos + SR + 64, 1, TK, 8 * KB, sel, tscr, st);
+    idx_topk(scores, 16 * KB, pos + SR + 64, nine, TK, 16 * KB, sel, tscr, st);
     idx_topk(scores, 4 * KB, pos + SR, few, TK, 4 * KB, sel, tscr, st);
     cudaMemsetAsync(sel, 0, (size_t) AR * TK * 4, st);   // every selected key in the 16K-row cache
     sdsa_attend_rows(q, ld_q, pos, sel, AR, g.n_head, TK, 0.0625f, sc, att, st);

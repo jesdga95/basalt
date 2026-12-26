@@ -73,6 +73,18 @@ struct PinFacts {
     int64_t loan_slot_cap = -1;    // upper bound on automatic prompt-loan slots (< 0: unbounded)
 };
 
+/// A pinned arena also holds spare places beyond the expert copy.
+inline uint64_t resident_arena_budget(uint64_t budget, uint64_t room, bool pin) {
+    return pin ? std::min(budget, room) : budget;
+}
+
+/// The load's RAM copy target, before whole experts and swap places are packed.
+/// An explicit page-locked copy is limited to the room available now, just like an automatic copy.
+inline uint64_t resident_copy_target(uint64_t complement, uint64_t budget, uint64_t automatic, uint64_t room, bool pin) {
+    if (!budget) return std::min({automatic, complement, room});
+    return std::min(complement, resident_arena_budget(budget, room, pin));
+}
+
 struct PinBytes {
     uint64_t experts = 0, checkpoints = 0;
     uint64_t total() const { return experts + checkpoints; }

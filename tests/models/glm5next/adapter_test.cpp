@@ -20,6 +20,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <string>
 
@@ -41,45 +42,46 @@ void check(bool ok, const char* what) {
 // `</arg_key>` `<arg_value>` VALUE `</arg_value>` `</tool_call>`. Types: 4 = user-defined added token, 1 = text.
 const char* kVocab = R"({
   "<tool_call>": 0, "get_weather": 1, "<arg_key>": 2, "city": 3, "</arg_key>": 4,
-  "<arg_value>": 5, "Paris": 6, "</arg_value>": 7, "</tool_call>": 8, " ": 9
+  "<arg_value>": 5, "Paris": 6, "</arg_value>": 7, "</tool_call>": 8, " ": 9,
+  "write_file": 10, "path": 11, "a.md": 12, "content": 13, "Hello": 14, "ping": 15
 })";
-const char* kTypes = "[4, 1, 4, 1, 4, 4, 1, 4, 4, 1]";
+const char* kTypes = "[4, 1, 4, 1, 4, 4, 1, 4, 4, 1, 1, 1, 1, 1, 1, 1]";
 const char* kTools =
     R"({"kind":"tools","tools":[{"type":"function","function":{"name":"get_weather","parameters":{)"
-    R"("type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]})";
+    R"("type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},)"
+    R"({"type":"function","function":{"name":"write_file","parameters":{"type":"object",)"
+    R"("properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},)"
+    R"({"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}]})";
 
 grammar::PackVocab pack_vocab() {
     grammar::PackVocab pv;
     std::string err;
-    if (!grammar::vocab_from_pack(kVocab, kTypes, 10, {}, pv, err)) {
+    if (!grammar::vocab_from_pack(kVocab, kTypes, 16, {}, pv, err)) {
         std::printf("FAIL: the test vocabulary was refused: %s\n", err.c_str());
         ++g_failures;
     }
     return pv;
 }
 
-// ids of a call, in the order the model writes them.
-const int32_t kCall[] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
-// the same call with `</arg_key>` left out: the parameter's name runs into its value opener.
-const int32_t kMissingClose[] = {0, 1, 2, 3, 5, 6, 7, 8};
-
 void test_grammar(const model::ModelAdapter& a) {
     grammar::set_tool_form(a.tool_form());
     grammar::Guard g(pack_vocab());
-    std::string err;
-    if (!g.begin(kTools, nullptr, 0, err)) {
-        std::printf("FAIL: the tool grammar was refused: %s\n", err.c_str());
-        ++g_failures;
-        return;
-    }
-    check(g.on(), "the grammar is on for a request with tools");
-    check(g.scan(kCall, static_cast<int>(sizeof(kCall) / sizeof(kCall[0])), 0) == -1,
-          "a tool call the model writes passes the grammar built from tool_form()");
-
-    grammar::Guard bad(pack_vocab());
-    check(bad.begin(kTools, nullptr, 0, err) &&
-              bad.scan(kMissingClose, static_cast<int>(sizeof(kMissingClose) / sizeof(kMissingClose[0])), 0) != -1,
-          "a call with a marker missing is refused");
+    auto check_call = [&](std::initializer_list<int32_t> call, int first_bad, const char* what) {
+        std::string err;
+        if (!g.begin(kTools, nullptr, 0, err)) {
+            std::printf("FAIL: the tool grammar was refused: %s\n", err.c_str());
+            ++g_failures;
+            return;
+        }
+        check(g.on(), "the grammar is on for a request with tools");
+        check(g.scan(call.begin(), static_cast<int>(call.size()), 0) == first_bad, what);
+    };
+    check_call({0, 1, 2, 3, 4, 5, 6, 7, 8}, -1, "a single argument passes");
+    check_call({0, 1, 2, 3, 5, 6, 7, 8}, 4, "a missing </arg_key> is refused");
+    check_call({0, 10, 2, 11, 4, 5, 12, 7, 2, 13, 4, 5, 14, 7, 8}, -1, "path then content each open with <arg_key>");
+    check_call({0, 10, 2, 13, 4, 5, 14, 7, 2, 11, 4, 5, 12, 7, 8}, -1, "content then path each open with <arg_key>");
+    check_call({0, 10, 2, 11, 4, 5, 12, 7, 13, 4, 5, 14, 7, 8}, 8, "a bare second key is refused");
+    check_call({0, 15, 8}, -1, "a call without arguments closes immediately after its name");
 }
 
 }  // namespace

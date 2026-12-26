@@ -55,13 +55,31 @@ def over_read(stderr):
 
 
 def qwen_kv_bytes(basalt, model, env, resident, slots=1):
+    # Compare fully backed slots on an idle card, not the elastic pool's starting allocation.
     p, _ = plan(basalt, model, env, "--gpu", "0", "--kv", "int8", "--spec", "0", "--max-running", str(slots),
+                "--kv-pool", "full", "--plan-reclaim-mib", "0:131072",
                 "--max-context", "262144", "--kv-resident", str(resident))
     # The alternative formats inherit the requested window. K8V4 cannot stream.
     k8v4 = p["memory"]["largest_context"]["k8v4"]
     if resident > 0 and (k8v4["starts"] or k8v4["fits"]):
         raise SystemExit(f"FAIL {model}: --kv-resident {resident} offered K8V4 contexts {k8v4}")
     return sum(c["kv"]["bytes"] for c in p["memory"]["cards"])
+
+
+def check_qwen_cache(basalt, model, env):
+    # Asking for the automatic count should cost the same bytes, including on a mixed-size pack.
+    args = ("--gpu", "0", "--kv", "int8", "--spec", "0", "--max-context", "4096")
+    auto, _ = plan(basalt, model, env, *args)
+    expected = auto["memory"]["cards"][0]["experts"]
+    if not expected["count"]:
+        return
+    exact, _ = plan(basalt, model, env, *args, "--expert-cache", str(expected["count"]))
+    card = exact["memory"]["cards"][0]
+    actual = card["experts"]
+    # Free memory and the verify workspace can change between the two probes.
+    room = card["free"] - card["reserve"] - card["used"] + actual["bytes"]
+    if room >= expected["bytes"] and any(actual[k] != expected[k] for k in ("count", "bytes")):
+        raise SystemExit(f"FAIL {model}: explicit cache {actual} differs from automatic cache {expected}")
 
 
 def main():
@@ -107,6 +125,7 @@ def main():
             else:
                 print(f"ok {pack}: {m['verdict']}, weights {[c['weights'] for c in m['cards']]}")
                 if sparse["arch"] == "qwen4exp":
+                    check_qwen_cache(basalt, copy, env)
                     args = ("--gpu", "0", "--kv", "k8v4", "--spec", "0", "--max-context", "262144", "--kv-resident")
                     unstreamed, _ = plan(basalt, copy, env, *args, "0")
                     if unstreamed["memory"] is None:
@@ -116,7 +135,6 @@ def main():
                     if invalid["memory"] is not None or "--kv-resident" not in invalid["memory_reason"]:
                         print(f"FAIL {pack}: K8V4 with streaming should be unavailable")
                         failed += 1
-                    # Two positive windows keep elastic KV out of the comparison.
                     streamed = qwen_kv_bytes(basalt, copy, env, 65536)
                     full = qwen_kv_bytes(basalt, copy, env, 262144)
                     if not 0 < streamed < full:

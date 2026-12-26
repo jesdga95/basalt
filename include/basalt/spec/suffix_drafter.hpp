@@ -6,8 +6,9 @@
 //
 // Index: every trigram of the history (prompt + accepted output) maps to its WAYS most recent end positions in an
 // open-addressing table, and so does every LONG_ORDER-gram in a second one: a common trigram's few slots
-// fill with recent repeats, while the longer key still finds an old source of the text being quoted. The tables double as
-// the history grows, up to 128 to 256 bytes per token of capacity (8 more per token used); appends are amortized O(1).
+// fill with recent repeats, while the longer key still finds an old source of the text being quoted. A slot holds the
+// latest position itself; only a repeated key takes an entry in older_ for the others. The tables double as the history
+// grows; appends are amortized O(1).
 // A proposal checks the candidates of both, extends each match backwards up to `max_match`, and takes the longest
 // (most recent on ties). Matches shorter than `min_match` propose nothing.
 // A generation that quotes its input follows one source position for hundreds of tokens, so the drafter also keeps
@@ -16,7 +17,6 @@
 // last_match, and every rebuild of the history clears it.
 #pragma once
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -25,69 +25,21 @@
 
 namespace basalt::spec {
 
-inline constexpr size_t kVoteHistory = 512;
-
-/// A greedy verifier may try a repeated successor when the drafter is unsure.
-/// Use only the request's consumed tokens for votes. A prefix inside the proposed
-/// window supplies the query, so the first disagreement still ends the window.
-inline bool repeated_successors(const int32_t* history, size_t count, int32_t* window, int width, const float* confidence) {
-    if (count < 4 || width < 2) return false;
-    const size_t start = count > kVoteHistory ? count - kVoteHistory : 0;
-    int32_t a = history[count - 2], b = history[count - 1];
-    bool changed = false;
-    for (int j = 1; j < width; ++j) {
-        const int32_t c = window[j - 1];
-        if (confidence[j - 1] < 0.95f) {
-            unsigned matches = 0;
-            int32_t next = 0;
-            for (size_t i = start + 3; i < count; ++i) {
-                if (history[i - 1] != c || history[i - 2] != b || history[i - 3] != a) continue;
-                if (matches && next != history[i]) {
-                    matches = 0;
-                    break;
-                }
-                next = history[i];
-                ++matches;
-            }
-            if (matches >= 2 && next != window[j]) {
-                window[j] = next;
-                changed = true;
-            }
-        }
-        a = b;
-        b = c;
-    }
-    return changed;
-}
-
-/// Copy a complete continuation only if at least two earlier occurrences of
-/// the triple agree on all positions. Ignore occurrences with an incomplete tail.
-inline bool repeated_window(const int32_t* history, size_t count, int32_t anchor, int32_t* out, int n) {
-    if (n <= 0 || count < 3 + (size_t) n) return false;
-    const size_t start = count > kVoteHistory ? count - kVoteHistory : 0;
-    const int32_t a = history[count - 2], b = history[count - 1];
-    const int32_t* vote = nullptr;
-    unsigned matches = 0;
-    for (size_t i = start + 3; i <= count - (size_t) n; ++i) {
-        if (history[i - 1] != anchor || history[i - 2] != b || history[i - 3] != a) continue;
-        if (vote && !std::equal(vote, vote + n, history + i)) return false;
-        vote = history + i;
-        ++matches;
-    }
-    if (matches < 2) return false;
-    std::copy(vote, vote + n, out);
-    return true;
-}
-
 class SuffixDrafter {
 public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
 
-    /// Only extend greedy copies. A sampled continuation tends to diverge early, leaving most of
-    /// a wide verification unused. Keep the regular window at a short tail or under a grammar.
-    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained) {
-        if (!greedy || constrained || room <= neural) return neural;
+    /// The rows a copy may fill. A greedy, unconstrained one takes the verifier's whole width. A sampled continuation, or
+    /// one under a grammar, tends to diverge earlier, leaving most of a wide verification unused: it goes as wide as
+    /// `wide_cap`, the width its own copies have earned (WideCopy, draft_policy.hpp; 0: the regular window). Keep the
+    /// regular window at a short tail.
+    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained, int wide_cap = 0) {
+        if (room <= neural) return neural;
+        if (!greedy || constrained) {
+            if (wide_cap <= neural || lookup <= neural) return neural;
+            if (wide_cap < lookup) lookup = wide_cap;
+        }
         return room < lookup ? (int) room : lookup;
     }
 
@@ -126,6 +78,11 @@ public:
     int propose_series(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
                        const std::function<int32_t(std::string_view)>& piece, bool prompt_numbers = false) const;
 
+    /// Reordered fields from the prompt, when three completed reply rows agree on one mapping.
+    /// A control token has no bytes. The encoder uses only immutable tables and local scratch.
+    int propose_fields(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
+                       const std::function<bool(std::string_view, std::vector<int32_t>&)>& encode) const;
+
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
     size_t size() const { return hist_.size(); }
@@ -133,12 +90,12 @@ public:
 private:
     struct Slot {
         uint64_t key = 0;             // trigram hash + 1 (0 = empty)
-        uint32_t pos[WAYS] = {};      // end positions, most recent first
-        uint8_t n = 0;
+        uint32_t latest = 0;          // most recent end position (0 = none: the first trigram ends at 2)
+        uint32_t older = 0;           // index + 1 into older_ (0 = the key was seen once)
     };
     Slot* find_slot(std::vector<Slot>& table, uint64_t key, bool insert);
     const Slot* find_slot_ro(const std::vector<Slot>& table, uint64_t key) const;
-    static void push(Slot* s, size_t end);
+    void push(Slot* s, size_t end);
     uint64_t key_at(size_t end) const;
     uint64_t long_key_at(size_t end) const;
     void grow();   // both tables twice as wide, the keys in again
@@ -149,6 +106,10 @@ private:
     std::vector<int32_t> hist_;
     static constexpr uint32_t kLongBit = 1u << 31;
     std::vector<Slot> table_, long_;
+    struct Older {
+        uint32_t pos[WAYS - 1] = {};  // the end positions before latest, most recent first (0 = none)
+    };
+    std::vector<Older> older_;
     std::vector<uint32_t> dirty_;   // the slots in use (long table flagged), so a reset clears only those
     size_t mask_ = 0;
     static constexpr size_t kFirstCap = 1u << 13;   // the tables start this wide and double with the history

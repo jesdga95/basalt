@@ -104,7 +104,6 @@ void Verifier::apply_lazy() {
 bool Verifier::commit_begun() const {
     const Clock::time_point t0 = Clock::now();
     while (*(volatile uint32_t*) h_pend_ != commit_epoch_) {
-        basalt::platform::cpu_relax();
         if (ms_since(t0) > 0.5) return false;
     }
     return true;
@@ -118,9 +117,8 @@ void Verifier::order_after_commit(bool solo) {
 // The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
 // blocks that claim them one at a time (the next window's finisher claims what is left).
 bool Verifier::capture_commit_bucket(int b, std::string& err) {
-    const int slot = commit_slot();
-    cudaGraphExec_t& exec_c = commit_exec_[slot][b];
-    bool& stale_c = stale_commit_[slot][b];
+    cudaGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0][b];
+    bool& stale_c = stale_commit_[lazy_on() ? 1 : 0][b];
     if (exec_c != nullptr && !stale_c) return true;
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
@@ -229,10 +227,8 @@ bool Verifier::commit_defer(int n_keep, std::string& err) {
     if (!commit_flush(err) || !commit(n_keep, err, 2)) return false;
     commit_deferred_ = n_keep;
     // the commit follows the window, not the drafts queued behind it on cs_: its graph runs beside them
-    if (!go_recorded_) {
-        if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) { err = "verify: commit event failed"; return false; }
-        go_recorded_ = true;
-    }
+    if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) { err = "verify: commit event failed"; return false; }
+    go_recorded_ = true;
     return true;
 }
 
@@ -246,9 +242,8 @@ bool Verifier::commit_flush(std::string& err) {
 bool Verifier::commit_early(std::string& err) {
     static const bool on = basalt::core::exp_flag("commit_early", 0) != 0;
     // the previous epoch's graph has read h_commit_ once its begin kernel ran (h_pend_)
-    const int slot = commit_slot();
     if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || tp_peer_ != nullptr || !g_commit_async || gs_split_ ||
-        commit_deferred_ != 0 || commit_exec_[slot][0] == nullptr || stale_commit_[slot][0] ||
+        commit_deferred_ != 0 || commit_exec_[lazy_on() ? 1 : 0][0] == nullptr || stale_commit_[lazy_on() ? 1 : 0][0] ||
         !commit_begun())
         return true;
     if (!commit(1, err, 1)) return false;
@@ -292,7 +287,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         if (!go_recorded) cudaEventRecord(ev_commit_go_, cs_);
         cudaStreamWaitEvent(cm_, ev_commit_go_, 0);
         decode_events().record(DecodeEvents::kCommitPre, cm_);
-        const cudaError_t le = cudaGraphLaunch(commit_exec_[commit_slot()][commit_bucket(n_keep)], cm_);
+        const cudaError_t le = cudaGraphLaunch(commit_exec_[lazy_on() ? 1 : 0][commit_bucket(n_keep)], cm_);
         decode_events().record(DecodeEvents::kCommitPost, cm_);
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
         if (gs_split_ && gs_live_) {   // the peer's heads, on its stream behind its window

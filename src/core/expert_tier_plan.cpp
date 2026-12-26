@@ -204,6 +204,7 @@ bool ExpertTier::finish_bulk() {
         }
         if (ext_zero_pending_) {   // its zeroing was part of the failed batch; a later grow opens it again
             ext_.close();
+            direct_phys_.clear();
             ext_cap_.clear();
             ext_per_layer_ = 0;
             owner_.resize((size_t) nb);
@@ -303,18 +304,36 @@ bool ExpertTier::restore(bool ranked_too) {
     return finish_bulk();
 }
 
-void ExpertTier::shrink() {
+void ExpertTier::shrink() { shrink_ext(0); }
+
+void ExpertTier::shrink_ext(int64_t keep_bytes) {
+    if (!kept_direct_.empty()) {
+        kept_direct_.clear();
+        ext_.close();
+    }
     if (ext_per_layer_ == 0) return;
     settle();
     const int64_t nb = base_slots();
     for (int l = 0; l < n_layers_; ++l) recall(l, nb + (int64_t) l * ext_per_layer_, ext_per_layer_);
+    int64_t kept = 0;
+    if (keep_bytes > 0 && !tier_failed_) {
+        std::string err;
+        if (keep_bytes >= ext_.mapped_bytes()) kept = ext_.slots();
+        else if (ext_.shrink(keep_bytes, err)) kept = ext_.slots_within(ext_.mapped_bytes() - ExpertCache::kReadPast);
+        if (kept) kept_direct_.assign(res_.size(), -1);
+    }
     for (int64_t s = nb; s < (int64_t) owner_.size(); ++s) {
         const int32_t o = owner_[(size_t) s];
-        if (o >= 0) res_[(size_t) ((s - nb) / ext_per_layer_) * n_expert_ + o] = -1;
+        if (o < 0) continue;
+        const size_t idx = (size_t) ((s - nb) / ext_per_layer_) * n_expert_ + o;
+        const int32_t phys = direct_phys_.empty() ? (int32_t) (s - nb) : direct_phys_[(size_t) (s - nb)];
+        if (phys < kept) kept_direct_[idx] = phys;
+        res_[idx] = -1;
     }
     owner_.resize((size_t) nb);
     busy_.resize((size_t) nb);
-    ext_.close();
+    direct_phys_.clear();
+    if (!kept) ext_.close();
     ext_cap_.clear();
     ext_per_layer_ = 0;
 }
@@ -909,10 +928,12 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     open_fetch_scratch(/*after_reclaim=*/token_ > 0);
     return true;
 }
-
 void ExpertTier::grow_start() {
-    if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
-    const int64_t n = ext_n_;
+    if (ext_per_layer_ >= ext_n_ || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
+    const int64_t n = fit_ext_slots(ext_n_);
+    if (keeping_for_prompt() && ext_.full_slots() != n * n_layers_) shrink_ext(0);   // a new stride needs a new arena
+    if (n <= ext_per_layer_) return;
+    if (ext_per_layer_ > 0) shrink_ext(0);
     std::vector<int64_t> slot_bytes;
     std::vector<uint64_t> caps;
     bool any_tiered = false;
@@ -933,7 +954,7 @@ void ExpertTier::grow_start() {
             for (int64_t s = 0; s < n; ++s) slot_bytes.push_back((int64_t) s_.layers[(size_t) l].blob_bytes);
     }
     std::string err;
-    if (!ext_.open_sized(slot_bytes, n_layers_, n_expert_, err, copy_stream_)) {
+    if (!open_extension(slot_bytes, err)) {
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot take back its %lld slots per layer beside the prompt workspaces: %s",
                           (long long) n, err.c_str());
         return;
@@ -949,14 +970,11 @@ void ExpertTier::grow_start() {
     else if (recalled()) restore_enqueue(true);   // what a shrink or lend took off the card goes back first
     else seed_copies_enqueue(n, /*base_shares=*/false);
 }
-
 bool ExpertTier::grow_finish() { return finish_bulk(); }
-
 void ExpertTier::grow() {
     grow_start();
     grow_finish();
 }
-
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
@@ -969,8 +987,10 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
         closed += tiered_copies ? (tiered_base_bytes(planned_per_layer_) - tiered_base_bytes(per_layer_))
                                 : (uint64_t) (planned_per_layer_ - per_layer_) * one_each_;
     }
-    if (ext_per_layer_ == 0 && ext_n_ > 0)
-        closed += any_per_expert() ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_;
+    if (ext_per_layer_ < ext_n_ && ext_n_ > 0)
+        closed += any_per_expert() ? tiered_ext_bytes(ext_n_) - (ext_per_layer_ ? tiered_ext_bytes(ext_per_layer_) : 0)
+                                   : (uint64_t) (ext_n_ - ext_per_layer_) * one_each_;
+    if (!kept_direct_.empty()) closed -= std::min(closed, (uint64_t) ext_.mapped_bytes());
     if (closed == 0) return 0;
     return closed + free_floor_ > free_bytes ? closed + free_floor_ - free_bytes : 0;
 }

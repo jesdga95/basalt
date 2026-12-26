@@ -19,14 +19,27 @@ size_t scratch_bytes(int64_t rows, int max_columns);
 
 /// For column c < columns: source row r(c) = (c / per) * block + (block - per) + c % per of `x` (BF16 [..][kHidden]; per =
 /// block: every row) gets the head's 16 best rows by score code . x * scale in `out` + r(c) * stride, row_logprobs'
-/// layout: [0] exact cancellation-free tail log-sum-exp over scored rows not in the top 16 (-inf when <= 16 rows are
-/// scored; quiet NaN when screening skips rows or need_tail is false), [1] zero, [2 + 2j] the j-th row (int bits), [3 + 2j] its score,
-/// the best first, the lower row on a tie.
+/// layout: [0], [1] zero, [2 + 2j] the j-th row (int bits), [3 + 2j] its score, the best first, the lower row on a tie.
 /// `row_ids` (device, `rows` entries; null: every row of the head, `rows` of them): the rows the call scores, position p
 /// scoring head row row_ids[p] (a negative entry scores nothing) and naming it by that row. A list whose length is a
-/// multiple of 128 takes the few-column producers; large sliced lists (>= 65536 rows) run lossless 6-bit (i8p::hi6)
-/// screening before exact scoring of surviving rows.
+/// multiple of 128 takes the few-column producers.
 void run(const uint16_t* x, int columns, int block, int per, const uint8_t* planes, const float* row_scales,
-         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream, bool need_tail = true);
+         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream);
+
+/// Bytes for the 2-bit screening copy of `rows` listed rows, and scratch for run_screened over up to `max_columns`.
+size_t screen_bytes(int64_t rows);
+size_t screen_scratch_bytes(int64_t rows, int max_columns);
+
+/// Pack copy rows [row0, row0 + n) into `screen` (screen_bytes(n_cap) bytes) from `planes` and `row_scales`.
+/// When `row_ids` is non-null, copy row r is packed from head row row_ids[r]; a negative entry leaves the row unchanged.
+void screen_pack(const uint8_t* planes, const float* row_scales, const int32_t* row_ids, int64_t row0, int64_t n,
+                 void* screen, int64_t n_cap, void* stream);
+
+/// Two-stage screened top-16 per column: quantizes BF16 activations, streams the 2-bit copy once per chunk of up to 32
+/// columns on int8 tensor cores, and rescores each column's near-best candidates (up to 128) exactly from `planes` and
+/// `row_scales`. Same mapping and output layout as `run`.
+void run_screened(const uint16_t* x, int columns, int block, int per, const void* screen, const uint8_t* planes,
+                  const float* row_scales, const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch,
+                  void* stream);
 
 }  // namespace basalt::kernels::head_topk

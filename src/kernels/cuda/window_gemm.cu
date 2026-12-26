@@ -17,6 +17,7 @@
 #include <tuple>
 #include <utility>
 
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::kernels::wgemm {
@@ -227,16 +228,9 @@ std::atomic<int> plan_dev{-1};   // plan_device
 
 // the SM count of the device that plans (plan_device's, else the current one)
 int sm_count() {
-    static std::mutex mu;
-    static std::map<int, int> known;
-    int dev = plan_dev.load(std::memory_order_relaxed);
-    if (dev < 0) cudaGetDevice(&dev);
-    std::lock_guard<std::mutex> lock(mu);
-    const auto it = known.find(dev);
-    if (it != known.end()) return it->second;
-    int v = 0;
-    cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
-    return known[dev] = v > 0 ? v : 1;
+    const int dev = plan_dev.load(std::memory_order_relaxed);
+    const int sms = cuda_launch::device_sms(dev);
+    return sms > 0 ? sms : 1;
 }
 
 // blocks of k that fit on the planning device at once: its blocks per SM (the same on every card of the architecture,
@@ -479,7 +473,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     const int64_t pr = part_rows(c);
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
-    const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
+    const int nt = T > 48 ? 8 : T > 32 ? 6 : (T + 7) / 8;   // 8-column tiles; a row's sums are the same in any
     // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
     const bool wide = c.fmt == Format::Nvfp4;
     const Kernel& k = !wide ? kernel_for(c, nt)

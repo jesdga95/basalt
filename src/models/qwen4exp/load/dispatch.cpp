@@ -26,7 +26,6 @@ int dispatch(Context& context) {
     auto& wt = *context.wt;
     auto& d_mrope = *context.d_mrope;
     auto& mrope_host = *context.mrope_host;
-    auto& cvec_summary = *context.cvec_summary;
     auto& ss = *context.ss;
     auto& main_stream = *context.main_stream;
     auto& main_cs = *context.main_cs;
@@ -59,6 +58,10 @@ int dispatch(Context& context) {
     auto& xcache = *context.xcache;
     auto& peer = *context.peer;
     auto& xpeers = *context.xpeers;
+    if (!adapters_placed(context, err)) {
+        basalt::log::error("basalt generate", "%s", err.c_str());
+        return 1;
+    }
     auto& drive = *context.drive;
     auto& host_res = *context.host_res;
     auto& res_put = context.res_put;
@@ -154,9 +157,9 @@ int dispatch(Context& context) {
     }
     if (!o.serve && !g.dense()) report_expert_tiers();
     if (o.serve) {
-        // read before the declaration below: inside its initializer `context` names the serve context itself
         const uint64_t window_arena_planned = context.window_arena_planned;
-        basalt::models::qwen4exp::serve::Context context{
+        const double peer_link_gbps = context.peers ? context.peers->link_gbps(1) : 0.0;
+        basalt::models::qwen4exp::serve::Context serving{
             .o = o,
             .ppl_base = ppl_base,
             .ppl_out = ppl_out,
@@ -169,6 +172,7 @@ int dispatch(Context& context) {
             .no_spec = no_spec,
             .err = err,
             .main_link_gbps = main_link_gbps,
+            .peer_link_gbps = peer_link_gbps,
             .g = g,
             .K = K,
             .profile = profile,
@@ -178,12 +182,12 @@ int dispatch(Context& context) {
             .wt = wt,
             .d_mrope = d_mrope,
             .mrope_host = mrope_host,
-            .cvec_summary = cvec_summary,
             .ss = ss,
             .main_stream = main_stream,
             .main_cs = main_cs,
             .ple_table = ple_table,
             .vis_enc = vis_enc,
+            .aux_vis_enc = context.aux_vis_enc,
             .stages = stages,
             .last_st = last_st,
             .tp = tp,
@@ -234,7 +238,7 @@ int dispatch(Context& context) {
             .tier_spill = tier_spill,
             .report_expert_tiers = report_expert_tiers,
         };
-        return basalt::models::qwen4exp::serve::run(context);
+        return basalt::models::qwen4exp::serve::run(serving);
     }
 
 

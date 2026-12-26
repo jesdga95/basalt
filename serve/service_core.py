@@ -17,6 +17,7 @@ from serve.engine.image_source import ImageSources
 from serve.engine.vision import VIDEO_MAX_TOKENS, Vision
 from serve.config import GRAMMAR_DEFAULT
 from serve.monitor import Monitor
+from serve.image_ids import ImageIds
 
 
 # trailing effort turn (effort_end): sentences for the non-default efforts
@@ -196,7 +197,7 @@ class ServiceCore:
     kv_formats = None                                   # the engine's --kv list for this model: supported, default, experimental
     card = None                                         # the console's model-menu facts: cards, KV type, slots
     vision_card = None                                  # the card of a numbered vision sidecar, beside the engine's
-    _effort_probe = None                                # (template, dialect, effort) -> effort_tiers()'s answer
+    _effort_probe = None                                # (template, dialect, effort) -> (effort_tiers()'s answer, native rejects)
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
 
@@ -337,6 +338,7 @@ class ServiceCore:
         self.embeddings = threading.local()           # this request's image embeddings file
         self.api_key = ""                              # when set, /v1/* requires it
         self.image_sources = ImageSources()             # --image-url-host and --image-dir; remote, as is any default
+        self.image_ids = ImageIds()
         self.images_lock = threading.Lock()
         self.images_waiting = 0                         # bytes of read images waiting for their turn to encode
         # put a non-default reasoning effort in a system turn before the answer so the cached prefix survives

@@ -2,7 +2,8 @@
 // meta.dflash2; tools/convert/dflash2_attach.py).
 //
 // Its context is the target: for a few target layers (the taps), the next layer's block input (the hyper-connection
-// read's mixed rows, before attention), per position, projected (fc over the taps side by side), normed (hidden_norm)
+// read's mixed rows, before attention) or, for a drafter with mean_layers, the mean of the completed layer's hyper-connection
+// streams, per position, projected (fc over the taps side by side), normed (hidden_norm)
 // and, per drafter layer, keyed (k_proj, k_norm, RoPE) and valued (v_proj) into that layer's ring of `window`
 // positions.  A draft is one block of `block` rows at the positions pos .. pos + block - 1: the target's embedding of
 // the anchor (the token at pos), then of the mask token.  Each sliding-window layer wraps its attention and its SwiGLU
@@ -27,7 +28,6 @@
 
 #include "basalt/kernels/q8_mma.hpp"
 
-#include "basalt/core/draft_cum.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -66,10 +67,45 @@ struct Dflash2Config {
     int rank = 0, top_k = 0;
     bool causal = false;
     float theta = 0.0f, eps = 1e-6f;
-    std::vector<int> targets;   ///< zero-based ids of the target layers it taps (each through the next layer's block input), in the fc's order
+    std::vector<int> targets;   ///< zero-based ids of the target layers it taps, in the fc's order
+    bool hc_mean = false;       ///< a tap is the mean of the layer's streams, not the next layer's block input
     /// meta.dflash2 of a pack, checked against the target's widths; false with `err` when it cannot run.
     static bool from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& out,
                           std::string& err);
+};
+
+// Host decisions for the draft graphs.
+struct Dflash2GraphCache {
+    struct Batch {
+        std::vector<int> key;   // [out0, block, sess[0..count-1]]
+        cudaGraphExec_t exec = nullptr;
+        bool tried = false;
+    };
+    static constexpr size_t kMaxBatch = 16;
+    std::vector<Batch> batches;
+
+    Batch* find(int out0, int block, const int* sess, int count) {
+        for (Batch& g : batches)
+            if (g.key.size() == (size_t) count + 2 && g.key[0] == out0 && g.key[1] == block &&
+                std::equal(sess, sess + count, g.key.begin() + 2))
+                return &g;
+        return nullptr;
+    }
+
+    Batch* admit(int out0, int block, const int* sess, int count) {
+        if (Batch* g = find(out0, block, sess, count)) return g;
+        if (batches.size() >= kMaxBatch) return nullptr;
+        Batch& g = batches.emplace_back();
+        g.key.reserve((size_t) count + 2);
+        g.key.push_back(out0);
+        g.key.push_back(block);
+        g.key.insert(g.key.end(), sess, sess + count);
+        return &g;
+    }
+
+    static bool position_ok(int64_t pos, int block, int window, int64_t from) {
+        return pos >= 0 && pos <= INT_MAX - block && (from <= 0 || pos - window >= from);
+    }
 };
 
 class Dflash2Drafter {
@@ -78,28 +114,8 @@ public:
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
-
-    /// Maximize expected accepted rows per unit time for a sampled resident block.
-    /// The drafter and anchor together cost about fourteen marginal target rows.
-    /// The second row starts packed kernels and costs an extra half row, recovered
-    /// at the third. Compare all prefixes because the marginal cost can fall.
-    static int sampled_window(const float* chance, int n, int cap, DraftCumTable table, float scale) {
-        constexpr float fixed = 14.f;
-        int width = 1;
-        float reach = 1.f, expected = 1.f;
-        float best = 1.f, cost = fixed;
-        for (int i = 1; i < cap && i <= n; ++i) {
-            reach *= draft_cum_acc(table, chance[i - 1]);
-            expected += reach;
-            const float next = fixed + ((float) i + (i == 1 ? .5f : 0.f)) * scale;
-            if (expected * cost > best * next) {
-                best = expected;
-                cost = next;
-                width = i + 1;
-            }
-        }
-        return width;
-    }
+    /// Before bind, return the optional selector pins if the verifier needs them.
+    bool release_selector_pins();
 
     /// The bytes `load` and `bind` place on the device for `sessions` sessions and windows of up to `window_rows` rows
     /// (weights, session 0's ring set, the lanes, the scratch of `sessions` batch slots, the head's top-k scratch for an
@@ -194,14 +210,6 @@ public:
         draw.q_ids = draw.temperature > 0.0f ? ids + off : nullptr;
         draw.q_p = draw.temperature > 0.0f ? p + off : nullptr;
     }
-    /// Pre-captures solo commit graphs for `sess` (n = 1..min(block, lane 0 rows)) on an idle device.
-    bool warm_commit_graphs(int sess, std::string& err) { return warm_commit_graphs_impl(sess, err); }
-    /// True when lane-0's commit body for `sess` (`n` rows) can be captured inline inside a verify window graph.
-    bool can_inline_commit(int sess, int n) const;
-    /// Emits lane-0's commit body for `sess` (`n` rows, reading `d_commit_pos`) onto `s` inside an enclosing graph.
-    bool record_inline_commit(int sess, int n, cudaStream_t s, bool allow_pdl, std::string& err);
-    /// Stages `h_commit_pos` and updates `from_[sess]` before launching a graph containing `record_inline_commit`.
-    void stage_inline_commit(int sess, int n, int64_t pos);
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     bool take(cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
     static bool batch_plan_valid(const int* sess, int count) {
@@ -234,6 +242,7 @@ public:
     int64_t rounds = 0;
 
 private:
+    friend struct VerifierDiskTestAccess;
     /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its FP32 multiplier).
     struct Mat {
         const uint8_t* w = nullptr;
@@ -254,18 +263,17 @@ private:
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
                     std::string& err, const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
     bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
-    void emit_solo_draft(int sess, cudaStream_t s);
     bool retire_scratch(std::string& err);
-    static bool vram_allows_graph();
-    void sync_selector_ctx(const Dflash2CtxRows::Upload& u, cudaStream_t s);
-    bool emit_commit_body(int sess, int n, cudaStream_t s, std::string& err, bool allow_pdl = true);
-    bool warm_commit_graphs_impl(int sess, std::string& err);
-    bool try_commit_after_graph(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err, bool& ok);
-    bool try_commit_window_graph(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, int T,
-                                 cudaStream_t s, std::string& err, bool& ok);
-    void pre_attn(int l, cudaStream_t s, bool fused_norm = false);
-    void post_attn(int l, cudaStream_t s, const float* next_norm = nullptr, int next_norm_row0 = 0);
-    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in, bool fused_norm = false);
+    static bool draft_ok(cudaError_t rc, std::string& err);
+    static bool graph_room();
+    void emit_solo(int sess, cudaStream_t s);
+    bool solo_graph(int sess, cudaStream_t s, cudaGraphExec_t& exec, std::string& err);
+    bool draft_graph(int sess, int32_t anchor, int64_t pos, cudaStream_t s, const kernels::CandidateDraw* draw_in, bool& launched,
+                     std::string& err);
+    void pre_attn(int l, cudaStream_t s, bool normed);   // layer l from its input (its normed rows, with `normed`) up to q, k and v
+    void post_attn(int l, cudaStream_t s);   // layer l from its attention's output to its output and the normed rows after it
+    // the head's candidates and the path through them, drawn as `draw_in` says, or draw_dev (device memory) when given
+    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in, const kernels::CandidateDraw* draw_dev = nullptr);
     void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr);
     void run_part(int k, cudaStream_t s);
 
@@ -275,10 +283,8 @@ private:
     uint8_t* w_ = nullptr;   // the section's bytes on the device
     Mat fc_, sel_h_;
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
-    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables in mapped host memory)
+    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables)
     const int32_t* col_of_ = nullptr;
-    uint16_t *pred_rw_ = nullptr, *succ_rw_ = nullptr;
-    int32_t *col_of_rw_ = nullptr, *ctx_slot_dev_ = nullptr;
     const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
     void* lane1_taps_host_ = nullptr;   // mapped pinned host taps for lane 1
@@ -296,23 +302,21 @@ private:
         int scratch_rows = 0;  // per-call scratch rows (chunked when < rows)
         int kv_rows = 0;   // rows of kb and vb
         uint16_t* taps = nullptr;
-        void* act = nullptr;   // bf16 rows for the window gemm: `rows` x n_embd, lane 0's also a draft's rows
+        void* act = nullptr;   // bf16 rows for the window gemm: `rows` x (targets * n_embd), lane 0's also a draft's rows
         float *ctx = nullptr, *kb = nullptr, *vb = nullptr;   // kb / vb: the K and V rows of kv_layers' layers at once
         int32_t* pos3 = nullptr;
-        int32_t* h_pos = nullptr;   // pinned, a ring of kStages * scratch_rows rows: the commits between two syncs fit in it
-        int32_t *h_commit_pos = nullptr, *d_commit_pos = nullptr;   // fixed mapped staging for captured solo commit
-        int32_t *h_cw_pos = nullptr, *d_cw_pos = nullptr;           // fixed mapped staging for captured commit_window
+        int32_t* h_pos = nullptr;   // pinned, a ring of kStages * scratch_rows rows
         int64_t at = 0;
         kernels::wgemm::Workspace ws;
     };
     static constexpr int kStages = 4;
     Lane lane_[2];
+    bool device_taps(Lane& ln, const uint16_t* taps, int row0, int n, cudaStream_t s, const uint16_t*& rows, std::string& err);
     int kv_layers(const Lane& ln, int T) const;
     void kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const;
     cudaStream_t own_ = nullptr;   // lane 1's stream
     cudaStream_t early_ = nullptr;   // commit_after's
     cudaEvent_t early_done_ = nullptr;
-    bool early_done_recorded_ = false;
     void* act_ = nullptr;
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
@@ -350,21 +354,10 @@ private:
     float* q_p_ = nullptr;
     kernels::CandidateDraw* d_draws_ = nullptr;   // [kBatchSlots] per-slot CandidateDraw on device
     kernels::CandidateDraw* h_draws_ = nullptr;   // pinned host staging for d_draws_
-    kernels::CandidateDraw* d_solo_draw_ = nullptr;
-    struct SoloCtl {
-        kernels::CandidateDraw draw;
-        uint32_t take_seq;
-        int32_t meta[4 * Dflash2Config::kMaxBlock];   // [tokens[B], pos3[3 * B]]
-    };
-    SoloCtl* h_solo_ctl_ = nullptr;
-    SoloCtl* m_solo_ctl_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
-    int32_t *h_meta_ = nullptr, *h_ids_ = nullptr, *m_ids_ = nullptr;   // pinned (ids/conf mapped for solo signal)
-    float *h_conf_ = nullptr, *m_conf_ = nullptr;
-    uint32_t *h_take_done_ = nullptr, *m_take_done_ = nullptr;
-    uint32_t take_seq_ = 0, take_want_seq_ = 0;
-    bool solo_graph_in_flight_ = false;
+    int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
+    float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
     int blk_ = 0;               // the block of the batch draft in flight (batch_block), its drafts blk_ - 1 a slot
@@ -375,29 +368,29 @@ private:
     // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
     bool df_batch_graph_on_ = true;
     bool batch_warmed_ = false;
-    bool solo_warmed_ = false;
-    bool solo_vram_declined_ = false;
-    static constexpr size_t kMaxSoloGraphs = 16;
-    struct BatchGraph {
-        std::vector<int> key;   // [out0, sess[0..count-1]]
-        cudaGraphExec_t exec = nullptr;
-        bool tried = false;
-    };
-    std::vector<BatchGraph> batch_graphs_;
-    struct CommitGraph {
-        int sess = -1, n = 0;
-        cudaGraphExec_t exec = nullptr;
-    };
-    std::vector<CommitGraph> commit_graphs_;
-    std::vector<BatchGraph> commit_win_graphs_;
-    bool cw_warmed_ = false;
+    bool graph_position_ok(int sess, int64_t pos, int block);
+    Dflash2GraphCache graph_cache_;
+    std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
+    // the solo draft as one graph a session (dflash2_solo.cpp), and what it exchanges with the host in mapped memory
     struct SoloGraph {
         int sess = -1;
-        cudaGraphExec_t exec = nullptr;
-        bool tried = false;
+        cudaGraphExec_t exec = nullptr;   // null: its capture failed
     };
-    std::vector<SoloGraph> solo_graphs_;
-    std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
+    static constexpr size_t kMaxSoloGraphs = 16;
+    std::vector<SoloGraph> solo_graphs_;   // the most recently used last
+    bool solo_warmed_ = false;     // a draft has run every kernel once
+    bool solo_declined_ = false;   // the card had no room for a graph
+    bool solo_signalled_ = false;  // the draft in flight ends with its number in `done`
+    struct SoloIo {
+        kernels::CandidateDraw draw;
+        uint32_t seq = 0;
+        int32_t meta[4 * Dflash2Config::kMaxBlock] = {};   // the block's tokens, then three positions a row
+        int32_t ids[Dflash2Config::kMaxBlock] = {};
+        float conf[Dflash2Config::kMaxBlock] = {};
+        alignas(64) uint32_t done = 0;
+    };
+    SoloIo *h_solo_ = nullptr, *m_solo_ = nullptr;
+    kernels::CandidateDraw* d_solo_draw_ = nullptr;
     bool graphs_ = true;
 };
 

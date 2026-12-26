@@ -53,6 +53,13 @@ int dense_tc_pair_mask();
 bool dense_sk_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1, const void* x) noexcept;
 void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in, int ncols,
               void* stream);
+struct DenseSkMmaPlan {
+    int bm = 0, bn = 0, st = 0;   // zero when falling back to dense_sk<1..8>
+    bool rows_on_x = false;
+};
+/// The wide MMA tile (BM, BN, ST) dense_sk picks for this shape, alignment, and SM count.
+DenseSkMmaPlan dense_sk_mma_plan(int n_in, int ncols, int n_out0, int n_out1, const void* x, int sms,
+                                 bool discrete = false) noexcept;
 /// One half (0: query rows, 1: gate rows) of an int8-row head-paired projection (heads of 512 rows: 256 query, 256
 /// gate) at n_in = 2048, ncols 1..8, 16-byte aligned w and x_q8_1; matches dense_sk bit for bit.  blocks: grid limit
 /// (0: one CTA per 16-row tile for half 0, the gate SM share for half 1).

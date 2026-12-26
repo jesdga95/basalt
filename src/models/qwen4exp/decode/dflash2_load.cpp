@@ -32,7 +32,7 @@ namespace wg = basalt::kernels::wgemm;
 namespace {
 
 // A lane's buffers: tap and scratch rows, lane 0's also a draft of `draft_rows` rows.  act: bf16 values, the
-// widest of a commit's packed taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
+// widest of a commit's staged taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
 // V) rows kv_layers' layers take at once, or a draft's.
 struct LaneSize {
     Dflash2Drafter::TapLayout taps;
@@ -81,7 +81,10 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     const Json* th = d->get("rope_theta");
     const Json* eps = d->get("eps");
     const Json* causal = d->get("causal");
-    const Json* t = d->get("target_layers");
+    // a drafter of the streams' mean names its layers in a key of its own: an engine that knows only block inputs refuses it
+    const Json* t = d->get("mean_layers");
+    c.hc_mean = t != nullptr;
+    if (!c.hc_mean) t = d->get("target_layers");
     if (!ok || th == nullptr || eps == nullptr || causal == nullptr || t == nullptr || !t->is_array()) {
         err = "dflash2: meta.dflash2 lacks a setting";
         return false;
@@ -93,6 +96,8 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     if (t->count != t->items.size()) { err = "dflash2: more target layers than the engine reads"; return false; }
     for (const Json& x : t->items) {
         if (!dflash2_target_ok(x, g.n_layers)) { err = "dflash2: a target layer outside the model"; return false; }
+        // the windows add the n-gram rows to layer 0's streams before the tap, the prompt chunks after it
+        if (c.hc_mean && x.u == 0) { err = "dflash2: layer 0 has no hc_mean"; return false; }
         c.targets.push_back((int) x.u);
     }
     if (c.block < 2 || c.block > Dflash2Config::kMaxBlock || c.layers < 1 || c.head_dim != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
@@ -129,10 +134,11 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     // the solo draft's mask-token rows and candidate_path's pair scores
     const uint64_t solo = (uint64_t) (c.block - 1) * N * 4 + kernels::candidate_path_pair_floats(c.block - 1, c.top_k) * 4;
     const uint64_t att = kernels::gqa_decode_scratch_floats(cap + c.block, (int) rows, c.n_head, c.head_dim) * 4;
-    // the head's top-k scratch (rows of an int8 head of these bytes, at most) and selector context-row VRAM mirror
-    const uint64_t topk = kernels::head_topk::scratch_bytes((int64_t) (head_bytes / (uint64_t) g.n_embd), (int) rows);
-    const uint64_t ctx_sel = (uint64_t) Dflash2CtxRows::kRows * ((uint64_t) c.rank * 4 + 4);
-    return section_bytes + rings + taps + topk + ctx_sel + solo + (uint64_t) rows * per_row + att + (64ull << 20);
+    // the head's top-k scratch (rows of an int8 head of these bytes, at most)
+    const int64_t head_rows = (int64_t) (head_bytes / (uint64_t) g.n_embd);
+    const uint64_t topk = std::max(kernels::head_topk::scratch_bytes(head_rows, (int) rows),
+                                   kernels::head_topk::screen_scratch_bytes(head_rows, (int) rows));
+    return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + (64ull << 20);
 }
 
 bool Dflash2Drafter::map_selector_codebooks(const uint16_t* pred, const uint16_t* succ, size_t bytes) {
@@ -161,32 +167,49 @@ bool Dflash2Drafter::map_selector_codebooks(const uint16_t* pred, const uint16_t
     return true;
 }
 
+bool Dflash2Drafter::release_selector_pins() {
+    if (!pred_host_ || !succ_host_) return false;
+    const size_t bytes = (size_t) sel_rows_ * c_.rank * sizeof(uint16_t);
+    bool ok = true;
+    auto* tables = static_cast<uint16_t*>(dev(2 * bytes, ok));
+    if (!tables) return false;
+    auto* next = tables + bytes / sizeof(uint16_t);
+    if (cudaMemcpy(tables, pred_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(next, succ_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    // Keep the listed rows. No graph has captured the unlisted rows' addresses yet.
+    pred_all_ = tables;
+    succ_all_ = next;
+    if (cudaFreeHost(pred_host_) != cudaSuccess) return false;
+    pred_host_ = nullptr;
+    if (cudaFreeHost(succ_host_) != cudaSuccess) return false;
+    succ_host_ = nullptr;
+    basalt::log::warn("basalt dflash2", "moved selector codebooks to the device to release %.1f MiB for verify staging",
+                      (double) (2 * bytes) / 1048576.0);
+    return true;
+}
+
 bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,
                                         std::string& err) {
     const size_t rank = (size_t) c_.rank, n = listed.size();
-    const size_t n_alloc = n + (size_t) Dflash2CtxRows::kRows;   // base rows + mirrored Dflash2CtxRows tail
+    // the listed tokens' rows on the device, and each token's row there (-1: not listed)
     std::vector<int32_t> col((size_t) sel_rows_, -1);
     std::vector<uint16_t> rows(n * rank);
     bool ok = true;
-    uint16_t* dp = (uint16_t*) dev(n_alloc * rank * 2, ok);
-    uint16_t* ds = (uint16_t*) dev(n_alloc * rank * 2, ok);
+    uint16_t* dp = (uint16_t*) dev(n * rank * 2, ok);
+    uint16_t* ds = (uint16_t*) dev(n * rank * 2, ok);
     int32_t* dc = (int32_t*) dev(col.size() * 4, ok);
-    int32_t* dst = (int32_t*) dev((size_t) Dflash2CtxRows::kRows * 4, ok);
     for (size_t i = 0; i < n; ++i) col[(size_t) listed[i]] = (int32_t) i;
-    for (auto [src, dst_p] : {std::pair{pred, dp}, std::pair{succ, ds}}) {
+    for (auto [src, dst] : {std::pair{pred, dp}, std::pair{succ, ds}}) {
         for (size_t i = 0; i < n; ++i) std::memcpy(&rows[i * rank], src + (size_t) listed[i] * rank, rank * 2);
-        ok = ok && cudaMemcpy(dst_p, rows.data(), rows.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess;
+        ok = ok && cudaMemcpy(dst, rows.data(), rows.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess;
     }
     ok = ok && cudaMemcpy(dc, col.data(), col.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
-    ok = ok && cudaMemset(dst, 0xff, (size_t) Dflash2CtxRows::kRows * 4) == cudaSuccess;
     if (!ok) { err = "dflash2: out of device memory for the selector's shortlist"; return false; }
-    pred_ = pred_rw_ = dp;
-    succ_ = succ_rw_ = ds;
-    col_of_ = col_of_rw_ = dc;
-    ctx_slot_dev_ = dst;
-    basalt::log::info("basalt dflash2", "selector rows of %zu listed tokens (+%lld ctx mirror) on the device, whole codebooks "
-                      "in %.1f MiB pinned host memory", n, (long long) Dflash2CtxRows::kRows,
-                      (double) ((size_t) sel_rows_ * rank * 4) / 1048576.0);
+    pred_ = dp;
+    succ_ = ds;
+    col_of_ = dc;
+    basalt::log::info("basalt dflash2", "selector rows of %zu listed tokens on the device, the whole codebooks in %.1f MiB of "
+                      "pinned host memory", n, (double) ((size_t) sel_rows_ * rank * 4) / 1048576.0);
     return true;
 }
 
@@ -415,15 +438,6 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         ln.pos3 = (int32_t*) dev((size_t) ln.scratch_rows * 3 * 4, ok);
         if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * ln.scratch_rows * 3 * 4, cudaHostAllocDefault) != cudaSuccess)
             ok = false;
-        if (ok && k == 0) {
-            const size_t pos_bytes = (size_t) ln.scratch_rows * 3 * 4;
-            const unsigned flags = cudaHostAllocMapped | (mapped_shared_ ? cudaHostAllocPortable : 0u);
-            if (cudaHostAlloc((void**) &ln.h_commit_pos, pos_bytes, flags) != cudaSuccess ||
-                cudaHostGetDevicePointer((void**) &ln.d_commit_pos, ln.h_commit_pos, 0) != cudaSuccess ||
-                cudaHostAlloc((void**) &ln.h_cw_pos, pos_bytes, flags) != cudaSuccess ||
-                cudaHostGetDevicePointer((void**) &ln.d_cw_pos, ln.h_cw_pos, 0) != cudaSuccess)
-                ok = false;
-        }
     }
     act_ = lane_[0].act;
     kb_ = lane_[0].kb;
@@ -487,23 +501,18 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     }
     d_draws_ = (kernels::CandidateDraw*) dev((size_t) kBatchSlots * sizeof(kernels::CandidateDraw), ok);
     d_solo_draw_ = (kernels::CandidateDraw*) dev(sizeof(kernels::CandidateDraw), ok);
-    const size_t solo_ctl_bytes = (sizeof(SoloCtl) + 63u) & ~63u;
+    if (ok && (cudaHostAlloc((void**) &h_solo_, sizeof(SoloIo), cudaHostAllocMapped) != cudaSuccess ||
+               cudaHostGetDevicePointer((void**) &m_solo_, h_solo_, 0) != cudaSuccess))
+        ok = false;
+    if (ok) *h_solo_ = SoloIo{};
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &m_ids_, h_ids_, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &m_conf_, h_conf_, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_take_done_, 64, cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &m_take_done_, h_take_done_, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_solo_ctl_, solo_ctl_bytes, cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &m_solo_ctl_, h_solo_ctl_, 0) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_draws_, (size_t) kBatchSlots * sizeof(kernels::CandidateDraw), cudaHostAllocDefault) !=
             cudaSuccess) {
         err = "dflash2: out of device memory for its rings and scratch";
         return false;
     }
-    std::memset(h_take_done_, 0, 64);
-    std::memset(h_solo_ctl_, 0, solo_ctl_bytes);
     cudaMemset(picks_, 0, (size_t) (RB + 64) * 4);
     // the window gemm's workspace: every call shape, for the most rows a call takes
     size_t need_p = 0, need_t = 0;
@@ -521,26 +530,13 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             need_t = std::max(need_t, t * gr);
         }
     };
-    // Q8 MMA writes the product directly. Only widths that reach the window
-    // GEMM can consume its split-K scratch. A lane can receive any shorter commit.
-    auto fallback_rows = [](bool q8, kernels::q8mma::Table table, int64_t K, int T) {
-        while (q8 && T > 0 && kernels::q8mma::takes(table, K, T)) --T;
-        return T;
-    };
-    const bool kv_q8 = std::all_of(L_.begin(), L_.end(), [](const Layer& layer) {
-        return layer.k.fmt == wg::Format::Q8 && layer.v.fmt == wg::Format::Q8;
-    });
     // a lane's own: a commit's shapes (kv_project's K and V products, up to kMaxMatrices a call), lane 0's also a draft's
     for (int k = 0; k < 2; ++k) {
         Lane& ln = lane_[k];
         need_p = need_t = 0;
-        const int fc_rows = fallback_rows(fc_.fmt == wg::Format::Q8, kernels::q8mma::Table::Fc, N * NT, ln.scratch_rows);
-        const int kv_rows = fallback_rows(kv_q8, kernels::q8mma::Table::Split, N, ln.scratch_rows);
-        if (fc_rows) need(N * NT, {N}, fc_rows);
-        if (kv_rows) {
-            need(N, {KV, KV}, kv_rows);
-            if (c_.layers > 1) need(N, {KV, KV, KV}, kv_rows);
-        }
+        need(N * NT, {N}, ln.scratch_rows);
+        need(N, {KV, KV}, ln.scratch_rows);
+        if (c_.layers > 1) need(N, {KV, KV, KV}, ln.scratch_rows);
         if (k == 0) {
             need(N, {4LL * groups}, RB);
             need(N, {AQ, KV, KV}, RB);

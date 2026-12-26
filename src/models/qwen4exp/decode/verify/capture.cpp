@@ -1,9 +1,9 @@
 #include "common.hpp"
+#include "peer_coverage.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include <algorithm>
 #include <cmath>
@@ -12,11 +12,20 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-// Whether the zero-doorbell graph is right for the next window: only while every expert of [lb_, le_) is in VRAM
+// Choose the next graph. The zero-doorbell graph applies only while every expert of [lb_, le_) is in VRAM
 // now (the host table is the one the device copy was uploaded from).  A stage with a device-planned tail changes its
 // commit's form with its graphs, so the last commit is settled in the old form first.
 bool Verifier::refresh_ar(std::string& err) {
     if (tp_sync_ != nullptr) return true;
+    if (peer_only_tail_) {
+        const bool was_off = ar_off_;
+        if (!refresh_peer_tail(hits_.h_res, peer_->residency(), (size_t) g_->n_layers * g_->n_expert, ar_off_,
+                               [&] { return settle_commit(err); })) return false;
+        if (was_off == ar_off_) return true;
+        basalt::log::info("basalt verify", "peer coverage: %s",
+                          ar_off_ ? "a GPU copy is missing, plan on the host" : "both cards cover every expert, plan on the device");
+        return true;
+    }
     if (!all_resident_ || ar_forced_ || hits_.h_res == nullptr || g_ == nullptr) return true;
     const int64_t ne = g_->n_expert;
     const int32_t* r = hits_.h_res + lb_ * ne;
@@ -63,14 +72,12 @@ bool Verifier::capture(int T, std::string& err) {
         stale_t = false;
         return capture(T, err);
     };
-    basalt::kernels::mid_chain_clear_counters(cs_);
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;
     }
     std::string rerr;
     pdl_rec_ = pdl_try;
-    df_rec_ok_ = false;
     basalt::kernels::pdl_count() = 0;
     const bool ok = record_window(T, cs_, rerr);
     pdl_rec_ = false;
@@ -98,7 +105,6 @@ bool Verifier::capture(int T, std::string& err) {
     }
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
-    (ar_off_ ? df_inline_nr_[T] : df_inline_[T]) = df_rec_ok_;
     if (updated) return true;   // (a graph pointed at another session: no new capture to report)
     if (pdl_try)
         basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s), %ld programmatic "

@@ -39,6 +39,9 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
 /// Fused BF16xFP32 router+shared-gate GEMV, top-8 routing, and resident plan for n_in == 2048, n_expert == 256,
 /// k == 8, and n_tok in [1, 8]. Bit-identical to bf16_gemv_fp32_mmvf_pair + native_router_multi + resident_plan.
 /// `done_ctr` is a device-zeroed 4-byte counter self-reset by the last arriving block.
+inline bool native_router_pair_plan_supported(int n_in, int n_expert, int k, int n_tok) {
+    return n_in == 2048 && n_expert == 256 && k == 8 && n_tok >= 1 && n_tok <= 8;
+}
 void native_router_pair_plan_2048(const float* x, int64_t ldx, const uint16_t* w_router, float* logits,
                                   const uint16_t* w_sh, float* sh_g, int32_t* ids, float* weights,
                                   int n_tok, bool norm, const ResidentPlanArgs& plan,

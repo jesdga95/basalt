@@ -30,7 +30,7 @@ constexpr int stream_down_shared_bytes() { return kDownWeightBytes + Columns * G
 
 // One CTA owns eight rank rows and every K segment.  Its 1024 threads form four 256-thread groups, a stream each, that
 // repeat combine_stream_encode's CTA for every token; warps 0..15 then run a K segment's MMA chain each.  The staged and
-// normalized rows are written by warp `blockIdx.x` (the 32 CTAs share the writes); the injection dots by
+// normalized rows are written by warp `blockIdx.x` of every CTA (the 32 CTAs share the writes); the injection dots by
 // CTA j for the injection row j.
 template <int Columns, Mode M, bool Inject>
 __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const std::uint8_t* down_codes,
@@ -40,7 +40,7 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     // Not down_small's `storage`: EDG reads same-named extern __shared__ arrays across one TU's kernels as one
     // entity, and 16 against its 128 is an error when nvcc's host compiler is clang.
     extern __shared__ __align__(16) unsigned char stream_storage[];
-    std::uint8_t* weights = stream_storage;                    // [part][k32 step][row][32]
+    std::uint8_t* weights = stream_storage;                    // [part][k32 step][row][32], then the partials
     std::uint8_t* codes = stream_storage + kDownWeightBytes;   // [Columns][K]
     __shared__ float sums[Columns][4][8], inverse[Columns][4], maxima[Columns][32], dots[Columns][32], scales[Columns][Parts], inject_parts[Columns][Parts];
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, s = tid / 256, i = tid % 256;
@@ -139,7 +139,7 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
         store_vec(codes + t * K + s * H + i * 8, load_vec<uint2>(bits));
     }
     cp_wait<0>();
-    __syncthreads();   // publish codes and injection dots, and finish the weight loads
+    __syncthreads();
     if (injects && tid < Columns) {
         float dot = 0;
 #pragma unroll
@@ -162,17 +162,21 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
                          *reinterpret_cast<const unsigned*>(wf + 16 + 4 * q));
         }
     }
-    __shared__ float partial[Parts * Columns * Rows];
+    __syncwarp();
+    // Each warp writes over only the weights it just consumed.
+    constexpr int pitch = kDownSegmentK * Rows / sizeof(float);
+    static_assert(Columns * Rows <= pitch);
+    float* partial = reinterpret_cast<float*>(stream_storage);
     if (warp < Parts && g < Columns) {
-        partial[(warp * Columns + g) * Rows + 2 * q] = c[0];
-        partial[(warp * Columns + g) * Rows + 2 * q + 1] = c[1];
+        partial[warp * pitch + g * Rows + 2 * q] = c[0];
+        partial[warp * pitch + g * Rows + 2 * q + 1] = c[1];
     }
     __syncthreads();
     if (tid < Columns * Rows) {
         const int t = tid / Rows, r = tid % Rows;
         float sum = 0;
 #pragma unroll
-        for (int part = 0; part < Parts; ++part) sum = fmaf(partial[(part * Columns + t) * Rows + r], scales[t][part], sum);
+        for (int part = 0; part < Parts; ++part) sum = fmaf(partial[part * pitch + t * Rows + r], scales[t][part], sum);
         values[t * R + row0 + r] = silu(sum * __bfloat162float(down_scales[row0 + r]) * .25F);
     }
 }

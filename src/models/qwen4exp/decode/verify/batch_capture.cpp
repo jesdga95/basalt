@@ -19,6 +19,7 @@ using namespace verify_detail;
 bool Verifier::capture_batch_rows(int R, std::string& err) {
     {
         const OnDevice on_device(device_);
+        adapted_ = false;
         if (!refresh_ar(err)) return false;
         if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
     }
@@ -69,7 +70,7 @@ bool Verifier::capture_batch(int R, std::string& err) {
     }
     size_t free_after = 0;
     basalt::core::gpu_mem_info(&free_after, &total_b);
-    basalt::log::info("basalt verify", "captured the batch window for %d rows (%.1f MiB)", R,
+    basalt::log::info("basalt verify", "captured the batch window for %d rows%s (%.1f MiB)", R, adapted_ ? ", adapted" : "",
                       free_before > free_after ? (double) (free_before - free_after) / 1048576.0 : 0.0);
     return true;
 }
@@ -198,8 +199,11 @@ bool Verifier::evict_batch_graph(int keep) {
     }
     if (victim < 0) return false;
     (void) cudaDeviceSynchronize();
-    auto x = exec_bm_.find(bkey(victim));
-    if (x != exec_bm_.end()) { if (x->second != nullptr) cudaGraphExecDestroy(x->second); exec_bm_.erase(x); }
+    for (auto x = exec_bm_.begin(); x != exec_bm_.end();) {   // the row count's every variant
+        if ((int) ((x->first >> 32) & 0x7fffffffu) != victim) { ++x; continue; }
+        if (x->second != nullptr) cudaGraphExecDestroy(x->second);
+        x = exec_bm_.erase(x);
+    }
     auto gc = commit_gm_.find(victim);
     if (gc != commit_gm_.end()) { if (gc->second != nullptr) cudaGraphExecDestroy(gc->second); commit_gm_.erase(gc); }
     auto c = commit_bm_.find(victim);

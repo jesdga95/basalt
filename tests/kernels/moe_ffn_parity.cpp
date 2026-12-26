@@ -28,7 +28,8 @@
 namespace moe = basalt::kernels::moe;
 
 namespace {
-constexpr int H = 2048, F = 512, E = 256, K = 8;
+int H = 2048, F = 512;   // the hidden size and the expert width (argv: H F)
+constexpr int E = 256, K = 8;
 std::mt19937 rng(11);
 int fails = 0;
 
@@ -109,7 +110,15 @@ float bf16_to_f(uint16_t b) { return u2f((uint32_t) b << 16); }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3) {
+        H = std::atoi(argv[1]);
+        F = std::atoi(argv[2]);
+    }
+    if ((argc != 1 && argc != 3) || !((H == 2048 && F == 512) || (H == 3072 && F == 1024))) {
+        std::fprintf(stderr, "usage: moe_ffn_parity [HIDDEN FF] (2048 512, the default, or 3072 1024)\n");
+        return 2;
+    }
     const size_t blob = moe::blob_bytes(H, F), tail_at = moe::tail_offset(H, F);
     const size_t mat_bytes = (size_t) F * (H / 64) * 36;                  // gate (and up, and down: the same size)
     std::printf("qwen35moe expert kernels: hidden %d, expert width %d, %d experts, %d used; blob %zu bytes\n", H, F, E, K, blob);
@@ -390,85 +399,9 @@ int main() {
             }
         }
         fails += bad_t != 0;
-        // counted direct-group path (max_group_entries = 8) vs general path (max_group_entries = 0): bitwise
-        std::printf("tile counted direct-group (max_group_entries=8) vs general (0):\n");
-        {
-            int bad_d = 0;
-            auto cmp_plan = [&](const char* label, const moe::TilePlan& base_tp, int rows) {
-                moe::TilePlan gen_tp = base_tp, dir_tp = base_tp;
-                gen_tp.max_group_entries = 0;
-                dir_tp.max_group_entries = 8;
-                const size_t n_pairs = (size_t) std::max(base_tp.pairs, 1);
-                CK(cudaMemset(th, 0x5a, n_pairs * F * 2));
-                CK(cudaMemset(ty, 0x5a, n_pairs * H * 4));
-                moe::gate_up_tile(ex, gen_tp, dgx, rows, xh, th, nullptr);
-                moe::down_tile(ex, gen_tp, th, ty, nullptr);
-                CK(cudaDeviceSynchronize());
-                const auto h_gen = down_(th, n_pairs * F);
-                const auto y_gen = down_(ty, n_pairs * H);
-                CK(cudaMemset(th, 0x5a, n_pairs * F * 2));
-                CK(cudaMemset(ty, 0x5a, n_pairs * H * 4));
-                moe::gate_up_tile(ex, dir_tp, dgx, rows, xh, th, nullptr);
-                moe::down_tile(ex, dir_tp, th, ty, nullptr);
-                CK(cudaDeviceSynchronize());
-                const auto h_dir = down_(th, n_pairs * F);
-                const auto y_dir = down_(ty, n_pairs * H);
-                const bool same = (h_gen == h_dir) && (y_gen == y_dir);
-                std::printf("  %-34s %s\n", label, same ? "bitwise equal" : "DIFFER");
-                bad_d += !same;
-            };
-            // empty plan (0 groups, 0 pairs) and zero-group launched plan (0 groups, pairs=8)
-            {
-                const int32_t zero = 0;
-                CK(cudaMemcpy(tng, &zero, 4, cudaMemcpyHostToDevice));
-                CK(cudaMemcpy(tst, &zero, 4, cudaMemcpyHostToDevice));
-                cmp_plan("empty plan (0 groups, 0 pairs)", moe::TilePlan{tptr, tst, tng, tdst, ttok, 0, 0}, 1);
-                cmp_plan("zero-group launch (0 groups, p=8)", moe::TilePlan{tptr, tst, tng, tdst, ttok, 8, 0}, 1);
-            }
-            // single group: 1 entry and full 8 entries
-            for (const int cnt : {1, 8}) {
-                std::vector<unsigned long long> hp(1, tb[3]);
-                std::vector<int32_t> hs = {0, cnt}, hng = {1}, hdst(cnt), htok(cnt);
-                for (int i = 0; i < cnt; ++i) { hdst[i] = i; htok[i] = i; }
-                CK(cudaMemcpy(tptr, hp.data(), hp.size() * 8, cudaMemcpyHostToDevice));
-                CK(cudaMemcpy(tst, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice));
-                CK(cudaMemcpy(tng, hng.data(), 4, cudaMemcpyHostToDevice));
-                CK(cudaMemcpy(tdst, hdst.data(), cnt * 4, cudaMemcpyHostToDevice));
-                CK(cudaMemcpy(ttok, htok.data(), cnt * 4, cudaMemcpyHostToDevice));
-                cmp_plan(cnt == 1 ? "single group (1 entry)" : "single group (8 entries)",
-                         moe::TilePlan{tptr, tst, tng, tdst, ttok, cnt, 0}, cnt);
-            }
-            // T=1 unique, T=8 unique, T=8 repeated up to 8 entries/group, T=8 tail groups
-            struct Case { const char* label; int rows; int spread; };
-            for (const Case& cs : {
-                     Case{"T=1 (8 unique)", 1, E},
-                     Case{"T=8 (all unique)", 8, E},
-                     Case{"T=8 (repeated, max 8/group)", 8, 8},
-                     Case{"T=8 (tail groups, spread 12)", 8, 12}}) {
-                const auto gi = choices(cs.rows, cs.spread);
-                int32_t* dgi = up(gi);
-                basalt::kernels::moe_plan(dgi, cs.rows, K, E, dtb, tptr, tst, tng, tdst, ttok, nullptr);
-                cmp_plan(cs.label, moe::TilePlan{tptr, tst, tng, tdst, ttok, cs.rows * K, 0}, cs.rows);
-                cudaFree(dgi);
-            }
-            // general path handles >8 entries/group cleanly
-            {
-                const int rows = 12;
-                const auto gi = choices(rows, 12);
-                int32_t* dgi = up(gi);
-                basalt::kernels::moe_plan(dgi, rows, K, E, dtb, tptr, tst, tng, tdst, ttok, nullptr);
-                const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, rows * K, 0};
-                moe::gate_up_tile(ex, tp, dgx, rows, xh, th, nullptr);
-                moe::down_tile(ex, tp, th, ty, nullptr);
-                CK(cudaDeviceSynchronize());
-                std::printf("  %-34s ok\n", "general >8 entries/group (T=12)");
-                cudaFree(dgi);
-            }
-            fails += bad_d != 0;
-        }
         auto bench_tile = [&](int rows, int spread, const std::vector<int32_t>& gi, const float* x_dev) {
             int32_t* dgi = up(gi);
-            const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, rows * K, 0};
+            const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, rows * K};
             auto fn = [&] {
                 basalt::kernels::moe_plan(dgi, rows, K, E, dtb, tptr, tst, tng, tdst, ttok, nullptr);
                 moe::gate_up_tile(ex, tp, x_dev, rows, xh, th, nullptr);
@@ -501,14 +434,6 @@ int main() {
             std::printf("  %3d rows, experts from %3d: %8.1f us  %7.1f GB/s of expert weights (gate_up %.1f us %.0f GB/s, down %.1f us %.0f GB/s)\n",
                         rows, spread, 10.0 * ms, distinct * 3 * mat_bytes / (10.0 * ms) * 1e-3, tg, distinct * 2 * mat_bytes / tg * 1e-3, td,
                         distinct * mat_bytes / td * 1e-3);
-            if (rows <= 8) {
-                moe::TilePlan tpd = tp;
-                tpd.max_group_entries = 8;
-                const double tgd = time1([&] { moe::gate_up_tile(ex, tpd, x_dev, rows, xh, th, nullptr); });
-                const double tdd = time1([&] { moe::down_tile(ex, tpd, th, ty, nullptr); });
-                std::printf("  %3d rows (direct max=8)   :               (gate_up %.1f us %.0f GB/s, down %.1f us %.0f GB/s)\n",
-                            rows, tgd, distinct * 2 * mat_bytes / tgd * 1e-3, tdd, distinct * mat_bytes / tdd * 1e-3);
-            }
             cudaEventDestroy(a); cudaEventDestroy(b);
             cudaFree(dgi);
         };
@@ -529,6 +454,8 @@ int main() {
         CK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
         CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
         const bool is_compact = integrated != 0 && sms > 0 && sms <= 64;
+        // the gate/up rows_kernel launch is skipped only inside the FP32-row band: 8 pairs at both widths
+        const auto skips_rows = [&](int n) { return !is_compact && n * K <= 8; };
         // extended width invariance: row 5 alone vs windows of 2, 8, 31, 64, 128 and 160 rows
         std::printf("tile extended width invariance (2..160 rows, isolated RNG):\n");
         {
@@ -567,7 +494,7 @@ int main() {
                     basalt::kernels::pdl_count() = 0;
                     run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_fp, h_fp, true, true);
                     const long c_fp = basalt::kernels::pdl_count();
-                    const long exp_pdl = (n == 1 && !is_compact) ? 2 : 3;
+                    const long exp_pdl = skips_rows(n) ? 2 : 3;
                     const long exp_fp = exp_pdl - 1;
                     const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
                                         !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
@@ -583,6 +510,7 @@ int main() {
             fails += bad_pdl != 0;
         }
         // TP shard width F = 256: accuracy vs double ref, bitwise width invariance, and PDL parity (Down256 / DownWide256)
+        if (H == 2048 && F == 512) {
         std::printf("tile TP shard width F=256 (accuracy, width invariance, and PDL parity):\n");
         {
             constexpr int F256 = 256;
@@ -664,7 +592,7 @@ int main() {
                 basalt::kernels::pdl_count() = 0;
                 run_for(ex256, dtb256, dgx_ext, F256, 0, n, gi, y_fp, h_fp, true, true);
                 const long c_fp = basalt::kernels::pdl_count();
-                const long exp_pdl = (n == 1 && !is_compact) ? 2 : 3;
+                const long exp_pdl = skips_rows(n) ? 2 : 3;
                 const long exp_fp = exp_pdl - 1;
                 const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
                                     !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
@@ -678,6 +606,7 @@ int main() {
             }
             fails += bad_256 != 0;
             cudaFree(dtb256); cudaFree(dexp256);
+        }
         }
         cudaFree(dgx_ext);
         cudaFree(dtb); cudaFree(dgx); cudaFree(xh); cudaFree(th); cudaFree(ty); cudaFree(tptr); cudaFree(tst); cudaFree(tng);
@@ -701,12 +630,16 @@ int main() {
         std::printf("  %-10s %2d rows  %8.1f us   %s%7.1f GB/s of expert weights read\n", name, rows, us, bytes > 0 ? "" : "(not weight bound) ", bytes > 0 ? bytes / us * 1e-3 : 0.0);
     };
     for (int rows : {1, 8, 32}) {
+        std::vector<float> xb((size_t) rows * H);
+        for (int r = 0; r < rows; ++r)
+            std::memcpy(&xb[(size_t) r * H], &x[(size_t) (r % T) * H], (size_t) H * sizeof(float));
+        float* x2 = up(xb);
         float* l2; int32_t* i2; float* w2;
         CK(cudaMalloc(&l2, (size_t) rows * RR * 4)); CK(cudaMemset(l2, 0, (size_t) rows * RR * 4));
         CK(cudaMalloc(&i2, (size_t) rows * K * 4)); CK(cudaMalloc(&w2, (size_t) rows * K * 4));
-        bench("router", rows, [&] { moe::router(dx, dw, rows, H, RR, l2, RR, nullptr); }, 0);
+        bench("router", rows, [&] { moe::router(x2, dw, rows, H, RR, l2, RR, nullptr); }, 0);
         bench("top_k", rows, [&] { moe::top_k(l2, RR, rows, E, K, i2, w2, nullptr); }, 0);
-        cudaFree(l2); cudaFree(i2); cudaFree(w2);
+        cudaFree(x2); cudaFree(l2); cudaFree(i2); cudaFree(w2);
     }
     std::printf("%s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;

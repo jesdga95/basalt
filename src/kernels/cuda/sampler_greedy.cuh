@@ -28,7 +28,6 @@ namespace {
 __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab,
                                       const int* __restrict__ history, int history_len, const SamplerParams p,
                                       int pmin, int plen, int* __restrict__ out) {
-    if (p.run_flag != nullptr && *p.run_flag == 0u) return;
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
     (void) pmin;
@@ -125,10 +124,8 @@ __device__ __forceinline__ void am_merge(float ov, int oi, float& bv, int& best)
 #endif
 // grid (kAmCtas, n_tokens), cluster (kAmCtas, 1, 1), kAmThreads threads
 __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(const float* __restrict__ logits,
-                                                                            int n_vocab, int* __restrict__ out,
-                                                                            const uint32_t* run_flag = nullptr) {
+                                                                            int n_vocab, int* __restrict__ out) {
 #if AM_CLUSTER
-    if (run_flag != nullptr && *run_flag == 0u) return;
     __shared__ float sv[32];
     __shared__ int si[32];
     __shared__ float cv[kAmCtas];    // on CTA 0: each CTA's result
@@ -179,7 +176,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
         if (lane == 0) out[blockIdx.y] = (best < n_vocab) ? best : 0;
     }
 #else
-    (void) logits; (void) n_vocab; (void) out; (void) run_flag;
+    (void) logits; (void) n_vocab; (void) out;
     __trap();
 #endif
 }
@@ -263,6 +260,32 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
     (void) logits; (void) n_vocab; (void) map; (void) out; (void) probs;
     __trap();
 #endif
+}
+
+/// ids[t] = table[ids[t]]: the last step of sample_greedy_top_prob, unfused.
+__global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) ids[i] = table[ids[i]];
+}
+
+/// probs[t] = softmax(logits[t])[ids[t]], the reference being the pick's own logit: the same sum the cluster
+/// kernel above computes, in one block per row.
+__global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
+                                    float* __restrict__ probs) {
+    __shared__ float part[32];
+    const int t = blockIdx.x;
+    const float* l = logits + (size_t) t * n_vocab;
+    const float m = l[ids[t]];
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (int) (blockDim.x >> 5); ++w) tot += part[w];
+        probs[t] = 1.0f / tot;
+    }
 }
 
 }  // namespace

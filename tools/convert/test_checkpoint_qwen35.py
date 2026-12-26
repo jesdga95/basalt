@@ -524,6 +524,42 @@ class Qwen35Test(unittest.TestCase):
         np.testing.assert_array_equal(u.view(np.float32).reshape(VOUT, 4 * VH), v[V + "merger.linear_fc2.weight"])
         np.testing.assert_array_equal(np.frombuffer(self.p.mm_raw("v.post_ln.weight"), "<f4"), v[V + "merger.norm.weight"])
 
+    # ---- the image processor's settings
+    def test_image_settings_in_processor_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            d, out = t / "ck", t / "x.basalt"
+            d.mkdir()
+            Fixture(d)
+            old = d / "preprocessor_config.json"
+            settings = json.loads(old.read_text())
+            old.unlink()
+            (d / "processor_config.json").write_text(json.dumps({"image_processor": settings}))
+            r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(d), "--out", str(out),
+                                "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(ModelFile(str(out)).read("vision/mmproj"), self.p.mmraw)
+            old.write_text(json.dumps(dict(settings, image_mean=[0, 0, 0])))      # with both files, this one counts
+            self.assertEqual(Q.image_processor(C.Checkpoint(d))["image_mean"], [0, 0, 0])
+
+    def test_no_image_settings_is_refused_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            d = t / "ck"
+            d.mkdir()
+            Fixture(d)
+            (d / "preprocessor_config.json").unlink()
+            for settings in (None, {"image_mean": [0.5] * 3}):
+                if settings:
+                    (d / "preprocessor_config.json").write_text(json.dumps(settings))
+                r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(d), "--out", str(t / "x.basalt"),
+                                    "--workers", "2"], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(r.stderr, f"convert: {d}: the vision tower needs image_mean and image_std in "
+                                           "preprocessor_config.json or processor_config.json\n")
+                self.assertNotIn("writing sections", r.stdout)
+                self.assertEqual([p.name for p in t.iterdir()], ["ck"])
+
 
 def planes(codes: np.ndarray, sc: np.ndarray) -> bytes:
     """NVFP4_PLANES bytes of codes [rows, K / 2] and UE4M3 scales [rows, K / 16] (nvfp4_planes.hpp's formula)."""

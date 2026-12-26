@@ -513,8 +513,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             for (int r = 0; r < RPG; ++r) sb[r * (size_t) a.h_v * S] = sreg[r];
         }
         if (rg == 0)   // the sums of squares after the chain (the same butterfly per token)
-    #pragma unroll 1
-        for (int t = 0; t < T; ++t) {
+#pragma unroll 1
+            for (int t = 0; t < T; ++t) {
                 const float sq_part = sq32(RS_.v_oc[rank][t][lane]);
                 if (lane == t) wsum_t = sq_part;
             }

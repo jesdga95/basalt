@@ -6,14 +6,12 @@
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "../mapped_wait.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
-#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -142,6 +140,10 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
     }
+    if (ss_->adapter >= 0) {   // the window's rows, and the segment they are to an adapted recurrence
+        std::fill_n(h_ad_, T, ss_->adapter);
+        h_segf_[0] = SegRow{gdn_layer0(g, *ss_), 0, 0, T, T, 0, (int32_t) pos0, nullptr};
+    }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) (h_flag_ + 8) = 0;
@@ -242,7 +244,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
     last_batch_ = false;
-    if (T < 1 || (T > solo_max_t() && T != series_rows_)) { err = "verify: window size out of range"; return false; }
+    if (T < 1 || (T > solo_max_t(*ss_) && (T != series_rows_ || ss_->adapter >= 0))) { err = "verify: window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (ss_ != nullptr && ss_->kv_disk != nullptr && ss_->kv_disk->has_error()) {
         err = "verify: kv_disk failed (" + ss_->kv_disk->last_error() + "); the window is discarded; restart the engine";
@@ -316,30 +318,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         cudaStreamWaitEvent(cs_, wait_ev_, 0);
         wait_ev_ = nullptr;
     }
-    const float phase_t = phase_.active() ? phase_.think_temperature : sampling_.temperature;
-    const bool sampled = phase_t > 0.0f && (!sampling_.greedy || phase_.active());
-    const bool biased = sampling_.logit_bias != nullptr;
-    const bool early_sample = le_ >= g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || biased);
-    const bool probe = draft_probe_ && head_sampling_ && sampled && T > 1 && le_ >= g.n_layers;
-    const bool mapped_done = mapped_done_eligible(T);
-    uint32_t done_want = 0u;
-    if (mapped_done) {
-        if (!early_sample) {
-            done_want = ++done_seq_;
-            if (done_want == 0u) done_want = ++done_seq_;
-            h_done_[1] = done_want;
-        }
-        h_done_[2] = early_sample ? 0u : 1u;
-    }
     *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
     head_from_ = 0;
-    df_inline_ran_ = false;
-    if ((ar_off_ ? df_inline_nr_[T] : df_inline_[T]) && df_stage_fn_ != nullptr) {
-        df_stage_fn_(ss_, T, pos0);
-        df_inline_ran_ = true;
-    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    basalt::platform::store_fence();
     // Match the recorded head. A wide series scores the whole vocabulary here, so it must
     // neither launch the peer screen nor wait for a list from the ordinary split graph.
     if (tp_sync_ == nullptr) set_head_keep(hs_two_ && T > solo_max_t() ? 0 : head_keep());
@@ -363,10 +344,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (le == cudaSuccess) progress_at("verify window: post-launch work at position", pos0);
     for (int i = 0; le == cudaSuccess && i < fill; ++i) (void) cudaMemsetAsync(fill_word, 0, 4, cs_);
     in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
-    // record_head records ev_commit_go_ externally only when external taps commit runs
-    if (le == cudaSuccess && !df_inline_ran_ && !df_layers_.empty() && next_ == nullptr && le_ == g.n_layers &&
-        !batch_rec_ && ev_commit_go_ != nullptr)
-        go_recorded_ = true;
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);
     if (le != cudaSuccess) {
@@ -397,21 +374,23 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     // a sampled or penalized request's head sampling is queued behind the window once the host has served its rings
     // (run_end), not here: the window waits for this thread at its first ring, and a launch can block in the driver
     // until the stream moves (its hardware queue full) - the window would wait for the host and the host for the window
+    const float phase_t = phase_.active() ? phase_.think_temperature : sampling_.temperature;
+    const bool sampled = phase_t > 0.0f && (!sampling_.greedy || phase_.active());
+    const bool biased = sampling_.logit_bias != nullptr;
+    const bool early_sample = le_ >= g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || biased);
+    // the draft probe: row t asks for the probability of the window's token t + 1
+    const bool probe = draft_probe_ && head_sampling_ && sampled && T > 1 && le_ >= g.n_layers;
     // the sampled rows' kept lists; the wide path keeps none
     top_valid_ = head_sampling_ && sampled && le_ >= g.n_layers &&
                  sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
     if (tp_sync_ == nullptr) (void) cudaStreamQuery(cs_);
-    std::function<void()> deferred_taps;
-    if (taps_hook_) {
-        std::function<void()> f = std::move(taps_hook_);
-        taps_hook_ = nullptr;
-        if (!df_inline_ran_ && df_taps_event() != nullptr) {
-            if (ar_on()) deferred_taps = std::move(f);   // run after ar_handoff so eager launches do not stall layer 1's PLE doorbell
-            else f();
-        }
-    }
+    std::function<void()> on_taps = std::exchange(taps_hook_, nullptr);
+    if (df_taps_event() == nullptr) on_taps = nullptr;   // (set before refresh_ar chose the graph: this one may record no event)
+    // the taps come after the layers: where the graph only waits for the n-gram rows, those go first
+    const bool rows_first = ar_on() && tp_sync_ == nullptr;
+    if (on_taps && !rows_first) on_taps();
     if (auto f = take_post_launch()) f();
     gm.mark(15);
     fl_.T = T;
@@ -423,7 +402,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.biased = biased;
     fl_.early_sample = early_sample;
     fl_.probe = probe;
-    fl_.done_want = done_want;
     if (ar_on()) {
         if (tp_sync_ == nullptr) {
             if (do_ple) {
@@ -436,8 +414,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 ms_host += ms_since(tp);
             }
             ar_handoff();
+            if (on_taps) on_taps();
         }
-        if (deferred_taps) deferred_taps();
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
     const bool ple_early = (ple_side_[ar_off_ ? 1 : 0][T] || lb_ == 1) && do_ple;
@@ -608,7 +586,6 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     const int T = fl_.T;
     const int64_t pos0 = fl_.pos0;
     const bool sampled = fl_.sampled, biased = fl_.biased, early_sample = fl_.early_sample, probe = fl_.probe;
-    uint32_t done_want = fl_.done_want;
     std::string head_err;   // a failed head pass still waits for the window below, as every other failure does
     if (early_sample) {   // every ring is served: the picks' launches queue behind the window's tail, before the wait
         progress_at("verify window: queueing the head's sampling", (int64_t) T);
@@ -616,34 +593,16 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        const bool exact_needed = needs_exact_head(sp, (int) n_vocab_, sampled);
-        const bool penalties_active = hist_d_ != nullptr && sampler_penalties_active(sp);
-        if (!exact_needed || exact_head_rows(T, head_err)) {
-            if (head_screened_ && head_ != nullptr && head_->i8p() != nullptr && !hs_two_ && hs_rows_ <= 0 &&
-                T <= i8p_vhead_columns() && !biased && !penalties_active && sp.allow_mask == nullptr && !exact_needed)
-                sp.floor_thr = i8p_vhead_thresholds(vhead_scratch_);
+        if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(T, head_err))
             sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
                                 probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
-            if (mapped_done_eligible(T) && head_err.empty()) {
-                done_want = ++done_seq_;
-                if (done_want == 0u) done_want = ++done_seq_;
-                signal_release_sys(m_done_, done_want, cs_);
-            }
-        }
     }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
-    const bool host_poll = mapped_done_eligible(T) && head_err.empty() && done_want != 0u;
-    cudaError_t se = cudaSuccess;
-    bool missing_seq = false;
-    uint32_t observed_seq = 0;
-    if (host_poll) {
-        const MappedWaitResult wr = wait_mapped_done(h_done_, done_want, cs_, true);
-        se = wr.cuda_err;
-        missing_seq = wr.missing_seq;
-        observed_seq = wr.observed;
-    } else {
-        se = cudaStreamSynchronize(cs_);
-    }
+    // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
+    // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
+    // outlives the process - which could leave the GPU in a lost state.  The wait itself stays a blocking sync: polling
+    // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
+    const cudaError_t se = cudaStreamSynchronize(cs_);
     gm.mark(-1);
     const bool ple_ok = ple_async_join(err);
     const bool dm_ok = dm_end(err);
@@ -658,11 +617,6 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         return false;
     }
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
-    if (missing_seq) {
-        err = "verify: mapped completion sequence missing (got " + std::to_string(observed_seq) + ", want " +
-              std::to_string(done_want) + ")";
-        return false;
-    }
     if (!basalt::core::cuda_drain_error("the verify window's end")) {
         err = "verify: an error latched at the window's end";
         return false;

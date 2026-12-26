@@ -49,6 +49,7 @@ class Dialect:
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
     late_system = False                     # a system message after the first keeps its role (else it is sent as the user's)
     capped_finish = False                   # the parser's finish() takes `capped`: the token cap ended the output
+    cancel_capped_finish = False            # a cancelled generation also passes `capped=True` to finish()
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}
@@ -75,6 +76,11 @@ class Dialect:
         the model's prompt states the schema."""
         return {}
 
+    def session_date(self) -> tuple[str, str] | None:
+        """(template kwarg name, today's formatted date), or None when the template writes no clock-dependent text.
+        The handler pins today's date per session for the named kwarg, so a conversation's prefix survives midnight."""
+        return None
+
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
         if isinstance(level, int):
@@ -95,6 +101,9 @@ class Dialect:
         """Start a parser for a rendered prompt; some templates may have already opened the reasoning channel."""
         return self.parser(thinking, tools, stream_tools=stream_tools)
 
+    def configure_tool_calls(self, parser, force: str | None, parallel: bool = True) -> None:
+        """Pass request-level tool-call constraints (`force`, `parallel`) to `parser`."""
+
     def literal_tags(self, controls) -> dict[str, str]:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""
@@ -112,6 +121,10 @@ class Dialect:
     def forced_opening(self, name: str | None) -> str:
         """The text that opens a call to tool `name` (None: any tool), for a forced tool choice."""
         raise NotImplementedError
+
+    def unguarded_opening(self, name: str, tools: list[dict]) -> str:
+        """The opening for a named tool when no grammar constrains the continuation."""
+        return self.forced_opening(name)
 
 
 def dialect_for(arch: str | None, template: str | None = None, protocol: str | None = None) -> Dialect:

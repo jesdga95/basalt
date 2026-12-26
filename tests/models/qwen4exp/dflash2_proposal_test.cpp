@@ -19,19 +19,35 @@ void check(bool ok, const char* what) {
 
 constexpr int slots = Dflash2Drafter::kBatchSlots, drafts = 7, top = 16, stride = drafts * top;
 
-void sampled_windows() {
-    using basalt::core::DraftCumTable;
-    const auto pick = [](const float* p, int n, int cap, float scale) {
-        return Dflash2Drafter::sampled_window(p, n, cap, DraftCumTable::Dflash2, scale);
-    };
-    const float high[] = {1, 1, 1, 1, 1, 1, 1}, low[] = {0, 0, 0}, mixed[] = {0, 1};
-    check(pick(nullptr, 0, 8, 1.f) == 1, "anchor alone without drafts");
-    check(pick(high, 7, 8, 1.f) == 8, "all seven high-confidence drafts");
-    check(pick(high, 7, 4, 1.f) == 4, "cap bounds the prefix");
-    check(pick(high, 2, 8, 1.f) == 3, "stop at the available drafts");
-    check(pick(low, 3, 8, 1.f) == 2, "short low-confidence prefix");
-    check(pick(low, 3, 8, 1.2f) == 1, "higher cost can favor the anchor alone");
-    check(pick(mixed, 2, 8, 1.2f) == 3, "a later prefix can recover the setup cost");
+void graph_cache() {
+    using Cache = basalt::core::Dflash2GraphCache;
+    Cache cache;
+    constexpr int block = 8;
+    // A non-null stand-in for a captured graph, never passed to the runtime.
+    const auto replay = reinterpret_cast<cudaGraphExec_t>(&cache);
+    for (int s = 1; s <= 16; ++s) {
+        check(cache.find(0, block, &s, 1) == nullptr && cache.batches.size() == (size_t) s - 1, "lookup does not reserve a key");
+        auto* g = cache.admit(0, block, &s, 1);
+        check(g != nullptr, "the first sixteen keys fit");
+        if (!g) return;
+        g->tried = true;
+        g->exec = replay;
+    }
+    const int miss = 17;
+    const int first = 1, last = 16;
+    check(!cache.admit(0, block, &miss, 1), "new key falls back at capacity");
+    check(cache.find(0, block, &last, 1) && cache.find(0, block, &first, 1), "existing keys still replay");
+    check(!cache.find(0, block - 1, &first, 1), "a different block width misses");
+    cache = {};
+    const int pair[] = {17, 2}, reversed[] = {2, 17};
+    cache.admit(0, block, pair, 2);
+    check(!cache.find(0, block, reversed, 2) && !cache.find(1, block, pair, 2) && !cache.find(0, block, pair, 1),
+          "session order, output offset and count are part of the key");
+    check(cache.admit(0, block, &miss, 1) != nullptr, "the cleared cache admits the key");
+    check(!Cache::position_ok(2050, block, 2048, 3) && Cache::position_ok(2051, block, 2048, 3),
+          "copied prefix needs a clamped window up to its floor");
+    check(!Cache::position_ok(-1, block, 2048, 0) && Cache::position_ok(INT_MAX - block, block, 2048, 0) &&
+              !Cache::position_ok(INT64_MAX, block, 2048, 0), "only representable positions use graphs");
 }
 
 void plans() {
@@ -122,8 +138,8 @@ void rows() {
 int main() {
     const int even[] = {0, 2}, odd[] = {1, 3};
     const int group[] = {0, 1, 2}, ready[] = {1, 2};
-    sampled_windows();
     plans();
+    graph_cache();
     interleaved(even, 2, odd, 2);
     interleaved(group, 3, ready, 2);
     rows();

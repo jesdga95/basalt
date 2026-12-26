@@ -48,7 +48,7 @@ void dequant_q8_1_rows(const void* xq, float* out, int64_t n, void* stream);
 /// (K a multiple of 16).
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream);
 /// The GDN a/b projections of a prompt chunk with the gates fused: w_ab BF16 [2 HV][K] (the a rows, then the b rows),
-/// gate[t][h] = softplus(a + dt[h]) * ssm_a[h], beta[t][h] = sigmoid(b).  Replaces bf16_rows_dot + gdn_gates (HV = 48, K % 512 == 0).
+/// gate[t][h] = softplus(a + dt[h]) * ssm_a[h], beta[t][h] = sigmoid(b).  Replaces bf16_rows_dot + gdn_gates (HV = 32, 48 or 64, K % 512 == 0).
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream);
 /// As gdn_gating_proj, of BF16 rows (exact: one BF16 term).
@@ -160,11 +160,11 @@ struct SelectorRows {
 /// score's softmax share at temperature 1, whichever is picked).  `pairs` (device, candidate_path_pair_floats): every
 /// predecessor's dots first, all positions at once, then a walk that only reads them - the same bits as the walk
 /// alone (null) that computes each position's dots after the pick before it.  More positions than a grid's height: the
-/// walk alone.
+/// walk alone.  `draw_dev` (device), when given, is read in place of `draw` as the walk runs (a captured graph's).
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
                     void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr,
-                    const SelectorRows& sel = {}, const CandidateDraw* draw_dev = nullptr, bool has_tail_lse = false);
+                    const SelectorRows& sel = {}, const CandidateDraw* draw_dev = nullptr);
 size_t candidate_path_pair_floats(int n, int top);
 /// candidate_path for `nslots` blocks in one launch: slot s takes lp_rows + s * lp_slot, h + s * h_slot, anchor + s *
 /// anchor_slot and writes ids / conf at s * out_slot; every slot's result is that of its own candidate_path call.
@@ -172,12 +172,7 @@ size_t candidate_path_pair_floats(int n, int top);
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
                           int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
-                          const SelectorRows& sel = {}, const CandidateDraw* draws = nullptr, bool has_tail_lse = false);
-/// Mirrors newly uploaded Dflash2CtxRows ring entries from host-mapped selector codebooks into the device shortlist tail
-/// (`pred`/`succ` rows `n_base .. n_base + ring_size - 1`) and updates `col_of` and `slot_tok` in one launch.
-void selector_ctx_sync(const int32_t* ctx_ring, int first, int count, int ring_size, int32_t* slot_tok, int n_base, int rank,
-                       uint16_t* pred, uint16_t* succ, const uint16_t* pred_all, const uint16_t* succ_all, int32_t* col_of,
-                       void* stream);
+                          const SelectorRows& sel = {}, const CandidateDraw* draws = nullptr);
 
 /// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
 struct DraftTree {

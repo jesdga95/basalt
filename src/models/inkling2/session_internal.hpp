@@ -16,6 +16,8 @@
 // RAM (consumer cards have no peer access). The whole window, both cards' launches and the crossings, is one graph.
 #pragma once
 
+#include "basalt/core/cell_copy.hpp"
+
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/graph.hpp"
@@ -320,6 +322,9 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override { return true; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
 
     std::vector<CardKv> kv_by_card() const override {   // the rings are in the pool
         std::vector<CardKv> out{{m_.card_device(0), backing_on(0)}};
@@ -334,6 +339,7 @@ public:
     }
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override {
+        cells_valid_ = std::min(cells_valid_, std::max<int64_t>(positions, 0));
         if (positions < backed_) trim_to(kept_positions(positions, kv_step(), 0, m_.context()));
     }
     std::string kv_pool_line() const override;
@@ -347,6 +353,7 @@ public:
     std::string info_words() const override;
 
 private:
+    bool cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const;
     int64_t expert_pairs() const { return (int64_t) g_.n_layers * g_.n_expert; }
     // session_forward.cpp
     void* alloc(size_t bytes, bool& ok);
@@ -467,6 +474,8 @@ private:
     uint64_t stage_n_ = 0;
     std::vector<int32_t> picks_;
     std::vector<int32_t> hist_;
+    int64_t cells_valid_ = 0;                // completed contiguous cells; history alone does not establish them
+    std::vector<std::pair<Session*, int64_t>> batch_cells_;
     bool stale_ = false;   // a read failed past its start: only a new conversation (position 0) or a restored checkpoint goes on
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
     int32_t* d_hist_ = nullptr;
