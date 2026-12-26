@@ -248,13 +248,16 @@ void z_launch(const Args& p, int max_rank, cudaStream_t s) {
             const int groups = (p.z_ld + G - 1) / G;
             const dim3 grid((unsigned) (p.n * groups), (unsigned) ((p.rows + R - 1) / R));
             launch_pdl(z_chunk_smem_kernel<X>, grid, kThreads, 0, s, p);
-        } else if (max_rank >= 16 && std::is_same_v<X, float>) {
-            go256(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{});
-        } else if (max_rank >= 8) {
-            go256(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{});
-        } else {
-            go256(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
+            return;
         }
+        if constexpr (std::is_same_v<X, float>) {
+            if (max_rank >= 16) {
+                go256(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{});
+                return;
+            }
+        }
+        if (max_rank >= 8) go256(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{});
+        else go256(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
         return;
     }
     if (p.rows == 1) {
