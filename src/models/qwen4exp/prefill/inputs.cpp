@@ -27,8 +27,9 @@ bool Prefill::Run::Chunk::inputs() {
     cudaMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4,
                     cudaMemcpyHostToDevice, m.cs);
     if (grouped && !grouped_first) {
-        if (cudaMemcpyAsync(m.Rb, grouped_rb_host, (size_t) T * D * sizeof(uint16_t), cudaMemcpyHostToDevice, m.cs) !=
-            cudaSuccess) {
+        if (!grouped_rb_preloaded &&
+            cudaMemcpyAsync(m.Rb, grouped_rb_host, (size_t) T * D * sizeof(uint16_t), cudaMemcpyHostToDevice, m.cs) !=
+                cudaSuccess) {
             err = "prefill: uploading grouped BF16 residual rows failed";
             return false;
         }

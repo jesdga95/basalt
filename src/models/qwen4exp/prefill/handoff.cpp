@@ -72,7 +72,7 @@ int Prefill::Run::Chunk::finish() {
     return 0;
 }
 
-bool Prefill::Run::Chunk::finish_grouped_step(uint16_t* rb_dst) {
+bool Prefill::Run::Chunk::finish_grouped_async() {
     if (!ple_land()) return false;
     if (issuer.joinable()) {
         issuer.join();
@@ -81,6 +81,11 @@ bool Prefill::Run::Chunk::finish_grouped_step(uint16_t* rb_dst) {
         owner.stats_.experts_streamed += iss_streamed;
         owner.stats_.experts_dma += iss_dma;
     }
+    return true;
+}
+
+bool Prefill::Run::Chunk::finish_grouped_step(uint16_t* rb_dst) {
+    if (!finish_grouped_async()) return false;
     if (cudaMemcpyAsync(rb_dst, m.Rb, (size_t) T * D * sizeof(uint16_t), cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
         cudaStreamSynchronize(m.cs) != cudaSuccess) {
         err = std::string("prefill: saving grouped BF16 residual rows: ") + cudaGetErrorString(cudaGetLastError());

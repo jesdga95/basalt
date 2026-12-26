@@ -114,6 +114,7 @@ struct Prefill::Run::Chunk {
     void adapt_experts(int64_t l, const int32_t* experts, int n, int64_t rows, const int32_t* bounds, const void* h, basalt::adapter::Num h_num,
                        int64_t h_start, void* down, basalt::adapter::Num down_num, const float* const* down_scale = nullptr);
     int finish();
+    bool finish_grouped_async();
     bool finish_grouped_step(uint16_t* rb_dst);
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     bool copy_ahead(int64_t L);
@@ -165,6 +166,7 @@ struct Prefill::Run::Chunk {
     bool grouped_first = false;
     bool grouped_last = false;
     bool grouped_stage_live = false;
+    bool grouped_rb_preloaded = false;
     uint16_t* grouped_rb_host = nullptr;
     bool ple_pending = ple_on;
     cudaEvent_t ple_wait = nullptr;          // the side upload's event the compute stream still has to wait for

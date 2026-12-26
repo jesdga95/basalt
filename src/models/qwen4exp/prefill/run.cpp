@@ -90,10 +90,7 @@ bool Prefill::Run::execute() {
     if (ple_batch && !owner.beside_) {
         const int64_t hd = basalt::kernels::ple_hc_dim();
         const int64_t sb_max = (int64_t) (m.region_bytes / ((uint64_t) (3 * hd + N + 4) * 4 + (uint64_t) N * 2 + 4096));
-        bool grouped_handled = false;
-    const bool grouped_ok = execute_grouped(grouped_handled);
-    if (grouped_handled) return grouped_ok;
-    for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
+        for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
             const int64_t cl = chunk_len(c0), sb = std::min(cl, sb_max);
             for (const int64_t rows : {sb, cl % sb})
                 if (rows > 0 && rows != 4096 && rows != 16384 && rows != 32768) basalt::prefill::Gemm::warm_ple_products(rows);
