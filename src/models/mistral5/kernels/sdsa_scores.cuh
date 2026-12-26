@@ -1,4 +1,4 @@
-// src/models/mistral5/kernels/sdsa_index.cuh - FP8 indexer key tiles and score stages.
+// src/models/mistral5/kernels/sdsa_scores.cuh - FP8 indexer key tiles and score stages.
 #pragma once
 
 #include "basalt/models/mistral5/kernels.hpp"
