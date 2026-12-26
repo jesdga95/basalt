@@ -5,6 +5,9 @@
 
 #include "basalt/model/pack_json.hpp"
 
+#include <algorithm>
+#include <cstdlib>
+
 namespace basalt::models::museglimmer {
 namespace {
 
@@ -77,36 +80,82 @@ bool stq_layout_header(const std::string& text, std::string& codebook, bool& cod
 
 bool text_table(Pack& p, std::string& err) {
     const Geometry& g = p.geo;
-    const TensorRef* embd = p.find("token_embd.weight");
-    p.mx8 = embd && embd->type == kTypeMxfp8;
-    if (!p.mx8) return true;
+    const auto type_of = [&](const std::string& name) {
+        const TensorRef* t = p.find(name + ".weight");
+        return t ? t->type : -1;
+    };
+    const auto layer = [](int l) { return "blk." + std::to_string(l) + "."; };
+    p.embd_mx8 = type_of("token_embd") == kTypeMxfp8;
+    p.head_mx8 = type_of("output") == kTypeMxfp8;
+    p.mx8 = p.embd_mx8 && p.head_mx8;
+    p.has_mx8 = p.embd_mx8 || p.head_mx8;
+    p.has_nvfp4 = p.fp4_dynamic = false;
+    p.layer_mx8.assign((size_t) std::max(g.n_layers, 0), false);
+    for (int l = 0; l < g.n_layers; ++l) {
+        const bool on = type_of(layer(l) + "attn_qgkv") == kTypeMxfp8;
+        p.layer_mx8[(size_t) l] = on;
+        p.mx8 = p.mx8 && on;
+        p.has_mx8 = p.has_mx8 || on;
+    }
     const int64_t E = g.n_embd, F = g.n_ff, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
     const auto want = [&](const std::string& name, int64_t rows, int64_t K) {
         const TensorRef* t = p.find(name + ".weight");
         if (t && t->type == kTypeMxfp8 && K % 128 == 0 && rows % 16 == 0 && t->shape.size() == 2 && (int64_t) t->shape[0] == K &&
             (int64_t) t->shape[1] == rows && t->bytes == mx8_bytes(rows, K))
             return true;
-        err = "an 8-bit pack's " + name + ".weight" +
-              (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+        err = name + ".weight" + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing") +
+              (name.starts_with("blk.") ? ", and an 8-bit layer's matrices are all MXFP8" : "");
         return false;
     };
-    if (!want("token_embd", g.vocab_rows(), E) || !want("output", g.vocab_rows(), E)) return false;
-    for (int l = 0; l < g.n_layers; ++l) {
-        const std::string b = "blk." + std::to_string(l) + ".";
-        if (!want(b + "attn_qgkv", 2 * qd + 2 * kd, E) || !want(b + "attn_output", E, qd) || !want(b + "ffn_gate_up", 2 * F, E) ||
-            !want(b + "ffn_down", E, F))
+    for (const char* name : {"token_embd", "output"}) {
+        if (type_of(name) == kTypeMxfp8 && !want(name, g.vocab_rows(), E)) return false;
+        if (p.has_mx8 && type_of(name) < 0) {
+            err = std::string(name) + ".weight is missing";
             return false;
+        }
+    }
+    for (int l = 0; l < g.n_layers; ++l) {
+        const std::string b = layer(l);
+        if (p.layer_mx8[(size_t) l]) {
+            if (!want(b + "attn_qgkv", 2 * qd + 2 * kd, E) || !want(b + "attn_output", E, qd) || !want(b + "ffn_gate_up", 2 * F, E) ||
+                !want(b + "ffn_down", E, F))
+                return false;
+            continue;
+        }
+        const auto unscaled = [&](const std::string& name) {
+            return type_of(name) == kTypeNvfp4Planes && !p.find(name + ".input_scale");
+        };
+        p.fp4_dynamic = p.fp4_dynamic || unscaled(b + "ffn_gate") || unscaled(b + "ffn_down");
     }
     for (const auto& [name, t] : p.tensors) {   // the tower's (v.) and the drafter's (dflash.) tensors are an NVFP4 pack's
         if (name.starts_with("v.") || name.starts_with("dflash.")) continue;
+        p.has_nvfp4 = p.has_nvfp4 || t.type == kTypeNvfp4Planes;
+        const int l = name.starts_with("blk.") ? std::atoi(name.c_str() + 4) : -1;
+        const bool in_layer = l >= 0 && l < g.n_layers;
+        const bool mx8 = in_layer                          ? (bool) p.layer_mx8[(size_t) l]
+                         : name.starts_with("token_embd.") ? p.embd_mx8
+                         : name.starts_with("output.")     ? p.head_mx8
+                                                           : p.mx8;
         int n = 0;
-        if (name.ends_with(".scale") || name.ends_with(".input_scale") || name.find(".ffn_gate.") != std::string::npos ||
-            name.find(".ffn_up.") != std::string::npos || stq_pair_type(t.type, n)) {
-            err = "an 8-bit pack holds no " + name;
+        if (mx8 && (name.ends_with(".scale") || name.ends_with(".input_scale") || name.find(".ffn_gate.") != std::string::npos ||
+                    name.find(".ffn_up.") != std::string::npos || stq_pair_type(t.type, n))) {
+            err = (in_layer ? "an 8-bit layer holds no " : "an 8-bit matrix has no ") + name;
+            return false;
+        }
+        if (in_layer && !mx8 && (t.type == kTypeMxfp8 || name.find(".ffn_gate_up.") != std::string::npos)) {
+            err = name + " belongs to an 8-bit layer, and " + layer(l) + "attn_qgkv.weight is not MXFP8: a layer is all MXFP8 or has none";
             return false;
         }
     }
     return true;
+}
+
+std::string text_format(const Pack& p) {
+    const std::string fp4 = p.has_stq ? "STQ_PAIR1 + NVFP4" : "NVFP4";
+    if (p.mx8) return "MXFP8";
+    if (!p.has_mx8) return p.has_stq ? fp4 : "NVFP4 as the release stores them";
+    return "mixed MXFP8 + " + fp4 + " (" + std::to_string(std::count(p.layer_mx8.begin(), p.layer_mx8.end(), true)) + "/" +
+           std::to_string(p.layer_mx8.size()) + " 8-bit)";
 }
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {

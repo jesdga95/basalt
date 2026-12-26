@@ -3,7 +3,10 @@ mini release of test_checkpoint_museglimmer.py with BF16 text weights and no qua
 convert.py --checkpoint, alone and with --drafter and --vision-from (the mini NVFP4 release's tower), read back by
 verify_museglimmer.py, and checked: the tensor table (every text matrix MXFP8, no tensor scales), each code against the
 nearest E4M3 value found by search, each scale the smallest power of two that fits its 32 values, the stacks' row order,
-the zero padding rows, the tower's bytes against an NVFP4 pack's, and the refusals.
+the zero padding rows, the tower's bytes against an NVFP4 pack's, and the refusals. The mixed pack (--mx8-layers): its
+table (an 8-bit layer's four MXFP8 matrices, an NVFP4 layer's five with their tensor scales and no input scales), the
+NVFP4 matrices against fp4q_rows of the stacked weights, the drafter and the tower copied from another pack, the layer
+specs and the refusals.
 """
 from __future__ import annotations
 
@@ -12,6 +15,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 
 import numpy as np
@@ -21,12 +25,14 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 
 import checkpoint_museglimmer as M  # noqa: E402
+import checkpoint_museglimmer_pack as PK  # noqa: E402
+import model_sections as S  # noqa: E402
 import test_checkpoint_museglimmer as T  # noqa: E402
 import test_checkpoint_museglimmer_drafter as TD  # noqa: E402
 import test_checkpoint_museglimmer_vision as TV  # noqa: E402
 import verify_museglimmer as VM  # noqa: E402
 from checkpoint_file import E4M3  # noqa: E402
-from fp8_fp4_codecs import mxfp8_scaled  # noqa: E402
+from fp8_fp4_codecs import fp4q_rows, mxfp8_scaled  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 
 H, FF, V, L, TEXT = T.H, T.FF, T.V, T.L, T.TEXT
@@ -236,6 +242,170 @@ class MuseGlimmerMx8ConvertTest(unittest.TestCase):
             r = convert(self.d / "nv", d / "z.basalt", "--vision-from", self.d / "nv")
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("--vision-from goes with a BF16 checkpoint", r.stdout + r.stderr)
+
+
+FP4_MATRICES = {   # an NVFP4 layer's: K, rows, the checkpoint's matrices stacked in it
+    "attn_qgkv": (H, 2 * QD + 2 * KD, ["self_attn." + n for n in M.QGKV]), "attn_output": (QD, H, ["self_attn.o_proj"]),
+    "ffn_gate": (H, FF, ["mlp.gate_proj"]), "ffn_up": (H, FF, ["mlp.up_proj"]), "ffn_down": (FF, H, ["mlp.down_proj"])}
+
+
+def read_pack(path):
+    """A pack's meta and its tensors' bytes by name."""
+    m = ModelFile(str(path))
+    meta = json.loads(m.read("meta"))
+    raw = m.read("gguf")
+    return meta, {n: raw[t["offset"]:t["offset"] + t["bytes"]] for n, t in meta["tensors"].items()}
+
+
+class MuseGlimmerMixedConvertTest(unittest.TestCase):
+    """Layer 0 (sliding-window) NVFP4 and layer 1 (global) MXFP8."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.d = d = pathlib.Path(cls.tmp.name)
+        for n in ("nv", "bf", "draft"):
+            (d / n).mkdir()
+        T.Release(d / "nv")
+        TV.vision_release(d / "nv")
+        TD.Drafter(d / "draft")
+        cls.vals = bf16_checkpoint(d / "bf", d / "nv")
+        cls.src, cls.plain, cls.all, cls.mixed, cls.full = (d / f"{n}.basalt" for n in ("src", "plain", "all", "mixed", "full"))
+        for r in (convert(d / "nv", cls.src, "--drafter", d / "draft"),
+                  convert(d / "bf", cls.plain),
+                  convert(d / "bf", cls.all, "--mx8-layers", "all"),
+                  convert(d / "bf", cls.mixed, "--mx8-layers", "1", "--workers", 2),
+                  convert(d / "bf", cls.full, "--mx8-layers", "auto:1", "--embd-nvfp4", "--drafter-from-basalt", cls.src,
+                          "--vision-from-basalt", cls.src, "--workers", 1)):
+            if r.returncode:
+                raise AssertionError(r.stdout + r.stderr)
+        cls.meta, cls.raw = read_pack(cls.mixed)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def rounded(self, srcs, rows):
+        """The checkpoint's matrices stacked, rounded to NVFP4 and padded to `rows`: the planes' bytes and the scale's."""
+        x = np.concatenate([self.vals[s + ".weight"] for s in srcs])
+        gs = np.float32(np.abs(x).max()) / np.float32(6 * 448)
+        codes, sc = fp4q_rows(x, gs)
+        pad = ((0, rows - len(x)), (0, 0))
+        return np.pad(codes, pad).tobytes() + M.scale_tiles(np.pad(sc, pad)).tobytes(), np.array([gs], "<f4").tobytes()
+
+    def test_the_table_holds_each_layer_in_its_format(self):
+        want = {"token_embd.weight": ("MXFP8", [H, 384]), "output.weight": ("MXFP8", [H, 384]), "output_norm.weight": ("BF16", [H])}
+        for l in range(L):
+            want.update({f"blk.{l}.{n}.weight": ("BF16", [H]) for n in NORMS})
+        want.update({f"blk.1.{n}.weight": ("MXFP8", [K, R]) for n, (K, R) in MATRICES.items()})
+        for n, (K, R, _) in FP4_MATRICES.items():
+            want[f"blk.0.{n}.weight"], want[f"blk.0.{n}.scale"] = ("NVFP4_PLANES", [K, R]), ("F32", [1])
+        got = self.meta["tensors"]
+        self.assertEqual(set(got), set(want))      # no scale beside an MXFP8 matrix, no input_scale, no v.* or dflash.*
+        ids = {"MXFP8": 46, "NVFP4_PLANES": 45, "BF16": 30, "F32": 0}
+        for name, (ty, ne) in want.items():
+            t = got[name]
+            size = {"MXFP8": lambda: ne[1] * ne[0] // 128 * 132, "NVFP4_PLANES": lambda: ne[0] * ne[1] * 9 // 16,
+                    "BF16": lambda: 2 * ne[0], "F32": lambda: 4}[ty]()
+            self.assertEqual((t["type"], t["type_id"], t["shape"], t["bytes"]), (ty, ids[ty], ne, size), name)
+        self.assertEqual((self.meta["checkpoint"]["mx8_layers"], self.meta["checkpoint"]["embd_nvfp4"]), ([1], False))
+        self.assertEqual(self.meta["name"], "Muse Glimmer 1.5 30B MXFP8 + NVFP4")
+        self.assertEqual(self.meta["gguf_kv"]["general.file_type"], 46)
+
+    def test_nvfp4_layers_are_the_bf16_weights_rounded_once(self):
+        for n, (_, R, srcs) in FP4_MATRICES.items():
+            planes, scale = self.rounded([f"{TEXT}layers.0.{s}" for s in srcs], R)
+            self.assertEqual(self.raw[f"blk.0.{n}.weight"], planes, n)
+            self.assertEqual(self.raw[f"blk.0.{n}.scale"], scale, n)
+
+    def test_8_bit_layers_and_norms_are_the_8_bit_pack_s(self):
+        _, plain = read_pack(self.plain)
+        for name, b in self.raw.items():
+            if self.meta["tensors"][name]["type"] in ("MXFP8", "BF16"):
+                self.assertEqual(b, plain[name], name)
+
+    def test_all_layers_is_the_8_bit_pack(self):
+        self.assertEqual(read_pack(self.all), read_pack(self.plain))
+        self.assertNotIn("mx8_layers", read_pack(self.plain)[0]["checkpoint"])
+
+    def test_embd_nvfp4_rounds_the_embedding_and_the_head(self):
+        meta, raw = read_pack(self.full)
+        for name, src in (("token_embd", TEXT + "embed_tokens"), ("output", "lm_head")):
+            planes, scale = self.rounded([src], 384)
+            self.assertEqual(meta["tensors"][name + ".weight"]["type"], "NVFP4_PLANES")
+            self.assertEqual((raw[name + ".weight"], raw[name + ".scale"]), (planes, scale), name)
+        self.assertEqual((meta["checkpoint"]["mx8_layers"], meta["checkpoint"]["embd_nvfp4"]), ([1], True))   # auto:1: the global layer
+
+    def test_the_drafter_and_the_tower_are_the_other_pack_s(self):
+        (meta, raw), (smeta, sraw) = read_pack(self.full), read_pack(self.src)
+        for prefix, keys in (("dflash.", "museglimmer.dflash."), ("v.", "museglimmer.vision.")):
+            names = [n for n in sraw if n.startswith(prefix)]
+            self.assertTrue(names)
+            self.assertEqual([n for n in raw if n.startswith(prefix)], names)
+            for n in names:
+                a, b = meta["tensors"][n], smeta["tensors"][n]
+                self.assertEqual([a[k] for k in ("type", "type_id", "shape", "bytes", "how")],
+                                 [b[k] for k in ("type", "type_id", "shape", "bytes", "how")], n)
+                self.assertEqual(raw[n], sraw[n], n)
+            kv = {k: v for k, v in smeta["gguf_kv"].items() if k.startswith(keys)}
+            self.assertTrue(kv)
+            self.assertEqual({k: v for k, v in meta["gguf_kv"].items() if k.startswith(keys)}, kv)
+        self.assertEqual((meta["drafter"]["pack"], meta["drafter"]["release"]["dir"]), ("src.basalt", "draft"))
+        self.assertEqual((meta["vision"]["pack"], meta["vision"]["release"]["dir"]), ("src.basalt", "nv"))
+
+    def test_verify(self):
+        bf, src = str(self.d / "bf"), str(self.src)
+        self.assertTrue(VM.verify(str(self.mixed), bf))
+        self.assertTrue(VM.verify(str(self.full), bf, drafter_from_basalt=src, vision_from_basalt=src))
+        self.assertFalse(VM.verify(str(self.full), bf))
+        self.assertFalse(VM.verify(str(self.full), bf, drafter_from_basalt=src))
+        self.assertFalse(VM.verify(str(self.mixed), bf, drafter_from_basalt=src))
+        bad = self.d / "bad.basalt"
+        bad.write_bytes(self.mixed.read_bytes())
+        t = self.meta["tensors"]["blk.0.ffn_down.weight"]
+        _, off, _ = ModelFile(str(bad)).at("gguf")
+        with open(bad, "r+b") as f:
+            f.seek(off + t["offset"] + t["bytes"] - 7)   # a block scale
+            v = f.read(1)[0]
+            f.seek(-1, 1)
+            f.write(bytes([v ^ 1]))
+        self.assertFalse(VM.verify(str(bad), bf))
+
+    def test_layer_specs(self):
+        kinds = ["full_attention" if l % 4 == 3 else "sliding_attention" for l in range(52)]
+        wide = [l for l in range(52) if l % 4 == 3]
+        self.assertEqual(M.mx8_layers("all", kinds), list(range(52)))
+        self.assertEqual(M.mx8_layers("0-5, 7,11,50-51,51", kinds), [0, 1, 2, 3, 4, 5, 7, 11, 50, 51])
+        self.assertEqual(M.mx8_layers("auto:0", kinds), [])
+        self.assertEqual(M.mx8_layers("auto:13", kinds), wide)
+        self.assertEqual(M.mx8_layers("auto:16", kinds), sorted(wide + [0, 1, 50]))
+        self.assertEqual(M.mx8_layers("auto:52", kinds), list(range(52)))
+        picked = M.mx8_layers("auto:36", kinds)
+        self.assertEqual((len(picked), set(wide) <= set(picked)), (36, True))
+        for bad in ("", "52", "3-60", "5-3", "-3", "4-", "x", "1,,2", "auto:", "auto:53", "auto:-1"):
+            with self.assertRaises(S.ConvertError, msg=bad):
+                M.mx8_layers(bad, kinds)
+
+    def test_refusals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out = pathlib.Path(tmp), pathlib.Path(tmp) / "x.basalt"
+            (d / "inf").mkdir()
+            bf16_checkpoint(d / "inf", self.d / "nv", inf_at=f"{TEXT}layers.0.mlp.up_proj.weight")
+            for ck, more, text in (
+                    (self.d / "nv", ["--mx8-layers", "1"], "go with a BF16 checkpoint"),
+                    (self.d / "nv", ["--vision-from-basalt", self.src], "goes with a BF16 checkpoint"),
+                    (self.d / "bf", ["--mx8-layers", "2"], "not within layers 0-1"),
+                    (self.d / "bf", ["--drafter-from-basalt", self.plain], "the pack has no drafter"),
+                    (self.d / "bf", ["--vision-from-basalt", self.plain], "the pack has no vision tower"),
+                    (self.d / "bf", ["--drafter", self.d / "draft", "--drafter-from-basalt", self.src], "one of each"),
+                    (self.d / "bf", ["--drafter-from-basalt", self.d / "bf" / "config.json"], "config.json"),
+                    (d / "inf", ["--mx8-layers", "1"], "blk.0.ffn_up: non-finite weight")):
+                r = convert(ck, out, *more)
+                self.assertNotEqual(r.returncode, 0, more)
+                self.assertIn(text, " ".join((r.stdout + r.stderr).split()), more)
+                self.assertFalse(out.exists(), more)
+        with self.assertRaisesRegex(S.ConvertError, "block_count is 2, the checkpoint's is 3"):
+            PK.drafter(self.src, types.SimpleNamespace(h=H, n_layers=L + 1, n_vocab=V))
 
 
 if __name__ == "__main__":

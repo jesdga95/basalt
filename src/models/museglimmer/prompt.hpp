@@ -1,16 +1,18 @@
 // src/models/museglimmer/prompt.hpp - the prompt path of Muse Glimmer: a read of more rows than a decode window runs in
 // chunks of up to kChunk rows, each one forward over chunk-wide row buffers. Every product is W4A4 on the FP4 block-scaled
 // tensor cores (prefill/fp4_dense.hpp) against the release's NVFP4 weights: the attention's activations rounded to NVFP4
-// with per-token scales, the MLP's with the release's static input scales as the release's recipe runs it (decode stays
-// A16); the attention runs flash style over the caches (attn_prompt); the rest are the decode forward's kernels over all
-// the rows. A chunk leaves the caches as decode windows of the same tokens would: a window layer's ring holds the
-// window and a chunk, so the chunk's keys go straight to their cells. An 8-bit pack's products (Pack::mx8) are W8A8 on
-// the FP8 block-scaled tensor cores (prefill/moe_mxfp8.hpp, a chunk's rows as one dense matrix's): every input rounded to
-// MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
+// with per-token scales, the MLP's with the release's static input scales as the release's recipe runs it, or with per-token
+// scales too in a layer that has none (decode stays A16); the attention runs flash style over the caches (attn_prompt);
+// the rest are the decode forward's kernels over all the rows. A chunk leaves the caches as decode windows of the same
+// tokens would: a window layer's ring holds the window and a chunk, so the chunk's keys go straight to their cells. An
+// 8-bit layer's products (LayerWeights::mx8) are W8A8 on the FP8 block-scaled tensor cores (prefill/moe_mxfp8.hpp, a
+// chunk's rows as one dense matrix's): every input rounded to MXFP8 per 32 values, the SwiGLU fused into the gate and up
+// product. A mixed pack holds both kinds' buffers side by side.
 #pragma once
 
 #include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
 #include <cuda_runtime.h>
@@ -27,7 +29,6 @@ namespace basalt::models::museglimmer {
 using basalt::kernels::StqPromptScratch;
 
 class MuseGlimmerModel;
-struct Geometry;
 struct DraftState;
 struct Mat;
 
@@ -37,8 +38,8 @@ public:
     ~PromptPath();
     bool init(const MuseGlimmerModel& m, std::string& err);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
-    /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones).
-    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
+    /// when `has_stq`; `mx8`: the MXFP8 planes when any matrix is, the FP4 ones unless every matrix is).
+    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, Mx8Use mx8 = {},
                           size_t min_stage_bytes = 0);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
@@ -77,7 +78,7 @@ public:
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input
-    /// (an STQ layer's and an 8-bit pack's: xn_rows(), the normed fp32 rows, in place of both).
+    /// (an STQ or 8-bit layer's: xn_rows(), the normed fp32 rows, in place of both; f32_input).
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced, int adapter = -1);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
@@ -98,7 +99,7 @@ private:
     void* saved_tap(int j) const;
     size_t stage_bytes_ = 0;
     struct Carve;
-    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
+    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, Mx8Use mx8 = {},
                 size_t min_stage_bytes = 0);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
@@ -117,9 +118,10 @@ private:
     float* gs_ = nullptr;                                       // and its token scales [C]
     void* a4d_ = nullptr;                                       // the SwiGLU as the down product's FP4 input [C][n_ff]
     float* gsd_ = nullptr;                                      // and its token scales [C]
-    void* mxa_ = nullptr;                                       // an 8-bit pack's, for the four above: a product's MXFP8 input [C][max(n_embd, qd)]
-    uint16_t* h16_ = nullptr;                                   // the SwiGLU's fp16 rows [C][n_ff]
-    void* mxh_ = nullptr;                                       // and those rows as the down product's MXFP8 input
+    uint16_t* h16_ = nullptr;                                   // the SwiGLU's 16-bit rows [C][n_ff] (an 8-bit layer's, or an NVFP4 one's without static scales)
+    float* amax_ = nullptr;                                     // the latter's largest magnitudes [C]
+    void* mxa_ = nullptr;                                       // an 8-bit layer's, for the four above: a product's MXFP8 input [C][max(n_embd, qd)]
+    void* mxh_ = nullptr;                                       // and h16_ as the down product's MXFP8 input
     int32_t* plan_ = nullptr;                                   // the rows as one matrix: bounds {0, rows}, then its block offsets [2]
     int plan_rows_ = 0;                                         // the rows plan_ holds (0: not written since the carve)
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)

@@ -22,7 +22,7 @@ namespace {
 // Shared::init allocates and what attach_bytes counts. Only the main window runs the head.
 template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Shared::Role role, bool drafter, bool has_stq,
-                bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false) {
+                Mx8Use mx8 = {}, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false) {
     const bool main = role == Shared::Role::Main;
     const bool blog = main && sessions > 1;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
@@ -30,13 +30,12 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
     s.qg = f(R * QG), s.qp = f(R * qd);
     s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)));
-    if (mx8) {
+    if (mx8.any) {
         s.mx_in = f(R * std::max<int64_t>(E, qd));
         s.mx_q = a(bk::native_q8_1_bytes((int) std::max<int64_t>({E, qd, (int64_t) g.n_ff}), (int) R));
         s.mx_gu = f(2 * R * g.n_ff);
-    } else {
-        s.act_h = a(wg::act_bytes(g.n_ff));
     }
+    if (!mx8.all) s.act_h = a(wg::act_bytes(g.n_ff));
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
     // A lone text split keeps its prompt buffers resident and stages host KV separately.
     // Its head runs between prompts. The image encoder can park these planes, so never
@@ -53,7 +52,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     // Side prefill runs body with zero head rows and commits the context. It never proposes a block.
     if (role != Shared::Role::Later && drafter && g.draft.layers > 0)
         lay_draft(s.draft, g, R, main ? (blog ? R : kRows) : 0, a);
-    window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
+    window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8.all);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
     s.ws.partial_floats *= (size_t) groups;
     s.ws.tickets_n *= (size_t) groups;
@@ -112,13 +111,13 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     const size_t kv_stage = (kv_host_vmm && slots > 0) ? (size_t) context * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
     {
         Shared s;
-        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, Shared::Role::Main, use_draft, pack.has_stq, pack.mx8,
+        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, Shared::Role::Main, use_draft, pack.has_stq, pack.mx8_use(),
                    kv_stage, slots, text_split);
-        if (sessions > 1) lay_shared(s, g, kRows, 1, count, Shared::Role::Side, use_draft, pack.has_stq, pack.mx8);
+        if (sessions > 1) lay_shared(s, g, kRows, 1, count, Shared::Role::Side, use_draft, pack.has_stq, pack.mx8_use());
     }
     const int64_t stage_cells = kv_host_vmm ? context : 0;
     const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes));
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8_use(), min_stage_bytes));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
@@ -126,7 +125,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     return sum;
 }
 
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8, int rows, int64_t stage_cells,
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, Mx8Use mx8, int rows, int64_t stage_cells,
                           size_t kv_stage_bytes, int kv_stage_slots) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -159,7 +158,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     const int alloc_slots = alias ? 0 : n_slots;
     const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
-    lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
+    lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().has_stq, m.pack().mx8_use(), kv_stage,
                alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias);
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;

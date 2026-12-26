@@ -326,8 +326,13 @@ int main(int argc, char** argv) {
         }
         if (!real.mx8) {
             uint64_t separate = 0, packed = 0;
+            int slab_layers = 0;
             for (int l = 0; l < real.geo.n_layers; ++l) {
                 mg::LayerSlab slab;
+                if (l < (int) real.layer_mx8.size() && real.layer_mx8[(size_t) l]) {
+                    check(!mg::make_layer_slab(real, l, slab), "MXFP8 layer in a mixed pack does not use an NVFP4/STQ slab");
+                    continue;
+                }
                 if (!mg::make_layer_slab(real, l, slab)) {
                     std::printf("FAIL: cannot pack layer %d\n", l);
                     return 1;
@@ -341,9 +346,11 @@ int main(int argc, char** argv) {
                     if (t) separate += core::cuda_malloc_bytes(t->bytes);
                 }
                 packed += core::cuda_malloc_bytes(slab.slab_bytes);
+                ++slab_layers;
             }
-            std::printf("%d layers, rounded projection bytes: %llu separate, %llu packed\n", real.geo.n_layers,
-                        (unsigned long long) separate, (unsigned long long) packed);
+            if (slab_layers > 0)
+                std::printf("%d layers, rounded projection bytes: %llu separate, %llu packed\n", slab_layers,
+                            (unsigned long long) separate, (unsigned long long) packed);
         }
         core::ModelFile file;
         std::string err;

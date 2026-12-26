@@ -166,8 +166,9 @@ int main(int argc, char** argv) {
         models::museglimmer::Pack pk;
         std::string perr;
         if (models::museglimmer::open_pack(pack, pk, perr)) {
-            own_rounding = pk.has_stq || pk.mx8;
-            widest = pk.mx8 ? 16 : pk.has_stq ? 32 : 64;
+            const bool any_mx8 = pk.mx8_use().any;
+            own_rounding = pk.has_stq || any_mx8;
+            widest = any_mx8 ? 16 : pk.has_stq ? 32 : 64;
         }
     }
     {
