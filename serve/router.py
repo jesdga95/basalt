@@ -235,10 +235,10 @@ class Router(RouterQueue, RouterStatus):
             target = self.swap["svc"] if self.swap else self.external_sleep or self.current
         return target or self.front
 
-    def models(self, only=None) -> list[dict]:
-        """Rows for all configured models or one slot. Pending and refused rows come from the config."""
+    def models(self) -> list[dict]:
+        """The rows listed by id. Pending and refused rows come from the config."""
         if self.registry is not None:
-            return [row for slot in ((only,) if only else self.registry.slots) for row in (
+            return [row for slot in self.registry.listed() for row in (
                 [self._row(svc) for svc in (slot.svc, *slot.views)] if slot.state == READY else
                 [self.registry.placeholder(slot, self.created), *self.registry.adapted_rows(slot, self.created)])]
         return [self._row(svc) for svc in [*self.services, *self.adapted]]
