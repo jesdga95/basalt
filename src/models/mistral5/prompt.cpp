@@ -19,7 +19,6 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt_peer_ping.hpp"
-#include "models/mistral5/queued_copy.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
@@ -755,21 +754,6 @@ bool PromptPath::issue(int l, int rows, std::string& err) {
     }
     cudaEventRecord(copied_[b], copy_);
     return true;
-}
-
-// The listed copies on `st` as one batched call: one call for a layer's hundreds of experts costs the host far less than a call
-// each, which leaves the launches of the kernels behind it waiting. Where the runtime has no batched copy, or refuses the list,
-// they go one by one, and so from then on in that direction. The bytes and where they land are the same either way.
-void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
-    if (batch_dst_.empty()) return;
-    bool& ok = batch_ok_[kind == cudaMemcpyDeviceToHost ? 0 : kind == cudaMemcpyHostToDevice ? 1 : 2];
-    std::vector<void*> dst;   // off the lists first: a refused copy throws, and nothing of them may come with a later read
-    decltype(batch_src_) src;
-    decltype(batch_len_) len;
-    dst.swap(batch_dst_), src.swap(batch_src_), len.swap(batch_len_);
-    if (ok && core::memcpy_batch_async(dst, src, len, st)) return;
-    ok = false;
-    for (size_t i = 0; i < dst.size(); ++i) queue_copy(dst[i], src[i], len[i], kind, st, "an expert's weights");
 }
 
 void PromptPath::start(cudaStream_t st) {

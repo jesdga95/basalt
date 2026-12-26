@@ -6,6 +6,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -201,6 +202,21 @@ bool PromptPath::write_tables(cudaStream_t st) {
     return cudaMemcpyAsync((void*) up_ptrs_, up_h_.data(), up_h_.size() * sizeof(void*), cudaMemcpyHostToDevice, st) == cudaSuccess &&
            cudaMemcpyAsync((void*) dn_ptrs_, dn_h_.data(), dn_h_.size() * sizeof(void*), cudaMemcpyHostToDevice, st) == cudaSuccess &&
            cudaStreamSynchronize(st) == cudaSuccess;
+}
+
+// The listed copies on `st` as one batched call: one call for a layer's hundreds of experts costs the host far less than a call
+// each, which leaves the launches of the kernels behind it waiting. Where the runtime has no batched copy, or refuses the list,
+// they go one by one, and so from then on in that direction. The bytes and where they land are the same either way.
+void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
+    if (batch_dst_.empty()) return;
+    bool& ok = batch_ok_[kind == cudaMemcpyDeviceToHost ? 0 : kind == cudaMemcpyHostToDevice ? 1 : 2];
+    std::vector<void*> dst;   // off the lists first: a refused copy throws, and nothing of them may come with a later read
+    decltype(batch_src_) src;
+    decltype(batch_len_) len;
+    dst.swap(batch_dst_), src.swap(batch_src_), len.swap(batch_len_);
+    if (ok && core::memcpy_batch_async(dst, src, len, st)) return;
+    ok = false;
+    for (size_t i = 0; i < dst.size(); ++i) queue_copy(dst[i], src[i], len[i], kind, st, "an expert's weights");
 }
 
 // Open buffers wide enough for the read serve it both ways, but for a staging opened for a routed read alone; a pass when it was asked for as
