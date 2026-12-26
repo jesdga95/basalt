@@ -516,7 +516,8 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
             const int64_t n = std::min(room, keys - k0);
             derive_keys(p.kv, p.k_norm, p.rope, p.sh, p.kv_type, n, k16, v16, stream, k0);
             a.seg0 = (int) k0, a.seg1 = (int) (k0 + n);
-            launch<512, 4, 4, false, true>(a, rows, grid(Cfg<512, 4, 4>::kRows), (cudaStream_t) stream);
+            // Three row groups leave registers for the carry across passes. The four slices of each row stay together.
+            launch<512, 3, 4, false, true>(a, rows, grid(Cfg<512, 3, 4>::kRows), (cudaStream_t) stream);
         }
         check("attn_prompt");
         return;
