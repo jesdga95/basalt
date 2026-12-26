@@ -528,7 +528,13 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (k.fn_tm) {
         TmArgs t{};
         t.a = a;
-        for (int i = 0; i < c.n; ++i) t.wmap[i] = code_map(c.m[i], c.K, k.rs);
+        // 8.9 has no TMA: its TM kernels stage with cp.async from Args::w, so the maps are made only where they are read
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            major >= 9)
+            for (int i = 0; i < c.n; ++i) t.wmap[i] = code_map(c.m[i], c.K, k.rs);
+        else
+            (void) cudaGetLastError();
         launch_pdl(k.fn_tm, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem, (cudaStream_t) stream, t);
     } else {
         launch_pdl(k.fn, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem, (cudaStream_t) stream, a);

@@ -160,7 +160,7 @@ template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, boo
 __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     wgemm_kernel(const __grid_constant__ std::conditional_t<TM, TmArgs, Args> p) {
     const Args& a = arg_of(p);
-    const WMap* const wmap = maps_of(p);
+    [[maybe_unused]] const WMap* const wmap = maps_of(p);   // 8.9 stages from Args, not the maps
     using C = Cfg<F, RS, NM, CH, ST>;
     constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
@@ -176,7 +176,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     constexpr int kCopies = kPair ? 1 : NM;
     constexpr int kStages = kPair ? 2 * ST : ST;
     constexpr int kStage = kCopies * MBP;
-    __shared__ unsigned long long full[TM ? kStages : 1];   // TM: a stage's copies have landed
+    __shared__ [[maybe_unused]] unsigned long long full[TM ? kStages : 1];   // TM: a stage's copies have landed (8.9 waits with cp.async groups)
     constexpr int kWarpsPerM = RS / (16 * MW);        // warps per matrix
     constexpr int kThreads = 32 * NM * kWarpsPerM * CS;
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -219,6 +219,25 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         const int64_t row0 = pos.row, kc = pos.k0 + i;
         uint8_t* st = smem + stage * kStage;
         if constexpr (TM) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+            // 8.9: no TMA; every thread stages the chunk with 16-byte copies into the maps' 128-byte swizzle and the
+            // pipeline waits with cp.async groups (the same bytes and sums as the tensor copies)
+#pragma unroll
+            for (int m = 0; m < kCopies; ++m) {
+                const int mat = kPair ? (stage & 1) : NM == 1 ? mi : m;
+                const uint8_t* W = a.w[mat];
+                const int64_t rows_m = a.rows[mat];
+                uint8_t* sm = st + m * MBP;
+                constexpr int kPieces = C::CB / 16;
+                for (int p = threadIdx.x; p < RS * kPieces; p += kThreads) {
+                    const int r = p / kPieces, q = p - r * kPieces;
+                    const int64_t row = min(row0 + r, rows_m - 1);
+                    cp_async<16>(sm + r * C::CB + ((q ^ (r & 7)) << 4), W + row * row_bytes + kc * C::CB + q * 16);
+                }
+                const uint8_t* src = a.sp[mat] + ((row0 >> 7) * (a.K / 64) + kc * KB) * 512;
+                for (int p = threadIdx.x; p < KB * 32; p += kThreads) cp_async<16>(sm + RS * C::CB + p * 16, src + p * 16);
+            }
+#else
             if (threadIdx.x == 0) {
                 mbar_expect(&full[stage], kStage);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // the stage's earlier reads before the copies
@@ -232,6 +251,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     bulk_copy(sm + RS * C::CB, a.sp[mat] + ((row0 >> 7) * (a.K / 64) + kc * KB) * 512, KB * 512, &full[stage]);
                 }
             }
+#endif
         } else {
 #pragma unroll
             for (int m = 0; m < NM; ++m) {
@@ -280,15 +300,23 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                 }
             }
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+        cp_commit();   // every issue_next call commits one group, even one that issues no copies, so the drain waits stay correct
+#else
         if constexpr (!TM) cp_commit();
+#endif
     };
     if constexpr (TM) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+        // 8.9: no mbarriers; cp.async groups order the stages (see issue and the wait below)
+#else
         if (threadIdx.x == 0) {
 #pragma unroll
             for (int j = 0; j < kStages; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_u32(&full[j])) : "memory");
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
         }
         __syncthreads();
+#endif
     }
 
 #pragma unroll
@@ -354,8 +382,14 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             }
             if (!kPair && kAhead && i + 1 < n) load_x(i + 1);
             const int first = (q % ST) * (kPair ? 2 : 1);
-            if constexpr (TM) mbar_wait(&full[first], (unsigned) (q / ST) & 1u);
-            else {
+            if constexpr (TM) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+                cp_wait<kStages - 1>();
+                __syncthreads();
+#else
+                mbar_wait(&full[first], (unsigned) (q / ST) & 1u);
+#endif
+            } else {
                 cp_wait<ST - 1>();
                 __syncthreads();
             }
@@ -368,7 +402,12 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     issue_next();
                     // Overlap the next activation load with the up tiles after releasing the gate.
                     if (kAhead && i + 1 < n) load_x(i + 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+                    cp_wait<kStages - 1>();
+                    __syncthreads();
+#else
                     mbar_wait(&full[first + 1], (unsigned) (q / ST) & 1u);
+#endif
                 }
                 const uint8_t* sm = stage + (kPair ? mt / kTiles : wm) * MBP;
                 const int r0l = tile_row(mt), r1l = r0l + 8;
