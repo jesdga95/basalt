@@ -343,9 +343,9 @@ int Engine::init_verify() {
     // pointers into stage_evicted, so it is sized here before the lambdas can call it
     stage_evicted.assign(stages.size(), {});
     for (int st = 1; st < n_stages; ++st) {
-        const int side = st;
+        const int side = split_same ? 0 : st;   // (one card: both stages in its cache)
         stage_ver(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
-        stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
+        if (pipe_batch_on) stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
     }
     // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
     win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
