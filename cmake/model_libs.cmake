@@ -99,8 +99,18 @@ if(_qwen4exp_cuobjdump)
     DEPENDS ${_qwen4exp_kernel_archives} "${_qwen4exp_stack_script}" "${_qwen4exp_cuobjdump}"
     COMMENT "Measuring qwen4exp kernel stack sizes"
     VERBATIM)
-  target_sources(model_qwen4exp PRIVATE "${_qwen4exp_stack_header}")
-  target_include_directories(model_qwen4exp PRIVATE "${_qwen4exp_stack_dir}")
+  # The header is measured from finished kernel archives, so the one source that reads it is a library of its own. Its
+  # file set makes the header private to it: with Ninja no other source waits for the kernels (CMake 3.28; before that
+  # every source of model_qwen4exp does).
+  if(POLICY CMP0154)
+    cmake_policy(SET CMP0154 NEW)
+  endif()
+  add_library(model_qwen4exp_kernel_stack STATIC src/models/qwen4exp/kernel_stack.cpp)
+  target_sources(model_qwen4exp_kernel_stack PRIVATE FILE_SET measured TYPE HEADERS BASE_DIRS "${_qwen4exp_stack_dir}"
+    FILES "${_qwen4exp_stack_header}")
+  target_include_directories(model_qwen4exp_kernel_stack PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src "${_qwen4exp_stack_dir}")
+  target_link_libraries(model_qwen4exp_kernel_stack PRIVATE warnings)
+  target_link_libraries(model_qwen4exp PRIVATE model_qwen4exp_kernel_stack)
   target_compile_definitions(model_qwen4exp PRIVATE BASALT_QWEN4EXP_HAS_KERNEL_STACK)
 endif()
 if(BUILD_TESTING)
