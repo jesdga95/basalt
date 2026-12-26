@@ -381,7 +381,8 @@ public:
     /// `fetched`); their VRAM tier copies follow off the token path. How many the main card's link started; `await_fetch`
     /// makes `main` wait for them. A direct file fetch also marks cold CPU misses in `reading`: wait
     /// with await_reads() and finish the CPU batch before the next lookup reuses the staging ring.
-    int fetch(int layer, Lookup& lk, const Use* use = nullptr);
+    /// Keep reads the CPU pool warmed on the CPU. Split only the cold misses with the bus.
+    int fetch(int layer, Lookup& lk, const Use* use = nullptr, const std::vector<int>* warm = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
     int fetch_rows(int layer, Lookup& lk, const int* start);
     bool await_fetch(cudaStream_t main, std::string& err);
@@ -867,7 +868,7 @@ private:
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
-    int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
+    int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, const std::vector<int>* warm = nullptr);
 
     // Unified-memory direct file->VRAM staging ring: bypasses the per-layer RAM LRU when file experts spill on a
     // unified-memory GPU by reading misses via FileReads into a small shared device-accessible host ring and copying

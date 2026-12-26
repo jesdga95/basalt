@@ -782,11 +782,13 @@ void ExpertTier::pump(int layer, int pieces) {
     if (layer >= 0) land(layer);
 }
 
-int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) { return fetch_impl(layer, lk, use, nullptr); }
+int ExpertTier::fetch(int layer, Lookup& lk, const Use* use, const std::vector<int>* warm) {
+    return fetch_impl(layer, lk, use, nullptr, warm);
+}
 
 int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fetch_impl(layer, lk, nullptr, start); }
 
-int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start) {
+int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, const std::vector<int>* warm) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     if (s_.diag_tier_frozen) return 0;
@@ -799,13 +801,16 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     int np = 0, nf = 0;
     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
     // every pinned RAM miss is eligible (hot ones claim a permanent slot, cold ones stage in scratch without thrashing LRU).
+    const auto warmed = [&](int i) {
+        return warm && std::find(warm->begin(), warm->end(), lk.experts[i]) != warm->end();
+    };
     const auto eligible = [&](int i) {
         // read_misses assigns a pinned destination before the read completes. Only the CPU waits for that read.
         return !lk.dropped[i] && !lk.reading[i] && pinned(layer, lk.experts[i]) && cuda_pinned(layer) &&
                (use_scratch || s_.admit_uses == 0 || lk.again[i]);
     };
     for (int i = 0; i < lk.k; ++i)
-        if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i]) ++(eligible(i) ? np : nf);
+        if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i] && !warmed(i)) ++(eligible(i) ? np : nf);
     // Learn the PCIe-bus vs. CPU split dynamically in both single-link (one/split) and dual-link (peer) modes so the
     // machine's real PCIe bandwidth(s) and CPU memory throughput stay balanced across narrow and wide windows.
     const int win_tok = window_tokens_.load(std::memory_order_relaxed);
@@ -817,10 +822,19 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // Single-miss PCIe fetches in short windows (m == 1, T <= 3) stream through non-evicting fetch_scratch
     // on cold first misses so they offload the CPU without evicting warm VRAM slots; repeat misses still admit.
     const bool single_miss_scratch = use_scratch && np == 1 && nf == 0 && win_tok < 4;
-    int left = core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
-    // A layer that sends every pinned miss over the bus pairs no CPU batch with it, so finish_cpu learns nothing and the
-    // share freezes. Every 32nd such layer keeps its smallest miss on the CPU (near-zero overhead) to re-probe the split.
-    if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
+    const float share = bus_share_[regime].load(std::memory_order_relaxed);
+    bool observe = true;
+    int left;
+    if (warm) {
+        const bool probe = np > 0 && np + nf >= 2 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 7u) == 0;
+        const auto split = core::policy::cold_bus_split(np, nf, share, probe);
+        left = split.copies;
+        observe = split.observe;
+    } else {
+        left = core::policy::adaptive_bus_count(np, nf, share);
+        // An all-bus layer gives finish_cpu no observation. Occasionally leave one miss on the CPU.
+        if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
+    }
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
     // are claimed all the same (when they earn one), filled behind the window's work as a promotion is.
@@ -852,7 +866,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     uint64_t ord_bytes[kMaxK] = {};
     const bool per_exp = has_per_expert(layer);
     for (int i = lk.k - 1; i >= 0; --i) {
-        if (lk.dev[i] || lk.peer[i] || !eligible(i)) continue;   // pinned sources only
+        if (lk.dev[i] || lk.peer[i] || !eligible(i) || warmed(i)) continue;   // pinned sources only
         order[n_ord++] = i;
         if (per_exp) {
             ord_earns[i] = use_scratch && protect_lru && earns_slot(i);
@@ -932,7 +946,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
     }
-    if ((!spilling || nf == 0) && (started > 0 || far_started > 0)) {
+    if (observe && (!spilling || nf == 0) && (started > 0 || far_started > 0)) {
         fetch_main_ = started > 0;
         fetch_peer_ = far_started > 0 ? pc : nullptr;
         fetch_active_.store(true, std::memory_order_release);   // finish_cpu weighs the fetch event(s) against the CPU share

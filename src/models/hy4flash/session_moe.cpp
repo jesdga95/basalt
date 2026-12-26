@@ -102,6 +102,12 @@ bool Session::ensure_tier(std::string& err) {
         shared.tier = std::move(t);
     }
     tier_ = shared.tier;
+    const auto& layers = m_.pack().experts;
+    warm_routes_ = !split_ && !tier_->peer() && tier_->pool() && tier_->pool()->groups() > 0 &&
+                   !tier_->all_on_main() && tier_->spill().experts == 0 &&
+                   std::all_of(layers.begin(), layers.end(), [](const ExpertLayer& e) {
+                       return !e.present || (e.gu_type == kTypeNvfp4 && e.d_type == kTypeNvfp4);
+                   });
     h_x_ = shared.h_x;
     h_rows_ = shared.h_rows;
     return true;
@@ -155,31 +161,35 @@ bool Session::moe(int l, int R, std::string& err, bool fuse_tail) {
     return true;
 }
 
-// The router, routed_down and, for a window, its first group to the host; the shared expert behind them, which runs while
-// the host places the experts. No position in it: a decode window replays it from a graph.
-void Session::moe_head(int l, int R, bool prompt) {
-    namespace mmq = basalt::prefill::mmq;
-    const int E = g_.n_embd, K = g_.n_used, L = g_.n_latent;
+void Session::moe_router(int l, int R, int32_t* ids, bool lossy) {
+    const int E = g_.n_embd, K = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert;
     ra.n_embd = E;
     ra.k = K;
     ra.weight_scale = g_.expert_scale;
     ra.gate = bk::RouterGate::Sigmoid;
-    const bool lossy = lossy_ && !prompt;
     if (lossy) {   // a decode window with the lossy routing flags: the experts the GPUs hold
         ra.held = lossy_->held_tabs(l - tier_lo_c_);
         ra.prior = lossy_->route_prior();
     }
     const DevTensor* gate = T(l, "ffn_gate_inp.weight");
     if (gate->type == 30)
-        bk::router_bf16(xn_, (const uint16_t*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids_, rw_, stream_);
+        bk::router_bf16(xn_, (const uint16_t*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids, rw_, stream_);
     else
-        bk::router(xn_, (const float*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids_, rw_, stream_);
+        bk::router(xn_, (const float*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids, rw_, stream_);
     if (lossy && lossy_->route_tail_skip() > 0)   // each group of rows the tier places together
         for (int g0 = 0; g0 < R; g0 += kMaxWindow)
-            bk::route_tail_skip(ids_ + (size_t) g0 * K, rw_ + (size_t) g0 * K, ra.held, std::min(kMaxWindow, R - g0) * K, K,
+            bk::route_tail_skip(ids + (size_t) g0 * K, rw_ + (size_t) g0 * K, ra.held, std::min(kMaxWindow, R - g0) * K, K,
                                 lossy_->route_tail_skip(), g_.n_expert, lossy_->route_counts(), stream_);
+}
+
+// The router, routed_down and, for a window, its first group to the host; the shared expert behind them, which runs while
+// the host places the experts. No position in it: a decode window replays it from a graph.
+void Session::moe_head(int l, int R, bool prompt) {
+    namespace mmq = basalt::prefill::mmq;
+    const int E = g_.n_embd, K = g_.n_used, L = g_.n_latent;
+    moe_router(l, R, ids_, lossy_ && !prompt);
     const bool fp4_head_skip = prompt && fp4_all_main(l, R);
     if (prompt && hid_pin_ && !fp4_head_skip) {   // overlap router ids D2H on high-priority ids_st_ with routed_down + quantize(xlat_) + shared expert
         cudaEventRecord(ids_ev_, stream_);
@@ -330,8 +340,21 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
     if (!replay(l, R, 2, [&] {
             gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R);
             add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, R, E, xb, stream_);
+            // Guess the following layer's RAM reads from the residual before its attention.
+            const int k = l + 1;
+            if (warm_routes_ && k < g_.n_layers) {
+                bk::hc_mixes_plain(xb, F(k, "hc_ffn_fn.weight"), F(k, "hc_ffn_scale.weight"), F(k, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
+                bk::hc_pre_rms_norm(xb, coef_, bk::kHcCoef, F(k, "ffn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+                // The tail of the mapped id buffer is unused by a single window.
+                static_assert(kLookupK >= 2 * kSoloK);
+                moe_router(k, R, d_ids_ + kSoloK, false);
+            }
         }, err))
         return false;
+    if (warm_routes_ && l + 1 < g_.n_layers && cudaEventRecord(ids_ev_, stream_) != cudaSuccess) {
+        err = "the reader could not record the next expert hint";
+        return false;
+    }
     std::swap(X_, Xn_);
     return true;
 }

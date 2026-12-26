@@ -547,6 +547,30 @@ void Session::read_ahead(int l, uint32_t word, cudaStream_t st) {
     l2_read_ahead(ra_[(size_t) l], ra_mark_, word, ra_st_);
 }
 
+// Only the read order is speculative. The tier and the weighted sum see the regular router's picks.
+bool Session::warm_experts(int tl, int rows, std::string& err) {
+    if (cudaEventSynchronize(ids_ev_) != cudaSuccess) {
+        err = "the expert read-ahead failed";
+        return false;
+    }
+    constexpr size_t count = 2;
+    warm_ids_.clear();
+    auto* pool = tier_->pool();
+    pool->warm_clear();
+    for (int j = 0; j < g_.n_used && warm_ids_.size() < count; ++j) {
+        for (int r = 0; r < rows && warm_ids_.size() < count; ++r) {
+            const int e = h_ids_[kSoloK + r * g_.n_used + j];
+            if (e < 0 || e >= g_.n_expert || std::find(warm_ids_.begin(), warm_ids_.end(), e) != warm_ids_.end()) continue;
+            if (const auto* p = tier_->locate(tl, e).pinned) {
+                pool->warm_expert(tier_->fmt(tl), p);
+                warm_ids_.push_back(e);
+            }
+        }
+    }
+    if (!warm_ids_.empty()) pool->warm_start();
+    return true;
+}
+
 // The routed experts of rows g0..g0+G of a layer, as DeepSeek's decode places them: the tier is asked once per distinct
 // expert of the group; the second card's share is raised first, then the CPU pool starts on the RAM experts, the card
 // runs its slot hits and then the bus fetches, and the weighted sum is queued behind a word the host writes once the
@@ -592,7 +616,11 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         if (!peer->arm(limited, h_x_, G, K, core::policy::peer_groups(G), err)) return false;
         pd.peer = peer;
     }
-    if (!await_ids(err)) return false;
+    const bool warm = warm_routes_ && graphs_ && bsegs_.empty() && tl > 0;
+    if (warm && !warm_experts(tl, G, err)) return false;
+    const bool ready = await_ids(err);
+    if (warm) tier_->pool()->warm_stop();
+    if (!ready) return false;
     // the window's distinct experts in the order they first appear, each with its entries in row order (start: their
     // ranges, CSR); -1 is an entry --route-tail-skip dropped (no rows)
     int32_t uniq[core::ExpertTier::kMaxK];
@@ -632,7 +660,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     }
     core::ExpertTier::Lookup& lk = pd.lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-    const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start) : tier_->fetch(tl, lk);
+    const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start) : tier_->fetch(tl, lk, nullptr, warm ? &warm_ids_ : nullptr);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land
     if (peer) {
         int32_t kind[kLookupK] = {};

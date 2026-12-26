@@ -654,6 +654,21 @@ inline int adaptive_bus_count(int pinned, int file, float share) {
     return n < 0 ? 0 : n > pinned ? pinned : n;
 }
 
+struct BusSplit {
+    int copies;
+    bool observe;
+};
+
+/// The pool keeps the experts it warmed. Split the remaining cold reads, rounding to the nearest copy on a probe.
+/// If the admission rule prevents that split, an early bus finish does not say to increase the share.
+inline BusSplit cold_bus_split(int copyable, int cpu_only, float share, bool probe) {
+    const int n = copyable + cpu_only;
+    const int want = (int) (n * share + (probe || share > 0.55f ? 0.5f : 0.0f));
+    const bool observe = probe && want > 0 && want <= copyable && n >= 2;
+    const int copies = observe && want == n ? n - 1 : std::min(copyable, want);
+    return {copies, observe};
+}
+
 /// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
 /// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax]. The first kBusShareFastObs observations of
 /// a regime ramp by kBusShareFastStep so a short cold probe reaches the measured split quickly.
