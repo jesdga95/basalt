@@ -88,6 +88,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     }
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
+    if (l == 1 && ple_on && before_ple_widen && !before_ple_widen()) return false;
     if (!ple_layer(l)) return false;
     const bool block_input = owner.df_taps_ != nullptr && !owner.df_hc_mean_;   // what the block drafter's taps read
     for (int half = 0; half < 2; ++half) {

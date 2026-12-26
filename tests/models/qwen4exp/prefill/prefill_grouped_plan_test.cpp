@@ -130,11 +130,13 @@ int test_plan_crossover() {
         CHECK(plan_layer_grouped(in).use_grouped);
     }
 
-    // RAM-streamed INT8 KV: 64K and 128K stay chunk-major (avoiding extra Rb traffic); ultra-long 640K activates.
+    // RAM-streamed INT8 KV: 64K and 128K stay chunk-major (history_copy hides staging behind GDN);
+    // on a discrete GPU (1800 GB/s, 28 GB/s PCIe 4), ultra-long 640K exceeds the GDN hide window and activates.
     {
         auto in = base;
         in.disk_kv = false;
-        in.link_gbps = 200.0;
+        in.link_gbps = 28.0;
+        in.card_bw_gbps = 1800.0;
         in.chunk_lens.assign(8, 8192);   // 64K
         CHECK(!plan_layer_grouped(in).use_grouped);
         in.chunk_lens.assign(16, 8192);  // 128K
@@ -144,22 +146,29 @@ int test_plan_crossover() {
         CHECK(plan_layer_grouped(in).use_grouped);
     }
 
-    // RAM-streamed FP16 KV (2x KV bytes): 320K activates grouped.
+    // RAM-streamed FP16 KV (2x KV bytes): on an integrated GPU with slow GDN compute (273 GB/s, 59 GB/s link),
+    // 256K stays chunk-major because 3 GDN layers hide the 512 MiB transfer; on discrete (1800 GB/s, 28 GB/s), 320K activates.
     {
         auto in = base;
         in.disk_kv = false;
         in.kv_block_bytes = 8192ull;
-        in.link_gbps = 200.0;
-        in.chunk_lens.assign(40, 8192);  // 320K
+        in.link_gbps = 59.0;
+        in.card_bw_gbps = 273.0;
+        in.chunk_lens.assign(32, 8192);  // 256K on UMA stays chunk-major
+        CHECK(!plan_layer_grouped(in).use_grouped);
+        in.link_gbps = 28.0;
+        in.card_bw_gbps = 1800.0;
+        in.chunk_lens.assign(40, 8192);  // 320K on discrete activates
         CHECK(plan_layer_grouped(in).use_grouped);
     }
 
-    // Deep multi-turn continuation (pos0 = 512K, 4 new chunks) activates even for RAM-streamed INT8.
+    // Deep multi-turn continuation (pos0 = 512K, 4 new chunks) on discrete PCIe 4 activates for RAM-streamed INT8.
     {
         auto in = base;
         in.disk_kv = false;
         in.pos0 = 524288;
-        in.link_gbps = 200.0;
+        in.link_gbps = 28.0;
+        in.card_bw_gbps = 1800.0;
         in.chunk_lens.assign(4, 8192);
         CHECK(plan_layer_grouped(in).use_grouped);
     }

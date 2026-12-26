@@ -68,6 +68,8 @@ struct GroupedPlanInput {
     int64_t page_size = 4;
     bool disk_kv = false;
     double link_gbps = 0.0;
+    double card_bw_gbps = 0.0;
+    int64_t qsa_interval = 4;
     uint64_t host_budget_bytes = 0;
 };
 
@@ -150,6 +152,8 @@ inline GroupedPlan plan_layer_grouped(const GroupedPlanInput& in) {
     }
 
     const double link_gbps = in.link_gbps > 0.0 ? in.link_gbps : 28.0;
+    const double bw_gbps = in.card_bw_gbps > 0.0 ? std::clamp(in.card_bw_gbps, 200.0, 4000.0) : 1800.0;
+    const int64_t gdn_ahead = std::max<int64_t>(0, (in.qsa_interval > 0 ? in.qsa_interval : 4) - 1);
     plan.est_rb_ms = total_rb_bytes / (link_gbps * 1e6);
     if (in.disk_kv) {
         // Disk staging reads run synchronously on the compute stream (NVMe + scale memcpy + unpack sync),
@@ -159,10 +163,29 @@ inline GroupedPlan plan_layer_grouped(const GroupedPlanInput& in) {
         plan.est_kv_saved_ms = (total_kv_saved_bytes / kDiskReadGbps + total_kv_written_bytes / kDiskWriteGbps) / 1e6;
         plan.use_grouped = plan.est_kv_saved_ms > plan.est_rb_ms;
     } else {
-        // RAM-streamed KV shares the same host link and overlaps part of history staging behind GDN compute,
-        // so activate layer-grouped only when eliminated KV link bytes strictly exceed inter-group residual traffic.
-        plan.est_kv_saved_ms = total_kv_saved_bytes / (link_gbps * 1e6);
-        plan.use_grouped = total_kv_saved_bytes > total_rb_bytes;
+        // RAM-streamed KV overlaps history staging on `history_copy` behind the intervening GDN layers
+        // (same hardware-bandwidth hide window as `Chunk::use_sparse_history`). Only count the exposed
+        // staging time that exceeds that overlap window.
+        constexpr double kGdnLayerWeightGb = 1.55;
+        double exposed_kv_ms = 0.0;
+        for (const SuperWindow& w : plan.windows) {
+            const size_t m = w.chunk_end - w.chunk_begin;
+            if (m < 2) continue;
+            int64_t c_off = w.tok_begin;
+            for (size_t idx = w.chunk_begin; idx < w.chunk_end; ++idx) {
+                const int64_t cl = in.chunk_lens[idx];
+                if (idx > w.chunk_begin) {
+                    const double gdn_layer_ms =
+                        (kGdnLayerWeightGb / bw_gbps) * 1e3 + 0.0004 * (double) cl * (1800.0 / bw_gbps);
+                    const double hide_ms = (double) gdn_ahead * gdn_layer_ms;
+                    const double layer_dma_ms = ((double) (in.pos0 + c_off) * kv_bytes_per_tok) / (link_gbps * 1e6);
+                    exposed_kv_ms += (double) in.n_qsa_groups * std::max(0.0, layer_dma_ms - hide_ms);
+                }
+                c_off += cl;
+            }
+        }
+        plan.est_kv_saved_ms = exposed_kv_ms;
+        plan.use_grouped = plan.est_kv_saved_ms > plan.est_rb_ms;
     }
     return plan;
 }

@@ -34,6 +34,17 @@ struct HostBuf {
     ~HostBuf() { reset(); }
     HostBuf(const HostBuf&) = delete;
     HostBuf& operator=(const HostBuf&) = delete;
+    HostBuf(HostBuf&& o) noexcept : data(o.data), bytes(o.bytes) { o.data = nullptr; o.bytes = 0; }
+    HostBuf& operator=(HostBuf&& o) noexcept {
+        if (this != &o) {
+            reset();
+            data = o.data;
+            bytes = o.bytes;
+            o.data = nullptr;
+            o.bytes = 0;
+        }
+        return *this;
+    }
     bool alloc(size_t n) {
         reset();
         if (n == 0) return true;
@@ -74,8 +85,15 @@ void touch_pages_parallel(uint8_t* p, size_t n, const std::atomic<bool>& stop) {
     }
 }
 
-// Overlaps per-chunk page pre-faulting of host_rb and host_taps with Group 0 GPU compute.
+// Overlaps per-chunk page pre-faulting of per-chunk host_rb and host_taps buffers with Group 0 GPU compute.
 struct RbPreFaulter {
+    struct Span {
+        uint8_t* rb = nullptr;
+        size_t rb_bytes = 0;
+        uint8_t* taps = nullptr;
+        size_t taps_bytes = 0;
+    };
+
     std::mutex mu;
     std::condition_variable cv;
     std::atomic<bool> stop{false};
@@ -83,34 +101,20 @@ struct RbPreFaulter {
     bool all_done = false;
     std::thread thr;
 
-    void start(uint8_t* rb_data, const std::vector<size_t>& rb_offs, const std::vector<size_t>& rb_bytes,
-               size_t rb_total, uint8_t* taps_data, size_t taps_chunk_bytes, size_t taps_total) {
-        thr = std::thread([this, rb_data, rb_offs, rb_bytes, rb_total, taps_data, taps_chunk_bytes, taps_total] {
-            size_t rb_covered = 0;
-            size_t taps_covered = 0;
-            for (size_t k = 0; k < rb_bytes.size(); ++k) {
+    void start(std::vector<Span> spans) {
+        thr = std::thread([this, spans = std::move(spans)] {
+            for (size_t k = 0; k < spans.size(); ++k) {
                 if (stop.load(std::memory_order_acquire)) break;
-                if (taps_data != nullptr && taps_chunk_bytes > 0) {
-                    const size_t t_off = k * taps_chunk_bytes;
-                    if (t_off < taps_total) {
-                        const size_t tn = std::min(taps_chunk_bytes, taps_total - t_off);
-                        touch_pages_parallel(taps_data + t_off, tn, stop);
-                        taps_covered = std::max(taps_covered, t_off + tn);
-                    }
-                }
+                if (spans[k].taps != nullptr && spans[k].taps_bytes > 0)
+                    touch_pages_parallel(spans[k].taps, spans[k].taps_bytes, stop);
                 if (stop.load(std::memory_order_acquire)) break;
-                touch_pages_parallel(rb_data + rb_offs[k], rb_bytes[k], stop);
-                rb_covered = std::max(rb_covered, rb_offs[k] + rb_bytes[k]);
+                if (spans[k].rb != nullptr && spans[k].rb_bytes > 0)
+                    touch_pages_parallel(spans[k].rb, spans[k].rb_bytes, stop);
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     chunk_ready = k + 1;
                 }
                 cv.notify_all();
-            }
-            if (!stop.load(std::memory_order_acquire)) {
-                if (rb_covered < rb_total) touch_pages_parallel(rb_data + rb_covered, rb_total - rb_covered, stop);
-                if (taps_data != nullptr && taps_covered < taps_total)
-                    touch_pages_parallel(taps_data + taps_covered, taps_total - taps_covered, stop);
             }
             {
                 std::lock_guard<std::mutex> lk(mu);
@@ -139,10 +143,20 @@ struct RbPreFaulter {
     ~RbPreFaulter() { abort(); }
 };
 
-// Async ping-pong D2H/H2D engine over the two BF16 halves of m.R (zero extra VRAM) on a dedicated side stream.
-// Runs pageable copies on its own worker thread so the main thread never blocks launching compute kernels on m.cs.
+// Async ping-pong D2H/H2D, drafter-tap save/restore, and background buffer-release worker over the two BF16 halves of
+// m.R (zero extra VRAM) on a dedicated side stream.
 struct RbPingPong {
+    struct TapCopy {
+        void* dst = nullptr;
+        size_t dst_pitch = 0;
+        const void* src = nullptr;
+        size_t src_pitch = 0;
+        size_t width = 0;
+        size_t rows = 0;
+    };
+
     struct Job {
+        const uint16_t* save_dev = nullptr;  // overrides dev_slot[parity] when non-null
         uint16_t* save_host = nullptr;
         size_t save_bytes = 0;
         uint16_t* load_host = nullptr;
@@ -150,7 +164,12 @@ struct RbPingPong {
         int parity = 0;
         int64_t load_chunk = -1;
         bool mark_free = false;
+        bool wait_comp_for_free = false;
         size_t pf_wait_chunk = 0;
+        std::vector<TapCopy> save_taps;
+        std::vector<TapCopy> restore_taps;
+        HostBuf* free_rb = nullptr;
+        HostBuf* free_taps = nullptr;
     };
 
     int device = -1;
@@ -204,12 +223,12 @@ struct RbPingPong {
         slot_free[1] = true;
     }
 
-    void enqueue(const Job& j) {
+    void enqueue(Job j) {
         {
             std::lock_guard<std::mutex> lk(mu);
             ++pending;
             if (j.mark_free) slot_free[j.parity] = false;
-            q.push_back(j);
+            q.push_back(std::move(j));
         }
         cv.notify_all();
     }
@@ -252,7 +271,7 @@ struct RbPingPong {
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [&] { return stop || !q.empty(); });
                 if (stop) return;
-                job = q.front();
+                job = std::move(q.front());
                 q.pop_front();
             }
             bool ok = true;
@@ -262,14 +281,42 @@ struct RbPingPong {
                     ok = false;
                     local_err = "cancelled";
                 }
+                const uint16_t* const src_dev = job.save_dev != nullptr ? job.save_dev : dev_slot[job.parity];
                 if (ok &&
                     (cudaStreamWaitEvent(stream, comp_done[job.parity], 0) != cudaSuccess ||
-                     cudaMemcpyAsync(job.save_host, dev_slot[job.parity], job.save_bytes, cudaMemcpyDeviceToHost,
-                                     stream) != cudaSuccess ||
+                     cudaMemcpyAsync(job.save_host, src_dev, job.save_bytes, cudaMemcpyDeviceToHost, stream) !=
+                         cudaSuccess ||
                      (job.mark_free && cudaEventRecord(save_done[job.parity], stream) != cudaSuccess) ||
                      cudaStreamSynchronize(stream) != cudaSuccess)) {
                     ok = false;
                     local_err = std::string("prefill: async grouped Rb D2H: ") + cudaGetErrorString(cudaGetLastError());
+                }
+                // After stream sync above, comp_done[parity] is guaranteed complete so tap reads are coherent for both
+                // mapped host and device tap buffers.
+                for (const TapCopy& tc : job.save_taps) {
+                    if (!ok) break;
+                    if (cudaMemcpy2D(tc.dst, tc.dst_pitch, tc.src, tc.src_pitch, tc.width, tc.rows,
+                                     cudaMemcpyDefault) != cudaSuccess) {
+                        ok = false;
+                        local_err = std::string("prefill: async saving drafter taps: ") +
+                                    cudaGetErrorString(cudaGetLastError());
+                    }
+                }
+            }
+            if (ok && !job.restore_taps.empty()) {
+                for (const TapCopy& tc : job.restore_taps) {
+                    if (cudaMemcpy2DAsync(tc.dst, tc.dst_pitch, tc.src, tc.src_pitch, tc.width, tc.rows,
+                                          cudaMemcpyDefault, stream) != cudaSuccess) {
+                        ok = false;
+                        local_err = std::string("prefill: async restoring drafter taps: ") +
+                                    cudaGetErrorString(cudaGetLastError());
+                        break;
+                    }
+                }
+                if (ok && cudaStreamSynchronize(stream) != cudaSuccess) {
+                    ok = false;
+                    local_err = std::string("prefill: syncing async drafter tap restore: ") +
+                                cudaGetErrorString(cudaGetLastError());
                 }
             }
             if (ok && job.load_host != nullptr && job.load_bytes > 0) {
@@ -279,6 +326,17 @@ struct RbPingPong {
                     cudaStreamSynchronize(stream) != cudaSuccess) {
                     ok = false;
                     local_err = std::string("prefill: async grouped Rb H2D: ") + cudaGetErrorString(cudaGetLastError());
+                }
+            }
+            if (ok && (job.free_rb != nullptr || job.free_taps != nullptr)) {
+                if (job.wait_comp_for_free && cudaEventSynchronize(comp_done[job.parity]) != cudaSuccess) {
+                    ok = false;
+                    local_err = std::string("prefill: waiting before releasing grouped host chunk: ") +
+                                cudaGetErrorString(cudaGetLastError());
+                }
+                if (ok) {
+                    if (job.free_rb != nullptr) job.free_rb->reset();
+                    if (job.free_taps != nullptr) job.free_taps->reset();
                 }
             }
             {
@@ -387,6 +445,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     pin.page_size = s.page_size;
     pin.disk_kv = disk_kv;
     pin.link_gbps = m.link_gbps;
+    pin.card_bw_gbps = m.card_bw_gbps;
+    pin.qsa_interval = g.qsa_interval;
     pin.host_budget_bytes = budget;
 
     GroupedPlan plan = plan_layer_grouped(pin);
@@ -395,14 +455,37 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     if (force_mode > 0 && !plan.use_grouped && !plan.windows.empty()) plan.use_grouped = true;
     if (!plan.use_grouped) return true;
 
-    HostBuf host_rb;
-    HostBuf host_taps;
+    // Allocate one HostBuf per window chunk so Group 9 can release consumed chunks on the worker behind GPU compute.
+    std::vector<HostBuf> host_rb_chunks;
+    std::vector<HostBuf> host_taps_chunks;
+    size_t total_host_bytes = 0;
     while (true) {
-        const size_t rb_bytes = (size_t) plan.max_win_tokens * (size_t) rb_row_bytes;
-        const size_t tap_bytes = (size_t) plan.max_win_chunks * (size_t) tap_bytes_per_chunk;
-        if (host_rb.alloc(rb_bytes) && host_taps.alloc(tap_bytes)) break;
-        host_rb.reset();
-        host_taps.reset();
+        std::vector<size_t> slot_rb_bytes(plan.max_win_chunks, 0);
+        for (const SuperWindow& w : plan.windows) {
+            const size_t wc = w.chunk_end - w.chunk_begin;
+            if (wc < 2) continue;
+            for (size_t k = 0; k < wc; ++k) {
+                const size_t need_b = (size_t) chunk_lens[w.chunk_begin + k] * (size_t) rb_row_bytes;
+                if (need_b > slot_rb_bytes[k]) slot_rb_bytes[k] = need_b;
+            }
+        }
+        host_rb_chunks.clear();
+        host_taps_chunks.clear();
+        host_rb_chunks.resize(plan.max_win_chunks);
+        host_taps_chunks.resize(tap_bytes_per_chunk > 0 ? plan.max_win_chunks : 0);
+        bool alloc_ok = true;
+        total_host_bytes = 0;
+        for (size_t k = 0; k < plan.max_win_chunks; ++k) {
+            if (!host_rb_chunks[k].alloc(slot_rb_bytes[k])) { alloc_ok = false; break; }
+            total_host_bytes += slot_rb_bytes[k];
+            if (tap_bytes_per_chunk > 0) {
+                if (!host_taps_chunks[k].alloc((size_t) tap_bytes_per_chunk)) { alloc_ok = false; break; }
+                total_host_bytes += (size_t) tap_bytes_per_chunk;
+            }
+        }
+        if (alloc_ok) break;
+        host_rb_chunks.clear();
+        host_taps_chunks.clear();
         budget /= 2;
         if (budget < 2 * (size_t) m.T * rb_row_bytes + 2 * tap_bytes_per_chunk) {
             basalt::log::warn("basalt prefill", "layer-grouped prefill: host RAM allocation refused; using chunk-major");
@@ -435,14 +518,20 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         }
     }
 
-    // Destruction order: ping_pong joins before prefaulter and before host_rb/host_taps are freed.
+    // Destruction order: ping_pong joins before prefaulter and before host_rb_chunks / host_taps_chunks are freed.
     uint16_t* const rb_base = reinterpret_cast<uint16_t*>(m.R);
     uint16_t* const rb_upper = rb_base + (size_t) m.T * (size_t) D;
-    struct RbRestore {
-        uint16_t*& ref;
-        uint16_t* orig;
-        ~RbRestore() { ref = orig; }
-    } rb_restore{m.Rb, rb_base};
+    float* const orig_df_taps = owner.df_taps_;
+    struct PtrRestore {
+        uint16_t*& rb_ref;
+        uint16_t* rb_orig;
+        float*& df_ref;
+        float* df_orig;
+        ~PtrRestore() {
+            rb_ref = rb_orig;
+            df_ref = df_orig;
+        }
+    } ptr_restore{m.Rb, rb_base, owner.df_taps_, orig_df_taps};
 
     bool prefault_started = false;
     RbPreFaulter prefaulter;
@@ -454,9 +543,11 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     handled = true;
     basalt::log::info("basalt prefill", "layer-grouped prefill: %lld tokens in %zu chunks, %zu super-window(s), %zu groups (%.1f MiB host Rb)",
                       (long long) n, chunk_lens.size(), plan.windows.size(), groups.size(),
-                      (double) (host_rb.bytes + host_taps.bytes) / 1048576.0);
+                      (double) total_host_bytes / 1048576.0);
 
-    for (const SuperWindow& win : plan.windows) {
+    for (size_t wi = 0; wi < plan.windows.size(); ++wi) {
+        const SuperWindow& win = plan.windows[wi];
+        const bool is_last_win = (wi + 1 == plan.windows.size());
         const size_t w_chunks = win.chunk_end - win.chunk_begin;
         const int64_t win_pos0 = pos0 + win.tok_begin;
 
@@ -474,24 +565,23 @@ bool Prefill::Run::execute_grouped(bool& handled) {
             continue;
         }
 
-        std::vector<int64_t> win_tok_off(w_chunks, 0);
-        std::vector<size_t> win_byte_off(w_chunks, 0);
         std::vector<size_t> win_chunk_bytes(w_chunks, 0);
-        {
-            int64_t off = 0;
-            for (size_t k = 0; k < w_chunks; ++k) {
-                win_tok_off[k] = off;
-                win_byte_off[k] = (size_t) off * (size_t) rb_row_bytes;
-                win_chunk_bytes[k] = (size_t) chunk_lens[win.chunk_begin + k] * (size_t) rb_row_bytes;
-                off += chunk_lens[win.chunk_begin + k];
-            }
-        }
+        for (size_t k = 0; k < w_chunks; ++k)
+            win_chunk_bytes[k] = (size_t) chunk_lens[win.chunk_begin + k] * (size_t) rb_row_bytes;
 
         // Launch background page pre-faulting once on the first multi-chunk window (overlapped with Group 0 compute).
         if (!prefault_started) {
             prefault_started = true;
-            prefaulter.start(host_rb.data, win_byte_off, win_chunk_bytes, host_rb.bytes,
-                             host_taps.data, (size_t) tap_bytes_per_chunk, host_taps.bytes);
+            std::vector<RbPreFaulter::Span> spans(host_rb_chunks.size());
+            for (size_t k = 0; k < host_rb_chunks.size(); ++k) {
+                spans[k].rb = host_rb_chunks[k].data;
+                spans[k].rb_bytes = host_rb_chunks[k].bytes;
+                if (k < host_taps_chunks.size()) {
+                    spans[k].taps = host_taps_chunks[k].data;
+                    spans[k].taps_bytes = host_taps_chunks[k].bytes;
+                }
+            }
+            prefaulter.start(std::move(spans));
         }
 
         for (size_t gi = 0; gi < groups.size(); ++gi) {
@@ -530,36 +620,39 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 }
             }
 
-            bool any_tap_in_grp = false;
-            if (owner.df_taps_ != nullptr && !is_last && earlier_taps > 0) {
-                for (size_t t = 0; t < tap_group.size(); ++t) {
-                    if (tap_group[t] == (int64_t) gi && tap_slot_idx[t] >= 0) {
-                        any_tap_in_grp = true;
-                        break;
-                    }
-                }
+            std::vector<size_t> taps_in_grp;
+            if (orig_df_taps != nullptr && !is_last && earlier_taps > 0) {
+                for (size_t t = 0; t < tap_group.size(); ++t)
+                    if (tap_group[t] == (int64_t) gi && tap_slot_idx[t] >= 0) taps_in_grp.push_back(t);
             }
+            const bool any_tap_in_grp = !taps_in_grp.empty();
+            // Single-tap groups reuse another unused column of orig_df_taps on odd chunks to ping-pong without sync.
+            const bool can_async_tap =
+                any_tap_in_grp && taps_in_grp.size() == 1 && owner.df_layers_.size() >= 2;
+            const size_t async_tap_t = can_async_tap ? taps_in_grp[0] : 0;
+            const size_t async_tap_alt = (async_tap_t == 0) ? 1 : 0;
 
             // Ping-pong m.Rb across the two BF16 halves of m.R (0 extra VRAM) to hide Rb D2H/H2D behind layer compute.
-            // Group 0 uses save-only ping-pong (when layer 1 does not widen m.R for PLE); interior groups fuse save+load.
+            // Group 0 with PLE copies rb_base -> rb_upper after layer 3 and hides D2H behind the next chunk's layer 0.
             const bool use_pp_save = pp_ready && is_first && !ple_on && !grp_stream_adapted[gi] && w_chunks >= 2;
+            const bool use_pp_ple = pp_ready && is_first && ple_on && !grp_stream_adapted[gi] && w_chunks >= 2 &&
+                                    grp.lb <= 1 && 1 < grp.le && (!any_tap_in_grp || can_async_tap);
             const bool use_pp_both = pp_ready && !is_first && !is_last && !grp_stream_adapted[gi] && w_chunks >= 2;
-            const bool use_pp = use_pp_save || use_pp_both;
-            if (use_pp) {
+            const bool use_pp = use_pp_save || use_pp_ple || use_pp_both;
+            if (use_pp || (is_last && pp_ready)) {
                 ping_pong.reset_group();
                 if (use_pp_both) {
                     for (size_t init_k = 0; init_k < 2; ++init_k) {
                         RbPingPong::Job j;
-                        j.load_host = reinterpret_cast<uint16_t*>(host_rb.data) + win_tok_off[init_k] * D;
+                        j.load_host = reinterpret_cast<uint16_t*>(host_rb_chunks[init_k].data);
                         j.load_bytes = win_chunk_bytes[init_k];
                         j.parity = (int) (init_k & 1);
                         j.load_chunk = (int64_t) init_k;
-                        ping_pong.enqueue(j);
+                        ping_pong.enqueue(std::move(j));
                     }
                 }
-            } else {
-                m.Rb = rb_base;
             }
+            if (!use_pp_both && !use_pp_save) m.Rb = rb_base;
 
             for (size_t k = 0; k < w_chunks; ++k) {
                 if (!core::cuda_drain_error("an error was first seen between the prompt read's chunks")) {
@@ -570,7 +663,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
 
                 const size_t ci = win.chunk_begin + k;
                 const int parity = (int) (k & 1);
-                uint16_t* const rb_slot = reinterpret_cast<uint16_t*>(host_rb.data) + win_tok_off[k] * D;
+                uint16_t* const rb_slot = reinterpret_cast<uint16_t*>(host_rb_chunks[k].data);
 
                 if (use_pp_both) {
                     if (!ping_pong.wait_loaded(parity, (int64_t) k, err)) return false;
@@ -588,6 +681,15 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                         return false;
                     }
                     m.Rb = ping_pong.dev_slot[parity];
+                } else {
+                    m.Rb = rb_base;
+                }
+
+                if (use_pp && can_async_tap) {
+                    const int64_t col_delta = parity == 0 ? 0 : ((int64_t) async_tap_alt - (int64_t) async_tap_t);
+                    owner.df_taps_ = orig_df_taps + col_delta * N;
+                } else {
+                    owner.df_taps_ = orig_df_taps;
                 }
 
                 Chunk chunk(*this, chunk_c0[ci], grp.lb, grp.le);
@@ -598,30 +700,86 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 chunk.grouped_rb_preloaded = use_pp_both;
                 chunk.grouped_rb_host = rb_slot;
                 chunk.ple_pending = ple_on && is_first;
+                if (use_pp_ple && k >= 1) {
+                    chunk.before_ple_widen = [&]() -> bool {
+                        if (!ping_pong.wait_free(0, err)) return false;
+                        if (cudaStreamWaitEvent(m.cs, ping_pong.save_done[0], 0) != cudaSuccess) {
+                            err = std::string("prefill: waiting for grouped PLE Rb save: ") +
+                                  cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                        return true;
+                    };
+                }
+
+                // In the final group, restore earlier drafter taps on the worker concurrently with this chunk's layers.
+                bool last_taps_async = false;
+                if (is_last && pp_ready && orig_df_taps != nullptr && earlier_taps > 0) {
+                    const int64_t nt = owner.dflash2_tap_rows(chunk.T);
+                    if (nt > 0) {
+                        RbPingPong::Job rj;
+                        const size_t row_bytes = (size_t) N * sizeof(float);
+                        const size_t dst_pitch = (size_t) owner.df_ld_ * sizeof(float);
+                        for (size_t t = 0; t < tap_group.size(); ++t) {
+                            if (tap_slot_idx[t] < 0) continue;
+                            const uint8_t* src = host_taps_chunks[k].data +
+                                                 (size_t) tap_slot_idx[t] * (size_t) tap_slot_bytes;
+                            rj.restore_taps.push_back(RbPingPong::TapCopy{
+                                orig_df_taps + t * N, dst_pitch, src, row_bytes, row_bytes, (size_t) nt});
+                        }
+                        if (!rj.restore_taps.empty()) {
+                            ping_pong.enqueue(std::move(rj));
+                            last_taps_async = true;
+                        }
+                    }
+                }
 
                 if (!chunk.execute()) return false;
 
                 if (use_pp) {
                     if (!chunk.finish_grouped_async()) return false;
-                    if (cudaEventRecord(ping_pong.comp_done[parity], m.cs) != cudaSuccess) {
+                    const int job_parity = use_pp_ple ? 0 : parity;
+                    if (use_pp_ple) {
+                        if (!ping_pong.wait_free(0, err)) return false;
+                        if (cudaMemcpyAsync(rb_upper, rb_base, win_chunk_bytes[k], cudaMemcpyDeviceToDevice, m.cs) !=
+                            cudaSuccess) {
+                            err = std::string("prefill: staging grouped PLE Rb D2D: ") +
+                                  cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                    }
+                    if (cudaEventRecord(ping_pong.comp_done[job_parity], m.cs) != cudaSuccess) {
                         err = std::string("prefill: recording grouped Rb compute event: ") +
                               cudaGetErrorString(cudaGetLastError());
                         return false;
                     }
                     RbPingPong::Job j;
+                    j.save_dev = use_pp_ple ? rb_upper : nullptr;
                     j.save_host = rb_slot;
                     j.save_bytes = win_chunk_bytes[k];
-                    j.parity = parity;
-                    if (use_pp_save) {
+                    j.parity = job_parity;
+                    if (use_pp_save || use_pp_ple) {
                         j.mark_free = true;
                         j.pf_wait_chunk = k + 1;
                     } else if (k + 2 < w_chunks) {
-                        j.load_host = reinterpret_cast<uint16_t*>(host_rb.data) + win_tok_off[k + 2] * D;
+                        j.load_host = reinterpret_cast<uint16_t*>(host_rb_chunks[k + 2].data);
                         j.load_bytes = win_chunk_bytes[k + 2];
                         j.load_chunk = (int64_t) (k + 2);
                     }
-                    ping_pong.enqueue(j);
-                    if (any_tap_in_grp) {
+                    if (can_async_tap) {
+                        const int64_t nt = owner.dflash2_tap_rows(chunk.T);
+                        if (nt > 0) {
+                            const size_t col = parity == 0 ? async_tap_t : async_tap_alt;
+                            const size_t row_bytes = (size_t) N * sizeof(float);
+                            const size_t src_pitch = (size_t) owner.df_ld_ * sizeof(float);
+                            uint8_t* dst = host_taps_chunks[k].data +
+                                           (size_t) tap_slot_idx[async_tap_t] * (size_t) tap_slot_bytes;
+                            j.save_taps.push_back(RbPingPong::TapCopy{
+                                dst, row_bytes, orig_df_taps + col * N, src_pitch, row_bytes, (size_t) nt});
+                        }
+                    }
+                    ping_pong.enqueue(std::move(j));
+                    if (any_tap_in_grp && !can_async_tap) {
                         const int64_t nt = owner.dflash2_tap_rows(chunk.T);
                         if (nt > 0) {
                             if (is_first && !prefaulter.wait_chunk(k + 1)) { err = "cancelled"; return false; }
@@ -632,11 +790,10 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                             }
                             const size_t row_bytes = (size_t) N * sizeof(float);
                             const size_t src_pitch = (size_t) owner.df_ld_ * sizeof(float);
-                            for (size_t t = 0; t < tap_group.size(); ++t) {
-                                if (tap_group[t] != (int64_t) gi || tap_slot_idx[t] < 0) continue;
-                                uint8_t* dst = host_taps.data + (k * (size_t) earlier_taps + (size_t) tap_slot_idx[t]) *
-                                                                    (size_t) tap_slot_bytes;
-                                if (cudaMemcpy2D(dst, row_bytes, owner.df_taps_ + t * N, src_pitch, row_bytes,
+                            for (size_t t : taps_in_grp) {
+                                uint8_t* dst = host_taps_chunks[k].data +
+                                               (size_t) tap_slot_idx[t] * (size_t) tap_slot_bytes;
+                                if (cudaMemcpy2D(dst, row_bytes, orig_df_taps + t * N, src_pitch, row_bytes,
                                                  (size_t) nt, cudaMemcpyDefault) != cudaSuccess) {
                                     err = std::string("prefill: saving drafter taps: ") +
                                           cudaGetErrorString(cudaGetLastError());
@@ -653,11 +810,10 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                         if (nt > 0) {
                             const size_t row_bytes = (size_t) N * sizeof(float);
                             const size_t src_pitch = (size_t) owner.df_ld_ * sizeof(float);
-                            for (size_t t = 0; t < tap_group.size(); ++t) {
-                                if (tap_group[t] != (int64_t) gi || tap_slot_idx[t] < 0) continue;
-                                uint8_t* dst = host_taps.data + (k * (size_t) earlier_taps + (size_t) tap_slot_idx[t]) *
-                                                                    (size_t) tap_slot_bytes;
-                                if (cudaMemcpy2D(dst, row_bytes, owner.df_taps_ + t * N, src_pitch, row_bytes,
+                            for (size_t t : taps_in_grp) {
+                                uint8_t* dst = host_taps_chunks[k].data +
+                                               (size_t) tap_slot_idx[t] * (size_t) tap_slot_bytes;
+                                if (cudaMemcpy2D(dst, row_bytes, orig_df_taps + t * N, src_pitch, row_bytes,
                                                  (size_t) nt, cudaMemcpyDefault) != cudaSuccess) {
                                     err = std::string("prefill: saving drafter taps: ") +
                                           cudaGetErrorString(cudaGetLastError());
@@ -667,7 +823,9 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                         }
                     }
                 } else {
-                    if (owner.df_taps_ != nullptr && earlier_taps > 0) {
+                    if (last_taps_async) {
+                        if (!ping_pong.wait_idle(err)) return false;
+                    } else if (orig_df_taps != nullptr && earlier_taps > 0) {
                         const int64_t nt = owner.dflash2_tap_rows(chunk.T);
                         if (nt > 0) {
                             if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
@@ -679,10 +837,9 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                             const size_t dst_pitch = (size_t) owner.df_ld_ * sizeof(float);
                             for (size_t t = 0; t < tap_group.size(); ++t) {
                                 if (tap_slot_idx[t] < 0) continue;
-                                const uint8_t* src = host_taps.data +
-                                                     (k * (size_t) earlier_taps + (size_t) tap_slot_idx[t]) *
-                                                         (size_t) tap_slot_bytes;
-                                if (cudaMemcpy2D(owner.df_taps_ + t * N, dst_pitch, src, row_bytes, row_bytes,
+                                const uint8_t* src = host_taps_chunks[k].data +
+                                                     (size_t) tap_slot_idx[t] * (size_t) tap_slot_bytes;
+                                if (cudaMemcpy2D(orig_df_taps + t * N, dst_pitch, src, row_bytes, row_bytes,
                                                  (size_t) nt, cudaMemcpyDefault) != cudaSuccess) {
                                     err = std::string("prefill: restoring drafter taps: ") +
                                           cudaGetErrorString(cudaGetLastError());
@@ -693,11 +850,27 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                     }
                     const int flow = chunk.finish();
                     if (flow < 0) return false;
+                    if (is_last_win && pp_ready) {
+                        RbPingPong::Job fj;
+                        fj.parity = parity;
+                        fj.free_rb = &host_rb_chunks[k];
+                        if (k < host_taps_chunks.size()) fj.free_taps = &host_taps_chunks[k];
+                        if (!owner.on_chunk) {
+                            if (cudaEventRecord(ping_pong.comp_done[parity], m.cs) != cudaSuccess) {
+                                err = std::string("prefill: recording grouped chunk release event: ") +
+                                      cudaGetErrorString(cudaGetLastError());
+                                return false;
+                            }
+                            fj.wait_comp_for_free = true;
+                        }
+                        ping_pong.enqueue(std::move(fj));
+                    }
                     if (flow > 0) break;
                 }
             }
 
-            if (use_pp) {
+            owner.df_taps_ = orig_df_taps;
+            if (use_pp || (is_last && pp_ready)) {
                 if (!ping_pong.wait_idle(err)) return false;
                 m.Rb = rb_base;
             }
