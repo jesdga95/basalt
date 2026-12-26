@@ -17,8 +17,9 @@ the icons: Chat, Share, the cogwheel and the `...` menu.
   the reason, while the model has a request running or queued. With several loaded, the control counts them.
 - **The cogwheel** opens the [config editor](#the-config-editor). A yellow arrow beside it says that the config file sets something
   the server did not start with; it goes with the next restart, or when the file is changed back.
-- **`...`:** the server's address, with a copy button, Show Salty (he stands in the [chat](#salty)), and the language, one of the
-  console's languages. The choice changes every label, the chat's included, and nothing the model reads.
+- **`...`** lets you copy the API base URL, including `/v1`. With `--web-port`, it uses the API port. The menu also lets you
+  show Salty in the [chat](#salty) and choose the console language. The choice changes every label, the chat's included,
+  and nothing the model reads.
 - **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
   browser tab and sends it in the `Authorization` header, never in the address.
 
