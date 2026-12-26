@@ -57,7 +57,8 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 ## Prompt path
 
-Prompt chunks run MMQ products (q8_1, int8 mma, fp32 accumulation). Against decode they change numerics:
+Prompt chunks run int8 products (q8_1, int8 mma, fp32 accumulation): MMQ, and for [IQ1_S and IQ1_M experts](#iq1_s-and-iq1_m-experts)
+products of their own. Against decode they change numerics:
 
 | Part | Change |
 |---|---|
@@ -68,9 +69,10 @@ Prompt chunks run MMQ products (q8_1, int8 mma, fp32 accumulation). Against deco
 | Sparse attention | fp16 tensor cores over the decoded rows (exact in fp16), 2.1e-4 relative RMS against fp32; bitwise independent of token count |
 | Router logits | `f32_rows_dot` tiled FP32 kernel for chunks >= 256 tokens (1.6e-5 max abs vs double ref; 10-chunk KLD 0.25891 vs 0.26042, PPL 1.8583 vs 1.8688); 3.5e-4 relative RMS against llama.cpp's batched path |
 
-With a second card, each layer's experts split between the cards, both on MMQ. An expert gives the same bits on either card for
-the same launch, but MMQ's stream-k split depends on how many experts share a launch, so moving experts between launches moves the
-rounding on either card. The last prompt row's KL, two cards, 400 W + 180 W, RAM tier pinned:
+With a second card, each layer's experts split between the cards; the second card's share runs on MMQ. On MMQ an expert gives the
+same bits on either card for the same launch, but the stream-k split depends on how many experts share a launch, so moving experts
+between launches moves the rounding on either card. The last prompt row's KL with every expert on MMQ, two cards, 400 W + 180 W, RAM
+tier pinned:
 
 | Prompt | Split across the cards vs the main card's launches | Main card's launches halved vs whole |
 |---|---:|---:|
@@ -92,11 +94,30 @@ noise:
 Paired by chunk, the KLD difference is +0.00016 (95% CI -0.00113 to +0.00145) and top-1 -0.05 points (-0.24 to +0.14).
 
 On a single discrete card without peers or STQ/EXL3 layers, prompt chunks of at least 128 tokens with fewer than
-50,000 routed pairs can assign RAM experts to a multi-worker CPU pool using measured costs. GPU MMQ uses q8_1
+50,000 routed pairs can assign RAM experts to a multi-worker CPU pool using measured costs. The GPU products use q8_1
 activations, while CPU experts use the same native quantization as decode (for example Q8_K for IQ weights).
 Each distinct input is quantized once, even when several experts use it. The split depends on the measured rates,
 cached per model instance, format and active worker count. Recalibration can change the split and hence rounding.
 `--reproducible` skips calibration and retains the fixed limit of eight rows per CPU expert.
+
+### IQ1_S and IQ1_M experts
+
+On the card that holds the layer, their gate/up and down products run on tiles of eight activation rows
+(`src/prefill/moe_iq1.cu`); the second card's share runs on MMQ. On the tiles the integer sums are exact and every scale keeps the
+precision it is stored in, so only fp32 sums round. MMQ rounds the activations' scales to fp16 for IQ1_S. A row's bits depend on
+the row and its expert alone, not on the launch.
+
+Relative RMS error of a product in double precision, random blocks and activations at the experts' geometry (`prefill_iq1_test`):
+
+| Product | Against the rounded activations: tiles | MMQ | Against the activations before rounding: tiles | MMQ |
+|---|---:|---:|---:|---:|
+| IQ1_S gate/up | 2.0e-7 | 6.3e-4 | 8.400e-3 | 8.423e-3 |
+| IQ1_S down | 2.0e-7 | 6.0e-4 | 9.918e-3 | 9.935e-3 |
+| IQ1_M gate/up | 2.0e-7 | 2.3e-7 | 8.595e-3 | 8.595e-3 |
+| IQ1_M down | 1.9e-7 | 1.5e-7 | 1.011e-2 | 1.011e-2 |
+
+Tiles against MMQ in the engine, two cards, pinned tiers, the 64 tokens behind each of eight prompts of 600 to 15,300 tokens: mean
+KL 5.7e-3. Another pinned placement moves MMQ's own rows as far (5.7e-3 over four of the prompts).
 
 ### Prompt skip
 

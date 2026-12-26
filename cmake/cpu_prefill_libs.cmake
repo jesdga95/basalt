@@ -177,7 +177,7 @@ set(_mmq_fast_srcs src/prefill/moe_mmq.cu
 foreach(_t IN LISTS _mmq_types)
   list(APPEND _mmq_fast_srcs src/prefill/mmq/instances/mmq_${_t}.cu)
 endforeach()
-add_library(mmq STATIC ${_mmq_fast_srcs} src/prefill/mmq/quantize_swiglu.cu)
+add_library(mmq STATIC ${_mmq_fast_srcs} src/prefill/mmq/quantize_swiglu.cu src/prefill/moe_iq1.cu)
 target_include_directories(mmq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>)
 # appended: the PEER_ADA block above already set these files' options (the peer's sm_89 code)

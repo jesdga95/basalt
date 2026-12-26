@@ -109,6 +109,12 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_mmq_tiles_test PRIVATE mmq ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_mmq_tiles_test COMMAND prefill_mmq_tiles_test)
   set_tests_properties(prefill_mmq_tiles_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  # the IQ1_S and IQ1_M experts' own products against exact ones in double precision and against MMQ's, a row the same bits
+  # in every launch (--bench: timings of both paths)
+  add_executable(prefill_iq1_test tests/cuda/prefill_iq1_test.cpp)
+  target_link_libraries(prefill_iq1_test PRIVATE mmq ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_iq1_test COMMAND prefill_iq1_test)
+  set_tests_properties(prefill_iq1_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 if(BUILD_TESTING)
   # NVFP4 block decode against the E2M1/UE4M3 spec (exhaustive) and ggml's row dequantizer; with an experts.bin,

@@ -24,6 +24,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/prefill/moe_iq1.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
@@ -77,6 +78,17 @@ struct alignas(32) StqFusedPlan {
 inline bool direct_weights(const ExpertLayer& layer, const Geometry& g) {
     namespace mmq = basalt::prefill::mmq;
     return mmq::read_past_bytes(layer.gu_type, g.n_embd) == 0 && mmq::read_past_bytes(layer.d_type, g.n_ff_exp) == 0;
+}
+
+// The products of a layer's experts on this card that run on prefill/moe_iq1.hpp's tiles, the others on MMQ.
+struct Iq1Products {
+    bool gu = false, down = false;
+};
+inline Iq1Products iq1_products(const ExpertLayer& layer, const Geometry& g) {
+    namespace iq1 = basalt::prefill::iq1;
+    static_assert(kStageExperts <= iq1::kMaxExperts);
+    if (!direct_weights(layer, g)) return {};
+    return {iq1::fits(layer.gu_type, 2 * (int64_t) g.n_ff_exp, g.n_embd), iq1::fits(layer.d_type, g.n_embd, g.n_ff_exp)};
 }
 
 // The scale tails of a launch's experts (NVFP4 only), either via per-expert device pointers or strided staging blobs.
@@ -289,6 +301,7 @@ private:
     bool cpu_hrows_pending_ = false;
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
     basalt::prefill::mmq::Context ctx_;
+    std::unique_ptr<basalt::prefill::iq1::Context> iq1_;   // a pack with IQ1_S or IQ1_M experts
     bool has_stq_ = false, all_stq_ = false;
     cublasHandle_t blas_ = nullptr;
     cudaStream_t dq_st_ = nullptr;
