@@ -81,6 +81,9 @@ int main() {
         thinking.think_temperature = -1.0f;   // the closing tag ended the pass; the next one carries none
         set_slot_params(slots, 1 - g, thinking);
         check(slots[(size_t) (1 - g)].temperature == 0.4f, "after the block the slot draws at its answer temperature");
+        thinking.think_temperature = 0.0f;
+        set_slot_params(slots, 1 - g, thinking);
+        check(slots[(size_t) (1 - g)].greedy, "a thinking temperature of 0 is greedy");
         thinking.think_temperature = 1.0f;
         set_slot_params(slots, 2, thinking);
         set_slot_params(slots, -1, thinking);
