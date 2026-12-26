@@ -1,4 +1,5 @@
 // src/core/expert_tier_direct.cpp - unified-memory direct file->VRAM streaming path (shared host staging ring + SM copy).
+#include "basalt/core/device.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/region_copy.hpp"
@@ -398,6 +399,15 @@ bool ExpertTier::await_direct_ssd(cudaStream_t main, std::string& err) {
         ++promoted_;
     }
     direct_pending_.clear();
+    return true;
+}
+
+bool ExpertTier::lend_ext_only(uint64_t beside) {
+    settle();
+    const int64_t had = slots();
+    shrink();
+    basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (permanent homes)",
+                      (double) beside / 1073741824.0, (long long) slots(), (long long) had);
     return true;
 }
 
