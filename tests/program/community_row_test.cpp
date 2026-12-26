@@ -1,8 +1,7 @@
 // tests/program/community_row_test.cpp - a community run's file: the exact row text, the id and folder, the write and its overwrite,
 // and string escaping. CPU only.
 //   community_row_test                    the built-in cases
-//   community_row_test --apply DIR CASE   writes the case row's run file under DIR and prints its path (community_row_fix_test.py
-//                                         compares the file and its path with what tools/check_benchmarks.py spells)
+//   community_row_test --apply DIR CASE [ARGS]  writes the case row, optionally overriding engine_args, and prints its path
 //   community_row_test --ids FILE...      prints the id of each row file (the checker's row_id must agree); "-" reads paths from stdin
 //   community_row_test --dup FILE...      prints "I J" for each row file I that has the setup of an earlier one J (the first such J),
 //                                         for community_row_fix_test.py to compare with the checker; "-" reads paths from stdin
@@ -10,6 +9,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/program/host_rates.hpp"
 #include "basalt_version.h"
+#include "../../src/program/bench_nvml.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -98,9 +98,10 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    if (argc == 4 && std::strcmp(argv[1], "--apply") == 0) {
+    if ((argc == 4 || argc == 5) && std::strcmp(argv[1], "--apply") == 0) {
         std::string err;
-        const CommunityRow r = std::strcmp(argv[3], "odd") == 0 ? odd_row() : plain_row();
+        CommunityRow r = std::strcmp(argv[3], "odd") == 0 ? odd_row() : plain_row();
+        if (argc == 5) r.engine_args = argv[4];
         CommunityEdit edit;
         if (!community_write_run(argv[2], r, err, &edit)) {
             std::printf("community_row: %s\n", err.c_str());
@@ -186,12 +187,19 @@ int main(int argc, char** argv) {
         check(community_write_run(dir, r, err, &e2) && e2.replaced && e2.notes.empty(), "overwriting a run reports it", err);
         CommunityRow again = plain_row();
         again.submitter = "TESTER"; again.decode_tps = 99.9;
+        again.ram_gib = 63.8; again.gpus[0].vram_gib = 31.9;   // the file and id use whole GiB
         CommunityEdit e3;
         text.clear();
         check(community_write_run(dir, again, err, &e3) && e3.replaced && e3.notes == r.notes && e3.path == e2.path && read_all(e3.path.c_str(), text) &&
                   text.find("\"decode_tps\": 99.9") != std::string::npos && text.find("\"submitter\": \"TESTER\"") != std::string::npos &&
                   text == e3.row_text + "\n" && community_parse_row(text, back, err) && back.notes == r.notes,
               "the same setup again overwrites the file with the new figures and keeps the notes", err + text);
+        again.notes = "new CLI notes";
+        CommunityEdit e4;
+        text.clear();
+        check(community_write_run(dir, again, err, &e4) && e4.replaced && e4.notes == r.notes && read_all(e4.path.c_str(), text) &&
+                  community_parse_row(text, back, err) && back.notes == "new CLI notes",
+              "new notes replace earlier notes", err + text);
         std::remove(e3.path.c_str());
     }
     {
@@ -259,6 +267,35 @@ int main(int argc, char** argv) {
         check(parse_integrated_devices("pcie_h2d 0000:01:00.0 55.3\npcie_h2d 0000:02:00.0 27.9\n").empty(),
               "parse_integrated_devices is empty on discrete-only output");
         check(parse_integrated_devices("").empty(), "parse_integrated_devices is empty on empty input");
+    }
+
+    {
+        struct Probe {
+            bool snap_bus(const std::string& id, Nvml::Snap& gpu) const {
+                if (id == "0000:03:00.0") return false;
+                gpu.name = "test";
+                if (id != "0000:05:00.0") gpu.vram_gib = id == "0000:04:00.0" ? 0 : 16;
+                return true;
+            }
+        } probe;
+        Hardware hw;
+        check(community_power_preflight(hw, probe, 75).empty(), "an empty probe waits for the row check");
+        hw.integrated = parse_integrated_devices("integrated 00000000:01:00.0\n");
+        check(community_power_preflight(hw, probe, 0).find("--power-label W") != std::string::npos,
+              "an integrated card needs a label even without a link rate");
+        hw.h2d = {{"0000:01:00.0", 10}};
+        check(community_power_preflight(hw, probe, 75).empty(), "an integrated card with a carve-out takes a label");
+        hw.h2d.emplace_back("0000:02:00.0", 10);
+        check(community_power_preflight(hw, probe, 75).find("0000:02:00.0") != std::string::npos,
+              "a discrete second card refuses the label");
+        hw.integrated.clear();
+        check(community_power_preflight(hw, probe, 0).empty(), "discrete cards need no label");
+        hw.h2d = {{"0000:03:00.0", 10}};
+        check(community_power_preflight(hw, probe, 75).empty(), "an unread card waits for the row check");
+        hw.h2d = {{"0000:04:00.0", 10}};
+        check(!community_power_preflight(hw, probe, 0).empty(), "a card with no dedicated memory needs a label");
+        hw.h2d = {{"0000:05:00.0", 10}};
+        check(community_power_preflight(hw, probe, 0).empty(), "missing memory data waits for the row check");
     }
 
     // the setup rule: a row with no figure of its own matches (an old row lacks cpu), a different system does not

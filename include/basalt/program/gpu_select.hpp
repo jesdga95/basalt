@@ -46,6 +46,15 @@ bool parse_gpu_spec(const std::string& text, GpuSpec& out, std::string& err);
 /// Parses "" (One) or "peer", "split" or "tensor"; false with `err` for anything else.
 bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err);
 
+/// The same reduced ratio identifies a benchmark and supplies the planner's fractions in card order.
+struct GpuShares {
+    std::string ratio;
+    std::vector<double> fractions;
+};
+
+/// Two or more positive decimal weights. An invalid list gives an empty result.
+GpuShares parse_gpu_shares(const std::string& text);
+
 /// Memory a planned start counts as free on one card, by its --gpu number (--plan-reclaim-mib).
 struct GpuReclaim {
     int card = 0;

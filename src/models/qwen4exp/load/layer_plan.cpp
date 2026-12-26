@@ -58,9 +58,8 @@ int layer_plan(Context& context) {
         in.g = &g;
         in.dense_i8 = context.dense_i8;
         in.k = K;
-        // the cut counts each session at the elastic KV's base cells when that is on (approximate: the rest is the tail)
-        const int64_t kv_cells = elastic_kv_floor(context);
-        in.max_context = kv_cells > 0 ? kv_cells : o.max_context;
+        in.max_context = o.max_context;
+        in.kv_floor = elastic_kv_floor(context);
         in.room = [&, ns](size_t i) -> uint64_t {
             return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? engine_local::kSplitDrafterMib : i + 1 == ns ? engine_local::kSplitHeadMib : 0);
         };

@@ -92,6 +92,67 @@ gemv_bf16_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x, in
     gemv_bf16_row(w, x, in, out, row, g - row * n_tokens, y);
 }
 
+// Paired equal-shape bf16 GEMVs sharing x: blockIdx.y selects matrix 0 or 1.
+__global__ void __launch_bounds__(32 * kGemvWarps)
+gemv_bf16_pair_kernel(const uint16_t* __restrict__ w0, const uint16_t* __restrict__ w1, const float* __restrict__ x,
+                      int n_tokens, int in, int out, float* __restrict__ y0, float* __restrict__ y1) {
+    const int g = blockIdx.x * kGemvWarps + (threadIdx.x >> 5);
+    const int row = g / n_tokens;
+    if (row >= out) return;
+    const uint16_t* w = blockIdx.y == 0 ? w0 : w1;
+    float* y = blockIdx.y == 0 ? y0 : y1;
+    gemv_bf16_row(w, x, in, out, row, g - row * n_tokens, y);
+}
+
+// Width-1280 bf16 GEMV (5 uint4 chunks per lane): each warp stages all five weight chunks of one output row once and
+// accumulates up to two tokens in gemv_bf16_row's exact order.
+__global__ void __launch_bounds__(32 * kGemvWarps)
+gemv_bf16_1280_t2_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x, int n_tokens, int out,
+                         float* __restrict__ y) {
+    constexpr int kIn = 1280;
+    const int lane = threadIdx.x & 31;
+    const int pairs = (n_tokens + 1) >> 1;
+    const int g = blockIdx.x * kGemvWarps + (threadIdx.x >> 5);
+    const int row = g / pairs;
+    if (row >= out) return;
+    const int t0 = (g - row * pairs) * 2;
+    const bool has1 = (t0 + 1) < n_tokens;
+    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t) row * kIn);
+    const float* x0 = x + (size_t) t0 * kIn;
+    const float* x1 = x + (size_t) (has1 ? t0 + 1 : t0) * kIn;
+    uint4 q[5];
+#pragma unroll
+    for (int k = 0; k < 5; ++k) q[k] = wr[lane + 32 * k];
+    float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int c = lane + 32 * k;
+        const float4 a0 = *reinterpret_cast<const float4*>(x0 + c * 8);
+        const float4 b0 = *reinterpret_cast<const float4*>(x0 + c * 8 + 4);
+        const uint32_t u[4] = {q[k].x, q[k].y, q[k].z, q[k].w};
+        float wf[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            wf[2 * i] = __uint_as_float(u[i] << 16);
+            wf[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u);
+        }
+        acc0 += wf[0] * a0.x + wf[1] * a0.y + wf[2] * a0.z + wf[3] * a0.w + wf[4] * b0.x + wf[5] * b0.y +
+                wf[6] * b0.z + wf[7] * b0.w;
+        if (has1) {
+            const float4 a1 = *reinterpret_cast<const float4*>(x1 + c * 8);
+            const float4 b1 = *reinterpret_cast<const float4*>(x1 + c * 8 + 4);
+            acc1 += wf[0] * a1.x + wf[1] * a1.y + wf[2] * a1.z + wf[3] * a1.w + wf[4] * b1.x + wf[5] * b1.y +
+                    wf[6] * b1.z + wf[7] * b1.w;
+        }
+    }
+    const float s0 = warp_sum(acc0);
+    if (lane == 0) y[(size_t) t0 * out + row] = s0;
+    if (has1) {
+        const float s1 = warp_sum(acc1);
+        if (lane == 0) y[(size_t) (t0 + 1) * out + row] = s1;
+    }
+}
+
 inline cudaStream_t as_stream(void* s) { return static_cast<cudaStream_t>(s); }
 
 void check_launch(const char* what) {

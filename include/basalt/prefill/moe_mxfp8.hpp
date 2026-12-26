@@ -65,7 +65,9 @@ struct Product {
     const int32_t* blk_off = nullptr;   ///< [n + 1]: plan_blocks (128-row blocks), or plan_blocks_w4 (96-row) for w_mxfp4
     int64_t blocks = 0;                 ///< max GEMM blocks: max_blocks(pairs, n), or max_blocks_w4 (w_mxfp4)
     const int32_t* ids = nullptr;       ///< GATHER: row i reads act row ids[i]; null: row i reads act row i
-    const int32_t* dst_ids = nullptr;   ///< optional output scatter: row i writes dst[dst_ids[i] * ld_dst]
+    const int32_t* dst_ids = nullptr;   ///< optional output scatter: row i writes dst[dst_ids[i] * ld_dst] (or weight index with dst_weights)
+    const int32_t* dst_tok = nullptr;   ///< with dst_weights: atomic-add row i * dst_weights[dst_ids ? dst_ids[i] : i] into pre-zeroed dst[dst_tok[i] * ld_dst]
+    const float* dst_weights = nullptr;
     float* dst = nullptr;               ///< FP32 output (when dst_f16 is null)
     uint16_t* dst_f16 = nullptr;        ///< optional FP16 output (replaces dst)
     int64_t ld_dst = 0;
@@ -74,12 +76,18 @@ struct Product {
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
     bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
+    /// With w_mxfp4: the matrix in the column-major layout of kernels::cpu::mxfp4_permute_down_colmajor (groups of 32
+    /// columns: the w_rows scales, then 32 columns of w_rows / 2 bytes of row nibble pairs) instead of block rows; the
+    /// same bytes, 16-byte aligned (base, stride, w_off, each blob), and the same results bit for bit.
+    bool colmajor_w4 = false;
     /// The plain product's rows through the squared ReLU with a tanh soft clamp, h = max(c tanh(y / c), 0)^2 (c =
     /// relu2_cap), rounded into MXFP8 activation planes of `relu2_rows` rows of w_rows values (act_bytes(relu2_rows,
     /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
     float relu2_cap = 0.0f;
+    /// Resident MXFP4 768 x 4096 down weights in 64-row sectors. Plain product without GATHER, exclusive of colmajor_w4.
+    bool down_sectors = false;
 };
 
 void run(const Product& p, void* stream);

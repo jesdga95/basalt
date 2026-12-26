@@ -27,10 +27,10 @@ __device__ __forceinline__ uint16_t bf_lo(float f, uint16_t hi) { return bf(f - 
 __device__ __forceinline__ float bfv(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
 __device__ __forceinline__ float rv(float x) { return x; }
 __device__ __forceinline__ float rv(uint16_t x) { return bfv(x); }
-__device__ __forceinline__ float2 rv2(const float* p) { return *reinterpret_cast<const float2*>(p); }
-__device__ __forceinline__ float2 rv2(const uint16_t* p) {
-    const uint32_t u = *reinterpret_cast<const uint32_t*>(p);
-    return make_float2(bfv((uint16_t) (u & 0xffffu)), bfv((uint16_t) (u >> 16)));
+__device__ __forceinline__ float4 rv4(const float* p) { return *reinterpret_cast<const float4*>(p); }
+__device__ __forceinline__ float4 rv4(const uint16_t* p) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    return make_float4(bfv((uint16_t) u.x), bfv((uint16_t) (u.x >> 16)), bfv((uint16_t) u.y), bfv((uint16_t) (u.y >> 16)));
 }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ uint16_t hf(float f) { return __half_as_ushort(__float2half_rn(f)); }

@@ -4,11 +4,11 @@
         [--mtp-source DIR] [--mtp-dense FILE] [--draft-vocab FILE] [--name NAME] [--compat-bf16] [--no-vision] [--force]
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --sections-from BASE.basalt --out MODEL.basalt [--name NAME] [--force]
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --hf-dir HF_DIR --out MODEL.basalt [--name NAME] [--force]
-    python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
-        [--dense-q6k] [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --gguf Hy4.1-flash-BF16.gguf --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
+        [--nvfp4 [--dense-q6k]] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
-    python3 tools/convert/convert.py --drafter DFLASH2_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py --drafter DFLASH2_DIR [--drafter-hc-mean] --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --dmtp DMTP_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
@@ -29,14 +29,12 @@ Inputs
                      (the Engram table) whose shard stops after its header is copied from BASE's section of the same
                      tensor. An MTP layer whose hyper-connection matrices only BASE's hc_fp8 holds is left out
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
-  --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
-                     weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
-  --nvfp4            hy4flash: the release pack from the BF16 GGUF (tools/convert/hy4flash_bf16.py): routed experts rounded
-                     to NVFP4, projections to Q8_0 (--dense-q6k: Q6_K where rows are whole blocks), the Engram table to
-                     E4M3; needs --hf-dir (its tokenizer files must equal the GGUF's); --dfly FILE adds the drafter
+  --hf-dir DIR       Hy4 checkpoint for metadata and any omitted BF16 expert and Engram tensors. Hy4.1-flash defaults
+                     to Q6_K and Q5_K routed experts, Q8_0 projections and E4M3 Engram tables. --dfly FILE adds the drafter.
+  --nvfp4            use NVFP4 experts for Hy4.1 or the original Hy4-flash BF16 conversion (--experts-q5k LAYERS|none: Hy4.1's Q5_K layers)
   --verify PACK      read PACK back against its source --gguf (a mistral5 or museglimmer pack: its release, --checkpoint DIR): every section's SHA-256, and every source tensor's
                      bytes (type, shape and SHA-256) at the place the pack's index and layout name; writes nothing.
-                     A pack made with --nvfp4 is checked by repeating its roundings
+                     A Hy4 BF16 conversion is checked by repeating its roundings
   --dspark FILE|DIR  deepseek41 only: the drafter GGUF or the matching release directory with its mtp.* shards
   --mtp-source DIR   the draft layer's BF16 tensors from `mtp_fetch.py fetch --out DIR`; without it there is no drafter
   --mtp-dense FILE   a tuned `mtp/dense` section (raw bytes, same layout as the source; needs --mtp-source); the packs
@@ -111,6 +109,11 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
   --drafter DIR      Meta's DFlash 2 drafter for it (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) as dflash.*
                      tensors: its NVFP4 projections as NVFP4_PLANES, the rest BF16, every byte as released. --verify
                      takes the same --drafter DIR and compares every drafter tensor byte for byte
+  A BF16 checkpoint of the model (meta-models/Muse-Glimmer-1.5-30B or a tune of it; config.json names no quantization)
+  becomes an 8-bit pack: every text matrix rounded to MXFP8 (type 46, scales computed as for Mistral 5), norms BF16.
+  --vision-from DIR  with a BF16 checkpoint: the vision tower taken from the NVFP4 release in DIR, every byte as
+                     released (a BF16 tower is not rounded); without it the pack has no tower. --verify takes the same
+                     --vision-from DIR
 
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
@@ -249,7 +252,10 @@ def source_paths(given) -> list[Path]:
     for p in paths:
         if not p.is_file():
             die(f"missing input: {p}")
-    return S.expand_shards(paths[0]) if len(paths) == 1 else paths
+    try:
+        return S.expand_shards(paths[0]) if len(paths) == 1 else paths
+    except S.ConvertError as e:
+        die(str(e))
 
 
 def same_tokens(a, b) -> bool:
@@ -266,10 +272,7 @@ def convert(a) -> None:
         die(f"{out} exists (use --force to overwrite)")
     base = None
     dry = getattr(a, "dry_run", False)
-    try:
-        paths = source_paths(a.gguf)
-    except S.ConvertError as e:
-        die(str(e))
+    paths = source_paths(a.gguf)
     arch = A.for_architecture(source_architecture(paths[0]))
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
@@ -313,6 +316,7 @@ def convert(a) -> None:
         die("--mtp-dense needs --mtp-source")
 
     err = None
+    model = None
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
@@ -350,7 +354,9 @@ def convert(a) -> None:
     except S.ConvertError as e:
         err = str(e)
     if err is not None:
-        # Drop every view of the source files so they are unmapped (and deletable) before the process exits.
+        # Close the source handles so the files are deletable before the process exits.
+        if model is not None:
+            model.close()
         model = dense = experts = mtp = None
         gc.collect()
         die(err)
@@ -542,6 +548,8 @@ def convert(a) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
+        if model is not None:
+            model.close()
     if err is not None:
         model = dense = experts = mtp = job = None
         gc.collect()
@@ -559,7 +567,6 @@ def convert(a) -> None:
 
 
 def convert_bf16(a) -> None:
-    """--nvfp4: the hy4flash release pack from the BF16 GGUF."""
     import hy4flash_bf16
     hy4flash_bf16.build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_tokenizer)
 
@@ -588,7 +595,7 @@ def main():
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
-    ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
+    ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: checkpoint directory (with --dfly --into: BF16 drafter config)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
     ap.add_argument("--dspark", metavar="FILE|DIR", help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
@@ -596,8 +603,8 @@ def main():
                     help="the layers (e.g. 0,5,10-12) whose routed experts are MXFP8, rounded once from BF16: with a gemma4 "
                          "--checkpoint (the others NVFP4), or with --splice PACK, a qwen4exp BF16 --checkpoint DIR and --out "
                          "(the others keep PACK's experts)")
-    ap.add_argument("--nvfp4", action="store_true",
-                    help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
+    ap.add_argument("--nvfp4", action="store_true", help="Hy4 BF16 GGUF: use NVFP4 routed experts (Hy4.1 defaults to Q6_K and Q5_K, needs --hf-dir)")
+    ap.add_argument("--experts-q5k", metavar="LAYERS", help="Hy4.1 BF16 GGUF: Q5_K, not Q6_K, routed experts in these layers (default 1-16,34-41; none: all Q6_K)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
     ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly, --drafter or --dmtp: add it to this pack, whose other sections stay as they are")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
@@ -613,6 +620,8 @@ def main():
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
     ap.add_argument("--no-vision", action="store_true")
+    ap.add_argument("--no-checkpoint-mtp", action="store_true",
+                    help="omit the embedded draft layer from a standalone Qwen4 MoE checkpoint")
     ap.add_argument("--expert-stats", metavar="STATS.npz",
                     help="round each routed expert to NVFP4 against its inputs' statistics (tools/convert/"
                          "qwen4_expert_stats.py; see checkpoint.expert_stats): mean squares weigh each column's error, "
@@ -678,6 +687,9 @@ def main():
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
                          "that section in place of PACK's")
+    ap.add_argument("--drafter-hc-mean", action="store_true", help="with --drafter and --into: it was trained on the mean of the hyper-connection streams")
+    ap.add_argument("--vision-from", metavar="DIR", help="with a BF16 Muse Glimmer --checkpoint: the NVFP4 release whose "
+                    "vision tower the 8-bit pack carries, byte for byte")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
@@ -694,11 +706,23 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
     a = ap.parse_args()
+    if a.vision_from and not Path(a.vision_from).is_dir():
+        ap.error(f"missing input: {a.vision_from}")
+    if a.vision_from and not (a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):
+        ap.error("--vision-from DIR goes with a BF16 Muse Glimmer --checkpoint")
+    if a.drafter_hc_mean and not (a.drafter and a.into):
+        ap.error("--drafter-hc-mean goes with --drafter DIR --into a qwen4exp pack")
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
     global _PART_CUT
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
     ModelWriter.section_limit = int(a.max_part_gb * 1e9)
+    if a.no_checkpoint_mtp:
+        if not a.checkpoint or a.sections_from or a.requant_dense_q6k or a.drafter or a.dflash2 or a.splice or a.into:
+            ap.error("--no-checkpoint-mtp needs a standalone Qwen4 MoE --checkpoint")
+        model_type = checkpoint_model_type(Path(a.checkpoint))
+        if model_type not in Q4.TEXT_TYPES or model_type in Q4.DENSE_TYPES:
+            ap.error("--no-checkpoint-mtp needs a Qwen4 MoE checkpoint")
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
@@ -709,6 +733,8 @@ def main():
         ap.error("--chat-template goes with --exl3; a --checkpoint pack takes the checkpoint's own chat_template.jinja")
     if a.mlp_nvfp4 and (not a.checkpoint or a.sections_from or a.requant_dense_q6k):
         ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
+    if (a.dense_q6k and not a.nvfp4) or (a.experts_q5k is not None and (a.nvfp4 or a.verify or not a.gguf)):
+        ap.error("--dense-q6k needs --nvfp4; --experts-q5k takes a Hy4.1 BF16 GGUF, without --nvfp4 or --verify")
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a --checkpoint (gemma4 or Qwen4 MoE) and no --sections-from, or with --splice and a qwen4exp --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
@@ -776,18 +802,17 @@ def main():
         return
     if a.dmtp:
         ap.error("--dmtp takes --into and --undo-dir")
-    if a.dfly and not a.nvfp4:
-        ap.error("--dfly takes --into and --undo-dir, or --nvfp4")
-    if a.dense_q6k and not a.nvfp4:
-        ap.error("--dense-q6k needs --nvfp4")
+    if a.dfly and (not a.gguf or a.verify or a.checkpoint):
+        ap.error("--dfly takes --into and --undo-dir, or a Hy4 BF16 GGUF")
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
         if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):
-            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter for a Muse Glimmer pack)")
+            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter and --vision-from for a Muse "
+                     "Glimmer pack)")
         try:
             if glimmer:
                 import verify_museglimmer
-                ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter)
+                ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter, a.vision_from)
             else:
                 import verify_mistral5
                 ok = verify_mistral5.verify(a.verify, a.checkpoint, a.workers)
@@ -799,7 +824,7 @@ def main():
             ap.error("--verify takes --gguf and nothing else")
         import verify_pack
         try:
-            ok = verify_pack.verify(a.verify, a.gguf, a.workers)
+            ok = verify_pack.verify(a.verify, a.gguf, a.workers, hf_dir=a.hf_dir)
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)
@@ -851,7 +876,7 @@ def main():
                 or a.stream_shards or a.dry_run:
             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
                      "--experts-mxfp8, --mlp-nvfp4, --workers and --force (a Qwen4 checkpoint also --dense-q8-0, "
-                     "--ple-q, --head-i8, --expert-stats and the --dense-i8 options)")
+                     "--ple-q, --head-i8, --expert-stats, --no-checkpoint-mtp and the --dense-i8 options)")
         if a.head_i8 and not qwen4:
             ap.error("--head-i8 goes with a Qwen4 --checkpoint")
         if a.drafter and not Path(a.drafter).is_dir():
@@ -872,7 +897,7 @@ def main():
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
             if a.head or a.dflash2:
-                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --name, --workers and --force")
+                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --name, --workers and --force")
             import checkpoint_museglimmer as MG
             MG.build(a, Job, fingerprint, die)
             return
@@ -920,16 +945,21 @@ def main():
         ap.error("--gguf is required")
     if not Path(a.gguf[0]).is_file():
         ap.error(f"missing input: {a.gguf[0]}")
-    if a.nvfp4:
+    from gguf_reader import GGUFFile
+    from arch.hy4flash import Hy4Flash
+    first = GGUFFile(Path(a.gguf[0]))
+    src_arch = first.metadata.get("general.architecture")
+    if a.nvfp4 or (Hy4Flash.is_hy41(first, a.name) and Hy4Flash.is_bf16(map(GGUFFile, source_paths(a.gguf)))):
         if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
-            ap.error("--nvfp4 takes --gguf, --hf-dir, --mmproj, --dfly, --dense-q6k, --name, --workers, --dry-run, --no-vision and --force")
-        if source_architecture(Path(a.gguf[0])) != "hy_v4_flash" or not a.hf_dir:
-            ap.error("--nvfp4 takes a hy_v4_flash BF16 GGUF and --hf-dir")
+            ap.error("Hy4 BF16 conversion cannot reuse sections or attach MTP or DSpark")
+        if src_arch != Hy4Flash.gguf_architecture or not a.hf_dir:
+            ap.error("Hy4 BF16 conversion takes a hy_v4_flash BF16 GGUF and --hf-dir")
         if not a.mmproj and not a.no_vision:
             ap.error("--mmproj is required unless --no-vision")
         convert_bf16(a)
         return
-    src_arch = source_architecture(Path(a.gguf[0]))
+    if a.dfly or a.experts_q5k is not None:
+        ap.error("--dfly requires a Hy4.1-flash BF16 GGUF or --nvfp4, --experts-q5k a Hy4.1-flash BF16 GGUF")
     if src_arch in ("inkling2_loop", "inkling2"):
         if a.dry_run:
             ap.error("--dry-run is not supported for inkling2 GGUF conversions")
@@ -943,8 +973,7 @@ def main():
             ap.error("--mmproj is required unless --no-vision")
         warn_unofficial()
     else:
-        from gguf_reader import GGUFFile
-        a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata)
+        a.name = a.name or arch.default_name(a.gguf[0], first.metadata)
     convert(a)
 
 

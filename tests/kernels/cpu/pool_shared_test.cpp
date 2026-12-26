@@ -122,9 +122,9 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (!cpu::cpu_avx2_ok()) {
-        std::printf("CPU lacks AVX2: pool_shared_test SKIPPED\n");
-        return 0;
+    if (!cpu::cpu_kernels_ok()) {
+        std::printf("pool_shared_test SKIPPED: neither AVX2 nor NEON is available\n");
+        return 77;
     }
     cpu::NativeFmt fmt;
     std::string err;

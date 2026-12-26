@@ -70,8 +70,8 @@ template <class RT>
 bool gr_up_mix_t(const uint16_t* lo16, const uint16_t* w_up, const RT* R, const float* rs, const float* w_norm,
                  float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     const auto al = [](const void* p, uintptr_t a) { return ((uintptr_t) p & (a - 1)) == 0; };
-    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 8) || !al(rs, 16) || !al(w_norm, 8) || !al(mixed, 8) ||
-        !al(mixed16, 4) || !al(mixed_h, 4) || !al(mixed16_lo, 4))
+    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 4 * sizeof(RT)) || !al(rs, 16) || !al(w_norm, 16) ||
+        !al(mixed, 16) || !al(mixed16, 8) || !al(mixed_h, 8) || !al(mixed16_lo, 8))
         return false;
     if (T <= 0) return true;
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
@@ -334,13 +334,13 @@ void norm_rope_t(const ST* src, int64_t s_ld, int64_t s_hs, DT* dst, int64_t d_l
     const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
     const unsigned rows = (unsigned) (T * heads);
     if (rt.cos != nullptr)
-        norm_rope_kernel<true, ST, DT><<<rows, (unsigned) dim, 0, (cudaStream_t) stream>>>(
+        norm_rope_kernel<true, ST, DT><<<1 + (rows - 1) / 4, 128, 0, (cudaStream_t) stream>>>(
             src, s_ld, s_hs, dst, d_ld, d_hs, w, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
+            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt, (int) dim, rows);
     else
-        norm_rope_kernel<false, ST, DT><<<rows, (unsigned) dim, 0, (cudaStream_t) stream>>>(
+        norm_rope_kernel<false, ST, DT><<<1 + (rows - 1) / 4, 128, 0, (cudaStream_t) stream>>>(
             src, s_ld, s_hs, dst, d_ld, d_hs, w, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
+            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt, (int) dim, rows);
     check("norm_rope");
 }
 void norm_rope(const float* src, int64_t s_ld, int64_t s_hs, float* dst, int64_t d_ld, int64_t d_hs, const float* w,

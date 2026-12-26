@@ -19,6 +19,59 @@ using namespace basalt::models::hy4flash;
 
 namespace hy4flash_kernels_parity_detail {
 
+// A tiny score change at the cutoff can swap four attention cells. Compare the actual
+// selected cells as well as scores when the same queries run alone and in a verify window.
+static void test_indexer_windows(const IndexerArgs& a, const uint16_t* keys) {
+    constexpr int N = 256, K = 511, longest = 14163;
+    const int stride = ((longest + N - 1) / a.pool + 3) & ~3;
+    const int cols = a.heads * a.dim, cells = (K + 1) * a.pool;
+    const auto saved = rng;
+    for (int start : {4108, longest}) {
+        // Seeds whose scores have a close pair at the last selected pool.
+        rng.seed(start == longest ? 23 : 9);
+        float *q = dev(randn(N * cols)), *w = dev(randn(N * a.heads, 0.05f)), *scores = devf(N * stride);
+        rng = saved;
+        int32_t* picks = dev(std::vector<int32_t>(N * cells));
+        std::vector<int32_t> meta;
+        for (int pos = start; pos < start + N; ++pos)
+            meta.insert(meta.end(), {pos / a.pool, pos - pos % a.pool, pos % a.pool + 1});
+        int32_t* dm = dev(meta);
+        std::vector<float> single;
+        std::vector<int32_t> selected;
+        for (int width = 1; width <= kMaxWindow; ++width) {
+            // A skipped row must not inherit a previous window's correct result.
+            cudaMemset(scores, 0xff, N * stride * sizeof(float));
+            cudaMemset(picks, 0xff, N * cells * sizeof(int32_t));
+            for (int i = 0; i < N; i += width) {
+                const int n = std::min(width, N - i), pools = meta[3 * (i + n - 1)];
+                idx_scores_rows(q + i * cols, w + i * a.heads, keys, dm + i * 3, pools, n, a,
+                                scores + i * stride, stride, nullptr);
+                idx_select_rows(scores + i * stride, stride, dm + i * 3, n, K, a.pool, picks + i * cells, cells, nullptr);
+            }
+            if (width == 1) {
+                single = host(scores, N * stride);
+                selected = host(picks, N * cells);
+                continue;
+            }
+            const auto batch = host(scores, N * stride);
+            const auto actual = host(picks, N * cells);
+            int drift = 0, swaps = 0;
+            for (int i = 0; i < N; ++i) {
+                drift += std::memcmp(&single[i * stride], &batch[i * stride], meta[3 * i] * sizeof(float)) != 0;
+                const int count = K * a.pool + meta[3 * i + 2];
+                swaps += std::memcmp(&selected[i * cells], &actual[i * cells], count * sizeof(int32_t)) != 0;
+            }
+            std::printf("idx window pos=%d width=%d rows=%d score drift=%d cell changes=%d\n", start, width, N, drift, swaps);
+            failures += drift || swaps;
+        }
+        cudaFree(dm);
+        cudaFree(q);
+        cudaFree(w);
+        cudaFree(scores);
+        cudaFree(picks);
+    }
+}
+
 void test_indexer() {
     IndexerArgs a;
     const int D = a.dim, P = a.pool, RING = 16;
@@ -82,6 +135,7 @@ void test_indexer() {
     }
     float *dq = dev(q), *dw = dev(w), *dsc = devf(NP);
     uint16_t* dpool = dev(ph);
+    test_indexer_windows(a, dpool);
     idx_scores(dq, dw, dpool, NP, a, dsc, nullptr);
     std::vector<float> sc = host(dsc, NP);
     std::vector<double> rsc(NP);
@@ -95,8 +149,10 @@ void test_indexer() {
         rsc[p] = t;
     }
     report("idx_scores", sc, rsc, 1e-5);
-    {   // the tensor-core scores of 3 rows (different pool counts) against the same reference
-        const int rows = 3, pc[3] = {NP, NP / 2 + 3, 100};
+    // Every decode window, then the tiled prompt kernel beyond them. The last of several rows ends in a partial tile.
+    for (int rows = 1; rows <= kMaxWindow + 1; ++rows) {
+        int pc[kMaxWindow + 1];
+        for (int r = 0; r < rows; ++r) pc[r] = r > 0 && r == rows - 1 ? 100 : NP - r * 17;
         std::vector<float> q3, w3;
         std::vector<int32_t> meta3;
         for (int r = 0; r < rows; ++r) {
@@ -115,7 +171,13 @@ void test_indexer() {
                 g3.push_back(s3[(size_t) r * NP + p]);
                 r3.push_back(rsc[p]);
             }
-        report("idx_scores_rows (tensor cores)", g3, r3, 1e-5);
+        char label[64];
+        std::snprintf(label, sizeof label, "idx_scores_rows, %s of %d", rows > kMaxWindow ? "tiles" : "window", rows);
+        report(label, g3, r3, 1e-5);
+        cudaFree(dq3);
+        cudaFree(dw3);
+        cudaFree(dsc3);
+        cudaFree(dm3);
     }
     for (int ties = 0; ties < 2; ++ties) {
         std::vector<float> s2 = sc;
@@ -257,6 +319,60 @@ void test_select_long() {
         failures += !ok;
         cudaFree(ds); cudaFree(dm); cudaFree(dc); cudaFree(d1);
     }
+}
+
+// The selection where the top bin with the k-th score holds more pools than the candidate buffer: rows of one repeated score
+// and rows of distinct scores, which have a single pool at the cut. The block scans of this path share their warp sums, and a
+// race between them depends on the warps' timing, so the same rows are launched many times, each time into cleared cells.
+void test_select_crowded_bin() {
+    const int rows = 512, NP = 16384, K = 511, P = 4, tail_n = 2, launches = 200;
+    const int cs = NP * P + 8;                // a wrong slot stays within its own row
+    const int seen = K * P + tail_n + 1;      // a row's cells, and the one behind them that stays clear
+    std::vector<float> s((size_t) rows * NP);
+    std::vector<int32_t> meta, ref((size_t) rows * seen, -1);
+    std::mt19937 gen(5);   // its own, so the tests after this one keep their inputs
+    std::uniform_real_distribution<float> in_bin(1.f, 1.2f);
+    for (int r = 0; r < rows; ++r) {
+        float* row = s.data() + (size_t) r * NP;
+        for (int p = 0; p < NP; ++p) row[p] = r % 2 ? in_bin(gen) : 1.f;
+        meta.insert(meta.end(), {NP, NP * P, tail_n});
+        std::vector<int> pick(NP);
+        for (int p = 0; p < NP; ++p) pick[(size_t) p] = p;
+        std::stable_sort(pick.begin(), pick.end(), [&](int x, int y) { return row[x] > row[y]; });
+        std::sort(pick.begin(), pick.begin() + K);
+        int32_t* want = ref.data() + (size_t) r * seen;
+        for (int i = 0; i < K * P; ++i) want[i] = pick[(size_t) (i / P)] * P + i % P;
+        for (int j = 0; j < tail_n; ++j) want[K * P + j] = NP * P + j;
+    }
+    float* ds = dev(s);
+    int32_t *dm = dev(meta), *dc = nullptr;
+    cudaMalloc(&dc, (size_t) rows * cs * 4);
+    std::vector<int32_t> got(ref.size());
+    int wrong = 0;
+    for (int it = 0; it < launches; ++it) {
+        cudaMemset(dc, 0xff, (size_t) rows * cs * 4);
+        idx_select_rows(ds, NP, dm, rows, K, P, dc, cs, nullptr);
+        cudaMemcpy2D(got.data(), (size_t) seen * 4, dc, (size_t) cs * 4, (size_t) seen * 4, rows, cudaMemcpyDeviceToHost);
+        wrong += got != ref;
+    }
+    cudaStream_t st;   // the microbench: launches back to back
+    cudaStreamCreate(&st);
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    cudaEventRecord(e0, st);
+    for (int it = 0; it < launches; ++it) idx_select_rows(ds, NP, dm, rows, K, P, dc, cs, st);
+    cudaEventRecord(e1, st);
+    cudaEventSynchronize(e1);
+    float ms = 0.f;
+    cudaEventElapsedTime(&ms, e0, e1);
+    std::printf("%-30s %d of %d launches differ, %.1f us per %d rows x %d pools  %s\n", "idx_select crowded top bin", wrong, launches,
+                ms * 1000.f / launches, rows, NP, wrong ? "FAIL" : "equal");
+    failures += wrong > 0;
+    cudaFree(ds); cudaFree(dm); cudaFree(dc);
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaStreamDestroy(st);
 }
 
 }  // namespace hy4flash_kernels_parity_detail

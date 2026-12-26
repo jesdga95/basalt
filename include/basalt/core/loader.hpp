@@ -16,6 +16,7 @@
 // copy streams are made before the start sizes anything (prepare).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -47,7 +48,33 @@ void quantize_bf16_q8_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks);
 /// block in the low nibbles, 16..31 in the high ones.
 void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks);
 
+/// Host memory that another thread backs while a plan already names it.  The plan's items carry the addresses it is
+/// planned at, and a worker waits until it is backed before it reads into it.
+class HostSpan {
+public:
+    explicit HostSpan(uint8_t* planned) : planned_(planned) {}
+    /// Called once, by the thread that backs it: where it landed, or null when nothing could back it.
+    void backed(uint8_t* landed) {
+        landed_ = landed;
+        done_.store(true, std::memory_order_release);
+        done_.notify_all();
+    }
+    /// Where the byte planned at `p` landed, once the span is backed; null when nothing could back it.
+    uint8_t* at(const uint8_t* p) const {
+        done_.wait(false, std::memory_order_acquire);
+        return landed_ != nullptr ? landed_ + (p - planned_) : nullptr;
+    }
+
+private:
+    const uint8_t* planned_;
+    uint8_t* landed_ = nullptr;
+    std::atomic<bool> done_{false};
+};
+
 struct LoadItem {
+    // Host file reads sharing a completion run it once on the worker landing their last piece.
+    // Distinct groups can finish concurrently. The callback must not throw.
+    using Completion = std::shared_ptr<const std::function<void()>>;
     static constexpr uint64_t kOut = ~0ull;   ///< `count`: what the item adds to the bar is its destination bytes
 
     int file = 0;                    ///< LoadPlan::file()
@@ -61,7 +88,9 @@ struct LoadItem {
     Conv conv = Conv::Copy;
     uint64_t count = kOut;           ///< bytes the bar counts for the item (0: counted elsewhere)
     const char* part = nullptr;      ///< a part of the start's total of its own, by this name (a string that outlives
-                                     ///< the plan), instead of its destination's: `n-gram table`
+                                      ///< the plan), instead of its destination's: `n-gram table`
+    std::shared_ptr<const HostSpan> span{};   ///< what `host` is planned in, while another thread backs it
+    Completion ready{};
 };
 
 /// An ordered list of items over a set of files.
@@ -145,6 +174,20 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+/// Minimum range and free-RAM margin required before a load uses and retains the OS page cache.
+inline constexpr uint64_t kPageCacheMinBytes = 1ull << 30;
+inline constexpr uint64_t kPageCacheMarginBytes = 32ull << 30;
+
+/// Pure headroom predicate: true when `file_bytes` is at least kPageCacheMinBytes and both `available_bytes` and
+/// `cgroup_limit_bytes` cover `file_bytes + extra_host_bytes + kPageCacheMarginBytes` without overflow.
+bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
+                     uint64_t available_bytes, uint64_t cgroup_limit_bytes);
+
+/// Live host-memory check using `platform::host_available_memory()`: the file pages against the free RAM alone, since
+/// they take no commit charge. Optionally writes that free RAM to `available_bytes_out`.
+bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes = 0,
+                            uint64_t* available_bytes_out = nullptr);
 
 /// The one pass of a start: announces the bytes `plan` counts as the start's total and each destination's share of it,
 /// then places them with `loader`, whose staging is freed after it (a start that serves keeps its loader, not its pinned

@@ -34,7 +34,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) {
     const core::OnDevice on(m_.device());
     set_card(m_.head_card());
-    const model::Result r = dfly_.draft_end(ids, conf, max_n, n, stream_, need);
+    const bool sampled_chance = warm_routes_ && !sampling_.greedy && sampling_.temperature > 0.f;
+    const model::Result r = dfly_.draft_end(ids, conf, max_n, n, stream_, need, sampled_chance);
     set_card(0);
     return r;
 }
@@ -77,6 +78,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     }
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the window failed"};
     if (split_ && card_ != 0) cudaStreamSynchronize(cs_[0].stream);   // card 0's tail (idle by now) before the next call
+    cells_valid_ = r.pos + r.n_tokens;
     turn_count(r.n_tokens);
     return {};
 }

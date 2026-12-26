@@ -2,11 +2,14 @@
 `reasoning_content`, the answer in `content`, one or several `[TOOL_CALLS]name[ARGS]{json}` calls as `tool_calls` whole and
 streamed, the tool results of a follow-up turn in the prompt, tool_choice, and the effort mapping."""
 import json
+import threading
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 from serve.api import logprobs
+from serve.api.openai import openai_chunks, openai_collect
 from serve.engine.mock import MockEngine
 from serve.handler import serve
 from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
@@ -31,21 +34,22 @@ ANSWER = "[THINK]Easy.[/THINK]It is 4."
 
 
 class Base(unittest.TestCase):
-    def serve(self, *scripts):
-        tok = Tok()
+    def service(self, *scripts):
+        self.tok = tok = Tok()
         self.engine = MockEngine(tok, "x", max_context=8192)
         self.engine.scripts = [tok.encode(s + EOS, parse_special=True) for s in scripts]
         self.engine.script = self.engine.scripts[0]
         dialect = Mistral5()
-        svc = Service(self.engine, tok, dialect.template(""), model_name="m5", dialect=dialect)
-        self.httpd = serve(svc, port=0)
+        return Service(self.engine, tok, dialect.template(""), model_name="m5", dialect=dialect)
+
+    def serve(self, *scripts):
+        self.httpd = serve(self.service(*scripts), port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        self.tok = tok
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
 
-    def post(self, body, stream=False):
-        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps({"model": "m5", "max_tokens": 200, **body}).encode(),
+    def post(self, body, stream=False, path="/v1/chat/completions"):
+        req = urllib.request.Request(self.base + path, data=json.dumps({"model": "m5", "max_tokens": 200, **body}).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=20) as r:
             raw = r.read().decode()
@@ -74,6 +78,153 @@ class Base(unittest.TestCase):
 
 class Replies(Base):
     MSG = [{"role": "user", "content": "weather in Paris and the time?"}]
+
+    @mock.patch("serve.service.KEEPALIVE_S", 0)
+    def test_buffered_calls_keep_both_streams_alive_without_revealing_the_call(self):
+        good = '[TOOL_CALLS]get_weather[ARGS]{"city":"Paris"}'
+        fn = TOOLS[0]["function"]
+        for path, tools in (("/v1/chat/completions", TOOLS),
+                            ("/v1/messages", [{"name": fn["name"], "input_schema": fn["parameters"]}])):
+            for case, script, cap in (("valid", good, 200), ("malformed", good[:-2], 200), ("capped", good, 22)):
+                with self.subTest(path=path, case=case):
+                    self.serve(script)
+                    run = self.engine.generate
+                    self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, []))
+                                                            for t in run(*a, **k))
+                    body = {"messages": self.MSG, "tools": tools, "max_tokens": cap, "stream": True, "logprobs": True}
+                    raw = self.post(body, stream=True, path=path)
+                    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+                    if path == "/v1/messages":
+                        self.assertIn('event: ping\ndata: {"type": "ping"}', raw)
+                        beats = [i for i, e in enumerate(events) if e == {"type": "ping"}]
+                        calls = [i for i, e in enumerate(events) if e.get("content_block", {}).get("type") == "tool_use"]
+                        if case != "valid":
+                            self.assertNotIn("input_json_delta", raw)
+                    else:
+                        choices = [e["choices"][0] for e in events]
+                        beats = [i for i, c in enumerate(choices) if c["delta"] == {} and c["finish_reason"] is None]
+                        calls = [i for i, c in enumerate(choices) if c["delta"].get("tool_calls")]
+                    self.assertTrue(beats)
+                    self.assertEqual(bool(calls), case == "valid")
+                    if calls:
+                        self.assertLess(beats[0], calls[0])
+                    for i in beats:
+                        self.assertNotIn("logprobs", json.dumps(events[i]))
+                        self.assertNotIn("get_weather", json.dumps(events[i]))
+                        self.assertNotIn("Paris", json.dumps(events[i]))
+
+    def test_pending_tool_call_only_in_live_monitor_detail(self):
+        header = "[TOOL_CALLS]get_weather[ARGS]"
+        start = '{"city":"Paris'
+        prefix = start.ljust(2048, "x") + "["  # A literal bracket crosses the preview limit.
+        raw = prefix + ' and Dublin"}'
+        cut = len(Tok().encode(header + prefix + " and", parse_special=True))
+
+        def check(case, script, cap):
+            svc = self.service(header + script)
+            req = {"messages": self.MSG, "tools": TOOLS, "stream": True, "max_tokens": cap}
+            messages, tools, kw = svc.dialect.openai_to_messages(req)
+            ids, thinking, limit = svc.prepare(messages, tools, kw, cap)
+            monitor = svc.monitor
+            rid = monitor.begin("/v1/chat/completions", req)["id"]
+            chunks, previews = [], []
+            checkpoints = {len(self.tok.encode(header + text, parse_special=True)) for text in (start, prefix)}
+            run = self.engine.generate
+
+            def watched(*args, **kwargs):
+                for i, token in enumerate(run(*args, **kwargs)):
+                    if i in checkpoints:  # The previous token has reached the parser, before the next arrives.
+                        detail = monitor.snapshot(rid)
+                        self.assertEqual(detail["tool_calls"], [])
+                        self.assertNotIn("pending_tool_call", monitor.snapshot()["requests"][0])
+                        self.assertNotIn("tool_calls", json.dumps(chunks))
+                        previews.append(detail.get("pending_tool_call"))
+                    yield token
+
+            self.engine.generate = watched
+            stream = openai_chunks(svc, req, ids, thinking, tools, limit, threading.Event())
+            chunks.extend(monitor.capture(stream, "openai"))
+            self.assertNotIn("pending_tool_call", monitor.snapshot(rid))
+            monitor.finish()
+            final = monitor.snapshot(rid)
+            self.assertNotIn("pending_tool_call", final)
+            self.assertNotIn("pending_tool_call", json.dumps(chunks))
+            choice = openai_collect(chunks)["choices"][0]
+            if case == "valid":
+                self.assertEqual(choice["message"]["tool_calls"][0]["function"], {"name": "get_weather", "arguments": raw})
+                self.assertEqual([c["arguments"] for c in final["tool_calls"]], [raw])
+            else:
+                self.assertNotIn("tool_calls", json.dumps(chunks))
+                self.assertEqual(final["tool_calls"], [])
+                self.assertEqual(final["output"], header + script if case == "malformed" else "")
+            self.assertEqual(previews, [{"name": "get_weather", "arguments": text[-2048:],
+                                         "truncated": len(text) > 2048, "unvalidated": True} for text in (start, prefix)])
+
+        for case, script, cap in (("valid", raw, 4096), ("malformed", prefix, 4096), ("capped", raw, cut)):
+            with self.subTest(case=case):
+                check(case, script, cap)
+
+    @mock.patch("serve.service.KEEPALIVE_S", 0)
+    def test_cancel_hides_the_preview_before_the_generator_closes(self):
+        svc = self.service(ONE)
+        req = {"messages": self.MSG, "tools": TOOLS, "stream": True}
+        messages, tools, kw = svc.dialect.openai_to_messages(req)
+        ids, thinking, limit = svc.prepare(messages, tools, kw, 200)
+        rid = svc.monitor.begin("/v1/chat/completions", req)["id"]
+        cancel = threading.Event()
+        stream = svc.run(ids, thinking, tools, limit, req, cancel)
+        for kind, _ in stream:
+            if kind == "ping" and "pending_tool_call" in svc.monitor.snapshot(rid):
+                break
+        else:
+            self.fail("no live tool preview")
+        cancel.set()
+        self.assertNotIn("pending_tool_call", svc.monitor.snapshot(rid))
+        stream.close()
+        svc.monitor.finish()
+        self.assertEqual(svc.monitor.snapshot(rid)["tool_calls"], [])
+
+    def test_malformed_arguments_are_only_text_even_in_a_stream(self):
+        # Reject non-finite numbers even inside arrays or shadowed by a duplicate key.
+        for raw in ('{"wait": "20}', '{"}', '{" }', '["Paris"]', '',
+                    '{"x":NaN,"x":0}', '{"x":Infinity}', '{"x":-Infinity}', '{"x":[1e999]}'):
+            with self.subTest(raw=raw):
+                text = '[TOOL_CALLS]get_weather[ARGS]' + raw
+                self.serve(text)
+                body = {"messages": self.MSG, "tools": TOOLS}
+                choice = self.post(body)["choices"][0]
+                self.assertEqual(choice["message"]["content"], text)
+                self.assertFalse(choice["message"].get("tool_calls"))
+                self.assertEqual(self.streamed(body), ("", text, [], "stop"))
+
+    def test_finite_exponent_and_quoted_nan_still_stream(self):
+        raw = '{"value":-1.25e2,"city":"NaN"}'
+        self.serve("[TOOL_CALLS]get_weather[ARGS]" + raw)
+        self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS}),
+                         ("", "", [("get_weather", raw)], "tool_calls"))
+
+    def test_valid_call_after_invalid_arguments_still_streams(self):
+        bad = '[TOOL_CALLS]get_weather[ARGS]{"city":'
+        self.serve(bad + '[TOOL_CALLS]time[ARGS]{}')
+        self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS}),
+                         ("", bad, [("time", "{}")], "tool_calls"))
+
+    def test_malformed_arguments_stay_text_in_messages_and_responses(self):
+        text = '[TOOL_CALLS]get_weather[ARGS]{"city":"Paris}'
+        self.serve(text)
+        fn = TOOLS[0]["function"]
+        messages = {"messages": self.MSG, "tools": [{"name": fn["name"], "input_schema": fn["parameters"]}]}
+        responses = {"input": "weather?", "tools": [{"type": "function", **fn}]}
+        for path, body, forbidden in (("/v1/messages", messages, "tool_use"),
+                                      ("/v1/responses", responses, "function_call")):
+            with self.subTest(path=path):
+                reply = self.post(body, path=path)
+                self.assertNotIn(forbidden, json.dumps(reply))
+                blocks = reply["content"] if path == "/v1/messages" else reply["output"][-1]["content"]
+                self.assertEqual(blocks[0]["text"], text)
+                sse = self.post({**body, "stream": True}, stream=True, path=path)
+                self.assertNotIn(forbidden, sse)
+                self.assertIn("[TOOL_CALLS]get_weather[ARGS]", sse)
 
     def test_reasoning_and_answer_split(self):
         self.serve(ANSWER)
@@ -111,8 +262,25 @@ class Replies(Base):
                 self.assertFalse(c["message"].get("content"))
                 self.assertFalse(c["message"].get("tool_calls"))
                 self.serve(reply)
-                _, content, _, finish = self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap})
-                self.assertEqual((content, finish), ("", "length"))
+                _, content, calls, finish = self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap})
+                self.assertEqual((content, calls, finish), ("", [], "length"))
+
+    def test_required_call_logprobs_keep_the_next_opener_with_its_call(self):
+        # The prompt supplies the first opener. Only the second is a generated token.
+        second = "[TOOL_CALLS]time[ARGS]{}"
+        for first in ("time[ARGS]{}", "time[ARGS]{bad}"):
+            with self.subTest(first=first):
+                self.serve(first + second)
+                run = self.engine.generate
+                self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, []))
+                                                        for t in run(*a, **k))
+                body = {"messages": self.MSG, "tools": TOOLS, "tool_choice": "required", "logprobs": True,
+                        "chat_template_kwargs": {"enable_thinking": False}}
+                choice = self.post(body)["choices"][0]
+                probs = choice["logprobs"]
+                content = "".join(e["token"] for e in probs["content"])
+                calls = ["".join(e["token"] for e in group["content"]) for group in probs["tool_calls"]]
+                self.assertEqual((content, calls), (first, [second]) if "bad" in first else ("", [first, second]))
 
     def test_a_dropped_call_leaves_no_logprobs(self):
         reply = '[THINK]ok[/THINK]Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
@@ -170,10 +338,24 @@ class Replies(Base):
                 self.assertFalse(c["message"].get("content"))
                 self.assertTrue(self.prompt().endswith(ends), self.prompt()[-60:])
 
-    def test_tool_choice_none_offers_no_tools(self):
+    def test_tool_choice_none_keeps_declarations_and_disables_calls_at_the_end(self):
         self.serve(ANSWER)
         self.post({"messages": self.MSG, "tools": TOOLS, "tool_choice": "none"})
-        self.assertNotIn("[AVAILABLE_TOOLS]", self.prompt())
+        self.assertIn("[AVAILABLE_TOOLS]", self.prompt())
+        self.assertIn("Do not call tools", self.prompt().split("[/INST]")[-1])
+
+    def test_a_call_with_no_tools_offered_is_text_where_it_is_written(self):
+        call = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        thinking, answer = "plan" + call, "Look:\n" + call + "\n" + call + "\nDone."
+        for offer in ({}, {"tools": []}, {"tools": TOOLS, "tool_choice": "none"}):
+            with self.subTest(offer=offer):
+                self.serve(f"[THINK]{thinking}[/THINK]{answer}")
+                body = {"messages": self.MSG, **offer}
+                c = self.post(body)["choices"][0]
+                self.assertEqual((c["message"]["reasoning_content"], c["message"]["content"], c["finish_reason"]),
+                                 (thinking, answer, "stop"))
+                self.assertFalse(c["message"].get("tool_calls"))
+                self.assertEqual(self.streamed(body), (thinking, answer, [], "stop"))
 
 
 class Effort(Base):

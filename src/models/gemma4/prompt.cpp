@@ -53,10 +53,15 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax), k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
     g_ = c.take<float>(C * (size_t) F), u_ = c.take<float>(C * (size_t) F);
     act_ = c.take<uint8_t>(fp8::act_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F})));
+    // A dense model's E4M3 caches take no context-wide fp16 buffers: a full layer's attention derives its keys in passes
+    // (AttnPrompt::planes) over the run from k_ to act_'s end. While it runs the preparation has read the projections k_
+    // and v_ hold, the products have read act_, and g_ and u_ are not written yet; its own rows, q_ and qp_, lie before k_.
+    if (c.base) planes_ = k_, plane_bytes_ = (size_t) (c.base + c.at - reinterpret_cast<uint8_t*>(k_));
     if (mlp_nvfp4) a4m_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, (size_t) F))), gsm_ = c.take<float>(C);
-    size_t one = 0;   // a full layer's cache cell whose keys are its values
-    for (int l = 0; l < g.n_layers; ++l)
-        if (g.shape(l).one) one = std::max(one, (size_t) g.shape(l).n_kv * g.shape(l).hd);
+    size_t one = 0;   // a full layer's cache cell whose keys are its values, where they take context-wide buffers
+    if (g.moe() || kv != KvType::F8)
+        for (int l = 0; l < g.n_layers; ++l)
+            if (g.shape(l).one) one = std::max(one, (size_t) g.shape(l).n_kv * g.shape(l).hd);
     k16_ = one ? c.take<uint16_t>((size_t) context * one) : nullptr;
     v16_ = one && kv == KvType::F8 ? c.take<uint16_t>((size_t) context * one) : nullptr;
     if (!g.moe()) return;
@@ -85,9 +90,11 @@ uint64_t PromptPath::bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, 
 }
 
 PromptPath::~PromptPath() {
+    if (moe_) cudaStreamSynchronize(moe_);
     end();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], pace_[0], pace_[1]})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], pace_[0], pace_[1], fork_ev_, join_ev_})
         if (e) cudaEventDestroy(e);
+    if (moe_) cudaStreamDestroy(moe_);
     if (copy_) cudaStreamDestroy(copy_);
     if (beside_) cudaStreamDestroy(beside_);
     if (staged_) cudaEventDestroy(staged_);
@@ -97,9 +104,11 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::init(const Gemma4Model& m, std::string& err) {
     m_ = &m;
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&copy_, cudaStreamNonBlocking, lo) != cudaSuccess ||
         cudaEventCreateWithFlags(&copied_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&copied_[1], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&done_[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -110,11 +119,17 @@ bool PromptPath::init(const Gemma4Model& m, std::string& err) {
         err = "out of memory for the prompt path\x27s staging";
         return false;
     }
-    int lo = 0, hi = 0;
-    cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, hi) != cudaSuccess) {
+    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, lo) != cudaSuccess) {
         cudaGetLastError();
         err = "cannot create the prompt path\x27s stream";
+        return false;
+    }
+    if (m.geo().moe() &&
+        (cudaStreamCreateWithPriority(&moe_, cudaStreamNonBlocking, lo) != cudaSuccess ||
+         cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
+         cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess)) {
+        cudaGetLastError();
+        err = "cannot create the prompt path's MoE stream";
         return false;
     }
     return unpark(err);
@@ -150,33 +165,46 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
     if (!tier) return true;
     if (!m.experts()->prompt_begin(st, err)) return false;
     // every copy lands (the promotions the last window queued too); with experts off the card, the copies beside the
-    // homes give the staging its room
+    // homes give the staging its room (and when copies are lendable, lend if KV took VRAM)
     if (m.stage_experts() > 0) tier->shrink();
     tier->settle();
     const int NE = g.n_expert;
-    ram_.assign((size_t) g.n_layers, {});
     int most = 0;
-    for (int l = 0; l < g.n_layers; ++l) {
-        int n = 0;
-        for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
-        most = std::max(most, n);
-    }
-    if (most > m.stage_experts()) {
-        if (m.stage_experts() > 0) tier->grow();
-        err = "the prompt's staging holds " + std::to_string(m.stage_experts()) + " experts a layer, a layer has " +
-              std::to_string(most) + " off the card";
-        return false;
-    }
-    if (most > 0) {
+    for (int attempt = 0;; ++attempt) {
+        ram_.assign((size_t) g.n_layers, {});
+        most = 0;
+        for (int l = 0; l < g.n_layers; ++l) {
+            int n = 0;
+            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            most = std::max(most, n);
+        }
+        if (most > m.stage_experts()) {
+            if (lent_) { std::string e; tier->reclaim(e, /*restore=*/true); lent_ = false; }
+            if (m.stage_experts() > 0) tier->grow();
+            err = "the prompt's staging holds " + std::to_string(m.stage_experts()) + " experts a layer, a layer has " +
+                  std::to_string(most) + " off the card";
+            return false;
+        }
+        if (most == 0) break;
         stage_n_ = most;
         // zeroed bytes after the last blob: the products' last loads read past it
         const size_t bytes = 2 * (size_t) most * m.stage_slot() + 4096;
-        if (cudaMalloc((void**) &staging_, bytes) != cudaSuccess || cudaMemset(staging_, 0, bytes) != cudaSuccess) {
-            cudaGetLastError();
-            staging_ = nullptr;
+        if (cudaMalloc((void**) &staging_, bytes) == cudaSuccess && cudaMemset(staging_, 0, bytes) == cudaSuccess) break;
+        cudaGetLastError();
+        if (staging_) { cudaFree(staging_); staging_ = nullptr; }
+        stage_n_ = 0;
+        if (attempt >= 2 || tier->frozen() || tier->main_card_homes() > 0) {
+            if (lent_) { std::string e; tier->reclaim(e, /*restore=*/true); lent_ = false; }
             if (m.stage_experts() > 0) tier->grow();
             err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
             return false;
+        }
+        const size_t max_bytes = 2 * (size_t) m.stage_experts() * m.stage_slot() + 4096;
+        if (attempt == 0 && tier->partial_lend() && tier->lend(max_bytes)) {
+            lent_ = true;
+        } else {
+            tier->lend_all();
+            lent_ = true;
         }
     }
     began_ = true;
@@ -211,7 +239,13 @@ void PromptPath::end() {
         staging_ = nullptr;
         stage_n_ = 0;
     }
-    if (m_->stage_experts() > 0) m_->tier()->grow();
+    if (lent_ && m_->tier()) {
+        std::string e;
+        if (!m_->tier()->reclaim(e, /*restore=*/true))
+            basalt::log::warn("basalt gemma4", "the expert tier stays small after prompt: %s", e.c_str());
+        lent_ = false;
+    }
+    if (m_->stage_experts() > 0 && m_->tier()) m_->tier()->grow();
 }
 
 void PromptPath::issue(int l) {
@@ -255,12 +289,12 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     const int32_t* pos = io_ + kChunk;
     if (staging_)
         for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l);
-    constexpr int kSlice = 4;   // layers a paced slice launches
+    constexpr int kSlice = 2;   // layers a paced slice launches
     for (int l = 0; l < g.n_layers; ++l) {
         if (paced && l % kSlice == 0) {   // the slice's share of the step budget: its rows times its part of the layers
             const int i = l / kSlice;
             if (i >= 2) cudaEventSynchronize(pace_[i % 2]);   // the slice before the last has run
-            model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
+            model::beside_take(model::beside_slice_cost(rows, std::min(kSlice, g.n_layers - l), g.n_layers, pos0));
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
@@ -279,82 +313,96 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.span = span, a.k_norm = w.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m.kv_type();
         a.kv = caches[(size_t) l];
-        if (s.one) {   // its keys rotated once into fp16, read in place with the values
+        if (s.one && k16_) {   // its keys rotated once into fp16, read in place with the values
             const bool f8 = m.kv_type() == KvType::F8;
             derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
             a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
             a.sh.one = false;
             a.kv_type = KvType::F16;
+        } else if (s.one) {   // the same, as many keys at a time as the chunk's spent buffers hold
+            a.planes = planes_, a.plane_bytes = plane_bytes_;
         }
         a.out = q_;   // the projections are spent
         attn_prompt(a, rows, st);
         fp8::quantize(q_, rows, qd, qd, act_, st);
         fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
         add_norm(x_, tmp_, w.post_attn, eps, rows, E, st);
-        // the MLP
+        FfnEnd fe;
+        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = eps;
+        if (g.moe()) {   // fork routed MoE onto moe_ while st runs the dense MLP concurrently
+            cudaEventRecord(fork_ev_, st);
+            cudaStreamWaitEvent(moe_, fork_ev_, 0);
+            const int NE = g.n_expert, k = g.n_used, Fe = g.n_ff_exp, P = rows * k;
+            bk::rms_norm_rows(x_, m.ones(), rows, E, eps, xn_, moe_);
+            bk::f32_rows_dot(xn_, w.router, rlog_, rows, NE, E, moe_);
+            bk::RouterArgs ra;
+            ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
+            bk::router_select(rlog_, nullptr, rows, ra, ids_, rw_, moe_);
+            bk::rms_norm_rows(x_, w.pre_ffw2, rows, E, eps, xn_, moe_);
+            bk::moe_sort(ids_, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, moe_);
+            const unsigned long long* blobs = tabs_ + (size_t) l * NE;
+            if (staging_) cudaStreamWaitEvent(moe_, copied_[l & 1], 0);
+            const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, Fe);
+            if (w.gu_type == kTypeMxfp8) {   // E4M3 activations per 32 values; H rounded to fp16 between the products
+                const int64_t Fk = (Fe + 127) / 128 * 128;   // the down rows' padded width: H's columns past Fe stay zero
+                mx8::plan_blocks(bounds_, NE, mx_blk_, moe_);
+                mx8::quantize_tokens(xn_, rows, E, E, mxx_, moe_);
+                mx8::Product gu;
+                gu.blobs = blobs, gu.w_off = 0, gu.w_rows = 2 * Fe, gu.w_cols = E, gu.n = NE;
+                gu.act = mxx_, gu.act_rows = rows, gu.bounds = bounds_, gu.blk_off = mx_blk_, gu.blocks = mx8::max_blocks(P, NE);
+                gu.ids = tok_, gu.dst_f16 = h16_, gu.ld_dst = Fk, gu.swiglu = true, gu.gelu = true;
+                mx8::run(gu, moe_);
+                mx8::quantize_f16(h16_, P, Fk, Fk, mxh_, moe_);
+                mx8::Product dn = gu;
+                dn.swiglu = false, dn.gelu = false, dn.ids = nullptr, dn.w_off = L.down_off, dn.w_rows = E, dn.w_cols = Fk;
+                dn.act = mxh_, dn.act_rows = P, dn.dst_f16 = nullptr, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
+                mx8::run(dn, moe_);
+            } else {   // NVFP4
+                fp4::plan_blocks(bounds_, NE, tile_off_, blk_off_, moe_);
+                fp4::quantize_tokens(xn_, rows, E, E, a4x_, gsx_, moe_, true);
+                fp4::Product up;
+                up.blobs = blobs, up.blk_off = blk_off_, up.blocks = fp4::max_blocks(P, NE), up.n = NE;
+                up.w_rows = 2 * Fe, up.w_cols = E, up.a4 = a4x_, up.gs = gsx_, up.bounds = bounds_, up.ids = tok_, up.tokens = rows;
+                up.swiglu = true, up.gelu = true, up.tail_off = L.bytes - 16, up.dst = h_, up.ld_dst = Fe, up.two = true;
+                fp4::run(up, moe_);
+                fp4::quantize(h_, nullptr, bounds_, tile_off_, NE, a4h_, gsh_, Fe, Fe, P, moe_, true);
+                fp4::Product dn = up;
+                dn.swiglu = false, dn.gelu = false, dn.ids = nullptr, dn.w_off = L.down_off, dn.w_rows = E, dn.w_cols = Fe;
+                dn.a4 = a4h_, dn.gs = gsh_, dn.tile_off = tile_off_, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
+                fp4::run(dn, moe_);
+            }
+            if (staging_) {   // the buffer is free for the layer after the next
+                cudaEventRecord(done_[l & 1], moe_);
+                if (l + 2 < g.n_layers) issue(l + 2);
+            }
+            cudaEventRecord(join_ev_, moe_);
+            fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
+        }
+        // the dense MLP runs concurrently on st while routed MoE executes on moe_
         if (m.mlp_nvfp4()) {
             fp4d::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, a4m_, gsm_, nullptr, st);
             fp4d::product(w.gate.w, w.gate.scale, F, E, a4m_, gsm_, rows, g_, F, false, st);
             fp4d::product(w.up.w, w.up.scale, F, E, a4m_, gsm_, rows, u_, F, false, st);
-            gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
-            fp4d::quantize(g_, rows, F, F, a4m_, gsm_, st);
+            if (gelu_quantize_fits(F, true)) {   // both products have read a4m_ and gsm_
+                gelu_quantize(g_, u_, rows, g.n_ff, F, a4m_, gsm_, st);
+            } else {
+                gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
+                fp4d::quantize(g_, rows, F, F, a4m_, gsm_, st);
+            }
             fp4d::product(w.down.w, w.down.scale, E, F, a4m_, gsm_, rows, mlp_, E, false, st);
         } else {
             fp8::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, act_, nullptr, st);
             const fp8::Segment gu[2] = {{w.gate.w, w.gate.rows, w.gate.scale, g_, F}, {w.up.w, w.up.rows, w.up.scale, u_, F}};
             fp8::gemm_segmented(gu, 2, E, act_, rows, fp8::Epilogue::Store, st);
-            gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
-            fp8::quantize(g_, rows, F, F, act_, st);
+            if (gelu_quantize_fits(F, false)) {   // the product has read act_
+                gelu_quantize(g_, u_, rows, g.n_ff, F, act_, nullptr, st);
+            } else {
+                gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
+                fp8::quantize(g_, rows, F, F, act_, st);
+            }
             fp8::gemm(w.down.w, E, F, w.down.scale, act_, rows, mlp_, E, fp8::Epilogue::Store, st);
         }
-        FfnEnd fe;
-        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = eps;
-        if (g.moe()) {   // the router reads the residual unweighted-normed, the experts its pre_ffw2 norm
-            const int NE = g.n_expert, k = g.n_used, Fe = g.n_ff_exp, P = rows * k;
-            bk::rms_norm_rows(x_, m.ones(), rows, E, eps, xn_, st);
-            bk::f32_rows_dot(xn_, w.router, rlog_, rows, NE, E, st);
-            bk::RouterArgs ra;
-            ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
-            bk::router_select(rlog_, nullptr, rows, ra, ids_, rw_, st);
-            bk::rms_norm_rows(x_, w.pre_ffw2, rows, E, eps, xn_, st);
-            bk::moe_sort(ids_, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
-            const unsigned long long* blobs = tabs_ + (size_t) l * NE;
-            if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-            const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, Fe);
-            if (w.gu_type == kTypeMxfp8) {   // E4M3 activations per 32 values; H rounded to fp16 between the products
-                const int64_t Fk = (Fe + 127) / 128 * 128;   // the down rows' padded width: H's columns past Fe stay zero
-                mx8::plan_blocks(bounds_, NE, mx_blk_, st);
-                mx8::quantize_tokens(xn_, rows, E, E, mxx_, st);
-                mx8::Product gu;
-                gu.blobs = blobs, gu.w_off = 0, gu.w_rows = 2 * Fe, gu.w_cols = E, gu.n = NE;
-                gu.act = mxx_, gu.act_rows = rows, gu.bounds = bounds_, gu.blk_off = mx_blk_, gu.blocks = mx8::max_blocks(P, NE);
-                gu.ids = tok_, gu.dst_f16 = h16_, gu.ld_dst = Fk, gu.swiglu = true, gu.gelu = true;
-                mx8::run(gu, st);
-                mx8::quantize_f16(h16_, P, Fk, Fk, mxh_, st);
-                mx8::Product dn = gu;
-                dn.swiglu = false, dn.gelu = false, dn.ids = nullptr, dn.w_off = L.down_off, dn.w_rows = E, dn.w_cols = Fk;
-                dn.act = mxh_, dn.act_rows = P, dn.dst_f16 = nullptr, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
-                mx8::run(dn, st);
-            } else {   // NVFP4
-                fp4::plan_blocks(bounds_, NE, tile_off_, blk_off_, st);
-                fp4::quantize_tokens(xn_, rows, E, E, a4x_, gsx_, st, true);
-                fp4::Product up;
-                up.blobs = blobs, up.blk_off = blk_off_, up.blocks = fp4::max_blocks(P, NE), up.n = NE;
-                up.w_rows = 2 * Fe, up.w_cols = E, up.a4 = a4x_, up.gs = gsx_, up.bounds = bounds_, up.ids = tok_, up.tokens = rows;
-                up.swiglu = true, up.gelu = true, up.tail_off = L.bytes - 16, up.dst = h_, up.ld_dst = Fe, up.two = true;
-                fp4::run(up, st);
-                fp4::quantize(h_, nullptr, bounds_, tile_off_, NE, a4h_, gsh_, Fe, Fe, P, st, true);
-                fp4::Product dn = up;
-                dn.swiglu = false, dn.gelu = false, dn.ids = nullptr, dn.w_off = L.down_off, dn.w_rows = E, dn.w_cols = Fe;
-                dn.a4 = a4h_, dn.gs = gsh_, dn.tile_off = tile_off_, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
-                fp4::run(dn, st);
-            }
-            if (staging_) {   // the buffer is free for the layer after the next
-                cudaEventRecord(done_[l & 1], st);
-                if (l + 2 < g.n_layers) issue(l + 2);
-            }
-            fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
-        }
+        if (g.moe()) cudaStreamWaitEvent(st, join_ev_, 0);
         ffn_end(fe, rows, E, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == g.n_layers)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }

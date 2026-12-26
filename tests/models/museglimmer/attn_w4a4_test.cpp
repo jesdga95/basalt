@@ -160,6 +160,10 @@ int main(int argc, char** argv) {
     }
     const auto& m = dynamic_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
     const auto& g = m.geo();
+    if (m.pack().mx8) {
+        std::printf("skip: an 8-bit pack (these products are an NVFP4 pack's)\n");
+        return 77;
+    }
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, T = 300;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd;

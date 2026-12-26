@@ -18,6 +18,8 @@ namespace basalt::kernels {
 inline constexpr int kHcFp8StreamColumns = 2;
 /// The E4M3 copy of the BF16 matrix `w` (codes [rows][cols], BF16 row scales [rows]), on the current device.
 void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales);
+/// The device memory a card's first registered copy allocates for the reads' scratch.
+std::uint64_t hc_fp8_mix_scratch_bytes();
 /// Whether `w` has a registered copy.
 bool hc_fp8_mix_has(const void* w);
 /// Enqueue the read (a.T up to 512, a.n_embd 2048) on `stream`; false when w_down or w_up has no copy.

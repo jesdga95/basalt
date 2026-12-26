@@ -19,6 +19,11 @@
 //   void kv(int l, const void* act, float* k, float* v, int rows)            the context's keys and values
 //   LayerVecs layer(int l)                                                  layer l's fp32 vectors
 //   int ff()                                                                the MLP's width
+// and, for an fp32 residual, optionally both of (`FusedGlue`: the glue between the products in fewer kernels, the same
+// bits; the post-convolutions then add into the residual in one kernel each, dyn_conv2_add):
+//   void* attn_act()                                    the bf16 rows the attention writes for the O product
+//   const void* conv_act(Kind k, int l, const float* xn, const float* dyn, const float* base, int rows, const WindowSegs* s)
+//                                                       the pre-convolution of xn straight into the products of k's rows
 // The kernels between the products are the shared ones (kernels/dense_ops.hpp, kernels/gqa_attn.hpp), so a model gets
 // the same launches as any other for the same products.
 #pragma once
@@ -31,7 +36,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <concepts>
 #include <cstdint>
+#include <type_traits>
 
 namespace basalt::spec::dflash2 {
 
@@ -68,6 +75,8 @@ struct LayerVecs {
 /// once: X = uint16_t; the block's input embeddings on entry), xn
 /// the normed rows, dyn [R][ld_dyn], bh [R][H] the convolutions' output, bq/bqo [R][n_head hd], bk/bv [R][n_kv hd],
 /// battn the attention's scratch, bao [R][n_head hd] its output, tmp [R][H], h [R][ff]; bpos [R][3] each row's position.
+/// With FusedGlue the convolutions and attention write the product inputs directly, so bh and bao can stay null.
+/// The same holds for h when swiglu writes the down projection's input and act(Down) returns it.
 template <class X>
 struct Scratch {
     X* x = nullptr;
@@ -89,6 +98,13 @@ struct Seg {
     const int32_t* pos_dev = nullptr;   ///< a captured pass's position on the device (pos at capture), else null
 };
 
+/// Whether `Ops` runs the glue fused (see the top) for a residual of X.
+template <class Ops, class X>
+concept FusedGlue = std::is_same_v<X, float> && requires(Ops& o, int l, const float* p, const kernels::WindowSegs* s) {
+    { o.attn_act() } -> std::convertible_to<void*>;
+    { o.conv_act(Kind::Q, l, p, p, p, l, s) } -> std::convertible_to<const void*>;
+};
+
 /// The drafter's layers over a pass of S blocks (`segs`, rows r0[k] .. r0[k + 1] - 1 of block k, R rows in all) in
 /// b.x, the input embeddings on entry, the last layer's residual on return. `cells`: the attention scratch's cells.
 template <class Ops, class X>
@@ -96,6 +112,7 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
                   int64_t cells, cudaStream_t s) {
     const int H = sh.H, AQ = sh.n_head * sh.head_dim;
     const bool has_conv = sh.conv_group > 0;
+    constexpr bool fused = FusedGlue<Ops, X>;
     const int groups = sh.groups();
     // the dynamic convolution runs along each block's own rows into b.bh
     kernels::WindowSegs wsegs;
@@ -104,13 +121,26 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
     const auto conv = [&](const float* x, const float* dyn, const float* base) {
         kernels::dyn_conv2(x, dyn, sh.ld_dyn, base, b.bh, R, H, sh.conv_group, s, &wsegs);
     };
+    // a sublayer's output (b.tmp) through the post-convolution into the residual
+    const auto post_conv = [&](const float* dyn, const float* base) {
+        if constexpr (fused) {
+            kernels::dyn_conv2_add(b.tmp, dyn, sh.ld_dyn, base, b.x, R, H, sh.conv_group, s, &wsegs);
+        } else {
+            conv(b.tmp, dyn, base);
+            kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+        }
+    };
     for (int l = 0; l < n_layers; ++l) {
         const LayerVecs D = ops.layer(l);
         // attention, optionally through the dynamic convolution (DFlash 2)
         if (has_conv) {
             ops.prod(Kind::ConvA, l, ops.norm(Kind::ConvA, l, b.x, D.attn_norm, R), b.dyn, R);
-            conv(b.xn, b.dyn, D.base_a);
-            ops.qkv(l, b.bh, ops.act(Kind::Q, l, b.bh, H, R), b.bq, b.bk, b.bv, R);
+            if constexpr (fused) {
+                ops.qkv(l, nullptr, ops.conv_act(Kind::Q, l, b.xn, b.dyn, D.base_a, R, &wsegs), b.bq, b.bk, b.bv, R);
+            } else {
+                conv(b.xn, b.dyn, D.base_a);
+                ops.qkv(l, b.bh, ops.act(Kind::Q, l, b.bh, H, R), b.bq, b.bk, b.bv, R);
+            }
         } else {
             const void* aq = ops.norm(Kind::Q, l, b.x, D.attn_norm, R);
             ops.qkv(l, b.xn, aq, b.bq, b.bk, b.bv, R);
@@ -133,27 +163,32 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
             gs[k].pos_dev = g.pos_dev;
         }
         // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
-        kernels::gqa_window_attn_segs(b.bqo, sh.n_head, sh.n_kv, sh.head_dim, gs, S, b.battn, cells, b.bao, s, true);
-        ops.prod(Kind::O, l, ops.act(Kind::O, l, b.bao, AQ, R), b.tmp, R);
-        if (has_conv) {
-            conv(b.tmp, b.dyn + 2 * groups, D.base_a + 2 * H);
-            kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+        if constexpr (fused) {
+            kernels::gqa_window_attn_segs(b.bqo, sh.n_head, sh.n_kv, sh.head_dim, gs, S, b.battn, cells, nullptr, s, true,
+                                          static_cast<uint16_t*>(ops.attn_act()));
+            ops.prod(Kind::O, l, ops.attn_act(), b.tmp, R);
         } else {
-            kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
+            kernels::gqa_window_attn_segs(b.bqo, sh.n_head, sh.n_kv, sh.head_dim, gs, S, b.battn, cells, b.bao, s, true);
+            ops.prod(Kind::O, l, ops.act(Kind::O, l, b.bao, AQ, R), b.tmp, R);
         }
         // the FFN, likewise
         if (has_conv) {
+            post_conv(b.dyn + 2 * groups, D.base_a + 2 * H);
             ops.prod(Kind::ConvF, l, ops.norm(Kind::ConvF, l, b.x, D.ffn_norm, R), b.dyn, R);
-            conv(b.xn, b.dyn, D.base_f);
-            ops.swiglu(l, b.bh, ops.act(Kind::Gate, l, b.bh, H, R), b.h, R);
+            if constexpr (fused) {
+                ops.swiglu(l, nullptr, ops.conv_act(Kind::Gate, l, b.xn, b.dyn, D.base_f, R, &wsegs), b.h, R);
+            } else {
+                conv(b.xn, b.dyn, D.base_f);
+                ops.swiglu(l, b.bh, ops.act(Kind::Gate, l, b.bh, H, R), b.h, R);
+            }
         } else {
+            kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
             const void* fq = ops.norm(Kind::Gate, l, b.x, D.ffn_norm, R);
             ops.swiglu(l, b.xn, fq, b.h, R);
         }
         ops.prod(Kind::Down, l, ops.act(Kind::Down, l, b.h, ops.ff(), R), b.tmp, R);
         if (has_conv) {
-            conv(b.tmp, b.dyn + 2 * groups, D.base_f + 2 * H);
-            kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+            post_conv(b.dyn + 2 * groups, D.base_f + 2 * H);
         } else {
             kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
         }

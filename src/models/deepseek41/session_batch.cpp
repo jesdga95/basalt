@@ -63,6 +63,9 @@ bool Session::batch_reserve_stage1(const model::DecodeRequest& r, std::string& e
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key&, std::string& err) {
+    batch_cells_.clear();
+    for (int i = 0; i < v.n; ++i)
+        batch_cells_.emplace_back(static_cast<Session*>(v.ss[i]), v.reqs[i].pos + v.reqs[i].n_tokens);
     const size_t n = (size_t) g_.n_embd;
     ToCard c0(*this, 0);   // the rows feed layer 0, which the first card runs: with a split they ride its stream
     const cudaStream_t st = split_ ? stream_ : (cudaStream_t) v.stream;
@@ -168,6 +171,9 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 // where the engine is served.
 bool Session::batch_end(std::optional<cudaError_t> synced) {
     const bool ok = synced == cudaSuccess;
+    if (ok)
+        for (const auto& [session, end] : batch_cells_) session->kv_valid_ = end;
+    batch_cells_.clear();
     set_card(0);
     return ok;
 }
@@ -204,7 +210,7 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
     }
     hist_.resize((size_t) pos);
     hist_.insert(hist_.end(), tokens, tokens + T);
-    kv_valid_ = (int64_t) hist_.size();
+    kv_valid_ = std::min(kv_valid_, pos);
     if (!m_.pack().engram.layers.empty() && from < T) {
         engram_issue(tokens + from, T - from, pos + from, from, 1, true);
         engram_issue(tokens + from, T - from, pos + from, from, 1, false);
@@ -240,6 +246,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
         if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
             hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
+            ops_->adapt_window(xcut_ - 1, At::Stream, x_, x_, R, st);
             if (!hand_off_rows(R)) return false;
             if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
             set_card(head_);
@@ -250,7 +257,10 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                     if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
         }
         const size_t card = m_.card_of(il);   // the follower sessions' rows on the card that runs this layer
-        if (expand) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        if (expand) {
+            hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+            ops_->adapt_window(il - 1, At::Stream, x_, x_, R, st);
+        }
         for (size_t k = 0; k < en.layers.size(); ++k) {
             if (en.layers[k] != il) continue;
             const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
@@ -281,7 +291,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         float* coef_f = coef_f_[il & 1];
         DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
         if (pre_prev) {
-            hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
+            hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps,
+                            nullptr, normed_, st);
         } else {
             if (engram_at(0))
                 for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
@@ -293,10 +304,11 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                  coef_a_, mix_st_);
         DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
         if (!wpos[card]) {   // the rows' positions on this card, once a window
-            int32_t p[kMaxRows];
+            int32_t p[kMaxRows], ad[kMaxRows];
             for (int i = 0; i < v.n; ++i)
-                for (int t = 0; t < rows(i); ++t) p[row0(i) + (size_t) t] = (int32_t) (v.reqs[i].pos + t);
+                for (int t = 0; t < rows(i); ++t) p[row0(i) + (size_t) t] = (int32_t) (v.reqs[i].pos + t), ad[row0(i) + (size_t) t] = seg(i)->adapter_;
             wpos[card] = op_[card]->window_positions(p, R, st);
+            op_[card]->stage_adapters({ad, (size_t) R}, st);
         }
         {
             LayerOps* segs[kMaxRows];
@@ -315,13 +327,14 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), R, hca, hc_ws_, coef_f,
                  mix_st_);
         DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
-        hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
+        hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps,
+                            nullptr, normed_, st);
         DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
         ops_->stage_rows(R, normed_, row_st_);
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
         if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
-            ra.held = lossy_->held_tabs(il);
+            ra.held = lossy_->held_tabs(il - m_.tier_lo(card_));   // its tier knows its layers from 0
             ra.prior = lossy_->route_prior();
         }
         router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
@@ -393,6 +406,7 @@ bool Session::batch_layers(const model::BatchView& v) {
     if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
     void* st = stream_;
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+    ops_->adapt_window(g_.n_layers - 1, At::Stream, x_, x_, R, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
     if (!run_batch_head(v, R, st)) return false;
@@ -407,6 +421,7 @@ bool Session::batch_layers_stage0(const model::BatchView& v) {
     set_card(0);
     if (!batch_layers_range(v, 0, xcut_, /*allow_cross_stage=*/false)) return false;
     hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
+    ops_->adapt_window(xcut_ - 1, At::Stream, x_, x_, R, stream_);
     if (!hand_off_out(R)) return false;
     op_[0]->end_window();
     return true;
@@ -421,6 +436,7 @@ bool Session::batch_layers_stage1(const model::BatchView& v) {
     if (!batch_layers_range(v, xcut_, g_.n_layers, /*allow_cross_stage=*/false)) return false;
     void* st = stream_;
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+    ops_->adapt_window(g_.n_layers - 1, At::Stream, x_, x_, R, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
     if (!run_batch_head(v, R, st)) return false;

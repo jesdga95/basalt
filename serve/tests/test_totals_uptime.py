@@ -54,6 +54,28 @@ class TotalsUptime(unittest.TestCase):
         with urlopen(req, timeout=5) as response:
             return json.load(response)
 
+    def test_totals_recover_after_access_denied(self):
+        service = self.service
+        with service.status_lock:
+            with patch("serve.totals.os.replace", side_effect=PermissionError("file in use")) as replace, \
+                    patch("serve.service_core.print") as warning:
+                for count in (13, 14):
+                    service.requests_done = count
+                    service._save_totals()
+                self.assertEqual(replace.call_count, 2)
+                warning.assert_called_once()
+            self.assertEqual(json.loads(self.saved_path.read_text())["requests"], 12)
+            self.assertEqual(list(self.saved_path.parent.glob("*.tmp")), [])
+            service.requests_done = 15
+            service._save_totals()
+            self.assertEqual(json.loads(self.saved_path.read_text())["requests"], 15)
+
+    def test_totals_still_stop_on_disk_error(self):
+        with self.service.status_lock, patch("serve.totals.os.replace", side_effect=OSError("disk full")) as replace:
+            self.service._save_totals()
+            self.service._save_totals()
+            replace.assert_called_once()
+
     def test_loaded_totals_keep_the_counts_and_their_earlier_date(self):
         status = self.request("/v1/status")
         self.assertEqual(status["started"], self.started)

@@ -1,0 +1,39 @@
+{
+  "submitter": "Samma79",
+  "date": "2026-12-23",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5090 Laptop GPU",
+      "vram_gib": 24,
+      "power_w": 175,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 27.1,
+      "sm_mhz": 2220,
+      "mem_mhz": 14001
+    }
+  ],
+  "ram_gib": 91,
+  "cpu": "Intel Core Ultra 9 275HX, 24 cores",
+  "ram_gbps": 74.7,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5541.2,
+  "prefill_64k_tps": 4219.3,
+  "decode_tps": 422.5,
+  "decode_conv_tps": 161.0,
+  "decode_struct_tps": 884.6,
+  "decode_prose_tps": 115.2,
+  "accept_conv_pct": 22.7,
+  "accept_struct_pct": 96.3,
+  "accept_prose_pct": 14.3,
+  "draft_len_conv": 14.9,
+  "draft_len_struct": 34.7,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "Muse Glimmer 1.5 30B NVFP4 official pack, RTX 5090 Laptop 24 GB, Linux, one card, engine 0.11.0. First run of this model on a 24 GB laptop card."
+}
