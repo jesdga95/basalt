@@ -221,7 +221,12 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const std::vector<int>
             map_pin_[pairs_[(size_t) i]] = (int32_t) at++;
         }
         prefill::PeerShare::Expert x1;
-        x1.blob = src.peer ? src.peer : src.pinned ? src.pinned : tier->host_blob(il, e);
+        x1.blob = src.peer ? src.peer : src.pinned;
+        if (!x1.blob) x1.blob = tier->host_blob(il, e);
+        if (!x1.blob) {
+            err = "glm5next prompt: expert " + std::to_string(e) + " of layer " + std::to_string(il) + " has no peer or host copy";
+            return false;
+        }
         x1.on_peer = src.peer != nullptr;
         x1.tok = tk.data();
         x1.n = (int) tk.size();
