@@ -21,6 +21,7 @@
 #include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/places.hpp"
+#include "models/mistral5/prompt_mark.hpp"
 
 #include <cuda_runtime.h>
 
@@ -359,8 +360,9 @@ private:
               int64_t prompt_end = 0, const std::function<void(size_t)>& progress = {});
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
+    void keep_marked(float* to, const float* from, size_t bytes);
     // The running state's regions. On one card a prompt pass leaves the buffers of a window's rows alone, so the state at
-    // mark_ is kept there: `marked` names those.
+    // the mark is kept there: `marked` names those.
     void running_view(core::RunningState& st, bool marked) const;
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out, bool xq = false, int state = -1, int64_t prompt_end = 0);
@@ -526,10 +528,8 @@ private:
     std::vector<int32_t> hist_;
     bool stale_ = false;
     const std::function<bool()>* stop_ = nullptr;   // the read in hand's stop test (prefill_chunk only)
-    // the position inside the read in hand whose state is copied on the way (prefill_chunk only; -1: none, or it is taken),
-    // and in a prompt pass the rows of the chunk in hand up to it (0: it lies in another chunk)
-    int64_t mark_ = -1;
-    int mark_rows_ = 0;
+    // the position inside the read in hand whose state is copied on the way (prefill_chunk only)
+    PromptMark mark_;
     core::HeadDraws draws_;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

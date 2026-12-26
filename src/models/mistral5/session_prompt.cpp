@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
-#include <utility>
 
 namespace basalt::models::mistral5 {
 
@@ -42,7 +41,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     if (windows || tail) {
         prompt_->windows_ran();
         rows = std::min(kRows, rows);
-        if (mark_ > pos0) rows = (int) std::min<int64_t>(rows, mark_ - pos0);   // windows stop at the mark
+        rows = mark_.window(pos0, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
             return false;
@@ -59,12 +58,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
-    // a chunk's rows up to the mark, where it lies in the chunk or at its end
-    const auto marked = [&](int s) { return mark_ > at(s) && mark_ <= at(s) + n_of(s) ? (int) (mark_ - at(s)) : 0; };
     struct MarkScope {
         int& rows;
         ~MarkScope() { rows = 0; }
-    } mark_scope{mark_rows_};
+    } mark_scope{mark_.rows};
     try {
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
@@ -93,7 +90,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 throw std::runtime_error("cannot enqueue prompt progress");
             drain.queued = true;
         };
-        mark_rows_ = marked(0);
+        mark_.chunk(at(0), n_of(0));
         prompt_->set_kv_pass(pos0 + rows);
         if (S == 1) {
             prompt_->set_kv_chunk(pos0 + rows);
@@ -115,7 +112,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
-                mark_rows_ = marked(s);
+                mark_.chunk(at(s), n_of(s));
                 prompt_->set_kv_chunk(at(s) + n_of(s));
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s));
             }
@@ -137,8 +134,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
             }
             if (!m_.mtp()) continue;
-            if (const int cut = marked(s))
-                cudaMemcpyAsync(tap_, w.hn + (size_t) (cut - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+            mark_.chunk(p0, n);
+            if (mark_.rows > 0)
+                keep_marked(tap_, w.hn + (size_t) (mark_.rows - 1) * E, (size_t) E * 4);
             std::vector<int32_t> next((size_t) n);
             for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
             if (p0 > 0 && mtp_next_ == p0 - 1) {   // the row before: its state is h_last_
@@ -205,14 +203,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     } stop_scope{stop_};
     stop_ = r.stop ? &r.stop : nullptr;
     struct MarkScope {
-        int64_t& at;
-        ~MarkScope() { at = -1; }
+        PromptMark& mark;
+        ~MarkScope() { mark.close(); }
     } mark_scope{mark_};
-    mark_ = r.checkpoint && r.checkpoint_at > r.pos && r.checkpoint_at < r.pos + r.n_tokens ? r.checkpoint_at : -1;
+    mark_.open(r.pos, r.n_tokens, r.checkpoint ? r.checkpoint_at : -1);
     const auto take = [&](bool marked) {   // the state at the mark: kept by the pass that ran over it, or the state now
         core::RunningState st;
         running_view(st, marked);
-        return r.checkpoint(std::exchange(mark_, -1), st, err);
+        return r.checkpoint(mark_.take(), st, err);
     };
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -249,10 +247,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (at == mark_ && !take(false)) return {model::Status::Error, "mistral5: " + err};
+        if (mark_.here(at) && !take(false)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
-        if (mark_ > at && mark_ < at + n && !take(true)) return {model::Status::Error, "mistral5: " + err};
+        if (mark_.passed(at, n) && !take(true)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
         done = t0;
