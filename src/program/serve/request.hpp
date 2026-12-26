@@ -1,6 +1,7 @@
 // src/program/serve/request_base.hpp - one request's state and the phases every model shares.
 #pragma once
 
+#include "prefix_anchor.hpp"
 #include "state.hpp"
 
 namespace basalt::program::serve {
@@ -192,10 +193,12 @@ protected:
     /// The net prompt read: from that RESUME to the read's end, without the restore's time.
     double read_ms{};
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
+    /// How a held conversation and its pictures meet this prompt; `shared`: the ids the two share from the start.
+    HeldMeet meets(const std::vector<int32_t>& held, const std::vector<ImgKey>& held_imgs, int64_t& shared) const;
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
-    /// Shifts model-specific media placement entries after respell_prompt() resizes the text before the first image.
-    virtual void shift_media(int64_t) {}
+    /// respell_prompt() has moved the pictures (`req_imgs`): a request's own list of them follows.
+    virtual void place_media() {}
     Flow restore();
     Flow parse();
     Flow prepare_prompt();

@@ -39,6 +39,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterator
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CHANGELOG = ROOT / "docs" / "changelog"
@@ -84,14 +85,28 @@ def summary_of(version: str, entry: str) -> str:
     return text
 
 
+def fenced_lines(lines: list[str]) -> Iterator[tuple[str, bool]]:
+    """Yield each line and whether it belongs to a code block, including the fence lines."""
+    fence = None
+    for line in lines:
+        in_code = fence is not None
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if marker:
+            run, rest = marker.groups()
+            if fence is None:
+                if run[0] == "~" or "`" not in rest:
+                    fence = run
+            elif run.startswith(fence) and not rest.strip(" \t"):
+                fence = None
+        yield line, in_code or fence is not None
+
+
 def sections(entry: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
     """The lines between the Summary line and the first `## ` heading, and each `## ` section as (name, lines).
     Lines inside a fenced code block are never headings."""
-    intro, out, fenced = [], [], False
-    for line in entry.split("\n")[3:]:
-        if line.startswith("```"):
-            fenced = not fenced
-        if not fenced and line.startswith("## "):
+    intro, out = [], []
+    for line, in_code in fenced_lines(entry.split("\n")[3:]):
+        if not in_code and line.startswith("## "):
             out.append((line[3:].strip(), []))
         else:
             (out[-1][1] if out else intro).append(line)
@@ -117,7 +132,7 @@ def structure_problems(version: str, entry: str) -> list[str]:
     if names[-2:] != ["Upgrading", "Contributors"]:
         out.append(f"{where}: `## Upgrading` and then `## Contributors` must be the last two sections")
     body = dict(found)
-    bullets = sum(1 for line in body["Highlights"] if line.startswith("- "))
+    bullets = sum(1 for line, in_code in fenced_lines(body["Highlights"]) if not in_code and line.startswith("- "))
     if not HIGHLIGHTS[0] <= bullets <= HIGHLIGHTS[1]:
         out.append(f"{where}: `## Highlights` has {bullets} bullets (it takes {HIGHLIGHTS[0]} to {HIGHLIGHTS[1]})")
     for name in ("Upgrading", "Contributors"):
@@ -207,7 +222,7 @@ def body(folder: pathlib.Path, tag: str, repo: str) -> str:
     """The GitHub Release body: the entry without its title, the summary as the opening line without its label,
     and relative links pointing at the files at the tag."""
     lines = [summary(folder, tag)] + (folder / f"{release_version(tag)}.md").read_text(encoding="utf-8").split("\n")[3:]
-    return "\n".join(absolute_links(line, tag, repo) for line in lines)
+    return "\n".join(line if in_code else absolute_links(line, tag, repo) for line, in_code in fenced_lines(lines))
 
 
 # --- history checks (release.yml only: they need the tags, the commits between them and GitHub's pull requests) ---

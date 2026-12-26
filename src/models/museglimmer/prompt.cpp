@@ -161,7 +161,7 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     }
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, hi) != cudaSuccess) {
+    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, lo) != cudaSuccess) {
         cudaGetLastError();
         err = "cannot create the prompt path's stream";
         return false;
@@ -402,7 +402,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             need_bytes * 2 > free_b - kv_keep)
             return false;
         if (!kv_copy_) {
-            if (cudaStreamCreateWithFlags(&kv_copy_, cudaStreamNonBlocking) != cudaSuccess ||
+            int lo = 0, hi = 0;
+            cudaDeviceGetStreamPriorityRange(&lo, &hi);
+            if (cudaStreamCreateWithPriority(&kv_copy_, cudaStreamNonBlocking, lo) != cudaSuccess ||
                 cudaEventCreateWithFlags(&kv_ready_, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&kv_done_, cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError();
@@ -444,12 +446,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
     };
     if (use_kv_prefetch) start_prefetch(next_global(l0));
-    constexpr int kSlice = 4;
+    constexpr int kSlice = 2;
     for (int l = l0; l < l1; ++l) {
         if (paced && l % kSlice == 0) {
             const int i = l / kSlice;
             if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
-            model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
+            model::beside_take(model::beside_slice_cost(rows, std::min(kSlice, l1 - l), g.n_layers, pos0));
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;

@@ -9,6 +9,20 @@ const shortGpu = s => String(s || "").replace(/^NVIDIA\s+/i, "").replace(/^GeFor
 const shortCpu = s => String(s || "").replace(/\((R|TM)\)/gi, "").replace(/\s+\d+-Core Processor$/i, "")
   .replace(/\s+CPU\s+@.*$/i, "").replace(/\s+Processor$/i, "").replace(/\s+/g, " ").trim();
 
+/* ---- the GPUs a model runs on, as rows of the hardware list; the whole list when the state does not say which. The engine names its
+   own by PCI address, a pool has one GPU for each replica, and a model's gpu_ids are nvidia-smi's numbers, as the list's are ---- */
+const busKey = bus => String(bus || "").split(/[:.]/).map(x => parseInt(x, 16)).join(":");
+function modelGpus(state, id) {
+  const S = state || {}, all = (S.hardware_static || {}).gpus || [], eng = S.engine || {}, shown = eng.model === id;
+  const pool = shown && S.replicas && S.replicas.length ? S.replicas : null;
+  const byBus = shown && !pool && !!eng.gpus && all.every(g => g.bus), key = g => byBus ? busKey(g.bus) : g.index;
+  const row = (S.models || []).find(m => m.id === id) || {};
+  const want = new Set(byBus ? String(eng.gpus).split(",").map(busKey) : pool ? pool.map(r => r.gpu) : (row.basalt || {}).gpu_ids || []);
+  const used = all.filter(g => want.has(key(g)));
+  return want.size && used.length === want.size ? used : all;
+}
+const gpuNames = (state, id) => modelGpus(state, id).map(g => shortGpu(g.name)).filter(Boolean).join(" + ");
+
 /* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best and
    its fallback all use that rule ---- */
 const MIN_READ = 512;
@@ -190,7 +204,7 @@ const BTBar = (function () {
              count: ((live.slots || {}).active) || 0 };
   }
 
-  /* what the Bench panel and card show: the loaded model, the cards, the host and the engine build */
+  /* what the Bench panel and card show: the loaded model, its GPUs, the host and the engine build */
   // the build, as the tag copies it: v0.10.0 (2b6848c5cb); for the card: v0.10.0 · 2b6848c5cb (the commit when the binary names one)
   const buildText = b => `v${b.version}${b.commit ? ` (${b.commit})` : ""}`;
   const buildOf = b => b && b.version ? [`v${b.version}`, b.commit || ""].filter(Boolean).join(" \u00b7 ") : "";
@@ -199,17 +213,17 @@ const BTBar = (function () {
     if (!M || !M.live) return null;
     const best = M.best || {}, dec = best.decode, pre = bestRead(best, M.requests || []);
     if (!(dec && isNum(dec.tok_s)) && !(pre && isNum(pre.tok_s))) return null;
-    const r = rig();
-    return { model: (M.engine || {}).model || lastName, dec: dec && isNum(dec.tok_s) ? Math.round(dec.tok_s) : null,
-             pre: pre && isNum(pre.tok_s) ? Math.round(pre.tok_s) : null, gpu: r.gpu, cpu: r.cpu, build: r.build };
+    const r = rig(), model = (M.engine || {}).model || lastName;
+    return { model, dec: dec && isNum(dec.tok_s) ? Math.round(dec.tok_s) : null,
+             pre: pre && isNum(pre.tok_s) ? Math.round(pre.tok_s) : null, gpu: gpuNames(M, model), cpu: r.cpu, build: r.build };
   }
   // ready: a model loaded and awake to run against; busy: a request reading, generating or waiting
   function rig() {
     const st = (M && M.hardware_static) || {}, hw = (M && M.hardware) || {}, live = (M && M.live) || {};
-    const gpu = (st.gpus || []).map(g => shortGpu(g.name)).filter(Boolean).join(" + ");
     const ram = isNum(hw.ram_total) && hw.ram_total > 0 ? `${Math.round(hw.ram_total / 1024 ** 3)} GB RAM` : "";
     const cpu = [shortCpu(st.cpu_name), ram].filter(Boolean).join("  /  ");
     const m = M && (M.models || []).find(x => x.status.value === "loaded" && !x.asleep);
+    const gpu = gpuNames(M, m ? m.id : "");
     const busy = live.state === "reading" || live.state === "generating" || live.state === "loading" || live.queued > 0 || (((live.slots || {}).active) || 0) > 0;
     return { model: m ? m.id : "", ready: !!m && live.state !== "asleep", busy, gpu, cpu, build: buildOf(M && M.build) };
   }

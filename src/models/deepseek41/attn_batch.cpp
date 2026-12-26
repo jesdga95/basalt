@@ -67,9 +67,10 @@ constexpr size_t kTokenBytes = 4 * (5 + kTopK + 1 + kMaxCandBlocks + 1);
 
 class Impl final : public AttnBatch {
 public:
-    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos) : m_(m), g_(m.geo()), c_(c), cap_(cap), max_pos_(max_pos) {}
+    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos)
+        : m_(m), g_(m.geo()), c_(c), dev_(m.device()), cap_(cap), max_pos_(max_pos) {}
     ~Impl() override {
-        core::OnDevice g(m_.device());
+        core::OnDevice g(dev_);
         if (pos_copied_) {
             if (pos_live_) cudaEventSynchronize(pos_copied_);
             cudaEventDestroy(pos_copied_);
@@ -81,6 +82,7 @@ public:
     }
 
     bool init(std::string& err) {
+        cudaGetDevice(&dev_);
         namespace mmq = basalt::prefill::mmq;
         // Unlike the norm and compressor tensors, these five projections go
         // straight to MMQ. Check before quantize selects its activation layout.
@@ -157,10 +159,26 @@ public:
 
     float* adapter_scratch() const override { return ad_z_; }
 
+    void rebind(const AttnCaches& caches) override {
+        detach();
+        c_ = caches;
+    }
+
+    void detach() override {
+        core::OnDevice g(dev_);
+        if (pos_live_) {
+            cudaEventSynchronize(pos_copied_);
+            pos_live_ = false;
+        }
+        c_ = {};
+        chunk_pos0_ = -1;
+        chunk_n_ = 0;
+    }
+
 private:
     // the steps of the conversation's adapter, behind the products that read x
     void adapt(int il, std::initializer_list<std::pair<At, float*>> to, const float* x, int S, void* stream) {
-        if (*c_.adapter < 0) return;
+        if (!c_.adapter || *c_.adapter < 0) return;
         const adapter::Bank& bank = *m_.adapters();
         std::vector<adapter::Step> steps;
         for (const auto& [at, y] : to) steps.push_back({place_of(il, at), y, bank.places().list[(size_t) place_of(il, at)].out});
@@ -420,6 +438,7 @@ private:
     const DsModel& m_;
     const Geometry& g_;
     AttnCaches c_;
+    int dev_ = 0;
     int cap_, max_pos_;
     int64_t chunk_pos0_ = -1;
     int chunk_n_ = 0;

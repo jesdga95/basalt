@@ -144,10 +144,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. `--kv nvfp4` stores the
   eight sparse attention layers as FWHT-256 rotated E2M1 codes with an E4M3 scale per 16 values (288 bytes per position
   and layer; the MTP block stays BF16), cutting pool cells from 6,544 to 4,624 bytes per position (4.5 GiB at 1,048,576
-  positions, freeing 1.88 GiB for expert slots). With one slot on one card
-  or in tensor mode, automatic expert copies can use the space for cells beyond the default context until the conversation
-  needs it. The engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the
-  full amount.
+  positions, freeing 1.88 GiB for expert slots). With one slot on one card,
+  beside a peer, or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
+  the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
+  engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
+  Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
 - **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
   RAM mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
   `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
@@ -264,8 +265,9 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
   three identify a unique next numeric token. For a table with several changing fields, three completed
   rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
-  agree with the start of any unfinished row. The model verifies every token and keeps only the matching
-  prefix. Sampling and grammars keep the ordinary window.
+  agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
+  copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
+  grammars keep the ordinary window.
 - `--kv fp8|int8|nvfp4`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
