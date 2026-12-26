@@ -394,7 +394,7 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
         p.lent.compact_sparse();
         const uint64_t need[2] = {tp_ex_homes::LentStore::evict_bytes(ev[0]), tp_ex_homes::LentStore::evict_bytes(ev[1])};
         TpLentRankPlan pl[2];
-        p.lent.plan_pair(need, pl);
+        p.lent.plan_and_prune_pair(need, pl);
         worker.run_pair(
             [&] {
                 const core::OnDevice on(p.dev[0]);
@@ -461,7 +461,7 @@ void TpExpertStore::lend_all(TpWorker& worker) {
         p.lent.compact_sparse();
         const uint64_t need[2] = {tp_ex_homes::LentStore::evict_bytes(ev[0]), tp_ex_homes::LentStore::evict_bytes(ev[1])};
         TpLentRankPlan pl[2];
-        p.lent.plan_pair(need, pl);
+        p.lent.plan_and_prune_pair(need, pl);
         worker.run_pair(
             [&] {
                 const core::OnDevice on(p.dev[0]);

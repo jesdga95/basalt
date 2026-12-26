@@ -387,6 +387,31 @@ public:
         tp_plan_lent_pair(need, rpin, runpin, guard_ok, u_pin, u_pg, out);
     }
 
+    // Plans both ranks and, if non-reusable idle slabs would block allocation, pinning, or slack rounding,
+    // releases those dead slabs across both ranks and re-plans against the freed host RAM.
+    void plan_and_prune_pair(const uint64_t need[2], TpLentRankPlan out[2]) {
+        plan_pair(need, out);
+        bool retry = false;
+        ReuseInfo ri[2];
+        for (int r = 0; r < 2; ++r) {
+            ri[r] = find_reuse(r, need[r]);
+            const bool fresh = ri[r].best_pin == UINT32_MAX && ri[r].best_unpin == UINT32_MAX;
+            if (need[r] > 0 && (!out[r].allow_alloc || !out[r].want_pin || (fresh && !out[r].use_slack))) retry = true;
+        }
+        if (!retry) return;
+        bool pruned = false;
+        for (int r = 0; r < 2; ++r) {
+            for (uint32_t i = 0; i < chunks_[r].size(); ++i) {
+                Chunk& c = chunks_[r][i];
+                if (!c.data.data() || c.live != 0 || c.reserved) continue;
+                if (i == ri[r].best_pin || i == ri[r].best_unpin) continue;
+                c.release();
+                pruned = true;
+            }
+        }
+        if (pruned) plan_pair(need, out);
+    }
+
     // Reuses a fitting idle chunk or allocates a new chunk for rank `r` using the rounded plan from plan_pair().
     // When `allow_cross_rank` is false, mutates only `chunks_[r]` so both ranks can reserve in parallel.
     // Returns nullptr on allocation failure or when `!allow_alloc` without mutating `refs_` or any live/reserved chunk.
