@@ -369,8 +369,10 @@ def _paths() -> dict:
                 "description": "NDJSON: the first line is the request object (SessionRequest); every line after "
                                "is one input chunk, {\"prompt\": text} or {\"prompt_tokens\": [ids]}, optionally "
                                "with \"sampling\" overrides or a \"max_tokens\" cap; each chunk continues the "
-                               "session's context. The body's end ends the session's input. Chunked or by "
-                               "Content-Length."}}},
+                               "session's context. An ids chunk may also carry \"multi_modal_data\": "
+                               "{\"image\": \"data:...\"} - one data-URI image; the caller's ids hold the vision "
+                               "wrapper with one pad, which the session expands to the encoder's token count. "
+                               "The body's end ends the session's input. Chunked or by Content-Length."}}},
             "responses": {"200": {"description": "the session: text/event-stream events (\"chunk\"/\"text\", "
                                                   "\"chunk\"/\"done\", \"done\", keep-alives) by default, or one "
                                                   "JSON object under \"stream\": false",

@@ -19,7 +19,7 @@ from typing import Iterator
 
 from serve.prompt import CTX_SLACK, PromptText
 from serve.protocol import InputStream, StreamingInput, StreamCancelled, StreamTimeout
-from serve.service_core import QUEUE_BEAT_S
+from serve.service_core import QUEUE_BEAT_S, _refuse_images
 from serve.util.text import stop_strings
 
 INPUT_BEAT_S = QUEUE_BEAT_S      # a session waiting for its next input chunk keeps the stream alive this often
@@ -38,7 +38,9 @@ class ServiceStream:
         prompt_tokens, chunks (how many ran), reused. `max_new` caps each chunk unless its sampling
         carries `max_new`; the session's chunks are text or token ids, not both. ValueError when the
         stream carried no chunks or mixed the two. If the producer raises StreamTimeout,
-        propagate it instead of sending keep-alives for a failed input stream."""
+        propagate it instead of sending keep-alives for a failed input stream. A token-id chunk may
+        carry `multi_modal_data` ({"image": "data:..."}): the session encodes the image and expands
+        the caller's one vision pad to the encoder's token count, so prompt_tokens includes the image."""
         mode = None                       # "text" or "ids": the session's chunks are one or the other
         context = ""                      # everything fed so far and everything the model wrote (text mode)
         ids_so_far: list[int] = []        # ... and the session's tokens so far (ids mode)
@@ -63,6 +65,8 @@ class ServiceStream:
                 mode = "ids" if isinstance(prompt, list) else "text"
             elif (mode == "ids") != isinstance(prompt, list):
                 raise ValueError("a streaming session's chunks are text or token ids, not both")
+            if chunk.multi_modal_data is not None and mode != "ids":
+                raise ValueError("an image rides a token-id chunk; a text session takes images on the chat route")
             if mode == "ids":
                 # a string stop cuts the visible text at a character boundary that need not fall on a token
                 # boundary; the ids that continue the session cannot represent that prefix exactly, so an ids
@@ -77,8 +81,14 @@ class ServiceStream:
                     cap = int(own["max_new"])
                     own = {k: v for k, v in own.items() if k != "max_new"}
             if mode == "ids":
-                ids_so_far = list(prompt) if not index else [*ids_so_far, *prompt]
-                prompt_obj, _, cap = self._fit(ids_so_far, {}, cap)
+                try:
+                    if chunk.multi_modal_data is not None:
+                        prompt = self._image_chunk_ids(prompt, chunk.multi_modal_data)
+                    ids_so_far = list(prompt) if not index else [*ids_so_far, *prompt]
+                    prompt_obj, _, cap = self._fit(ids_so_far, {}, cap)
+                except BaseException:
+                    self.drop_embeddings()        # an encoded image whose chunk never ran
+                    raise
             else:
                 context = prompt if not index else context + prompt
                 # Only the engine knows the length of the accumulated text after tokenization.
@@ -104,6 +114,8 @@ class ServiceStream:
                     if rkind == "piece":
                         reply.append(rx)
                     yield rkind, rx
+            self.drop_embeddings()                # run_raw removed the chunk's embeddings file; the next chunk
+                                                  # must not hand the engine a stale path
             if mode == "text":
                 context += "".join(reply)      # the session's context holds what the model wrote, as in
                                                # vLLM's resumable request: the next chunk reads after it
@@ -128,6 +140,21 @@ class ServiceStream:
             finish = "cancel"
         yield "done", {"finish": finish, "completion_tokens": total, "prompt_tokens": prompt_tokens,
                        "chunks": index, "reused": reused}
+
+    def _image_chunk_ids(self, prompt: list[int], mm: dict) -> list[int]:
+        """The chunk's ids with its image's pad expanded to the encoder's token count. The caller places the
+        model's vision wrapper with one pad where the image belongs (vLLM's TokensPrompt: the prompt carries
+        the placeholder, the processor expands it); the image is a data URI, read and encoded through the chat
+        path's machinery - the byte budget, the FIFO, the hash cache - and its embeddings file left in
+        self.embeddings.path for run_raw to hand the engine. A wrapper that does not match the one image is
+        refused, as on the chat path."""
+        source = mm["image"]
+        if not isinstance(source, str) or not source.startswith("data:"):
+            _refuse_images("multi_modal_data: this route reads data: URIs only")
+        if self.vision is None:
+            _refuse_images("this server was started without image input (--vision), so it cannot read images")
+        results, _ = self._encode_media([{"type": "image", "source": source}], [source], [], None)
+        return self._expand_images(list(prompt), list(results))
 
     def _session_chunks(self, stream: InputStream, cancel: threading.Event) -> Iterator[tuple[str, object]]:
         """The session's chunks as ("chunk", StreamingInput), with ("ping", None) keep-alives while the

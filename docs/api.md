@@ -56,6 +56,14 @@ check that both pages still render.
   session (`prompt_tokens`) takes no string `stop`: a stop can cut a token, and the session continues with
   token ids, which cannot represent that prefix exactly - such a request is refused. The model's own end
   tokens still end each chunk, and text sessions take string stops as `/v1/completions` does.
+  A token-id chunk may also carry one image: `"multi_modal_data": {"image": "data:image/webp;base64,..."}`.
+  The caller's ids hold the model's vision wrapper with a single pad where the image belongs
+  (`<|vision_start|>` `<|image_pad|>` `<|vision_end|>` on the Qwen family); the server encodes the image
+  and expands the pad to the encoder's token count, so `prompt_tokens` includes the image and the
+  session's prefix continues exactly. Data URIs only on this route, one image per chunk, `--vision`
+  required; a text chunk with an image, a non-data URI, or a wrapper that does not match the one image
+  is refused as other bad chunks are (400 before the answer starts, an error event after). Text and
+  images together remain the chat route's shape.
 
   ```bash
   { printf '%s\n' '{"max_tokens": 64}'

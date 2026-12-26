@@ -1,0 +1,228 @@
+"""Image chunks in a streaming-input session: an ids chunk carries one data-URI image beside the caller's
+vision wrapper (one pad); the session encodes it through the chat path's machinery, expands the pad to the
+encoder's token count, and hands the engine the embeddings file - so prompt_tokens includes the image and
+the session's prefix continues exactly. The refusals are the request's own (400 before the answer starts,
+an error event after), as the route's other bad chunks are."""
+import base64
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from serve.engine import image_source
+from serve.engine.image_source import load_image
+from serve.engine.mock import MockEngine
+from serve.prompt import PromptText
+from serve.tests import test_completions_stream as base
+from serve.util.text import IM_END
+
+REQUEST, ndjson = base.REQUEST, base.ndjson
+
+DATA = "data:image/webp;base64," + base64.b64encode(b"RIFFfake-webp-pixels").decode()
+
+
+class FakeVision:
+    """The encoder stand-in: real data-URL reading (load_image validates and decodes), a scripted token
+    count per image, and a real embeddings file for run_raw to hand the engine and remove."""
+
+    mode = "dynamic"
+    in_engine = False
+
+    def __init__(self, rows=3):
+        self.rows, self.reads, self.encodes, self.paths = rows, [], [], []
+
+    def alive(self):
+        return True
+
+    def read(self, sources, allowed=None):
+        self.reads.append(list(sources))
+        return [load_image(s, allowed) for s in sources]
+
+    def encode(self, datas):
+        self.encodes.append(list(datas))
+        fd, name = tempfile.mkstemp(prefix="basalt-stream-image-")
+        with os.fdopen(fd, "wb") as out:
+            out.write(b"\x00" * (8 * self.rows * len(datas)))
+        self.paths.append(Path(name))
+        return Path(name), [self.rows] * len(datas)
+
+
+class StreamImageChunks(base.StreamSession):
+    def setUp(self):
+        super().setUp()
+        self.vision = FakeVision(rows=3)
+        self.svc.vision = self.vision
+        self.wrap = self.tok.encode("<|vision_start|><|image_pad|><|vision_end|>", parse_special=True)
+        self.seen = []                              # (prompt ids, embeddings path, file existed) per request
+        self._track(self.engine)
+
+    def _track(self, engine):
+        """Record each request's prompt ids and embeddings file as the engine sees them."""
+        self.engine = self.svc.engine = engine
+        self.svc.stop_ids = set(self.tok.encode(IM_END, parse_special=True))
+        self.seen.clear()
+        orig = engine.generate
+
+        def gen(ids, max_new, sampling, cancel, embeddings=None, **kw):
+            prompt = ids.ids() if isinstance(ids, PromptText) else list(ids)
+            self.seen.append((prompt, embeddings, bool(embeddings) and Path(embeddings).exists()))
+            return orig(ids, max_new, sampling, cancel, embeddings=embeddings, **kw)
+
+        engine.generate = gen
+
+    def image_chunk(self, ids, uri=DATA):
+        return {"prompt_tokens": ids, "multi_modal_data": {"image": uri}}
+
+    def test_an_image_chunk_expands_the_pad_and_hands_the_engine_embeddings(self):
+        body = ndjson(REQUEST, {"prompt_tokens": [65]},
+                      self.image_chunk([66, *self.wrap, 67]), {"prompt_tokens": [68]})
+        status, _, rest = self.post(body)
+        self.assertEqual(status, 200)
+        evs, _, done = self.events(rest)
+        self.assertTrue(done)
+        self.assertEqual("".join(e["text"] for e in evs if "text" in e), "onetwotwo")
+        # the image's one pad became three (the encoder's count), between the caller's text ids
+        expanded = [66, self.wrap[0], *[self.wrap[1]] * 3, self.wrap[2], 67]
+        first = [65] + list(self.tok.encode("one"))
+        self.assertEqual(self.seen[0][0], [65])
+        self.assertEqual(self.seen[1][0], first + expanded)
+        self.assertEqual(self.seen[2][0], first + expanded + list(self.tok.encode("two")) + [68])
+        # the embeddings file reached the engine for the image chunk alone, and was removed after
+        self.assertIsNone(self.seen[0][1])
+        self.assertIsNotNone(self.seen[1][1])
+        self.assertTrue(self.seen[1][2])
+        self.assertFalse(Path(self.seen[1][1]).exists())
+        self.assertIsNone(self.seen[2][1])
+        self.assertEqual(self.vision.reads, [[DATA]])
+        self.assertEqual(self.vision.encodes, [[b"RIFFfake-webp-pixels"]])
+        # accounting: each chunk's done and the session's done count the expanded ids
+        boundaries = [e["done"] for e in evs if "chunk" in e and "done" in e]
+        self.assertEqual([d["prompt_tokens"] for d in boundaries],
+                         [len(s[0]) for s in self.seen])
+        session = [e["done"] for e in evs if "done" in e and "chunk" not in e][0]
+        self.assertEqual(session["prompt_tokens"], len(self.seen[-1][0]))
+
+    def test_stream_false_counts_the_image_tokens_the_same(self):
+        body = ndjson({**REQUEST, "stream": False}, {"prompt_tokens": [65]},
+                      self.image_chunk([66, *self.wrap, 67]))
+        status, _, rest = self.post(body)
+        self.assertEqual(status, 200)
+        out = json.loads(rest)
+        self.assertEqual(out["usage"]["prompt_tokens"], len(self.seen[-1][0]))
+        self.assertEqual(out["usage"]["prompt_tokens"], len([65] + list(self.tok.encode("one"))
+                                                            + [66, self.wrap[0], *[self.wrap[1]] * 3, self.wrap[2], 67]))
+
+    def test_two_image_chunks_live_in_one_session(self):
+        uri2 = "data:image/png;base64," + base64.b64encode(b"png-pixels").decode()
+        body = ndjson(REQUEST, self.image_chunk([65, *self.wrap, 66]),
+                      self.image_chunk([67, *self.wrap, 68], uri2))
+        status, _, rest = self.post(body)
+        self.assertEqual(status, 200)
+        evs, _, done = self.events(rest)
+        self.assertTrue(done)
+        run = [self.wrap[0], *[self.wrap[1]] * 3, self.wrap[2]]
+        first = [65, *run, 66] + list(self.tok.encode("one"))
+        self.assertEqual(self.seen[0][0], [65, *run, 66])
+        self.assertEqual(self.seen[1][0], first + [67, *run, 68])
+        self.assertTrue(self.seen[0][2] and self.seen[1][2])       # each image chunk handed its own file
+        self.assertEqual(len(self.vision.encodes), 2)
+        session = [e["done"] for e in evs if "done" in e and "chunk" not in e][0]
+        self.assertEqual(session["prompt_tokens"], len(self.seen[-1][0]))
+
+    def test_an_ids_session_without_images_is_unchanged(self):
+        body = ndjson(REQUEST, {"prompt_tokens": [65]}, {"prompt_tokens": [66]})
+        status, _, rest = self.post(body)
+        self.assertEqual(status, 200)
+        self.assertEqual("".join(e["text"] for e in self.events(rest)[0] if "text" in e), "onetwo")
+        self.assertEqual([s[1] for s in self.seen], [None, None])
+        self.assertEqual(self.vision.reads, [])
+
+    def test_a_text_chunk_with_an_image_is_a_400(self):
+        body = ndjson(REQUEST, {"prompt": "A", "multi_modal_data": {"image": DATA}})
+        status, _, rest = self.post(body)
+        self.assertEqual(status, 400)
+        self.assertIn("chat route", json.loads(rest)["error"]["message"])
+        self.assertEqual(self.engine.requests, [])
+
+    def test_a_non_data_uri_is_a_400(self):
+        for uri in ("/etc/passwd", "https://x.test/a.png", "file:///tmp/a.png"):
+            with self.subTest(uri=uri):
+                status, _, rest = self.post(ndjson(REQUEST, self.image_chunk([65, *self.wrap], uri)))
+                self.assertEqual(status, 400)
+                self.assertIn("data: URIs only", json.loads(rest)["error"]["message"])
+        self.assertEqual(self.engine.requests, [])
+
+    def test_a_malformed_multi_modal_data_is_a_400(self):
+        for mm in ("data:image/png;base64,AAAA", {"image": 123}, {"image": DATA, "extra": 1},
+                   {"images": [DATA]}, {}):
+            with self.subTest(mm=mm):
+                body = ndjson(REQUEST, {"prompt_tokens": [65, *self.wrap], "multi_modal_data": mm})
+                status, _, rest = self.post(body)
+                self.assertEqual(status, 400)
+                self.assertIn("multi_modal_data", json.loads(rest)["error"]["message"])
+        self.assertEqual(self.engine.requests, [])
+
+    def test_a_malformed_data_uri_is_refused(self):
+        for uri, why in (("data:image/webp;base64,@@", "not valid base64"),
+                         ("data:image/webp;base64", "comma"),
+                         ("data:image/webp;base64,", "empty")):
+            with self.subTest(uri=uri):
+                status, _, rest = self.post(ndjson(REQUEST, self.image_chunk([65, *self.wrap], uri)))
+                self.assertEqual(status, 400)
+                self.assertIn(why, json.loads(rest)["error"]["message"])
+        self.assertEqual(self.engine.requests, [])
+
+    def test_an_oversized_image_is_refused(self):
+        with mock.patch.object(image_source, "IMAGE_MAX_BYTES", 16):
+            status, _, rest = self.post(ndjson(REQUEST, self.image_chunk([65, *self.wrap])))
+        self.assertEqual(status, 400)
+        self.assertIn("larger than", json.loads(rest)["error"]["message"])
+        self.assertEqual(self.engine.requests, [])
+
+    def test_a_wrapper_that_does_not_match_the_image_is_refused(self):
+        pad, start = self.wrap[1], self.wrap[0]
+        for ids in ([65, 66],                                   # no pad
+                    [65, pad],                                  # a pad not after vision_start is text
+                    [65, start, pad, start, pad, self.wrap[2]]):  # two pads, one image
+            with self.subTest(ids=ids):
+                status, _, rest = self.post(ndjson(REQUEST, self.image_chunk(ids)))
+                self.assertEqual(status, 400)
+                self.assertIn("do not match", json.loads(rest)["error"]["message"])
+        self.assertEqual(self.engine.requests, [])
+
+    def test_vision_off_is_a_clear_error(self):
+        self.svc.vision = None
+        status, _, rest = self.post(ndjson(REQUEST, self.image_chunk([65, *self.wrap])))
+        self.assertEqual(status, 400)
+        self.assertIn("--vision", json.loads(rest)["error"]["message"])
+        self.assertEqual(self.engine.requests, [])
+
+    def test_a_bad_image_chunk_mid_session_is_an_error_event(self):
+        self._track(MockEngine(self.tok, "aaaaaaaaaa", max_context=4096, delay_s=0.03))
+        status, _, rest = self.post(None, parts=[ndjson(REQUEST, {"prompt_tokens": [65]}),
+                                                 ndjson(self.image_chunk([66]))], pauses=[0.15])
+        evs, _, done = self.events(rest)
+        self.assertEqual(status, 200)                     # the answer had begun: the error is an event
+        self.assertTrue(any("text" in e for e in evs))
+        self.assertEqual([e["chunk"] for e in evs if "done" in e and "chunk" in e], [0])
+        errors = [e["error"] for e in evs if "error" in e]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("do not match", errors[0]["message"])
+        self.assertTrue(done)
+        self.assertEqual(len(self.engine.requests), 1)    # the bad chunk never generated
+
+    def test_an_image_chunk_too_large_for_the_context_is_refused_and_cleaned_up(self):
+        self.engine.max_context = 12                      # no room for the expanded prompt
+        status, _, rest = self.post(ndjson({}, self.image_chunk([65, *self.wrap, 66])))
+        self.assertEqual(status, 400)
+        self.assertEqual(self.engine.requests, [])
+        self.assertEqual(len(self.vision.encodes), 1)     # encoded, then refused by the fit
+        # the embeddings file the encode left behind was removed with the refusal
+        self.assertTrue(self.vision.paths)
+        self.assertFalse(any(p.exists() for p in self.vision.paths))
+
+
+if __name__ == "__main__":
+    unittest.main()
