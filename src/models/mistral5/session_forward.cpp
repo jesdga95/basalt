@@ -199,29 +199,9 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        void* tc_scr = nullptr;
-        size_t tc_scr_bytes = 0;
-        if (w.prompt_rows(rows) && s.n == 3 && w.xa && w.go == w.xa) {
-            const size_t go_bytes =
-                (size_t) w.R * (size_t) std::max<int64_t>(s.out_cols(), (int64_t) g_.idx_heads * g_.idx_dim) * sizeof(float);
-            const uintptr_t xa0 = reinterpret_cast<uintptr_t>(w.xa);
-            const uintptr_t gap0 = (xa0 + go_bytes + 15u) & ~(uintptr_t) 15u;
-            const uintptr_t xa_end = xa0 + (size_t) w.R * (size_t) E * sizeof(float);
-            const uintptr_t ab0 = reinterpret_cast<uintptr_t>(ab);
-            const uintptr_t gap1 = (ab0 >= xa0 && ab0 < xa_end) ? ab0 : xa_end;
-            if (gap1 > gap0) {
-                tc_scr = reinterpret_cast<void*>(gap0);
-                tc_scr_bytes = (size_t) (gap1 - gap0);
-            }
-        }
-        if (tc_scr) {
-            if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
-            gdp_scan_tc(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_, tc_scr, tc_scr_bytes, false);
-        } else {
-            gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
-            if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
-            gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
-        }
+        gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+        if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
+        gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
     const bool chunk = w.prompt_rows(rows);
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, touched(w, At::Out) ? w.go : nullptr,

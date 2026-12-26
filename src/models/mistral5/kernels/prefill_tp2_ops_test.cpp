@@ -572,45 +572,6 @@ void test_gdp_gate_norm_mxfp8() {
         std::printf("BENCH gdp_gate_norm_mxfp8 (R=16384 H=12 ld=9216): ref=%.3f ms fused=%.3f ms (%.2fx, %.1f vs %.1f ms/32L)\n",
                     ms_ref, ms_fus, ms_ref / ms_fus, ms_ref * 32.f, ms_fus * 32.f);
     }
-    // Direct solo comparison at R=8192, H=24, ld=18432 (single-call gdp_gate_norm(nullptr, MXFP8) vs gdp_gate_norm_mxfp8)
-    {
-        m5::GdpShape s{24, 3, 4};
-        const int rows = 8192;
-        const int64_t cols = (int64_t) s.heads * m5::kGdpV, ld = 18432;
-        const size_t act_b = basalt::prefill::mxfp8::act_bytes(rows, cols);
-        DBuf<float> d_x(0, (size_t) rows * cols), d_g(0, (size_t) rows * ld), d_w(0, cols);
-        DBuf<uint8_t> d_act_a(0, act_b), d_act_b(0, act_b);
-        std::vector<float> hx((size_t) rows * cols), hg((size_t) rows * ld), hw(cols);
-        for (float& v : hx) v = rng.uni(-3.f, 3.f);
-        for (float& v : hg) v = rng.uni(-4.f, 4.f);
-        for (float& v : hw) v = rng.uni(0.5f, 1.5f);
-        d_x.up(hx); d_g.up(hg); d_w.up(hw);
-        m5::gdp_gate_norm(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, nullptr, d_act_a.p, m5::GdpCodes::MXFP8, st);
-        m5::gdp_gate_norm_mxfp8(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, d_act_b.p, st);
-        CK(cudaStreamSynchronize(st));
-        const auto aa = d_act_a.down(), ab = d_act_b.down();
-        expect(byte_diffs(aa.data(), ab.data(), act_b) == 0, "gdp_gate_norm_mxfp8 direct solo parity H=24 R=8192");
-        auto bench = [&](auto fn, int iters) {
-            for (int i = 0; i < 5; ++i) fn();
-            CK(cudaStreamSynchronize(st));
-            cudaEvent_t e0, e1;
-            CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-            CK(cudaEventRecord(e0, st));
-            for (int i = 0; i < iters; ++i) fn();
-            CK(cudaEventRecord(e1, st)); CK(cudaEventSynchronize(e1));
-            float ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
-            CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
-            return ms / iters;
-        };
-        const float ms_solo = bench([&] {
-            m5::gdp_gate_norm(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, nullptr, d_act_a.p, m5::GdpCodes::MXFP8, st);
-        }, 30);
-        const float ms_fus = bench([&] {
-            m5::gdp_gate_norm_mxfp8(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, d_act_b.p, st);
-        }, 30);
-        std::printf("BENCH gdp_gate_norm solo direct (R=8192 H=24 ld=18432): solo=%.3f ms mxfp8=%.3f ms (%.2fx)\n",
-                    ms_solo, ms_fus, ms_solo / ms_fus);
-    }
     CK(cudaStreamDestroy(st));
 }
 

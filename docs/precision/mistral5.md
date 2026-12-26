@@ -42,14 +42,13 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. The fused
   squared-ReLU MXFP8 epilogue uses `tanh.approx.f32` (matching the SwiGLU softcap epilogue, within 1 E4M3 ulp of FP32
-  `tanhf` followed by `quantize_tokens`). In a routed read ([the model page](../models/mistral5.md#prompt-and-decode))
-  the experts the CPU computes read q8_1 activations from the FP32 latent rows as in decode, so their pairs round as
-  decoded rows do. Which reads are routed ones depends on measured times, as the split of the experts does. Short reads
-  run as decode windows, how short depends on the placement ([the model page](../models/mistral5.md#prompt-and-decode)).
-  Prompt chunks of 64 rows or more scan the DeltaProduct state in BF16 on the tensor cores, 16 rows at a time (about
-  3e-3 relative state error against FP64), reusing idle workspace scratch with zero extra VRAM; smaller chunks and runs
-  without scratch fall back to the FP32 scalar scan (summing a row's dot products in a different order from a window's
-  scan, so a prompt's states and a window's differ in the last FP32 bits; both are within 1e-6 of FP64).
+  `tanhf` followed by `quantize_tokens`). In a routed
+  read ([the model page](../models/mistral5.md#prompt-and-decode)) the experts the CPU computes read q8_1 activations from the
+  FP32 latent rows as in decode, so their pairs round as decoded rows do. Which reads are routed ones depends on measured
+  times, as the split of the experts does. Short reads run as decode windows, how short depends on the placement
+  ([the model page](../models/mistral5.md#prompt-and-decode)). A prompt chunk's DeltaProduct scan sums a row's dot products of
+  the state in a different order from a window's scan (all of a row's dots together, the steps' coupling from the rows' inner
+  products), so a prompt's states and a window's differ in the last FP32 bits; both are within 1e-6 of an FP64 reference.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows. Above 262,144 visible keys, eligible groups of 128 prompt
   queries estimate a cutoff per row from a sample. Above 524,288 keys a single 32-query panel also qualifies.
@@ -168,9 +167,10 @@ diverge on mixed homes (4 of 6 prompts diverged at `150/362`; copies-only `512` 
 tokens). Pinned ABBA decode latency at 475 W (ms/window): conversation `7.343 → 5.778`, structured `9.908 → 7.340`,
 prose `5.813 → 4.362`.
 
-### Single-GPU TC WY prompt scan, `relu2` `tanh.approx`, and weighted elastic copy slots
+### Approximate tanh in the squared ReLU, and weighted copy slots beside the homes
 
-Scored across all 417 conversations (`493,592` raw rows, `491,059` scored assistant rows, zero target exclusions for
+These runs also read prompts with a chunk-16 tensor-core DeltaProduct scan, which is not part of this path: they bound the
+approximate tanh, the fused prompt kernels and the copy slots together with it. Scored across all 417 conversations (`493,592` raw rows, `491,059` scored assistant rows, zero target exclusions for
 PPL, `--max-context 36864 --prompt-cache 0 --spec 0 --kv fp8`, `score_top=256`, `ppl_t=16`, `2,000` paired conversation
 bootstrap resamples against `ref_mistral5_nano_assistant.safetensors` SHA-256
 `d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76` on `Mistral-5-Nano-Preview-MXFP4.basalt` SHA-256
