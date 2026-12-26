@@ -547,7 +547,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
         basalt::log::info("basalt mistral5",
                           "image encoder (tp2): %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of GPU 0 while read",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
+                          (double) vis_.weights_bytes() / (double) kGiB, (double) ImageEncoder::region_bytes(g) / (double) kGiB);
     }
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))

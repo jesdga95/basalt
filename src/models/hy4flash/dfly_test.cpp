@@ -221,6 +221,19 @@ void test_source_row() {
     CHECK(dfly_source_row(-1, hid, sel, 5, 1) == -1);      // invalidated
 }
 
+void test_sampled_chance() {
+    CHECK(std::abs(dfly_sampled_chance(0.5f, 0.5f) - 0.2f) < 1e-6f);
+    for (float c : {0.f, 0.1f, 0.5f, 0.9f, 1.f}) {
+        float prev = 0.f;
+        for (float p : {0.f, 0.1f, 0.5f, 0.9f, 1.f}) {
+            const float q = dfly_sampled_chance(c, p);
+            CHECK(q > prev && q < 1.f);
+            CHECK(q == dfly_sampled_chance(p, c));
+            prev = q;
+        }
+    }
+}
+
 void test_draft_loop() {
     // draft j sees the token before it: the anchor, then each draft
     std::vector<int32_t> seen;
@@ -495,6 +508,7 @@ int main() {
     test_engram_bounds();
     test_draft_count();
     test_source_row();
+    test_sampled_chance();
     test_draft_loop();
     test_flags();
     test_exact_verify();

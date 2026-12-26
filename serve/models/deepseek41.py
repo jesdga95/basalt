@@ -29,6 +29,11 @@ INVOKE_HEAD = re.compile(r'^' + re.escape(INVOKE_START) + r' name="([^"]*)">')
 PARAM_HEAD = re.compile(r'^' + re.escape(PARAM_START) + r' name="([^"]*)" string="(true|false)">')
 INVOKE_PREFIX = INVOKE_START + ' name="'
 PARAM_PREFIX = PARAM_START + ' name="'
+_BROKEN_PARAM = f'<{enc.dsml_token}<parameter name="'
+_BROKEN_NAME = f'<{enc.dsml_token} name="'
+_HEADER_LIMIT = 512  # bound the undecided text even if a damaged header never ends
+_BROKEN_HEAD = re.compile(r'(?:' + re.escape(_BROKEN_PARAM) + '|' + re.escape(_BROKEN_NAME)
+                          + r'[^"<>\n]+">\n' + re.escape(PARAM_PREFIX) + r')[^"<>\n]+" string="(?:true|false)">')
 DSML_MARK = "\U000F2000"                # stands for the DSML marker while a message is rendered
 _REASONING_HOLD = (THINK_END, CALLS_START)
 _CONTENT_HOLD = (CALLS_START,)
@@ -85,6 +90,7 @@ class DeepseekParser:
         # The server waits for an empty buf before closing thinking. A gap is safe to cut, a partial tag is not.
         self._gap: list[str] = []
         self.tools_offered = bool(tools)    # none offered: a call is text as written
+        self._answer_start = self.tools_offered
         self.stream_tools = stream_tools
         self.sub = "between"            # inside a call block: between | invoke | value
         self.call: ToolCall | None = None
@@ -200,6 +206,24 @@ class DeepseekParser:
         buf = self.buf
         if not buf:
             return False
+        if self._answer_start:
+            # A damaged opening can leave a parameter with no invocation. Only recognize
+            # a complete header at the start of the answer, never an example after prose.
+            start = buf.lstrip("\n")
+            if not start:
+                self._gap.append(buf)
+                self.buf = ""
+                return False
+            if _BROKEN_HEAD.match(start, 0, _HEADER_LIMIT):
+                self._answer_start = False
+                self.state, self.sub = "call", "orphan"
+                return True
+            if _BROKEN_PARAM.startswith(start) or _BROKEN_NAME.startswith(start):
+                return False
+            if start.startswith((_BROKEN_PARAM, _BROKEN_NAME)) and len(start) < _HEADER_LIMIT:
+                if ">" not in start or (start.startswith(_BROKEN_NAME) and start.count(">") == 1):
+                    return False
+            self._answer_start = False
         if "<" not in buf and not buf.endswith("\n"):
             out.append(Event("content", buf))
             self.buf = ""
@@ -337,6 +361,8 @@ class DeepseekParser:
                     return []
                 if self.state == "reasoning":
                     self.reasoned = self.reasoned or bool(delta.strip())
+                else:
+                    self._answer_start = False
                 return [Event(self.state, delta)]
         self.buf += delta
         out: list[Event] = []

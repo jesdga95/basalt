@@ -317,10 +317,12 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::memcpy(o + i, &u, 4);
         }
     }
+    std::string err;
+    Picture pic;
+    if (!enc.prepare(data, bytes, pic, err)) return {model::Status::Error, "mistral5: " + err};
     // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends (copies) or
     // grown ext slots it shrinks (homes) for the encode and restores after it (idea from #3055 by fortun8te)
-    std::string err;
-    const uint64_t room = enc.region_bytes();
+    const uint64_t room = ImageEncoder::region_bytes(m_.geo(), pic.plan.cols, pic.plan.rows);
     if (m_.tp2()) {
         TpExpertStore* ex = m_.tp_experts();
         size_t free_b = 0, total_b = 0;
@@ -335,18 +337,18 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                 cudaStreamSynchronize(stream_);
                 ex->lend(room, 0, m_.tp_worker(), /*allow_mtp=*/true);
             },
-            [&] { return enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err); },
+            [&] { return enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err); },
             [&] { return ex->reclaim(m_.tp_worker(), rerr, true); });
         if (rc == 2) return {model::Status::Error, "mistral5: " + rerr};
         if (rc != 0) return {model::Status::Error, "mistral5: " + err};
         return {};
     }
     core::ExpertTier* tier = m_.tier();
-    size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
     // During an external loan the reserved bytes may already be in use. Pay for the
     // encoder from the remaining copies and return only the segments it closed.
     const int64_t boundary = tier && m_.vram_loan() ? tier->mapped_base() : -1;
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
     const uint64_t required = tier ? room + (boundary >= 0 ? 0 : tier->free_floor()) : 0;
     bool borrow = tier && (boundary >= 0 || free_b < required);
     if (borrow) {
@@ -399,12 +401,12 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             const uint64_t floor_b = required - room;
             return {model::Status::Error,
                     "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) + " MiB" +
-                        (floor_b > 0 ? " + " + std::to_string(floor_b >> 20) + " MiB reserved" : "") + ", " +
+                        (floor_b > 0 ? " + " + std::to_string(floor_b >> 20) + " MiB --vram-reserve-mib" : "") + ", " +
                         std::to_string(free_b >> 20) + " MiB free)"};
         }
     }
     grid = {};
-    const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err);
+    const bool encoded = enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err);
     if (borrow) {
         std::string rerr;
         if (!prompt_->restore_tier(stream_, rerr, boundary)) return {model::Status::Error, "mistral5: " + rerr};
