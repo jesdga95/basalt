@@ -8,6 +8,7 @@
 #include "media_cache.hpp"
 #include "prompt_parts.hpp"
 #include "prompt_window.hpp"
+#include "sfx_sync_task.hpp"
 #include "decode_loop.hpp"
 #include "basalt_version.h"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -37,6 +38,7 @@ namespace basalt::program::serve {
 
 constexpr int32_t kEmbeddingsMagic = 0x31455653;
 constexpr int32_t kMediaMagic = 0x31495653;
+constexpr int32_t kMediaHandle = 0x31485653;
 
 /// What a request's embeddings file has ahead of a picture's record or a video's `parts` records: its identity, which
 /// stands for the rows in the conversation's picture keys. With `rows` > 0 no records follow: each part is `rows` rows
@@ -175,12 +177,13 @@ public:
     bool park_refused(int b) const {
         return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
     }
+    uint64_t idle_kv_bytes(int slot) const;
     bool pool_park(int b, bool yield, bool* failed = nullptr, int requester = -1);
     bool pool_trim_partials(int b);
     bool release_partials(int b);
-    basalt::model::Result pool_admit(int b, int64_t positions);
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false);
-    bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
+    basalt::model::Result pool_admit(int b, int64_t positions, int64_t prompt_tokens = 0);
+    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, int64_t prompt_tokens = 0);
+    bool pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens = 0);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
@@ -373,11 +376,12 @@ public:
 
 private:
     Flow prepare_image() override;
-    void shift_media(int64_t delta) override {
-        for (Block& b : blocks_) b.at += delta;
+    void place_media() override {
+        for (size_t i = 0; i < blocks_.size(); ++i) blocks_[i].at = runtime_.req_imgs[i].start;
     }
-    int64_t held_tokens();
+    int64_t held_tokens(int* source = nullptr);
     std::string rows_needed(int64_t from) const;
+    void pass_blocks(bool rows);
     Flow admit_room() override;
     Flow decode() override;
     Flow complete_begin() override;
@@ -400,6 +404,8 @@ private:
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
+    void prompt_sfx_begin() override;
+    void prompt_sfx_end() override;
     Flow prompt_end() override;
     bool turn_checkpoint_at_last_token() const override { return true; }
     int64_t prompt_checkpoint_rows() const override { return rt_.check_pool > 0 ? rt_.session().prompt_checkpoint_rows() : 0; }
@@ -430,6 +436,7 @@ private:
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;
     double live_ms_ = -1e9;
+    SfxSyncTask sfx_sync_{};
 };
 
 }  // namespace basalt::program::serve

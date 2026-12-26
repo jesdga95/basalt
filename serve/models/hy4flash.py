@@ -214,8 +214,7 @@ class Hy4Parser:
                 return True
             if not s or t.call_end.startswith(s) or t.key.startswith(s):
                 return False                # a tag still arriving
-            # malformed tag or unexpected text inside a call: close streamed JSON (no tool_call) and recover
-            self._args(out, "}")
+            # malformed tag or unexpected text inside a call: drop the call, its arguments stay open, and recover
             self.call = None
             if s.startswith(t.calls_end) or t.calls_end.startswith(s) or s.startswith(t.call) or t.call.startswith(s):
                 self.buf, self.sub = s, "between"
@@ -230,7 +229,6 @@ class Hy4Parser:
             if tag == t.key_end:
                 self.key, self.buf, self.sub = self.buf[:end], self.buf[end + len(t.key_end):], "open"
                 return True
-            self._args(out, "}")
             self.call = None
             if tag == t.calls_end:
                 self.buf, self.state, self.sub = self.buf[end + len(t.calls_end):], "content", "between"
@@ -279,23 +277,11 @@ class Hy4Parser:
                 return out
 
     def finish(self) -> list[Event]:
-        """End of generation: flush what is held. A call cut off mid-way is closed without a "tool_call"; text
-        that was only the start of a marker is text."""
+        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call" and its arguments stay
+        open; text that was only the start of a marker is text."""
         out: list[Event] = []
         if self.state == "call":
-            if self.call is not None:
-                if self.sub == "value":
-                    if self.buf:
-                        self._raw_parts.append(self.buf)
-                    if self.stream_tools:
-                        if self.text_value:
-                            self._args(out, _encode_str(self.buf)[1:-1] + '"')
-                        else:
-                            self._args(out, _JSON_ENCODE(frontend._decode_param("".join(self._raw_parts), self.schema)))
-                    self._raw_parts = []
-                self._args(out, "}")
-                self.call = None
-            elif not self.block_called:
+            if self.call is None and not self.block_called:
                 prefix = self.t.calls + (self.t.call if self.sub == "name" else "")
                 out.append(Event("content", prefix + self.buf))
         elif self.buf:

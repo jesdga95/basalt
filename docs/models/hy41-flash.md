@@ -11,16 +11,63 @@ and tools work as on [Hy4-flash](hy4-flash.md). This page covers what differs: t
 Experts that do not fit in GPU memory run from system RAM, which is slower. If NVFP4 fits on your card, it avoids that. If experts
 run from RAM with either pack, the standard one keeps more quality.
 
-| Your machine | Pack | Conversion option | Loaded weights | Top-1 against BF16 |
+| Your machine | Pack | Conversion option / source | Loaded weights | Top-1 against BF16 |
 | --- | --- | --- | ---: | ---: |
+| One 96 GB card (more context headroom) or 96–128 GB RAM + smaller cards | [STQ-Trellis 4.000 bpw](#community-stq-packs) | [Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt) | about 78.2 GiB | 87.36% |
+| One 96 GB card (more context headroom) or 96 GB RAM + smaller cards | [STQ-Trellis 3.500 bpw](#community-stq-packs) | [Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt) | about 69.5 GiB | 86.32% |
+| One 96 GB card (maximum context headroom) or 64–96 GB RAM + smaller cards | [STQ-Trellis 3.000 bpw](#community-stq-packs) | [Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt) | about 60.9 GiB | 83.79% |
 | One 96 GB card | NVFP4 | `--nvfp4` | about 85.4 GiB | 85.97% |
 | Smaller cards with the experts mostly in RAM | Q6_K and Q5_K (standard) | none | 110.3 GiB | 89.32% |
 
 The standard pack does not fit a 96 GB card, so part of its experts would run from RAM there. With NVFP4, an RTX PRO 6000
 [held every expert](https://github.com/jesdga95/basalt/pull/4492#issuecomment-8042188543) at an 8K context, using a pack of a
-modified Hy4.1-flash. Longer contexts take GPU memory from the experts. NVFP4 is also the faster choice on smaller cards, at
+modified Hy4.1-flash. Longer contexts take GPU memory from the experts. The community STQ-Trellis packs leave additional VRAM
+headroom on 96 GB cards (and keep active RAM + VRAM lower on smaller-GPU hosts) while scoring higher top-1 agreement than NVFP4
+in [the WikiText-2 check](../precision/hy41-flash.md#stq-trellis-pair1-v8-packs). NVFP4 is also a faster choice than Q6_K/Q5_K on smaller cards, at
 [lower agreement with BF16](../precision/hy41-flash.md#against-the-bf16-reference). The NVFP4 size is its measured 86.4 GiB less
 what the [smaller drafter](#drafting) saves. Decoding speed at long context has not been measured for either pack.
+
+The NVFP4 pack is on [Hugging Face](https://huggingface.co/jesdga/Hy4.1-flash-Basalt). The standard pack is built [from BF16](#convert-from-bf16).
+
+```sh
+hf download jesdga/Hy4.1-flash-Basalt Hy4.1-flash-NVFP4.basalt --local-dir models
+```
+
+### Community STQ packs
+
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each of the 41 × 512 routed experts individually —
+Hessian-calibrated trellis coding over Hadamard-rotated tiles — directly from
+[Tencent's BF16 checkpoint](https://huggingface.co/tencent/Hy4.1-flash/tree/e08355106a4203e212bc512c809912a28d2509ff).
+The dense trunk (Q8_0 / BF16), the E4M3 Engram table (`59.01 GiB`, kept in the file and read by row by default via
+`--ple-io direct`), the SigLIP2 vision tower and the DFly2.1 drafter stay as published. Published on
+[Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt)
+([precision](../precision/hy41-flash.md#stq-trellis-pair1-v8-packs)):
+
+| Pack | Routed experts avg bpw | Routed experts | Disk | Loaded (`--ple-io direct`) | System RAM |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `Hy4.1-Flash-STQ-4.000bpw-exp.basalt` | 4.000 | 69.55 GiB | 139.57 GiB | ~78.2 GiB (`137.2 GiB` with `--ple-io ram`) | 96 to 128 GB (or 1× 96 GB VRAM) |
+| `Hy4.1-Flash-STQ-3.500bpw-exp.basalt` | 3.500 | 60.90 GiB | 130.92 GiB | ~69.5 GiB (`128.5 GiB` with `--ple-io ram`) | 96 GB (or 1× 96 GB VRAM) |
+| `Hy4.1-Flash-STQ-3.000bpw-exp.basalt` | 3.000 | 52.25 GiB | 122.27 GiB | ~60.9 GiB (`119.9 GiB` with `--ple-io ram`) | 64 to 96 GB (or 1× 96 GB VRAM) |
+
+SHA-256 checksums:
+- `Hy4.1-Flash-STQ-4.000bpw-exp.basalt`: `fc8a68baeb5908e95226367b7f31e92d17c5c2efb420d5bcde4eefb9ac0f8178`
+- `Hy4.1-Flash-STQ-3.500bpw-exp.basalt`: `e493fa3a3b9baebdf66f2e29f95cc6f5595b778b48ee90e6e1f8969e5b7b73f1`
+- `Hy4.1-Flash-STQ-3.000bpw-exp.basalt`: `3b4586ab65f61f8952434ae34e5720f5a1eae97e5207e3a3f81298081285bf10`
+
+```sh
+hf download florian862-art/Hy4.1-flash-STQ-Basalt \
+    Hy4.1-Flash-STQ-4.000bpw-exp.basalt Hy4.1-Flash-STQ-4.000bpw-exp.basalt.sha256 --local-dir models
+(cd models && sha256sum -c Hy4.1-Flash-STQ-4.000bpw-exp.basalt.sha256)
+```
+
+Runs on one GPU, two GPUs in `split` mode, or multi-GPU `peer` mode — on `peer`, compact per-expert slots hold each
+expert at its own size, and prompt chunks of 64 rows or more run through `StqPeerPrefill` beside the main card:
+
+```sh
+bin/basalt serve models/Hy4.1-Flash-STQ-4.000bpw-exp.basalt
+bin/basalt serve models/Hy4.1-Flash-STQ-4.000bpw-exp.basalt --gpu 0,1 --gpu-mode split
+bin/basalt serve models/Hy4.1-Flash-STQ-4.000bpw-exp.basalt --gpu 0,1 --gpu-mode peer
+```
 
 ## Convert from BF16
 

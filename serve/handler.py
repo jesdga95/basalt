@@ -761,9 +761,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
                 with document_sources(self._image_access()):   # a document by URL or path follows the image rules
-                    if path in ("/v1/chat/completions", "/v1/messages") and self.svc.image_ids.requested(req):
-                        scope, self._image_session = image_owner(self.headers, shared.api_key)
-                        req = self.svc.image_ids.request(req, scope, self.svc.vision, self._image_access())
+                    responses = path == "/v1/responses"
+                    if responses or path in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"):
+                        cache = self.svc.image_ids
+                        if cache.requested(req, responses=responses):
+                            scope, self._image_session = image_owner(self.headers, shared.api_key)
+                            req = cache.request(req, scope, self.svc.vision, self._image_access(), responses=responses)
                     if path == "/v1/responses":
                         self._responses(req)
                     elif path == "/v1/chat/completions":

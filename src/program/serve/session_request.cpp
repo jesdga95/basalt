@@ -1,5 +1,6 @@
 // src/program/serve/session_request.cpp - a session server request's decode: a window's drafts, its run, the accepts and
 // the commit, and the request flow's hooks.
+#include "err_line.hpp"
 #include "session_runtime.hpp"
 #include "park_mount.hpp"
 
@@ -16,7 +17,7 @@ void SessionRequest::decode_state_begin() {
     conf_.assign((size_t) max_window(), 0.0f);
     sbuf_.assign((size_t) max_lookup_window(), 0);
     wide_copy_ = basalt::spec::WideCopy();
-    if (rt_.sfx && (!in_slot || solo_req))
+    if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
         rt_.sfx->sync(ids32.data(), ids32.size());
 }
 
@@ -81,7 +82,8 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
     if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
     const bool sampled = sampled_copies();
-    const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match, sampled)
+    const bool parts = is_tree && !std::equal(sbuf_.begin(), sbuf_.begin() + std::min(k, n_draft_), drafts_.begin());
+    const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match, sampled, parts)
                                                     : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match, sampled);
     if (pk.lookup) {
         T = std::min(pk.t, most);
@@ -276,7 +278,7 @@ Flow SessionRequest::set_sampling() {
     hist_n = req_sp.penalty_last_n;
     const basalt::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
     if (!r.ok()) {
-        std::printf("ERR %s\n", r.message.c_str());
+        emit_err("%s", r.message.c_str());
         return Flow::next;
     }
     return Flow::proceed;
@@ -341,6 +343,20 @@ void SessionRequest::retain_image() {
         if (rt_.o.conversation_cache_prefault_mib > 0) rt_.shed_park_pool();
         rt_.conversations->retain(std::move(incoming->kv), (int64_t) runtime_.live.size(), {}, &rt_.session());
     }
+}
+
+void SessionRequest::prompt_sfx_begin() {
+    const bool eligible = rt_.sfx && (!in_slot || solo_req) && !req_decode_only && max_new > 0 &&
+                          n - read_from >= 1024 && !ids32.empty();
+    const int32_t* const data = ids32.data();
+    const size_t count = ids32.size();
+    sfx_sync_.start(eligible, [this, data, count]() {
+        rt_.sfx->sync(data, count);
+    });
+}
+
+void SessionRequest::prompt_sfx_end() {
+    sfx_sync_.finish(ids32.size());
 }
 
 Flow SessionRequest::prompt_end() {

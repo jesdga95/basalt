@@ -12,7 +12,9 @@
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_map.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/tier_reports.hpp"
@@ -105,6 +107,7 @@ struct Drafts {
     float* lp_h = nullptr;          // pinned: each draft's log probability row
     std::map<int, core::CapturedGraph> graphs;
     std::set<int> direct;
+    std::set<int> nocapture;        // draft counts whose graph found no device memory: they run direct
     int pending = 0;
 };
 
@@ -178,6 +181,8 @@ public:
     model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
+    uint64_t kv_room_wanted(int64_t positions) override;
+    void kv_room_take() override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
@@ -223,6 +228,12 @@ private:
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: full layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
+    std::set<uint64_t> nocapture_;                     // the shapes whose graph found no device memory: they run direct
+    bool no_graph_noted_ = false;                      // the warning below was given
+    void note_no_graph() {
+        if (!std::exchange(no_graph_noted_, true))
+            basalt::log::warn("basalt gemma4", "no device memory for a window's graph: such windows run without one, a little slower");
+    }
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
     float* lp_ = nullptr;
