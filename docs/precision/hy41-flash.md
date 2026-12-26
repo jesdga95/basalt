@@ -232,3 +232,25 @@ Decode smoke check with DFly2.1 active on the same two RTX PRO 6000 cards (`basa
 | `Hy4.1-Flash-STQ-4.000bpw-exp.basalt` | 147 (57.0%, 2.32) | 353 (99.2%, 6.95) | 118 (48.2%, 1.37) |
 | `Hy4.1-Flash-STQ-3.500bpw-exp.basalt` | 142 (49.2%, 2.76) | 367 (99.1%, 6.96) | 122 (45.5%, 1.47) |
 | `Hy4.1-Flash-STQ-3.000bpw-exp.basalt` | 113 (57.6%, 2.19) | 286 (99.1%, 6.95) | 94 (50.8%, 1.29) |
+
+### STQ prompt prefill and peer execution
+
+All-STQ prompt chunks use the same 16K/32K chunk ladder above `--max-context 262144` as below it (the 8K cap applies only to
+NVFP4 layers). Under `--gpu-mode peer`, `StqPeerPrefill` batches peer-resident small experts (`<= 24` rows) with
+`exl3_expert_grouped_v8`, runs larger experts through the same FP16-dequant GEMM path as the primary card, and returns FP32
+outputs through the weighted sum (staged via double-buffered pinned host memory when direct P2P is unavailable). Online
+main-vs-peer split balancing (`StqPeerTuner`) is disabled under `--reproducible`.
+
+- **Paired WikiText-2 check (`hy41flash-bf16-base.kld`, 100 chunks / 25,500 predictions, `T 1`, `--kv fp16`):** on an asymmetric
+  peer setup (RTX 5090 + RTX 5060 Ti, matched `4,920` primary slots and `1,025` peer experts, zero spill), moving experts
+  between cards of different SM counts changes cuBLAS tile selection by ULP-level rounding without moving quality: mean KLD
+  `−0.00217 ± 0.00449`, top-1 `+0.071 ± 0.158` percentage points, PPL/BF16 `−0.00179 ± 0.00674` (all within 1 paired
+  bootstrap standard error).
+- **Long-prompt and symmetric-peer identity (`Hy4.1-Flash-STQ-4.000bpw-exp.basalt`, `14,151`-token prompt, `256` greedy tokens,
+  two identical RTX 5070 Ti cards, matched placement):** `peer` (`--kv int8`, `1,271` primary copies + `3,854` peer experts)
+  matches **256 / 256** greedy tokens across `main` at `--max-context 262144` and this path at both `262144` and `524288`
+  (both with `--reproducible` and with `StqPeerTuner` active, even after shifting `654,446` expert rows between cards). `split`
+  (`--kv fp16`, matched `192 + 119` copies/layer) likewise matches **256 / 256** greedy tokens between `main` at `262144` and
+  the lifted 16K/32K path at `524288`, and `tools/greedy_identity.py` (`conv`, `struct`, `prose`, `--spec 8`) is `384 / 384`
+  `GREEDY IDENTICAL` in both `split` and `peer`.
+
