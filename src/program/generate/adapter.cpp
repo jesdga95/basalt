@@ -421,6 +421,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.drafter_device = o.drafter_device;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;
+    lreq.draft_follow = !o.reproducible;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
     lreq.kv = o.kv;
     lreq.ablate_file = o.ablate_file;

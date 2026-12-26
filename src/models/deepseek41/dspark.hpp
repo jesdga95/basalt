@@ -71,9 +71,10 @@ public:
     /// on failure.
     /// `ranking` (the format of data/profiles, a pair per stage and expert, most routed first): each stage keeps its `keep`
     /// most routed experts (0: all) and the router picks among them; without the file every expert loads.
+    /// `follow_text`: a drafter that keeps fewer than all of them swaps them for those the text asks for.
     /// `windows`: the sessions that will draft, each with a window of its own.
     static std::unique_ptr<DsparkDrafter> create(const DsModel& main, int device, const std::string& ranking, int keep,
-                                                 int windows, std::string& err);
+                                                 bool follow_text, int windows, std::string& err);
 
     /// The next of the `windows` the drafter was made for; -1 when all are taken.
     int open_window();

@@ -10,6 +10,9 @@ DsparkDrafter::DsparkDrafter(std::unique_ptr<Impl> i) : p_(std::move(i)) {}
 DsparkDrafter::~DsparkDrafter() {
     const Impl& d = *p_;
     if (d.blocks == 0) return;
+    if (d.adapt)
+        basalt::log::info("basalt deepseek41", "drafter experts: %.1f %% of what the full routers asked for was on the card, %llu moved in",
+                          d.want_total ? 100.0 * (double) d.want_held / (double) d.want_total : 0.0, (unsigned long long) d.swaps);
     basalt::log::info("basalt deepseek41", "drafter: %lld blocks, %.2f ms each (stages %.2f, head %.2f)", (long long) d.blocks,
                       (d.ms_body + d.ms_head) / (double) d.blocks, d.ms_body / (double) d.blocks, d.ms_head / (double) d.blocks);
 }
@@ -34,7 +37,7 @@ std::vector<std::vector<int>> dspark_kept_experts(const std::vector<std::pair<in
 }
 
 std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int device, const std::string& ranking, int keep,
-                                                     int windows, std::string& err) {
+                                                     bool follow_text, int windows, std::string& err) {
     core::OnDevice g(device);
     auto i = std::make_unique<Impl>(main);
     i->device = device;
@@ -43,7 +46,7 @@ std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int de
     i->batch_cap = std::clamp(n_win, 1, kDsparkMaxBatchSlots);
     i->mws_rows = std::min(i->batch_cap * kT, 20);
     try {
-        if (!i->load(main.pack().dspark, ranking, keep, err)) return nullptr;
+        if (!i->load(main.pack().dspark, ranking, keep, follow_text, err)) return nullptr;
     } catch (const std::exception& e) {
         err = std::string("dspark: ") + e.what();
         return nullptr;
@@ -316,6 +319,7 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
     ++d.blocks;
     d.ms_body += body;
     d.ms_head += all - body;
+    if (d.adapt) d.follow(&d.n_out, 1);
     out.n = d.n_out;
     out.drawn = d.block_drawn;
     out.pos = d.block_pos;
@@ -423,6 +427,7 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             d.blocks += S;
             d.ms_body += body;
             d.ms_head += all - body;
+            if (d.adapt) d.follow(n_outs, S);
             for (int s = 0; s < S; ++s) {
                 const DsparkBatchItem& it = items[base + s];
                 DsparkDraft& o = out[base + s];

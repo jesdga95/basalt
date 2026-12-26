@@ -58,6 +58,7 @@ void DsparkDrafter::Impl::run_body() {
         after(st, br_st, ev_br[0]);
         hc_mixes(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, kT, hca, hc_ws, coef_f[l & 1], br_st);
         hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, nullptr, normed, st);
+        if (adapt) route_full(l, kT);
         ra.n_expert = s.n_exp;
         router(normed, s.router, s.router_bias, kT, ra, rlogits, ids, rw, st);
         kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
@@ -83,6 +84,133 @@ void DsparkDrafter::Impl::run_body() {
     // collapse with the last FFN's pre-mix (no head mix), norm
     hc_pre(x, coef_f[(kStages - 1) & 1], kHcCoef, kT, kN, hcout, st);
     rms_norm_rows(hcout, out_norm, kT, kN, kEps, normed, st);
+}
+
+// What every expert's router asks for, to the host. In the scratch of the kept experts' router, which runs next.
+void DsparkDrafter::Impl::route_full(int l, int rows) {
+    RouterArgs ra;
+    ra.n_expert = kExperts;
+    ra.n_embd = kN;
+    ra.k = kUsed;
+    ra.weight_scale = 1.5f;
+    router(normed, router_full[l], router_bias_full[l], rows, ra, rlogits, ids, rw, st);
+    cudaMemcpyAsync(h_want + (size_t) l * want_stride, ids, (size_t) rows * kUsed * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+}
+
+// After a block of `slots` sessions, `n_out[s]` drafts each (its stream idle): counts what the full routers asked for, queues
+// the copies of an expert the thread has read, and asks the thread for the expert most asked for that the card does not hold.
+// One expert a block at most.
+void DsparkDrafter::Impl::follow(const int* n_out, int slots) {
+    constexpr float kFade = 0.97f, kOver = 2.0f, kFloor = 3.0f;
+    for (int l = 0; l < kStages; ++l) {
+        std::vector<float>& w = want[l];
+        for (float& v : w) v *= kFade;
+        const int32_t* ask = h_want + (size_t) l * want_stride;
+        for (int i = 0; i < slots * kT * kUsed; ++i) {
+            const int row = i / kUsed, e = ask[i];
+            if (e < 0 || e >= kExperts) continue;
+            if (l == kStages - 1 && row % kT >= n_out[row / kT]) continue;   // rows the head does not read
+            w[(size_t) e] += 1.0f;
+            ++want_total;
+            if (expert_slot[l][(size_t) e] >= 0) ++want_held;
+        }
+    }
+    const auto least_kept = [&](int l) {
+        int r = 0;
+        for (size_t i = 1; i < slot_expert[l].size(); ++i)
+            if (want[l][(size_t) slot_expert[l][i]] < want[l][(size_t) slot_expert[l][(size_t) r]]) r = (int) i;
+        return r;
+    };
+    int copying = -1;   // the buffer this block's copies read; those of the last block are done, the stream is idle
+    int rl = -1, re = -1, rb = 0;
+    bool reading = false, failed = false;
+    {
+        std::lock_guard<std::mutex> lk(move_mu);
+        rl = ready_l;
+        re = ready_e;
+        rb = ready_b;
+        ready_l = -1;
+        reading = read_l >= 0;
+        failed = move_failed;
+    }
+    if (failed) return stop_following("the pack cannot be read");
+    if (rl >= 0 && expert_slot[rl][(size_t) re] < 0) {
+        const int r = least_kept(rl);
+        if (want[rl][(size_t) re] > want[rl][(size_t) slot_expert[rl][(size_t) r]]) {
+            Stage& sg = stage[rl];
+            void* dst[3] = {sg.gate_exps.p, sg.up_exps.p, sg.down_exps.p};
+            bool ok = true;
+            for (int k = 0; k < 3; ++k)
+                ok = ok && cudaMemcpyAsync((uint8_t*) dst[k] + (size_t) r * exp_one, move_buf[rb] + (size_t) k * exp_one, exp_one,
+                                           cudaMemcpyHostToDevice, st) == cudaSuccess;
+            ok = ok && cudaMemcpyAsync(sg.router + (size_t) r * kN, router_full[rl] + (size_t) re * kN, (size_t) kN * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, st) == cudaSuccess &&
+                 cudaMemcpyAsync(sg.router_bias + r, router_bias_full[rl] + re, sizeof(float), cudaMemcpyDeviceToDevice, st) == cudaSuccess;
+            if (!ok) return stop_following(cudaGetErrorString(cudaGetLastError()));
+            expert_slot[rl][(size_t) slot_expert[rl][(size_t) r]] = -1;
+            slot_expert[rl][(size_t) r] = re;
+            expert_slot[rl][(size_t) re] = r;
+            copying = rb;
+            ++swaps;
+        }
+    }
+    if (!reading) {
+        int best_l = -1, best_e = -1;
+        float best_gain = 0.0f;
+        for (int l = 0; l < kStages; ++l) {
+            int out_e = -1;
+            for (int e = 0; e < kExperts; ++e)
+                if (expert_slot[l][(size_t) e] < 0 && (out_e < 0 || want[l][(size_t) e] > want[l][(size_t) out_e])) out_e = e;
+            if (out_e < 0) continue;
+            const float asked = want[l][(size_t) out_e], held = want[l][(size_t) slot_expert[l][(size_t) least_kept(l)]];
+            if (asked > kOver * held + kFloor && asked - held > best_gain) {
+                best_gain = asked - held;
+                best_l = l;
+                best_e = out_e;
+            }
+        }
+        if (best_l >= 0) {
+            {
+                std::lock_guard<std::mutex> lk(move_mu);
+                read_l = best_l;
+                read_e = best_e;
+                read_b = copying == 0 ? 1 : 0;
+            }
+            move_cv.notify_one();
+        }
+    }
+}
+
+void DsparkDrafter::Impl::stop_following(const char* why) {
+    adapt = false;
+    basalt::log::warn("basalt deepseek41", "the drafter's experts do not follow the text any more: %s", why);
+}
+
+// The thread: an asked expert's gate, up and down matrices from the pack into the asked buffer.
+void DsparkDrafter::Impl::move_reads() {
+    for (;;) {
+        int l, e, b;
+        {
+            std::unique_lock<std::mutex> lk(move_mu);
+            move_cv.wait(lk, [&] { return move_quit || read_l >= 0; });
+            if (move_quit) return;
+            l = read_l;
+            e = read_e;
+            b = read_b;
+        }
+        bool ok = true;
+        for (int k = 0; k < 3 && ok; ++k)
+            ok = platform::pread_all(pack_fd, move_buf[b] + (size_t) k * exp_one, exp_one, exp_off[l][k] + (uint64_t) e * exp_one);
+        std::lock_guard<std::mutex> lk(move_mu);
+        if (ok) {
+            ready_l = l;
+            ready_e = e;
+            ready_b = b;
+        } else {
+            move_failed = true;
+        }
+        read_l = -1;
+    }
 }
 
 // The main model's output matrix and the Markov chain over the first `n` rows (row i is biased by the token before
@@ -168,6 +296,7 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     after(st, br_st, ev_br[0]);
     hc_mixes(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, rows, hca, hc_ws, coef_f[l & 1], br_st);
     hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, rows, kN, kEps, nullptr, normed, st);
+    if (adapt) route_full(l, rows);
     router(normed, s.router, s.router_bias, rows, ra, rlogits, ids, rw, st);
     kernels::native_quantize_q8_1(normed, sh_q1, kN, rows, st);
     after(st, br_st, ev_br[0]);
