@@ -29,7 +29,12 @@ namespace basalt::models::museglimmer {
 
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
-constexpr int kChunk = 2048;
+constexpr int kChunk = 4096;
+constexpr int kCheckpointGrid = 2048;
+/// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
+constexpr int prompt_grid(int64_t interval) {
+    return interval % kChunk ? kCheckpointGrid : kChunk;
+}
 
 /// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
 /// on an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows.

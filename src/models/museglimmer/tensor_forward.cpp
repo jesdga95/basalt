@@ -642,12 +642,13 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
     };
     if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) throw std::runtime_error("a card's stream failed before the prompt");
     const bool two = !r.beside && !r.between;
+    const int grid = prompt_grid(m_.flags().prompt_cache_every);
     int rows[2] = {}, done = t0, k = 0;
     try {
         for (int t = t0; t < r.n_tokens;) {
             const int64_t at = r.pos + t;
-            const int n = (int) std::min<int64_t>(r.n_tokens - t, (at / kChunk + 1) * kChunk - at);
-            if ((at + n - 1) % kChunk < kRows) break;   // decode windows read it
+            const int n = (int) std::min<int64_t>(r.n_tokens - t, (at / grid + 1) * grid - at);
+            if ((at + n - 1) % grid < kRows) break;   // decode windows read it
             finish(k, rows[k], done);
             if (t > t0 && r.stop && r.stop()) break;
             tensor_prompt(r.tokens + t, nullptr, n, at, k);

@@ -119,6 +119,17 @@ int main() {
         }
         CHECK(file_pieces(0, page) == kRingPieces);
         CHECK(file_pieces(UINT64_MAX, page) == kRingPieces);
+        // Single-card all-STQ packs use the banked file reader; peer, split, and non-STQ packs stay off it.
+        CHECK(stq_file_reader_allowed(1, false, true));
+        CHECK(!stq_file_reader_allowed(1, true, true));
+        CHECK(!stq_file_reader_allowed(2, false, true));
+        CHECK(!stq_file_reader_allowed(1, false, false));
+        CHECK(!stq_file_reader_allowed(0, false, true));
+        const uint64_t stq_slot = 11ull * (1ull << 20);
+        const int stq_pieces = file_pieces(stq_slot, page);
+        CHECK(stq_pieces < kRingPieces);
+        CHECK((uint64_t) stq_pieces * stq_slot >= file_stride(stq_slot, page) * kFileBanks * kFileBatch);
+        CHECK((uint64_t) (kRingPieces - stq_pieces) * stq_slot > 2 * GiB);
     }
     // a read's rows left short: nothing from one window before its stop on reads one, at the last layer either
     {
@@ -193,6 +204,26 @@ int main() {
     const int64_t pairs_chunk = (kAheadPairs + d.n_used - 1) / d.n_used;
     CHECK(chunk_bytes(d, (int) pairs_chunk, kLong) == workspace_bytes(d, (int) pairs_chunk) + ahead_bytes(d));
     CHECK(plan_chunk(d, workspace_bytes(d, 16384) + kMargin, kMargin, kLong).chunk < 16384);
+    // An STQ/EXL3 pack never starts the MMQ read-ahead ring: ahead_bytes is 0 (for both tier_reserve and chunk_bytes),
+    // while MMQ packs keep their full read-ahead reserve.
+    {
+        Dims s = d;
+        s.stq_dq_bytes = 300ull << 20;
+        s.native_experts = false;
+        CHECK(ahead_bytes(d) == kAheadSlots * d.expert_blob_bytes * kStageExperts && ahead_bytes(d) > 0);
+        CHECK(ahead_bytes(s) == 0);
+        CHECK(chunk_bytes(s, 16384, kLong) == workspace_bytes(s, 16384));
+        CHECK(chunk_bytes(s, (int) pairs_chunk, kLong) == workspace_bytes(s, (int) pairs_chunk));
+        CHECK(plan_chunk(s, workspace_bytes(s, 16384) + kMargin, kMargin, kLong).chunk == 16384);
+        CHECK(per_token_bytes(s) == per_token_bytes(d) + 2 * (uint64_t) d.n_embd - (uint64_t) d.n_embd * 36 / 32);
+        // Mixed STQ + native packs skip the MMQ read-ahead ring too, while counting both kinds' staging buffers.
+        Dims both = s;
+        both.native_experts = true;
+        CHECK(ahead_bytes(both) == 0);
+        CHECK(chunk_bytes(both, 16384, kLong) == workspace_bytes(both, 16384));
+        CHECK(fixed_bytes(both, 1024) - fixed_bytes(s, 1024) == 2 * (kStageExperts - 1) * d.expert_blob_bytes);
+        CHECK(per_token_bytes(both) == per_token_bytes(s) + (uint64_t) d.n_embd * 36 / 32);
+    }
     // the batched attention is a prompt workspace: it counts in every chunk, so the room a tier leaves beside a short
     // read (the short chunk's workspaces and kShortMargin) holds it, and a chunk is never planned without it
     {
