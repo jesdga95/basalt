@@ -222,10 +222,10 @@ placement therefore differs from the RTX 5090 + RTX 5060 Ti peer runs above):
 
 ```sh
 bin/basalt-bench --model Hy4.1-Flash-STQ-4.000bpw-exp.basalt --kld 100 --kld-base hy41flash-bf16-base.kld \
-    --kv fp16 --gpu 0,1 --gpu-mode split -- --ple-io ram
+    -- --kv fp16 --gpu 0,1 --gpu-mode split --ple-io ram
 ```
 
-Decode smoke check with DFly2.1 active on the same two RTX PRO 6000 cards (`basalt-bench -t conv,struct,prose --seed 1 --kv fp16 --gpu 0,1 --gpu-mode split -- --ple-io ram`):
+Decode smoke check with DFly2.1 active on the same two RTX PRO 6000 cards (`basalt-bench --model Hy4.1-Flash-STQ-4.000bpw-exp.basalt -t conv,struct,prose --seed 1 -- --kv fp16 --gpu 0,1 --gpu-mode split --ple-io ram`):
 
 | Pack | Conversation (tok/s, accept %, draft len) | Structured (tok/s, accept %, draft len) | Prose (tok/s, accept %, draft len) |
 | --- | ---: | ---: | ---: |
