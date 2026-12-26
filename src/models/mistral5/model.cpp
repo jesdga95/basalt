@@ -136,9 +136,9 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
     res.homes = sizing.need + sizing.prompt_room;
     res.per_off = sizing.prompt_room ? 2 * sizing.slot : 0;
-    // attach() still needs the full sum for plan_ext(). On reclaim the session is already
-    // backed, so a copies-only tier needs just the module allowance above its free floor.
-    res.beside_homes = res.homes - kModuleRoom;
+    // Elastic ext_ copy slots live inside the idle prompt workspace during decode and are shrunk on demand by
+    // PromptPath::begin(), so beside_homes reserves only the session/KV/scratch room (not the 8K prompt chunk).
+    res.beside_homes = res.copies > kModuleRoom ? res.copies - kModuleRoom : 0;
     res.modules = kModuleRoom;
     return res;
 }
@@ -717,6 +717,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
         s.mxfp4_sector_layers = g.n_moe;
+    if (req.gpus.cards.size() <= 1 && req.expert_cache <= 0 && !req.diag_tier_frozen &&
+        req.diag_tier_ram < 0 && req.diag_tier_vram < 0)
+        s.weight_home_copies = true;
+    if (req.gpus.cards.size() <= 1 && !req.diag_tier_frozen && req.diag_tier_ram < 0 && req.diag_tier_vram < 0)
+        s.prefer_copy_on_cold_tie = true;
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -791,10 +796,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     prompt_peer_windows_ = !tier_->peers().empty() && !req.reproducible && !req.diag_tier_frozen &&
                            prompt_peer_resident(tier_->gpu_slots(), (int64_t) pack_.geo.n_expert * pack_.geo.n_moe,
                                                 tier_->peer_homes(), pack_.geo.n_expert);
-    // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
-    // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
-    // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of
-    // now: copies beside the homes that a shrink drops free far more than their staging takes (every layer against two).
+    // With homes on the card the base homes cannot be lent; elastic ext_ copy slots beside them shrink on demand
+    // during PromptPath::begin(), so KV growth credits ext_ toward this soft prompt reserve target (and drops any
+    // remaining soft headroom down to free_floor() before shrinking or refusing). Copies-only, a prompt borrows the
+    // copies (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds
+    // no copy of now: copies beside the homes that a shrink drops free far more than their staging takes.
     if (tier_->main_card_homes() == 0) prompt_reserve_bytes_ = 0;
     if (prompt_reserve_bytes_ > 0) {
         int max_off = 0;

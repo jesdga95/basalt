@@ -69,8 +69,6 @@ __device__ __forceinline__ void cp_async_mbar_noinc(uint64_t* b) {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su32(b)) : "memory");
 }
 
-__device__ __forceinline__ void consumer_sync() { asm volatile("bar.sync 1, 256;" ::: "memory"); }
-
 __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
     return *reinterpret_cast<const uint32_t*>(&h);
@@ -104,8 +102,7 @@ __device__ __forceinline__ int swz_bf16(int row, int col) { return col ^ ((row &
 constexpr int kTcC = 16;          // tokens per chunk
 constexpr int kTcN = 3;           // Householder steps per token
 constexpr int kTcM = kTcC * kTcN; // 48 steps per chunk
-constexpr int kTcVTile = 16;      // V rows per CTA (4 CTAs/head => 48 CTAs for 12 heads)
-constexpr int kTcCWarps = 8;      // consumer warps (each owns 16 K-cols of S)
+constexpr int kTcCWarps = 8;      // consumer warps per 16-row V tile (each owns 16 K-cols of S)
 constexpr int kTcStages = 2;      // double-buffered Stage B input stages
 constexpr int kUtLd = 56;         // 112 B: 16B-aligned and 8-row bank-conflict-free for ldmatrix
 constexpr int kWallLd = 24;       // 48 B: 8B-aligned and bank-conflict-free reduction reads
@@ -138,8 +135,9 @@ struct StageASmem {
     float g_end;                               // 4 B
 };                                             // Total: ~25.5 KiB (3 CTAs/SM!)
 
+template <bool PackedRec>
 __global__ void __launch_bounds__(256)
-gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
+gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, int64_t ld, const float* __restrict__ ab, int64_t ld_ab,
                            int rows, int heads, int n_chunks, PackedPre* __restrict__ pre) {
     __shared__ StageASmem sm;
     bk::pdl_wait();
@@ -150,8 +148,7 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
     const int ci = idx / heads, h = idx % heads;
     const int r0 = ci * kTcC;
     const int bn = min(kTcC, rows - r0);
-    const int qc = heads * kGdpK, kc = heads * kTcN * kGdpK;
-    const int cols = qc + kc + heads * kTcN * kGdpV;
+    const int qc = heads * kGdpK;
     const int ab_rec_off = heads * (1 + kTcN) + h * 16;
 
     // 1. Load Q[16][128] and K[48][128] directly from global -> convert to swizzled BF16 in SMEM.
@@ -159,7 +156,7 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
         const int rr = tid >> 4, cc = (tid & 15) << 3;
         uint4 qv = make_uint4(0, 0, 0, 0);
         if (rr < bn) {
-            const float* src = conv + (size_t) (r0 + rr) * cols + (size_t) h * kGdpK + cc;
+            const float* src = conv + (size_t) (r0 + rr) * (size_t) ld + (size_t) h * kGdpK + cc;
             const float4 f0 = *reinterpret_cast<const float4*>(src);
             const float4 f1 = *reinterpret_cast<const float4*>(src + 4);
             qv = make_uint4(pack_bf16x2(f0.x, f0.y), pack_bf16x2(f0.z, f0.w),
@@ -172,7 +169,7 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
             const int tok = p / kTcN, j = p % kTcN;
             uint4 kv = make_uint4(0, 0, 0, 0);
             if (tok < bn) {
-                const float* src = conv + (size_t) (r0 + tok) * cols + qc + ((size_t) h * kTcN + j) * kGdpK + cc;
+                const float* src = conv + (size_t) (r0 + tok) * (size_t) ld + qc + ((size_t) h * kTcN + j) * kGdpK + cc;
                 const float4 f0 = *reinterpret_cast<const float4*>(src);
                 const float4 f1 = *reinterpret_cast<const float4*>(src + 4);
                 kv = make_uint4(pack_bf16x2(f0.x, f0.y), pack_bf16x2(f0.z, f0.w),
@@ -185,8 +182,16 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
     if (wl == 0 && lane < kTcC) {
         float gv = 1.0f, b0 = 0.f, b1 = 0.f, b2 = 0.f;
         if (lane < bn) {
-            const float4 abf = *reinterpret_cast<const float4*>(ab + (size_t) (r0 + lane) * ld_ab + ab_rec_off);
-            gv = abf.x; b0 = abf.y; b1 = abf.z; b2 = abf.w;
+            if constexpr (PackedRec) {
+                const float4 abf = *reinterpret_cast<const float4*>(ab + (size_t) (r0 + lane) * ld_ab + ab_rec_off);
+                gv = abf.x; b0 = abf.y; b1 = abf.z; b2 = abf.w;
+            } else {
+                const float* abr = ab + (size_t) (r0 + lane) * ld_ab;
+                gv = abr[h];
+                b0 = abr[heads + h * kTcN + 0];
+                b1 = abr[heads + h * kTcN + 1];
+                b2 = abr[heads + h * kTcN + 2];
+            }
         }
         const bool pos_g = (gv > 1e-30f);
         float lg = pos_g ? __logf(gv) : 0.f;
@@ -390,86 +395,113 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
 }
 
 // ---- Stage B: Recurrent across chunks (ZERO KK^T, QK^T, inv, cvt inside loop!) -------------------------------------
-struct StageBStage {
-    PackedPre pre;                           // 21264 B
-    alignas(16) float V[kTcM][kTcVTile];     // 3072 B
-};                                           // Total: 24336 B (double-buffered = 48672 B)
+// VTile=16: 4 CTAs/head, 8 consumer warps (256 threads) + 1 producer warp, 77,632 B SMEM.
+// VTile=32: 2 CTAs/head (1 wave for H=24 on <=95 SM GPUs; 2x fewer PackedPre reads), 16 consumer warps (512 threads)
+//   + 1 producer warp, compact XOR-swizzled w_all[4][8][32][16] (96,320 B SMEM <= 101,376 B SM120 cap).
+__device__ __forceinline__ int swz_wall32(int vrow, int col) { return col ^ ((vrow & 4) << 1); }
 
-struct StageBWork {
-    alignas(16) __nv_bfloat16 w_all[4][kTcCWarps][16][kWallLd]; // 24576 B (bank-conflict-free)
-    alignas(16) __nv_bfloat16 Rb[kTcM][kTcVTile];               // 1536 B
-    alignas(16) __nv_bfloat16 Ut[kTcVTile][kUtLd];              // 1792 B (bank-conflict-free)
-    alignas(16) float sq[kTcC][kTcVTile];                       // 1024 B
-};                                                              // Total: 28928 B
+template <int VTile>
+struct StageBStageT {
+    static constexpr int kVHalves = VTile / 16;
+    PackedPre pre;                                         // 21264 B
+    alignas(16) float V[kVHalves][kTcM][16];               // 3072 B (V16) or 6144 B (V32)
+};
 
-struct StageBSmem {
-    alignas(16) StageBStage stg[kTcStages]; // 48672 B
-    alignas(16) uint64_t full[kTcStages];   // 16 B
-    alignas(16) uint64_t empty[kTcStages];  // 16 B
-    alignas(16) StageBWork wk;              // 28928 B
-};                                          // Total: 77632 B (75.8 KiB <= 101376 B SM120 limit)
+template <int VTile>
+struct StageBWorkT {
+    static constexpr int kVHalves = VTile / 16;
+    static constexpr int kWallCol = (VTile == 32) ? 16 : kWallLd;
+    alignas(16) __nv_bfloat16 w_all[4][kTcCWarps][VTile][kWallCol];   // 24576 B (V16) or 32768 B (V32)
+    alignas(16) __nv_bfloat16 Rb[kVHalves][kTcM][16];                 // 1536 B (V16) or 3072 B (V32)
+    alignas(16) __nv_bfloat16 Ut[kVHalves][16][kUtLd];                // 1792 B (V16) or 3584 B (V32)
+    alignas(16) float sq[kVHalves][kTcC][16];                         // 1024 B (V16) or 2048 B (V32)
+};
 
-__global__ void __launch_bounds__((kTcCWarps + 1) * 32, 1)
-gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __restrict__ conv,
+template <int VTile>
+struct StageBSmemT {
+    alignas(16) StageBStageT<VTile> stg[kTcStages];
+    alignas(16) uint64_t full[kTcStages];
+    alignas(16) uint64_t empty[kTcStages];
+    alignas(16) StageBWorkT<VTile> wk;
+};
+
+static_assert(sizeof(StageBSmemT<16>) <= 101376, "StageBSmemT<16> exceeds SM120 dynamic SMEM cap");
+static_assert(sizeof(StageBSmemT<32>) <= 101376, "StageBSmemT<32> exceeds SM120 dynamic SMEM cap");
+
+template <int VTile>
+__global__ void __launch_bounds__(((VTile / 16) * kTcCWarps + 1) * 32, 1)
+gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __restrict__ conv, int64_t ld,
                            const float* state, float* state_out, int rows, int heads,
                            int n_chunks, float* __restrict__ out) {
+    static_assert(VTile == 16 || VTile == 32, "StageB supports VTile 16 or 32");
+    constexpr int kVHalves = VTile / 16;
+    constexpr int kCWarps = kVHalves * kTcCWarps;   // 8 (V16) or 16 (V32)
+    constexpr int kCThreads = kCWarps * 32;         // 256 (V16) or 512 (V32)
     extern __shared__ __align__(16) uint8_t smem_raw[];
-    StageBSmem& sm = *reinterpret_cast<StageBSmem*>(smem_raw);
+    StageBSmemT<VTile>& sm = *reinterpret_cast<StageBSmemT<VTile>*>(smem_raw);
     bk::pdl_wait();
 
     const int tid = threadIdx.x;
     const int lane = tid & 31, wl = tid >> 5;
     const int g = lane >> 2, t = lane & 3;
-    constexpr int v_ctas = kGdpV / kTcVTile;
+    constexpr int v_ctas = kGdpV / VTile;
     const int h = (int) blockIdx.x / v_ctas;
-    const int v0 = ((int) blockIdx.x % v_ctas) * kTcVTile;
+    const int v0 = ((int) blockIdx.x % v_ctas) * VTile;
     const int qc = heads * kGdpK, kc = heads * kTcN * kGdpK;
-    const int cols = qc + kc + heads * kTcN * kGdpV;
 
-    constexpr int kVChunks = kTcN * (kTcVTile / 4); // 12
-    constexpr int kProdArrivals = 1 + kVChunks;       // lane 0: 1 bulk_copy of PackedPre + 12 lanes V
+    constexpr int kVChunks = kTcN * (VTile / 4);    // 12 (V16) or 24 (V32)
+    constexpr int kProdArrivals = 1 + kVChunks;     // 13 (V16) or 25 (V32) <= 32
+
+    auto c_sync = []() {
+        if constexpr (kCThreads == 256) asm volatile("bar.sync 1, 256;" ::: "memory");
+        else asm volatile("bar.sync 1, 512;" ::: "memory");
+    };
 
     if (tid == 0) {
         for (int i = 0; i < kTcStages; ++i) {
             mbar_init(&sm.full[i], kProdArrivals);
-            mbar_init(&sm.empty[i], kTcCWarps);
+            mbar_init(&sm.empty[i], kCWarps);
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
 
-    if (wl == kTcCWarps) {
+    if (wl == kCWarps) {
         if (lane >= kProdArrivals) return;
         const PackedPre* hp = pre + (size_t) h * n_chunks;
         for (int ci = 0; ci < n_chunks; ++ci) {
             const int sl = ci & 1;
             if (ci >= kTcStages) mbar_wait(&sm.empty[sl], ((ci / kTcStages) - 1) & 1);
-            StageBStage& dst = sm.stg[sl];
+            StageBStageT<VTile>& dst = sm.stg[sl];
             if (lane == 0) {
                 const uint32_t bytes = (uint32_t) sizeof(PackedPre);
                 mbar_expect(&sm.full[sl], bytes);
                 bulk_copy(&dst.pre, hp + ci, bytes, &sm.full[sl]);
             } else {
                 const int vid = lane - 1;
-                const int j = vid / (kTcVTile / 4);
-                const int vo = (vid % (kTcVTile / 4)) * 4;
+                const int j = vid / (VTile / 4);
+                const int vo_all = (vid % (VTile / 4)) * 4;
+                const int vh = vo_all >> 4;
+                const int vo = vo_all & 15;
                 const int r0 = ci * kTcC;
                 const int bn = min(kTcC, rows - r0);
-                const float* src = conv + (size_t) r0 * cols + qc + kc + ((size_t) h * kTcN + j) * kGdpV + v0 + vo;
-                for (int r = 0; r < bn; ++r) {
-                    cp_async16_cg(&dst.V[r * kTcN + j][vo], src);
-                    src += cols;
-                }
+                const float* src =
+                    conv + (size_t) r0 * (size_t) ld + qc + kc + ((size_t) h * kTcN + j) * kGdpV + v0 + vo_all;
+                for (int r = 0; r < bn; ++r)
+                    cp_async16_cg(&dst.V[vh][r * kTcN + j][vo], src + (size_t) r * (size_t) ld);
                 cp_async_mbar_noinc(&sm.full[sl]);
             }
         }
         return;
     }
 
-    const int kw0 = wl * 16;
+    const int vh = (kVHalves == 1) ? 0 : (wl >> 3);
+    const int kw = wl & 7;
+    const int kw0 = kw * 16;
+    const int vbase = v0 + vh * 16;
     float s0[4], s1[4];
     {
-        const int sr0 = v0 + g, sr1 = v0 + g + 8;
+        const int sr0 = vbase + g, sr1 = vbase + g + 8;
         const float* sptr0 = state + ((size_t) h * kGdpV + sr0) * kGdpK + kw0 + 2 * t;
         const float* sptr1 = state + ((size_t) h * kGdpV + sr1) * kGdpK + kw0 + 2 * t;
         const float2 f00 = *reinterpret_cast<const float2*>(sptr0);
@@ -493,14 +525,17 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
         mbar_wait(&sm.full[sl], (ci / kTcStages) & 1);
         const int r0 = ci * kTcC;
         const int bn = min(kTcC, rows - r0);
-        StageBStage& in = sm.stg[sl];
-        StageBWork& wk = sm.wk;
+        StageBStageT<VTile>& in = sm.stg[sl];
+        StageBWorkT<VTile>& wk = sm.wk;
 
         if (bn < kTcC) {
-            for (int r = bn; r < kTcC; ++r)
-                for (int j = 0; j < kTcN; ++j)
-                    if (tid < kTcVTile) in.V[r * kTcN + j][tid] = 0.f;
-            consumer_sync();
+            if (tid < VTile) {
+                const int zvh = tid >> 4, zvo = tid & 15;
+                for (int r = bn; r < kTcC; ++r)
+                    for (int j = 0; j < kTcN; ++j)
+                        in.V[zvh][r * kTcN + j][zvo] = 0.f;
+            }
+            c_sync();
         }
 
         // 1. SQ^T + all 3 SK^T blocks from FP32 S[16][16] (zero shuffles) -> single reduction barrier.
@@ -510,10 +545,22 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
         s_hi[2] = pack_bf16x2(s1[0], s1[1]);
         s_hi[3] = pack_bf16x2(s1[2], s1[3]);
         auto store_wall = [&](int slot, const float d0[4], const float d1[4]) {
-            *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][wl][g][2 * t]) = __floats2bfloat162_rn(d0[0], d0[1]);
-            *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][wl][g + 8][2 * t]) = __floats2bfloat162_rn(d0[2], d0[3]);
-            *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][wl][g][8 + 2 * t]) = __floats2bfloat162_rn(d1[0], d1[1]);
-            *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][wl][g + 8][8 + 2 * t]) = __floats2bfloat162_rn(d1[2], d1[3]);
+            const int vr0 = vh * 16 + g, vr1 = vh * 16 + g + 8;
+            if constexpr (VTile == 32) {
+                *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][kw][vr0][swz_wall32(vr0, 2 * t)]) =
+                    __floats2bfloat162_rn(d0[0], d0[1]);
+                *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][kw][vr1][swz_wall32(vr1, 2 * t)]) =
+                    __floats2bfloat162_rn(d0[2], d0[3]);
+                *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][kw][vr0][swz_wall32(vr0, 8 + 2 * t)]) =
+                    __floats2bfloat162_rn(d1[0], d1[1]);
+                *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][kw][vr1][swz_wall32(vr1, 8 + 2 * t)]) =
+                    __floats2bfloat162_rn(d1[2], d1[3]);
+            } else {
+                *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][kw][vr0][2 * t]) = __floats2bfloat162_rn(d0[0], d0[1]);
+                *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][kw][vr1][2 * t]) = __floats2bfloat162_rn(d0[2], d0[3]);
+                *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][kw][vr0][8 + 2 * t]) = __floats2bfloat162_rn(d1[0], d1[1]);
+                *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][kw][vr1][8 + 2 * t]) = __floats2bfloat162_rn(d1[2], d1[3]);
+            }
         };
         const int br = lane & 7, bc = kw0 + (((lane >> 3) & 1) << 3);
         {
@@ -531,72 +578,79 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
             run_one(2, &in.pre.K[0][0], 16);
             run_one(3, &in.pre.K[0][0], 32);
         }
-        consumer_sync();
+        c_sync();
         {
-            const int cube = tid >> 6;
-            const int ctid = tid & 63;
+            const int rvh = (kVHalves == 1) ? 0 : (tid >> 8);
+            const int ltid = tid & 255;
+            const int cube = ltid >> 6;
+            const int ctid = ltid & 63;
             const int cvr = ctid >> 2;
             const int ct4 = (ctid & 3) << 2;
+            const int wvr = rvh * 16 + cvr;
+            const int wcol = (VTile == 32) ? swz_wall32(wvr, ct4) : ct4;
             float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
             for (int w = 0; w < kTcCWarps; ++w) {
-                const uint2 v = *reinterpret_cast<const uint2*>(&wk.w_all[cube][w][cvr][ct4]);
+                const uint2 v = *reinterpret_cast<const uint2*>(&wk.w_all[cube][w][wvr][wcol]);
                 const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
                 const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
                 sum.x += f0.x; sum.y += f0.y; sum.z += f1.x; sum.w += f1.y;
             }
             if (cube == 0) {
-                wk.sq[ct4 + 0][cvr] = in.pre.eg[ct4 + 0] * sum.x;
-                wk.sq[ct4 + 1][cvr] = in.pre.eg[ct4 + 1] * sum.y;
-                wk.sq[ct4 + 2][cvr] = in.pre.eg[ct4 + 2] * sum.z;
-                wk.sq[ct4 + 3][cvr] = in.pre.eg[ct4 + 3] * sum.w;
+                wk.sq[rvh][ct4 + 0][cvr] = in.pre.eg[ct4 + 0] * sum.x;
+                wk.sq[rvh][ct4 + 1][cvr] = in.pre.eg[ct4 + 1] * sum.y;
+                wk.sq[rvh][ct4 + 2][cvr] = in.pre.eg[ct4 + 2] * sum.z;
+                wk.sq[rvh][ct4 + 3][cvr] = in.pre.eg[ct4 + 3] * sum.w;
             } else {
                 const int pbase = (cube - 1) * 16 + ct4;
-                const float* vp = &in.V[pbase][cvr];
-                wk.Rb[pbase + 0][cvr] = __float2bfloat16_rn(in.pre.beta[pbase + 0] * (vp[0 * kTcVTile] - in.pre.eg[(pbase + 0) / kTcN] * sum.x));
-                wk.Rb[pbase + 1][cvr] = __float2bfloat16_rn(in.pre.beta[pbase + 1] * (vp[1 * kTcVTile] - in.pre.eg[(pbase + 1) / kTcN] * sum.y));
-                wk.Rb[pbase + 2][cvr] = __float2bfloat16_rn(in.pre.beta[pbase + 2] * (vp[2 * kTcVTile] - in.pre.eg[(pbase + 2) / kTcN] * sum.z));
-                wk.Rb[pbase + 3][cvr] = __float2bfloat16_rn(in.pre.beta[pbase + 3] * (vp[3 * kTcVTile] - in.pre.eg[(pbase + 3) / kTcN] * sum.w));
+                wk.Rb[rvh][pbase + 0][cvr] = __float2bfloat16_rn(
+                    in.pre.beta[pbase + 0] * (in.V[rvh][pbase + 0][cvr] - in.pre.eg[(pbase + 0) / kTcN] * sum.x));
+                wk.Rb[rvh][pbase + 1][cvr] = __float2bfloat16_rn(
+                    in.pre.beta[pbase + 1] * (in.V[rvh][pbase + 1][cvr] - in.pre.eg[(pbase + 1) / kTcN] * sum.y));
+                wk.Rb[rvh][pbase + 2][cvr] = __float2bfloat16_rn(
+                    in.pre.beta[pbase + 2] * (in.V[rvh][pbase + 2][cvr] - in.pre.eg[(pbase + 2) / kTcN] * sum.z));
+                wk.Rb[rvh][pbase + 3][cvr] = __float2bfloat16_rn(
+                    in.pre.beta[pbase + 3] * (in.V[rvh][pbase + 3][cvr] - in.pre.eg[(pbase + 3) / kTcN] * sum.w));
             }
         }
-        consumer_sync();
+        c_sync();
 
-        // 2. Parallel U_scaled = T_s @ R (warps 0..5) and o_intra = Q_tilde @ R (warps 6..7) with float2 stores.
-        if (wl < 6) {
-            const int blk = wl >> 1, half = (wl & 1) * 8;
+        // 2. Parallel U_scaled = T_s @ R (kw 0..5) and o_intra = Q_tilde @ R (kw 6..7) with float2 stores.
+        if (kw < 6) {
+            const int blk = kw >> 1, half = (kw & 1) * 8;
             const int rb = blk * 16;
             const int tb0 = (blk * (blk + 1)) >> 1;
             float d[4] = {0.f, 0.f, 0.f, 0.f};
             for (int cbi = 0; cbi <= blk; ++cbi)
-                mm16x8(&in.pre.Tinv[tb0 + cbi][0][0], 16, &wk.Rb[cbi * 16][0], kTcVTile, half, d);
+                mm16x8(&in.pre.Tinv[tb0 + cbi][0][0], 16, &wk.Rb[vh][cbi * 16][0], 16, half, d);
             const int c0_ = half + 2 * t, c1_ = c0_ + 1;
             const int p0_ = rb + g, p1_ = rb + g + 8;
-            wk.Ut[c0_][p0_] = __float2bfloat16_rn(d[0]);
-            wk.Ut[c1_][p0_] = __float2bfloat16_rn(d[1]);
-            wk.Ut[c0_][p1_] = __float2bfloat16_rn(d[2]);
-            wk.Ut[c1_][p1_] = __float2bfloat16_rn(d[3]);
+            wk.Ut[vh][c0_][p0_] = __float2bfloat16_rn(d[0]);
+            wk.Ut[vh][c1_][p0_] = __float2bfloat16_rn(d[1]);
+            wk.Ut[vh][c0_][p1_] = __float2bfloat16_rn(d[2]);
+            wk.Ut[vh][c1_][p1_] = __float2bfloat16_rn(d[3]);
         } else {
-            const int half = (wl - 6) * 8;
+            const int half = (kw - 6) * 8;
             float o[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int p0 = 0; p0 < kTcM; p0 += 16)
-                mm16x8(&in.pre.QK[0][p0], kTcM, &wk.Rb[p0][0], kTcVTile, half, o);
+                mm16x8(&in.pre.QK[0][p0], kTcM, &wk.Rb[vh][p0][0], 16, half, o);
             if (out) {
                 const int c0_ = half + 2 * t;
                 if (g < bn) {
-                    const float2 ov = make_float2((wk.sq[g][c0_] + o[0]) * qscale, (wk.sq[g][c0_ + 1] + o[1]) * qscale);
-                    *reinterpret_cast<float2*>(&out[((size_t) (r0 + g) * heads + h) * kGdpV + v0 + c0_]) = ov;
+                    const float2 ov = make_float2((wk.sq[vh][g][c0_] + o[0]) * qscale, (wk.sq[vh][g][c0_ + 1] + o[1]) * qscale);
+                    *reinterpret_cast<float2*>(&out[((size_t) (r0 + g) * heads + h) * kGdpV + vbase + c0_]) = ov;
                 }
                 if (g + 8 < bn) {
                     const float2 ov =
-                        make_float2((wk.sq[g + 8][c0_] + o[2]) * qscale, (wk.sq[g + 8][c0_ + 1] + o[3]) * qscale);
-                    *reinterpret_cast<float2*>(&out[((size_t) (r0 + g + 8) * heads + h) * kGdpV + v0 + c0_]) = ov;
+                        make_float2((wk.sq[vh][g + 8][c0_] + o[2]) * qscale, (wk.sq[vh][g + 8][c0_ + 1] + o[3]) * qscale);
+                    *reinterpret_cast<float2*>(&out[((size_t) (r0 + g + 8) * heads + h) * kGdpV + vbase + c0_]) = ov;
                 }
             }
         }
-        consumer_sync();
+        c_sync();
 
-        // 3. Software-pipelined S = g_end * S + U_scaled^T @ K with bank-conflict-free Ut[16][56].
+        // 3. Software-pipelined S = g_end * S + U_scaled^T @ K with bank-conflict-free Ut[vh][16][56].
         const float ge = in.pre.g_end;
         s0[0] *= ge; s0[1] *= ge; s0[2] *= ge; s0[3] *= ge;
         s1[0] *= ge; s1[1] *= ge; s1[2] *= ge; s1[3] *= ge;
@@ -604,7 +658,7 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
 #pragma unroll
         for (int s_ = 0; s_ < 3; ++s_) {
             const int p0 = s_ * 16;
-            ldsm_x4(a[s_], &wk.Ut[lane & 15][p0 + ((lane >> 4) << 3)]);
+            ldsm_x4(a[s_], &wk.Ut[vh][lane & 15][p0 + ((lane >> 4) << 3)]);
             const int pr = p0 + (lane & 15);
             ldsm_x2_trans(b0[s_], &in.pre.K[pr][swz_bf16(pr, kw0)]);
             ldsm_x2_trans(b1[s_], &in.pre.K[pr][swz_bf16(pr, kw0 + 8)]);
@@ -618,12 +672,12 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncwarp();
         if (lane == 0) mbar_arrive(&sm.empty[sl]);
-        consumer_sync();
+        c_sync();
     }
 
     // Store final FP32 S[16][128] (in-place safe).
     {
-        const int sr0 = v0 + g, sr1 = v0 + g + 8;
+        const int sr0 = vbase + g, sr1 = vbase + g + 8;
         float* optr0 = state_out + ((size_t) h * kGdpV + sr0) * kGdpK + kw0 + 2 * t;
         float* optr1 = state_out + ((size_t) h * kGdpV + sr1) * kGdpK + kw0 + 2 * t;
         *reinterpret_cast<float2*>(optr0) = make_float2(s0[0], s0[1]);
@@ -633,64 +687,117 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
     }
 }
 
+template <int VTile>
+void launch_stage_b(int dev, const PackedPre* ws, const float* conv_s, int64_t ld, const float* st_in, float* state_out,
+                    int sn, int heads, int n_chunks, float* out_s, cudaStream_t st) {
+    constexpr size_t kSmemB = sizeof(StageBSmemT<VTile>);
+    constexpr int kSlot = (VTile == 32) ? 1 : 0;
+    constexpr int kCWarps = (VTile / 16) * kTcCWarps;
+    static std::atomic<int> set_smem[64][2];
+    const bool cached = dev >= 0 && dev < 64;
+    if (!cached || (int) kSmemB > set_smem[dev][kSlot].load(std::memory_order_acquire)) {
+        if (const cudaError_t e = cudaFuncSetAttribute(gdp_scan_tc_stage_b_kernel<VTile>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemB);
+            e != cudaSuccess)
+            throw std::runtime_error(std::string("mistral5 gdp_scan_tc_stage_b smem: ") + cudaGetErrorString(e));
+        if (cached) set_smem[dev][kSlot].store((int) kSmemB, std::memory_order_release);
+    }
+    const dim3 grid((unsigned) (heads * (kGdpV / VTile)));
+    bk::launch_pdl(gdp_scan_tc_stage_b_kernel<VTile>, grid, dim3((kCWarps + 1) * 32), kSmemB, st, ws, conv_s, ld, st_in,
+                   state_out, sn, heads, n_chunks, out_s);
+    check_tc("gdp_scan_tc_stage_b");
+}
+
+int device_sm_count(int dev) {
+    static std::atomic<int> cached_sms[64];
+    if (dev >= 0 && dev < 64) {
+        int s = cached_sms[dev].load(std::memory_order_acquire);
+        if (s > 0) return s;
+        if (cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && s > 0) {
+            cached_sms[dev].store(s, std::memory_order_release);
+            return s;
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
-void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
-                     int rows, const GdpShape& s, float* out, void* stream, void* scratch, size_t scratch_bytes) {
+void gdp_scan_tc(const float* conv, int64_t ld, float* ab, int64_t ld_ab, const float* state, float* state_out,
+                 int rows, const GdpShape& s, float* out, void* stream, void* scratch, size_t scratch_bytes,
+                 bool ab_packed_rec, int force_vtile) {
     if (rows <= 0 || s.heads <= 0) return;
-    const bool aligned = ((ld_ab & 3) == 0) && (ld_ab >= (int64_t) s.heads * (1 + s.n + s.rec_n())) &&
+    const int64_t full_ab = (int64_t) s.heads * (1 + s.n + s.rec_n());
+    if (!conv || !ab || !state || !state_out || ld < s.conv_cols() || ld_ab < full_ab)
+        throw std::runtime_error("mistral5 gdp_scan_tc: null buffer or stride too small");
+    auto fallback = [&](const float* c_s, float* a_s, const float* s_in, float* s_out, int n, float* o_s) {
+        if (ab_packed_rec && ld == s.conv_cols()) {
+            gdp_scan_prompt_tp2(c_s, a_s, ld_ab, s_in, s_out, n, s, o_s, stream);
+            return;
+        }
+        if (!ab_packed_rec) gdp_gram(c_s, ld, a_s, ld_ab, n, s, stream);
+        gdp_scan_prompt(c_s, ld, a_s, ld_ab, s_in, s_out, n, s, o_s, stream);
+    };
+    const bool aligned = ((ld & 3) == 0) && ((ld_ab & 3) == 0) &&
                          ((reinterpret_cast<uintptr_t>(conv) & 15) == 0) &&
-                         ((reinterpret_cast<uintptr_t>(ab) & 15) == 0) &&
+                         (!ab_packed_rec || (reinterpret_cast<uintptr_t>(ab) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(state) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(state_out) & 15) == 0) &&
                          (!out || (reinterpret_cast<uintptr_t>(out) & 7) == 0);
     const size_t chunk_row_bytes = (size_t) s.heads * sizeof(PackedPre);
-    if (rows < 64 || s.n != kTcN || !state || !state_out || !aligned || scratch == nullptr ||
+    if (rows < 64 || s.n != kTcN || !aligned || scratch == nullptr ||
         (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0 || scratch_bytes < 4 * chunk_row_bytes) {
-        gdp_scan_prompt_tp2(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
+        fallback(conv, ab, state, state_out, rows, out);
         return;
     }
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = -1;
+    const int sms = device_sm_count(dev);
+    const bool use_v32 = (force_vtile == 32) || (force_vtile == 0 && sms > 0 && s.heads * 4 > sms);
     const size_t max_chunks = scratch_bytes / chunk_row_bytes;
     const int strip_rows = (int) std::min<size_t>((size_t) rows, max_chunks * (size_t) kTcC);
     PackedPre* ws = reinterpret_cast<PackedPre*>(scratch);
-
     const cudaStream_t st = (cudaStream_t) stream;
-    constexpr size_t kSmemB = sizeof(StageBSmem);
-    static_assert(kSmemB <= 101376, "StageBSmem exceeds dynamic shared memory cap");
-    static std::atomic<int> set_smem[64];
-    const int64_t conv_cols = s.conv_cols();
     const int64_t out_cols = s.out_cols();
 
-    for (int r0 = 0; r0 < rows; r0 += strip_rows) {
-        const int sn = std::min(strip_rows, rows - r0);
-        const float* conv_s = conv + (size_t) r0 * (size_t) conv_cols;
-        const float* ab_s = ab + (size_t) r0 * (size_t) ld_ab;
+    for (int r0 = 0; r0 < rows; ) {
+        const int rem = rows - r0;
+        int sn = std::min(strip_rows, rem);
+        // For single-GPU raw-ab callers, avoid a <64-row tail strip when we can balance the final two strips (>=64 rows each).
+        if (!ab_packed_rec && rem > strip_rows && rem - strip_rows < 64 && rem >= 128) {
+            sn = ((rem / 2) + kTcC - 1) / kTcC * kTcC;
+            if (sn > strip_rows) sn = strip_rows;
+            if (rem - sn < 64) sn = ((rem - 64) / kTcC) * kTcC;
+        }
+        const float* conv_s = conv + (size_t) r0 * (size_t) ld;
+        float* ab_s = ab + (size_t) r0 * (size_t) ld_ab;
         const float* st_in = (r0 == 0) ? state : state_out;
         float* out_s = out ? (out + (size_t) r0 * (size_t) out_cols) : nullptr;
         if (sn < 64) {
-            gdp_scan_prompt_tp2(conv_s, ab_s, ld_ab, st_in, state_out, sn, s, out_s, stream);
+            fallback(conv_s, ab_s, st_in, state_out, sn, out_s);
+            r0 += sn;
             continue;
         }
         const int n_chunks = (sn + kTcC - 1) / kTcC;
-        bk::launch_pdl(gdp_scan_tc_stage_a_kernel, dim3((unsigned) (s.heads * n_chunks)), dim3(256), 0, st, conv_s,
-                       ab_s, ld_ab, sn, s.heads, n_chunks, ws);
+        if (ab_packed_rec) {
+            bk::launch_pdl(gdp_scan_tc_stage_a_kernel<true>, dim3((unsigned) (s.heads * n_chunks)), dim3(256), 0, st,
+                           conv_s, ld, ab_s, ld_ab, sn, s.heads, n_chunks, ws);
+        } else {
+            bk::launch_pdl(gdp_scan_tc_stage_a_kernel<false>, dim3((unsigned) (s.heads * n_chunks)), dim3(256), 0, st,
+                           conv_s, ld, ab_s, ld_ab, sn, s.heads, n_chunks, ws);
+        }
         check_tc("gdp_scan_tc_stage_a");
 
-        const bool cached = dev >= 0 && dev < 64;
-        if (!cached || (int) kSmemB > set_smem[dev].load(std::memory_order_acquire)) {
-            if (const cudaError_t e = cudaFuncSetAttribute(gdp_scan_tc_stage_b_kernel,
-                                                           cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemB);
-                e != cudaSuccess)
-                throw std::runtime_error(std::string("mistral5 gdp_scan_tc_stage_b smem: ") + cudaGetErrorString(e));
-            if (cached) set_smem[dev].store((int) kSmemB, std::memory_order_release);
-        }
-        const dim3 grid((unsigned) (s.heads * (kGdpV / kTcVTile)));
-        bk::launch_pdl(gdp_scan_tc_stage_b_kernel, grid, dim3((kTcCWarps + 1) * 32), kSmemB, st, ws, conv_s, st_in,
-                       state_out, sn, s.heads, n_chunks, out_s);
-        check_tc("gdp_scan_tc_stage_b");
+        if (use_v32) launch_stage_b<32>(dev, ws, conv_s, ld, st_in, state_out, sn, s.heads, n_chunks, out_s, st);
+        else launch_stage_b<16>(dev, ws, conv_s, ld, st_in, state_out, sn, s.heads, n_chunks, out_s, st);
+        r0 += sn;
     }
+}
+
+void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
+                     int rows, const GdpShape& s, float* out, void* stream, void* scratch, size_t scratch_bytes) {
+    gdp_scan_tc(conv, s.conv_cols(), const_cast<float*>(ab), ld_ab, state, state_out, rows, s, out, stream, scratch,
+                scratch_bytes, true, 16);
 }
 
 }  // namespace basalt::models::mistral5
