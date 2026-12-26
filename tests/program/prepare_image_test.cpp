@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -36,14 +37,18 @@ struct RecordedEmbed {
     float first = 0.0f;
 };
 
+struct ImageError {};
+
 struct FakeSession final : basalt::model::ModelSession {
-    bool mixed = false;
+    bool mixed = false, as_text = false;
     std::vector<RecordedEmbed> embeds;
     std::vector<RecordedEmbed> mixed_spans;
     int prefill_calls = 0;
     int decode_calls = 0;
     std::vector<int> text_parts;
     int pass_callbacks = 0;
+    int image_begins = 0, image_dones = 0, image_encodes = 0;
+    bool throw_image = false, throw_image_begin = false;
 
     int grid = 0;
     int64_t lag = 0, interval = 0;
@@ -62,6 +67,7 @@ struct FakeSession final : basalt::model::ModelSession {
 
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>&, int64_t) override { return {}; }
     bool prefill_mixed_images() const override { return mixed; }
+    bool prefill_pictures_as_text() const override { return as_text; }
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
 
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos,
@@ -88,6 +94,21 @@ struct FakeSession final : basalt::model::ModelSession {
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& req) override {
         ++decode_calls;
         if (req.next_token) *req.next_token = kEos;
+        return {};
+    }
+
+    void images_begin(const std::vector<ImageKvHold>&) override {
+        ++image_begins;
+        if (throw_image_begin) throw ImageError{};
+    }
+    void images_done() override { ++image_dones; }
+    basalt::model::Result encode_image(const uint8_t*, size_t, std::vector<float>& rows, int& n_rows,
+                                       basalt::model::ImageGrid& grid) override {
+        ++image_encodes;
+        if (throw_image) throw ImageError{};
+        rows.assign(kEmbd, 3.0f);
+        n_rows = 1;
+        grid = {1, 1};
         return {};
     }
 };
@@ -321,6 +342,36 @@ int main() {
         if (h.sess->mixed_spans.size() == 2) {
             CHECK(h.sess->mixed_spans[0].pos == 2 && h.sess->mixed_spans[0].n_rows == 4 && h.sess->mixed_spans[0].first == 5.0f);
             CHECK(h.sess->mixed_spans[1].pos == 6 && h.sess->mixed_spans[1].n_rows == 6 && h.sess->mixed_spans[1].first == 6.0f);
+        }
+    }
+
+    // A model that reads pictures as text gets them in its chunks, from the row a read starts at when that is inside a
+    // picture; a picture named without its rows is asked for when the read still needs one of them.
+    {
+        const std::vector<int64_t> ids = {1, 10, 10, 10, 10, 4, 10, 10, 5, 6};
+        const auto file = dir / "as_text.sve";
+        write_media(file, {{0xA1, 1, 4, 1.0f, false}, {0xC3, 1, 2, 2.0f, false}});
+        const auto spans = [](const Harness& h, const std::vector<RecordedEmbed>& want) {
+            return std::equal(h.sess->mixed_spans.begin(), h.sess->mixed_spans.end(), want.begin(), want.end(),
+                              [](const RecordedEmbed& a, const RecordedEmbed& b) {
+                                  return a.pos == b.pos && a.n_rows == b.n_rows && a.first == b.first;
+                              });
+        };
+        Harness whole;
+        whole.sess->as_text = true;
+        CHECK(whole.run_geni(file, ids) == Flow::next);
+        CHECK(whole.sess->embeds.empty() && whole.sess->prefill_calls == 1 && whole.sess->decode_calls == 1);
+        CHECK(spans(whole, {{1, 4, 1.0f}, {6, 2, 2.0f}}));
+        for (const bool named : {false, true}) {
+            Harness h(false, -1, 4);
+            h.sess->as_text = true;
+            h.rt->live = {1, 10, 10, 10};   // read up to the first picture's last row
+            h.rt->live_imgs = {whole.rt->req_imgs[0]};
+            h.rt->live_ok = true;
+            write_media(file, {{0xA1, 1, 4, 1.0f, named}, {0xC3, 1, 2, 2.0f, false}});
+            CHECK(h.run_geni(file, ids) == Flow::next);
+            CHECK(h.sess->embeds.empty() && h.sess->decode_calls == (named ? 0 : 1));
+            CHECK(spans(h, named ? std::vector<RecordedEmbed>{} : std::vector<RecordedEmbed>{{4, 1, 1.0f}, {6, 2, 2.0f}}));
         }
     }
 
@@ -663,6 +714,31 @@ int main() {
         out.close();
         CHECK(h.run_geni(path, {1, 10, 10, 4}) == Flow::next);
         CHECK(h.sess->prefill_calls == 0 && h.sess->decode_calls == 0);
+    }
+
+    // Every encoder command closes its model-owned memory scope, including malformed input and an escaping exception.
+    {
+        const auto image = dir / "scope image.bin";
+        const auto output = dir / "scope output.sve";
+        std::ofstream(image, std::ios::binary).put('x');
+        Harness h;
+        std::ostringstream command;
+        command << "ENC " << image << ' ' << output;
+        h.rt->enc_command(command.str());
+        CHECK(h.sess->image_begins == 1 && h.sess->image_dones == 1 && h.sess->image_encodes == 1);
+        h.rt->enc_command("ENC");
+        CHECK(h.sess->image_begins == 2 && h.sess->image_dones == 2 && h.sess->image_encodes == 1);
+        h.sess->throw_image = true;
+        bool threw = false;
+        try { h.rt->enc_command(command.str()); }
+        catch (const ImageError&) { threw = true; }
+        CHECK(threw && h.sess->image_begins == 3 && h.sess->image_dones == 3 && h.sess->image_encodes == 2);
+        h.sess->throw_image = false;
+        h.sess->throw_image_begin = true;
+        threw = false;
+        try { h.rt->enc_command("ENC"); }
+        catch (const ImageError&) { threw = true; }
+        CHECK(threw && h.sess->image_begins == 4 && h.sess->image_dones == 4 && h.sess->image_encodes == 2);
     }
 
     if (g_fail) {

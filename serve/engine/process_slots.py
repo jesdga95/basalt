@@ -11,7 +11,8 @@ from serve.engine.process_lines import request_err
 
 
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
-# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds.
+# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds - unless the
+# shared start is short beside the prompt and that conversation (`pick_slot`).
 SHARED_HEAD_MIN = 1024
 
 
@@ -525,7 +526,8 @@ class EngineSlots:
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
         slot (the longest held prefix, else an empty one, then the least recently used), then a free empty slot before
-        displacing an idle conversation of our own. Other sessions' occupied slots come last. None when none is free.
+        displacing an idle conversation of our own. A parallel agent can reclaim a shorter spare conversation
+        from an older, entirely idle session first. None when none is free.
         With `pin_session` (per-request `x-session-conversations: 1`), the session stays on its own slot: waits if
         that slot is busy and reuses it on a new conversation rather than taking an unowned slot.
         A session may also continue its own latest turn checkpoint when the client omits the reply's thinking.
@@ -548,7 +550,8 @@ class EngineSlots:
 
         def held_prefix(b):
             m = meet[b]
-            own_turn = b in turns and session is not None and self.slot_owner.get(b) == session
+            # Rank an unowned turn for a sessionless chat before choosing the best slot.
+            own_turn = b in turns and self.slot_owner.get(b) == session
             return m if 0 < m < size and (m >= self.slot_held[b] or own_turn) else 0
 
         def shared_head(b):
@@ -568,6 +571,17 @@ class EngineSlots:
                 return prefer
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
+        def place(pool: list[int]) -> int:
+            # a short shared start is not worth the longer conversation it would overwrite while a slot is empty
+            # (the slot this request's last pass ended in stays its choice)
+            top = best(pool)
+            own_pass = top == prefer and self.slot_owner.get(top) in (None, session)
+            head = 0 if own_pass or held_prefix(top) > 0 or is_cancelled(top) else shared_head(top)
+            empty = [b for b in pool if self.slot_held[b] == 0]
+            if empty and 0 < head * 2 < min(self.slot_held[top], size):
+                return min(empty, key=lambda b: self.slot_used[b])
+            return top
+
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if mine:
@@ -579,13 +593,30 @@ class EngineSlots:
                     or hinted:
                 return top
         if unowned:
-            return best(unowned)
+            return place(unowned)
         if mine:
             # An idle slot holding no tokens has no conversation to protect.
             empty = [b for b in free if self.slot_held[b] == 0]
             if empty:
                 return min(empty, key=lambda b: (self.slot_owner.get(b) != session, self.slot_used[b]))
-        return best(mine or free)
+            # A subagent need not displace its parent for a short common prefix. Protect the last
+            # slot of every other session and all slots of sessions still running or more recent.
+            if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
+                top = place(mine)
+                head = shared_head(top)
+                if head * 2 < min(size, self.slot_held[top]):
+                    protected = {self.slot_owner.get(b) for b in self.slot_order
+                                 if self.slot_busy[b] or self.slot_used[b] >= self.slot_used[top]}
+                    spare = {}
+                    for b in free:
+                        owner = self.slot_owner[b]
+                        if owner not in protected:
+                            spare.setdefault(owner, []).append(b)
+                    candidates = [b for group in spare.values() if len(group) > 1 for b in group
+                                  if self.slot_held[b] + head < self.slot_held[top]]
+                    if candidates:
+                        return min(candidates, key=lambda b: self.slot_used[b])
+        return place(mine or free)
 
     def stamp_slot(self, stamps, slot: int) -> None:
         """A request's pass ended in `slot` (which `_hold` just updated): the next pass finds its conversation there.
@@ -638,6 +669,9 @@ class EngineSlots:
         keeps every slot it took: its agents' conversations may run in several at once."""
         self.slot_thread[slot] = threading.get_ident()
         if session is None:
+            # A sessionless request can replace an owned conversation when every
+            # unowned slot is busy. Its work no longer belongs to the old session.
+            self.slot_owner.pop(slot, None)
             return
         self.slot_owner[slot] = session
 

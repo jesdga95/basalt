@@ -96,66 +96,178 @@ int vnni_bit_exact_check() {
     return failures;
 }
 
-// Prepare one scalar input and compare every available SIMD implementation bit for bit.
+// A SIMD build of the PAIR1 rows, called directly, so a CPU with AVX-VNNI runs both AVX2 builds.
+struct RowsBuild {
+    const char* name;
+    void (*rows)(int n, const uint8_t* w, int n_in, const cpu::Exl3Act* const* a, int nt, float* const* out, int r0, int r1,
+                 int window);
+};
+
+// The builds this CPU runs.
+std::vector<RowsBuild> rows_builds() {
+    std::vector<RowsBuild> b;
+    if (cpu::exl3_isa_ok(cpu::Exl3Isa::avx2)) b.push_back({"avx2", cpu::exl3_detail::stq_rows_avx2});
+    if (cpu::cpu_avxvnni_ok()) b.push_back({"avx2-vnni", cpu::exl3_detail::stq_rows_avx2_vnni});
+    if (cpu::exl3_isa_ok(cpu::Exl3Isa::avx512)) b.push_back({"avx512", cpu::exl3_detail::stq_rows_avx512});
+    if (cpu::exl3_isa_ok(cpu::Exl3Isa::neon))
+        b.push_back({"neon", [](int n, const uint8_t* w, int n_in, const cpu::Exl3Act* const* a, int nt, float* const* out,
+                                int r0, int r1, int window) {
+                         cpu::stq_rows(cpu::Exl3Isa::neon, pair_type_of(n, window), w, n_in, a, nt, out, r0, r1);
+                     }});
+    return b;
+}
+
+// Every SIMD build bit for bit the scalar rows, from one scalar prep: every rate and window, 1 to 8 tokens, row ranges
+// that start or end on an odd band, and nothing written outside the range.  Token 1's quantized inputs are all of the
+// largest magnitude there is (16384).
 int simd_direct_check() {
+    constexpr int NIN = 256, NOUT = 160;
+    constexpr int kRanges[][2] = {{0, NOUT}, {16, 48}, {16, NOUT}, {0, 16}, {32, 144}};
+    constexpr float kUntouched = -1.2345e30f;
+    const std::vector<RowsBuild> builds = rows_builds();
     int failures = 0;
-    constexpr int NIN = 256, NOUT = 256, kNT = 2;
     std::mt19937 rng(4242);
     std::vector<float> x;
-    inputs(x, kNT, rng);   // H-wide; use the first NIN values
+    inputs(x, cpu::kExl3MaxTokens, rng);   // H-wide; use the first NIN values
     std::vector<uint8_t> suh((size_t) 2 * NIN);
     for (int i = 0; i < NIN; ++i) put_f16(suh.data() + 2 * i, 0.007f * ((i % 7) - 3));
-    cpu::Exl3Act act[kNT];
-    const cpu::Exl3Act* ap[kNT];
-    for (int t = 0; t < kNT; ++t) {
-        cpu::stq_prep(cpu::Exl3Isa::scalar, x.data() + (size_t) t * H, suh.data(), NIN, act[t]);
-        ap[t] = &act[t];
+    std::vector<cpu::Exl3Act> act((size_t) cpu::kExl3MaxTokens);
+    const cpu::Exl3Act* ap[cpu::kExl3MaxTokens];
+    for (int t = 0; t < cpu::kExl3MaxTokens; ++t) {
+        cpu::stq_prep(cpu::Exl3Isa::scalar, x.data() + (size_t) t * H, suh.data(), NIN, act[(size_t) t]);
+        ap[t] = &act[(size_t) t];
     }
+    for (int i = 0; i < NIN; ++i) act[1].qi[i] = (int16_t) ((i / 16) % 3 == 0 ? -16384 : 16384);
     for (const int window : {16, 18}) {
         const int n_lo = window == 18 ? cpu::kStqPairW18MinN : cpu::kStqPairMinN;
         for (int n = n_lo; n <= cpu::kStqPairMaxN; n += 2) {
             const int type = pair_type_of(n, window);
-            const size_t bytes = cpu::stq_pair_matrix_bytes(type, NIN, NOUT);
-            std::vector<uint8_t> w(bytes);
+            std::vector<uint8_t> w(cpu::stq_pair_matrix_bytes(type, NIN, NOUT));
             for (uint8_t& b : w) b = (uint8_t) rng();
-            std::vector<float> ref((size_t) kNT * NOUT), got(ref.size());
-            float* rp[kNT];
-            float* gp[kNT];
-            for (int t = 0; t < kNT; ++t) {
-                rp[t] = ref.data() + (size_t) t * NOUT;
-                gp[t] = got.data() + (size_t) t * NOUT;
-            }
-            cpu::stq_rows(cpu::Exl3Isa::scalar, type, w.data(), NIN, ap, kNT, rp, 0, NOUT);
-            auto cmp = [&](const char* name) {
-                if (std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) != 0) {
-                    std::printf("  direct W%d n%d %s vs scalar: DIFFER\n", window, n, name);
-                    ++failures;
+            for (int nt = 1; nt <= cpu::kExl3MaxTokens; ++nt) {
+                std::vector<float> ref((size_t) nt * NOUT), got(ref.size());
+                float* rp[cpu::kExl3MaxTokens];
+                float* gp[cpu::kExl3MaxTokens];
+                for (int t = 0; t < nt; ++t) {
+                    rp[t] = ref.data() + (size_t) t * NOUT;
+                    gp[t] = got.data() + (size_t) t * NOUT;
                 }
-            };
-            if (cpu::exl3_isa_ok(cpu::Exl3Isa::avx2)) {
-                cpu::exl3_detail::stq_rows_avx2(n, w.data(), NIN, ap, kNT, gp, 0, NOUT, window);
-                cmp("avx2");
-            }
-            if (cpu::cpu_avxvnni_ok()) {
-                cpu::exl3_detail::stq_rows_avx2_vnni(n, w.data(), NIN, ap, kNT, gp, 0, NOUT, window);
-                cmp("avx2-vnni");
-            }
-            if (cpu::exl3_isa_ok(cpu::Exl3Isa::avx512)) {
-                cpu::exl3_detail::stq_rows_avx512(n, w.data(), NIN, ap, kNT, gp, 0, NOUT, window);
-                cmp("avx512");
-            }
-            if (cpu::exl3_isa_ok(cpu::Exl3Isa::neon)) {
-                cpu::stq_rows(cpu::Exl3Isa::neon, type, w.data(), NIN, ap, kNT, gp, 0, NOUT);
-                cmp("neon");
+                cpu::stq_rows(cpu::Exl3Isa::scalar, type, w.data(), NIN, ap, nt, rp, 0, NOUT);
+                for (const RowsBuild& b : builds)
+                    for (const auto& range : kRanges) {
+                        std::fill(got.begin(), got.end(), kUntouched);
+                        b.rows(n, w.data(), NIN, ap, nt, gp, range[0], range[1], window);
+                        bool ok = true;
+                        for (int t = 0; t < nt; ++t)
+                            for (int i = 0; i < NOUT; ++i) {
+                                const float want = i >= range[0] && i < range[1] ? rp[t][i] : kUntouched;
+                                ok = ok && std::memcmp(&gp[t][i], &want, sizeof(float)) == 0;
+                            }
+                        if (ok) continue;
+                        std::printf("  direct W%d n%d nt%d %s rows [%d, %d) vs scalar: DIFFER\n", window, n, nt, b.name,
+                                    range[0], range[1]);
+                        ++failures;
+                    }
             }
         }
     }
-    std::printf("direct SIMD PAIR1 rows bit-exact vs scalar (25 W16 + 11 W18 rates): %s\n",
-                failures ? "FAIL" : "ok");
+    std::printf("direct SIMD PAIR1 rows bit-exact vs scalar (25 W16 + 11 W18 rates, nt 1-8, 5 row ranges):");
+    for (const RowsBuild& b : builds) std::printf(" %s", b.name);
+    std::printf(" %s\n", failures ? "FAIL" : "ok");
     return failures;
 }
 
-// Exhaustive codebook bound check across all 21 PAIR1 rates x 65,536 16-bit codewords: verifies the exact int16 weight
+// One rate of guard_check, the buffers at the end or at the start of their pages.
+int guard_rate(int n, int window, bool at_end, const std::vector<RowsBuild>& builds, std::mt19937& rng) {
+    constexpr int kIn = 256, kMid = 128, kRows = 96;
+    constexpr int kRanges[][2] = {{0, kRows}, {16, 48}, {80, kRows}, {0, 16}};
+    const int type = pair_type_of(n, window);
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(type, type, kIn, kMid, f, err, 0.5f)) {
+        std::printf("\n  guard_check: W%d n%d: %s\n", window, n, err.c_str());
+        return 1;
+    }
+    const size_t trellis = f.bytes - f.tail;
+    guard_pages::Buffer w(cpu::stq_pair_matrix_bytes(type, kIn, kRows), at_end), blob(f.bytes, at_end);
+    for (size_t i = 0; i < w.size(); ++i) w.data()[i] = (uint8_t) rng();
+    for (size_t i = 0; i < trellis; ++i) blob.data()[i] = (uint8_t) rng();
+    for (size_t i = trellis; i < f.bytes; i += 2) put_f16(blob.data() + i, (rng() & 1) ? 0.11f : -0.07f);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    int failures = 0;
+    for (const int nt : {1, 2, 3, 4, 5, 8}) {
+        guard_pages::Buffer x((size_t) nt * kIn * sizeof(float), at_end), h((size_t) nt * kMid * sizeof(float), at_end),
+            out((size_t) nt * kIn * sizeof(float), at_end), rows_out((size_t) nt * kRows * sizeof(float), at_end);
+        for (int i = 0; i < nt * kIn; ++i) x.floats()[i] = nd(rng);
+        std::vector<cpu::Exl3Act> acts((size_t) nt);
+        std::vector<float> rows_want((size_t) nt * kRows), want((size_t) nt * kIn);
+        const cpu::Exl3Act* ap[cpu::kExl3MaxTokens];
+        const float *xp[cpu::kExl3MaxTokens], *hp[cpu::kExl3MaxTokens];
+        float *fp[cpu::kExl3MaxTokens], *op[cpu::kExl3MaxTokens], *wp[cpu::kExl3MaxTokens], *gp[cpu::kExl3MaxTokens];
+        for (int t = 0; t < nt; ++t) {
+            xp[t] = x.floats() + (size_t) t * kIn;
+            hp[t] = fp[t] = h.floats() + (size_t) t * kMid;
+            op[t] = out.floats() + (size_t) t * kIn;
+            wp[t] = rows_want.data() + (size_t) t * kRows;
+            gp[t] = rows_out.floats() + (size_t) t * kRows;
+            cpu::stq_prep(cpu::exl3_isa(), xp[t], blob.data() + trellis, kIn, acts[(size_t) t]);
+            ap[t] = &acts[(size_t) t];
+        }
+        const auto differ = [&](const char* what) {
+            std::printf("\n  guard_check: W%d n%d nt%d %s, buffers at the %s of their pages: DIFFER", window, n, nt, what,
+                        at_end ? "end" : "start");
+            ++failures;
+        };
+        const auto expert = [&](cpu::Exl3Isa isa) {
+            std::memset(out.data(), 0, out.size());
+            cpu::stq_gu_rows(isa, f, blob.data(), xp, nt, fp, 0, kMid);
+            cpu::stq_down_rows(isa, f, blob.data(), hp, nt, op, 0, kIn);
+        };
+        cpu::stq_rows(cpu::Exl3Isa::scalar, type, w.data(), kIn, ap, nt, wp, 0, kRows);
+        for (const RowsBuild& b : builds) {
+            bool ok = true;
+            for (const auto& range : kRanges) {
+                std::memset(rows_out.data(), 0, rows_out.size());
+                b.rows(n, w.data(), kIn, ap, nt, gp, range[0], range[1], window);
+                for (int t = 0; t < nt; ++t)
+                    ok = ok && std::memcmp(gp[t] + range[0], wp[t] + range[0],
+                                           (size_t) (range[1] - range[0]) * sizeof(float)) == 0;
+            }
+            if (!ok) differ(b.name);
+        }
+        expert(cpu::Exl3Isa::scalar);
+        std::memcpy(want.data(), out.data(), out.size());
+        for (const cpu::Exl3Isa isa : kIsas) {
+            if (isa == cpu::Exl3Isa::scalar || !cpu::exl3_isa_ok(isa)) continue;
+            expert(isa);
+            if (std::memcmp(out.data(), want.data(), out.size()) != 0) differ("whole expert");
+        }
+    }
+    return failures;
+}
+
+// The PAIR1 rows and a whole expert on buffers with no byte to spare: the matrix, the blob (its fp16 vectors last), the
+// inputs, the intermediate and the outputs all end at a guard page, then all start after one.  The codewords come from
+// 16-byte loads out of tiles of 32 to 128 bytes, so a window placed wrongly at either end of a tile stops the test here
+// at the matrix's first or last tile.
+int guard_check() {
+    const std::vector<RowsBuild> builds = rows_builds();
+    std::mt19937 rng(80);
+    int failures = 0;
+    std::printf("PAIR1 between guard pages (a crash here is an access outside a buffer):");
+    for (const int window : {16, 18}) {
+        std::printf(" W%d n", window);
+        for (int n = window == 18 ? cpu::kStqPairW18MinN : cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) {
+            std::printf(" %d", n);
+            std::fflush(stdout);   // the rate a crash belongs to
+            for (const bool at_end : {true, false}) failures += guard_rate(n, window, at_end, builds, rng);
+        }
+    }
+    std::printf("%s\n", failures ? "\nPAIR1 between guard pages: FAIL" : ": BIT-EXACT ok");
+    return failures;
+}
+
+// Exhaustive codebook bound check across all 25 W16 rates x 65,536 16-bit codewords: verifies the exact int16 weight
 // bound |w * 4096| <= 15464 and that 8 products/lane against |q15| <= 16384 strictly never overflow int32 (`vpdpwssd`).
 int codebook_bound_check() {
     constexpr int64_t kMaxWeightQ = 15464;

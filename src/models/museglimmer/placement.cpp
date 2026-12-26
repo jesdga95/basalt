@@ -142,6 +142,21 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
     return w;
 }
 
+void SingleCardPlacement::try_map_embedding(const TensorRef& table, std::optional<uint64_t> host_pinnable) {
+    const uint64_t embd_vram = core::cuda_malloc_bytes(table.bytes);
+    if (map_embd_host || gpu_weights < embd_vram || (host_pinnable && *host_pinnable < table.bytes)) return;
+    gpu_weights -= embd_vram;
+    host_embedding = table.bytes;
+    map_embd_host = true;
+}
+
+bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale) {
+    // Only NVFP4 keeps a separate device scale when the table moves to host.
+    const uint64_t scale = has_scale ? core::cuda_malloc_bytes(sizeof(float)) : 0;
+    if (free_vram < one_conv || free_vram - one_conv < scale) return false;
+    return core::cuda_malloc_bytes(table_bytes) > free_vram - one_conv - scale;
+}
+
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
                                                  bool vram_known, std::optional<uint64_t> host_pinnable) {
@@ -152,15 +167,9 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     out.conv = conv;
     const uint64_t need = out.workspace + out.reserve + out.conv;
     const bool tight = vram_known && (out.gpu_weights > free_vram || need > free_vram - out.gpu_weights);
-    if (tight && !pack.mx8) {
-        if (const TensorRef* te = pack.find("token_embd.weight"); te && te->type == kTypeNvfp4Planes) {
-            const uint64_t embd_vram = core::cuda_malloc_bytes(te->bytes);
-            if (out.gpu_weights >= embd_vram && (!host_pinnable.has_value() || *host_pinnable >= te->bytes)) {
-                out.gpu_weights -= embd_vram;
-                out.host_embedding = te->bytes;
-                out.map_embd_host = true;
-            }
-        }
+    if (tight) {
+        const TensorRef* te = pack.find("token_embd.weight");
+        if (te && te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes)) out.try_map_embedding(*te, host_pinnable);
     }
     return out;
 }

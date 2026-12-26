@@ -1,5 +1,6 @@
 // src/program/serve/session_request.cpp - a session server request's decode: a window's drafts, its run, the accepts and
 // the commit, and the request flow's hooks.
+#include "err_line.hpp"
 #include "session_runtime.hpp"
 #include "park_mount.hpp"
 
@@ -81,7 +82,8 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
     if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
     const bool sampled = sampled_copies();
-    const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match, sampled)
+    const bool parts = is_tree && !std::equal(sbuf_.begin(), sbuf_.begin() + std::min(k, n_draft_), drafts_.begin());
+    const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match, sampled, parts)
                                                     : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match, sampled);
     if (pk.lookup) {
         T = std::min(pk.t, most);
@@ -276,7 +278,7 @@ Flow SessionRequest::set_sampling() {
     hist_n = req_sp.penalty_last_n;
     const basalt::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
     if (!r.ok()) {
-        std::printf("ERR %s\n", r.message.c_str());
+        emit_err("%s", r.message.c_str());
         return Flow::next;
     }
     return Flow::proceed;
