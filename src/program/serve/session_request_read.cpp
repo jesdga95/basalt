@@ -89,12 +89,12 @@ int64_t SessionRequest::held_tokens() {
 }
 
 // The refusal of a request that names pictures a read from `from` on needs the rows of: their places, for the server to
-// send them with their rows ("": it has them all).
+// send them with their rows ("": it has them all). A read can start inside a picture.
 std::string SessionRequest::rows_needed(int64_t from) const {
     std::string items;
     int last = -1;
     for (const Block& b : blocks_)
-        if (b.at >= from && !b.rows && b.item != last) {
+        if (b.at + b.n_rows > from && !b.rows && b.item != last) {
             items += (items.empty() ? "" : ",") + std::to_string(b.item);
             last = b.item;
         }
@@ -215,9 +215,15 @@ Flow SessionRequest::prepare_image() {
     return Flow::proceed;
 }
 
+// next_block_ past the pictures read before `at`: with `rows`, those whose last row is; else those that start before it.
+void SessionRequest::pass_blocks(bool rows) {
+    while (next_block_ < blocks_.size() && blocks_[next_block_].at + (rows ? blocks_[next_block_].n_rows : 1) <= at) ++next_block_;
+}
+
 // Positions at..to: text through the model's prompt path, or a short part before the last token as decode windows,
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
+    const bool as_text = rt_.session().prefill_pictures_as_text();
     if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
     // The checkpoint this part ends with. A turn checkpoint the model may save behind its read end is read past to the
     // last prompt token: the cut would leave a short part of its own (with the model's own chunking, same rows, same bits).
@@ -249,7 +255,8 @@ Flow SessionRequest::read_to(int64_t to) {
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
     }
     if (at == read_from) {
-        for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
+        next_block_ = 0;
+        pass_blocks(as_text);
         if (const std::string need = rows_needed(at); !need.empty()) {   // what held those pictures could not be taken
             rt_.session().end_prompt();
             std::printf("ERR %s\n", need.c_str());
@@ -327,7 +334,7 @@ Flow SessionRequest::read_to(int64_t to) {
     if (at < to && !rt_.pool_yield_read(rt_.active_slot(), n - at)) return Flow::error;
     mark_first_phase(FirstTokenTiming::Park);
     bool after_image = false;
-    const bool mixed_capable = rt_.session().prefill_mixed_images();
+    const bool mixed_capable = !as_text && rt_.session().prefill_mixed_images();
     const int64_t mixed_target = rt_.session().prefill_mixed_chunk_rows() > 0
                                      ? (int64_t) rt_.session().prefill_mixed_chunk_rows()
                                      : 16384;
@@ -340,7 +347,7 @@ Flow SessionRequest::read_to(int64_t to) {
                                        blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
         const bool coalesce_mixed = mixed_capable && has_block_in_span &&
                                     (!cap_span || blocks_[next_block_].at - at < mixed_target);
-        bool image = !coalesce_mixed && next_block_ < blocks_.size() && blocks_[next_block_].at == at;
+        bool image = !as_text && !coalesce_mixed && next_block_ < blocks_.size() && blocks_[next_block_].at == at;
         after_image = image;
         basalt::model::Result r;
         // Every span reports from its own start, even when the model reuses a prompt workspace.
@@ -407,7 +414,7 @@ Flow SessionRequest::read_to(int64_t to) {
             mark_first_phase(FirstTokenTiming::Read);
             at += b.n_rows;
         } else {
-            const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
+            const int64_t text_end = !as_text && next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
             // a batch admission of a model that reads beside the windows reads one chunk of the canonical grid at a time (it
             // ends at the next multiple of the chunk), also with no slot decoding: a shorter request that arrives meanwhile
             // may still have it give way (BYIELD)
@@ -431,7 +438,15 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
-            if (next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part
+            if (as_text || next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part
+            std::vector<basalt::model::PrefillImageSpan> spans;   // the pictures' rows in [at, end)
+            for (size_t i = next_block_; as_text && i < blocks_.size() && blocks_[i].at < end; ++i) {
+                const Block& b = blocks_[i];
+                const int64_t a = std::max(b.at, at), e = std::min(b.at + b.n_rows, end);
+                spans.push_back({a, b.rows->data() + (size_t) (a - b.at) * (b.rows->size() / (size_t) b.n_rows), (int) (e - a), b.grid});
+            }
+            pr.images = spans.data();
+            pr.n_images = (int) spans.size();
             if (gs.next_n > 0) {
                 pr.next_tokens = ids32.data() + end;
                 pr.next_n = gs.next_n;
@@ -490,6 +505,7 @@ Flow SessionRequest::read_to(int64_t to) {
             if (beside && r.ok()) progress_line("PP", end);
             if (!runtime_.halted()) {
                 at = end;
+                if (as_text) pass_blocks(true);
                 resumed_chunk = 0;
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 // A lone grid can be withdrawn after its part (for example, if a room check succeeded but the

@@ -246,6 +246,9 @@ public:
     virtual bool prefill_mixed_images() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
     virtual int prefill_mixed_chunk_rows() const { return 0; }
+    /// True when prefill_chunk takes pictures wherever they lie among its tokens, also part of one: the server then cuts,
+    /// paces and resumes a read with pictures as it does a text's, and never calls prefill_embeddings.
+    virtual bool prefill_pictures_as_text() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between

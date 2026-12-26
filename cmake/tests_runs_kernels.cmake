@@ -846,6 +846,11 @@ add_executable(kv_disk_verifier_test tests/models/qwen4exp/kv_disk_verifier_test
 target_include_directories(kv_disk_verifier_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_disk_verifier_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_disk_verifier_test COMMAND kv_disk_verifier_test)
+# the waits for the host's expert plan: published, and given up while the host still writes it
+add_executable(host_wait_test tests/models/qwen4exp/host_wait_test.cpp)
+target_include_directories(host_wait_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(host_wait_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
+basalt_gpu_test(NAME host_wait_test COMMAND host_wait_test)
 if(BASALT_BUILD_BENCH)
   add_executable(kv_stream_disk_bench tests/models/qwen4exp/kernels/kv_stream_disk_bench.cu)
   set_target_properties(kv_stream_disk_bench PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
