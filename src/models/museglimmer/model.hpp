@@ -124,13 +124,14 @@ inline StqDenseMat dense_of(const StqMat& m) {
     return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n, m.window};
 }
 
-/// One device slab holds a layer's five NVFP4 projection matrices at 4 KiB offsets, avoiding per-matrix 2 MiB rounding.
+/// One device slab holds a layer's five projection matrices (NVFP4 and/or STQ_PAIR1) at 4 KiB offsets, avoiding
+/// per-matrix 2 MiB rounding.
 struct LayerSlab {
     uint64_t off_qgkv = 0, off_o = 0, off_gate = 0, off_up = 0, off_down = 0, slab_bytes = 0;
 };
 
-LayerSlab make_layer_slab(const Geometry& g);
-bool layer_nvfp4_packable(const Pack& pack, int l);
+/// Whether layer `l`'s five projections (NVFP4 and/or STQ_PAIR1) can be packed into one device slab, and its layout.
+bool make_layer_slab(const Pack& pack, int l, LayerSlab& out);
 /// Whether a layer's gate, up and down are not all STQ or all NVFP4: an adapted MLP runs them as one format's products.
 bool mlp_formats_mixed(const Pack& pack);
 /// Each layer's device weight bytes after slab packing, shared by single-card planning and split accounting.
@@ -153,6 +154,9 @@ struct SingleCardPlacement {
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
                                                  bool vram_known, std::optional<uint64_t> host_pinnable);
+
+/// The other weights are in place. Would moving just token_embd to host recover a conversation that no longer fits?
+bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram);
 
 SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
                                                uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
@@ -271,6 +275,8 @@ private:
     bool mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst, Mat& m,
                       std::string& err);
+    bool proj_mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,
+                           uint64_t dst_cap, Mat& nv, StqMat& stq, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
