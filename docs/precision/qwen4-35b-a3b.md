@@ -36,7 +36,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | --- | --- |
 | Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
 | Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
-| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212 and 213..216, 1.00 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
+| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (W16 types 192..216 and W18 types 217..227, 1.00 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU; on prompt, fused PAIR1-to-MXFP8 dequant (E4M3 codes, UE8M0 scale per 32 values) and MXFP8 tensor-core GEMM with MXFP8 activations (`exl3_dequant_pair1_mxfp8_kernel`, fp16 dequant + fp16 GEMM fallback) |
 | Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (`Q4_K` down covered on the tail at `2048 x 512`), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
 | Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
@@ -309,6 +309,29 @@ Paired on the same rows, the AVX-512 rows against `main` are `dKLD +0.00026 ± 0
 basalt-bench --model Qwen4-35B-A3B-UD-IQ3_XXS.basalt --quality ref_qwen4_35b_assistant.safetensors \
   --quality-role assistant --quality-max-context 5120 --quality-boot 2000 -o json -- \
   --kv int8 --spec 0 --max-context 5120 --expert-cache 3000 --adapt-swaps 0
+python tools/quality_suite/score.py ref_qwen4_35b_assistant.safetensors \
+  --basalt main/conv_*.txt --basalt2 head/conv_*.txt --role assistant --boot 2000
+```
+
+### STQ PAIR1 MXFP8 prefill
+
+Scored over the full [quality suite](quality-suite.md) (`417` conversations, `205,459` assistant rows, `--max-context 36864`, `--kv int8`, `--expert-cache 9600 --adapt-swaps 0`, `2,000` conversation-bootstrap resamples) against `ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`), comparing `main` (FP16 dequant + FP16 GEMM prompt path) against fused PAIR1-to-MXFP8 dequant + MXFP8 tensor-core GEMM on the same `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` pack (SHA-256 `14b16ffb561d76d23ea2adb5700294f5392e88f6ac3ac967667fb97207a6457b`) with identical expert placement (`9,600` GPU profile slots):
+
+| Path | Scope | KLD mean | Top-1 | PPL ratio |
+| --- | --- | ---: | ---: | ---: |
+| `main`, FP16 dequant + FP16 GEMM | all 417 convs (205,459 rows) | 0.11182 ± 0.00569 | 91.96 ± 0.32% | 1.09297 ± 0.00502 |
+| PAIR1 -> MXFP8 prefill | all 417 convs (205,459 rows) | 0.11186 ± 0.00568 | 91.97 ± 0.32% | 1.09305 ± 0.00490 |
+| `main`, FP16 dequant + FP16 GEMM | 309 prompt-path convs (`>= 64` tok, 149,229 rows) | 0.08600 ± 0.00619 | 93.13 ± 0.36% | 1.06927 ± 0.00527 |
+| PAIR1 -> MXFP8 prefill | 309 prompt-path convs (`>= 64` tok, 149,229 rows) | 0.08606 ± 0.00618 | 93.14 ± 0.37% | — |
+| `main`, FP16 dequant + FP16 GEMM | 7 long-prompt convs (`>= 2,048` tok, 4,011 rows) | 0.07238 ± 0.00317 | 92.47 ± 0.25% | 1.06836 ± 0.00660 |
+| PAIR1 -> MXFP8 prefill | 7 long-prompt convs (`>= 2,048` tok, 4,011 rows) | 0.07136 ± 0.00333 | 92.94 ± 0.30% | — |
+
+Paired on the same rows, PAIR1 -> MXFP8 prefill against `main` is `dKLD +0.000042 ± 0.000320` and `dtop-1 +0.009 ± 0.034` points over all 417 conversations (`dKLD +0.000058 ± 0.000439`, `dtop-1 +0.012 ± 0.047` points on the 309 conversations entering the prompt path; `dKLD -0.00102 ± 0.00180`, `dtop-1 +0.47 ± 0.22` points on the 7 long-prompt conversations); all 108 shorter conversations (`< 64` prompt tokens) match bit-for-bit identically.
+
+```sh
+basalt-bench --model Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --quality ref_qwen4_35b_assistant.safetensors \
+  --quality-role assistant --quality-max-context 36864 --quality-boot 2000 -o json -- \
+  --kv int8 --spec 0 --max-context 36864 --gpu 0 --expert-cache 9600 --adapt-swaps 0
 python tools/quality_suite/score.py ref_qwen4_35b_assistant.safetensors \
   --basalt main/conv_*.txt --basalt2 head/conv_*.txt --role assistant --boot 2000
 ```

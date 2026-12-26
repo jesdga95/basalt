@@ -9,6 +9,8 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -188,8 +190,36 @@ const MmqPlan& mmq_plan() {
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
         p.fallback = layers <= 0;
         for (int64_t l = 0; l < layers; ++l) {
-            const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
+            const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
+            const int dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
+            // STQ-PAIR1 experts at N x FF: dequantized to MXFP8 on the dequantizer stream and run on the FP8 tensor
+            // cores.  A v8 layer mixes rates per expert, so every expert's types are checked.
+            if (lay.native && lay.fmt[(size_t) l].n_embd == plan_n && lay.fmt[(size_t) l].n_ff == plan_ff &&
+                plan_n % 128 == 0 && plan_ff % 128 == 0) {
+                bool stq = true;
+                if (lay.has_per_expert(l)) {
+                    for (int64_t e = 0; e < lay.n_expert; ++e) {
+                        const int g = lay.gu_type(l, e), u = lay.up_type(l, e), d = lay.d_type(l, e);
+                        if (!basalt::kernels::cpu::stq_pair_supported(g) || u != g ||
+                            !basalt::kernels::cpu::stq_pair_supported(d)) {
+                            stq = false;
+                            break;
+                        }
+                    }
+                } else {
+                    stq = basalt::kernels::cpu::stq_pair_supported(gt) && ut == gt &&
+                          basalt::kernels::cpu::stq_pair_supported(dt);
+                }
+                if (stq) {
+                    if (p.stq_mx8.empty()) p.stq_mx8.assign(p.layer.size(), 0);
+                    if (p.mx8.empty()) p.mx8.assign(p.layer.size(), 0);
+                    p.stq_mx8[(size_t) l] = 1;
+                    p.stq_mx8_any = true;
+                    p.mx8_any = true;
+                    continue;
+                }
+            }
             // a tile on every GPU for these shapes (gate+up: 1280 rows, or 640 each when their types differ; down: N
             // rows), else the FP16 path
             if (lay.native && gt == 46 && ut == 46 && dt == 46 && lay.fmt[(size_t) l].n_embd == plan_n &&
@@ -527,12 +557,16 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         if (base == nullptr) ok = false;
     }
-    // Only the FP16 fallback dequantizes whole expert matrices.
-    if (m.tp_sync == nullptr || mmq_plan().fallback) {
+    // Only the FP16 fallback dequantizes whole expert matrices; STQ-PAIR1 layers use the MXFP8 banks instead.
+    if ((m.tp_sync == nullptr && !mmq_plan().stq_mx8_any) || mmq_plan().fallback) {
         for (int i = 0; i < DQ; ++i) {
             m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok);
             m.dq_d[i] = o.take<uint16_t>(N * FF, ok);
         }
+    }
+    if (mmq_plan().stq_mx8_any) {
+        const size_t bank = (size_t) kStqMx8Group * basalt::kernels::exl3_mxfp8_expert_bytes(N, FF);
+        for (int b = 0; b < 2; ++b) m.dq_mx8[b] = o.take<uint8_t>(bank, ok);
     }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
@@ -570,7 +604,8 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         return false;
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
-        (m.history_copy != nullptr && cudaStreamSynchronize(m.history_copy) != cudaSuccess)) {
+        (m.history_copy != nullptr && cudaStreamSynchronize(m.history_copy) != cudaSuccess) ||
+        (m.dq_s != nullptr && cudaStreamSynchronize(m.dq_s) != cudaSuccess)) {
         err = "prefill: relayout: the stream failed";
         return false;
     }
@@ -643,8 +678,12 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, norm_rows(g)), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
-    if (!tp || mmq_plan().fallback)
+    if ((!tp && !mmq_plan().stq_mx8_any) || mmq_plan().fallback)
         for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
+    if (mmq_plan().stq_mx8_any) {
+        const size_t bank = (size_t) kStqMx8Group * basalt::kernels::exl3_mxfp8_expert_bytes(N, FF);
+        for (int b = 0; b < 2; ++b) o.take<uint8_t>(bank, ok);
+    }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
         o.take<int32_t>(T * K, ok);

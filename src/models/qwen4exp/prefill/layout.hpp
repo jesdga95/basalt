@@ -59,6 +59,9 @@ struct MmqPlan {
     // MXFP8 experts at N x FF (gate, up and down): the FP8 block-scaled tensor cores at every chunk size (expert_mx8.cpp)
     bool mx8_any = false;
     std::vector<char> mx8;                     // per layer
+    // STQ-PAIR1 experts dequantized to MXFP8 at N x FF on the dequantizer stream (expert_mx8.cpp)
+    bool stq_mx8_any = false;
+    std::vector<char> stq_mx8;                 // per layer
 };
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.

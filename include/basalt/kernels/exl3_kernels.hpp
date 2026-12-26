@@ -91,4 +91,21 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
                                  void* stream);
 
+/// Maximum experts one PAIR1 -> MXFP8 dequantizer launch covers.
+constexpr int kExl3DqMx8Max = 16;
+
+/// Byte offset of the down matrix in an expert's PAIR1 -> MXFP8 destination buffer: gate and up are stacked as
+/// [gate; up] of 2 * n_ff rows of n_embd values in block_mxfp8 blocks (132 bytes per 128 values), rounded up to
+/// 256 bytes.
+size_t exl3_mxfp8_down_off(int64_t n_embd, int64_t n_ff) noexcept;
+/// Bytes of one expert's PAIR1 -> MXFP8 destination buffer: stacked gate/up plus down, each matrix rounded up to
+/// 256 bytes.
+size_t exl3_mxfp8_expert_bytes(int64_t n_embd, int64_t n_ff) noexcept;
+
+/// Dequantizes `n` PAIR1 experts into standard block_mxfp8 buffers: gate and up stacked as [gate; up] (2 * n_ff rows
+/// of n_embd values), down at exl3_mxfp8_down_off(n_embd, n_ff) (n_embd rows of n_ff values).  Every gu_types[i] and
+/// d_types[i] must be a PAIR1 type (cpu::stq_pair_supported) and n_embd / n_ff multiples of 128.
+void exl3_dequant_pair1_mxfp8_multi(int64_t n_embd, int64_t n_ff, const int* gu_types, const int* d_types,
+                                    const void* const* blobs, uint8_t* const* dst, int n, void* stream);
+
 }  // namespace basalt::kernels
