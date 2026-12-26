@@ -203,4 +203,11 @@ inline void tp_plan_lent_pair(const uint64_t need[2], const uint64_t reuse_pin_c
     }
 }
 
+
+// Whether idle pinned LentStore slabs stay warm after reclaim(): only while RAM is healthy and remaining usable
+// pinned headroom covers both 4 GiB and the idle slabs themselves (preventing idle slabs from hoarding tight RAM).
+inline bool tp_lent_keep_idle_pinned(bool guard_ok, uint64_t usable_pin, uint64_t idle_pinned_bytes) {
+    return guard_ok && usable_pin >= std::max<uint64_t>(4ull << 30, idle_pinned_bytes);
+}
+
 }  // namespace basalt::models::mistral5

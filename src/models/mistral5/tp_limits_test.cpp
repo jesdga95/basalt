@@ -150,5 +150,14 @@ int main() {
         CHECK(!tp_lent_should_compact(UINT64_MAX / 2, UINT64_MAX));
     }
 
+    // Idle pinned LentStore retention policy.
+    {
+        constexpr uint64_t gib = 1ull << 30;
+        CHECK(!tp_lent_keep_idle_pinned(false, 32 * gib, 2 * gib));
+        CHECK(!tp_lent_keep_idle_pinned(true, 3 * gib, 1 * gib));
+        CHECK(tp_lent_keep_idle_pinned(true, 4 * gib, 4 * gib));
+        CHECK(!tp_lent_keep_idle_pinned(true, 7 * gib, 9 * gib));
+        CHECK(tp_lent_keep_idle_pinned(true, 9 * gib, 9 * gib));
+    }
     std::puts("tensor expert limits OK");
 }

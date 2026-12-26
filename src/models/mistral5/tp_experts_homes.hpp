@@ -637,35 +637,42 @@ public:
         }
     }
 
-    // Releases idle (live == 0 && !reserved) chunks unconditionally when `force` is true, or whenever system RAM
-    // pressure or remaining headroom (already excluding `idle_bytes`) falls below 4 GiB above `--ram-reserve-mib`.
+    // Releases idle (live == 0 && !reserved) chunks: idle pageable chunks and smaller duplicate idle pinned slabs are
+    // always freed immediately; the remaining largest idle pinned slab per rank stays warm only when `!force` and
+    // host RAM headroom comfortably exceeds both 4 GiB and the idle pinned total.
     void trim_idle(bool force) {
-        uint64_t idle_bytes = 0;
-        bool any_pinned = false;
+        uint64_t idle_pin = 0;
         for (int r = 0; r < 2; ++r) {
-            for (const Chunk& ch : chunks_[r]) {
-                if (ch.data.data() && ch.live == 0 && !ch.reserved) {
-                    idle_bytes += ch.data.capacity();
-                    any_pinned = any_pinned || ch.pinned;
+            uint32_t best_pin = UINT32_MAX;
+            uint64_t best_cap = 0;
+            for (uint32_t i = 0; i < chunks_[r].size(); ++i) {
+                Chunk& ch = chunks_[r][i];
+                if (!ch.data.data() || ch.live != 0 || ch.reserved) continue;
+                if (!ch.pinned) { ch.release(); continue; }
+                if (best_pin == UINT32_MAX || ch.data.capacity() > best_cap) {
+                    if (best_pin != UINT32_MAX) chunks_[r][best_pin].release();
+                    best_pin = i;
+                    best_cap = ch.data.capacity();
+                } else {
+                    ch.release();
                 }
             }
+            if (best_pin != UINT32_MAX) idle_pin += best_cap;
         }
-        if (idle_bytes == 0) return;
-        bool drop = force;
-        if (!drop) {
-            if (platform::ram_guard_level() != platform::RamLevel::Ok) {
-                drop = true;
-            } else {
-                platform::HostMemory hm;
-                if (platform::host_available_memory(hm)) {
-                    const uint64_t usable = platform::ram_usable(hm, platform::ram_reserve(), any_pinned);
-                    if (usable < (4ull << 30)) drop = true;
-                }
-            }
+        if (idle_pin == 0) return;
+        bool keep = !force;
+        if (keep) {
+            const bool guard_ok = platform::ram_guard_level() == platform::RamLevel::Ok;
+            platform::HostMemory hm;
+            const uint64_t usable_pin = platform::host_available_memory(hm)
+                                            ? platform::ram_usable(hm, platform::ram_reserve(), /*pinned=*/true)
+                                            : ~uint64_t{0};
+            keep = tp_lent_keep_idle_pinned(guard_ok, usable_pin, idle_pin);
         }
-        if (!drop) return;
-        drop_idle_rank(0);
-        drop_idle_rank(1);
+        if (!keep) {
+            drop_idle_rank(0);
+            drop_idle_rank(1);
+        }
     }
 
     void clear() {
