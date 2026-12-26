@@ -239,6 +239,13 @@ Prompt read, tok/s (`-p`, one run):
 | NVFP4 | 11,218 | 14,940 | 14,554 | 13,496 | 12,356 | 10,170 | 7,484 |
 | MXFP8 | 5,443 | 6,271 | 6,220 | 6,063 | 5,823 | 5,283 | 4,452 |
 
+## Ablation
+
+`--ablate FILE` applies an OpenUncensored `abliteration_edit.safetensors` file at inference time without rewriting
+the pack. For each active layer and sublayer (`V.layers.<l>.{attn,mlp}.V` and `.s`), the engine projects the FP32
+sublayer output away from the unit direction before the post-sublayer norm (`o <- o - s (o . v) v`). Works across
+NVFP4, MXFP8, STQ, and native GGUF packs, single-card and split.
+
 ## Not supported
 
 - `--gpu-mode peer`: a dense model has no experts to lend; it runs split.

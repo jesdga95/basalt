@@ -215,7 +215,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         if (a.stq_suh) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.attn_scr, false, x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
-        // the post-attention norm and residual, then the MLP's input
+        // optional directional ablation, then the post-attention norm and residual, then the MLP's input
+        if (w.ablate_attn) ablate_sublayer(x.tmp, w.ablate_attn, w.ablate_attn_s, rows, E, st);
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
         if (m_.pack().mx8) {
@@ -243,6 +244,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
+        if (w.ablate_mlp) ablate_sublayer(x.mlp, w.ablate_mlp, w.ablate_mlp_s, rows, E, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm

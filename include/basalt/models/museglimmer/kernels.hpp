@@ -206,6 +206,10 @@ void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const 
 /// times the UE8M0 scale of its 32 values.
 void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
                     bool norm = true);
+/// In-place directional ablation of a sublayer output y[r] (FP32 [rows][width]):
+/// y[r] <- y[r] - (scale * (y[r] . dir)) * dir, in a fixed reduction order per row.
+/// No-op when rows <= 0, dir is null, or scale == 0.
+void ablate_sublayer(float* y, const float* dir, float scale, int rows, int width, void* stream);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 rows of window_gemm.hpp into `act`: the bits of add_norm followed

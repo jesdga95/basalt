@@ -3,6 +3,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/options.hpp"
@@ -76,6 +77,13 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
+        if (!o.ablate_file.empty()) {
+            uint64_t bytes = 0;
+            if (!platform::file_size(o.ablate_file, bytes) || bytes == 0) {
+                basalt::log::error("basalt museglimmer", "--ablate %s: cannot read the ablation file", o.ablate_file.c_str());
+                return 2;
+            }
+        }
         if (o.kv == "zha") {
             if ((o.spec_given && o.spec != 0) || o.max_running > 1) {
                 basalt::log::error("basalt museglimmer", "--kv zha requires --spec 0 and --max-running 1");

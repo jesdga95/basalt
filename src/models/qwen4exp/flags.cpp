@@ -128,7 +128,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::loopcd_ref: o.loopcd_ref = text; break;
     case Flag::loopcd_omega: o.loopcd_omega = (float) value.real; break;
     case Flag::loopcd_outlier_thresh: o.loopcd_outlier_thresh = (float) value.real; break;
-    case Flag::ablate: o.ablate_file = text; break;
     case Flag::adapt_swaps: o.adapt_swaps = (int) value.number; o.adapt_swaps_given = true; break;
     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
     case Flag::no_prompt_split: o.no_prompt_split = true; break;

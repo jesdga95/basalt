@@ -136,6 +136,31 @@ constexpr int kEndHeld = 8;      // at kEndThreads
 constexpr int kPackThreads = 512;   // add_norm_pack: window_gemm's norm_pack order
 constexpr int kPackHeld = 16;
 
+// In-place directional ablation: y[r] <- y[r] - (scale * (y[r] . dir)) * dir, row by row in a fixed reduction order.
+__global__ void __launch_bounds__(kThreads) ablate_sublayer_kernel(float* __restrict__ y, const float* __restrict__ dir,
+                                                                   float scale, int width) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const int n = (width - tid + kThreads - 1) / kThreads;
+    float* yr = y + (size_t) r * width;
+    float yv[kHeld], dv[kHeld];
+#pragma unroll
+    for (int j = 0; j < kHeld; ++j) {
+        const int i = tid + j * kThreads;
+        yv[j] = j < n ? yr[i] : 0.f;
+        dv[j] = j < n ? dir[i] : 0.f;
+    }
+    float dot = 0.f;
+#pragma unroll
+    for (int j = 0; j < kHeld; ++j)
+        if (j < n) dot = __fmaf_rn(yv[j], dv[j], dot);
+    const float coeff = -scale * block_sum(dot);
+#pragma unroll
+    for (int j = 0; j < kHeld; ++j)
+        if (j < n) yr[tid + j * kThreads] = __fmaf_rn(coeff, dv[j], yv[j]);
+}
+
 __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ x, const float* __restrict__ y,
                                                              const float* __restrict__ w, float eps, int width) {
     const int tid = threadIdx.x, n = (width - tid + kThreads - 1) / kThreads;
@@ -311,6 +336,14 @@ void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int w
     bk::launch_pdl(embed_mx8_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, tokens, width, eps,
                    norm, out);
     check("embed_rows_mx8");
+}
+
+void ablate_sublayer(float* y, const float* dir, float scale, int rows, int width, void* stream) {
+    if (rows <= 0 || !dir || scale == 0.0f) return;
+    if (width > kHeld * kThreads) throw std::invalid_argument("museglimmer ablate_sublayer: a row wider than 8192");
+    bk::launch_pdl(ablate_sublayer_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, y, dir, scale,
+                   width);
+    check("ablate_sublayer");
 }
 
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream) {

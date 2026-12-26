@@ -80,6 +80,10 @@ struct LayerWeights {
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
+    /// optional runtime directional ablation (--ablate): unit FP32 vectors [n_embd] and strengths applied to sublayer
+    /// outputs before post_attn / post_ffw
+    const float *ablate_attn = nullptr, *ablate_mlp = nullptr;
+    float ablate_attn_s = 0.0f, ablate_mlp_s = 0.0f;
 };
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }

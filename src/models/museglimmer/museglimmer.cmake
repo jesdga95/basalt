@@ -10,7 +10,7 @@ add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu sr
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 prefill_i8 ${_gpu_runtime_target})
-add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
+add_library(model_museglimmer STATIC src/models/museglimmer/ablation.cpp src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/native.cpp src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
@@ -28,6 +28,11 @@ if(BUILD_TESTING)
   target_include_directories(museglimmer_adapter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(museglimmer_adapter_test PRIVATE model_museglimmer model_file grammar ${_gpu_runtime_target})
   basalt_cpu_test(NAME museglimmer_adapter COMMAND museglimmer_adapter_test)
+  # OpenUncensored ablation safetensors parsing and validation (CPU, synthetic)
+  add_executable(museglimmer_ablation_test tests/models/museglimmer/ablation_test.cpp)
+  target_include_directories(museglimmer_ablation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_ablation_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target})
+  basalt_cpu_test(NAME museglimmer_ablation COMMAND museglimmer_ablation_test)
   # dense STQ_PAIR1 pack parsing: stq section, stq.layout, meta.stq and type ids 192..212 (CPU; skips without a pack)
   add_executable(museglimmer_stq_pack_test tests/models/museglimmer/stq_pack_test.cpp)
   target_include_directories(museglimmer_stq_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
