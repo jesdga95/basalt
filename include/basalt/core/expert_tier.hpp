@@ -110,20 +110,25 @@ struct ExpertTierSpec {
     /// computing `plan_homes`'s `ram_cap` (`core::policy::split_ram_share`). 0/0: the tier owns every MoE layer.
     int profile_layers = 0;
     int profile_layer_lo = 0;
-    /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
-    /// experts and kPromoteUses with the file's, the way the first model ran them.
+    /// CPU misses required before an expert is eligible to promote (saturates at `admit_uses` until promoted, and halves
+    /// every `kUseHalfLife` tokens); 0: the repeat-miss rule with RAM holding all experts and kPromoteUses with the file's,
+    /// the way the first model ran them.
     int admit_uses = 0;
     /// Copies (bus fetches and promotions) a window may claim per row; 0: 128 a window whatever its rows, the way the first
     /// model ran them. A window's rows route to mostly different experts, so a per-row budget keeps their admissions.
     int claims_per_row = 0;
-    /// With victim_half_life: an admitted expert is promoted only when its lookup count is at least this much above its
-    /// victim's (a promotion moves two experts' bytes through RAM, the victim out and the expert in, so swapping two
-    /// experts about as hot costs more reads than it saves); 0: every admitted expert, the way the first model ran them.
+    /// With victim_half_life (integer looks_ mode): an admitted expert is promoted only when its lookup count is at least
+    /// this much above its victim's (a promotion moves two experts' bytes through RAM, the victim out and the expert in, so
+    /// swapping two experts about as hot costs more reads than it saves); 0: every admitted expert, the way the first model
+    /// ran them. Ignored when `admit_ratio` or `admit_floor` selects continuous heat mode.
     int admit_margin = 0;
-    /// Tokens after which the lookup counts that pick the main card's victims halve; 0: the slot used longest ago gives way,
-    /// the way the first model ran them. With N, the slot whose expert was looked up least lately gives way (every lookup
-    /// counts, hits too, and the counts halve every N tokens), the one used longest ago among equals: an expert that recurs
-    /// over hundreds of tokens keeps its slot through a run of experts that come once.
+    /// With victim_half_life: when either is > 0, opts into continuous exponential-decay heat (`2^(-n_tokens /
+    /// victim_half_life)`, uncapped) with relative+additive hysteresis (`cand >= victim * admit_ratio + admit_floor`) on
+    /// warm victims and hot-first promotion order. Leaving both 0 keeps the legacy integer `looks_` path unchanged.
+    float admit_ratio = 0.0f;
+    float admit_floor = 0.0f;
+    /// Tokens after which the lookup counts that pick the main card's victims halve (or the continuous exponential half-life
+    /// when `admit_ratio` or `admit_floor` is > 0); 0: the slot used longest ago gives way, the way the first model ran them.
     int victim_half_life = 0;
     /// The main card's copies per layer in these proportions (one weight per layer; core::policy::layer_slots spreads the
     /// same total), for a model whose layers miss at different rates. Empty: every layer the same, the way the first model
@@ -683,7 +688,8 @@ private:
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
-    std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)
+    std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] capped lookup counts, halved every victim_half_life tokens
+    std::vector<float> heat_;               ///< [layer * n_expert + e] continuous exponential-decay lookup heat (opt-in via admit_ratio/floor)
     std::vector<uint64_t> profile_looks_;   ///< cumulative since startup, only when saving profiles
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
@@ -770,7 +776,7 @@ private:
     int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
     int read_layer_ = 0;
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
-    std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
+    std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU misses toward a promotion (reads_ open or admit_uses > 0)
     int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers

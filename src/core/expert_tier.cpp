@@ -570,7 +570,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
-    if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (s_.victim_half_life > 0) {
+        if (s_.admit_ratio > 0.0f || s_.admit_floor > 0.0f)
+            heat_.assign((size_t) n_layers_ * n_expert_, 0.0f);
+        else
+            looks_.assign((size_t) n_layers_ * n_expert_, 0);
+    }
     if (s_.learn_profile) profile_looks_.assign((size_t) n_layers_ * n_expert_, 0);
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);

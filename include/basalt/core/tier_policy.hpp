@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -44,6 +45,29 @@ inline void count_look(uint16_t& looks) {
 /// before one with `looks_b` and `stamp_b`. Fewer lookups first; the one used longest ago among equals.
 inline bool yields_before(uint16_t looks_a, uint64_t stamp_a, uint16_t looks_b, uint64_t stamp_b) {
     return looks_a != looks_b ? looks_a < looks_b : stamp_a < stamp_b;
+}
+
+/// Below this heat floor, decayed lookup scores flush to zero so subnormal floats never accumulate and cold experts
+/// tie cleanly on recency (`stamp_`).
+constexpr float kHeatZeroFloor = 1e-6f;
+
+/// Continuous exponential decay of per-expert lookup heat by `2^(-n_tokens / half_life)`, avoiding both integer
+/// saturation clipping and step-halving boundary cliffs.
+inline void decay_heat(float* heat, size_t n, int n_tokens, int half_life) {
+    if (!heat || n == 0 || n_tokens <= 0 || half_life <= 0) return;
+    const float f = std::exp2(-(float) n_tokens / (float) half_life);
+    for (size_t i = 0; i < n; ++i) {
+        const float v = heat[i] * f;
+        heat[i] = v < kHeatZeroFloor ? 0.0f : v;
+    }
+}
+
+/// Whether a candidate expert with continuous `cand` heat may evict a warm victim with `victim` heat under
+/// relative+additive hysteresis (`cand >= victim * scale + floor`, scaling cleanly across tight and large VRAM caches).
+inline bool heat_admits(float cand, float victim, float admit_ratio, float admit_floor) {
+    const float scale = admit_ratio > 0.0f ? admit_ratio : 1.0f;
+    const float floor = admit_floor > 0.0f ? admit_floor : 0.0f;
+    return cand >= victim * scale + floor;
 }
 
 /// `last` is the token + 1 of the previous miss of an expert (0 = never); true when it falls within `window` tokens.
