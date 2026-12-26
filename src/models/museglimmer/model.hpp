@@ -193,9 +193,9 @@ struct PackRead {
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
-/// What a start allocates after `--kv-resident auto` has measured the free memory and decided, and no plan counts: the
-/// prompt path's cuBLAS handle, kernel modules, stream resources (about 120 MiB seen). attach() cannot spill any more, so
-/// auto leaves this free.
+/// What a start allocates after `--kv-resident auto` has measured the free memory and decided: the prompt path's cuBLAS
+/// handle, kernel modules, stream resources (about 120 MiB seen). attach() cannot spill any more, so a spilling auto leaves
+/// this free under `--kv-pool full`. The all-VRAM check does not add it: shared_bytes already holds 256 MiB for the same.
 inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
