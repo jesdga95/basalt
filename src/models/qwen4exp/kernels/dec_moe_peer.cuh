@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/dec_moe_peer.cuh - the peer window kernel, on dec_moe.cuh's device code.  One TU a kind of expert (dec_moe_peer.cu, _exl3.cu, _tile.cu): it is by far the slowest kernel to compile.
+// src/models/qwen4exp/kernels/dec_moe_peer.cuh - the peer window kernel, on dec_moe.cuh's device code.  One TU a build (dec_moe_peer.cu, _full.cu, _tile.cu): it is by far the slowest kernel to compile.
 #pragma once
 
 #include <type_traits>
@@ -20,7 +20,7 @@ union DmPeerShared {
 // runs its work items with the rows written straight to mapped memory; the last block to finish raises `done`.
 // Every wait inside a ring is bounded: a down wait past kDmWaitLimitNs, a corrupt ring or the host's release aborts
 // the window (a record in diag_m, done_m past every ring) and the kernel exits.
-// MIX: the GDN mixer split's item (a build of its own, so the window without the split keeps its kernel)
+// MIX: the GDN mixer split's item (a build of its own: its recurrence takes registers and shared memory of two blocks)
 // TILE: the experts run on the tensor-core tiles (dm_tile_experts) over f16 rows from CUDA0 instead of q8_1 rows (a build
 // of its own for the a-variant architecture: every layer the window serves is NVFP4, 2048 wide with 512 rows)
 // EXL: the peer's EXL3/STQ experts run the multi-stage trellis products over the ring's float rows (dec_moe_peer_exl3.cuh)

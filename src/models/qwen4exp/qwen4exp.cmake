@@ -5,7 +5,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/ngram.cpp
   src/models/qwen4exp/kernels/dec_moe.cu
   src/models/qwen4exp/kernels/dec_moe_peer.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_exl3.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_full.cu
   src/models/qwen4exp/kernels/dec_moe_vram.cu
   src/models/qwen4exp/kernels/pk_moe.cu
   src/models/qwen4exp/kernels/s_gemv.cu

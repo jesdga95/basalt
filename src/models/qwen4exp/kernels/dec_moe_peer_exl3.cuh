@@ -1,7 +1,7 @@
 // src/models/qwen4exp/kernels/dec_moe_peer_exl3.cuh - the peer window's EXL3 and STQ-PAIR1 experts: the grouped
 // entries of a ring run the same multi-stage products as native_expert_grouped, on the peer's persistent grid
 // (the in, gate/up rows, mid, down rows and out stages, separated by the peer's grid barriers).  Device code only,
-// included by the EXL3 peer kernel's translation unit (dec_moe_peer_exl3.cu).
+// included by the EXL3 peer kernel's translation unit (dec_moe_peer_full.cu).
 #pragma once
 
 #include "../../../kernels/cuda/exl3_act.cuh"
