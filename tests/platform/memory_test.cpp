@@ -168,6 +168,36 @@ int cgroup_reserve_cases() {
               host_available_memory(m, (dir / "meminfo").string(), (dir / "self").string(), root.string()) &&
                   ram_usable(m, gib(32)) == gib(58));
     }
+    // The ZFS cache gives back its evictable buffers down to its minimum size, and MemAvailable leaves them out.
+    {
+        const auto arc = [](double size, double data, double meta) {
+            return "13 1 0x01 6 1632 1 2\nname type data\nsize 4 " + std::to_string(gib(size)) + "\nc_min 4 " +
+                   std::to_string(gib(4)) + "\nmru_evictable_data 4 " + std::to_string(gib(data)) +
+                   "\nmru_evictable_metadata 4 " + std::to_string(gib(meta)) +
+                   "\nmfu_evictable_data 4 0\nmfu_evictable_metadata 4 0\n";
+        };
+        const std::string stats = arc(26, 12, 2);
+        check("ARC: the evictable buffers", arc_evictable_bytes(stats) == gib(14));
+        check("ARC: never below its minimum", arc_evictable_bytes(arc(16, 13, 1)) == gib(12));
+        check("ARC: smaller than its minimum", arc_evictable_bytes(arc(3, 2, 1)) == 0);
+        check("ARC: no counters, or one missing",
+              arc_evictable_bytes("") == 0 && arc_evictable_bytes(stats.substr(0, stats.rfind("mfu"))) == 0);
+        std::ofstream(dir / "arcstats") << stats;
+        const std::string mi = (dir / "meminfo").string(), self = (dir / "none").string(), at = (dir / "arcstats").string();
+        HostMemory m;
+        check("ARC: added to MemAvailable", host_available_memory(m, mi, self, dir.string(), at) && m.available == gib(114) &&
+                                                m.host_available == gib(114) && m.pinnable == gib(114));
+        check("ARC: a given meminfo does not read this machine's",
+              host_available_memory(m, mi, self, dir.string()) && m.available == gib(100));
+        const auto box = dir / "box";
+        fs::create_directories(box);
+        std::ofstream(dir / "self") << "0::/box\n";
+        std::ofstream(box / "memory.max") << gib(48);
+        std::ofstream(box / "memory.current") << gib(8);
+        std::ofstream(box / "memory.stat") << "inactive_file 0\nfile_dirty 0\nfile_writeback 0\n";
+        check("ARC: a cgroup's room still caps it", host_available_memory(m, mi, (dir / "self").string(), dir.string(), at) &&
+                                                        m.available == gib(40) && m.host_available == gib(114));
+    }
     fs::remove_all(dir);
     // 128G host / 115G avail / 72G cgroup (0.5G used -> 71.5G avail) / 32G reserve
     {
