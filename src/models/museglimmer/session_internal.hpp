@@ -102,9 +102,9 @@ struct Shared {
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
     std::vector<void*> bufs;
-    // session.cpp; `head`: the head's rows (not on a split's later card)
+    enum class Role { Main, Side, Later };   // the main window, its side prefill or a split's later card
     ~Shared();
-    bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true);
+    bool init(const MuseGlimmerModel& m, int rows, Role role, std::string& err);
 };
 
 // The second KV head of each shared layer lives on the opposite card. The original cache
