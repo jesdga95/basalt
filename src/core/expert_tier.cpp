@@ -905,6 +905,40 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     return true;
 }
 
+std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
+    int dev = device_;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes()) - lent_bytes_}};
+    for (const auto& p : peers_)
+        if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
+    return out;
+}
+
+uint64_t ExpertTier::ram_bytes() const {
+    if (ram_.empty() || cover_ <= 0) return 0;
+    uint64_t n = 0;
+    for (int l = 0; l < n_layers_; ++l) n += ram_span(l);
+    return n;
+}
+
+int64_t ExpertTier::gpu_slots() const {
+    int64_t n = slots();
+    for (const auto& p : peers_)
+        if (p) n += p->cache().slots();
+    return n;
+}
+
+void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups) {
+    if (!map_.is_open()) map_.open(n_layers_, n_expert_);
+    pair_home.clear();
+    for (int l = 0; l < n_layers_; ++l)
+        for (int e = 0; e < n_expert_; ++e) {
+            const Source s = locate(l, e);
+            pair_home.push_back((uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File));
+        }
+    map_.take(lookups);
+}
+
 program::ExpertSpill ExpertTier::spill() const {
     uint64_t one_each = 0;
     for (const ExpertTierSpec::Layer& e : s_.layers) one_each += e.blob_bytes;
