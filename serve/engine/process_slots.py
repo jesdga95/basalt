@@ -210,14 +210,15 @@ class EngineSlots:
 
     PASS_MIN = 2048   # a prompt read may give way until the reads that passed it, each at least this long, add up to its own
 
-    def _ask_left(self, held: dict, size: int) -> None:
+    def _ask_left(self, held: dict, size: int, adapter: str | None) -> None:
         """Ask the engine what it holds of a prompt (LEFT). It answers between two chunks of a read; until then the prompt
         counts in full. Nothing waits for the answer (_note_left)."""
         if self.batch < 2 or size < self.PASS_MIN or (self.info or {}).get("left") != 1:
             return
         with self.slot_cv:
             self.__dict__.setdefault("held_tokens", {})[(held["gen"], held["handle"])] = None
-        self._send(f"LEFT {held['handle']}")
+        suffix = f" adapter={adapter}" if adapter else ""
+        self._send(f"LEFT {held['handle']}{suffix}")
 
     def _held_of(self, held: dict) -> int:
         with self.slot_cv:
