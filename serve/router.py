@@ -722,13 +722,10 @@ class Router(RouterStatus):
                 # Rotate a local sequence so unseen sessions alternate across equal replicas.
                 cursor = self.pool_session_cursors[turn.svc] % len(pool)
                 replicas = pool[cursor:] + pool[:cursor]
-            # The least loaded replica: one with a free slot, then one reading no prompt (an engine reads one prompt
-            # at a time, so a turn sent to a reading card waits for that read whatever slots are free), then by how
-            # full it is (requests over its slots), so a card with fewer slots ("max-running": "16,8") gets its share
-            # and not half; ties go to the one with more slots.
+            denom = lambda r: (lambda w: w if isinstance(w, int) and w > 0 else self._replica_slots(r))(getattr(r, "pool_weight", None) if any(self.in_flight[x] < self._replica_slots(x) for x in replicas) else None)
             reading = {r: self._reading(r) for r in replicas}
             least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
-                                                 self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
+                                                 self.in_flight[r] / denom(r), -denom(r)))
             preferred = None
             if turn.session:
                 sessions = self.pool_sessions[turn.svc]
@@ -741,7 +738,9 @@ class Router(RouterStatus):
                     return (room, idle, -busy, length) if self.pool_spread else (length, idle, -busy)
 
                 best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
-                if self.pool_spread:
+                if self.pool_spread and any(isinstance(getattr(r, "pool_weight", None), int) and r.pool_weight > 0 for r in replicas):
+                    least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0, self.in_flight[r] / denom(r), -max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[r]), default=0), -denom(r)))
+                elif self.pool_spread:
                     least = candidate
                 elif best[0] and not (reading[candidate] and not reading[least]):
                     # a prompt head is a weak hint of where the K/V sits: it does not hold a turn behind a read

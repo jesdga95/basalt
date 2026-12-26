@@ -162,22 +162,25 @@ With `basalt serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU en
 set `"gpu": "0,1", "gpu-mode": "pool"` in the model entry. `gpu: all` uses every visible card. Each card needs room for
 its own model and KV cache. The slot limit `max-running` applies per replica; a list gives each card its own, in the
 order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
-sizes. Pool mode has no `gpu-share` setting. A cold pool load may start its replicas at once (Linux, when memory
+sizes; `pool-weights` (`"6,6,2"`) steers request share per card in `gpu` order, slots unchanged. Pool mode has no `gpu-share` setting.
+A cold pool load may start its replicas at once (Linux, when memory
 headroom covers a private copy per replica); otherwise replicas load one after another, as before.
 
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
-outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity, and among
-replicas with room it prefers one that is reading no prompt: an engine reads one prompt at a time, so a request sent to a
-reading replica waits for that read even with free slots. A session ID keeps the conversation on the last replica that served it.
+outstanding requests over its slots, or over its pool weight when one is set; with equal denominators, the one with
+the fewest) when it has no affinity, and among replicas with room it prefers one that is reading no prompt: an engine
+reads one prompt at a time, so a request sent to a reading replica waits for that read even with free slots. A session
+ID keeps the conversation on the last replica that served it.
 Without a session ID, the default is to prefer the replica with the longest recently seen prompt prefix, unless that
-replica is reading a prompt and another with room is not. Both preferences use a
-less busy replica when the preferred replica is full and the other has room. Replicas tied on both load and slot count take turns receiving new session IDs.
+replica is reading a prompt and another with room is not. Both preferences use a less busy replica when the preferred
+replica is full and the other has room, and never a full replica while another has a slot free. Replicas tied on both
+load and denominator take turns receiving new session IDs.
 When every replica is full, a request waits in the server's queue without a replica and takes the first slot that frees:
 on its preferred replica when that one has room, else on the replica that freed it.
 
 With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to a replica with
-room, one reading no prompt first, then the one with the fewest outstanding requests. If those are equal, the longest
-shared prefix still wins. Session routing
+room, one reading no prompt first, then by load: the least full by pool weight when weights are set, else the fewest
+outstanding requests; if loads are equal, the longest shared prefix still wins. Session routing
 uses the same policy with or without this option. Spreading can require reading a prompt again on a colder replica.
 
 Each response is generated on one GPU. `/metrics` reports the aggregate generation rate and each replica's GPU and
