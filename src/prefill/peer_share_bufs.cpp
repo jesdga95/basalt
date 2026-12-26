@@ -79,8 +79,8 @@ void PeerShare::Impl::free_extra_stage() {
 
 int64_t PeerShare::Impl::fit_launch_rows(int n_tokens, bool want_reduce) const {
     const int64_t want = target_launch_rows(d, n_tokens);
-    if (!d.reduce_primary || !want_reduce || n_tokens <= 0) return want;
-    const size_t acc_need = malloc_bytes_or_zero((size_t) n_tokens * (size_t) d.n_embd * 4);
+    if (!d.reduce_primary || n_tokens <= 0) return want;
+    const size_t acc_need = want_reduce ? malloc_bytes_or_zero((size_t) n_tokens * (size_t) d.n_embd * 4) : 0;
     const size_t act_need =
         malloc_bytes_or_zero((size_t) n_tokens * (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)));
     const core::OnDevice od(peer);
@@ -89,20 +89,8 @@ int64_t PeerShare::Impl::fit_launch_rows(int n_tokens, bool want_reduce) const {
     const size_t cur_lb = launch_scratch_bytes(d, active_launch_rows);
     const size_t pool =
         free_b + malloc_bytes_or_zero(d_acc_bytes) + malloc_bytes_or_zero(d_act_bytes) + cur_lb + extra_stage_bytes();
-    auto pick = [&](size_t keep) -> int64_t {
-        const size_t base_need = acc_need + act_need + keep;
-        auto fits = [&](int64_t rows) { return pool >= base_need + launch_scratch_bytes(d, rows); };
-        if (fits(want)) return want;
-        const int64_t steps[] = {std::min<int64_t>(want, 2048), std::min<int64_t>(want, 1024)};
-        for (int64_t r : steps)
-            if (r < want && fits(r)) return r;
-        return 0;
-    };
-    if (d.peer_reserve_bytes > 0) {
-        if (const int64_t r = pick(reduce_keep_bytes(d)); r > 0) return r;
-    }
-    if (const int64_t r = pick(kReduceHeadroom); r > 0) return r;
-    return want;
+    return pick_launch_rows(d, n_tokens, want_reduce, acc_need, act_need, pool,
+                            [&](int64_t rows) { return launch_scratch_bytes(d, rows); });
 }
 
 bool PeerShare::Impl::ensure_launch_bufs(int64_t want_rows) {
@@ -123,25 +111,30 @@ bool PeerShare::Impl::ensure_launch_bufs(int64_t want_rows) {
     if (gu) cudaFree(gu), gu = nullptr;
     if (hq) cudaFree(hq), hq = nullptr;
     active_launch_rows = 0;
-    void *pxq = nullptr, *pout = nullptr, *pgu = nullptr, *phq = nullptr;
-    const bool ok = cudaMalloc(&pxq, mmq::q8_bytes(want_rows, d.n_embd)) == cudaSuccess &&
-                    cudaMalloc(&pout, (size_t) want_rows * (size_t) d.n_embd * 4) == cudaSuccess &&
-                    cudaMalloc(&pgu, (size_t) want_rows * (size_t) d.n_ff * 2 * 4) == cudaSuccess &&
-                    cudaMalloc(&phq, mmq::q8_bytes(want_rows, d.n_ff)) == cudaSuccess;
-    if (!ok) {
-        if (phq) cudaFree(phq);
-        if (pgu) cudaFree(pgu);
-        if (pout) cudaFree(pout);
-        if (pxq) cudaFree(pxq);
-        (void) cudaGetLastError();
-        return false;
-    }
-    xq = pxq;
-    out[0] = (float*) pout;
-    gu = (float*) pgu;
-    hq = phq;
-    active_launch_rows = want_rows;
-    return true;
+    auto try_alloc = [&](int64_t rows) -> bool {
+        void *pxq = nullptr, *pout = nullptr, *pgu = nullptr, *phq = nullptr;
+        const bool ok = cudaMalloc(&pxq, mmq::q8_bytes(rows, d.n_embd)) == cudaSuccess &&
+                        cudaMalloc(&pout, (size_t) rows * (size_t) d.n_embd * 4) == cudaSuccess &&
+                        cudaMalloc(&pgu, (size_t) rows * (size_t) d.n_ff * 2 * 4) == cudaSuccess &&
+                        cudaMalloc(&phq, mmq::q8_bytes(rows, d.n_ff)) == cudaSuccess;
+        if (!ok) {
+            if (phq) cudaFree(phq);
+            if (pgu) cudaFree(pgu);
+            if (pout) cudaFree(pout);
+            if (pxq) cudaFree(pxq);
+            (void) cudaGetLastError();
+            return false;
+        }
+        xq = pxq;
+        out[0] = (float*) pout;
+        gu = (float*) pgu;
+        hq = phq;
+        active_launch_rows = rows;
+        return true;
+    };
+    if (try_alloc(want_rows)) return true;
+    const int64_t min_step = std::min<int64_t>(d.launch_rows, 1024);
+    return want_rows > min_step && try_alloc(min_step);
 }
 
 bool PeerShare::Impl::ensure_act_dev(size_t need) {
