@@ -258,12 +258,26 @@ inline void upload_positions(int32_t* h, int32_t* d, int n, int64_t pos, cudaStr
     cudaMemcpyAsync(d, h, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
 }
 
-// What the rings hold once rows pos .. pos + n - 1 are committed: a jump past the last row, a rewind below the first or
-// a new conversation leave only these.
+inline void note_reset(DraftState& ds, int64_t pos) {
+    ds.from = ds.end = pos;
+    ds.clear_offer();
+}
+
+// Rows were written up to `to`, a draft block's own or rejected ones included. A row at p takes the cell of p - cells, so
+// what they wrapped over is gone, after a rewind too.
+inline void note_written(DraftState& ds, int64_t to) { ds.from = std::max(ds.from, to - ds.cells); }
+
 inline void note_commit(DraftState& ds, int64_t pos, int n) {
     if (pos == 0 || pos > ds.end || pos < ds.from) ds.from = pos;
+    note_written(ds, pos + n);
     ds.end = pos + n;
     ds.clear_offer();
+}
+
+// The conversation goes back to pos in place: the rows below it stay, unless none is left there.
+inline void note_rewind(DraftState& ds, int64_t pos) {
+    if (pos > ds.end) note_reset(ds, pos);
+    else ds.rewind(pos);
 }
 
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
