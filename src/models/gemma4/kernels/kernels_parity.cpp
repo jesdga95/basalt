@@ -2,8 +2,11 @@
 // preparation and decode attention (a window layer's ring past its wrap, a full layer whose keys are its values), the glue;
 // a batch window of two conversations bitwise equal to each alone; the prompt attention against the decode attention and
 // split anywhere bitwise equal; a picture's rows read as one span (both ways at the window layers); the fused glue; an
-// MXFP8 expert layer, decode and prompt; and microbench lines of the decode and prompt attention and the glue.
+// MXFP8 expert layer, decode and prompt; the prompt chunk's fused paths (kernels_parity_prompt.hpp); and microbench lines
+// of the decode and prompt attention and the glue. --bench: also those of the prompt chunk's fused paths, each beside the
+// path it replaces.
 #include "kernels_parity_common.hpp"
+#include "kernels_parity_prompt.hpp"
 
 #include "basalt/models/gemma4/kernels.hpp"
 
@@ -682,7 +685,15 @@ void fused_checks(std::mt19937& rng) {
 // in double); the prompt product's gate/up and down against double on the very E4M3 rows it read; a token's outputs
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool fused_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") != 0) {
+            std::printf("usage: gemma4_kernels_parity [--bench]\n");
+            return 2;
+        }
+        fused_bench = true;
+    }
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("no CUDA device\n");
@@ -718,9 +729,15 @@ int main() {
     glue_checks(rng);
     fused_checks(rng);
     experts_mxfp8_checks(rng);
+    planes_check("prompt passes over planes, 32x512 4 kv, 200 rows after 900", {32, 4, 512, 64, 0, true}, 900, 200, rng);
+    planes_check("prompt passes over planes, 129 rows from position 0", {32, 4, 512, 64, 0, true}, 0, 129, rng);
+    planes_check("prompt passes over planes, group 16, 77 rows after 333", {16, 1, 512, 64, 0, true}, 333, 77, rng);
+    planes_check("prompt passes over planes, the KV pool's cells, 90 rows after 710", {32, 4, 512, 64, 0, true}, 710, 90, rng, 2048);
+    gelu_quantize_checks(rng);
     bench(rng);
     prompt_bench("window layer (16x256, 8 kv, window 1024) 2048 rows after 8192", {16, 8, 256, 128, 1024, false}, 8192, 2048, rng);
     prompt_bench("full layer (16x512, 2 kv, one cache) 2048 rows after 8192", {16, 2, 512, 64, 0, true}, 8192, 2048, rng);
+    if (fused_bench) prompt_fused_bench(rng);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

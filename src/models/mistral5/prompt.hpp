@@ -64,6 +64,8 @@ public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    static constexpr uint64_t kStageRoom = 32ull << 20;   // beside the staging's own bytes: its zeroed page and the allocation's granule
+    static constexpr uint64_t kMargin = 256ull << 20;     // beside the path's own bytes: the products' launch scratch
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -115,8 +117,13 @@ public:
     /// A nested loan restores only the arena mapped when that specific operation began.
     bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
     bool began() const { return began_; }
+    /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection.
+    bool own_scan_bufs() const { return own_scan_bufs_ && inp_alias_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
+    /// Device-byte shortfall for opening prompt buffers and contiguous staging for `tokens` rows against
+    /// `free_bytes` of available VRAM, after reserving `kv_grow_bytes` of new KV backing; 0 when the prompt fits.
+    uint64_t room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_t kv_grow_bytes = 0) const;
     Work& work() { return *w_; }
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
@@ -141,9 +148,12 @@ public:
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
-    /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
-    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the next layer using that bank.
-    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// Quantize the routed experts' latent rows `lat` [rows][n_latent] into route_act_ before the mixer reuses w.proj.
+    void quantize_latent(const float* lat, int rows, cudaStream_t st);
+    /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes (skipped when `lat_ready` is true) and run MoE
+    /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
+    /// is free for the next layer using that bank.
+    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
@@ -173,8 +183,10 @@ private:
     bool issue(int l, int rows, std::string& err);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
+    bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
+    uint64_t layout_savings(int rows) const;
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
@@ -243,6 +255,7 @@ private:
     bool aged_ = false;                 // windows_ran()
     int room_rows_ = kPassChunks * kMaxChunk;   // pass_rows()
     bool hold_ = false, first_pending_ = false;
+    bool inp_alias_ = false, own_scan_bufs_ = false;
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;

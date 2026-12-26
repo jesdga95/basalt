@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -329,6 +330,87 @@ class RequestLines(unittest.TestCase):
             "333.3 tok/s decode 100.0 tok/s"
         ])
 
+    def test_close_during_control_on_another_thread_keeps_the_request_log(self):
+        for admit in (False, True):
+            with self.subTest(admit=admit):
+                e = self._mem_batch_engine(continuous=admit)
+                cancel = threading.Event()
+
+                def send(cmd, **kw):
+                    if cmd.startswith(("GEN ", "BGEN ")):
+                        e.lines.put("T 65")
+                    elif cmd == "STOP":
+                        e.lines.put("DONE 1 3000 9.0 5.0 cancel 0 0 0 0 0 0 0 0.0 3000 0 1 8.0")
+                        if admit:
+                            e.lines.put("BADM 0 1")
+                    elif cmd == "BSTOP 0":
+                        e.slot_q[0].put("BDONE 0 1 cancel 12.0 0 0 1")
+
+                def stream():
+                    with e.request_lines():
+                        yield from e._generate_batched([1] * 3000, {"handle": 1, "gen": 1}, 3000, 20, {},
+                                                       cancel, None, None, None)
+
+                def close():
+                    e.last, e.read_ms, e.read_tokens, e.net_read = {"generated": 7}, 100.0, 11, (99.0, 10)
+                    gen.close()
+                    return e.last, e.read_ms, e.read_tokens, e.net_read
+
+                e._send = send
+                out = io.StringIO()
+                with mock.patch.object(process, "REQUEST_LINES", True), contextlib.redirect_stdout(out):
+                    gen = stream()
+                    self.assertEqual(next(gen), 65)
+                    cancel.set()
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        self.assertEqual(pool.submit(close).result(timeout=3), ({"generated": 7}, 100.0, 11, (99.0, 10)))
+                self.assertEqual(out.getvalue().count("[server] request "), 1)
+                self.assertIn("output 1 prompt_read 9 ms total %d ms" % (26 if admit else 14), out.getvalue())
+                self.assertEqual((e.read_ms, e.read_tokens, e.net_read), (9.0, 3000, (8.0, 3000)))
+                self.assertIsNone(e._tl.request_passes)
+                self.assertFalse(any(e.slot_busy))
+
+    def test_restart_during_continuation_keeps_tokens_before_done(self):
+        for admit in (False, True):
+            with self.subTest(admit=admit):
+                self._restart_before_done(admit)
+
+    def _restart_before_done(self, admit):
+        e = self._mem_batch_engine()
+        e._may_go_solo = lambda *args: True
+        cancel = threading.Event()
+
+        def send(cmd, **kw):
+            if cmd.startswith("GEN "):
+                if "+" in cmd:
+                    e.lines.put("T 68")
+                else:
+                    e.lines.put("T 65")
+                    e.lines.put("DONE 1 3000 1500.0 50.0 cancel 1 2 0 0 0 0 0 0.0 3000 0 1")
+            elif cmd.startswith("BGEN ") and admit:
+                e.lines.put("T 66")
+            elif cmd.startswith("BGEN "):
+                e.lines.put("DONE 0 3001 5.0 0.0 length 0 0 3000 0 0 0 0 0.0 1 0 0")
+                e.lines.put("BADM 0 2")
+                e.slot_q[0].put("BT 0 66 67")
+            elif cmd == "BSTOP 0":
+                e.slot_q[0].put("BDONE 0 2 cancel 12.0 0 0 1")
+
+        e._send = send
+        out = io.StringIO()
+        with mock.patch.object(process, "REQUEST_LINES", True), contextlib.redirect_stdout(out), e.request_lines():
+            gen = e._generate_batched([1] * 3000, {"handle": 1, "gen": 1}, 3000, 20, {}, cancel,
+                                      None, None, None)
+            expected = [65, 66] if admit else [65, 66, 67, 68]
+            self.assertEqual([next(gen) for _ in expected], expected)
+            e.gen += 1
+            cancel.set()
+            gen.close()
+        self.assertEqual(out.getvalue().count("[server] request "), 1)
+        self.assertIn("output 2 prompt_read 1500 ms total 1550 ms" if admit else
+                      "output 4 prompt_read 1505 ms total 1567 ms", out.getvalue())
+        self.assertEqual(e.last["windows"], 1 if admit else 2)
+
     def test_yielded_read_uses_total_prompt_read(self):
         e = self._mem_batch_engine(continuous=True)
         calls = [0]
@@ -400,6 +482,134 @@ class RequestLines(unittest.TestCase):
             "10000.0 tok/s decode 100.0 tok/s"
         ])
         self.assertFalse(e.slot_busy[0])
+
+    def test_restart_counts_the_window_without_touching_the_new_slot(self):
+        for stage in ("closing", "loading", "ready"):
+            for solo in (False, True):
+                for disconnect in (False, True):
+                    with self.subTest(stage=stage, solo=solo, disconnect=disconnect):
+                        self._restart_in_window(stage, solo, disconnect)
+
+    def _restart_in_window(self, stage, solo, disconnect):
+        e = self._mem_batch_engine(continuous=not solo)
+        cancel = threading.Event()
+        sent = []
+
+        def send(cmd, **kw):
+            sent.append(cmd)
+            if cmd.startswith("GEN "):
+                e.lines.put("T 63")
+                e.lines.put("T 64")
+                e.lines.put("DONE 2 3000 1500.0 50.0 cancel 1 2 0 0 0 0 0 0.0 3000 0 1")
+            elif cmd.startswith("BGEN "):
+                e.lines.put("DONE 0 3002 5.0 0.0 length 0 0 3001 0 0 0 0 0.0 1 0 0" if solo else self.ADMIT_DONE)
+                e.lines.put("BADM 0 2")
+                e.slot_q[0].put("BT 0 65 66 67")
+                e.slot_q[0].put("BDONE 0 3 stop 12.0 0 0 1")
+
+        e._send = send
+        out = io.StringIO()
+        with mock.patch.object(process, "REQUEST_LINES", True), contextlib.redirect_stdout(out), e.request_lines():
+            gen = e._generate_batched([1] * 3000, {"handle": 1, "gen": 1}, 3000, 20, {}, cancel,
+                                      None, None, None)
+            if solo:
+                self.assertEqual([next(gen), next(gen)], [63, 64])
+            self.assertEqual(next(gen), 65)
+            with e.slot_cv:
+                e.starting = stage != "ready"
+                if stage == "loading":                 # _start resets the shared last while loading
+                    e._run = process.EngineRun(ended=True)
+                    e.batch = 0
+                    e.last = {}
+                elif stage == "ready":
+                    e.gen += 1
+                e.slot_q, e.slot_busy, e.slot_held = [queue.Queue()], [True], [42]
+            if disconnect:
+                cancel.set()
+                gen.close()
+            else:
+                with self.assertRaises(EngineDied):
+                    list(gen)
+        self.assertEqual(out.getvalue().count("[server] request "), 1)
+        self.assertIn("output 5 prompt_read 1505 ms total 1555 ms" if solo else
+                      "output 3 prompt_read 1500 ms total 1500 ms", out.getvalue())
+        self.assertEqual(e._batch_stats.last["finish"], "cancel" if disconnect else "error")
+        if stage == "loading":
+            self.assertEqual(e.last, {})
+        self.assertNotIn("BSTOP 0", sent)
+        self.assertEqual(e.slot_busy, [True])
+        self.assertEqual(e.slot_held, [42])
+
+    def test_slot_finishes_once_with_the_same_counts_when_bdone_is_late(self):
+        def run(deferred, other_thread=False):
+            e = self._mem_batch_engine()
+            e.BDONE_WAIT_S = 0 if deferred else 2
+            cancel, logged = threading.Event(), threading.Event()
+            records, releases = [], []
+            done = "BDONE 0 3 cancel 30.0 1 2 2"
+
+            class Busy(list):
+                def __setitem__(self, slot, busy):
+                    if not busy:
+                        releases.append(slot)
+                    super().__setitem__(slot, busy)
+
+            def send(cmd, **kw):
+                if cmd.startswith("GEN "):
+                    e.lines.put("T 65")
+                    e.lines.put("T 66")
+                    e.lines.put("DONE 2 3000 1500.0 50.0 cancel 1 2 0 0 0 0 0 0.0 3000 0 1")
+                elif cmd.startswith("BGEN "):
+                    e.lines.put("DONE 0 3002 5.0 0.0 length 0 0 3001 0 0 0 0 0.0 1 0 0")
+                    e.lines.put("BADM 0 2")
+                    e.slot_q[0].put("BT 0 67 68")
+                elif cmd == "BSTOP 0":
+                    e.slot_q[0].put("BT 0 69")
+                    if not deferred:
+                        e.slot_q[0].put(done)
+
+            def echo(passes):
+                records.extend(passes)
+                logged.set()
+
+            e._send = send
+            gen = e._generate_batched([1] * 3000, {"handle": 1, "gen": 1}, 3000, 20, {}, cancel,
+                                      None, None, None)
+            self.assertEqual([next(gen) for _ in range(3)], [65, 66, 67])
+            e.slot_busy = Busy(e.slot_busy)
+            cancel.set()
+
+            def close_elsewhere():
+                e._tl.request_passes = passes = []
+                gen.close()
+                self.assertIs(e._tl.request_passes, passes)
+                self.assertEqual(passes, [])
+
+            with mock.patch.object(process, "print_request", echo):
+                if other_thread:
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        pool.submit(close_elsewhere).result(timeout=3)
+                else:
+                    gen.close()
+                if deferred:
+                    self.assertTrue(e.slot_busy[0])
+                    self.assertEqual(records, [])
+                    e.slot_q[0].put(done)
+                self.assertTrue(logged.wait(2))
+            self.assertEqual(releases, [0])
+            self.assertEqual(len(records), 1)
+            return records[0]
+
+        with mock.patch.object(process, "REQUEST_LINES", True):
+            immediate = run(False)
+            self.assertEqual(run(True), immediate)
+            for deferred in (False, True):
+                with self.subTest(deferred=deferred):
+                    self.assertEqual(run(deferred, other_thread=True), immediate)
+        self.assertEqual(immediate["generated"], 5)
+        self.assertEqual(immediate["decode_ms"], 80.0)
+        self.assertEqual(immediate["windows"], 3)
+        self.assertEqual((immediate["drafts_accepted"], immediate["drafts_offered"]), (2, 4))
 
     def test_late_bdone_keeps_first_prompt_and_known_totals_for_the_caller(self):
         e = self._mem_batch_engine()

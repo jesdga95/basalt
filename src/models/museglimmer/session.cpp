@@ -89,6 +89,7 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
     if (!ds || d.layers == 0) return;
     ds->cells = draft_ring_cells(d);
     ds->anchor = (int32_t*) a(4);
+    ds->blk = (int32_t*) a(4 * kRows * 4);
     ds->ids = (int32_t*) a(kRows * 4);
     ds->conf = (float*) a(kRows * 4);
     ds->tree = (bk::DraftTree*) a(sizeof(bk::DraftTree));
@@ -170,7 +171,9 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && ping_pong) {
-        if (cudaStreamCreateWithFlags(&kv_copy, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        int lo = 0, hi = 0;
+        cudaDeviceGetStreamPriorityRange(&lo, &hi);
+        if (cudaStreamCreateWithPriority(&kv_copy, cudaStreamNonBlocking, hi) != cudaSuccess) ok = false;
         for (int i = 0; i < 2 && ok; ++i)
             if (cudaEventCreateWithFlags(&kv_copy_ready[i], cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&kv_copy_done[i], cudaEventDisableTiming) != cudaSuccess)
@@ -209,7 +212,9 @@ Session::~Session() {
 }
 
 bool Session::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, hi) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }
@@ -301,7 +306,7 @@ bool Session::init(std::string& err) {
         pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
-                            {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
+                            {(void**) &ds_->blk_h, 4 * kRows * 4}, {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
             if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
             else if (ok) pinned_.push_back(*p);
         }

@@ -119,8 +119,8 @@ int main() {
     }
 
     // Permanent homes with shrinkable ext copies filling the prompt reserve during decode (16 GiB card budget,
-    // 29 MoE layers x 512 experts/layer): beside_homes = need - modules lets ext fill the prompt reserve while base
-    // homes still preserve the full 8K-chunk prompt workspace and two-layer staging headroom.
+    // 29 MoE layers x 512 experts/layer): ext_reserve_ = beside_homes - lendable_prompt_room = need - modules lets ext
+    // fill the prompt reserve while base homes still preserve the full 8K-chunk prompt workspace and two-layer staging.
     {
         namespace policy = basalt::core::policy;
         constexpr int kLayers = 29;

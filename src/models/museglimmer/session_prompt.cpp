@@ -6,12 +6,13 @@
 
 namespace basalt::models::museglimmer {
 
-// A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
+// A prompt read in pieces of the canonical grid (each ends at the next grid boundary): a
 // piece that reaches past its chunk's first decode window of rows runs the prompt path, one within them decode windows,
 // so a prompt's rows take the same arithmetic in one call, one call a piece, or calls cut past a chunk's first window
 // (the server's turn checkpoint). A piece read beside batch windows (r.beside, on a worker thread)
 // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
-// no scratch, stream or graph with the windows.
+// no scratch, stream or graph with the windows. Pictures (r.images) take their tokens' places in a piece, which then runs
+// the prompt path whatever its rows.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
@@ -29,18 +30,27 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
     bool staged = false;
     int windows = 0;
+    const int grid = prompt_grid(m_.flags().prompt_cache_every);
+    if (r.n_images > 0) m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
+    std::vector<PromptPath::PictureRows> pics;    // the piece's
     for (int t0 = 0; t0 < r.n_tokens;) {
         // Drain a chunk already started on the first card, but never start another after a stop.
         const bool stop = r.stop && r.stop();
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
-        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
-        if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
+        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / grid + 1) * grid - at);
+        pics.clear();
+        for (int i = 0; i < r.n_images; ++i) {
+            const model::PrefillImageSpan& s = r.images[i];
+            const int64_t a = std::max(s.pos, at), b = std::min(s.pos + s.n_rows, at + n);
+            if (a < b) pics.push_back({(int) (a - at), (int) (b - a), s.rows + (size_t) (a - s.pos) * g_.n_embd});
+        }
+        if ((at + n - 1) % grid >= kRows || !pics.empty()) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
-            const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
+            const int next = pipeline && !stop && left > kRows ? std::min(grid, left) : 0;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, pics);
                 staged = next > 0;
                 if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
             } catch (const std::exception& e) {
@@ -53,6 +63,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+            for (const PromptPath::PictureRows& p : pics) std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
             head_rows_ = 0;     // no logits for these rows
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
@@ -175,9 +186,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (ds_) ds_->rewind(pos);   // discard the previous offer but keep live rows before the picture
     std::string err;
     const int E = g_.n_embd;
+    const int grid = prompt_grid(m_.flags().prompt_cache_every);
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
-        const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
+        const int n = (int) std::min<int64_t>(n_rows - t0, (at / grid + 1) * grid - at);
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);

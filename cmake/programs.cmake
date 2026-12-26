@@ -110,7 +110,7 @@ add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/g
             src/program/grammar/schema_convert.cpp src/program/grammar/schema_convert_rules.cpp
             src/program/grammar/schema_convert_pattern.cpp src/program/grammar/schema_convert_charset.cpp
             src/program/grammar/schema_convert_visit.cpp
-            src/program/grammar/guard.cpp src/program/script_guard.cpp)
+            src/program/grammar/guard.cpp src/program/grammar/json_key_guard.cpp src/program/script_guard.cpp)
 target_include_directories(grammar PUBLIC include)
 target_link_libraries(grammar PRIVATE warnings)
 
@@ -177,6 +177,10 @@ if(BUILD_TESTING)
   endif()
   basalt_gpu_test(NAME cls_encoder_parity COMMAND cls_encoder_parity)
   basalt_gpu_test(NAME pool_encoder_parity COMMAND pool_encoder_parity)
+  add_executable(vision_layer_stream_test tests/vision/layer_stream_test.cpp)
+  target_link_libraries(vision_layer_stream_test PRIVATE vision_cuda warnings)
+  basalt_gpu_test(NAME vision_layer_stream_test COMMAND vision_layer_stream_test)
+  set_tests_properties(vision_layer_stream_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL ON)
   # FFmpeg found at run time, or the reason it is not (any machine: CI has no FFmpeg)
   add_executable(ffmpeg_load_test tests/vision/ffmpeg_load_test.cpp)
   target_link_libraries(ffmpeg_load_test PRIVATE vision_core warnings)

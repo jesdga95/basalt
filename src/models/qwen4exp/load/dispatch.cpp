@@ -157,10 +157,9 @@ int dispatch(Context& context) {
     }
     if (!o.serve && !g.dense()) report_expert_tiers();
     if (o.serve) {
-        // read before the declaration below: inside its initializer `context` names the serve context itself
         const uint64_t window_arena_planned = context.window_arena_planned;
         const double peer_link_gbps = context.peers ? context.peers->link_gbps(1) : 0.0;
-        basalt::models::qwen4exp::serve::Context context{
+        basalt::models::qwen4exp::serve::Context serving{
             .o = o,
             .ppl_base = ppl_base,
             .ppl_out = ppl_out,
@@ -188,6 +187,7 @@ int dispatch(Context& context) {
             .main_cs = main_cs,
             .ple_table = ple_table,
             .vis_enc = vis_enc,
+            .aux_vis_enc = context.aux_vis_enc,
             .stages = stages,
             .last_st = last_st,
             .tp = tp,
@@ -238,7 +238,7 @@ int dispatch(Context& context) {
             .tier_spill = tier_spill,
             .report_expert_tiers = report_expert_tiers,
         };
-        return basalt::models::qwen4exp::serve::run(context);
+        return basalt::models::qwen4exp::serve::run(serving);
     }
 
 

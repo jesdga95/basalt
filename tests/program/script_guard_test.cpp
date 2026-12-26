@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -48,15 +49,40 @@ void test_classify() {
     check((classify_utf8_scripts("नमस्ते") & kScriptDevanagari) != 0, "Devanagari detected");
     check((classify_utf8_scripts("Ελληνικά") & kScriptGreek) != 0, "Greek detected");
 
-    // Incomplete UTF-8 3-byte lead bytes split across BPE tokens
-    const std::string split_cjk = "\xE4\xB8";     // first 2 bytes of 中 (E4 B8 AD)
-    const std::string split_hangul = "\xEC\xB2";  // first 2 bytes of 처 (EC B2 98)
-    const std::string split_yi = "\xEA\x80";      // first 2 bytes of ꀀ (U+A000 Yi): must NOT be flagged as Hangul
-    const std::string split_emdash = "\xE2\x80";  // first 2 bytes of — (E2 80 94): must NOT be flagged
+    // Incomplete UTF-8 multi-byte lead bytes split across BPE tokens
+    const std::string split_cjk = "\xE4\xB8";         // first 2 bytes of 中 (E4 B8 AD)
+    const std::string split_hangul = "\xEC\xB2";      // first 2 bytes of 처 (EC B2 98)
+    const std::string split_yi = "\xEA\x80";          // first 2 bytes of ꀀ (U+A000 Yi): must NOT be flagged as Hangul
+    const std::string split_emdash = "\xE2\x80";      // first 2 bytes of — (E2 80 94): must NOT be flagged
+    const std::string split_kana = "\xE3\x81";        // first 2 bytes of あ (E3 81 82): Kana, NOT Latin
+    const std::string split_cjk_exta = "\xE3\x90";    // first 2 bytes of 㐀 (E3 90 80): CJK Ext A
+    const std::string split_cyr = "\xD0";             // 1st byte of Cyrillic (D0 80..BF)
+    const std::string split_arabic = "\xD8";          // 1st byte of Arabic
+    const std::string split_thai = "\xE0\xB8";        // first 2 bytes of Thai
+    const std::string split_deva = "\xE0\xA4";        // first 2 bytes of Devanagari
+    const std::string split_cjk_extb = "\xF0\xA0";    // first 2 bytes of CJK Ext B
+    const std::string split_emoji = "\xF0\x9F\x98";   // first 3 bytes of 😀 (F0 9F 98 80): must NOT be flagged
+    const std::string split_math = "\xF0\x9D\x90";    // first 3 bytes of 𝐀 (F0 9D 90 80): must NOT be flagged as Arabic
+    const std::string split_e3_lone = "\xE3";         // shared by Kana/CJK/Hangul Jamo: ambiguous until byte 2
     check((classify_utf8_scripts(split_cjk) & kScriptCJK) != 0, "split UTF-8 CJK lead bytes detected");
     check((classify_utf8_scripts(split_hangul) & kScriptHangul) != 0, "split UTF-8 Hangul lead bytes detected");
     check(classify_utf8_scripts(split_yi) == 0, "split UTF-8 Yi lead bytes NOT flagged as Hangul");
     check(classify_utf8_scripts(split_emdash) == 0, "split UTF-8 em-dash lead bytes NOT flagged");
+    check(classify_utf8_scripts(split_kana) == kScriptKana, "split UTF-8 Kana prefix detected without Latin false positive");
+    check(classify_utf8_scripts(split_cjk_exta) == kScriptCJK, "split UTF-8 CJK Ext-A prefix detected");
+    check(classify_utf8_scripts(split_cyr) == kScriptCyrillic, "split UTF-8 Cyrillic lead byte detected");
+    check(classify_utf8_scripts(split_arabic) == kScriptArabic, "split UTF-8 Arabic lead byte detected");
+    check(classify_utf8_scripts(split_thai) == kScriptThai, "split UTF-8 Thai prefix detected");
+    check(classify_utf8_scripts(split_deva) == kScriptDevanagari, "split UTF-8 Devanagari prefix detected");
+    check(classify_utf8_scripts(split_cjk_extb) == kScriptCJK, "split UTF-8 CJK Ext-B prefix detected");
+    check(classify_utf8_scripts(split_emoji) == 0, "split UTF-8 Emoji prefix NOT flagged");
+    check(classify_utf8_scripts(split_math) == 0, "split UTF-8 Math prefix NOT flagged as Arabic");
+    check(classify_utf8_scripts(split_e3_lone) == 0, "ambiguous lone 0xE3 left for pending UTF-8 guard");
+    check(classify_utf8_scripts("\xE4") == 0 && classify_utf8_scripts("\xE4\xB7") == 0 &&
+              classify_utf8_scripts("\xE4\xB7\x80") == 0,
+          "Yijing symbols stay unguarded across token boundaries");
+    check(classify_utf8_scripts("\xF0\xAE") == 0 && classify_utf8_scripts("\xEF\xBC") == 0,
+          "prefixes spanning a script boundary stay undecided");
 }
 
 void test_decode_pack_bytes() {
@@ -277,6 +303,175 @@ void test_ban_latin() {
     check(g.on, "Latin in the system turn does not turn ban-latin off");
 }
 
+void test_pending_utf8_guard() {
+    // Simulated byte-level BPE tokens across multi-byte UTF-8 boundaries:
+    // 0: "ok", 1: "\xE3" (ambiguous lead), 2: "\x81" (Kana byte 2), 3: "\x82" (byte 3 -> あ),
+    // 4: "\x84\xB1" (Hangul Jamo ㄱ = E3 84 B1), 5: "\x90\x80" (CJK Ext-A 㐀 = E3 90 80),
+    // 6: "\xF0" (ambiguous 4-byte lead), 7: "\x9F\x98\x80" (Emoji 😀 = F0 9F 98 80),
+    // 8: "\xA0\x80\x80" (CJK Ext-B = F0 A0 80 80), 9: "\x84" (byte 2 shared by Bopomofo & Hangul Jamo),
+    // 10: "\x85" (byte 3 -> Bopomofo ㄅ = E3 84 85, CJK), 11: "\xB1" (byte 3 -> Hangul Jamo ㄱ = E3 84 B1),
+    // 12: "<eos>"
+    std::vector<std::string> bytes = {
+        "ok", "\xE3", "\x81", "\x82", "\x84\xB1", "\x90\x80", "\xF0", "\x9F\x98\x80", "\xA0\x80\x80",
+        "\x84", "\x85", "\xB1", "<eos>"
+    };
+    std::vector<int32_t> ends = {12};
+    ScriptVocab sv;
+    sv.build(bytes, ends);
+    const std::vector<int64_t> eos = {12};
+    const std::vector<float> no_bias;
+
+    const int64_t prompt[] = {1, 2, 3};
+    ScriptGuard automatic;
+    automatic.begin(CommonOptions::ScriptFilter::auto_mode, &sv, prompt, 3);
+    check((automatic.banned_mask & (kScriptKana | kScriptCJK)) == 0,
+          "auto allows Kana and Kanji for a split Hiragana prompt");
+    const int64_t interrupted[] = {1, 12, 2, 3};
+    check(sv.prompt_scripts(interrupted, 4) == 0, "end tokens interrupt split prompt bytes");
+
+    // 1. Hard ban on CJK + Kana (preserving Hangul): 0xE3 + 0x81 (Hiragana あ) must be caught on byte 2
+    //    and continuation-aware bias must ban 0x81, 0x90\x80, ASCII "ok" while allowing Hangul Jamo 0x84\xB1.
+    ScriptGuard g;
+    g.on = true;
+    g.hard_ban = true;
+    g.banned_mask = kScriptCJK | kScriptKana;
+    int32_t out_kana[] = {1, 2, 3};  // <E3> <81> <82>
+    int emit_a = 2, a = 2, calls = 0;
+    std::vector<float> seen_bias;
+    check(g.check_window(&sv, out_kana, 0, emit_a, a, 3, eos, no_bias,
+                         [&](int miss, const std::vector<float>& b, int32_t& tok) {
+                             ++calls;
+                             seen_bias = b;
+                             check(miss == 1, "split Kana caught at byte-2 token");
+                             tok = 4;  // valid Hangul Jamo continuation ㄱ
+                             return true;
+                         }),
+          "pending UTF-8 check_window succeeds");
+    check(calls == 1 && out_kana[1] == 4 && emit_a == 1 && g.utf8_len == 0,
+          "split Kana resampled to Hangul Jamo and resets pending UTF-8 state");
+    check(std::isinf(seen_bias[0]) && std::isinf(seen_bias[2]) && std::isinf(seen_bias[5]) && seen_bias[4] == 0.0f,
+          "pending_utf8_bias blocks ASCII break, Kana, and CJK Ext-A while allowing Hangul Jamo");
+
+    // 2. Hangul Jamo split across tokens (<E3> + <84 B1> = ㄱ) passes untouched with 0 resamples.
+    g.utf8_len = 0;
+    int32_t out_jamo[] = {1, 4};
+    emit_a = 1; a = 1; calls = 0;
+    check(g.check_window(&sv, out_jamo, 0, emit_a, a, 2, eos, no_bias,
+                         [&](int, const std::vector<float>&, int32_t&) { ++calls; return true; }),
+          "split Hangul Jamo passes");
+    check(calls == 0 && emit_a == 1 && g.utf8_len == 0, "split Hangul Jamo incurs 0 resamples");
+
+    // 3. 3-token 1-byte-at-a-time split across ambiguous byte 2 (0xE3 0x84 covers Bopomofo U+3100..312F and Hangul Jamo U+3130..313F):
+    //    <E3> + <84> + <85> (Bopomofo ㄅ = CJK) is caught on byte 3, while <E3> + <84> + <B1> (Hangul ㄱ) passes.
+    g.utf8_len = 0;
+    int32_t out_bopo[] = {1, 9, 10};  // <E3> <84> <85>
+    emit_a = 2; a = 2; calls = 0;
+    seen_bias.clear();
+    g.check_window(&sv, out_bopo, 0, emit_a, a, 3, eos, no_bias,
+                   [&](int miss, const std::vector<float>& b, int32_t& tok) {
+                       ++calls;
+                       seen_bias = b;
+                       check(miss == 2, "3-token split Bopomofo caught at byte-3 token");
+                       tok = 11;  // valid byte-3 Hangul Jamo ㄱ
+                       return true;
+                   });
+    check(calls == 1 && out_bopo[2] == 11 && emit_a == 2 && g.utf8_len == 0 &&
+              std::isinf(seen_bias[10]) && seen_bias[11] == 0.0f,
+          "3-token split Bopomofo blocked at byte 3 while Hangul Jamo byte 3 allowed");
+
+    // 4. Emoji split across tokens (<F0> + <9F 98 80> = 😀) passes untouched, while CJK Ext-B (<F0> + <A0 80 80>) is blocked.
+    g.utf8_len = 0;
+    int32_t out_emoji[] = {6, 7};
+    emit_a = 1; a = 1; calls = 0;
+    g.check_window(&sv, out_emoji, 0, emit_a, a, 2, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t&) { ++calls; return true; });
+    check(calls == 0 && emit_a == 1 && g.utf8_len == 0, "split Emoji passes with 0 resamples");
+
+    int32_t out_extb[] = {6, 8};
+    emit_a = 1; a = 1; calls = 0;
+    seen_bias.clear();
+    g.check_window(&sv, out_extb, 0, emit_a, a, 2, eos, no_bias,
+                   [&](int miss, const std::vector<float>& b, int32_t& tok) {
+                       ++calls;
+                       seen_bias = b;
+                       check(miss == 1, "split CJK Ext-B caught at continuation");
+                       tok = 7;
+                       return true;
+                   });
+    check(calls == 1 && out_extb[1] == 7 && g.utf8_len == 0 && std::isinf(seen_bias[8]) && seen_bias[7] == 0.0f,
+          "split CJK Ext-B blocked while Emoji continuation allowed");
+
+    // 5. Soft penalty (auto mode) penalizes banned continuations without banning non-banned tokens.
+    const uint8_t p_e3[1] = {0xE3u};
+    std::vector<float> soft;
+    sv.pending_utf8_bias(p_e3, 1, no_bias, kScriptCJK | kScriptKana, false, soft);
+    check(soft[0] == 0.0f && soft[4] == 0.0f && soft[2] < 0.0f && !std::isinf(soft[2]) && soft[5] < 0.0f,
+          "soft pending_utf8_bias applies finite penalty only to banned continuations");
+
+    // 6. Hard-ban fallback when no continuation is allowed: must never collapse all logits to -inf.
+    std::vector<float> fb;
+    sv.pending_utf8_bias(p_e3, 1, no_bias, kScriptCJK | kScriptKana | kScriptHangul, true, fb);
+    bool any_finite = false;
+    for (float v : fb) {
+        if (v > -std::numeric_limits<float>::infinity()) {
+            any_finite = true;
+            break;
+        }
+    }
+    check(any_finite, "hard-ban pending_utf8_bias falls back instead of collapsing all logits to -inf");
+    const uint8_t mixed[] = {0xE3u, 0x84u};
+    sv.pending_utf8_bias(mixed, 2, no_bias, kScriptCJK | kScriptHangul, true, fb);
+    check(fb[0] == 0.0f && std::isinf(fb[10]) && std::isinf(fb[11]),
+          "fallback cannot complete a banned Bopomofo or Hangul character");
+}
+
+void test_prefix_primitives() {
+    // 0: "hello" (Latin), 1: "Привет" (Cyrillic), 2: "`", 3: "```", 4: "\xE3", 5: "\x90\x80" (CJK Ext-A),
+    // 6: "\x88\x80" (neutral E3 cont U+3200), 7: "<eos>"
+    std::vector<std::string> bytes = {"hello", "Привет", "`", "```", "\xE3", "\x90\x80", "\x88\x80", "<eos>"};
+    std::vector<int32_t> ends = {7};
+    ScriptVocab sv;
+    sv.build(bytes, ends);
+    const std::vector<float> no_bias;
+    const std::vector<int64_t> eos = {7};
+
+    // 1. redraw_bias switches to pending_utf8_bias only when utf8_len > 0 at accepted prefix.
+    ScriptGuard g;
+    const int64_t prompt[] = {0};
+    g.begin(CommonOptions::ScriptFilter::ban_cjk, &sv, prompt, 1);
+    std::shared_ptr<const std::vector<float>> sb;
+    std::vector<float> scratch;
+    const std::vector<float>* bp = nullptr;
+    check(g.redraw_bias(&sv, no_bias, sb, scratch, bp) && bp != nullptr && (*bp)[0] == 0.0f && (*bp)[5] == 0.0f,
+          "redraw_bias uses static bias when utf8_len == 0");
+
+    g.advance_token(&sv, 4);   // commit ambiguous 0xE3 (e.g. from grammar redraw)
+    check(g.utf8_len == 1 && g.utf8_buf[0] == 0xE3u && g.emitted_pos == 1, "advance_token records pending 0xE3");
+    check(g.redraw_bias(&sv, no_bias, sb, scratch, bp) && bp != nullptr && std::isinf((*bp)[0]) &&
+              std::isinf((*bp)[5]) && (*bp)[6] == 0.0f,
+          "redraw_bias uses pending_utf8_bias when accepted prefix ends with 0xE3");
+
+    g.advance_token(&sv, 6);   // commit neutral continuation
+    check(g.utf8_len == 0 && g.emitted_pos == 2, "advance_token clears pending UTF-8 after completion");
+
+    // 2. ban-latin: redraw_bias suppresses script bias inside code spans, and resampled tick/fence updates state.
+    const int64_t ru_prompt[] = {1};
+    g.begin(CommonOptions::ScriptFilter::ban_latin, &sv, ru_prompt, 1);
+    check(g.redraw_bias(&sv, no_bias, sb, scratch, bp) && (*bp)[0] < 0.0f,
+          "ban-latin redraw_bias penalizes Latin outside code spans");
+    int32_t out_tick[] = {0};  // Latin outside code -> resampled to "`" (opens inline code)
+    int emit_a = 0, a = 0;
+    check(g.check_window(&sv, out_tick, 0, emit_a, a, 1, eos, no_bias,
+                         [&](int, const std::vector<float>&, int32_t& tok) { tok = 2; return true; }),
+          "ban-latin resample to backtick succeeds");
+    check(g.inline_open, "check_window updates inline_open when resample picks a backtick");
+    check(!g.redraw_bias(&sv, no_bias, sb, scratch, bp) && bp == &no_bias,
+          "ban-latin redraw_bias is inactive inside an open code span");
+    g.advance_token(&sv, 2);
+    check(!g.inline_open && g.redraw_bias(&sv, no_bias, sb, scratch, bp),
+          "closing backtick re-enables ban-latin redraw_bias");
+}
+
 }  // namespace
 
 int main() {
@@ -285,6 +480,8 @@ int main() {
     test_decode_pack_bytes();
     test_vocab_and_guard();
     test_ban_latin();
+    test_pending_utf8_guard();
+    test_prefix_primitives();
     if (g_fail == 0) std::printf("script_guard_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
 }

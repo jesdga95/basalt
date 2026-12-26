@@ -305,6 +305,8 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
 
 }  // namespace
 
+std::uint64_t hc_fp8_mix_scratch_bytes() { return kSlots * kSlotBytes; }
+
 void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
     scratch_base(true);
     std::lock_guard<std::mutex> lock(g_mu);

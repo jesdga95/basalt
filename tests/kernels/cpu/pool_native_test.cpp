@@ -7,7 +7,8 @@
 // quantization, the down rows).  The check runs the formats of the i-quant and NVFP4 packs on random blobs, 1 to 130
 // experts (more than the pool's buffers too), 1 to 8 tokens per expert, at several active worker counts, with a
 // pause longer than the workers' spin in the middle, and fails on the first differing word or untouched output.
-// `--bench` prints the time and rate of one layer of 15 experts.
+// The trellis packs (EXL3, STQ PAIR1, and layers that mix them) have a check of their own in pool_native_trellis.inc.
+// `--bench` prints the time and rate of one layer of 15 experts, and of PAIR1 layers of 1 to 6 experts.
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -17,16 +18,21 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "../../platform/guard_pages.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace cpu = basalt::kernels::cpu;
@@ -133,6 +139,8 @@ void serial_expert(const Format& fm, const uint8_t* blob, int nt, float* const* 
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+#include "pool_native_trellis.inc"
 
 }  // namespace
 
@@ -268,6 +276,7 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("pool_native_test: %d runs over %zu formats, %d mismatches\n", checked, formats.size(), bad);
+    bad += trellis_pool_check(W);
 
     // Bounds checks in native_fmt and expert_layout_load_text, Q2_0 null-act fallback, and Q2_0 swiglu_limit parity.
     {
@@ -799,6 +808,7 @@ int main(int argc, char** argv) {
                             pool.workers(), med, (double) n * (double) fm.f.bytes / (med * 1e3));
             }
         }
+        trellis_pool_bench(pool);
     }
     return bad == 0 ? 0 : 1;
 }

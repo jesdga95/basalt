@@ -2,6 +2,7 @@
 // test can give them any machine. What the machine is asked lives in doctor_run.cpp.
 #include "doctor.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -82,6 +83,17 @@ Finding check_ram(unsigned long long total_mib, unsigned long long available_mib
     if (available_mib < kRamWarnMib)
         return {false, have + ": experts that do not fit in VRAM are held in RAM, so close other programs or expect a small model", true};
     return {false, have};
+}
+
+Finding check_commit(unsigned long long available_mib, unsigned long long vram_mib) {
+    const unsigned long long floor_mib = std::max(kCommitWarnMib, vram_mib + vram_mib / 4);
+    const std::string have = "commit charge: " + std::to_string(available_mib / 1024) + " GiB free";
+    if (available_mib < floor_mib)
+        return {false,
+                have + " (RAM plus page file; GPU memory counts too): make the page file larger or close other programs "
+                       "if pinned allocations fall back",
+                true, "commit"};
+    return {false, have, false, "commit"};
 }
 
 Finding check_wsl(const std::string& os_name) {

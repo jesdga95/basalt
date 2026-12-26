@@ -9,6 +9,7 @@
 #include "context.hpp"
 #include "elastic_plan.hpp"
 #include "split_budget.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "models/qwen4exp/decode/layer_internal.hpp"
@@ -439,17 +440,21 @@ int sessions(Context& context) {
         const int64_t n_vocab0 = wo0 != nullptr ? wo0->ne1 : 0;
         const bool slot_windows = cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
         const bool pf_borrow = *context.pf_borrow;
-        const uint64_t pin_map_est = (o.serve && o.resident_cpu_experts && o.resident_pin)
+        const uint64_t pin_map_est = (!tp_on && o.serve && o.resident_cpu_experts && o.resident_pin)
             ? basalt::core::pin_mapping_bytes(*context.expert_total_bytes) : 0;
         int fit = o.batch;   // the slots every stage could carve
-        for (size_t k = 0; k < bslot_ss.size(); ++k) {
-            const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+        if (tp_on) context.tp->bslot_ss.clear();
+        for (size_t card = 0; card < bslot_ss.size() + (tp_on ? 1 : 0); ++card) {
+            const bool rank1 = card == bslot_ss.size();
+            const size_t k = rank1 ? 0 : card;
+            auto& sessions_on_card = rank1 ? context.tp->bslot_ss : bslot_ss[k];
+            const int dev = rank1 ? context.tp->dev : k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const basalt::core::OnDevice on_k(dev);
             const auto& stage_prof = k == 0 ? profile : stages[k - 1]->profile;
-            const basalt::core::WeightTable& stage_wt = k == 0 ? wt : stages[k - 1]->wt;
-            basalt::core::SessionState& stage_ss = k == 0 ? ss : stages[k - 1]->ss;
+            const basalt::core::WeightTable& stage_wt = rank1 ? context.tp->wt : k == 0 ? wt : stages[k - 1]->wt;
+            basalt::core::SessionState& stage_ss = rank1 ? context.tp->ss : k == 0 ? ss : stages[k - 1]->ss;
             const basalt::core::NativeHead* stage_head =
                 k == 0 ? nullptr : (stages[k - 1]->head.loaded() ? &stages[k - 1]->head : nullptr);
             const basalt::core::NativeHead::Form stage_form = stage_head != nullptr ? stage_head->form() : basalt::core::NativeHead::Form{};
@@ -457,14 +462,14 @@ int sessions(Context& context) {
             const int64_t stage_vocab = stage_wo != nullptr ? stage_wo->ne1 : 0;
             const bool last_stage = k + 1 == bslot_ss.size();
             std::vector<int64_t> stage_blobs;
-            if (!g.dense() && !stage_prof.empty()) {
+            if (!tp_on && !g.dense() && !stage_prof.empty()) {
                 const auto& lay = basalt::kernels::cpu::expert_layout();
                 stage_blobs.reserve(stage_prof.size());
                 for (const auto& pr : stage_prof) stage_blobs.push_back((int64_t) lay.blob_size(pr.first, pr.second));
             }
             uint64_t min_cache_b = 0;
             uint64_t own_pf_b = 0;
-            if (!g.dense() && o.serve) {
+            if (!tp_on && !g.dense() && o.serve) {
                 const int64_t min_chunk = o.prefill_auto ? 256 : explicit_loan_floor(o.prefill_chunk);
                 const uint64_t min_pf_bytes = o.prefill_chunk > 0
                     ? basalt::prefill::Prefill::bytes_needed(g, stage_ss, min_chunk) : 0;
@@ -488,6 +493,9 @@ int sessions(Context& context) {
                 }
             }
             auto keep_for_slots = [&](int n_slots) -> uint64_t {
+                // tensor_cards already priced the remaining weights, runtime, reserve and every
+                // half. Do not add a split-stage budget or the adaptive prompt chunk on top.
+                if (tp_on) return o.gpus.cards[card].tensor_keep;
                 constexpr int kSmallReserveMib = basalt::models::kQwen4expSmallCardReserveMib;
                 const int res_mib = (n_slots <= 1 && !o.vram_reserve_given)
                     ? std::min(o.vram_reserve_mib, kSmallReserveMib) : o.vram_reserve_mib;
@@ -534,7 +542,7 @@ int sessions(Context& context) {
                                            ? basalt::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi)
                                            : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], lo, hi);
                 if (b == 0 && slot0_shared) {
-                    bslot_ss[k].push_back(SlotSession(&stage_ss, SlotDelete{false}));
+                    sessions_on_card.push_back(SlotSession(&stage_ss, SlotDelete{false}));
                     basalt::log::info("basalt generate", "slots: slot 0 on CUDA%d is %s session (%.2f GiB)", dev,
                                       k == 0 ? "the solo" : "the stage's", (double) bytes / 1073741824.0);
                     continue;
@@ -553,26 +561,44 @@ int sessions(Context& context) {
                 // workspaces and minimum working expert cache on this card.
                 if (lazy == nullptr) {
                     size_t fb = 0, tb = 0;
-                    if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess) {
+                    int active = -1;
+                    const bool on_card = !tp_on || (cudaGetDevice(&active) == cudaSuccess && active == dev);
+                    if (tp_on && on_card && b == 1) {
+                        // the prompt handle and the kernel tables land now, so the free figure already has them out
+                        if (o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
+                        basalt::core::Verifier::prepare_device();
+                    }
+                    if (on_card && basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess) {
                         const uint64_t keep_b = keep_for_slots(b + 1);
-                        if (!slot_fits_vram((uint64_t) fb, bytes, keep_b)) {
+                        const uint64_t allocation = tp_on ? basalt::core::cuda_malloc_bytes(bytes) : bytes;
+                        if (tp_on)
+                            basalt::log::info("basalt generate", "tensor slot %d CUDA%d: %llu bytes free, %llu slot, "
+                                              "%llu kept after slots", b, dev, (unsigned long long) fb,
+                                              (unsigned long long) allocation, (unsigned long long) keep_b);
+                        if ((tp_on && !keep_b) || !slot_fits_vram((uint64_t) fb, allocation, keep_b)) {
                             basalt::log::warn("basalt generate", "%d slots: slot %d's session does not fit on CUDA%d "
                                                  "(%.2f GiB, %.2f GiB free, %.2f GiB kept for reserve, runtime buffers "
                                                  "and minimum expert cache); %d slot%s",
                                               o.batch, b, dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0,
                                               (double) keep_b / 1073741824.0, b, b == 1 ? "" : "s");
-                            slot_limit = slot_limit_info("slot_budget", dev, bytes, fb, keep_b);
+                            slot_limit = slot_limit_info("slot_budget", dev, allocation, fb, keep_b);
                             fit = b;
                             break;
                         }
                     } else {
                         (void) cudaGetLastError();
+                        if (tp_on) {
+                            basalt::log::warn("basalt generate", "cannot read free VRAM on CUDA%d, keeping %d slots", dev, b);
+                            slot_limit = slot_limit_info("slot_memory_unknown", dev, bytes, std::nullopt);
+                            fit = b;
+                            break;
+                        }
                     }
                 }
                 SlotSession u(new basalt::core::SessionState(), SlotDelete{true, dev, nullptr});
                 basalt::core::qsa_set_kv_lazy(lazy != nullptr);
                 if ((lazy == nullptr && cudaMalloc(&buf, bytes) != cudaSuccess) ||
-                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, k == 0 ? ss : stages[k - 1]->ss, lo, hi) == 0) {
+                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, stage_ss, lo, hi) == 0) {
                     cudaGetLastError();
                     basalt::core::qsa_set_kv_lazy(false);
                     if (lazy == nullptr && buf != nullptr) cudaFree(buf);
@@ -596,7 +622,7 @@ int sessions(Context& context) {
                     u.get_deleter().buf = buf;
                     basalt::core::slot_state_zero(*u, g, nullptr);
                 }
-                bslot_ss[k].push_back(std::move(u));
+                sessions_on_card.push_back(std::move(u));
                 total += bytes;
                 basalt::log::info("basalt generate", "slots: slot %d on CUDA%d holds %lld tokens (%.2f GiB)", b, dev,
                              (long long) slot_cap[(size_t) b], (double) bytes / 1073741824.0);
@@ -605,9 +631,12 @@ int sessions(Context& context) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
             basalt::log::info("basalt generate", "slots: %d slot sessions on CUDA%d (%.2f GiB in all); %.2f GiB free",
-                         (int) bslot_ss[k].size(), dev, (double) total / 1073741824.0, (double) fb / 1073741824.0);
+                         (int) sessions_on_card.size(), dev, (double) total / 1073741824.0, (double) fb / 1073741824.0);
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
+        if (tp_on && fit < o.batch)
+            basalt::log::warn("basalt generate", "tensor: %d of %d planned slots remain after allocation (%s)",
+                              fit, o.batch, slot_limit.c_str());
         if (fit < 1) {
             basalt::log::warn("basalt generate", "slots are off: no slot session fits (a smaller "
                                  "--max-context, or KV streaming, --kv-resident, makes them smaller)");
@@ -647,30 +676,6 @@ int sessions(Context& context) {
                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
                          (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
                          (double) kept / 1073741824.0);
-            if (tp_on) {
-                auto& tp = *context.tp;
-                const basalt::core::OnDevice on1(tp.dev);
-                tp.bslot_ss.clear();
-                for (int b = 0; b < o.batch; ++b) {
-                    if (b == 0 && slot0_is_solo) {
-                        tp.bslot_ss.push_back(SlotSession(&tp.ss, SlotDelete{false}));
-                        continue;
-                    }
-                    const uint64_t sb = basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, -1);
-                    SlotSession u(new basalt::core::SessionState(), SlotDelete{true, tp.dev, nullptr});
-                    void* buf = nullptr;
-                    if (cudaMalloc(&buf, sb) != cudaSuccess ||
-                        basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, tp.ss, 0, -1) == 0) {
-                        if (buf != nullptr) cudaFree(buf);
-                        basalt::log::error("basalt generate", "TP=2 rank 1: slot %d session allocation failed", b);
-                        return 1;
-                    }
-                    u.get_deleter().buf = buf;
-                    basalt::core::slot_state_zero(*u, g, nullptr);
-                    tp.bslot_ss.push_back(std::move(u));
-                }
-                cudaDeviceSynchronize();
-            }
         }
     }
 

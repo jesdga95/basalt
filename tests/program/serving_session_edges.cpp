@@ -207,6 +207,45 @@ void serving_session_edges() {
             reader.reset();
         }
     }
+    {
+        // Concurrent read_beside pacing: a fresh admission reads chunks beside an active decoding slot,
+        // runs decode rounds across both chunks, and leaves shared pacing atomics cleanly reset.
+        Fixture fixture(false, 0, 2);
+        for (auto* s : fixture.sessions) {
+            s->window_rows_ = 2048;
+            s->step_tokens_ = 256;
+        }
+        const std::vector<int32_t> short_prompt(64, 5);
+        const std::vector<int32_t> long_prompt(4097, 9);
+        check(fixture.admit(0, fixture.hold(short_prompt), false, 32) == 0, "slot 0 starts decoding before slot 1 arrives");
+        const int64_t before_produced = fixture.runtime->bs[0].produced;
+        check(fixture.admit(1, fixture.hold(long_prompt), false, 4) == 0, "slot 1 reads a multi-chunk prompt beside slot 0");
+        check(fixture.sessions[1]->beside_calls.load() == 2, "both 2048-token chunks run through read_beside");
+        check(fixture.runtime->bs[0].produced > before_produced, "slot 0 decodes rounds during slot 1's read_beside");
+        check(basalt::model::beside_credit().load() == 0 && basalt::model::beside_need().load() == 0 &&
+                  !basalt::model::beside_unpaced().load() && !basalt::model::batch_capture_held().load(),
+              "read_beside leaves all shared pacing atomics cleanly reset");
+        fixture.finish();
+    }
+    {
+        // Unpaced drain when the only decoding slot finishes mid-chunk during read_beside.
+        Fixture fixture(false, 0, 2);
+        for (auto* s : fixture.sessions) {
+            s->window_rows_ = 2048;
+            s->step_tokens_ = 256;
+        }
+        const std::vector<int32_t> short_prompt(64, 6);
+        const std::vector<int32_t> long_prompt(4097, 10);
+        check(fixture.admit(0, fixture.hold(short_prompt), false, 4) == 0, "short-lived slot 0 starts decoding");
+        check(fixture.admit(1, fixture.hold(long_prompt), false, 4) == 0,
+              "slot 1 drains unpaced once slot 0 finishes mid-chunk");
+        check(fixture.sessions[1]->beside_calls.load() == 1 && !fixture.runtime->bs[0].active,
+              "chunk 0 ran beside slot 0 until slot 0 finished and chunk 1 completed unpaced");
+        check(basalt::model::beside_credit().load() == 0 && basalt::model::beside_need().load() == 0 &&
+                  !basalt::model::beside_unpaced().load() && !basalt::model::batch_capture_held().load(),
+              "mid-chunk drain leaves all shared pacing atomics cleanly reset");
+        fixture.finish();
+    }
     std::error_code error;
     check(std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(dir.c_str())), error) > 0 && !error,
           "all streaming file readers close before the store directory is removed");
