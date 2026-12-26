@@ -207,6 +207,10 @@ make up a tool's result in place of the call. The schema of a `json_schema` resp
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
+With tools offered, a call drafted after prose in a `to=self` message stays plain text. To keep tags from repeating after
+`</atem:function_calls>`, the guard rules out `<` as the next nonblank character. The message can still end, and the
+answer can quote a call.
+
 A JSON response format holds the answer's message: the model reasons before it as always, with tools offered it may call one
 instead, and an update it writes first is returned with the reasoning, so the content is the JSON value alone.
 
