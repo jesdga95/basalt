@@ -121,7 +121,9 @@ warns once.
 | `split` | holds the later layers with their KV cache and recurrent state and runs them in every window and prompt chunk | they do not fit the main card |
 
 Both give the same tokens as one card (greedy, checked at 65,536 context on conversation, struct, prose and a 16,672-token prompt).
-`--kv nvfp4` refuses a second card in either mode, and `--kv-resident` below the context refuses `peer`.
+With `--kv nvfp4` both modes matched one card at 32,768 context on the same four fixtures.
+`--kv-resident` below the context refuses `peer`. A receiving card needs workspace for a full 4,096-row chunk.
+If it runs short, reduce its share with `--gpu-share`.
 
 ## Peer: long prompts on a second card
 
