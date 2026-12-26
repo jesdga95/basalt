@@ -160,7 +160,7 @@ template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, boo
 __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     wgemm_kernel(const __grid_constant__ std::conditional_t<TM, TmArgs, Args> p) {
     const Args& a = arg_of(p);
-    [[maybe_unused]] const WMap* const wmap = maps_of(p);   // 8.9 stages from Args, not the maps
+    [[maybe_unused]] const WMap* const wmap = maps_of(p);   // below 9.0 stages from Args, not the maps
     using C = Cfg<F, RS, NM, CH, ST>;
     constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
@@ -176,7 +176,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     constexpr int kCopies = kPair ? 1 : NM;
     constexpr int kStages = kPair ? 2 * ST : ST;
     constexpr int kStage = kCopies * MBP;
-    __shared__ [[maybe_unused]] unsigned long long full[TM ? kStages : 1];   // TM: a stage's copies have landed (8.9 waits with cp.async groups)
+    __shared__ [[maybe_unused]] unsigned long long full[TM ? kStages : 1];   // TM: a stage's copies have landed (below 9.0 waits with cp.async groups)
     constexpr int kWarpsPerM = RS / (16 * MW);        // warps per matrix
     constexpr int kThreads = 32 * NM * kWarpsPerM * CS;
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -220,7 +220,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         uint8_t* st = smem + stage * kStage;
         if constexpr (TM) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-            // 8.9: no TMA; every thread stages the chunk with 16-byte copies into the maps' 128-byte swizzle and the
+            // below 9.0: no TMA; every thread stages the chunk with 16-byte copies into the maps' 128-byte swizzle and the
             // pipeline waits with cp.async groups (the same bytes and sums as the tensor copies)
 #pragma unroll
             for (int m = 0; m < kCopies; ++m) {
@@ -308,7 +308,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     };
     if constexpr (TM) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-        // 8.9: no mbarriers; cp.async groups order the stages (see issue and the wait below)
+        // below 9.0: no mbarriers; cp.async groups order the stages (see issue and the wait below)
 #else
         if (threadIdx.x == 0) {
 #pragma unroll
