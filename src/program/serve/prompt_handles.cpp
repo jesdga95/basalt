@@ -148,6 +148,35 @@ void Runtime::prompt_command(const std::string& cmd) {
     std::fflush(stdout);
 }
 
+void Runtime::left_command(const std::string& cmd) {
+    const uint64_t handle = std::strtoull(cmd.c_str() + 5, nullptr, 10);
+    HeldPrompt p;
+    {
+        std::lock_guard<std::mutex> lk(gent_mu);
+        const auto it = prompts.find(handle);
+        if (it == prompts.end()) return;   // its request is over
+        p = it->second;
+    }
+    int64_t held = 0;
+    for (const SlotMeet& m : slot_meets(p.ids, p.media)) held = std::max(held, m.match);
+    if (conversations && !p.media) held = std::max(held, conversations->best(p.ids, {}, 0).tokens);
+    std::printf("LEFT %llu %lld\n", (unsigned long long) handle, (long long) held);
+    std::fflush(stdout);
+}
+
+void Runtime::answer_left() {
+    std::vector<std::string> asked;
+    {
+        std::lock_guard<std::mutex> lk(in_mu);
+        for (auto it = in_lines.begin(); it != in_lines.end();) {
+            if (it->rfind("LEFT ", 0) != 0) { ++it; continue; }
+            asked.push_back(std::move(*it));
+            it = in_lines.erase(it);
+        }
+    }
+    for (const std::string& cmd : asked) left_command(cmd);
+}
+
 void Runtime::prompt_heads(const std::string& cmd) {
     std::istringstream input(cmd);
     std::string name, own_word, others, extra;

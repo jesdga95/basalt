@@ -848,8 +848,10 @@ def parse_layers(text: str | None) -> list[int]:
     out = []
     for part in (text or "").split(","):
         if part.strip():
-            lo, _, hi = part.partition("-")
-            out += range(int(lo), int(hi or lo) + 1)
+            m = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", part)
+            if not m or int(m[2] or m[1]) < int(m[1]):
+                raise S.ConvertError(f"layers {text!r}: {part.strip()!r} is neither a layer N nor a range N-M with N <= M")
+            out += range(int(m[1]), int(m[2] or m[1]) + 1)
     return out
 
 

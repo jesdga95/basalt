@@ -250,7 +250,7 @@ public:
     };
     /// Read on the tier's owning thread, outside the decode loop.
     SlotStats slot_stats() const;
-    double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
+    double ms_wait = 0;                               ///< cumulative host time in idle() waiting for this peer stream
 
 private:
     int device_ = -1;

@@ -6,7 +6,6 @@
 #pragma once
 
 #include "exl3_band_pair.cuh"
-#include "stq_pair_common.cuh"
 
 #include "basalt/kernels/pdl.hpp"
 
@@ -93,11 +92,19 @@ struct FastMul1LaneWin {
     }
 };
 
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
+#else
+    *(uint4*) smem_ptr = __ldg((const uint4*) glob_ptr);
+#endif
+}
+
 // W = 4 * K2 words/tile; 4 tiles = 16 * K2 words = 4 * K2 uint4s (24, 28, 32 <= 32 lanes!).
 template<int K2, int NBANDS>
 __device__ __forceinline__ void issue_mul1_half(
     uint32_t* dst_stage, const uint32_t* tiles0, int band_stride, int hidx, int lane) {
-    using stq_detail::cp_async_cg_16;
     constexpr int W = 4 * K2;    // words per tile
     constexpr int U4 = 4 * K2;   // uint4s per 4-tile half-block (<= 32)
     constexpr int HW = 16 * K2;  // words per 4-tile half-block

@@ -112,8 +112,10 @@ int main() {
     test_decode_plan();
     for (int64_t bucket : {1024, 2048, 8192, 16384, 262144}) {
         for (int steps = 1; steps <= 3; ++steps) {
-            const auto gpu = draft_graph_key(bucket, steps, false);
-            const auto ram = draft_graph_key(bucket, steps, true);
+            const auto gpu = draft_graph_key(bucket, steps, false, false);
+            const auto ram = draft_graph_key(bucket, steps, true, true);
+            const auto off = draft_graph_key(bucket, steps, false, true);
+            check(off != gpu && off != ram && draft_graph_keys(off) == bucket, "doorbell and RAM policies distinguish drafts");
             check(gpu != ram, "different RAM policies need different graphs");
             check(draft_graph_keys(gpu) == bucket, "retain current GPU draft bucket");
             check(draft_graph_keys(ram) == bucket, "retain current RAM draft bucket");
