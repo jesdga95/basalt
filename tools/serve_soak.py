@@ -107,7 +107,7 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
         for raw in r:
             if stop is not None and stop.is_set():
                 req.cancelled = True
-                return
+                break
             line = raw.decode().rstrip("\n")
             if not line.startswith("data:"):
                 continue
@@ -141,7 +141,7 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
                 req.chunks.append(req.last)
                 if cancel_after and len(req.chunks) >= cancel_after:
                     req.cancelled = True
-                    return
+                    break
         else:
             if not req.err:
                 req.err = "stream ended before " + ("[DONE]" if req.kind == "openai" else "message_stop")
@@ -193,10 +193,6 @@ def run_topics(a, join_timeout=120):
     hung_threads = sum(1 for t in ths if t.is_alive())
     with lock:
         snap = list(reqs)
-    # the streams are cut at the deadline: count what they produced
-    for q in snap:
-        if q.cancelled and not q.tokens:
-            q.tokens = len(q.chunks)
     ser = series(snap, t0, t1, a.bin)
     print("bins of", a.bin, "s, total tok/s:", [round(x) for x in ser])
     skip = int(60 / a.bin)   # the first minute holds the admissions

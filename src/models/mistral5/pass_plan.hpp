@@ -68,4 +68,22 @@ inline uint64_t staging_need(uint64_t need, uint64_t avail, uint64_t loan, uint6
     return beside + floor >= staging ? need : std::max(need, beside + staging);
 }
 
+/// The bytes above the floor to ask of the tier for a prompt. When `direct_staging` is true (direct peer DMA into
+/// cudaMalloc staging, no external loan), count the shared buffer layout's `savings` against `own`, and check the
+/// single-block staging fallback against the free memory strictly above `floor` (`beside >= stage_room`).
+inline uint64_t prompt_need(uint64_t own, uint64_t savings, uint64_t extra, uint64_t staging, uint64_t stage_room,
+                            uint64_t avail, uint64_t loan, uint64_t floor, bool direct_staging) {
+    if (direct_staging) {
+        const uint64_t base = (own > savings ? own - savings : 0) + extra + staging;
+        return staging_need(base, avail, loan, 0, stage_room);
+    }
+    return staging_need(own + extra + staging, avail, loan, floor, stage_room);
+}
+
+/// Whether to protect every slot in `loan` (keeping `bufs_.left = 0`) because sharing covers the loan. With
+/// `direct_staging`, also require the free VRAM outside the loan to cover `need_outside`.
+inline bool protect_loan(uint64_t loan, uint64_t savings, uint64_t free_out, uint64_t need_outside, bool direct_staging) {
+    return loan > 0 && loan <= savings && (!direct_staging || free_out >= need_outside);
+}
+
 }  // namespace basalt::models::mistral5
