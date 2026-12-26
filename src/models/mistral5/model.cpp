@@ -799,18 +799,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     // With homes on the card the base homes cannot be lent; elastic ext_ copy slots beside them shrink on demand
     // during PromptPath::begin(), so KV growth credits ext_ toward this soft prompt reserve target (and drops any
     // remaining soft headroom down to free_floor() before shrinking or refusing). Copies-only, a prompt borrows the
-    // copies (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds
-    // no copy of now: copies beside the homes that a shrink drops free far more than their staging takes.
+    // copies (PromptPath::begin) and the floor stays the tier's own. The staging counts every expert that
+    // has no home on the card: a prompt drops the copies beside the homes first and stages their experts too.
     if (tier_->main_card_homes() == 0) prompt_reserve_bytes_ = 0;
     if (prompt_reserve_bytes_ > 0) {
-        int max_off = 0;
-        const int layers = (int) pack_.experts.size();
-        for (int l = 0; l < layers; ++l) {
-            int off = 0;
-            for (int e = 0; e < pack_.geo.n_expert; ++e)
-                off += tier_->locate(l, e).dev == nullptr;
-            max_off = std::max(max_off, off);
-        }
+        const int max_off = tier_->most_off_without_ext((int) pack_.experts.size());
         prompt_reserve_bytes_ += 2ull * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
