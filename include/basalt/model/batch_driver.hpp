@@ -8,6 +8,7 @@
 #pragma once
 
 #include "basalt/core/graph.hpp"
+#include "basalt/core/sync_yield.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -184,7 +185,7 @@ public:
         cudaError_t synced = cudaSuccess;
         {
             core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the window's one sync
-            synced = cudaStreamSynchronize(st);
+            synced = core::sync_yield::stream_sync(st);   // spin-then-sleep wait (sync_yield.hpp)
         }
         end.open = false;
         if (!batch_end(synced) || synced != cudaSuccess)
@@ -280,7 +281,11 @@ public:
                 (picks[(size_t) i] = split_stage_.ss[(size_t) i]->batch_draw(v1, i, err)) == nullptr)
                 return {Status::Error, who + ": " + err};
         }
-        const cudaError_t synced = cudaStreamSynchronize(st1);
+        cudaError_t synced = cudaSuccess;
+        {
+            core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the stage-1 window's sync
+            synced = core::sync_yield::stream_sync(st1);   // spin-then-sleep wait (sync_yield.hpp)
+        }
         end.open = false;
         if (!batch_end(synced) || synced != cudaSuccess)
             return {Status::Error, who + (synced == cudaSuccess ? ": the window was stopped" : ": the batch window failed")};

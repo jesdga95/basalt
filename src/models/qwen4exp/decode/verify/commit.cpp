@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/sync_yield.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
@@ -266,7 +267,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
     const Clock::time_point t0 = Clock::now();
     if ((parts & 1) && commit_in_window()) {   // no commit graph and no epoch: the next window's finisher returns at once
         if (!g_commit_async || next_ != nullptr) {
-            const cudaError_t se = cudaStreamSynchronize(cs_);
+            const cudaError_t se = basalt::core::sync_yield::stream_sync(cs_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
         } else {
             const cudaError_t re = cudaEventRecord(commit_done_, cs_);
@@ -299,7 +300,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         // next written after the next window's results are read, i.e. after this graph has run.  Everything else waits
         // on commit_done_ (wait_commit).
         if (!g_commit_async || next_ != nullptr) {
-            const cudaError_t se = cudaStreamSynchronize(cm_);
+            const cudaError_t se = basalt::core::sync_yield::stream_sync(cm_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
             if (gs_split_ && gs_live_) {
                 const OnDevice on(gs_dev_);
@@ -350,7 +351,7 @@ bool Verifier::wait_commit(std::string& err) {
         const OnDevice on_device(device_);
         apply_lazy();
         commit_pending_ = false;
-        const cudaError_t se = cudaEventSynchronize(commit_done_);
+        const cudaError_t se = basalt::core::sync_yield::event_sync(commit_done_);
         if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
     }
     if (gs_commit_pending_) {
