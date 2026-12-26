@@ -29,7 +29,7 @@ from serve.service import Service
 from serve.util.ui_state import stream_state
 from serve.handler_body import BadBody, _json_object, body_reading
 from serve.handler_chat import ChatRoutes
-from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
+from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, PAGE_ROUTES, page_routes
 from serve.handler_raw import RawRoutes, stream_request
 from serve.handler_server import Server, _server, listen_socket, serve_http
 from serve.api.openapi import docs_page, spec as openapi_spec
@@ -83,7 +83,7 @@ OWN_PAGE_ROUTES = {
     "/v1/cache/clear": "the conversation cache can be emptied",
     "/api/salty/propose": "a config change can be proposed",
     "/api/salty/save": "the config can be changed",
-    **CONFIG_ROUTES,
+    **PAGE_ROUTES,
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -108,7 +108,8 @@ WEB_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
-    "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
+    "/api/salty/propose", "/api/salty/save", *PAGE_ROUTES,
+    "/model-catalog", "/api/model-catalog", "/api/model-catalog/downloads",
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
@@ -416,6 +417,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if not _serves(path, surface):
                 self._drain_body()
                 return self._json(404, {"error": {"message": "not found"}})
+            raw = self.path.split("?")[0]
+            if path in ("/api-monitor", "/model-catalog") and raw.endswith("/"):
+                # The page's links and fetches are relative: under /model-catalog/ they would resolve beneath it.
+                self.send_response(302)
+                self.send_header("Location", "../" + path.lstrip("/") + self.path[len(raw):])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if path.startswith("/fonts/"):
                 name = path[len("/fonts/"):]
                 f = ROOT / "serve" / "web" / "fonts" / name
@@ -452,7 +461,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return self._json(200, openapi_spec(build["version"] if build else None))
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
-            if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
+            if path in ("", "/api-monitor", "/model-catalog"):                # one shell serves both views; it is inert without the data, so it needs no key
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
                 if api_script:                              # split ports: before any script, where the client APIs are
                     body = body.replace(b"<script", api_script + b"<script", 1)
@@ -466,6 +475,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if rid is not None and data is None:
                     return self._json(404, {"error": {"message": "request not found"}})
                 return self._json(200, data)
+            if path in ("/api/model-catalog", "/api/model-catalog/downloads"): return self._catalog_get(path)
             if path == "/metrics":
                 if self._authorized():
                     qs = parse_qs(urlsplit(self.path).query)
@@ -594,8 +604,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     req, stream_lines = _json_object(self._body(body_limit) or b"{}"), None
                 if path in ("/api/salty/propose", "/api/salty/save"):
                     return self._salty_change(path, req)
-                if path in CONFIG_ROUTES:
-                    return self._config_text(path.rpartition("/")[2], req)
+                if path in PAGE_ROUTES:
+                    return self._page_post(path, req)
                 if path in ("/sleep", "/wake"):
                     if req and set(req) != {"model"}:
                         raise ValueError('send an empty JSON object, or {"model": NAME}')

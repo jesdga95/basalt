@@ -1,0 +1,313 @@
+"""The model catalog's request routes: the models page's list, the pack folder and the pack downloads.
+
+The route table the handler's own-page checks read, and the mixin over make_handler's router and shared that answers
+the routes. handler_pages mixes it into page_routes.
+"""
+from __future__ import annotations
+
+import copy
+import os
+from pathlib import Path
+
+from serve.security import may_save
+
+CATALOG_ROUTES = {
+    "/api/model-catalog/download": "a pack can be downloaded",
+    "/api/model-catalog/download/pause": "a download can be paused",
+    "/api/model-catalog/download/resume": "a paused download can be resumed",
+    "/api/model-catalog/download/cancel": "a download can be cancelled",
+    "/api/model-catalog/config": "a pack on disk can be added to the config file",
+    "/api/model-catalog/delete": "a pack on disk can be deleted",
+    "/api/model-catalog/dir": "the model folder can be changed",
+}
+
+
+def catalog_routes(router, shared):
+    """The mixin over make_handler's router and shared for the model catalog's routes."""
+    class CatalogRoutes:
+        """The Handler methods behind the models page: the catalog list, the pack folder and the downloads."""
+
+        def _catalog_get(self, path: str) -> None:
+            """GET routes of the console's own pages: the model catalog's two listings."""
+            if not self._authorized():
+                return
+            if path == "/api/model-catalog/downloads":
+                self._downloads()
+            else:
+                self._catalog()
+
+        def _catalog_body(self) -> dict:
+            """The models page's catalog: every model the docs list, the packs found for it, and — for a pack the
+            config names — whether the server has it loaded. The config's alias is the model's runtime name."""
+            from serve.model_catalog import catalog
+            out = catalog(getattr(shared, "config_entries", None) or [],
+                          getattr(shared, "config_dir", "") or None,
+                          model_dir=getattr(shared, "model_dir", None))
+            rows = {row.get("id"): row for row in router.models() if isinstance(row, dict)}
+
+            def attach_serve(pack: dict) -> None:
+                row = rows.get(pack.get("alias")) if pack.get("registered") else None
+                if row is None:
+                    pack["serve"] = None
+                    return
+                state = (row.get("status") or {}).get("value")
+                pack["serve"] = {"loaded": state == "loaded", "loading": state == "loading",
+                                 "asleep": row.get("asleep") is True}
+
+            for model in out["models"]:
+                for pack in model.get("packs") or []:
+                    attach_serve(pack)
+            for pack in out.get("local") or []:
+                attach_serve(pack)
+            return out
+
+        def _catalog(self) -> None:
+            """The models page: every model the docs list, with the local packs found for it."""
+            self._json(200, self._catalog_body())
+
+        def _downloads(self) -> None:
+            """GET /api/model-catalog/downloads: the pack downloads' state, polled once a second while one runs."""
+            from serve.pack_download import manager_for
+            self._json(200, {"downloads": manager_for(shared).snapshot()})
+
+        def _catalog_dir(self, req) -> None:
+            """POST /api/model-catalog/dir {"dir": path|null}: show or change the folder packs are found in."""
+            from serve import model_catalog
+            from serve.pack_download import manager_for
+            busy = manager_for(shared).busy()
+            if busy:
+                return self._json(409, {"error": {"message": "the model folder cannot change while a pack download is "
+                                                             f"running or paused ({', '.join(busy)}): finish or cancel it first"}})
+            value = req.get("dir")
+            if value is None or (isinstance(value, str) and not value.strip()):
+                model_catalog.clear_dir(shared)
+            else:
+                model_catalog.save_dir(shared, model_catalog.checked_dir(value))
+            out = self._catalog_body()
+            self._json(200, {**out, "found": model_catalog.pack_count(out["dir"])})
+
+        def _model_param(self, req) -> str:
+            """The model id a download route acts on."""
+            model_id = req.get("model")
+            if not isinstance(model_id, str) or not model_id.strip():
+                raise ValueError("model: a model id")
+            return model_id.strip()
+
+        def _catalog_download(self, req) -> None:
+            """POST /api/model-catalog/download {"model": id}: find the model's pack on Hugging Face and stream it here."""
+            from serve import model_catalog
+            from serve.pack_download import DownloadError, manager_for, repo_path
+            model_id = self._model_param(req)
+            entries = getattr(shared, "config_entries", None) or []
+            base = getattr(shared, "config_dir", "") or None
+            model_dir = getattr(shared, "model_dir", None)
+            row = next((m for m in model_catalog.catalog(entries, base, model_dir=model_dir)["models"]
+                        if m.get("id") == model_id), None)
+            if row is None:
+                return self._json(404, {"error": {"message": f"unknown model {model_id}"}})
+            if not row.get("pack"):
+                return self._json(400, {"error": {"message": f"{model_id} has no published pack"}})
+            if row.get("downloaded"):
+                return self._json(409, {"error": {"message": f"{model_id} already has a pack here"}})
+            repo = repo_path(row["pack"])
+            if repo is None:
+                return self._json(400, {"error": {"message": f"no Hugging Face repository in {row['pack']}"}})
+            try:
+                started = manager_for(shared).start(model_id, repo, model_catalog.pack_dir(entries, base, model_dir))
+            except DownloadError as e:
+                return self._json(e.status, {"error": {"message": str(e)}})
+            self._json(202, started)
+
+        def _catalog_pause(self, req) -> None:
+            """POST /api/model-catalog/download/pause {"model": id}: stop reading and keep the .part for a resume."""
+            from serve.pack_download import manager_for
+            model_id = self._model_param(req)
+            if not manager_for(shared).pause(model_id):
+                return self._json(409, {"error": {"message": f"no download for {model_id} is running"}})
+            self._json(202, {"status": "pausing", "model": model_id})
+
+        def _catalog_resume(self, req) -> None:
+            """POST /api/model-catalog/download/resume {"model": id}: continue a paused download from its .part file."""
+            from serve.pack_download import DownloadError, manager_for
+            model_id = self._model_param(req)
+            try:
+                resumed = manager_for(shared).resume(model_id)
+            except DownloadError as e:
+                return self._json(e.status, {"error": {"message": str(e)}})
+            if not resumed:
+                return self._json(409, {"error": {"message": f"no paused download for {model_id}"}})
+            self._json(202, {"status": "resuming", "model": model_id})
+
+        def _catalog_cancel(self, req) -> None:
+            """POST /api/model-catalog/download/cancel {"model": id}: stop that download and drop its .part file."""
+            from serve.pack_download import manager_for
+            model_id = self._model_param(req)
+            if not manager_for(shared).cancel(model_id):
+                return self._json(409, {"error": {"message": f"no download for {model_id} is running"}})
+            self._json(202, {"status": "cancelling", "model": model_id})
+
+        def _pack_param(self, req) -> Path:
+            """The pack file an add-to-config or delete route acts on, from the row's `path`: an absolute .basalt file
+            path, so a row reaches the very file it drew — of two folders holding a pack of the same name, its own —
+            and a file the page never listed (the config beside the packs, a note) is out of reach."""
+            value = req.get("path")
+            path = Path(value.strip()) if isinstance(value, str) and value.strip() else None
+            if path is None or not path.is_absolute() or not path.name.endswith(".basalt"):
+                raise ValueError("path: a pack's file path")
+            return path
+
+        def _named_entries(self, entries) -> list:
+            """The config's model entries for the pack guards: the file on disk where the server has one, so an edit the
+            console saved since the start counts too."""
+            from serve.config import read_config
+            editor = getattr(shared, "config_editor", None)
+            if editor is not None and editor.path:
+                try:
+                    return read_config(editor.path)["models"]
+                except (OSError, ValueError):
+                    pass
+            return entries or []
+
+        def _catalog_config(self, req) -> None:
+            """POST /api/model-catalog/config {"path": ABS}: add the pack on disk to the --config file as a model entry,
+            aliased by its file name's stem. The file is read at start only, so the next start loads the pack: the page
+            shows it configured from now on."""
+            from serve import model_catalog
+            from serve.config import read_config
+            from serve.config_edit import NEW, Conflict
+            pack = self._pack_param(req)
+            editor = getattr(shared, "config_editor", None)
+            if editor is None:
+                return self._json(409, {"error": {"message": "this server's settings are not known"}})
+            entries = getattr(shared, "config_entries", None) or []
+            base = getattr(shared, "config_dir", "") or None
+            path = model_catalog.pack_file(entries, base, getattr(shared, "model_dir", None), pack)
+            if path is None:
+                return self._json(404, {"error": {"message": f"no pack {pack.name} is in the folders this page scans"}})
+            if model_catalog.names_pack(self._named_entries(entries), base, path):
+                return self._json(409, {"error": {"message": f"the config names {pack.name} already"}})
+            if router.registering:
+                return self._json(503, {"error": {"message": "the server is still starting: try again in a moment"}})
+            changes = {"model": str(path), "alias": path.stem}
+            try:
+                proposal = editor.propose(NEW, changes, True)
+            except ValueError as e:
+                return self._json(400, {"error": {"message": str(e)}})
+            if "revision" not in proposal:
+                return self._json(409, {"error": {"message": "the config file can't be written here: it is read-only"}})
+            try:
+                done = editor.save(NEW, changes, proposal["revision"])
+            except Conflict as e:
+                return self._json(409, {"error": {"message": str(e)}})
+            except OSError as e:
+                return self._json(500, {"error": {"message": f"the config file can't be written: {e.strerror or e}"}})
+            try:
+                shared.config_entries = copy.deepcopy(read_config(editor.path)["models"])
+            except (OSError, ValueError):
+                pass
+            print(f"[server] {done['file']}: {pack.name} added to the config from the models page, the file before is "
+                  f"{done['backup']} (used at the next start)", flush=True)
+            self._json(200, self._catalog_body())
+
+        def _unname_pack(self, path, entries, base):
+            """Take the --config file's entries that name the pack out through the config editor, as its file goes: None
+            when none names it any more, else (status, message) of the refusal."""
+            from serve import model_catalog
+            from serve.config_edit import Conflict
+            editor = getattr(shared, "config_editor", None)
+            while True:
+                hits = model_catalog.naming_entries(self._named_entries(entries), base, path)
+                if not hits:
+                    return None
+                if editor is None:
+                    return 409, "this server's settings are not known"
+                if router.registering:
+                    return 503, "the server is still starting: try again in a moment"
+                target = f"models[{hits[0]}]"
+                try:
+                    proposal = editor.propose(target, None, True, remove=True)
+                except ValueError as e:
+                    return 400, str(e)
+                if "revision" not in proposal:
+                    return 409, "the config file can't be written here: it is read-only"
+                try:
+                    editor.save(target, None, proposal["revision"], remove=True)
+                except Conflict as e:
+                    return 409, str(e)
+                except OSError as e:
+                    return 500, f"the config file can't be written: {e.strerror or e}"
+
+        def _pack_served(self, path, entries, base):
+            """(state, runtime name) of a model the server serves now — loaded or loading — whose pack file is path,
+            checked under every name the config and the started models know it by; None when none serves it."""
+            from serve import model_catalog
+            want = os.path.abspath(str(path))
+            names = model_catalog.pack_aliases(self._named_entries(entries), base, path)
+            editor = getattr(shared, "config_editor", None)
+            if editor is not None and callable(getattr(editor, "served", None)):
+                names += [name for name, file in editor.served() or []
+                          if file and os.path.abspath(str(file)) == want and name not in names]
+            rows = {row.get("id"): row for row in router.models() if isinstance(row, dict)}
+            for name in names:
+                state = ((rows.get(name) or {}).get("status") or {}).get("value")
+                if state in ("loaded", "loading"):
+                    return state, name
+            return None
+
+        def _catalog_delete(self, req) -> None:
+            """POST /api/model-catalog/delete {"path": ABS}: delete a pack on disk, and the --config file's entries that
+            name it (through the config editor, so its comments stay and the start's own checks run). A pack the server
+            serves now is refused: it is unloaded first."""
+            from serve import model_catalog
+            from serve.config import read_config
+            pack = self._pack_param(req)
+            entries = getattr(shared, "config_entries", None) or []
+            base = getattr(shared, "config_dir", "") or None
+            path = model_catalog.pack_file(entries, base, getattr(shared, "model_dir", None), pack)
+            if path is None:
+                return self._json(404, {"error": {"message": f"no pack {pack.name} is in the folders this page scans"}})
+            served = self._pack_served(path, entries, base)
+            if served:
+                state, alias = served
+                why = "is loaded: unload it first" if state == "loaded" else "is loading: try again in a moment"
+                return self._json(409, {"error": {"message": f"{alias} {why}"}})
+            refused = self._unname_pack(path, entries, base)
+            if refused:
+                status, message = refused
+                return self._json(status, {"error": {"message": message}})
+            editor = getattr(shared, "config_editor", None)
+            if editor is not None and editor.path:
+                try:
+                    shared.config_entries = copy.deepcopy(read_config(editor.path)["models"])
+                except (OSError, ValueError):
+                    pass
+            try:
+                for part in model_catalog.pack_files(path):          # a pack in parts goes part by part
+                    part.unlink()
+            except OSError as e:
+                return self._json(500, {"error": {"message": f"{pack.name} could not be deleted: {e.strerror or e}"}})
+            print(f"[server] {pack.name} deleted from the models page ({path.parent})", flush=True)
+            self._json(200, self._catalog_body())
+
+        def _catalog_post(self, path: str, req: dict) -> bool:
+            """The models page's POST routes; False when no such route exists. Every one of them writes to disk, so
+            they take the config's saving policy: the page's own Origin, and — without an API key — a browser on the
+            server's own machine or its private network."""
+            routes = {"/api/model-catalog/download": self._catalog_download, "/api/model-catalog/dir": self._catalog_dir,
+                      "/api/model-catalog/download/cancel": self._catalog_cancel,
+                      "/api/model-catalog/download/pause": self._catalog_pause,
+                      "/api/model-catalog/download/resume": self._catalog_resume,
+                      "/api/model-catalog/config": self._catalog_config,
+                      "/api/model-catalog/delete": self._catalog_delete}
+            action = routes.get(path)
+            if action is None:
+                return False
+            if not may_save(self.client_address, self.headers, shared.api_key, shared.host_names):
+                return self._json(403, {"error": {"message": "the models page's folder, downloads and packs can be "
+                                                             "changed only from the server's own page, and without an "
+                                                             "API key only from a browser on the server's own machine "
+                                                             "or its private network"}})
+            action(req)
+            return True
+
+    return CatalogRoutes
