@@ -1,12 +1,12 @@
-// src/models/mistral5/capture_or_direct_test.cpp - host test of a capture that finds no device memory: the work runs direct.
-#include "models/mistral5/capture_or_direct.hpp"
+// tests/core/capture_or_direct_test.cpp - host test of a capture that finds no device memory: the work runs direct.
+#include "basalt/core/capture_or_direct.hpp"
 
 #include <cstdio>
 
 namespace {
 
-using basalt::models::mistral5::capture_or_direct;
-using basalt::models::mistral5::CaptureRun;
+using basalt::core::capture_or_direct;
+using basalt::core::CaptureRun;
 
 int fails = 0;
 

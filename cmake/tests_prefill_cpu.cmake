@@ -24,6 +24,10 @@ if(BUILD_TESTING)
   target_link_libraries(peer_share_parity PRIVATE peer_share core ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME peer_share_parity COMMAND peer_share_parity)
   set_tests_properties(peer_share_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  add_executable(peer_share_policy_test tests/prefill/peer_share_policy_test.cpp)
+  target_include_directories(peer_share_policy_test PRIVATE include src)
+  target_link_libraries(peer_share_policy_test PRIVATE warnings)
+  basalt_cpu_test(NAME peer_share_policy_test COMMAND peer_share_policy_test)
   if(BASALT_PEER_ARCH_FLAGS)
     # its SwiGLU runs on the second card, which may be an older peer
     set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS

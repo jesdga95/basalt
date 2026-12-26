@@ -1,4 +1,5 @@
 // src/program/serve/request_prefill.cpp - request read_prompt operations.
+#include "err_line.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
@@ -9,7 +10,7 @@ Flow Request::read_prompt() {
     yielded_slot = -1;
 
     if (!prompt_begin()) {
-        std::printf("ERR an adaptive refill failed\n");
+        emit_err("an adaptive refill failed");
         return Flow::error;
     }
 
@@ -144,6 +145,26 @@ Flow Request::read_prompt() {
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());
     std::sort(stops.begin(), stops.end());
     stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
+    // A TP model can approve a cut on its fixed native chunk grid before changed media. Use the span that the
+    // existing stops will actually read: an earlier turn or shared-prefix stop starts a new native chunk sequence.
+    if (!from_live && !resumed_from0 && runtime_.o.prompt_cache > 0 &&
+        runtime_.o.prompt_cache_every == 0 && runtime_.o.batch == 1 &&
+        runtime_.check_pool > (size_t) runtime_.o.prompt_cache && ppl == nullptr && req_score < 0 &&
+        !reply_drawn() && !req_decode_only && !req_bias_present && !runtime_.req_imgs.empty() &&
+        stride_at.empty()) {
+        const int64_t before = runtime_.req_imgs.front().start;
+        const auto span_from = fixed_prefix_span_start(at, before, stops, runtime_.req_imgs.size(),
+                                                       resumed_partial, runtime_.slot_session(0).prefill_yieldable());
+        if (span_from) {
+            const auto cut = runtime_.slot_session(0).fixed_prompt_prefix_cut(*span_from, before);
+            if (cut && *cut > *span_from && *cut <= before && *cut < n - 1) {
+                stride_at.push_back(*cut);
+                stops.push_back(*cut);
+                std::sort(stops.begin(), stops.end());
+                stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
+            }
+        }
+    }
     // the last window of the last windowed part carries the last prompt token too: the first generated
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;

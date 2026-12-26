@@ -7,13 +7,16 @@
 #include <vector>
 
 namespace {
+using basalt::models::mistral5::chunk_by_chunk;
 using basalt::models::mistral5::grid_lead;
 using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::pass_serves;
 using basalt::models::mistral5::prompt_need;
+using basalt::models::mistral5::prompt_room_shortfall;
 using basalt::models::mistral5::protect_loan;
 using basalt::models::mistral5::room_after;
 using basalt::models::mistral5::room_chunks;
+using basalt::models::mistral5::rows_to_come;
 using basalt::models::mistral5::staging_need;
 using basalt::models::mistral5::whole_rest;
 
@@ -71,6 +74,15 @@ int main() {
     expect(pass_serves(R + 2000, R, 1, 1, 2000, false), 0, "a short last piece the pass was not asked for");
     expect(pass_serves(R + 2000, R, 1, 1, 2000, true), 1, "asked for with it, given or not");
     expect(pass_serves(R + 5000, R, 1, 1, 0, false), 0, "a longer last piece is a chunk of its own");
+    // a read's chunks go one by one, each a routed read when that pays, only where no pass could share the staging among them
+    const auto alone = [](int rows, int chunk, int held, int asked) { return chunk_by_chunk(rows, chunk, held, pass_serves(rows, chunk, held, asked, 0, false)); };
+    expect(alone(5000, R, 3, 3), 1, "a short read in a pass's buffers");
+    expect(alone(3 * R, R, 1, 1), 0, "a long read after the 16,084 rows up to the grid line: opened for one chunk, a pass of three is due");
+    expect(alone(3 * R, R, 1, 3), 1, "a long read, but there was room for one chunk only");
+    expect(alone(3 * R, R, 3, 3), 0, "a long read in a pass's buffers");
+    expect(alone(R, 8192, 1, 2), 1, "a chunk in halves for want of room");
+    expect(alone(R, 8192, 2, 2), 0, "both halves in one pass");
+    expect(chunk_by_chunk(3 * R, R, 1, false), 0, "a routed read's buffers never serve a longer read");
     // the rows a call brings follow the room the passes find, down and up again
     expect(room_after(3 * R, R, 3 * R, R, 3 * R), R, "room for one chunk only: one a call");
     expect(room_after(3 * R, 2 * R, 3 * R, R, 3 * R), 2 * R, "room for two");
@@ -129,6 +141,13 @@ int main() {
                     ++failures;
                 }
             }
+    // the rest of a call is judged by its own rows
+    expect(rows_to_come(2 * R + 5000, 0, 3 * R), 2 * R + 5000, "a call's first pass: all it brings");
+    expect(rows_to_come(2 * R + 5000, 2 * R, 3 * R), 5000, "after two chunks: the 5,000 rows left");
+    expect(rows_to_come(7 * (int64_t) R, 0, 3 * R), 3 * R, "more than a pass takes: a pass");
+    expect(rows_to_come(7 * (int64_t) R, 6 * R, 3 * R), R, "the last chunk of seven");
+    expect(rows_to_come(2 * R, 2 * R + 200, 3 * R), 0, "the window tail brings no chunk");
+    expect(chunk_by_chunk(rows_to_come(2 * R + 5000, 2 * R, 3 * R), R, 2, true), 1, "that rest may be a routed read in buffers for two chunks");
     // every pass takes at least one chunk
     for (int rows = 1; rows <= 5 * R + 5000; rows += 997)
         for (int cap = 1; cap <= 3; ++cap)
@@ -213,6 +232,44 @@ int main() {
                                 std::printf("FAIL: direct invariant own=%llu sav=%llu extra=%llu st=%llu av=%llu ln=%llu\n",
                                             (unsigned long long) own, (unsigned long long) sav, (unsigned long long) extra,
                                             (unsigned long long) staging, (unsigned long long) avail, (unsigned long long) loan);
+                                ++failures;
+                            }
+                        }
+    // prompt_room_shortfall: checks total room + contiguous single-block staging after deducting KV growth (MiB).
+    expect_mib(prompt_room_shortfall(1500, 1800, 32, 3000, 512, 0, 0, 0, true, 300), 0,
+               "shared layout avoids needless parking for direct staging");
+    expect_mib(prompt_room_shortfall(1500, 1800, 32, 1800, 512, 0, 1500, 0, true, 300), 32,
+               "direct staging cannot count the floor as contiguous room");
+    expect_mib(prompt_room_shortfall(1500, 1800, 32, 4000, 512, 0, 0, 0), 0, "ample free room fits chunk and staging");
+    expect_mib(prompt_room_shortfall(1500, 3500, 32, 2000, 512, 0, 3000, 0), 532,
+               "total fits across free+arena, but neither single block fits contiguous staging");
+    expect_mib(prompt_room_shortfall(1500, 3500, 32, 2000, 512, 1100, 3000, 0), 0,
+               "dropping ext slots expands contiguous free room past staging");
+    expect_mib(prompt_room_shortfall(1500, 1000, 32, 3000, 512, 0, 0, 2000), 1500,
+               "homes-on-card: KV growth eats free room below own + staging");
+    expect_mib(prompt_room_shortfall(1500, 3500, 32, 1000, 512, 0, 4000, 2500), 2500,
+               "copies-only: KV growth consumes free room and shrinks arena below prompt need");
+    expect_mib(prompt_room_shortfall(1500, 1000, 32, 500, 512, 200, 300, 1800), 2500,
+               "KV growth exceeds all buckets");
+    expect_mib(prompt_room_shortfall(1500, 0, 32, 1500, 512, 0, 0, 0), 0, "no staging needed: no stage_room charged");
+    // Exhaustive equivalence: shortfall == 0 iff post-growth total fits AND (staging == 0 or one contiguous block holds it).
+    for (uint64_t own = 400; own <= 2000; own += 400)
+        for (uint64_t stg = 0; stg <= 2400; stg += 600)
+            for (uint64_t fr = 0; fr <= 3200; fr += 800)
+                for (uint64_t ext = 0; ext <= 1200; ext += 600)
+                    for (uint64_t ar = 0; ar <= 3200; ar += 800)
+                        for (uint64_t kv = 0; kv <= 2400; kv += 800) {
+                            const uint64_t got = prompt_room_shortfall(own, stg, 32, fr, 512, ext, ar, kv);
+                            uint64_t f = fr, e = ext, a = ar, r = kv;
+                            auto sub = [&](uint64_t& b) { const uint64_t u = std::min(b, r); b -= u; r -= u; };
+                            sub(f); sub(e); sub(a);
+                            const bool ok = r == 0 && (f + e + a >= own + stg) &&
+                                            (stg == 0 || f + e + 512 >= stg + 32 || a >= stg + 32);
+                            if ((got == 0) != ok) {
+                                std::printf("FAIL: shortfall(%llu,%llu,%llu,%llu,%llu,%llu)=%llu expected ok=%d\n",
+                                            (unsigned long long) own, (unsigned long long) stg, (unsigned long long) fr,
+                                            (unsigned long long) ext, (unsigned long long) ar, (unsigned long long) kv,
+                                            (unsigned long long) got, (int) ok);
                                 ++failures;
                             }
                         }

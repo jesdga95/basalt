@@ -246,18 +246,18 @@ void test_slot_meets_respelled_checkpoint() {
     rt.bs[1].checks = {make_cp(ConvCheckpoint::kRoot, {10}), make_cp(ConvCheckpoint::kTurnEnd, {10, 11, 7, 5, 11})};
 
     const std::vector<int32_t> prompt{10, 11, 3, 5, 11, 6, 7, 5, 11};   // "ab" in one token, the last reply shorter
-    auto m = rt.slot_meets(prompt, /*media=*/false);
+    auto m = rt.slot_meets(prompt, /*media=*/false, 0);
     CHECK(m[0].match == 6 && m[0].held == 8 && m[0].turn);
     CHECK(m[1].match == 1 && m[1].held == 6 && !m[1].turn);
 
     // the checkpoint spells the prompt in as many tokens as it has: its last token is still read
-    m = rt.slot_meets({10, 11, 3, 5, 11, 7}, /*media=*/false);
+    m = rt.slot_meets({10, 11, 3, 5, 11, 7}, /*media=*/false, 0);
     CHECK(m[0].match == 5 && m[0].turn);
 
-    m = rt.slot_meets(prompt, /*media=*/true);
+    m = rt.slot_meets(prompt, /*media=*/true, 0);
     CHECK(m[0].match == 1 && !m[0].turn);
     rt.bs[0].checks[1].imgs = {{2, 77}};
-    m = rt.slot_meets(prompt, /*media=*/false);
+    m = rt.slot_meets(prompt, /*media=*/false, 0);
     CHECK(m[0].match == 1 && !m[0].turn);
 }
 

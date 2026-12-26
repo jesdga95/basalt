@@ -43,6 +43,17 @@ inline bool pass_serves(int rows, int chunk, int held, int asked, int ride, bool
     return held < asked || (rows + chunk - 1) / chunk - (rides ? 1 : 0) <= asked;
 }
 
+/// The rows a read still brings in chunks with `done` of its `in_chunks` rows behind it, at most `most` (what a pass can take). The last rows
+/// of a call are judged by their own number, not by the call's: a short rest may go a way of its own.
+inline int rows_to_come(int64_t in_chunks, int64_t done, int most) {
+    return (int) std::min<int64_t>(std::max<int64_t>(in_chunks - done, 0), most);
+}
+
+/// Whether open buffers take the rows that come one chunk at a time, so that each chunk may go a way of its own (a routed read): one chunk is
+/// all that comes, or the buffers serve the read (`serves`, as pass_serves() has it) with room for one chunk only. Buffers that were opened for
+/// one chunk are opened anew for a longer read: a pass shares one sweep of the staging among its chunks.
+inline bool chunk_by_chunk(int rows, int chunk, int slots, bool serves) { return rows <= chunk || (slots == 1 && serves); }
+
 /// The rows worth handing over in the next call, after a pass that was asked for `asked` rows of full chunks and found room for
 /// `held`: what it found, in whole chunks, when that was less; else `most`, a whole pass, once it was asked for more than `room`. Narrow
 /// buffers can hold a read's short last piece as a chunk of their own: what goes past `most` is not counted.
@@ -84,6 +95,40 @@ inline uint64_t prompt_need(uint64_t own, uint64_t savings, uint64_t extra, uint
 /// `direct_staging`, also require the free VRAM outside the loan to cover `need_outside`.
 inline bool protect_loan(uint64_t loan, uint64_t savings, uint64_t free_out, uint64_t need_outside, bool direct_staging) {
     return loan > 0 && loan <= savings && (!direct_staging || free_out >= need_outside);
+}
+
+/// Device-byte shortfall for opening prompt work buffers (`own_bytes`, margin included) and one contiguous staging
+/// block (`staging_bytes`, plus `stage_room` when `staging_bytes` > 0), after reserving `kv_grow_bytes` of new KV
+/// backing. `free_above`: free memory above `floor` (including any active loan); `ext_bytes`: droppable extension
+/// slots returned to free memory by a shrink; `arena_bytes`: lendable contiguous base arena (partial_lend).
+/// Zero when both the total room and a single contiguous block for staging fit.
+inline uint64_t prompt_room_shortfall(uint64_t own_bytes, uint64_t staging_bytes, uint64_t stage_room,
+                                      uint64_t free_above, uint64_t floor, uint64_t ext_bytes,
+                                      uint64_t arena_bytes, uint64_t kv_grow_bytes = 0,
+                                      bool direct_staging = false, uint64_t savings = 0) {
+    // Match prompt_need: only direct copies credit sharing and keep the floor out of staging.
+    const uint64_t total_need = prompt_need(own_bytes, savings, 0, staging_bytes, 0, 0, 0, floor, direct_staging);
+    if (direct_staging) floor = 0;
+    const uint64_t stage_block = staging_bytes > 0 ? staging_bytes + stage_room : 0;
+    uint64_t rem_grow = kv_grow_bytes;
+    auto take = [&](uint64_t& bucket) {
+        const uint64_t used = std::min(bucket, rem_grow);
+        bucket -= used;
+        rem_grow -= used;
+    };
+    take(free_above);
+    take(ext_bytes);
+    take(arena_bytes);
+    const uint64_t free_with_ext = free_above + ext_bytes;
+    const uint64_t total_avail = free_with_ext + arena_bytes;
+    uint64_t shortfall = rem_grow;
+    if (total_avail < total_need) shortfall = std::max(shortfall, total_need - total_avail);
+    if (stage_block > 0 && free_with_ext + floor < stage_block && arena_bytes < stage_block) {
+        const uint64_t need_free = stage_block - (free_with_ext + floor);
+        const uint64_t need_arena = stage_block - arena_bytes;
+        shortfall = std::max(shortfall, std::min(need_free, need_arena));
+    }
+    return shortfall;
 }
 
 }  // namespace basalt::models::mistral5

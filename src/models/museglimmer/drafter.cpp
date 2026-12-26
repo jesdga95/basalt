@@ -25,13 +25,13 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
     if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
 }
 
-// The context of n rows (dacc: their projected taps) into the session's rings at pos ..
-void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const float* dacc, int n, int64_t pos, void* act, float* k,
-                 float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s) {
+// The context of n rows (dacc: their projected taps) into the session's rings at pos .. (pos_dev: pos on the card, for a graph)
+void commit_rows(const DraftWeights& w, const Geometry& g, const DraftState& ds, const float* dacc, int n, int64_t pos, void* act,
+                 float* k, float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s, const int32_t* pos_dev) {
     DraftOps ops{w, g, act, nullptr, ws, s};
     wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
-    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s);
-    note_commit(ds, pos, n);
+    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s,
+                                  pos_dev);
 }
 
 }  // namespace
@@ -127,11 +127,46 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
     if (!ds_) return;
     DraftScratch& d = x_->draft;
     upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
-    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
+    const auto commit = [&](const int32_t* pos_dev) {
+        commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s, pos_dev);
+    };
+    // a graph keeps the sum it was captured on: the scratch's own
+    if (graphs_drafts() && !view_ && s == stream_ && dacc == d.dacc) run_solo(commit_graphs_[n], d, n, 0, [&] { commit(d.cpos); });
+    else commit(nullptr);
+    note_commit(*ds_, pos, n);
+}
+
+// Direct the first time (kernels load lazily), then captured, then replayed. A graph that fails has written nothing the direct pass
+// does not write again.
+void Session::run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body) {
+    if (!gr.holds(*ds_, &d, rows, n)) gr.bind(*ds_, &d, rows, n);
+    if (gr.failed || !gr.warm) {
+        gr.warm = true;
+        body();
+        return;
+    }
+    std::string err;
+    bool ok = gr.graph.valid();
+    if (!ok && gr.graph.begin(stream_, err)) {
+        body();
+        ok = gr.graph.end(stream_, err);
+    }
+    if (ok && gr.graph.launch(stream_, err)) return;
+    (void) cudaGetLastError();
+    basalt::log::warn("basalt museglimmer", "no graph for the drafter's pass of %d rows, launched direct: %s", rows, err.c_str());
+    gr.failed = true;
+    gr.graph = core::CapturedGraph();
+    body();
+}
+
+void Session::drop_draft_graphs() {
+    block_graph_ = SoloGraph();
+    commit_graphs_.clear();
 }
 
 void Session::draft_reset(int64_t pos) {
     if (!ds_) return;
+    if (pos == 0) drop_draft_graphs();   // an emptied slot's rings may be given back
     note_reset(*ds_, pos);
 }
 

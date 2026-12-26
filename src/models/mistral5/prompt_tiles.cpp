@@ -74,6 +74,47 @@ void PromptPath::take_tile_group(bool& ok) {
     if (ok) groups_.push_back(group);
 }
 
+// Each additional tiled chunk needs a complete routing group. A stream alone
+// suffices only for a layer staged in full.
+bool PromptPath::alloc_pass(int pass, int tail_rows, std::string& err) {
+    const Geometry& g = m_.geo();
+    if (tile_) groups_.push_back({w_->rw, w_->ex_rows, w_->exq, eb_});
+    pass_streams_.assign(1, w_->streams);
+    pass_io_.assign(1, w_->io);
+    for (int s = 1; s < pass; ++s) {
+        bool ok = true;
+        float* sb = (float*) bufs_.take((size_t) rows_ * kStreams * g.n_embd * 4, ok);
+        int32_t* io = ok ? (int32_t*) bufs_.take((size_t) 2 * rows_ * 4, ok) : nullptr;
+        if (ok && tile_) take_tile_group(ok);
+        if (!ok) {   // fewer chunks a pass: those that fit
+            if (cudaGetLastError() == cudaErrorMemoryAllocation) break;
+            free_all();
+            err = "cannot allocate the prompt pass";
+            return false;
+        }
+        pass_streams_.push_back(sb);
+        pass_io_.push_back(io);
+    }
+    if (!tile_ && tail_rows > 0) {
+        bool ok = true;
+        float* sb = (float*) bufs_.take((size_t) tail_rows * kStreams * g.n_embd * 4, ok);
+        int32_t* io = ok ? (int32_t*) bufs_.take((size_t) 2 * rows_ * 4, ok) : nullptr;
+        if (ok) {
+            tail_streams_ = sb, tail_io_ = io, tail_rows_ = tail_rows;
+        } else if (cudaGetLastError() != cudaErrorMemoryAllocation) {
+            free_all();
+            err = "cannot allocate the prompt pass";
+            return false;
+        }
+    }
+    if (pass_slots() > 1) {
+        const std::string tail = tail_streams_ ? ", and a short last one of up to " + std::to_string(tail_rows_) + " rows" : "";
+        basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
+                          "pass)", pass_cap(), rows_, tail.c_str());
+    }
+    return true;
+}
+
 int PromptPath::pass_limit() const { return kPassChunks; }
 
 int PromptPath::pass_rows() const { return m_.experts()->all_on_card() ? kMaxChunk : room_rows_; }
@@ -89,13 +130,6 @@ void PromptPath::use(int s) {
         w_->ex_rows = group.out;
         eb_ = group.products;
     }
-}
-
-void PromptPath::start(cudaStream_t st) {
-    first_pending_ = !tile_ && staging_ && m_.geo().n_moe > 0;
-    if (!first_pending_ && !tile_) return;
-    cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
-    cudaEventRecord(done_[1], st);
 }
 
 void PromptPath::tiled_mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {

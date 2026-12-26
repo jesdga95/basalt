@@ -886,7 +886,7 @@ class SlotHint(unittest.TestCase):
         # slot 0's conversation is continued whole (100 of 100 kept); slot 1 is the hint, keeping 98 of its 117
         self.assertEqual(e.pick_slot([100, 98, 0], 150, prefer=1), 0)
         # a long start shared with another slot ranks above the hint too
-        e.slot_held = [4000, 117, 0]
+        e.slot_held = [2900, 117, 0]
         self.assertEqual(e.pick_slot([1500, 98, 0], 1600, prefer=1), 0)
         # the session's own slot with the hint wins over an unowned slot that holds nothing of the prompt
         e.slot_held = [0, 117, 0]
