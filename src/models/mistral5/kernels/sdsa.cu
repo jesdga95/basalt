@@ -490,9 +490,12 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(
     float* __restrict__ outs, int r0, KvTail tail) {
     bk::pdl_wait();
     if (row_cache) {
-        const KvRows rc = row_cache[r0 + blockIdx.y];
-        cache.rows = rc;
-        tail = (Split && rc.pages && rc.tail_data && rc.tail_tags) ? KvTail{rc.tail_data, rc.tail_tags} : KvTail{};
+        const KvRows* rc = row_cache + (r0 + blockIdx.y);
+        cache.kv = rc->kv;
+        if constexpr (Split) {
+            cache.pages = rc->pages;
+            tail = {rc->tail_data, rc->tail_tags};
+        }
     }
     attend_tiles_stage<F, false, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, chunks, parts, outs,
                                         nullptr, r0, tail);
@@ -598,7 +601,7 @@ int top_chunks(int rows, int top_k, int64_t max_keys, cudaStream_t stream) {
 
 template <bool Split>
 KvView<Split> view(const SdsaCache& c) {
-    return {c.rows(), (size_t) kv_stride(c), c.resident, c.staged};
+    return {c.kv, c.pages, (size_t) kv_stride(c), c.resident, c.staged};
 }
 
 template <class Launch>

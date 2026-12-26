@@ -98,9 +98,12 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
                                 KvFmt f, bool write_tail, int32_t* __restrict__ tail_tags) {
     bk::pdl_wait();
     if (row_cache) {
-        const KvRows rc = row_cache[blockIdx.x];
-        cache.rows = rc;
-        tail_tags = rc.tail_tags;
+        const KvRows* rc = row_cache + blockIdx.x;
+        cache.kv = rc->kv;
+        if constexpr (Split) {
+            cache.pages = rc->pages;
+            tail_tags = rc->tail_tags;
+        }
     }
     kv_store_stage(k, v, ld, pos, cache, f, write_tail, tail_tags);
 }

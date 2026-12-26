@@ -726,7 +726,7 @@ template <KvFmt F, int MAX_H, bool Split>
 inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows,
                                        int heads, int top_k, float scale, KvView<Split> kv, float* out,
                                        cudaStream_t st) {
-    const bool a16 = ((((uintptr_t) kv.rows.kv) | kv.stride) & 15u) == 0u;
+    const bool a16 = ((((uintptr_t) kv.kv) | kv.stride) & 15u) == 0u;
     if constexpr (MAX_H == 8) {
         if (a16 && heads == 8) {
             static std::atomic<int> s[64];

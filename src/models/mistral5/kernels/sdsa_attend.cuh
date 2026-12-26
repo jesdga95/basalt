@@ -118,7 +118,8 @@ __device__ __forceinline__ float4 load_f4_checked(const uint8_t* p, bool aligned
 // Positions come from the device even when a captured window crosses the split.
 template <bool Split>
 struct KvView {
-    KvRows rows;
+    uint8_t* kv;
+    uint8_t* const* pages;
     size_t stride;
     int resident;
     uint8_t* staged;
@@ -128,10 +129,10 @@ struct KvView {
             if (key >= resident) {
                 const int p = key - resident;
                 if (staged) return staged + (size_t) p * bytes;
-                return rows.pages[p / kKvPage] + (size_t) (p % kKvPage) * bytes;
+                return pages[p / kKvPage] + (size_t) (p % kKvPage) * bytes;
             }
         }
-        return rows.kv + (size_t) key * stride;
+        return kv + (size_t) key * stride;
     }
 };
 
@@ -199,7 +200,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     const int32_t k0 = WHOLE_ROW ? 0 : c * kAttnChunk;
     if (k0 >= nk) return;
     const int32_t k1 = WHOLE_ROW ? nk : min(nk, k0 + kAttnChunk);
-    const bool aligned16 = ((((uintptr_t) cache.rows.kv) | cache.stride) & 15u) == 0u;
+    const bool aligned16 = ((((uintptr_t) cache.kv) | cache.stride) & 15u) == 0u;
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int grp = warp >> 2, wq = warp & 3;
