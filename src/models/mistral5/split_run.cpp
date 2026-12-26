@@ -8,7 +8,6 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/elementwise.hpp"
-#include "models/mistral5/split_prototype.hpp"
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -548,12 +547,9 @@ bool SplitShared::send_window_hop(int src_card, const float* src_streams, int ro
                   " event failed: " + cudaGetErrorString(e);
             return false;
         }
-        if (prototype_mode_) split_prototype::graph_capture_observer_for_test().note_record(cards[(size_t) src_card].dev);
         return true;
     }
     const int s = h.slot & 1;
-    if (prototype_mode_) split_prototype::graph_capture_observer_for_test().note_wait(cards[(size_t) src_card].dev,
-                                                                  split_prototype::GraphCaptureEventKind::kSourceWait);
     if (const cudaError_t e = cudaStreamWaitEvent(src_stream, h.consumed[s], 0); e != cudaSuccess) {
         err = std::string("mistral5: split hop ") + std::to_string(src_card) +
               " consumed wait failed: " + cudaGetErrorString(e);
@@ -561,7 +557,6 @@ bool SplitShared::send_window_hop(int src_card, const float* src_streams, int ro
     }
     if (h.transport == SplitHopTransport::kPeer) {
         basalt::kernels::copy_peer(h.dst_dev[s], src_streams, elems, (void*) src_stream);
-        if (prototype_mode_) split_prototype::graph_capture_observer_for_test().note_peer_copy_out(cards[(size_t) src_card].dev);
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
             err = std::string("mistral5: split hop ") + std::to_string(src_card) +
                   " copy_peer failed: " + cudaGetErrorString(e);
@@ -580,7 +575,6 @@ bool SplitShared::send_window_hop(int src_card, const float* src_streams, int ro
               " ready event failed: " + cudaGetErrorString(e);
         return false;
     }
-    if (prototype_mode_) split_prototype::graph_capture_observer_for_test().note_record(cards[(size_t) src_card].dev);
     return true;
 }
 
@@ -600,15 +594,11 @@ bool SplitShared::recv_window_hop(int src_card, float* dst_streams, int rows, cu
                   " failed: " + cudaGetErrorString(e);
             return false;
         }
-        if (prototype_mode_) split_prototype::graph_capture_observer_for_test().note_wait(cards[(size_t) dst_card].dev,
-                                                                      split_prototype::GraphCaptureEventKind::kDestWait);
         const Hand& in_h = dst_card == 0 ? ret : into[(size_t) dst_card];
         basalt::kernels::copy_from_mapped(dst_streams, in_h.streams_dev, elems, (void*) dst_stream);
         return true;
     }
     const int s = h.slot & 1;
-    if (prototype_mode_) split_prototype::graph_capture_observer_for_test().note_wait(cards[(size_t) dst_card].dev,
-                                                                  split_prototype::GraphCaptureEventKind::kDestWait);
     if (const cudaError_t e = cudaStreamWaitEvent(dst_stream, h.ready[s], 0); e != cudaSuccess) {
         err = std::string("mistral5: split hop ") + std::to_string(src_card) +
               " ready wait failed: " + cudaGetErrorString(e);
@@ -634,7 +624,6 @@ bool SplitShared::recv_window_hop(int src_card, float* dst_streams, int rows, cu
               " consumed event failed: " + cudaGetErrorString(e);
         return false;
     }
-    if (prototype_mode_) split_prototype::graph_capture_observer_for_test().note_record(cards[(size_t) dst_card].dev);
     h.slot = (h.slot + 1) & 1;
     return true;
 }
@@ -794,7 +783,7 @@ bool SplitShared::copy_host_async(SplitHop& hop, float* dst, int dst_dev, const 
     observer.slices_run = 0;
     ++observer.calls;
     // Every cudaStreamSynchronize in this function goes through this wrapper, so the
-    // observer sees actual sync calls (slice-loop vs drain), as in the transport prototype.
+    // observer sees actual sync calls (slice-loop vs drain).
     const auto observed_sync = [&](cudaStream_t stream, int dev, bool drain) -> cudaError_t {
         if (dev >= 0) {
             const core::OnDevice on(dev);

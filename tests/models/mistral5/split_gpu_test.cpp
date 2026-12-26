@@ -1465,6 +1465,24 @@ void test_split_async_host_bounce_events(const model::ModelAdapter& a, const std
     check_copy_host_async_error_drains(devs);
 }
 
+// The split batch driver gate is permanent: split windows run their launches
+// directly (batch_forward), never through a driver-owned captured graph, so
+// batch_captured() stays false on every topology.
+void test_split_batch_captured_gate(const model::ModelAdapter& a, const std::string& pack,
+                                    const std::vector<int>& devs) {
+    Setup su;
+    su.cards = 1;
+    su.slots = 1;
+    su.mtp = false;
+    su.prompt = 32;
+    model::Started started = start_model(a, pack, su, devs, false);
+    auto* sess = dynamic_cast<models::mistral5::Session*>(started.sessions.front().get());
+    check(sess != nullptr, "split_batch_captured_gate: session is accessible");
+    check(sess && sess->batch_captured() == false,
+          "split_batch_captured_gate: Session::batch_captured() == false");
+}
+
+
 void test_gdp_moe_overlap_gate(const model::ModelAdapter& a, const std::string& pack,
                               const std::vector<int>& devs) {
     using basalt::models::mistral5::kRows;
@@ -1687,6 +1705,7 @@ int main(int argc, char** argv) {
     test_split_baseline_matrix(*a, pack, devs, greedy_dump);
 
     test_split_vhead_gpu_exact_logits(*a, pack, devs);
+    test_split_batch_captured_gate(*a, pack, devs);
     test_gdp_moe_overlap_gate(*a, pack, devs);
 
     Setup ref_su;

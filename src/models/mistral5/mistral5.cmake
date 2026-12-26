@@ -18,7 +18,7 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/session_tp2_draft.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp
   src/models/mistral5/session_state.cpp src/models/mistral5/session_prompt.cpp src/models/mistral5/memory_plan.cpp
-  src/models/mistral5/split_plan.cpp src/models/mistral5/split_run.cpp src/models/mistral5/split_prototype.cpp src/models/mistral5/vision.cpp)
+  src/models/mistral5/split_plan.cpp src/models/mistral5/split_run.cpp src/models/mistral5/vision.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_mistral5 PUBLIC adapter_bank model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
@@ -111,12 +111,6 @@ if(BUILD_TESTING)
   target_compile_definitions(mistral5_split_gpu_test PRIVATE MISTRAL5_SRC_DIR="${CMAKE_SOURCE_DIR}")
   basalt_gpu_test(NAME mistral5_split_gpu_test COMMAND mistral5_split_gpu_test)
   set_tests_properties(mistral5_split_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-  add_executable(mistral5_split_prototype_gpu_test tests/models/mistral5/split_prototype_gpu_test.cpp)
-  target_include_directories(mistral5_split_prototype_gpu_test PRIVATE ${_gpu_include_directories})
-  target_link_libraries(mistral5_split_prototype_gpu_test PRIVATE model_mistral5 ${_gpu_runtime_target})
-  target_compile_definitions(mistral5_split_prototype_gpu_test PRIVATE MISTRAL5_SRC_DIR="${CMAKE_SOURCE_DIR}")
-  basalt_gpu_test(NAME mistral5_split_prototype_gpu_test COMMAND mistral5_split_prototype_gpu_test)
-  set_tests_properties(mistral5_split_prototype_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   add_executable(mistral5_tp2_parity src/models/mistral5/tp2_parity.cpp)
   target_include_directories(mistral5_tp2_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_tp2_parity PRIVATE model_mistral5 ${_gpu_runtime_target})

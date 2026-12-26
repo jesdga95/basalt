@@ -13,7 +13,6 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
 #include "models/mistral5/split_run.hpp"
-#include "models/mistral5/split_prototype.hpp"
 #include <algorithm>
 
 namespace bk = basalt::kernels;
@@ -163,64 +162,25 @@ void Session::stage_row_kv(int slot, bool mtp, int card) {
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's. On a split the
 // cards run like a decode window, each range on its card's batch Work and stream; card 0 finishes the head.
-// Shared serial split batch window: one card loop for both the direct path and the
-// per-card graph-capture prototype (`captured`). With `captured`, each card's embed +
-// block range runs through capture_or_get_prototype_graph on that card's batch Work and
-// stream (a separate card-0 finish-head graph in the same SplitGraphSet); hops run
-// outside capture, so no graph spans cards. --diag-gpu-same keeps the serial path.
-bool Session::split_batch_forward_impl(const model::BatchView& v, std::string& err, bool captured) {
+// Serial split batch window: one card loop over each card's batch Work and stream, hops
+// between the per-card ranges, card 0 finishing the head. Direct launches only: no graph capture.
+bool Session::split_batch_forward_impl(const model::BatchView& v, std::string& err) {
     SplitShared* sp = m_.split_shared();
     if (!sp) {
         err = "mistral5: the split's shared state is missing";
         return false;
     }
-    captured = captured && !m_.split_same();
     BatchScratch& b = m_.batch();
     const int rows = v.w.rows;
     const int n = m_.cards();
     const int E = g_.n_embd;
     const bool same = m_.split_same();
-    bool all_on_card = true, off_card = false;
-    if (captured)
-        for (int c = 0; c < n; ++c)
-            if (TierExperts* ex = m_.experts(c)) {
-                all_on_card = all_on_card && ex->all_on_card();
-                off_card = off_card || ex->off_card();
-            }
-    SplitBatchGraphInput input;
-    if (captured) {
-        input.total_rows = rows;
-        input.all_on_card = all_on_card;
-        input.off_card = off_card;
-        for (size_t i = 0; i < segs_.size(); ++i) {
-            input.session_ids.push_back((uint64_t) (uintptr_t) segs_[i].s);
-            input.row0.push_back(segs_[i].row0);
-            input.rows.push_back(segs_[i].rows);
-            input.heads.push_back(i < (size_t) v.n ? v.head[i] : 0);
-            input.adapters.push_back(segs_[i].s->adapter_);
-            input.positions.push_back(segs_[i].pos);
-            input.keys.push_back(segs_[i].keys);
-        }
-        ensure_prototype_caches(split_serial_batch_graphs_, n);
-    }
     const auto run_body = [&](int c, Work& w, const cudaStream_t st, bool finish_head) {
         const bk::PdlScope pdl(true, true);
         if (c == 0 && !finish_head) embed_streams(m_.embedding(), w.io, rows, E, w.streams, st);
         body_range(w, rows, finish_head ? (any_head_ ? rows : 0) : 0, 0, true,
                    finish_head ? m_.block_end(0) : m_.block_begin(c),
                    finish_head ? m_.block_end(0) : m_.block_end(c), c, finish_head);
-    };
-    const auto run_card = [&](int c, Work& w, const cudaStream_t st, bool finish_head) -> bool {
-        if (!captured) {
-            run_body(c, w, st, finish_head);
-            return true;
-        }
-        input.card = c;
-        input.copy_out = sp->window_hop_transport(c);
-        const SplitGraphKey key = split_batch_graph_key(input);
-        return capture_or_get_prototype_graph(*split_serial_batch_graphs_[(size_t) c], key, st,
-                                             [&] { run_body(c, w, st, finish_head); }, finish_head, c,
-                                             input.keys, err);
     };
     try {
         if (same) {
@@ -241,7 +201,7 @@ bool Session::split_batch_forward_impl(const model::BatchView& v, std::string& e
                 const cudaStream_t st = spc.stream;
                 if (c > 0 && !sp->recv_window_hop(c - 1, w.streams, rows, st, err))
                     throw std::runtime_error(err);
-                if (!run_card(c, w, st, false)) throw std::runtime_error(err);
+                run_body(c, w, st, false);
                 if (!sp->send_window_hop(c, w.streams, rows, st, err))
                     throw std::runtime_error(err);
             }
@@ -251,7 +211,7 @@ bool Session::split_batch_forward_impl(const model::BatchView& v, std::string& e
             const cudaStream_t st = cd0.stream;
             if (!sp->recv_window_hop(n - 1, w.streams, rows, st, err))
                 throw std::runtime_error(err);
-            if (!run_card(0, w, st, true)) throw std::runtime_error(err);
+            run_body(0, w, st, true);
         }
     } catch (const std::exception& e) {
         err = e.what();
@@ -260,13 +220,6 @@ bool Session::split_batch_forward_impl(const model::BatchView& v, std::string& e
     return check(err);
 }
 
-// Per-card graph-capture prototype for a serial split batch window (test-only,
-// SplitShared::prototype_mode). Delegates to split_batch_forward_impl(captured=true);
-// a non-split model, missing shared state or --diag-gpu-same keep batch_forward.
-bool Session::batch_forward_prototype(const model::BatchView& v, std::string& err) {
-    if (!m_.split() || !m_.split_shared() || m_.split_same()) return batch_forward(v, err);
-    return split_batch_forward_impl(v, err, true);
-}
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's. On a split the
 // cards run like a decode window, each range on its card's batch Work and stream; card 0 finishes the head.
@@ -274,10 +227,6 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     if (m_.tp2()) {
         err = "--gpu-mode tensor runs no batch windows";
         return false;
-    }
-    if (m_.split()) {
-        if (SplitShared* sp = m_.split_shared(); sp && sp->prototype_mode() && !m_.split_same())
-            return batch_forward_prototype(v, err);
     }
     BatchScratch& b = m_.batch();
     if (!m_.split()) {
@@ -292,7 +241,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
         }
         return check(err);
     }
-    return split_batch_forward_impl(v, err, false);
+    return split_batch_forward_impl(v, err);
 }
 
 // Session i's rows back: its head rows' logits, its window's record (settled by its next call), its history.

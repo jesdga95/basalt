@@ -205,12 +205,6 @@ public:
     ~Session() override;
     bool init(std::string& err);
 
-    // Test-only per-card graph-capture prototype (split_prototype): decode and serial batch
-    // windows captured per card when SplitShared::prototype_mode() is on. Shipped paths are
-    // unchanged while it is off.
-    bool split_forward_prototype(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds,
-                                std::string& err, int vhead = 0);
-    bool batch_forward_prototype(const model::BatchView& v, std::string& err);
     const std::vector<std::unique_ptr<SplitGraphCache>>& split_decode_graph_caches() const {
         return split_decode_graphs_;
     }
@@ -337,10 +331,8 @@ protected:
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     bool batch_draw_rows(const model::BatchView& v);
     bool batch_end(std::optional<cudaError_t> synced) override;
-    /// Shared serial split batch window: `captured` runs each card's embed + block range
-    /// through capture_or_get_prototype_graph (per-card graphs, hops outside capture);
-    /// direct runs the same card loops with plain launches. --diag-gpu-same always direct.
-    bool split_batch_forward_impl(const model::BatchView& v, std::string& err, bool captured);
+    /// Serial split batch window: one card loop over each card's batch Work and stream, hops between the per-card ranges, card 0 finishing the head. Direct launches only.
+    bool split_batch_forward_impl(const model::BatchView& v, std::string& err);
 
 private:
     friend class PromptPath;
@@ -405,24 +397,6 @@ private:
                                   std::string& err);
     bool split_forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err,
                        int vhead = 0);
-    /// Shared split decode window: `captured` runs each card's embed + block range through
-    /// capture_or_get_prototype_graph (per-card graphs, hops outside capture); direct runs
-    /// the same setup, staging, card loops and teardown with plain launches. --diag-gpu-same
-    /// and embeds != nullptr always run direct, as the prototype guard requires.
-    bool split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds,
-                           std::string& err, bool captured, int vhead = 0);
-    /// Shared per-card prototype capture: replay a cached body/finish_head, run `run_body`
-    /// direct when the key is marked nocapture (or a finish_head has no cached body),
-    /// otherwise capture it on `st` under the capture observer, evicting stale buckets
-    /// first. On cudaErrorMemoryAllocation it evicts this cache, marks the key
-    /// nocapture and runs direct, as the single-card path does; other capture
-    /// failures preserve the CUDA error text in `err`. Exceptions from `run_body`
-    /// propagate after abandoning any open capture.
-    bool capture_or_get_prototype_graph(SplitGraphCache& cache, const SplitGraphKey& key, cudaStream_t st,
-                                        const std::function<void()>& run_body, bool finish_head, int card,
-                                        const std::vector<int64_t>& keep_bucket, std::string& err);
-    /// Ensure `caches` holds one SplitGraphCache per card.
-    static void ensure_prototype_caches(std::vector<std::unique_ptr<SplitGraphCache>>& caches, int n);
     bool check(std::string& err);
     /// An adapter of these rows changes `at` in the layer the body is in.
     bool touched(const Work& w, At at) const;

@@ -19,7 +19,6 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
 #include "models/mistral5/split_run.hpp"
-#include "models/mistral5/split_prototype.hpp"
 
 #include <cmath>
 #include <algorithm>
@@ -58,40 +57,18 @@ bool Session::check(std::string& err) {
 // every range runs in turn on card 0's stream and Work without the flags. Direct launches only: no graph capture.
 bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err,
                             int vhead) {
-    return split_forward_impl(tokens, rows, pos0, head, embeds, err, false, vhead);
-}
-
-// Shared split decode window: one setup, staging, card-window loop and teardown for both
-// the direct path and the per-card graph-capture prototype (`captured`). With `captured`,
-// each card's embed + block range runs through capture_or_get_prototype_graph on that
-// card's stream (a separate card-0 finish-head graph in the same SplitGraphSet); every
-// cross-card hop -- destination waits, ready/consumed records and any P2P copy-out -- runs
-// outside capture, between the per-card captures, so no graph ever spans cards. Direct
-// runs the identical body lambda with plain launches. --diag-gpu-same (every range in
-// turn on card 0) and embeds != nullptr keep the serial path: a captured graph would bake
-// the embeds device pointer, which the key does not cover.
-bool Session::split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds,
-                                 std::string& err, bool captured, int vhead) {
     SplitShared* sp = m_.split_shared();
     adapted_ = adapter_ >= 0;   // the rows staged below carry this session's adapter index
     if (!sp) {
         err = "mistral5: the split's shared state is missing";
         return false;
     }
-    captured = captured && !m_.split_same() && !embeds;
     const int n = m_.cards();
     const int E = g_.n_embd;
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     if (!m_.vproxy() || !m_.vhead_scratch() || !bk::mx_vhead_supported(E, (int) g_.n_vocab, head)) vhead = 0;   // no proxy on card 0: the exact head
     const bool same = m_.split_same();
-    bool all_on_card = true, off_card = false;
-    if (captured)
-        for (int c = 0; c < n; ++c)
-            if (TierExperts* ex = m_.experts(c)) {
-                all_on_card = all_on_card && ex->all_on_card();
-                off_card = off_card || ex->off_card();
-            }
     const auto stream_c = [&](int c) -> cudaStream_t {
         return same ? sp->card(0).stream : sp->card(c).stream;
     };
@@ -124,7 +101,6 @@ bool Session::split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, 
                 return false;
             }
     }
-    if (captured) ensure_prototype_caches(split_decode_graphs_, n);
     const auto run_body = [&](int c, Work& w, const cudaStream_t st, bool finish_head, int head_arg) {
         const bk::PdlScope pdl(true, true);
         if (c == 0 && !finish_head) {
@@ -133,17 +109,6 @@ bool Session::split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, 
         }
         body_range(w, rows, head_arg, keys, true, finish_head ? m_.block_end(0) : m_.block_begin(c),
                    finish_head ? m_.block_end(0) : m_.block_end(c), c, finish_head, finish_head ? vhead : 0);
-    };
-    const auto run_card = [&](int c, Work& w, const cudaStream_t st, bool finish_head, int head_arg) -> bool {
-        if (!captured) {
-            run_body(c, w, st, finish_head, head_arg);
-            return true;
-        }
-        const SplitGraphKey key = split_decode_graph_key(c, keys, all_on_card, off_card, head, rows, c == 0 ? vhead : 0,
-                                                         adapted_, sp->window_hop_transport(c));
-        return capture_or_get_prototype_graph(*split_decode_graphs_[(size_t) c], key, st,
-                                             [&] { run_body(c, w, st, finish_head, head_arg); }, finish_head, c,
-                                             {keys}, err);
     };
     bool ok = true;
     try {
@@ -167,7 +132,7 @@ bool Session::split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, 
                 const cudaStream_t st = cd.stream;
                 if (c > 0 && !sp->recv_window_hop(c - 1, w.streams, rows, st, err))
                     throw std::runtime_error(err);
-                if (!run_card(c, w, st, false, 0)) throw std::runtime_error(err);
+                run_body(c, w, st, false, 0);
                 if (!sp->send_window_hop(c, w.streams, rows, st, err))
                     throw std::runtime_error(err);
             }
@@ -178,7 +143,7 @@ bool Session::split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, 
                 const cudaStream_t st = cd.stream;
                 if (!sp->recv_window_hop(n - 1, w.streams, rows, st, err))
                     throw std::runtime_error(err);
-                if (!run_card(0, w, st, true, head)) throw std::runtime_error(err);
+                run_body(0, w, st, true, head);
             }
         }
     } catch (const std::exception& e) {
@@ -207,101 +172,14 @@ bool Session::split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, 
     return true;
 }
 
-void Session::ensure_prototype_caches(std::vector<std::unique_ptr<SplitGraphCache>>& caches, int n) {
-    if ((int) caches.size() != n) {
-        caches.resize((size_t) n);
-        for (int c = 0; c < n; ++c)
-            if (!caches[(size_t) c]) caches[(size_t) c] = std::make_unique<SplitGraphCache>();
-    }
-}
-
-bool Session::capture_or_get_prototype_graph(SplitGraphCache& cache, const SplitGraphKey& key, cudaStream_t st,
-                                            const std::function<void()>& run_body, bool finish_head, int card,
-                                            const std::vector<int64_t>& keep_bucket, std::string& err) {
-    SplitGraphSet* found = cache.find(key);
-    if (!finish_head && found) return found->body.launch(st, err);
-    if (finish_head && found && found->finish_head && found->finish_head->valid())
-        return found->finish_head->launch(st, err);
-    if (cache.nocapture(key) || (finish_head && !found)) {
-        run_body();
-        return true;
-    }
-    if (cache.size() > 0) {
-        (void) cudaStreamSynchronize(st);
-        cache.evict_bucket(keep_bucket);
-    }
-    core::CapturedGraph gr;
-    split_prototype::graph_capture_observe_begin();
-    bool cap_ok = gr.begin(st, err);
-    if (cap_ok) {
-        try {
-            run_body();
-        } catch (...) {
-            cudaGraph_t junk = nullptr;
-            (void) cudaStreamEndCapture(st, &junk);
-            if (junk) (void) cudaGraphDestroy(junk);
-            (void) cudaGetLastError();
-            split_prototype::graph_capture_observe_end();
-            throw;
-        }
-        const cudaError_t body_err = cudaGetLastError();
-        if (body_err != cudaSuccess) {
-            cudaGraph_t junk = nullptr;
-            (void) cudaStreamEndCapture(st, &junk);
-            if (junk) (void) cudaGraphDestroy(junk);
-            split_prototype::graph_capture_observe_end();
-            (void) cudaGetLastError();
-            err = std::string("mistral5: split graph capture body failed: ") + cudaGetErrorString(body_err);
-            return false;
-        }
-        cap_ok = gr.end(st, err, core::CapturedGraph::Priority::Captured);
-    }
-    split_prototype::graph_capture_observe_end();
-    if (cap_ok && gr.launch(st, err)) {
-        if (finish_head && found) {
-            found->finish_head = std::move(gr);
-        } else {
-            SplitGraphSet set;
-            set.body = std::move(gr);
-            cache.insert(key, std::move(set));
-        }
-        return true;
-    }
-    if (gr.status() == cudaErrorMemoryAllocation) {
-        (void) cudaGetLastError();
-        err.clear();
-        (void) cudaStreamSynchronize(st);
-        const bool had_graphs = cache.size() > 0;
-        cache.clear();
-        if (had_graphs) {   // as evict_graphs(): release the device graph memory pool of this card
-            const core::OnDevice on(m_.card_device(card));
-            (void) cudaDeviceGraphMemTrim(m_.card_device(card));
-        }
-        cache.mark_nocapture(key);
-        run_body();
-        return true;
-    }
-    return false;
-}
-
-// Per-card graph-capture prototype for a split decode window (test-only, SplitShared::prototype_mode).
-// Delegates to split_forward_impl(captured=true); --diag-gpu-same and embeds != nullptr
-// fall back to the serial path inside the shared implementation.
-bool Session::split_forward_prototype(const int32_t* tokens, int rows, int64_t pos0, int head,
-                                      const float* embeds, std::string& err, int vhead) {
-    return split_forward_impl(tokens, rows, pos0, head, embeds, err, true, vhead);
-}
 
 // A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
     if (m_.tp2())
         return forward_tp2(tokens, rows, pos0, head, head > 0 ? 1 : 0, err, false, false);
-    if (m_.split()) {
-        if (SplitShared* sp = m_.split_shared(); sp && sp->prototype_mode() && !m_.split_same())
-            return split_forward_prototype(tokens, rows, pos0, head, embeds, err, vhead);
+    if (m_.split())
         return split_forward(tokens, rows, pos0, head, embeds, err, vhead);
-    }
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err)) return false;
     if (!ex->launch_peers(rows, err)) {
