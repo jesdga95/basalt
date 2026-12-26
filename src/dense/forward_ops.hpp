@@ -298,7 +298,7 @@ static inline kernels::KvInt8 mtp_cells(const SessionState& st) {
 }
 
 static inline void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
-              kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}, const uint32_t* tree_mask = nullptr) {
+              kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}, const uint32_t* tree_mask = nullptr, bool block = false) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
@@ -312,7 +312,7 @@ static inline void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc
     const bool k5 = q8.k8v5;
     const bool gated = on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
-                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask);
+                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask, block);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     win_attn_out(m, L, T, s, k5);
 }
@@ -337,13 +337,31 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 
+// win_gdn for the self-drafter's block: the bidirectional preview on the committed state.  Its qkv rows go through the
+// attention's scratch, so the last windows' rows (WindowScratch::rec_qkv ...) keep until their commits.
+// S > 1, or a batch of one: the sessions of the segment table (b.btab), T rows each.
+static inline void draft_gdn(Model& m, SessionState& st, const Layer& L, int gi, int B, cudaStream_t s, int S = 0) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    const int T = B * std::max(S, 1);
+    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, g.n_embd, T, g.eps, s);
+    prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, b.qfull}, {&L.z, b.z}}, T, s);
+    kernels::DecRecArgs a = gdn_args(m, L);
+    a.state = st.gdn + (size_t) gi * st.gdn_floats;
+    a.qkv = b.qfull;
+    if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;
+    if (S > 0) kernels::gdn_block_draft(a, L.block, B, s, b.btab->first, (size_t) gi * st.gdn_floats, S);
+    else kernels::gdn_block_draft(a, L.block, B, s);
+    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
+}
+
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
 // [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
 // join the BF16 residual.  `chunk`: the rows are a prompt chunk's (grouped FP4 products on m.moe), else a decode window's
 // (W4A16 tensor-core products on m.wmoe, a pair's bits the same at any count), whatever their count.
 // `shared_ready`: the event the shared expert's output is complete at (made on another stream).
 static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, bool chunk, cudaStream_t s,
-               cudaEvent_t shared_ready = nullptr) {
+               cudaEvent_t shared_ready = nullptr, float coreset = 0.0f, int blocks = 1) {
     namespace mmq = prefill::mmq;
     const Geometry& g = m.g;
     MoeScratch& ms = chunk ? m.moe : m.wmoe;
@@ -354,6 +372,7 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
         const float* x = xn + (size_t) t0 * H;
         if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
+        if (coreset > 0.0f) kernels::moe::block_coreset(ms.logits, ld, n / blocks, E, K, coreset, s, blocks);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
         if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
             namespace fp4 = prefill::fp4;
@@ -409,7 +428,8 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     }
 }
 
-static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
+// `coreset`, `blocks`: a draft pass's rows, that many equal blocks, each cut to its own expert coreset
+static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s, float coreset = 0.0f, int blocks = 1) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
@@ -423,7 +443,7 @@ static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
             prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
         }
         cudaEventRecord(m.ffn_join, m.ffn_side);
-        moe_apply(m, L, b.x, b.xn, b.tmp, T, false, s, m.ffn_join);
+        moe_apply(m, L, b.x, b.xn, b.tmp, T, false, s, m.ffn_join, coreset, blocks);
         return;
     }
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;

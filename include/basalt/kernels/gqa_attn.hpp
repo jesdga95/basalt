@@ -67,7 +67,9 @@ size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_
 void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev = nullptr, KvInt8 q8 = {}, const float* gate_q = nullptr,
-                     uint16_t* gated16 = nullptr, KvFar far_kv = {}, const uint32_t* tree_mask = nullptr);
+                     uint16_t* gated16 = nullptr, KvFar far_kv = {}, const uint32_t* tree_mask = nullptr,
+                     bool block = false);
+/// `block`: every row sees the whole window (cells [0, pos0 + T)), not only the rows before it.
 /// (gate_q, gated16: also each head's output times sigmoid of its gate, q_full [T][n_head][512]'s second half, as bf16
 /// rows [T][n_head * 256] into gated16 (bitwise attn_gate, then rounded); `out` may then be null.)
 /// One window of each of several sequences (a batch window's segments) in one launch: segment k's rows follow segment
@@ -93,6 +95,7 @@ struct AttnBatchMeta {
     int32_t tile0[kWindowSegsMax + 1] = {};
     int32_t pos0[kWindowSegsMax] = {};
     const uint32_t* tree_mask[kWindowSegsMax] = {};
+    int32_t block = 0;   ///< every row sees its whole segment, not only the rows before it
 };
 /// One segment's KV cache addresses for one attention layer (packed [segment][layer] on device at stride `kv_stride`).
 struct AttnSegKv {

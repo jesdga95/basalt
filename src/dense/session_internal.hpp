@@ -53,6 +53,7 @@ public:
     bool init(std::string& err);
 
     int max_window() const override {
+        if (self_) return std::clamp(m_.o.spec, 1, m_.w.self.block);
         return block_ || drafter_ ? std::clamp(m_.o.spec, 1, kWindow) : 1;
     }
     int first_window_rows() const override { return std::min(kWindow, kernels::kDecMaxT); }   // what the GDN window kernels take
@@ -63,6 +64,7 @@ public:
     // session_draft.cpp
     Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     Result draft_chain(int32_t anchor, int64_t pos, int n, cudaStream_t s);
+    Result draft_batch_self(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, int count);
     Result draft_batch_mtp(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count);
     Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                        int count) override;
@@ -188,13 +190,17 @@ private:
     };
 
     static constexpr int kHistoryCap = 4096;
+    /// While a prompt chunk reads beside the windows the self-drafter rests: every round delays the read, and its pass
+    /// makes the round about twice as long.
+    static bool self_rests() { return model::batch_capture_held().load(std::memory_order_relaxed); }
+    static constexpr int kSelfDraftSlots = 8;   // the most running slots the self-drafter drafts for (one pass of it): past them a round takes one row a slot
     static constexpr int kOneRowSlots = 16;
     static constexpr int kRoundRows = 64;   // the rows a round of few slots fills (one window gemm group)
     Model& m_;
     const Geometry& g_;
     SessionState st_;
     int32_t* h_picks_ = nullptr;
-    bool drafter_ = false, block_ = false;
+    bool drafter_ = false, block_ = false, self_ = false;
     int n_draft_ = 0;
     kernels::DraftTree h_dtree_{};
     bool has_tree_ = false;
