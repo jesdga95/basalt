@@ -333,6 +333,38 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(roles[35:37], [1, 1])                 # text and the end of turn
         self.assertEqual(roles[37], 2)                         # the newline after <|im_end|>
 
+    def test_dory2_assistant_spans_tool_call_and_tool_turn(self):
+        Q = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4, "<tool_call>": 5, "<|endoftext|>": 6}
+        HDR = [50, 51, 9]                                      # "assistant" is two tokens in Dory 2's vocabulary, then the newline
+        # user turn; assistant header and empty think block; text, tool call and <|im_end|>; newline; tool result as a user turn;
+        # assistant header and think block; text and <|im_end|>; newline
+        ids = [1, 40, 9, 41, 2, 9, 1, 50, 51, 9, 3, 4, 60, Q["<tool_call>"], 61, 2, 9,
+               1, 42, 9, 43, 2, 9, 1, 50, 51, 9, 3, 4, 70, 2, 9]
+        roles = common.dory2_roles(ids, Q, HDR).tolist()
+        self.assertTrue(all(r == 2 for r in roles[:12]))       # the user turn, the assistant header and the think block
+        self.assertEqual(roles[12:16], [1] * 4)                # text, the tool call and the <|im_end|> that hands over
+        self.assertTrue(all(r == 2 for r in roles[16:29]))     # newline, the tool result, the next header and think block
+        self.assertEqual(roles[29:31], [1, 1])                 # text and the end of turn
+        self.assertEqual(roles[31], 2)                         # the newline after <|im_end|>
+
+    def test_chat_family_reads_model_type(self):
+        with tempfile.TemporaryDirectory() as d:
+            for model_type, want in (("dory2", "dory2"), ("qwen4_moe", "qwen4"), ("gemma4_text", "gemma4")):
+                Path(d, "config.json").write_text(json.dumps({"model_type": model_type}))
+                self.assertEqual(common.chat_family(d), want)
+            Path(d, "config.json").write_text(json.dumps({"model_type": "llama"}))
+            with self.assertRaises(SystemExit):
+                common.chat_family(d)
+
+    def test_loop_overrides_need_a_model_with_loops(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "config.json").write_text(json.dumps({"model_type": "dory2", "n_recurrent_loops": 4}))
+            self.assertIsNone(common.loop_overrides(d, None))
+            self.assertEqual(common.loop_overrides(d, 2), {"n_recurrent_loops": 2, "recurrent_kv_cache_mode": "per_loop"})
+            with self.assertRaises(SystemExit): common.loop_overrides(d, 0)
+            Path(d, "config.json").write_text(json.dumps({"model_type": "qwen4"}))
+            with self.assertRaises(SystemExit): common.loop_overrides(d, 2)
+
     def test_smoke_slice(self):
         off = np.cumsum([0] + [100] * 41 + [6000])             # 42 conversations, the last one long
         self.assertEqual(common.smoke_convs(off), [0, 20, 40])

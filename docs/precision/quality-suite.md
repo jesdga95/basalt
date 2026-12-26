@@ -91,15 +91,20 @@ python3 tools/quality_suite/extract.py WORK/corpus.jsonl WORK/ref.safetensors --
 python3 tools/quality_suite/slim_ref.py WORK/ref.safetensors WORK/ref_assistant.safetensors --roles 1
 ```
 
-`--offload-gb` is vLLM's `cpu_offload_gb`, `--max-seqs` its `max_num_seqs`. A mixture-of-experts model needs a vLLM MoE backend that
-avoids the fused-MoE JIT (it can start many compiler processes and fill RAM): `--moe-backend triton`. A dense model needs none.
+`--offload-gb` is vLLM's `cpu_offload_gb`, `--max-seqs` its `max_num_seqs`, `--gpu-util` its `gpu_memory_utilization` (default 0.92).
+`--loops N` sets the loop count of a model with loops, and the reference records it. A mixture-of-experts model needs a vLLM MoE
+backend that avoids the fused-MoE JIT (it can start many compiler processes and fill RAM): `--moe-backend triton`. A dense model
+needs none.
 Generation is limited by the KV cache and, with offload, by PCIe; extraction is prefill only and runs faster per token.
 `extract.py --model-name` and `--model-sha` set the name and checkpoint hash recorded in the metadata.
 
 The corpus builder and the role masks read the chat markup of the checkpoint's family, picked from its `config.json` `model_type`:
-Gemma 4 (turn, thought-channel and tool-response tokens, and its tool-call format, from the chat template) and Qwen4 (the
+Gemma 4 (turn, thought-channel and tool-response tokens, and its tool-call format, from the chat template), Qwen4 (the
 checkpoint's own encoder, `encoding_qwen4.py`, with reasoning effort off: the empty `<think></think>` is part of the prompt, a tool
-call ends its turn with `<|im_end|>` and the canned response is a `tool` turn). Another model family needs its own markup in
+call ends its turn with `<|im_end|>` and the canned response is a `tool` turn) and Dory 2 (`model_type` `dory2`: the same ChatML
+markup as Qwen4 with thinking off, so the empty `<think></think>` is part of the prompt; a tool call ends its turn with `<|im_end|>`,
+and the canned response is a user turn wrapped in `<tool_response>`, rendered from the chat template; the assistant header's role
+name is two tokens, so the mask matches the encoded `assistant` and newline). Another model family needs its own markup in
 `common.py` and `gen.py` before it can have a reference. A Qwen4 checkpoint needs a vLLM with Qwen4 support (vLLM PR #71659 or later),
 run with `VLLM_ENABLE_V1_MULTIPROCESSING=0` (CUDA is already initialized when its engine process would be forked).
 
@@ -125,8 +130,9 @@ python3 tools/quality_suite/basalt_score.py --pack PACK.basalt --ref ref.safeten
 python3 tools/quality_suite/score.py ref.safetensors --basalt DIR/conv_*.txt [--smoke]
 ```
 
-`basalt_score.py` skips conversations longer than its `--max-context` (default 5,120 tokens). `score.py` reads the conversation
-from each file's name, `conv_N.txt`, so it scores the conversations that ran. With `--smoke`, the files must be exactly the smoke
+`basalt_score.py` skips conversations longer than its `--max-context` (default 5,120 tokens). `--engine-flags` passes flags to the
+engine, for example `--engine-flags "--loops 2 --gdp-state bf16"`. `score.py` reads the conversation from each file's name,
+`conv_N.txt`, so it scores the conversations that ran. With `--smoke`, the files must be exactly the smoke
 slice. In a paired comparison, both builds must cover the same conversations, so score both with the same `--max-context`.
 
 The scorer checks each scored row's target token against the reference. If repeated tokens make the position convention ambiguous,

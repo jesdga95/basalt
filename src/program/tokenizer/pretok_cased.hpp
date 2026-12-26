@@ -3,14 +3,14 @@
 // matches taking its piece:
 //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
 //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
-//   \p{N}{1,3}
+//   \p{N}{1,3}                                  (`digits` = 3; 1 for \p{N})
 //    ?[^\s\p{L}\p{N}]+[\r\n/]*
 //   \s*[\r\n]+
 //   \s+(?!\S)
 //   \s+
-// The contractions are optional (`contractions`), and the digits may go in groups of three from the run's end
-// (`right_digits`: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))). The letters' case classes are the Unicode categories; letters,
-// numbers, marks and whitespace come from the shared table.
+// The contractions are optional (`contractions`), the digit pieces are \p{N}{1,digits}, and with `right_digits` (digits 3)
+// they go in groups of three from the run's end: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})). The letters' case classes are the
+// Unicode categories; letters, numbers, marks and whitespace come from the shared table.
 #pragma once
 
 #include <cstddef>
@@ -20,7 +20,8 @@ namespace basalt::program::tokenizer {
 
 struct CasedSplit {
     bool contractions = true;    ///< the (?i:'s|'t|'re|'ve|'m|'ll|'d)? suffix of the letter alternatives
-    bool right_digits = false;   ///< digit runs in groups of three from their end
+    bool right_digits = false;   ///< digit runs in groups of three from their end (with `digits` = 3)
+    int digits = 3;              ///< the longest digit piece: \p{N}{1,digits}
 };
 
 /// The byte offsets where the pieces of `text` end.

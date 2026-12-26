@@ -5,6 +5,7 @@ import json
 import unittest
 
 from serve.models.deepseek41 import CALLS_END, CALLS_START, INVOKE_END, INVOKE_START, PARAM_END, PARAM_START, DeepSeek41
+from serve.models.dory2 import Dory2
 from serve.models.ernie55 import Ernie55
 from serve.models.gemma4 import Gemma4
 from serve.models.glm5next import Glm5Next
@@ -50,6 +51,7 @@ def whole_calls():
         (Mistral5(), "[TOOL_CALLS]write[ARGS]" + json.dumps(ARGS)),
         (Qwen(), qwen),
         (Qwen4(), qwen),
+        (Dory2(), qwen),
     ):
         for tag in dialect.marked_controls:         # the control tokens its parser reads by id
             reply = reply.replace(tag, dialect.control_mark(tag))

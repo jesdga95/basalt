@@ -35,6 +35,10 @@ struct ToolForm {
     /// Optional, with call_start: what may follow a header's recipient up to the header's end, its first characters (" constrain=").
     std::string call_note;
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
+    /// Optional: what the template may write after the last call before the turn ends (a template that closes a turn with
+    /// a newline after the call's close). Set, the plain grammar's root ends with it, optional, for one call or several;
+    /// empty leaves the grammar as it was.
+    std::string call_tail;
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
     /// A regex in place of `trigger`, for a call whose start is told apart only by what follows a shared opening; the
     /// grammar then runs from where the match starts.

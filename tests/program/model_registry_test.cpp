@@ -73,6 +73,7 @@ int main(int argc, char** argv) {
         {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},
         {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8"},       {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, ""},
         {"Mistral-5-Nano", "mistral5", "mistral5", 72, 3072, 512, ""},       {"Muse-Glimmer-1.5-30B", "museglimmer", "museglimmer", 52, 6656, -1, ""},
+        {"Dory-2.0-4B", "dory2", "dory2", 52, 3072, -1, ""},
     };
     basalt::models::register_model_table();
     size_t n = 0;

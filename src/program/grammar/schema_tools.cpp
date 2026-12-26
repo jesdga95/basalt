@@ -384,6 +384,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     const std::string call_rule =
         c.add_rule("call", literal(form.call_open) + " " + (shared_block ? one + " ([ \\t\\n]* " + one + ")*" : one) + " " + literal(form.call_close));
     std::string root = opt.multiple_calls && !form.calls_share_block ? call_rule + " ([ \\t\\n]* " + call_rule + ")*" : call_rule;
+    if (!form.call_tail.empty()) root += " (" + literal(form.call_tail) + ")?";   // what the template writes after the last call
     const bool with_head = opt.include_head && !form.call_head.empty();
     const bool take_head = opt.take_head && !with_head && !form.call_head.empty();
     const bool multi_msg = opt.multiple_calls && !form.call_join.empty();
