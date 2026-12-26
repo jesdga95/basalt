@@ -222,6 +222,10 @@ public:
     /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
     /// stream their RAM expert tier twice as often.
     virtual int prefill_alone_rows() const { return prefill_window_rows(); }
+    /// The grid the first part of such a read ends on when it is finer than prefill_alone_rows(): a request that comes right behind
+    /// a long one gets its turn there (BYIELD). The parts behind it hold up to prefill_alone_rows() rows and end on this grid too.
+    /// 0: every part ends on the one grid.
+    virtual int prefill_alone_first_rows() const { return 0; }
     /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
     /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.
     virtual int prefill_alone_min_rows() const { return 0; }
