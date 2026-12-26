@@ -1,0 +1,48 @@
+{
+  "submitter": "puiul",
+  "date": "2026-12-25",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Hy4-flash",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.2,
+      "sm_mhz": 2902,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2887,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD EPYC 7663, 48 cores",
+  "ram_gbps": 155.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 3710.4,
+  "prefill_64k_tps": 4540.0,
+  "decode_tps": 205.7,
+  "decode_conv_tps": 131.0,
+  "decode_struct_tps": 280.5,
+  "decode_prose_tps": 108.0,
+  "accept_conv_pct": 70.1,
+  "accept_struct_pct": 94.2,
+  "accept_prose_pct": 55.6,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 5.8,
+  "draft_len_prose": 1.4,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 56544",
+  "notes": "Pack on ZFS with 16K records (recordsize=16K)."
+}

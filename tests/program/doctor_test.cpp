@@ -83,6 +83,18 @@ int main() {
         check(!check_ram(65536, 0).warn && has(check_ram(65536, 0).text, "unknown"), "RAM unreadable: no warning, says unknown");
     }
     {
+        const Finding low = check_commit(10240, 16384);
+        check(!low.problem && low.warn && low.id == "commit" && has(low.text, "10 GiB free") &&
+                  has(low.text, "page file"),
+              "low commit charge: a warning naming the page file");
+        const Finding tight_for_vram = check_commit(24576, 32768);
+        check(!tight_for_vram.problem && tight_for_vram.warn && tight_for_vram.id == "commit",
+              "commit charge below 1.25x VRAM: a warning");
+        const Finding ok = check_commit(65536, 32768);
+        check(!ok.problem && !ok.warn && ok.id == "commit" && has(ok.text, "64 GiB free"),
+              "plenty of commit charge: no warning");
+    }
+    {
         MachineReport r;
         r.driver_cuda = 13030;
         r.driver_name = "610.57.04";

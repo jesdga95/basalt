@@ -174,11 +174,12 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr,
                    uint32_t* tally = nullptr);
-/// wait_flag_ge that also returns when *skip == value (device memory).
+/// wait_flag_ge with the abort word (its wait has an end) that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
-/// copy_i32_from_mapped unless *skip == value.
-void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
-                                 void* stream);
+/// The host's expert plan (counts, blob pointers, rows) into device memory, unless *skip == value (`skip` may be null). Once a
+/// bounded wait has given up, zeros: no groups, so nothing follows a pointer the host had not finished writing.
+void copy_plan_from_mapped(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
+                           void* stream);
 /// copy_from_mapped, or zeros when *skip == value (n a multiple of 4, 16-byte aligned).
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream);
@@ -204,10 +205,6 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream);
 /// Every routed expert is resident (slot = expert id): slot[i] = ids[i], dst[i] = i, *count = n.
 void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t* count, void* stream);
-/// ids[t] = table[ids[t]] for n entries (a subset index back to a token id).
-void map_ids(int32_t* ids, const int32_t* table, int n, void* stream);
-/// probs[t] = softmax(logits[t])[ids[t]] for n_rows rows of n_vocab (the probability of each row's argmax).
-void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream);
 /// Row 0 of R, inj and mixed <- row *row_dev of each (rows R_stride, inj_stride, mixed_stride floats apart); nothing
 /// when that row is 0.  The draft round takes its draft row from the catch-up with it (MTP_REUSE_ROW).
 void mtp_take_row(float* R, int64_t R_stride, float* inj, int64_t inj_stride, float* mixed, int64_t mixed_stride,

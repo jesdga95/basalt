@@ -78,7 +78,8 @@ struct Prefill::Impl {
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* gated = nullptr;
     float* nat = nullptr;   // a native GGUF projection's FP32 products (Gemm::native_bf16)
-    uint16_t* yn = nullptr;   // the GDN norm's BF16 rows for a native out projection
+    uint16_t* yn = nullptr;   // the GDN norm's FP16 rows for a native out projection, or an adapter's step beside one
+    float* ad_z = nullptr;    // the adapter kernels' scratch; null without adapters
     uint16_t* bo = nullptr;   // BF16 rows: the attention half's and the MoE half's output, read by the hyper-connection write
     // GDN
     uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm
@@ -179,6 +180,7 @@ struct Prefill::Impl {
     int device = -1;
     float* hand[2] = {};
     int64_t hand_rows = 0;                   // the rows each hand-off buffer holds
+    size_t hand_row_bytes = 0;               // ... and a row's bytes: BF16 from `init`, FP32 from `reserve_hand_off`
     // the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;

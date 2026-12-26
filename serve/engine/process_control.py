@@ -1,7 +1,6 @@
 """The engine's control channel: VRAM, sleep and wake, traces, image and video encoding, and control lines."""
 from __future__ import annotations
 
-import os
 import queue
 import subprocess
 import threading
@@ -10,6 +9,7 @@ import time
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine import suspend
 from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
+from serve.engine.media_file import enc_path
 from serve.util import vram
 from serve.engine.process_lines import request_err
 
@@ -18,15 +18,7 @@ _WAKE = object()
 
 
 def _enc_path(path) -> str:
-    """Keep simple paths and quote path fields that the engine would split."""
-    text = os.fspath(path)
-    if not isinstance(text, str):
-        raise TypeError("image encoder paths must be text")
-    if "\r" in text or "\n" in text or "\0" in text:
-        raise ValueError("image encoder paths cannot contain CR, LF or NUL")
-    if not any(ch.isspace() or ch == '"' for ch in text):
-        return text
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return enc_path(path, label="image encoder")
 
 
 class WakeEvent(threading.Event):
@@ -631,7 +623,7 @@ class EngineControl:
         """
         self.batch_progress = time.monotonic()
 
-    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None):
+    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None, *, state=None):
         """Drain through the reply, retiring the child if the control stream goes quiet before its terminator."""
         proc, lines = self.proc, self.lines
         silence = float(self.silence_s or 0)
@@ -652,6 +644,6 @@ class EngineControl:
                 return None
             heard = time.monotonic()
             if line.startswith("DONE"):
-                self._parse_done(line)
+                self._parse_done(line, state=state)
             if line.startswith(until) or line.startswith("ERR"):
                 return line

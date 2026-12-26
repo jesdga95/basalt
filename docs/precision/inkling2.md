@@ -30,7 +30,7 @@ converter.
 | Norms, attention-residual queries, router, biases, convolution taps, relative tables, clip scales | F32 | as stored |
 | Loop controllers | BF16 | as stored |
 | Vision encoder and projector | BF16 | as stored |
-| DSpark drafter | BF16 in the file; projections rounded to Q8_0 as they load; its full layer's K/V fp16, int8 with `--kv int8` (the target's int8 quantization rule, its own dense layout), its window layers' rings fp16 | drafting only; the target verifies every token. Its cache size feeds the expert placement ([Drafting](#drafting)) |
+| DSpark drafter | BF16 in the file; projections rounded to Q8_0 as they load; its full layer's K/V fp16 with `--kv fp16`, int8 with `--kv int8`, `fp8` and `nvfp4` (the target's int8 quantization rule, its own dense layout), its window layers' rings fp16 | drafting only; the target verifies every token. Its cache size feeds the expert placement ([Drafting](#drafting)) |
 
 The release marks NVFP4 activation quantization as required (its own serving runs W4A4); transformers and llama.cpp run
 dequantized weights, and so does the reference.
@@ -133,9 +133,17 @@ PPL 7.0714. transformers' implementation on the CPU agrees with it (chunks 0 and
 | MX8 pack, 100 chunks, `--kv nvfp4`, pinned `--expert-cache 900` (RTX 5070, 250 W; 52.4% VRAM hits) | 0.00673 | 96.30% | 7.0823 (base 7.0633) |
 | MX8 pack, 100 chunks, T 1, base rebuilt with llama.cpp b12777 (RTX 5090, 600 W) | 0.00285 | 97.65% | 7.0734 (base 7.0617) |
 | GSQ-RCO IQ3_S pack (ISTA-DASLab's GGUF, converted by `tools/convert/inkling2_gguf.py`), the same run | 0.04001 | 91.84% | 7.2764 (base 7.0617) |
+| Unsloth UD-IQ2_XXS pack (converted by `tools/convert/inkling2_gguf.py`, 7 layers with an NVFP4 down beside IQ2 gate/up), 100 chunks, T 1, RTX 5060 Ti 16 GB at 180 W, the whole model on the card | 0.08522 | 87.84% | 7.5237 (base 7.0633) |
+| The same GGUF through llama.cpp `llama-perplexity`, the same base and chunks | 0.08596 | 87.89% | 7.5386 (base 7.0633) |
 
 The GSQ-RCO pack keeps ISTA-DASLab's IQ1_S to IQ3_S gate/up and Q2_0/IQ4_NL down experts as stored, so its cost is the
 quantization's own: it is an opt-in pack for cards the release pack does not fit, not a default.
+
+The UD-IQ2_XXS pack is the same kind of opt-in: Unsloth's IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S gate/up and Q2_0/NVFP4 down experts
+as stored, each expert's `.scale` folded into its gate/up block scales and, beside an NVFP4 down, the down's scale in the
+blob's FP32 tail (no second quantization). Its 9.84 GiB with the DSpark drafter fits a 16 GB card whole. Against llama.cpp
+on the same file it scores the same KLD (0.0852 against 0.0860); rewriting those 7 NVFP4 downs as IQ4_NL instead scored
+0.0859, so running them as stored costs nothing.
 
 Which RAM experts have a card copy changes their arithmetic (the card's q8_1 activations against the CPU's Q8_0), so
 placement is part of the result. With copies ranked by lookups per token and
@@ -230,9 +238,9 @@ run with the drafter's K/V in fp16 (prose, struct and conversation, after short 
 prompt), greedy output with drafting equalled plain greedy output: an observation for those configurations, not a
 guarantee.
 
-With `--kv int8` the drafter's full layer keeps its K/V in int8 too (2.06 KiB a position instead of 4 KiB). That changes
-which tokens it drafts, and the VRAM it frees goes to experts, so the expert placement moves (at `--max-context 262144` on a
-16 GB card, 2,124 experts in RAM instead of 2,236). The target still verifies every token, but served output is not that of
+With `--kv int8`, `fp8` or `nvfp4` the drafter's full layer keeps its K/V in int8 (2.06 KiB a position instead of 4 KiB).
+That changes which tokens it drafts, and the VRAM it frees goes to experts, so the expert placement moves (with `--kv int8`
+at `--max-context 262144` on a 16 GB card, 2,124 experts in RAM instead of 2,236). The target still verifies every token, but served output is not that of
 an fp16 drafter: greedy decodes after 32K and 131K prompts part from the fp16 drafter's at tokens 71 and 40, and the BF16
 gate over 20 chunks moves mean KLD 0.00300 -> 0.00357 (+0.00056 +/- 0.00039), PPL +0.05% and top-1 +0.02 points, with 5
 rows carrying almost all of the KLD change. These runs differ in placement and drafter cache at once, so they do not say

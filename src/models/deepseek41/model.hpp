@@ -16,7 +16,9 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/vision/mmproj.hpp"
+#include "basalt/adapter/bank.hpp"
 #include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/places.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
@@ -52,7 +54,9 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
     kernels::native_mmvq(w.type, w.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+class AttnBatch;
 class DsparkDrafter;
+class Prefill;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
@@ -103,6 +107,9 @@ public:
     /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
+    /// The adapters served beside the weights; null: none.
+    const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
+    adapter::Places places() const { return adapter_places(pack_.geo, pack_.engram.layers, pack_.engram.hash.n_cols() * 256); }
     /// One token-embedding row, dequantised into `out` (n_embd floats).
     bool embedding_row(int32_t token, float* out, std::string& err) const;
     /// Asks the OS file cache for the whole token embedding: a window reads a row per token, the drafter's anchor
@@ -136,6 +143,11 @@ public:
     /// The session whose short read's workspaces stay between its reads (the tier plans room for one such set): a session
     /// about to make prompt workspaces has the holder give its set back first.
     void*& short_prompt_holder() const { return short_holder_; }
+    /// Reusable short-prompt Prefill and AttnBatch workspaces shared across sessions (rebound per slot with zero GPU allocs).
+    std::shared_ptr<Prefill>& shared_prefill() const { return shared_prefill_; }
+    std::shared_ptr<AttnBatch>& shared_attn_batch(int card) const { return shared_attn_batch_[(size_t) card]; }
+    int& shared_attn_batch_cap(int card) const { return shared_attn_batch_cap_[(size_t) card]; }
+    void clear_shared_prefill() const;
     /// Card `card`'s KV pool: the compressed caches of every session whose layers stand on it, sized at the start from what
     /// the weights and the sessions leave (the expert tier gives its copies way to the caches as before).
     core::SharedKvPool& kv_pool(int card) const { return kv_pool_[(size_t) card]; }
@@ -211,6 +223,7 @@ public:
     VisionBlas& vision_blas() const { return vision_blas_; }
 
 private:
+    friend struct Synthetic;   // adapter_parity.cpp: one layer without a pack
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
@@ -224,6 +237,7 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
+    adapter::Bank bank_;
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
     void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
     std::string diag_dump_, path_;
@@ -246,6 +260,9 @@ private:
     mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
     mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;
     mutable void* short_holder_ = nullptr;
+    mutable std::shared_ptr<Prefill> shared_prefill_;
+    mutable std::array<std::shared_ptr<AttnBatch>, 2> shared_attn_batch_;
+    mutable std::array<int, 2> shared_attn_batch_cap_{0, 0};
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
     mutable model::BatchShared batch_;

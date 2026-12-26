@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/stage_tuner.hpp"
@@ -10,6 +11,9 @@
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
 namespace basalt::models::qwen4exp::generate {
+
+int read_adapters(const Options& o, bool split_same, bool tensor, bool multi_gpu, basalt::core::ModelGeometry& g,
+                  basalt::adapter::Bank& bank);
 
 // Startup phases keep their resources on the stack until the following phases return.
 // This view borrows those resources without changing their construction or destruction order.
@@ -41,6 +45,7 @@ struct Context {
     std::string* err = nullptr;
     double* main_link_gbps = nullptr;
     basalt::core::ModelGeometry* g = nullptr;
+    basalt::adapter::Bank* adapters = nullptr;   ///< null: none
     int64_t* K = nullptr;
     std::set<std::string>* skip = nullptr;
     std::vector<std::pair<int32_t, int32_t>>* profile = nullptr;
@@ -60,7 +65,6 @@ struct Context {
     basalt::core::WeightTable* wt = nullptr;
     int32_t ** d_mrope = nullptr;
     std::vector<int32_t>* mrope_host = nullptr;
-    std::string* cvec_summary = nullptr;
     basalt::core::SessionState* ss = nullptr;
     void ** sbuf = nullptr;
     cudaStream_t* main_stream = nullptr;
@@ -68,6 +72,7 @@ struct Context {
     basalt::core::Doorbell* db = nullptr;
     basalt::kernels::PleTable* ple_table = nullptr;
     basalt::vision::CudaEncoder* vis_enc = nullptr;
+    basalt::vision::CudaEncoder* aux_vis_enc = nullptr;
     float ** d_parts = nullptr;
     std::vector<std::unique_ptr<GpuStage>>* stages = nullptr;
     GpuStage *const* last_st = nullptr;
@@ -89,6 +94,9 @@ struct Context {
     uint64_t window_arena_planned = 0;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     uint64_t pin_map_bytes = 0;          ///< per-card device page tables for portable pinned host memory
     basalt::core::DmtpDrafter* dmtp = nullptr;
+    const basalt::core::DmtpConfig* dmtp_config = nullptr;
+    std::function<bool(std::string&)> prepare_dmtp;
+    uint64_t dmtp_bytes = 0;
     const bool* dm_on = nullptr;
     const basalt::core::QsaState *const* mtp_kv = nullptr;
     const int64_t* n_vocab = nullptr;
@@ -112,7 +120,6 @@ struct Context {
     std::vector<std::unique_ptr<basalt::core::PeerExperts>>* xpeers = nullptr;
     TierPeers* peers = nullptr;   ///< gpu-mode peer: the tiers above, behind the shared PeerHooks driver
     Drive* drive = nullptr;
-    std::FILE ** routing = nullptr;
     basalt::core::SessionGraphs* gr = nullptr;
     float ** d_emb = nullptr;
     int ** d_next = nullptr;
@@ -181,5 +188,8 @@ int prompt_split(Context& context);
 int dispatch(Context& context);
 int prefill(Context& context);
 int decode(Context& context);
+
+/// Every card that runs adapted layers holds their factors; false with a line naming the card. Once every card has its layers.
+bool adapters_placed(const Context& context, std::string& err);
 
 }

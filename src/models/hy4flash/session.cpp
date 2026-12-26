@@ -21,9 +21,11 @@ Session::~Session() {
         jcv_.notify_one();
         joiner_.join();
     }
+    close_stq_peers();   // the peer's worker thread and buffers end before the card's streams and events go
     for (int c = 0; c < (split_ ? 2 : 1); ++c) {   // the card-bound products, each on its own card: the chunk buffers
         set_card(c);                              // and ring, the slot state and graphs, the streams and events
         if (copy_) cudaStreamSynchronize(copy_);
+        if (stq_dq_stream_) cudaStreamSynchronize(stq_dq_stream_);
         if (ids_st_) cudaStreamSynchronize(ids_st_);
         if (stream_) cudaStreamSynchronize(stream_);
         if (ra_st_) cudaStreamSynchronize(ra_st_);
@@ -32,6 +34,10 @@ Session::~Session() {
         if (tier_ && tier_->pool()) tier_->pool()->warm_stop();
         release_slot_state();
         for (Stage& b : stage_) {
+            if (b.copied) cudaEventDestroy(b.copied);
+            if (b.done) cudaEventDestroy(b.done);
+        }
+        for (Stage& b : stq_stage_) {
             if (b.copied) cudaEventDestroy(b.copied);
             if (b.done) cudaEventDestroy(b.done);
         }
@@ -45,6 +51,7 @@ Session::~Session() {
         if (copy_) cudaStreamDestroy(copy_);
         if (ids_st_) cudaStreamDestroy(ids_st_);
         if (ra_st_) cudaStreamDestroy(ra_st_);
+        if (blas_) cublasDestroy(blas_);
         if (stream_) cudaStreamDestroy(stream_);
         sc_.reset();
     }
@@ -147,6 +154,15 @@ bool Session::init_card(int card, std::string& err) {
         cudaEventCreateWithFlags(&h_done_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&h_done_[1], cudaEventDisableTiming) != cudaSuccess)
         ok = false;
+    if (m_.has_stq_layers())
+        for (Stage& b : stq_stage_)
+            if (cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && m_.has_stq_layers() && cublasCreate(&blas_) != CUBLAS_STATUS_SUCCESS) {
+        blas_ = nullptr;
+        err = "cannot create the cuBLAS handle";
+        return false;
+    }
     // the forward scratch: the first session of a card allocates it, the rest share it
     if (ok) {
         std::shared_ptr<void>& slot = m_.forward_scratch(card);
@@ -213,6 +229,32 @@ model::Result Session::prepare() {
         set_card(c);
         if (!ensure_tier_staging(e)) { set_card(0); return {model::Status::Error, "hy4flash: " + e}; }
     }
+    if (ncards > 1) {
+        std::vector<int> open_cards;
+        std::vector<std::shared_ptr<core::ExpertTier>> built;
+        std::vector<core::ExpertTier::SplitStage> stages;
+        for (int c = 0; c < ncards; ++c) {
+            if (m_.shared_tier(c).tier) continue;
+            open_cards.push_back(c);
+            built.push_back(std::make_shared<core::ExpertTier>(m_.tier_spec(c)));
+            stages.push_back({built.back().get(), tier_reserve(), m_.shared_tier(c).h_rows, m_.card_device(c)});
+        }
+        if (!stages.empty()) {
+            core::LoadPlan* reads = m_.planning();
+            if (reads == nullptr) {
+                set_card(0);
+                return {model::Status::Error, "hy4flash: the expert tier opens only while the model starts"};
+            }
+            core::PeerExperts::set_capacity((int64_t) m_.batch_rows() * g_.n_used);
+            if (!core::ExpertTier::open_split(stages, *reads, e)) {
+                set_card(0);
+                return {model::Status::Error, "hy4flash: " + e};
+            }
+            for (size_t i = 0; i < open_cards.size(); ++i) m_.shared_tier(open_cards[i]).tier = std::move(built[i]);
+            if (auto* pool = m_.shared_tier(open_cards[0]).tier->pool(); pool && pool->groups() == 0)
+                pool->split_by_groups(platform::cpu_l3_groups(/*respect_affinity=*/true));
+        }
+    }
     for (int c = 0; c < ncards; ++c) {
         set_card(c);
         if (!ensure_tier(e)) { set_card(0); return {model::Status::Error, "hy4flash: " + e}; }
@@ -238,7 +280,7 @@ model::Result Session::prepare() {
 
 bool Session::drafter_init(std::string& e) {
     if (!dfly_.init(m_.dfly(), (int) (g_.idx_top_k + g_.idx_pool), m_.context(),
-                    [this](int32_t t, float* o) { return m_.embedding_row(t, o); }, m_.diag_dump(), fp8(), e))
+                    [this](int32_t t, float* o) { return m_.embedding_row(t, o); }, m_.diag_dump(), m_.cache_format(), e))
         return false;
     dfly_.on_row([this](int j, int32_t tok) { early_draft_row(j, tok); });
     return true;
@@ -328,14 +370,16 @@ void Session::store_card(CardState& a) {
     a.stream = stream_; a.copy = copy_; a.ids_st = ids_st_; a.ra_st = ra_st_;
     a.ev = ev_; a.eng_ev = eng_ev_; a.ra_ev = ra_ev_; a.ids_ev = ids_ev_; a.ids_done = ids_done_;
     a.h_done[0] = h_done_[0]; a.h_done[1] = h_done_[1];
+    a.blas = blas_; a.stq_stage_seq = stq_stage_seq_; a.stq_dq_seq = stq_dq_seq_;
     a.ra_mark = ra_mark_; a.rope_dev = rope_dev_;
     a.fin = fin_; a.logits = logits_; a.lp = lp_; a.pick = pick_; a.pick_h = pick_h_;
     a.h_x = h_x_; a.h_rows = h_rows_; a.d_x = d_x_; a.d_rows = d_rows_;
     a.d_hist = d_hist_; a.d_hist_len = d_hist_len_;
     a.mmq = mmq_; a.lossy = lossy_; a.lent = lent_; a.tier_lo = tier_lo_c_; a.tier_n = tier_n_c_;
     std::swap(a.sc, sc_); std::swap(a.tier, tier_); std::swap(a.away, away_); std::swap(a.big, big_);
+    for (int i = 0; i < 2; ++i) std::swap(a.stage[i], stage_[i]);
+    for (int i = 0; i < 2; ++i) std::swap(a.stq_stage[i], stq_stage_[i]);
     for (int i = 0; i < 2; ++i) {
-        std::swap(a.stage[i], stage_[i]);
         std::swap(a.ring_pos[i], ring_pos_[i]);
         std::swap(a.ring_copied[i], ring_copied_[i]);
         std::swap(a.ring_done[i], ring_done_[i]);
@@ -349,14 +393,16 @@ void Session::load_card(CardState& b) {
     stream_ = b.stream; copy_ = b.copy; ids_st_ = b.ids_st; ra_st_ = b.ra_st;
     ev_ = b.ev; eng_ev_ = b.eng_ev; ra_ev_ = b.ra_ev; ids_ev_ = b.ids_ev; ids_done_ = b.ids_done;
     h_done_[0] = b.h_done[0]; h_done_[1] = b.h_done[1];
+    blas_ = b.blas; stq_stage_seq_ = b.stq_stage_seq; stq_dq_seq_ = b.stq_dq_seq;
     ra_mark_ = b.ra_mark; rope_dev_ = b.rope_dev;
     fin_ = b.fin; logits_ = b.logits; lp_ = b.lp; pick_ = b.pick; pick_h_ = b.pick_h;
     h_x_ = b.h_x; h_rows_ = b.h_rows; d_x_ = b.d_x; d_rows_ = b.d_rows;
     d_hist_ = b.d_hist; d_hist_len_ = b.d_hist_len;
     mmq_ = b.mmq; lossy_ = b.lossy; lent_ = b.lent; tier_lo_c_ = b.tier_lo; tier_n_c_ = b.tier_n;
     std::swap(b.sc, sc_); std::swap(b.tier, tier_); std::swap(b.away, away_); std::swap(b.big, big_);
+    for (int i = 0; i < 2; ++i) std::swap(b.stage[i], stage_[i]);
+    for (int i = 0; i < 2; ++i) std::swap(b.stq_stage[i], stq_stage_[i]);
     for (int i = 0; i < 2; ++i) {
-        std::swap(b.stage[i], stage_[i]);
         std::swap(b.ring_pos[i], ring_pos_[i]);
         std::swap(b.ring_copied[i], ring_copied_[i]);
         std::swap(b.ring_done[i], ring_done_[i]);
@@ -384,7 +430,7 @@ std::unique_ptr<model::ModelSession> make_session(Hy4Model& model, std::string& 
     return s;
 }
 
-uint64_t Hy4Model::cache_row_bytes() const { return cache_fp8() ? kFp8RowBytes : (uint64_t) kRowWidth * (cache_f32() ? 4 : 2); }
+uint64_t Hy4Model::cache_row_bytes() const { return kv_row_bytes(cache_format()); }
 
 uint64_t Hy4Model::ring_bytes() const { return (uint64_t) (pack_.geo.window + kSwaStep) * kRowWidth * (cache_f32() ? 4 : 2); }
 

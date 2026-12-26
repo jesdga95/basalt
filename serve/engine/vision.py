@@ -15,7 +15,12 @@ from pathlib import Path
 
 from serve.engine import lifeline, vision_debug as debug
 from serve.engine.image_source import VIDEO, ImageSources, load_image
-from serve.engine.media_file import Media, MediaFile, MediaManifest, ReadMedia, VideoRows, _unlink_quietly, trim_raw_keys, video_rows
+from serve.engine.media_file import (DataUriHashCache, Media, MediaFile, MediaManifest, ReadMedia, VideoRows,
+                                     _unlink_quietly, enc_path as _enc_path, note_rkey, read_cached_raw, rkey_of,
+                                     trim_raw_keys, video_rows)
+from serve.engine.vision_env import (GPU_MODES, VISION_MODES, VISION_USAGE, check_gpu, child_env, engine_args,
+                                     gpu_card_name, gpu_list, gpu_text, gpus_in_play, vision_card, vision_env,
+                                     vision_item, vision_mode)
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -34,18 +39,6 @@ VIDEO_MAX_TOKENS = 8192                         # one video's merged tokens over
 # work that stall the server).
 PILLOW_FORMATS = ("JPEG", "PNG", "BMP", "GIF", "WEBP", "TIFF", "AVIF", "HEIF", "TGA", "PPM", "QOI")
 _decodes = threading.Semaphore(4)               # reads run outside the request turn: this bounds Pillow's memory
-
-
-def _enc_path(path) -> str:
-    """Quote a path the sidecar's ENC or ENCV line would otherwise split: the sidecar reads \\ and \" escapes."""
-    text = os.fspath(path)
-    if not isinstance(text, str):
-        raise TypeError("encoder paths must be text")
-    if "\r" in text or "\n" in text or "\0" in text:
-        raise ValueError("encoder paths cannot contain CR, LF or NUL")
-    if not any(ch.isspace() or ch == '"' for ch in text):
-        return text
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
@@ -197,6 +190,8 @@ class Vision:
         self.pinned: dict[str, int] = {}                # image -> requests using it
         self.videos: dict[str, VideoRows] = {}          # a cached video's groups, beside its cache entry
         self.raw_keys: dict[str, str] = {}              # raw image sha256 -> normalized cache key
+        self._hash_local = threading.local()
+        self._uri_cache = DataUriHashCache()
         self.seen = ReadMedia()
         if start:
             try:
@@ -327,29 +322,27 @@ class Vision:
         turn, so a slow source holds up only its own request."""
         seen: dict[str, bytes] = {}
         out, total = [], 0
-        lock = getattr(self, "lock", None)
-        raw_keys = getattr(self, "raw_keys", None)
-        cache = getattr(self, "cache", None)
+        lock, raw_keys, cache = getattr(self, "lock", None), getattr(self, "raw_keys", None), getattr(self, "cache", None)
         report = debug.current.get()
         for source in sources:
             if not isinstance(source, str) or source not in seen:
-                raw = load_image(source, allowed)
+                raw, rkey = read_cached_raw(self, source, allowed, load_image)
                 hit = False
-                rkey = None
                 if lock is not None and raw_keys is not None and cache is not None:
-                    rkey = hashlib.sha256(raw).hexdigest()[:32]
                     with lock:
                         nkey = raw_keys.get(rkey)
+                        if nkey is not None:
+                            raw_keys[rkey] = raw_keys.pop(rkey)
                         hit = nkey is not None and (nkey in cache or self._named(nkey) is not None)
-                if hit:
-                    data = raw
-                else:
-                    data = self.normalize(raw)
-                    if data is not raw and rkey is not None and lock is not None and raw_keys is not None:
-                        nkey = hashlib.sha256(data).hexdigest()[:32]
-                        with lock:
-                            raw_keys[rkey] = nkey
-                            trim_raw_keys(raw_keys)
+                data = raw if hit else self.normalize(raw)
+                if not hit and data is not raw and rkey is not None and lock is not None and raw_keys is not None:
+                    nkey = hashlib.sha256(data).hexdigest()[:32]
+                    with lock:
+                        raw_keys[rkey] = nkey
+                        raw_keys[rkey] = raw_keys.pop(rkey)
+                        trim_raw_keys(raw_keys)
+                if data is raw and rkey is not None:
+                    note_rkey(self, data, rkey)
                 total += len(data)
                 if total > IMAGE_REQUEST_BYTES:
                     raise ValueError(f"the request's images are larger than {IMAGE_REQUEST_BYTES >> 20} MiB")
@@ -455,7 +448,11 @@ class Vision:
     def _named(self, key: str, needed: bool = False) -> Media | None:
         """A picture or video whose name can stand for it in the request; None when its bytes have to go with it."""
         seen = getattr(self, "seen", None)
-        return None if needed or seen is None or getattr(self, "media_cache", False) else seen.get(key)
+        if needed or seen is None:
+            return None
+        if getattr(self, "media_cache", False) and not (key.startswith("v-") and self._video_references()):
+            return None
+        return seen.get(key)
 
     def _carried(self, key: str, blob: bytes) -> Media:
         """A cached picture or video with its bytes. Encoded again it keeps the name the engine has read it under."""
@@ -464,9 +461,16 @@ class Vision:
         return Media(key, known.name if known else digest, self.videos.get(key, tokens), blob,
                      getattr(self, "_fits", {}).get(key))
 
+    def _video_references(self) -> bool:
+        return getattr(getattr(self, "engine", None), "info", {}).get("media_references") == 1
+
     def _combine(self, jobs: list, media: list[Media]):
         if not getattr(self, "media_cache", False):
             return MediaFile(self, jobs, media)
+        if self._video_references() and any(kind == "video" for kind, _, _ in jobs):
+            with self.lock:
+                handles = dict(self._media_handles)
+            return MediaFile(self, jobs, media, handles=handles)
         blobs = [m.blob for m in media]
         handles = []
         if getattr(self, "in_engine", False):
@@ -564,10 +568,12 @@ class Vision:
             raise
 
     def _encode_one(self, data: bytes, pins: list[str], needed: bool = False) -> Media:
-        rkey = hashlib.sha256(data).hexdigest()[:32]
+        rkey = rkey_of(self, data)
         raw_keys = getattr(self, "raw_keys", {})
         with self.lock:
             nkey = raw_keys.get(rkey)
+            if nkey is not None:
+                raw_keys[rkey] = raw_keys.pop(rkey)
             if (named := self._named(nkey or rkey, needed)) is not None:
                 return debug.hit(named)
             if nkey is not None:
@@ -733,6 +739,8 @@ class EngineVision(Vision):
         self.pinned: dict[str, int] = {}
         self.videos: dict[str, VideoRows] = {}
         self.raw_keys: dict[str, str] = {}
+        self._hash_local = threading.local()
+        self._uri_cache = DataUriHashCache()
         self.seen = ReadMedia()
 
     def attach(self, engine) -> None:
@@ -770,11 +778,13 @@ class EngineVision(Vision):
         named = {}                                        # index -> an image sent by its name
         results = {}                                      # key -> an image with the verified bytes the model gets
         raw_keys = getattr(self, "raw_keys", {})
-        rkeys = [hashlib.sha256(data).hexdigest()[:32] for data in images]
+        rkeys = [rkey_of(self, data) for data in images]
         need_norm = []
         with self.lock:
             for i, (data, rkey) in enumerate(zip(images, rkeys)):
                 nkey = raw_keys.get(rkey)
+                if nkey is not None:
+                    raw_keys[rkey] = raw_keys.pop(rkey)
                 if (known := self._named(nkey or rkey, i in need)) is not None:
                     keys.append(known.key)
                     named[i] = known
@@ -801,6 +811,8 @@ class EngineVision(Vision):
             for i, rkey, data in normalized:
                 key = hashlib.sha256(data).hexdigest()[:32]
                 raw_keys[rkey] = key
+                raw_keys[rkey] = raw_keys.pop(rkey)
+                trim_raw_keys(raw_keys)
                 keys[i] = key
                 datas[key] = data
                 self._pin(key, pins)
@@ -845,142 +857,3 @@ class EngineVision(Vision):
                     _unlink_quietly(part)
                 debug.record_batch(keys, named, results, parsed)
             return answer()
-
-
-def gpu_text(value) -> str:
-    """A gpu setting as the engine reads it: "" (unset) or the text; a config may give a number or a list of them."""
-    if value is None:
-        return ""
-    if isinstance(value, (list, tuple)):
-        return ",".join(str(x).strip() for x in value)
-    return str(value).strip()
-
-
-GPU_MODES = ("peer", "split", "tensor", "pool")
-
-
-def check_gpu(value, mode=None, share=None) -> None:
-    """ValueError with the engine's text unless gpu, gpu-mode and gpu-share read as settings. What needs the cards (`all`)
-    or the model is left to the engine's --gpu-plan."""
-    text, mode_text, share_text = gpu_text(value), gpu_text(mode), gpu_text(share)
-    cards = None                                    # how many cards gpu names; None: not known without the engine
-    if text == "":
-        cards = 1
-    elif text != "all":
-        items = [x.strip() for x in text.split(",")]
-        if not all(x.isdigit() for x in items) or len(set(int(x) for x in items)) != len(items):
-            raise ValueError(f'gpu "{text}": expected a card number like 0, a list like 0,1 (the first is the main card), '
-                             "or all; see docs/configuration/gpus.md")
-        cards = len(items)
-    if mode_text and mode_text not in GPU_MODES:
-        raise ValueError(f'gpu-mode "{mode_text}": expected peer, split, tensor or pool; see docs/configuration/gpus.md')
-    shown = text or "0"
-    if cards is not None and cards > 1 and not mode_text:
-        raise ValueError(f"gpu {text} names {cards} cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md")
-    if cards == 1 and mode_text:
-        raise ValueError(f'gpu-mode {mode_text}: gpu names one card (gpu "{shown}"); a mode needs two or more')
-    if cards == 1 and share_text:
-        raise ValueError(f'gpu-share: gpu names one card (gpu "{shown}"); shares need two or more')
-    if mode_text == "pool" and share_text:
-        raise ValueError("gpu-share is unavailable with gpu-mode pool: each GPU runs a full replica")
-    if share_text:
-        items = [x.strip() for x in share_text.split(",")]
-        try:
-            numbers = [float(x) for x in items]
-        except ValueError:
-            numbers = []
-        if not numbers or not all(n > 0 and n != float("inf") for n in numbers) or (cards is not None and len(numbers) != cards):
-            n = f" ({cards} cards)" if cards is not None else ""
-            raise ValueError(f'gpu-share "{share_text}": expected one positive number per card of gpu{n}, like 3,1')
-
-
-def gpu_list(cfg: dict) -> list:
-    """The cards the engine runs on, main first, as CUDA_VISIBLE_DEVICES names them (nvidia-smi numbers, or a UUID
-    where the environment gave one); [] when none was chosen (the mock engine)."""
-    g = gpu_text(cfg.get("gpu"))
-    if g in ("", "all"):
-        return []
-    return [int(x) if x.isdigit() else x for x in (w.strip() for w in g.split(",")) if x]
-
-
-def gpus_in_play(cfg: dict, args: list[str] | None = None) -> list[int]:
-    """The nvidia-smi numbers of the GPUs the engine uses, its main card first; [0] if none."""
-    smi = [i for i in cfg.get("gpu_smi") or [] if isinstance(i, int) and i >= 0]
-    if smi:
-        return smi
-    return [i for i in gpu_list(cfg) if isinstance(i, int)] or [0]
-
-
-def engine_args(cfg: dict) -> list[str]:
-    """The engine arguments the model file carries."""
-    return list(cfg["args"])
-
-
-def child_env(cfg: dict) -> dict:
-    """The engine environment: only the --gpu cards are visible."""
-    env = dict(os.environ)
-    if gpu_list(cfg):                              # number cards as nvidia-smi does
-        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
-    if cfg.get("ram_table_share"):
-        env["BASALT_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
-    return env
-
-
-VISION_MODES = ("off", "dynamic", "cpu")
-VISION_USAGE = "vision: use one of " + ", ".join(VISION_MODES) + " or a GPU number, as nvidia-smi numbers them"
-
-
-def vision_mode(value) -> str:
-    """The --vision setting: one of VISION_MODES (None: "off") or a GPU number as a string (the sidecar's own
-    card); booleans and anything else are a ValueError."""
-    if value is None:
-        return "off"
-    text = str(value).strip().lower()
-    if text in VISION_MODES:
-        return text
-    if text.isascii() and text.isdigit():                 # odd Unicode digits are the error, not int()'s guess
-        return str(int(text))
-    raise ValueError(f"{VISION_USAGE} (got {value!r})")
-
-
-def vision_card(mode) -> int | None:
-    """The GPU number a vision mode names (the sidecar's own card); None for off, dynamic and cpu."""
-    text = str(mode).strip()
-    return int(text) if text.isascii() and text.isdigit() else None
-
-
-def vision_env(env: dict, mode) -> dict:
-    """The encoder process's environment: a GPU-numbered vision mode runs the sidecar on that card alone; the
-    other modes inherit the engine's environment."""
-    card = vision_card(mode)
-    if card is None:
-        return env
-    env = dict(env)
-    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    env["CUDA_VISIBLE_DEVICES"] = str(card)
-    return env
-
-
-def gpu_card_name(index: int) -> str | None:
-    """A card's name from one nvidia-smi query; None if unavailable."""
-    try:
-        out = subprocess.run(["nvidia-smi", "-i", str(index), "--query-gpu=name", "--format=csv,noheader"],
-                             capture_output=True, text=True, timeout=5)
-        name = out.stdout.strip().splitlines()[0].strip() if out.returncode == 0 and out.stdout.strip() else ""
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return name.removeprefix("NVIDIA GeForce ").removeprefix("NVIDIA ") or None
-
-
-def vision_item(vision: dict | None, cfg: dict) -> str | None:
-    """The startup item for image input: where the encoder runs; None when it is off."""
-    if not vision:
-        return None
-    gpu = vision_card(vision.get("mode") or "cpu")
-    if gpu is not None:
-        return f"vision=gpu{gpu}"
-    if vision.get("mode") == "dynamic":
-        listed = gpu_list(cfg)
-        return f"vision=gpu{listed[0] if listed else 0}"
-    return "vision=cpu"

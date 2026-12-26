@@ -3,6 +3,7 @@
 // then each slot's accepted drafts, grammar, logprobs, tokens out and next drafts.
 #include "slot_window.hpp"
 #include "batch_plan.hpp"
+#include "err_line.hpp"
 #include "logprobs.hpp"
 #include "prompt_parts.hpp"
 #include "state.hpp"
@@ -167,7 +168,7 @@ bool Runtime::drain_split_pipeline() {
     std::unique_ptr<SplitPipeJob> job = split_pipe_->wait_stage1();
     if (!job) return true;
     if (!job->res.ok()) {
-        std::printf("ERR %s\n", job->res.message.c_str());
+        emit_err("%s", job->res.message.c_str());
         return false;
     }
     std::vector<int> kept;
@@ -192,14 +193,14 @@ bool Runtime::drain_split_pipeline() {
         }
     }
     if (const basalt::model::Result r = job->ss[0]->decode_kept(job->ss.data(), kept.data(), (int) job->ss.size()); !r.ok()) {
-        std::printf("ERR %s\n", r.message.c_str());
+        emit_err("%s", r.message.c_str());
         return false;
     }
     if (!dp.ds.empty()) {
         const basalt::model::Result r =
             dp.ds[0]->draft_batch(dp.ds.data(), dp.anchors.data(), dp.dpos.data(), dp.dn.data(), (int) dp.ds.size());
         if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
-            std::printf("ERR %s\n", r.message.c_str());
+            emit_err("%s", r.message.c_str());
             return false;
         }
         for (size_t k = 0; k < job->slots.size(); ++k) job->wins[k].drafting = r.ok() && job->wins[k].want > 0;
@@ -233,7 +234,7 @@ bool Runtime::batch_round() {
         ~RoundOut() { rt.round_end_ = Clock::now(); }   // the round ends on the way out, at any return point
     } const round_out{*this};
     const auto failed = [&](const std::string& m) {
-        std::printf("ERR %s\n", m.c_str());
+        emit_err("%s", m.c_str());
         return false;
     };
     const auto use_draft_cost = [&](const basalt::model::ModelSession& s, int slots) {
@@ -537,7 +538,7 @@ bool Runtime::batch_round() {
         }
         // the model's work between rounds (an adaptive tier follows what the slots route), as before a batch round's windows
         if (const basalt::model::Result r = slot_session(act[0]).round_begin((int) act.size()); !r.ok()) {
-            std::printf("ERR %s\n", r.message.c_str());
+            emit_err("%s", r.message.c_str());
             return false;
         }
         for (const int b : act) {
@@ -572,7 +573,7 @@ bool Runtime::batch_round() {
     }
     const int n_act = (int) act.size();
     if (const basalt::model::Result r = slot_session(act[0]).round_begin(n_act); !r.ok()) {
-        std::printf("ERR %s\n", r.message.c_str());
+        emit_err("%s", r.message.c_str());
         return false;
     }
     const Clock::time_point round0 = Clock::now();
@@ -633,8 +634,15 @@ bool Runtime::batch_round() {
         // Forced rows ignore draft shares. Above the model's preferred width the expert plan can change.
         const int prefix_cap = slot_session(act[0]).round_rows(1);
         if (prefix_cap < batch_cap)
-            limit_turn_groups(groups, rows, prefix_cap, [&](size_t i) -> const BSlot& { return bs[(size_t) act[i]]; });
+            limit_folded_groups(groups, rows, prefix_cap, [&](size_t i) {
+                const BSlot& sl = bs[(size_t) act[i]];
+                return (!sl.pend.empty() && sl.pend_limit) ||
+                       (sl.pend_check > sl.p && sl.pend_check - sl.p < (int64_t) sl.pend.size());
+            });
     }
+    std::vector<bool> adapted;
+    for (const int b : act) adapted.push_back(bs[(size_t) b].active_adapter() != 0);
+    part_adapted_groups(groups, adapted);
     // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
     // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)
     for (const std::vector<size_t>& group : groups) {

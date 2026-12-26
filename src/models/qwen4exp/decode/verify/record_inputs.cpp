@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
+#include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -25,7 +26,7 @@ bool Verifier::WindowRecorder::ple_fork() {
         if (v_.ple_dev_ != nullptr) {
             ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, v_.ple_s_);
         } else {
-            wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_);
+            wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_, wait_abort_device_word());
             copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, v_.ple_s_);
         }
         // the value projection on its own branch beside the key's: both stream beside layer 0's experts at once
@@ -77,6 +78,8 @@ bool Verifier::WindowRecorder::inputs() {
     // the head's first exact row, read once here: every block of the head's kernels reads it, and a read of the mapped
     // word crosses the link
     if (!v_.batch_rec_ && v_.head_from_d_ != nullptr) copy_i32_from_mapped(v_.head_from_d_, v_.m_head_from_, 1, cs);
+    if (adapted) copy_i32_from_mapped(v_.ad_, v_.m_ad_, T, cs);
+    if (adapted && !v_.batch_rec_) copy_i32_from_mapped((int32_t*) v_.segf_, (const int32_t*) v_.m_segf_, kSegRowWords, cs);   // the window as one segment
     if (v_.batch_rec_) {   // the segment tables: which slot each row is
         copy_i32_from_mapped((int32_t*) v_.segb_, (const int32_t*) v_.m_segb_, (int64_t) T * kSegRowWords, cs);
         copy_i32_from_mapped((int32_t*) v_.segf_, (const int32_t*) v_.m_segf_, (int64_t) std::min(T, v_.segf_cap_) * kSegRowWords, cs);
@@ -90,13 +93,14 @@ bool Verifier::WindowRecorder::inputs() {
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
     // residual, pending write and inject (see set_stage)
     if (v_.lb_ > 0) {
-        if (!v_.batch_rec_) wait_flag_ge(v_.m_flag_ + 12, 1, cs);   // the previous stage's graph raised it after its hand-off
+        if (!v_.batch_rec_) wait_flag_ge(v_.m_flag_ + 12, 1, cs, wait_abort_device_word());   // the previous stage's graph raised it after its hand-off
         const float* hin = v_.hand_in_;   // the window's rows: [R][bo][inj] contiguous
         copy_from_mapped(v_.R_, hin, (int64_t) T * HC * N, cs);
         copy_from_mapped(v_.bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
         copy_from_mapped(v_.inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
     } else if (const NativeEmbed* ne = native_embed()) {   // the GGUF-form table
         ne->gather_dev(v_.tok_, T, v_.emb_, cs);
+        adapt_embedding();
         broadcast_streams(v_.emb_, v_.R_, N, (int) HC, T, cs);
     } else {
         const WeightRef* w = wt.find("token_embd.weight");
@@ -111,6 +115,7 @@ bool Verifier::WindowRecorder::inputs() {
         const uint64_t row_groups = (uint64_t) (w->ne0 / w->group_elems);
         embedding_gather_dev(codes, scales, offsets, v_.tok_, T, w->ne0, w->code_bits, w->code_bias, w->group_elems,
                              row_codes, row_groups, v_.emb_, cs);
+        adapt_embedding();
         broadcast_streams(v_.emb_, v_.R_, N, (int) HC, T, cs);
     }
 

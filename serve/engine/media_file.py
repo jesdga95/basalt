@@ -11,15 +11,106 @@ from pathlib import Path
 from typing import NamedTuple
 
 MEDIA_HEAD = struct.Struct("<4iQ")              # ahead of a picture or video in a request's file: magic, parts, rows, 0, identity
+MEDIA_HANDLE = 0x31485653                      # "SVH1": an engine-owned image handle in a mixed file
 MEDIA_MAGIC = 0x31495653                        # "SVI1"
 MEDIA_NEEDED = "media rows needed "             # the engine's refusal of a request that names media it does not hold: their places
 MEDIA_READ_MAX = 4096                           # pictures and videos the engine has read, remembered by key
 
 
-def trim_raw_keys(raw_keys: dict[str, str]) -> None:
-    """Keep the latest raw image keys. Caller holds the vision lock."""
-    while len(raw_keys) > 256:
+def trim_raw_keys(raw_keys: dict[str, str], max_entries: int = 512) -> None:
+    """Keep the latest raw image keys (LRU order). Caller holds the vision lock."""
+    while len(raw_keys) > max_entries:
         raw_keys.pop(next(iter(raw_keys)))
+
+
+class DataUriHashCache:
+    """Bounded LRU caching decoded bytes + SHA-256 prefix for exact `data:` URIs.
+
+    `max_bytes` counts both the UTF-8 size of each retained URI key and the decoded
+    raw image bytes (`len(source.encode("utf-8")) + len(raw)`). Small fixed per-entry
+    object overhead and the 32-char hash prefix are bounded by `max_entries`.
+    """
+
+    def __init__(self, max_entries: int = 64, max_bytes: int = 64 << 20):
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._cache: OrderedDict[str, tuple[bytes, str, int]] = OrderedDict()
+        self._bytes = 0
+
+    def get(self, source: str) -> tuple[bytes, str] | None:
+        hit = self._cache.get(source)
+        if hit is not None:
+            self._cache.move_to_end(source)
+            return hit[0], hit[1]
+        return None
+
+    def put(self, source: str, raw: bytes, rkey: str) -> None:
+        entry_bytes = len(source.encode("utf-8")) + len(raw)
+        if entry_bytes > (16 << 20) or entry_bytes > self._max_bytes:
+            return
+        old = self._cache.pop(source, None)
+        if old is not None:
+            self._bytes -= old[2]
+        self._cache[source] = (raw, rkey, entry_bytes)
+        self._bytes += entry_bytes
+        while len(self._cache) > self._max_entries or self._bytes > self._max_bytes:
+            _, evicted = self._cache.popitem(last=False)
+            self._bytes -= evicted[2]
+
+
+def read_cached_raw(obj, source: str, allowed, load_fn) -> tuple[bytes, str | None]:
+    """Read raw image bytes, reusing decoded bytes and SHA-256 prefix for exact `data:` URIs."""
+    lock = getattr(obj, "lock", None)
+    if not (isinstance(source, str) and source.startswith("data:") and lock is not None):
+        raw = load_fn(source, allowed)
+        has_cache = lock is not None and getattr(obj, "raw_keys", None) is not None and getattr(obj, "cache", None) is not None
+        return raw, (hashlib.sha256(raw).hexdigest()[:32] if has_cache else None)
+    with lock:
+        uc = getattr(obj, "_uri_cache", None)
+        if uc is None:
+            uc = DataUriHashCache()
+            obj._uri_cache = uc
+        hit = uc.get(source)
+    if hit is not None:
+        return hit
+    raw = load_fn(source, allowed)
+    rkey = hashlib.sha256(raw).hexdigest()[:32]
+    with lock:
+        uc.put(source, raw, rkey)
+    return raw, rkey
+
+
+def rkey_of(obj, data: bytes) -> str:
+    """SHA-256 prefix for `data`, reusing a per-request memo when already computed by read()."""
+    local = getattr(obj, "_hash_local", None)
+    memo = getattr(local, "memo", None) if local is not None else None
+    if memo is not None:
+        hit = memo.get(id(data))
+        if hit is not None and hit[0] is data:
+            return hit[1]
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
+def note_rkey(obj, data: bytes, rkey: str) -> None:
+    local = getattr(obj, "_hash_local", None)
+    if local is None:
+        local = threading.local()
+        obj._hash_local = local
+    memo = getattr(local, "memo", None)
+    if memo is not None:
+        memo[id(data)] = (data, rkey)
+
+
+def enc_path(path, *, label: str = "encoder") -> str:
+    """Quote and escape path fields that the ENC, ENCM and ENCV readers would split."""
+    text = os.fspath(path)
+    if not isinstance(text, str):
+        raise TypeError(f"{label} paths must be text")
+    if "\r" in text or "\n" in text or "\0" in text:
+        raise ValueError(f"{label} paths cannot contain CR, LF or NUL")
+    if not any(ch.isspace() or ch == '"' for ch in text):
+        return text
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def _unlink_quietly(path: Path) -> None:
@@ -84,8 +175,9 @@ class MediaFile(os.PathLike):
     engine that has to read one again refuses the request before its first token, and `supply` puts those rows in the
     file."""
 
-    def __init__(self, vision, jobs: list, media: list[Media]):
+    def __init__(self, vision, jobs: list, media: list[Media], handles: dict | None = None):
         self.vision, self.jobs, self.path = vision, jobs, None
+        self.handles, self.supplied = handles, set()
         self._write(media)
 
     def __fspath__(self):
@@ -96,9 +188,20 @@ class MediaFile(os.PathLike):
 
     def _write(self, media: list[Media]) -> None:
         path = self.vision._ensure_workdir() / f"req-{uuid.uuid4().hex[:12]}.sve"
+        retained = set()
         try:
             with open(path, "wb") as f:
-                for m in media:
+                for i, m in enumerate(media):
+                    if self.handles is not None and not isinstance(m.rows, VideoRows):
+                        handle = self.handles.get(m.key) if i not in self.supplied else None
+                        if handle:
+                            encoded = handle.encode("ascii")
+                            f.write(struct.pack("<II", MEDIA_HANDLE, len(encoded)))
+                            f.write(encoded)
+                            retained.add(i)
+                        else:
+                            f.write(m.blob)
+                        continue
                     parts, rows = (m.rows.groups, m.rows.rows) if isinstance(m.rows, VideoRows) else (1, m.rows)
                     f.write(MEDIA_HEAD.pack(MEDIA_MAGIC, parts, rows if m.blob is None else 0, 0, int(m.name[:16], 16)))
                     if m.blob is not None:
@@ -109,7 +212,7 @@ class MediaFile(os.PathLike):
         if self.path is not None:
             _unlink_quietly(self.path)
         self.path, self.media = path, [m._replace(blob=None) for m in media]
-        self.with_rows = {i for i, m in enumerate(media) if m.blob is not None}
+        self.with_rows = {i for i, m in enumerate(media) if m.blob is not None and i not in retained}
 
     def read(self) -> None:
         """The engine has read this request's prompt: from now on its media can be named."""
@@ -127,10 +230,18 @@ class MediaFile(os.PathLike):
         pins = []
         raw_keys = getattr(self.vision, "raw_keys", {})
         with self.vision.lock:            # an image whose bytes are still as they came has to be normalized: its key says so,
+            if self.handles is not None:
+                current = self.vision._media_handles
+                for i in need:
+                    key = self.media[i].key
+                    if key in self.handles and current.get(key) == self.handles[key]:
+                        current.pop(key)
             for (kind, data, _), m in zip(self.jobs, self.media):       # and the bounded map may have dropped it since
                 if kind == "image" and (raw := hashlib.sha256(data).hexdigest()[:32]) != m.key:
+                    raw_keys.pop(raw, None)
                     raw_keys[raw] = m.key
         try:
+            self.supplied.update(need)
             self._write(self.vision._gather(self.jobs, pins, need))
         finally:
             self.vision._unpin(pins)

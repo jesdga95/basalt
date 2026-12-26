@@ -26,6 +26,39 @@ inline int pass_chunks(int rows, int chunk, int cap, int tail_rows, int window_r
     return chunks;
 }
 
+/// The rows of a read of `rows` rows at `pos` that go before its first full chunk so that every chunk ends on a multiple of `grid`
+/// (absolute positions) or at the read's end: 0 from a multiple, all of them when the read ends before the next one.
+inline int grid_lead(int64_t pos, int rows, int grid) {
+    const int64_t in = pos % grid;
+    return in == 0 ? 0 : (int) std::min<int64_t>(rows, grid - in);
+}
+
+/// Whether open buffers of `chunk` rows serve `rows` more rows of a read without being opened anew: their pass holds the full chunks that
+/// come (`held` chunks, `asked` when it was opened: fewer held for want of room is no reason to ask again), and a short last piece of up
+/// to `ride` rows was asked for as well when one comes (`rode`).
+inline bool pass_serves(int rows, int chunk, int held, int asked, int ride, bool rode) {
+    const int rem = rows % chunk;
+    const bool rides = ride > 0 && rem > 0 && rem <= ride;
+    if (rides && !rode) return false;
+    return held < asked || (rows + chunk - 1) / chunk - (rides ? 1 : 0) <= asked;
+}
+
+/// The rows worth handing over in the next call, after a pass that was asked for `asked` rows of full chunks and found room for
+/// `held`: what it found, in whole chunks, when that was less; else `most`, a whole pass, once it was asked for more than `room`. Narrow
+/// buffers can hold a read's short last piece as a chunk of their own: what goes past `most` is not counted.
+inline int room_after(int room, int held, int asked, int chunk, int most) {
+    held = std::min(held, most), asked = std::min(asked, most);
+    if (held < asked) return std::max(1, held / chunk) * chunk;
+    return asked > room ? most : room;
+}
+
+/// The chunks a pass of narrow buffers takes of `rows` rows, `chunks` of them holding fewer: a rest of up to `tail_rows` rows that only the
+/// buffers' width leaves is no tail of the read, so the last chunk waits and takes it along (with full-width buffers nothing is left so).
+inline int whole_rest(int rows, int chunk, int chunks, int tail_rows) {
+    const int rest = rows - chunks * chunk;
+    return chunks > 1 && rest > 0 && rest <= tail_rows ? chunks - 1 : chunks;
+}
+
 /// The bytes above the floor to ask of the tier for a prompt that needs `need`, `avail` of them there now (`loan` of those the
 /// tier's loan, one block). The staging is one block too (`staging` bytes): when the free memory beside the loan, the `floor`
 /// included (the prompt leaves as much of the loan unused), cannot hold it, the loan has to hold it whole, however much the two
@@ -33,6 +66,24 @@ inline int pass_chunks(int rows, int chunk, int cap, int tail_rows, int window_r
 inline uint64_t staging_need(uint64_t need, uint64_t avail, uint64_t loan, uint64_t floor, uint64_t staging) {
     const uint64_t beside = avail > loan ? avail - loan : 0;
     return beside + floor >= staging ? need : std::max(need, beside + staging);
+}
+
+/// The bytes above the floor to ask of the tier for a prompt. When `direct_staging` is true (direct peer DMA into
+/// cudaMalloc staging, no external loan), count the shared buffer layout's `savings` against `own`, and check the
+/// single-block staging fallback against the free memory strictly above `floor` (`beside >= stage_room`).
+inline uint64_t prompt_need(uint64_t own, uint64_t savings, uint64_t extra, uint64_t staging, uint64_t stage_room,
+                            uint64_t avail, uint64_t loan, uint64_t floor, bool direct_staging) {
+    if (direct_staging) {
+        const uint64_t base = (own > savings ? own - savings : 0) + extra + staging;
+        return staging_need(base, avail, loan, 0, stage_room);
+    }
+    return staging_need(own + extra + staging, avail, loan, floor, stage_room);
+}
+
+/// Whether to protect every slot in `loan` (keeping `bufs_.left = 0`) because sharing covers the loan. With
+/// `direct_staging`, also require the free VRAM outside the loan to cover `need_outside`.
+inline bool protect_loan(uint64_t loan, uint64_t savings, uint64_t free_out, uint64_t need_outside, bool direct_staging) {
+    return loan > 0 && loan <= savings && (!direct_staging || free_out >= need_outside);
 }
 
 }  // namespace basalt::models::mistral5

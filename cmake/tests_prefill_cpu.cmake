@@ -24,6 +24,10 @@ if(BUILD_TESTING)
   target_link_libraries(peer_share_parity PRIVATE peer_share core ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME peer_share_parity COMMAND peer_share_parity)
   set_tests_properties(peer_share_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  add_executable(peer_share_policy_test tests/prefill/peer_share_policy_test.cpp)
+  target_include_directories(peer_share_policy_test PRIVATE include src)
+  target_link_libraries(peer_share_policy_test PRIVATE warnings)
+  basalt_cpu_test(NAME peer_share_policy_test COMMAND peer_share_policy_test)
   if(BASALT_PEER_ARCH_FLAGS)
     # its SwiGLU runs on the second card, which may be an older peer
     set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS
@@ -54,11 +58,18 @@ if(BUILD_TESTING)
   set_tests_properties(prefill_route_count_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # the prompt path's buffer layout against its sizing (no device memory), once per expert layout
   add_executable(prefill_layout_test tests/models/qwen4exp/prefill/prefill_layout_test.cpp)
+  target_include_directories(prefill_layout_test PRIVATE src)
   target_link_libraries(prefill_layout_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
-  foreach(_mode nvfp4 mixed kquant q2)
+  foreach(_mode nvfp4 mixed kquant fused q2)
     basalt_gpu_test(NAME prefill_layout_${_mode} COMMAND prefill_layout_test ${_mode})
     set_tests_properties(prefill_layout_${_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endforeach()
+  # an adapter's places in a Qwen4-Exp model, and what a start without one takes
+  add_executable(qwen4exp_adapters_test tests/models/qwen4exp/adapters_test.cpp)
+  target_include_directories(qwen4exp_adapters_test PRIVATE src)
+  target_link_libraries(qwen4exp_adapters_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_embed_manifest(qwen4exp_adapters_test)
+  basalt_cpu_test(NAME qwen4exp_adapters_test COMMAND qwen4exp_adapters_test)
   # a stale residency entry in each fused path: the refusal, in the streamed walk's words
   add_executable(prefill_fused_refusal_test tests/models/qwen4exp/prefill/prefill_fused_refusal_test.cpp)
   target_include_directories(prefill_fused_refusal_test PRIVATE src)
@@ -208,13 +219,19 @@ if(BUILD_TESTING)
   target_link_libraries(exl3_band_pair_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME exl3_band_pair_parity COMMAND exl3_band_pair_parity)
   set_tests_properties(exl3_band_pair_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(exl3_mul1_bp_parity tests/kernels/exl3_mul1_bp_parity.cpp)
+  target_include_directories(exl3_mul1_bp_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(exl3_mul1_bp_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME exl3_mul1_bp_parity COMMAND exl3_mul1_bp_parity)
+  set_tests_properties(exl3_mul1_bp_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   if(BASALT_MODEL_QWEN4EXP)
   # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
   add_executable(dec_moe_parity
     tests/models/qwen4exp/kernels/dec_moe_parity.cpp
     tests/models/qwen4exp/kernels/dec_moe_parity_support.cpp
     tests/models/qwen4exp/kernels/dec_moe_parity_two_card.cpp
-    tests/models/qwen4exp/kernels/dec_moe_parity_window.cpp)
+    tests/models/qwen4exp/kernels/dec_moe_parity_window.cpp
+    tests/models/qwen4exp/kernels/dec_moe_parity_exl3.cpp)
   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
@@ -222,6 +239,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME dec_moe_parity_a3b_mxfp8 COMMAND dec_moe_parity --a3b-mxfp8)   # MXFP8 experts at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
+  basalt_gpu_test(NAME dec_moe_parity_a3b_exl3 COMMAND dec_moe_parity --a3b-exl3)   # the peer's EXL3/STQ product vs the grouped kernels and a CPU reference
   # the peer window kernel's tensor-core experts (the f16 rows CUDA0 publishes) bitwise vs the main card's tile call
   add_executable(dec_moe_peer_tile_parity tests/models/qwen4exp/kernels/dec_moe_peer_tile_parity.cpp)
   target_include_directories(dec_moe_peer_tile_parity PRIVATE ${_gpu_include_directories})
@@ -272,6 +290,9 @@ if(BUILD_TESTING)
   # NVFP4 on the CPU tier: AVX2/AVX-512 dots vs plain C, the expert with its tail scales vs a double reference
   basalt_gpu_test(NAME native_expert_parity_nvfp4 COMMAND native_expert_parity --synthetic nvfp4/nvfp4 nvfp4/nvfp4)
   set_tests_properties(native_expert_parity_nvfp4 PROPERTIES TIMEOUT 120)
+  # A different shape exercises the requested row strides in the generator and the reference paths.
+  basalt_gpu_test(NAME native_expert_parity_nvfp4_1536 COMMAND native_expert_parity --synthetic nvfp4/nvfp4@1536:1536)
+  set_tests_properties(native_expert_parity_nvfp4_1536 PROPERTIES TIMEOUT 120)
   add_executable(exl3_rows_parity tests/kernels/exl3_rows_parity.cpp)
   target_include_directories(exl3_rows_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(exl3_rows_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
@@ -290,6 +311,11 @@ if(BUILD_TESTING)
   target_link_libraries(ple_bf16_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
   basalt_embed_manifest(ple_bf16_parity)
   basalt_cpu_test(NAME ple_bf16_parity COMMAND ple_bf16_parity)
+  add_executable(ple_f8_parity tests/kernels/ple_f8_parity.cpp)
+  target_include_directories(ple_f8_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(ple_f8_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
+  basalt_embed_manifest(ple_f8_parity)
+  basalt_cpu_test(NAME ple_f8_parity COMMAND ple_f8_parity)
   # the gather pool under concurrent load: eight threads through gather_rows (ram/locked, n >= 1024) against the
   # single-row oracle, the capture-delay seam widening the cross-generation window (host, synthetic, no model).
   # The test compiles ngram.cpp itself with the seam macro set, the way basalt-dequant compiles dequant.cpp with
@@ -390,8 +416,8 @@ if(BUILD_TESTING)
   target_link_libraries(pool_native_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME pool_native_test COMMAND pool_native_test)
   set_tests_properties(pool_stress pool_shared_test pool_native_test PROPERTIES SKIP_RETURN_CODE 77)
-  # Inkling 2's GSQ-RCO expert types (IQ gate/up over Q2_0 / IQ4_NL down, softcapped SwiGLU) on the pool against a double
-  # reference of the dequantized blob, and batch independence
+  # Inkling 2's GSQ-RCO and mixed i-quant/NVFP4 expert types (IQ gate/up over Q2_0 / IQ4_NL / NVFP4 down, softcapped
+  # SwiGLU) on the pool against a double reference of the dequantized blob, and batch independence
   add_executable(inkling2_native_expert_cpu_parity tests/models/inkling2/native_expert_cpu_parity.cpp)
   target_link_libraries(inkling2_native_expert_cpu_parity PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME inkling2_native_expert_cpu_parity COMMAND inkling2_native_expert_cpu_parity)
@@ -407,6 +433,10 @@ if(BUILD_TESTING)
   target_link_libraries(iq1_avx2_test PRIVATE kernels_cpu)
   basalt_cpu_test(NAME iq1_avx2_test COMMAND iq1_avx2_test)
   set_tests_properties(iq1_avx2_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+  add_executable(native_down_single_token_test tests/kernels/cpu/native_down_single_token_test.cpp)
+  target_link_libraries(native_down_single_token_test PRIVATE kernels_cpu)
+  basalt_cpu_test(NAME native_down_single_token_test COMMAND native_down_single_token_test --parity-only)
+  set_tests_properties(native_down_single_token_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
   # the AVX-512 i-quant rows: frozen output hashes, token-count independence and a double reference
   add_executable(iq_avx512_test tests/kernels/cpu/iq_avx512_test.cpp)
   target_link_libraries(iq_avx512_test PRIVATE kernels_cpu platform)
