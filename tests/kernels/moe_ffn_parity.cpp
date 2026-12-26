@@ -454,8 +454,8 @@ int main(int argc, char** argv) {
         CK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
         CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
         const bool is_compact = integrated != 0 && sms > 0 && sms <= 64;
-        // the gate/up rows_kernel launch is skipped only inside the FP32-row band: 8 pairs at 2048, 192 at 3072
-        const auto skips_rows = [&](int n) { return !is_compact && n * K <= (H == 2048 ? 8 : 192); };
+        // the gate/up rows_kernel launch is skipped only inside the FP32-row band: 8 pairs at both widths
+        const auto skips_rows = [&](int n) { return !is_compact && n * K <= 8; };
         // extended width invariance: row 5 alone vs windows of 2, 8, 31, 64, 128 and 160 rows
         std::printf("tile extended width invariance (2..160 rows, isolated RNG):\n");
         {
@@ -630,12 +630,16 @@ int main(int argc, char** argv) {
         std::printf("  %-10s %2d rows  %8.1f us   %s%7.1f GB/s of expert weights read\n", name, rows, us, bytes > 0 ? "" : "(not weight bound) ", bytes > 0 ? bytes / us * 1e-3 : 0.0);
     };
     for (int rows : {1, 8, 32}) {
+        std::vector<float> xb((size_t) rows * H);
+        for (int r = 0; r < rows; ++r)
+            std::memcpy(&xb[(size_t) r * H], &x[(size_t) (r % T) * H], (size_t) H * sizeof(float));
+        float* x2 = up(xb);
         float* l2; int32_t* i2; float* w2;
         CK(cudaMalloc(&l2, (size_t) rows * RR * 4)); CK(cudaMemset(l2, 0, (size_t) rows * RR * 4));
         CK(cudaMalloc(&i2, (size_t) rows * K * 4)); CK(cudaMalloc(&w2, (size_t) rows * K * 4));
-        bench("router", rows, [&] { moe::router(dx, dw, rows, H, RR, l2, RR, nullptr); }, 0);
+        bench("router", rows, [&] { moe::router(x2, dw, rows, H, RR, l2, RR, nullptr); }, 0);
         bench("top_k", rows, [&] { moe::top_k(l2, RR, rows, E, K, i2, w2, nullptr); }, 0);
-        cudaFree(l2); cudaFree(i2); cudaFree(w2);
+        cudaFree(x2); cudaFree(l2); cudaFree(i2); cudaFree(w2);
     }
     std::printf("%s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;

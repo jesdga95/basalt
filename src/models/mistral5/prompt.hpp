@@ -172,7 +172,6 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     bool issue(int l, int rows, std::string& err);
-    bool stage_demand_experts(int l, cudaStream_t st);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     void free_all();

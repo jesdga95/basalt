@@ -80,27 +80,27 @@ class CapTest(unittest.TestCase):
 
     def test_under_cap_stays_open(self):
         new = pr(1)
-        self.assertIsNone(pp.cap_decision(new, self.others(4) + [new], CODE, False))
+        self.assertIsNone(pp.cap_decision(new, self.others(4) + [new], lambda n: CODE, False))
 
     def test_at_cap_closes_new_pr(self):
         new = pr(1)
-        msg = pp.cap_decision(new, self.others(5) + [new], CODE, False)
+        msg = pp.cap_decision(new, self.others(5) + [new], lambda n: CODE, False)
         self.assertEqual(msg, "Closing automatically: you have 5 open pull requests and the limit is 5 per author. "
                               "Once some of them are merged or closed, reopen this one or open it again.")
         self.assertNotIn("**", msg)
 
     def test_other_authors_do_not_count(self):
         new = pr(1)
-        self.assertIsNone(pp.cap_decision(new, self.others(9, "bob") + self.others(4) + [new], CODE, False))
+        self.assertIsNone(pp.cap_decision(new, self.others(9, "bob") + self.others(4) + [new], lambda n: CODE, False))
 
     def test_drafts_count(self):
         new = pr(1)
         drafts = [dict(p, draft=True) for p in self.others(5)]
-        self.assertIsNotNone(pp.cap_decision(new, drafts + [new], CODE, False))
+        self.assertIsNotNone(pp.cap_decision(new, drafts + [new], lambda n: CODE, False))
 
     def test_exempt_author_stays_open(self):
         new = pr(1)
-        self.assertIsNone(pp.cap_decision(new, self.others(8) + [new], CODE, True))
+        self.assertIsNone(pp.cap_decision(new, self.others(8) + [new], lambda n: CODE, True))
 
     def run_cap_for(self, login, user_type="User"):
         api = FakeApi(self.others(8, login) + [pr(1, login, user_type=user_type)])
@@ -133,11 +133,23 @@ class CapTest(unittest.TestCase):
 
     def test_community_pr_exempt(self):
         new = pr(1)
-        self.assertIsNone(pp.cap_decision(new, self.others(7) + [new], COMMUNITY, False))
+        self.assertIsNone(pp.cap_decision(new, self.others(7) + [new], lambda n: COMMUNITY, False))
         mixed = COMMUNITY + CODE
-        self.assertIsNotNone(pp.cap_decision(new, self.others(7) + [new], mixed, False))
+        self.assertIsNotNone(pp.cap_decision(new, self.others(7) + [new], lambda n: mixed, False))
         moved_out = [{"filename": "docs/community/x.md", "previous_filename": "README.md", "status": "renamed"}]
-        self.assertIsNotNone(pp.cap_decision(new, self.others(7) + [new], moved_out, False))
+        self.assertIsNotNone(pp.cap_decision(new, self.others(7) + [new], lambda n: moved_out, False))
+
+    def test_existing_benchmark_does_not_take_a_slot(self):
+        api = FakeApi(self.others(5) + [pr(1)], files={100: COMMUNITY})
+        self.assertIsNone(pp.run_cap("o/r", 1, dry_run=False, api=api, out=lambda s: None))
+        self.assertEqual(api.writes, [])
+
+    def test_sixth_code_pr_counts_mixed_draft_but_not_benchmark(self):
+        prs = self.others(6) + [pr(1)]
+        prs[1]["draft"] = True
+        api = FakeApi(prs, files={100: COMMUNITY, 101: COMMUNITY + CODE})
+        self.assertEqual(pp.run_cap("o/r", 1, dry_run=False, api=api, out=lambda s: None), 1)
+        self.assertIn("you have 5 open pull requests", api.writes[0][2]["body"])
 
     def test_run_cap_closes_only_the_event_pr(self):
         prs = self.others(6) + [pr(1)]

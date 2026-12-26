@@ -261,7 +261,6 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         ++windows;
         ++tp_peer_->windows;
         for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-        if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
         progress_at("decode");
         progress_beat();
         return true;
@@ -376,7 +375,6 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     ++windows;
     if (le_ >= g.n_layers) {
         for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-        if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
         progress_at("decode");
         progress_beat();
     }
@@ -468,7 +466,7 @@ int Verifier::batch_head_keep(int S) const {
         if (bh_d_ != nullptr && sp.penalty_last_n > 0 &&
             (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f))
             return 0;
-        const bool greedy = phase_.active() ? (phase_.think_temperature <= 0.0f) : (sp.greedy || sp.temperature <= 0.0f);
+        const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         if (greedy) {
             any_greedy = true;
         } else {
@@ -486,13 +484,12 @@ int Verifier::batch_head_keep(int S) const {
 bool Verifier::sample_rows(int S, std::string& err, bool sync) {
     // one launch for the sampled rows: each row its own slot's params and position, as its one-row call had
     std::vector<basalt::kernels::SamplerParams> rows((size_t) S);
-    bool any = false, pen_any = false, exact = false;
+    bool pen_any = false, exact = false;
     for (int t = 0; t < S; ++t) {
         basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
         exact = exact || needs_exact_head(sp, (int) n_vocab_, !sp.greedy && sp.temperature > 0.0f);
 
         bind_batch_drawn_row(sp, t, h_segb_[t].j, h_segb_[t].n, tok_);
-        if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
 
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
@@ -501,23 +498,8 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
         rows[(size_t) t] = sp;
     }
     if (exact && !exact_head_rows(S, err)) return false;
-    const bool batched = basalt::kernels::sample_rows_supported(rows.data(), S, (int) n_vocab_, cs_);
-    if (batched) {
-        basalt::kernels::sample_rows_sorted(head_logits_, S, (int) n_vocab_, pen_any ? bh_d_ : nullptr,
-                                            pen_any ? bh_len_ : 0, rows.data(), m_out_, cs_);
-        any = true;
-    }
-    for (int t = 0; t < S; ++t) {
-        const basalt::kernels::SamplerParams& sp = rows[(size_t) t];
-        const bool pen = sp.penalty_last_n > 0;
-        const bool greedy = sp.greedy || sp.temperature <= 0.0f;
-        if (greedy && !pen && sp.logit_bias == nullptr) continue;   // the recorded greedy pick stands
-        if (batched && !greedy) continue;
-        basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
-                                       pen ? bh_d_ + (size_t) t * (size_t) bh_len_ : nullptr, pen ? bh_len_ : 0, sp,
-                                       m_out_ + t, cs_);
-        any = true;
-    }
+    const bool any = basalt::models::qwen4exp::draw_slot_rows(head_logits_, (int) n_vocab_, rows, pen_any ? bh_d_ : nullptr,
+                                                              pen_any ? bh_len_ : 0, m_out_, cs_);
     if (any && sync && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
 }

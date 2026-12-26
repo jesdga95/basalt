@@ -184,6 +184,40 @@ class StreamSession(unittest.TestCase):
         self.assertEqual("".join(e.get("text", "") for e in events), "on")
         self.assertEqual(self.post(ndjson({}, {"prompt_tokens": [65, 66, 67]}))[0], 400)
 
+    def test_sampling_overrides_are_checked_before_generation(self):
+        for own in ({"temperature": -1}, {"top_k": False}, {"top_p": 2}, {"mirostat": 1},
+                    {"top_a": 0.5}, {"dynatemp_min": 1}, {"sampler_order": [0]},
+                    {"relaxed_drafting": 2}, {"script_filter": "unknown-filter"}):
+            with self.subTest(own=own):
+                body = ndjson({**REQUEST, "dynatemp_max": 0.5}, {"prompt": "A", "sampling": own})
+                status, _, rest = self.post(body)
+                self.assertEqual(status, 400)
+                message = json.loads(rest)["error"]["message"]
+                self.assertIn("sampling", message)
+                self.assertNotIn("unknown-filter", message)
+                if "relaxed_drafting" in own:
+                    self.assertIn("sampling.relaxed_drafting", message)
+        self.assertEqual(self.engine.requests, [])
+
+    def test_sampling_override_lasts_one_chunk(self):
+        self.svc.more_samplers = True
+        body = ndjson({**REQUEST, "stream": False, "temperature": 0.8},
+                      {"prompt": "A", "sampling": {"top_a": 0.5, "temperature": 0}},
+                      {"prompt": "B"})
+        self.assertEqual(self.post(body)[0], 200)
+        self.assertEqual([(s["temperature"], s.get("top_a")) for _, s in self.engine.requests],
+                         [(0, 0.5), (0.8, None)])
+
+    def test_bad_sampling_override_ends_the_stream_before_its_chunk(self):
+        body = ndjson(REQUEST, {"prompt_tokens": [65]}, {"prompt_tokens": [66], "sampling": {"seed": "bad"}})
+        status, _, rest = self.post(body)
+        evs, _, done = self.events(rest)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.engine.requests), 1)
+        self.assertEqual([e["chunk"] for e in evs if "done" in e and "chunk" in e], [0])
+        self.assertEqual(sum("error" in e for e in evs), 1)
+        self.assertTrue(done)
+
     def test_a_bad_request_line_is_a_400(self):
         self.assertEqual(self.post(b"not json\n")[0], 400)
         self.assertEqual(self.post(b"")[0], 400)
@@ -193,6 +227,40 @@ class StreamSession(unittest.TestCase):
 
     def test_a_bad_chunk_line_is_a_400_before_the_stream(self):
         self.assertEqual(self.post(ndjson(REQUEST) + b"{oops}\n")[0], 400)
+
+    def test_a_sampling_cap_is_checked_before_generation(self):
+        for cap in (False, 0.5, -2, "1", []):
+            with self.subTest(cap=cap):
+                body = ndjson(REQUEST, {"prompt": "A", "sampling": {"max_new": cap}})
+                status, _, rest = self.post(body)
+                self.assertEqual(status, 400)
+                self.assertIn("max_new", json.loads(rest)["error"]["message"])
+        self.assertEqual(self.engine.requests, [])
+
+    def test_a_chunk_cap_takes_precedence_over_the_sampling_cap(self):
+        body = ndjson({"stream": False, "max_tokens": 2},
+                      {"prompt": "A", "max_tokens": None, "sampling": {"max_new": 1}},
+                      {"prompt": "B", "max_tokens": 3, "sampling": {"max_new": 1}},
+                      {"prompt": "C", "sampling": {"max_new": None}})
+        status, _, rest = self.post(body)
+        self.assertEqual(status, 200)
+        self.assertEqual([c["text"] for c in json.loads(rest)["chunks"]], ["o", "two", "tw"])
+
+    def test_a_bad_sampling_cap_ends_the_stream_after_the_previous_chunk(self):
+        body = ndjson(REQUEST, {"prompt": "A"},
+                      {"prompt": "B", "max_tokens": None, "sampling": {"max_new": "bad-cap"}},
+                      {"prompt": "C"})
+        status, _, rest = self.post(body)
+        events, _, done = self.events(rest)
+        self.assertEqual(status, 200)
+        self.assertTrue(done)
+        self.assertEqual(len(self.engine.requests), 1)
+        self.assertEqual([e["chunk"] for e in events if "done" in e], [0])
+        self.assertEqual(sum("error" in e for e in events), 1)
+        error = events[-1]["error"]
+        self.assertEqual(error["type"], "invalid_request_error")
+        self.assertIn("max_new", error["message"])
+        self.assertNotIn("bad-cap", error["message"])
 
     def test_an_ids_session_with_a_string_stop_is_a_400(self):
         body = ndjson({**REQUEST, "stop": ["ne"]}, {"prompt_tokens": [65]}, {"prompt_tokens": [66]})

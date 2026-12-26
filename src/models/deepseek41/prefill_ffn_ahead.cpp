@@ -795,14 +795,21 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             if (!issue_next(err)) return false;
     }
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, peer_acc);
-    if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {   // the pinned ring is shared: this card leaves no
-        stop_prefetch();                                       // read of it queued for the other card's turn
-        cudaStreamSynchronize(copy_);
+    if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
+        // The next card reuses the pinned ring. Drain the copies even when the event could not be recorded.
+        const cudaError_t recorded = stop_prefetch();
+        const cudaError_t drained = cudaStreamSynchronize(copy_);
+        if (recorded != cudaSuccess || drained != cudaSuccess) {
+            err = std::string("deepseek41: releasing the prompt ring: ") +
+                  cudaGetErrorString(recorded != cudaSuccess ? recorded : drained);
+            return false;
+        }
     }
     return true;
 }
 
-void PrefillFfnImpl::stop_prefetch() {
+cudaError_t PrefillFfnImpl::stop_prefetch() {
+    cudaError_t recorded = cudaSuccess;
     if (pf_th_.joinable()) {
         {
             std::lock_guard<std::mutex> lk(pf_mu_);
@@ -810,8 +817,77 @@ void PrefillFfnImpl::stop_prefetch() {
         }
         pf_cv_.notify_all();
         pf_th_.join();
+        recorded = cudaEventRecord(ring_free_, copy_);   // a chunk that ended early leaves copies out of the ring
     }
     pf_on_ = false;
+    return recorded;
+}
+
+// Blobs of the pack's file, around the file cache; all have landed on return. The read-ahead's thread and the plain path
+// never read at the same time: stop_prefetch() comes between them.
+bool PrefillFfnImpl::read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err) {
+    if (!blob_reads_.is_open() && !blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
+    blob_reads_.start(blobs);
+    return blob_reads_.wait(err);
+}
+
+bool PrefillFfnImpl::in_file(int tl, int e) const {
+    if (!tier_) return true;
+    const core::ExpertTier::Source src = tier_->locate(tl, e);
+    return !src.dev && !src.pinned && !src.peer;
+}
+
+// The file's pages that hold expert `e` of the tier's layer `tl`: read whole, they land in the ring without a staging copy.
+prefillp::FileSpan PrefillFfnImpl::file_place(int tl, int e) const {
+    const auto& range = m_.pack().experts_range;
+    const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + tl)];
+    return prefillp::file_span(range.offset, range.bytes, range.offset + el.offset + (uint64_t) e * el.blob_bytes, el.blob_bytes,
+                               platform::DirectFile::alignment());
+}
+
+// Starts the reads of the layer's next file experts, as many as the ring holds.
+bool PrefillFfnImpl::start_files(int tl, std::string& err) {
+    // a tier that planned no file experts made no ring: one that failed later reads through a launch's staging
+    const PromptHost& host = m_.prompt_host();
+    const size_t stride = prefillp::file_stride(slot_, platform::DirectFile::alignment());
+    const size_t places = (size_t) (host.ring ? host.ring_pieces : kStageExperts) * slot_ / stride;
+    file_at_ = host.ring ? host.ring : host.stage[0];
+    if (!blob_reads_.is_open() && !blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
+    if (!blob_reads_.wait(err)) return false;
+    if (cudaEventSynchronize(ring_free_) != cudaSuccess) {
+        err = "deepseek41: waiting for the prompt ring's copies failed";
+        return false;
+    }
+    files_.first = files_.end;
+    files_.end = std::min({files_.experts.size(), files_.first + places, files_.first + file_ready_.size()});
+    std::vector<core::FileReads::Blob> blobs;
+    blobs.reserve(files_.end - files_.first);
+    for (size_t i = files_.first; i < files_.end; ++i) {
+        const prefillp::FileSpan span = file_place(tl, files_.experts[i]);
+        const size_t at = i - files_.first;
+        blobs.push_back({span.offset, span.bytes, file_at_ + at * stride, &file_ready_[at]});
+    }
+    blob_reads_.start(blobs);
+    return true;
+}
+
+// The bytes of file expert `e`, the next in the order of the reads, once they landed; null on a failure.
+const uint8_t* PrefillFfnImpl::take_file(int tl, int e, std::string& err) {
+    if (files_.next >= files_.experts.size() || files_.experts[files_.next] != e) {
+        err = "deepseek41: a prompt expert's place changed while its layer ran";
+        return nullptr;
+    }
+    if (files_.next == files_.end) {
+        if (cudaEventRecord(ring_free_, copy_) != cudaSuccess) {
+            err = "deepseek41: recording the prompt ring's copies failed";
+            return nullptr;
+        }
+        if (!start_files(tl, err)) return nullptr;
+    }
+    const size_t at = files_.next - files_.first;
+    if (!blob_reads_.wait_one(file_ready_[at], err)) return nullptr;
+    ++files_.next;
+    return file_at_ + at * prefillp::file_stride(slot_, platform::DirectFile::alignment()) + file_place(tl, e).skip;
 }
 
 void PrefillFfnImpl::prefetch_loop(int nl) {
@@ -829,18 +905,13 @@ void PrefillFfnImpl::prefetch_loop(int nl) {
             }
             const size_t i1 = std::min(list.size(), i0 + (size_t) room);
             auto at = [&](size_t i) { return ring_ + (size_t) ((pf_base_[(size_t) l] + (int64_t) i) % ring_pieces_) * slot_; };
-            std::atomic<bool> ok{true};
-            std::atomic<size_t> next{i0};
-            auto worker = [&] {
-                for (size_t i; (i = next.fetch_add(1)) < i1;) {
-                    const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes;
-                    if (!platform::pread_all(m_.experts_fd(), at(i), el.blob_bytes, off)) ok = false;
-                }
-            };
-            std::vector<std::thread> th;
-            for (int i = 1; i < std::min<int>(kReadThreads, (int) (i1 - i0)); ++i) th.emplace_back(worker);
-            worker();
-            for (std::thread& t : th) t.join();
+            std::vector<core::FileReads::Blob> blobs;
+            blobs.reserve(i1 - i0);
+            for (size_t i = i0; i < i1; ++i)
+                blobs.push_back({m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes, el.blob_bytes, at(i)});
+            std::string why;
+            const bool ok = read_blobs(blobs, why);
+            if (!ok) basalt::log::error("basalt deepseek41", "a prompt's experts from the file: %s", why.c_str());
             std::lock_guard<std::mutex> lk(pf_mu_);
             if (!ok) pf_failed_ = true;
             pf_ready_ = pf_base_[(size_t) l] + (int64_t) i1;

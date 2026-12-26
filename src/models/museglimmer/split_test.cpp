@@ -171,8 +171,8 @@ int main() {
     const uint64_t cell = ((uint64_t) kv_cell_bytes(KvType::F16, 2, 64) + 15) & ~(uint64_t) 15;
     const uint64_t layer_alloc = basalt::core::cuda_malloc_bytes(1000) + basalt::core::cuda_malloc_bytes(500);
     const basalt::model::SplitSpec s = split_spec_of(p, 4096, KvType::F16, c, 3000, 200, reserve);
-    check(s.layer.size() == 4 && s.layer[0] == layer_alloc + 2 * cell * 2208,
-          "a window layer: its allocated tensors and its ring (128 + 2048, whole 96s)");
+    check(s.layer.size() == 4 && s.layer[0] == layer_alloc + 2 * cell * ((128 + kChunk + 95) / 96 * 96),
+          "a window layer: its allocated tensors and its ring (128 + a chunk, whole 96s)");
     check(s.layer[3] == layer_alloc + 2 * cell * 4096, "a global layer: its allocated tensors and its cells at the context");
     const basalt::model::SplitSpec sh = split_spec_of(p, 4096, KvType::F16, c, 3000, 200, reserve, /*kv_host_vmm=*/true);
     check(sh.layer[0] == s.layer[0] && sh.layer[3] == layer_alloc, "host-VMM split excludes global KV from VRAM layer bytes while keeping SWA rings");
@@ -456,6 +456,8 @@ int main() {
     cut.devices = {0, 1};
     cut.n_layers = 4;
     check(cut.split() && cut.card_of(2) == 0 && cut.card_of(3) == 1 && cut.end(0) == 3 && cut.end(1) == 4, "card_of and the ranges");
+    check(prompt_grid(0) == 4096 && prompt_grid(8192) == 4096, "full chunks without a mid-chunk checkpoint");
+    check(prompt_grid(2048) == 2048 && prompt_grid(6144) == 2048, "each checkpoint ends a chunk");
     CardCut one;
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
@@ -463,7 +465,7 @@ int main() {
     Pack pack;
     pack.geo.n_embd = 6656;
     cut.n_layers = 52;
-    check(split_ahead(pack, cut, true), "four later taps fit the projection and activation buffers");
+    check(!split_ahead(pack, cut, true), "four later taps exceed the projection buffer");
     cut.first[1] = 1;
     check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "without projection room only plain reads overlap");
     cut.first[1] = 26;
@@ -512,19 +514,23 @@ int main() {
             add("ffn_up", 19968, 6656, 48);
             add("ffn_down", 6656, 19968, 48);
         }
-        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(8704, 6656, 56)) +
+        const uint64_t unpacked_layer = basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(8704, 6656, 56)) +
                                         basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(6656, 4096, 56)) +
                                         2 * basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(19968, 6656, 48)) +
                                         basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(6656, 19968, 48));
+        LayerSlab stq_slab;
+        check(make_layer_slab(ps, 3, stq_slab), "STQ global layer packs into one device slab");
+        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(stq_slab.slab_bytes);
+        check(expected_layer < unpacked_layer, "STQ layer slab saves 2 MiB cudaMalloc rounding over 5 separate blobs");
         const basalt::model::SplitSpec ss = split_spec_of(ps, 8192, KvType::I8, c, 0, 0, kSplitMargin);
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
-        check(ss.layer[3] == expected_layer + 2 * gcell * 8192, "STQ global layer bytes include all 5 STQ blobs + KV");
+        check(ss.layer[3] == expected_layer + 2 * gcell * 8192, "STQ global layer bytes match packed STQ slab + KV");
         const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, false), pp_stq = PromptPath::bytes(ps.geo, false, true);
-        check(pp_stq > pp_nv && (pp_stq - pp_nv) < 40 * (1ull << 20),
-              "PromptPath::bytes aliases STQ activation scratch (< 40 MiB delta vs NVFP4)");
+        check(pp_stq > pp_nv && (pp_stq - pp_nv) < (uint64_t) kChunk * 20 * 1024,
+              "PromptPath::bytes aliases STQ activation scratch (< 20 KiB a row beside NVFP4)");
         check(PromptPath::bytes(ps.geo, false, true, 106496) == pp_stq,
               "the existing projection buffers cover 106496 INT8 cells");
-        check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + (152ull << 20),
+        check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + 2 * ((128ull << 20) - (uint64_t) kChunk * 6656 * 4),
               "host staging reserves the excess of both FP16 planes at 256K");
         // plan_split_memory queries window-GEMM residency, so run this check only when a CUDA device is present.
         int ndev = 0;
@@ -536,7 +542,7 @@ int main() {
                       "single-card device KV stages inside the projection buffers at every context");
             }
             check(attach_bytes(ps, 262144, KvType::I8, 1, false, kRows, true, 0) ==
-                      attach_bytes(ps, 262144, KvType::I8, 1, false) + (168ull << 20),
+                      attach_bytes(ps, 262144, KvType::I8, 1, false) + 2 * ((136ull << 20) - (uint64_t) kChunk * 6656 * 4),
                   "host INT8 still fits both decode slots in the prompt planes");
             const auto staging = [&](int sessions, int buffers) {
                 return attach_bytes(ps, 196608, KvType::N4, sessions, false, kRows, true, buffers) -
@@ -641,11 +647,9 @@ int main() {
               "stq_decode_scratch_bytes scales with batch window rows");
     }
 
-    // An 8-bit (MXFP8) pack's split sizing (CPU only): a layer's bytes are its four matrices and its cells, and the
-    // prompt path counts the 8-bit buffers.
+    // An MXFP8 pack without a drafter needs no window GEMM occupancy query for its workspace.
     {
         Pack p8;
-        p8.mx8 = true;
         p8.geo.n_layers = 4;
         p8.geo.n_embd = 6656;
         p8.geo.n_ff = 19968;
@@ -655,19 +659,25 @@ int main() {
         p8.geo.window = 2048;
         p8.geo.n_vocab = 202048;
         p8.geo.swa = {true, true, true, false};
-        for (int l = 0; l < 4; ++l) {
-            auto add = [&](const char* proj, int64_t rows, int64_t K) {
-                TensorRef t;
-                t.name = "blk." + std::to_string(l) + "." + proj + ".weight";
-                t.type = kTypeMxfp8;
-                t.bytes = mx8_bytes(rows, K);
-                p8.tensors[t.name] = t;
-            };
-            add("attn_qgkv", 8704, 6656);
-            add("attn_output", 6656, 4096);
-            add("ffn_gate_up", 2 * 19968, 6656);
-            add("ffn_down", 6656, 19968);
+        const auto add = [&](const std::string& name, int64_t rows, int64_t K) {
+            TensorRef t;
+            t.name = name + ".weight";
+            t.type = kTypeMxfp8;
+            t.shape = {(uint64_t) K, (uint64_t) rows};
+            t.bytes = mx8_bytes(rows, K);
+            p8.tensors[t.name] = t;
+        };
+        add("token_embd", p8.geo.vocab_rows(), p8.geo.n_embd);
+        add("output", p8.geo.vocab_rows(), p8.geo.n_embd);
+        for (int l = 0; l < p8.geo.n_layers; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            add(b + "attn_qgkv", 8704, 6656);
+            add(b + "attn_output", 6656, 4096);
+            add(b + "ffn_gate_up", 2 * 19968, 6656);
+            add(b + "ffn_down", 6656, 19968);
         }
+        std::string err;
+        check(text_table(p8, err) && p8.mx8, "the MXFP8 embedding selects the 8-bit text layout");
         const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(mx8_bytes(8704, 6656)) +
                                         basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 4096)) +
                                         basalt::core::cuda_malloc_bytes(mx8_bytes(2 * 19968, 6656)) +
@@ -677,6 +687,70 @@ int main() {
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
         const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
         check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
+
+        constexpr int64_t ctx = 8192;
+        constexpr KvType kv = KvType::I8;
+        basalt::model::MemoryAsk ask;
+        ask.context = ctx;
+        ask.kv = "int8";
+        ask.cards.resize(1);
+        ask.cards[0].total = 64 * kGiB;
+        ask.reads->get<PackRead>([&](PackRead& r) { r.pack = p8; r.ok = true; });
+        const uint64_t te_bytes = mx8_bytes(p8.geo.vocab_rows(), p8.geo.n_embd);
+        const uint64_t embd_vram = basalt::core::cuda_malloc_bytes(te_bytes);
+        const uint64_t all_weights = packed_card_weight_bytes(p8, ask.req, ctx);
+        const uint64_t rope = basalt::core::cuda_malloc_bytes(rope_lo_floats(p8.geo.hd) * 4) +
+                              basalt::core::cuda_malloc_bytes(rope_hi_floats(p8.geo.hd, ctx) * 4);
+        check(all_weights == 4 * expected_layer + 2 * embd_vram + rope, "MXFP8 counts no separate tensor scales");
+        const auto place = [&](uint64_t free, uint64_t pins) {
+            return plan_single_card_placement(p8, ask.req, ctx, kv, free, true, pins);
+        };
+        const auto roomy = place(ask.cards[0].total, te_bytes);
+        const uint64_t one_conv = roomy.workspace + roomy.reserve + roomy.conv;
+        const uint64_t full = all_weights + one_conv;
+        const auto fit = place(full, te_bytes);
+        check(!fit.map_embd_host && !fit.host_embedding && fit.gpu_weights == all_weights,
+              "MXFP8 keeps the embedding on the card at exact fit");
+        const auto tight = place(full - 1, te_bytes);
+        check(tight.map_embd_host && tight.host_embedding == te_bytes && tight.gpu_weights == all_weights - embd_vram,
+              "MXFP8 maps the stored bytes and frees the rounded allocation one byte below fit");
+        const auto limited = place(full - 1, te_bytes - 1);
+        check(!limited.map_embd_host && !limited.host_embedding && limited.gpu_weights == all_weights,
+              "MXFP8 keeps the embedding on the card one byte below the pin budget needed");
+
+        const auto spill = [&](uint64_t free) { return embedding_spill_fits(te_bytes, one_conv, free, /*has_scale=*/false); };
+        check(!spill(one_conv - 1) && spill(one_conv), "a deferred MXFP8 spill needs no device scale");
+        check(spill(one_conv + embd_vram - 1) && !spill(one_conv + embd_vram), "deferred MXFP8 placement honors exact device fit");
+        auto late = fit;
+        const auto& table = p8.tensors.at("token_embd.weight");
+        late.try_map_embedding(table, te_bytes - 1);
+        check(!late.map_embd_host && late.gpu_weights == all_weights, "the late MXFP8 check respects the pin budget");
+        late.try_map_embedding(table, te_bytes);
+        check(late.map_embd_host && late.host_embedding == tight.host_embedding && late.gpu_weights == tight.gpu_weights,
+              "the late MXFP8 check moves the same bytes as initial placement");
+
+        // With device KV the embedding is the only pinned memory in the dry run.
+        const auto agrees = [&](uint64_t free, const SingleCardPlacement& expected) {
+            ask.cards[0].free = free;
+            ask.host_pinnable = te_bytes;
+            basalt::model::MemoryPlan plan;
+            plan_memory(ask, plan);
+            return plan.reason.empty() && plan.why.empty() && plan.cards.size() == 1 &&
+                   plan.cards[0].weights == expected.gpu_weights && plan.host.pinned == expected.host_embedding &&
+                   plan.cards[0].kv_per_token == 2 * gcell;
+        };
+        check(agrees(full, fit) && agrees(full - 1, tight), "--gpu-plan agrees with both MXFP8 embedding placements");
+
+        ask.req.kv_host_vmm = ask.req.kv_host_vmm_auto = true;
+        const uint64_t free = full + kAutoUncounted;   // the window graphs still need room
+        const auto automatic = plan_auto_placement(p8, ask.req, ctx, kv, free, true, te_bytes, 0);
+        const auto dev = kv_floor_shape(p8, kv, ctx, 1, false, kRows, 2 * kMiB);
+        const auto fits = [&](uint64_t weights) {
+            return device_kv_fits(dev, 0, automatic.workspace, automatic.reserve + kAutoUncounted, automatic.conv, free - weights);
+        };
+        check(automatic.map_embd_host && automatic.host_embedding == te_bytes && !fits(all_weights) && fits(automatic.gpu_weights),
+              "auto moves the MXFP8 embedding before spilling global KV");
+        check(agrees(full - 1, tight), "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
     }
 
     // Wide-K (> kExl3MaxN = 8192) CPU PAIR1 reference parity: K = 19968 (ffn_down width), rows = 128, n = 48.

@@ -5,10 +5,28 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <initializer_list>
+#include <string>
 #include <vector>
 
 namespace basalt::models::mistral5 {
+
+// A posted job owns the peer's single mailbox even when all experts are resident.
+// Settle it before deciding whether this window needs the off-card choice log.
+template<class Window, class Stream>
+bool finish_peer_window(Window& w, Stream stream) {
+    if (w.direct_on) {
+        if (std::string err; !w.pd->settle(err)) w.fail(err);
+        try {
+            w.pd->end(stream);
+        } catch (const std::exception& ex) {
+            w.fail(ex.what());
+        }
+        w.direct_on = false;
+    }
+    return w.off;
+}
 
 // Single-slot Nano. Finish the drafter first, then the early layers most often
 // waiting for the CPU. A layer must fit in full, including its read-ahead pad.
