@@ -74,11 +74,13 @@ def _closes_again(rest: str, final: bool, close: str = CALL_END, opener: str = C
 
 
 def _param_end_info(text: str, final: bool = False, name: str | None = None, close: str = CALL_END,
-                    opener: str = CALL_START) -> tuple[int, bool]:
+                    opener: str = CALL_START, scan: list | None = None) -> tuple[int, bool]:
     """Like param_end, also returning whether a -2 result can only resolve on a future tag (<tool_call>,
-    </tool_call>, or </parameter>; `opener` and `close` as the text spells the call's tags) or final=True."""
-    at = text.find(PARAM_END)
-    fallback = -1
+    </tool_call>, or </parameter>; `opener` and `close` as the text spells the call's tags) or final=True.
+    `scan`: [start, fallback], kept by a caller whose `text` only grows: no later text changes what the tags before
+    `start` mean, so they are not read again. Not for a `final` call."""
+    start, fallback = scan or (0, -1)
+    at = text.find(PARAM_END, start)
     while at >= 0:
         after = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)
         candidate = -1
@@ -115,6 +117,10 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
                 return candidate, wait_tags
             if fallback < 0:
                 fallback = at
+        if candidate == -2:
+            scan = None                 # this one is still open: it is read again, and so are those behind it
+        elif scan is not None:
+            scan[:] = at + 1, fallback
         at = text.find(PARAM_END, at + 1)
     # An unclosed quoted function must not hide the enclosing call at end of output.
     if final:
