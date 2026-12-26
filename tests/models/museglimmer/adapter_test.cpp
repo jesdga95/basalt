@@ -61,6 +61,7 @@ int main(int argc, char** argv) {
           "a later call is a message of its own, after <|eom|>");
     check(tf.call_start == "<atem" && tf.call_open.starts_with(tf.call_start) && tf.trigger.starts_with(tf.call_start),
           "a call is held from its opening tag's first characters");
+    check(tf.think_to == "self", "a message to self holds the thinking");
     check(a->reply_form().answer_header == " to=user<|message|>", "a JSON answer is held from the answer's message on");
     check(a->max_slots() > 1, "slots");
     {
