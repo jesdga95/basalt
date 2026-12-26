@@ -13,7 +13,7 @@
 namespace basalt::models::mistral5 {
 
 // A single card can route short reads to the CPU pool. Keep that choice and its rounding intact.
-// When a peer holds experts the prompt always reads in passes, so adjacent pictures can share one.
+// On a peer placement, only pictures longer than the active decode window can share a pass.
 bool Session::prefill_image_groups() const {
     return !m_.tp2() && m_.experts_off() && m_.tier() && !m_.tier()->peers().empty();
 }
@@ -22,7 +22,7 @@ model::Result Session::prefill_image_group(const model::PrefillImageSpan* images
                                            const model::PrefillCallbacks& callbacks) {
     ImageGroupPlan plan;
     if (!prefill_image_groups() ||
-        !image_group_plan(images, n_images, m_.slots() == 1, m_.tp2(), m_.vram_loan(),
+        !image_group_plan(images, n_images, chunk_from(), m_.slots() == 1, m_.tp2(), m_.vram_loan(),
                           adapter_ == adapter::Bank::kBase, plan))
         return {model::Status::NotImplemented, "mistral5: these pictures use the ordinary prompt path"};
     const int64_t end = images[n_images - 1].pos + images[n_images - 1].n_rows;

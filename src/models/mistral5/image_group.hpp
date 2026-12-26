@@ -13,12 +13,12 @@ struct ImageGroupPlan {
     int rows_total = 0;
 };
 
-inline bool image_group_plan(const model::PrefillImageSpan* images, int count, bool single_slot, bool tensor,
-                             bool external_loan, bool base_adapter, ImageGroupPlan& plan) {
+inline bool image_group_plan(const model::PrefillImageSpan* images, int count, int min_rows, bool single_slot,
+                             bool tensor, bool external_loan, bool base_adapter, ImageGroupPlan& plan) {
     plan = {};
     if (!images || count < 2 || count > 3 || !single_slot || tensor || external_loan || !base_adapter) return false;
     const model::PrefillImageSpan& first = images[0];
-    if (!first.rows || first.pos < 0 || first.n_rows <= 320 || first.n_rows > 8192) return false;
+    if (!first.rows || first.pos < 0 || first.n_rows <= min_rows || first.n_rows > 8192) return false;
     if (first.pos > std::numeric_limits<int64_t>::max() - count * first.n_rows) return false;
     int64_t end = first.pos;
     for (int i = 0; i < count; ++i) {
