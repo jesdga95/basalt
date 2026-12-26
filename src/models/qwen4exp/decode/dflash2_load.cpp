@@ -81,7 +81,10 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     const Json* th = d->get("rope_theta");
     const Json* eps = d->get("eps");
     const Json* causal = d->get("causal");
-    const Json* t = d->get("target_layers");
+    // a drafter of the streams' mean names its layers in a key of its own: an engine that knows only block inputs refuses it
+    const Json* t = d->get("mean_layers");
+    c.hc_mean = t != nullptr;
+    if (!c.hc_mean) t = d->get("target_layers");
     if (!ok || th == nullptr || eps == nullptr || causal == nullptr || t == nullptr || !t->is_array()) {
         err = "dflash2: meta.dflash2 lacks a setting";
         return false;
@@ -93,6 +96,8 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     if (t->count != t->items.size()) { err = "dflash2: more target layers than the engine reads"; return false; }
     for (const Json& x : t->items) {
         if (!dflash2_target_ok(x, g.n_layers)) { err = "dflash2: a target layer outside the model"; return false; }
+        // the windows add the n-gram rows to layer 0's streams before the tap, the prompt chunks after it
+        if (c.hc_mean && x.u == 0) { err = "dflash2: layer 0 has no hc_mean"; return false; }
         c.targets.push_back((int) x.u);
     }
     if (c.block < 2 || c.block > 16 || c.layers < 1 || c.head_dim != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||

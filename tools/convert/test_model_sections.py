@@ -1,6 +1,8 @@
-"""Tests for SourceModel tensor reads on a tiny synthetic split model.
+"""Tests for SourceModel tensor reads on a tiny synthetic split model, and for publishing a finished pack.
 
     python3 -m unittest discover -s tools/convert -p 'test_model_sections.py'"""
+import errno
+import os
 import sys
 import tempfile
 import unittest
@@ -83,6 +85,90 @@ class SourceModelReadTest(unittest.TestCase):
         with self.assertRaises(S.ConvertError) as e:
             m.bytes("blk.1.attn_norm.weight")
         self.assertIn("m-00002-of-00002.gguf", str(e.exception))
+
+
+class PublishPackTest(unittest.TestCase):
+    # what link() reports where the filesystem has no hard links
+    NO_LINKS = [OSError(e, os.strerror(e)) for e in (errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL)]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.partial, self.out = Path(self.tmp.name) / ".m.basalt.partial", Path(self.tmp.name) / "m.basalt"
+        self.partial.write_bytes(b"pack")
+
+    def publish(self, force=False, name="posix", **calls):
+        """publish_pack with the os calls in `calls` replaced by what each raises or runs."""
+        with mock.patch.multiple(S.os, name=name, **{k: mock.Mock(side_effect=v) for k, v in calls.items()}):
+            S.publish_pack(self.partial, self.out, force)
+
+    def assert_kept(self, why, **kw):
+        with self.assertRaises(SystemExit) as e:
+            self.publish(**kw)
+        self.assertIn(why, str(e.exception))
+        self.assertIn(str(self.partial), str(e.exception))
+        self.assertEqual(self.partial.read_bytes(), b"pack")
+
+    def test_hard_link_is_the_first_choice(self):
+        self.publish(link=os.link, replace=OSError(errno.EIO, "not needed"))
+        self.assertEqual(self.out.read_bytes(), b"pack")
+        self.assertFalse(self.partial.exists())
+
+    def test_publishes_without_hard_links(self):
+        for error in self.NO_LINKS:
+            with self.subTest(error=error):
+                self.partial.write_bytes(b"pack")
+                self.publish(link=error)
+                self.assertEqual(self.out.read_bytes(), b"pack")
+                self.assertFalse(self.partial.exists())
+                self.out.unlink()
+
+    def test_existing_file_is_refused_without_hard_links(self):
+        for error in self.NO_LINKS:
+            for held in (b"other", b""):
+                with self.subTest(error=error, held=held):
+                    self.partial.write_bytes(b"pack")
+                    self.out.write_bytes(held)
+                    with self.assertRaisesRegex(SystemExit, "exists"):
+                        self.publish(link=error)
+                    self.assertEqual(self.out.read_bytes(), held)
+
+    def test_second_writer_is_refused_without_hard_links(self):
+        second, move = self.partial.with_name(".second.partial"), os.replace
+        second.write_bytes(b"other")
+
+        def raced(partial, out):
+            with mock.patch.object(S.os, "replace", move), self.assertRaisesRegex(SystemExit, "exists"):
+                S.publish_pack(second, out, False)
+            move(partial, out)
+        self.publish(link=self.NO_LINKS[0], replace=raced)
+        self.assertEqual(self.out.read_bytes(), b"pack")
+
+    def test_failed_move_keeps_the_pack_and_frees_the_name(self):
+        for error in (OSError(errno.EIO, "disk error"), FileExistsError(errno.EEXIST, "no rename over a file")):
+            with self.subTest(error=error):
+                self.assert_kept(error.strerror, link=self.NO_LINKS[0], replace=error)
+                self.assertFalse(self.out.exists())
+
+    def test_failed_move_leaves_the_pack_another_writer_forced_in(self):
+        def forced(_, out):
+            out.write_bytes(b"other")
+            raise OSError(errno.EIO, "disk error")
+        self.assert_kept("disk error", link=self.NO_LINKS[0], replace=forced)
+        self.assertEqual(self.out.read_bytes(), b"other")
+
+    def test_unwritable_folder_keeps_the_pack(self):
+        with mock.patch.object(S, "open", create=True, side_effect=OSError(errno.EROFS, "read-only")):
+            self.assert_kept("read-only", link=OSError(errno.EROFS, "read-only"))
+        self.assertFalse(self.out.exists())
+
+    def test_failed_rename_and_failed_overwrite_keep_the_pack(self):
+        self.out.write_bytes(b"old")
+        in_use = PermissionError(errno.EACCES, "in use", "a", 32, "b")
+        self.assert_kept(str(in_use), force=True, replace=in_use)
+        self.assert_kept(str(in_use), name="nt", rename=in_use)
+        self.assert_kept("no rename over a file", force=True, replace=FileExistsError(errno.EEXIST, "no rename over a file"))
+        self.assertEqual(self.out.read_bytes(), b"old")
 
 
 if __name__ == "__main__":

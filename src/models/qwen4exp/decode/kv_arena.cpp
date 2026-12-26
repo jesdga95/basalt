@@ -138,11 +138,38 @@ uint64_t KvArena::need(const Array& a, int64_t cells) const {
     return array_bytes(a.page_bytes, a.tail_bytes, pages_, page_cells_, margin_, gran_, cells);
 }
 
+bool KvArena::usable() const {
+    for (const Array& a : arrays_)
+        if (a.range && !a.range->usable()) return false;
+    return true;
+}
+
+bool KvArena::has_shareable() const {
+    if (flat_ || ring_ || arrays_.empty() || page_cells_ <= 0) return false;
+    for (const Array& a : arrays_)
+        if (a.contents.empty() && a.range && a.page_bytes > 0) return true;
+    return false;
+}
+
 void KvArena::recount() {
+    if (!usable()) {
+        cells_ = 0;
+        return;
+    }
     int64_t pages = pages_;
     for (const Array& a : arrays_)
         pages = std::min<int64_t>(pages, (int64_t) ((a.mapped() > a.tail_bytes ? a.mapped() - a.tail_bytes : 0) / a.page_bytes));
     cells_ = ring_ && pages >= pages_ ? INT64_MAX / 4 : std::max<int64_t>(pages * page_cells_ - margin_, 0);
+}
+
+void KvArena::release_all_mappings() {
+    if (!flat_) {
+        for (Array& a : arrays_) {
+            if (a.range) a.range->release_mappings();
+            a.extents.clear();
+        }
+    }
+    recount();
 }
 
 uint64_t KvArena::mapped_bytes() const {
@@ -165,6 +192,36 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
 }
 
 bool KvArena::map(int64_t cells, std::string& err) {
+    if (!usable()) {
+        recount();
+        err = "the KV arena's backing is uncertain";
+        return false;
+    }
+    std::vector<uint64_t> prev_backed;
+    if (!flat_) {
+        prev_backed.reserve(arrays_.size());
+        for (const Array& a : arrays_) prev_backed.push_back(a.mapped());
+    }
+    const auto rollback = [&] {
+        if (!usable()) {
+            release_all_mappings();
+            return;
+        }
+        if (!flat_) {
+            for (size_t i = 0; i < arrays_.size(); ++i) {
+                Array& a = arrays_[i];
+                if (a.range && a.range->backed() > prev_backed[i]) {
+                    a.range->trim(prev_backed[i], reservoir_);
+                    const uint64_t left = a.range->backed();
+                    while (!a.extents.empty() && a.extents.back().off >= left) a.extents.pop_back();
+                    if (!a.extents.empty() && a.extents.back().off + a.extents.back().bytes > left)
+                        a.extents.back().bytes = left - a.extents.back().off;
+                }
+            }
+        }
+        if (!usable()) release_all_mappings();
+        else recount();
+    };
     bool any = false;
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
@@ -178,9 +235,10 @@ bool KvArena::map(int64_t cells, std::string& err) {
             // the range backs [at, end) and zeroes it (a flat range is backed already: it is zeroed here)
             std::string why;
             if (!flat_ && !a.range->ensure(end, 0, why, nullptr, reservoir_)) {
+                const bool oom = a.range->out_of_memory();
                 (void) cudaGetLastError();
-                recount();
-                if (!a.range->out_of_memory()) {
+                rollback();
+                if (!oom) {
                     err = "backing new KV pages failed: " + why;
                     return false;
                 }
@@ -194,8 +252,9 @@ bool KvArena::map(int64_t cells, std::string& err) {
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
             if ((flat_ && cudaMemset(base + at, 0, (size_t) (end - at)) != cudaSuccess) ||
                 (have > 0 && basalt::core::device_copy(base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
-                recount();
-                err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
+                const cudaError_t ce = cudaGetLastError();
+                rollback();
+                err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(ce);
                 return false;
             }
             any = true;
@@ -204,13 +263,21 @@ bool KvArena::map(int64_t cells, std::string& err) {
     recount();
     // the zeroing is ordered before work on any stream that follows
     if (any && cudaDeviceSynchronize() != cudaSuccess) {
-        err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
+        const cudaError_t ce = cudaGetLastError();
+        rollback();
+        err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(ce);
         return false;
     }
     return true;
 }
 
 bool KvArena::unmap(int64_t cells, std::string& err) {
+    if (!usable()) {
+        if (cells <= 0) release_all_mappings();
+        else recount();
+        err = "the KV arena's backing is uncertain";
+        return false;
+    }
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
         // the cut: the start of the first mapping at or above `want`
@@ -260,6 +327,11 @@ uint64_t KvArena::reclaimable_bytes(int64_t cells) const {
 
 uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::string& err) {
     err.clear();
+    if (!usable() || !src.usable()) {
+        recount();
+        err = "the KV arena's backing is uncertain";
+        return 0;
+    }
     if (this == &src || flat_ || src.flat_ || ring_ || src.ring_ || arrays_.size() != src.arrays_.size() ||
         page_cells_ <= 0 || page_cells_ != src.page_cells_ || gran_ == 0 || gran_ != src.gran_ || prefix_cells <= 0)
         return 0;
@@ -275,8 +347,9 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
         std::string why;
         const uint64_t shared = immutable_bytes > 0 ? a.range->share_prefix_from(*sa.range, immutable_bytes, why) : 0;
         if (!why.empty()) {
+            if (!src.usable()) src.release_all_mappings();
+            release_all_mappings();
             err = "sharing KV prefix pages failed: " + why;
-            recount();
             return 0;
         }
         // Any pre-existing read-only extents past `shared` in `this` belong to a replaced conversation: unmap them
@@ -285,10 +358,8 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
         if (a.range->read_only_end() > shared) {
             a.range->trim(shared, reservoir_);
             if (const uint64_t left = a.range->backed(); left > shared) {
-                while (!a.extents.empty() && a.extents.back().off >= left) a.extents.pop_back();
-                if (!a.extents.empty()) a.extents.back().bytes = left - a.extents.back().off;
+                release_all_mappings();
                 err = "trimming stale read-only KV tail past shared prefix failed";
-                recount();
                 return 0;
             }
             trimmed = true;
@@ -312,6 +383,11 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
 }
 
 bool KvArena::privatize_from(int64_t cells, std::string& err, uint64_t keep_free) {
+    if (!usable()) {
+        recount();
+        err = "the KV arena's backing is uncertain";
+        return false;
+    }
     if (flat_ || ring_ || page_cells_ <= 0) return true;
     const int64_t pages = cells > 0 ? std::min<int64_t>(pages_, cells / page_cells_) : 0;
     for (Array& a : arrays_) {
@@ -320,7 +396,10 @@ bool KvArena::privatize_from(int64_t cells, std::string& err, uint64_t keep_free
         if (byte_off >= a.range->read_only_end()) continue;
         std::string why;
         if (!a.range->privatize_from(byte_off, keep_free, why, nullptr, reservoir_)) {
-            if (a.range->out_of_memory() || why.rfind("the VRAM reserve", 0) == 0) {
+            const bool oom = a.range->out_of_memory();
+            if (!usable()) release_all_mappings();
+            else recount();
+            if (oom || why.rfind("the VRAM reserve", 0) == 0) {
                 size_t fb = 0, tb = 0;
                 (void) basalt::core::gpu_mem_info(&fb, &tb);
                 err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free; " + why + ")";

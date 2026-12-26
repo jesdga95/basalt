@@ -22,12 +22,15 @@
 //  15. drafting that loses pauses for most rounds, measures itself again, and drafts again when its rounds get cheap;
 //  16. an untimed policy always drafts.
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/suffix_drafter.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <random>
 
 using basalt::spec::DraftPolicy;
+using basalt::spec::SuffixDrafter;
+using basalt::spec::WideCopy;
 
 namespace {
 int g_fail = 0;
@@ -322,6 +325,106 @@ int run_draft_policy_test() {
         for (int t = 1; t <= DraftPolicy::kMaxT; ++t)
             finite_after = finite_after && std::isfinite(full.cost_ms(t)) && full.cost_ms(t) > 0.0;
         check(finite_after, "observe_cost(17, 40.0) keeps every cost finite and positive");
+    }
+    std::printf(g_fail ? "FAIL\n" : "PASS\n");
+    return g_fail ? 1 : 0;
+}
+
+int run_wide_copy_test() {
+    g_fail = 0;
+    std::printf("wide_copy_test\n");
+    constexpr int kNeural = 4, kLookup = 32, kShort = 5, kStrong = SuffixDrafter::LONG_ORDER, kSure = 2 * SuffixDrafter::LONG_ORDER;
+    // the rows a copy behind `match` gets with plenty of room: what the solo loop and a slot's window ask
+    const auto rows = [&](const WideCopy& w, int match, bool greedy, bool constrained) {
+        return SuffixDrafter::lookup_rows(kNeural, kLookup, 1000, greedy, constrained, w.cap(kNeural, kLookup, match));
+    };
+    const auto copied = [&](WideCopy& w, int match, int t, int accepted) { w.observe(kNeural, kLookup, true, match, t, accepted); };
+    const auto plain = [&](WideCopy& w) { w.observe(kNeural, kLookup, false, 0, kNeural, 1); };
+    for (const bool grammar : {false, true}) {   // sampled alone, sampled under a grammar
+        WideCopy w;
+        check(rows(w, kShort, false, grammar) == kNeural, "a request starts at the neural width");
+        check(rows(w, kStrong, false, grammar) == 8, "a strong match starts at 8 rows");
+        int t = kNeural;
+        bool doubles = true;
+        for (const int next : {8, 16, 32, 32}) {
+            copied(w, kShort, t, t - 1);
+            t = rows(w, kShort, false, grammar);
+            doubles = doubles && t == next;
+        }
+        check(doubles, "copies that hold double the width up to the verifier's");
+        copied(w, kShort, 32, 2);
+        check(rows(w, kShort, false, grammar) == kNeural, "a wide miss goes back to the neural width at once");
+        check(rows(w, kStrong, false, grammar) == kNeural, "a strong match waits for the cooldown too");
+        check(rows(w, kSure, false, grammar) == 16, "a match of twice LONG_ORDER goes through, at half the width");
+        plain(w);
+        check(rows(w, kShort, false, grammar) == kNeural, "the cooldown lasts two rounds");
+        plain(w);
+        check(rows(w, kShort, false, grammar) == 16, "after it the copy goes on at half the width");
+        copied(w, kShort, 16, 4);   // 4 of 15: under 0.35
+        plain(w);
+        plain(w);
+        check(rows(w, kShort, false, grammar) == 8, "a low acceptance halves the width again");
+    }
+    {
+        WideCopy w;
+        check(rows(w, kShort, true, true) == kNeural && rows(w, kStrong, true, true) == 8, "greedy under a grammar ramps the same way");
+        check(rows(w, kShort, true, false) == kLookup, "greedy and unconstrained: the whole width at once");
+    }
+    {
+        WideCopy w;
+        copied(w, kStrong, 8, 6);   // t - 2
+        check(rows(w, kShort, false, false) == 16, "a clean strong start doubles from its own width");
+        copied(w, kShort, 16, 8);   // neither clean nor a miss
+        check(rows(w, kShort, false, false) == 16, "a middling round leaves the width");
+        copied(w, kShort, 16, 1);
+        copied(w, kShort, kNeural, 3);
+        check(rows(w, kShort, false, false) == kNeural, "a short clean copy does not end the cooldown early");
+        copied(w, kSure, kNeural, 3);
+        check(rows(w, kShort, false, false) == 16, "a long match that holds does");
+    }
+    {
+        WideCopy w;
+        copied(w, kShort, 2, 0);
+        copied(w, kShort, 2, 1);
+        check(rows(w, kShort, false, false) == kNeural, "a window of two rows proves nothing");
+        copied(w, kShort, kNeural, 0);
+        check(rows(w, kStrong, false, false) == 8, "a miss at the neural width costs no cooldown");
+    }
+    {
+        WideCopy w;
+        check(w.series_cap(kNeural, kLookup) == 16, "a series starts at 16 rows");
+        copied(w, 0, 16, 15);
+        check(w.series_cap(kNeural, kLookup) == 32, "a series that holds doubles");
+        const auto miss = [&] {
+            copied(w, 0, 16, 1);
+            const bool waits = w.series_cap(kNeural, kLookup) == kNeural;
+            plain(w);
+            plain(w);
+            return waits;
+        };
+        check(miss() && miss() && w.series_cap(kNeural, kLookup) == 16, "a series that breaks off waits, then tries again");
+        copied(w, 0, 16, 15);   // the count starts over
+        check(miss() && miss() && w.series_cap(kNeural, kLookup) > kNeural, "a series that holds clears the misses before it");
+        check(miss() && w.series_cap(kNeural, kLookup) == kNeural, "three misses in a row end the request's wide series");
+        copied(w, kShort, kNeural, 3);
+        check(rows(w, kShort, false, false) == 8 && w.series_cap(kNeural, kLookup) == kNeural, "copies behind a match go on without them");
+    }
+    {
+        WideCopy same;
+        copied(same, 32, 8, 7);
+        check(same.cap(8, 8, 32) == 8 && same.series_cap(8, 8) == 8 && same.cap(1, 1, 32) == 1,
+              "a verifier no wider than the drafter's window has no wide copies");
+    }
+    {   // greedy copies that always hold say nothing about sampled ones
+        DraftPolicy p(DraftPolicy::kMaxT);
+        const double prior = p.lookup_rate(30, true);
+        for (int i = 0; i < 60; ++i) p.observe(true, 16, 15, 30, cost(16));
+        check(p.lookup_rate(30) > 0.99 && p.lookup_rate(30, true) == prior, "a greedy streak leaves the sampled rate alone");
+        for (int i = 0; i < 60; ++i) p.observe(true, 16, 1, 30, cost(16), true);
+        check(p.lookup_rate(30, true) < 0.6 && p.lookup_rate(30) > 0.99, "sampled misses leave the greedy rate alone");
+        check(p.choose(4, 31, 30).t > p.choose(4, 31, 30, true).t, "each kind's window follows its own rate");
+        const float ch[3] = {0.5f, 0.5f, 0.5f};
+        check(p.choose_window(ch, 3, 31, 30).t > p.choose_window(ch, 3, 31, 30, true).t, "against stated chances too");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

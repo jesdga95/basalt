@@ -7,6 +7,8 @@
 // on the same ids on both sides.
 
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/platform/process.hpp"
 #include "generate/run.hpp"
 #include "basalt/core/expert_telemetry.hpp"
 #include "basalt/protocol.hpp"
@@ -42,6 +44,8 @@ private:
 }
 
 int main(int argc, char** argv) {
+    // closed inside a window: the GPU's waits for the host end first, or the card would wait on for a process that is gone
+    basalt::platform::on_console_end([] { basalt::core::release_gpu_waits(nullptr); });
     bool serve=false,cluster=false;
     for(int i=1;i<argc;++i) {
         if(std::string(argv[i])=="--serve") serve=true;

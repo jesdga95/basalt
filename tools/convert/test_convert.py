@@ -914,6 +914,17 @@ class DryRunCliGuardTest(unittest.TestCase):
                 self.assertTrue("--dry-run" in stderr or "takes" in stderr, stderr)
                 self._assert_untouched()
 
+    def test_hy4_format_choices_are_refused_outside_a_bf16_conversion(self):
+        p, o, ig = str(self.pack), str(self.out), str(self.inkling_gguf)
+        for argv in (["--into", p, "--undo-dir", str(self.undo), "--roll-back"], ["--splice", p, "--one-copy", "--out", o, "--force"],
+                     ["--verify", p, "--gguf", ig], ["--gguf", ig, "--out", o, "--force"]):
+            for choice in (["--experts-q5k", "1-16"], ["--experts-q5k", ""], ["--dense-q6k"]):
+                with self.subTest(argv=argv, choice=choice):
+                    code, stderr = self._run_main([*argv, *choice])
+                    self.assertEqual(code, 2, stderr)
+                    self.assertIn(choice[0], stderr.splitlines()[-1])
+                    self._assert_untouched()
+
     def test_rollback_and_inkling2_cli_subprocesses_do_not_truncate_or_overwrite(self):
         script = str(Path(convert.__file__))
         for argv in (

@@ -15,7 +15,7 @@ OPENAPI = "3.1.0"
 
 # Why the server closed the thinking itself; absent when it ended on its own
 _WRAP_UP = {"type": "string", "enum": ["budget", "loop"],
-            "description": "why the server closed the thinking: the token budget, or a repeated token or code block"}
+            "description": "first thinking stop: the token budget, or a loop (repetition, code-block limit or reopening after a forced close)"}
 
 
 def _ref(name: str) -> dict:
@@ -36,6 +36,18 @@ def _schemas() -> dict:
                                                                                "url": {"type": "string"},
                                                                                "detail": {"type": "string"}}}]}},
                   "required": ["type", "image_url"]}
+    image_uuid = {"type": "string", "minLength": 1, "maxLength": 1024,
+                  "description": "an image identifier in this caller's image cache; a retained UUID names its original pixels"}
+    image_url = {"oneOf": [{"type": "string", "minLength": 1},
+                          {"type": "object", "properties": {"url": {"type": "string", "minLength": 1},
+                                                           "detail": {"type": "string"}}, "required": ["url"]}]}
+    image_types = ["image_url", "input_image", "image"]
+    uuid_images = [_ref(name) for name in ("ImageUploadPart", "ImageReferencePart",
+                                         "MessagesImageUploadPart", "MessagesImageReferencePart")]
+    without_uuid_images = {"not": {"anyOf": [
+        {"properties": {"type": {"enum": image_types}}, "required": ["type", "uuid"]},
+        {"properties": {"type": {"enum": ["image_url", "input_image"]}, "image_url": {"type": "null"}},
+         "required": ["type", "image_url"]}]}}
     return {
         "Error": {"type": "object", "properties": {"error": {"type": "object", "properties": {
             "message": {"type": "string"}, "type": {"type": "string"}, "param": {"type": "string"},
@@ -51,16 +63,42 @@ def _schemas() -> dict:
                                                                        "reasoning_wrap_up": _WRAP_UP}}}},
         "TextPart": text_part,
         "ImagePart": image_part,
+        "ImageUploadPart": {"type": "object", "properties": {
+            "type": {"enum": ["image_url", "input_image"]}, "image_url": image_url, "uuid": image_uuid},
+            "required": ["type", "image_url"],
+            "examples": [{"type": "image_url", "uuid": "frame-1",
+                          "image_url": {"url": "https://example.com/frame.png"}}]},
+        "ImageReferencePart": {"type": "object", "properties": {
+            "type": {"enum": ["image_url", "input_image"]}, "image_url": {"type": "null"}, "uuid": image_uuid},
+            "required": ["type", "image_url", "uuid"],
+            "examples": [{"type": "image_url", "uuid": "frame-1", "image_url": None}]},
+        "MessagesImageUploadPart": {"type": "object", "properties": {
+            "type": {"const": "image"}, "uuid": image_uuid, "source": {"oneOf": [
+                {"type": "object", "properties": {"type": {"const": "base64"}, "data": {"type": "string"},
+                                                  "media_type": {"type": "string"}}, "required": ["type", "data"]},
+                {"type": "object", "properties": {"type": {"const": "url"}, "url": {"type": "string", "minLength": 1}},
+                 "required": ["type", "url"]}]}},
+            "required": ["type", "source"],
+            "examples": [{"type": "image", "uuid": "frame-1",
+                          "source": {"type": "url", "url": "https://example.com/frame.png"}}]},
+        "MessagesImageReferencePart": {"type": "object", "properties": {
+            "type": {"const": "image"}, "uuid": image_uuid, "source": {"type": "null"}},
+            "required": ["type", "uuid"], "examples": [{"type": "image", "uuid": "frame-1"}]},
         # anyOf, not oneOf: a text part matches the text variant and the permissive object alike, and oneOf would
         # refuse it for matching twice
         "ContentPart": {"anyOf": [text_part, image_part, {"type": "object", "properties": {
             "type": {"type": "string"},
             "video_url": {"oneOf": [{"type": "string"},
                                     {"type": "object", "properties": {"url": {"type": "string"}}}]},
+            "timestamp_offset": {"type": "number", "minimum": 0, "default": 0,
+                                 "description": "Seconds added to this video's time labels in the prompt."},
             "file_data": {"type": "string"}, "file_url": {"type": "string"}}}]},
+        "ChatContentPart": {"anyOf": [
+            {"allOf": [_ref("ContentPart"), without_uuid_images]}, *uuid_images]},
         "ChatMessage": {"type": "object", "properties": {
             "role": {"type": "string", "enum": ["system", "developer", "user", "assistant", "tool"]},
-            "content": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("ContentPart")},
+            "content": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("ChatContentPart")},
+                                  _ref("ChatContentPart"),
                                   {"type": "null"}]},
             "name": {"type": "string"}, "tool_call_id": {"type": "string"},
             "tool_calls": {"type": "array", "items": {"type": "object"}},
@@ -105,6 +143,19 @@ def _schemas() -> dict:
             "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
             "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
             "required": ["prompt"], "additionalProperties": True},
+        # /v1/completions/stream's first body line: what /v1/completions takes, less the prompt - the input
+        # arrives as the lines after it. The raw samplers /v1/completions takes are taken as well.
+        "SessionRequest": {"type": "object", "properties": {
+            "model": {"type": "string"},
+            "stream": {"type": "boolean",
+                       "description": "true (the default): the session answers as text/event-stream events; "
+                                      "false: the whole session as one JSON object"},
+            "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
+            "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
+                     "description": "string stops; a token-id session (prompt_tokens) takes none - a stop can "
+                                    "cut a token, which the session's token-id continuation cannot represent exactly"},
+            "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
+            "additionalProperties": True},
         "ChatRequest": {"type": "object", "properties": {
             "model": {"type": "string", "description": "the loaded model's alias; one model loaded: any name"},
             "messages": {"type": "array", "items": _ref("ChatMessage")},
@@ -152,20 +203,28 @@ def _schemas() -> dict:
                     "tool_calls": {"type": "array"}, "reasoning_content": {"type": ["string", "null"]}}},
                 "finish_reason": {"type": ["string", "null"]}}}},
             "usage": _ref("Usage")}},
+        "ResponsesContentPart": {"anyOf": [
+            {"allOf": [_ref("ContentPart"), without_uuid_images]},
+            _ref("ImageUploadPart"), _ref("ImageReferencePart")]},
         "ResponsesInputItem": {"oneOf": [
             {"type": "object", "properties": {"type": {"const": "message"}, "role": {"type": "string"},
                                               "content": {"oneOf": [{"type": "string"},
-                                                                    {"type": "array", "items": _ref("ContentPart")}]}}},
-            {"type": "object", "properties": {"type": {"const": "reasoning"}, "summary": {"type": "array"},
+                                                                    {"type": "array", "items": _ref("ResponsesContentPart")}]}}},
+            {"type": "object", "required": ["type"], "properties": {"type": {"const": "reasoning"}, "summary": {"type": "array"},
                                               "content": {"type": "array"}}},
-            {"type": "object", "properties": {"type": {"const": "function_call"}, "call_id": {"type": "string"},
+            {"type": "object", "required": ["type"], "properties": {"type": {"const": "function_call"}, "call_id": {"type": "string"},
                                               "name": {"type": "string"}, "arguments": {"type": "string"}}},
-            {"type": "object", "properties": {"type": {"const": "function_call_output"}, "call_id": {"type": "string"},
-                                              "output": {}}}]},
+            {"type": "object", "required": ["type"], "properties": {
+                "type": {"enum": ["function_call_output", "custom_tool_call_output"]}, "call_id": {"type": "string"},
+                "output": {"description": "Tool output may include input_image parts with UUIDs.",
+                           "anyOf": [{"type": "string"}, _ref("ResponsesContentPart"),
+                                     {"type": "array", "items": {"anyOf": [
+                                         {"type": "string"}, _ref("ResponsesContentPart")]}}]}}}]},
         "ResponsesRequest": {"type": "object", "properties": {
             "model": {"type": "string"},
             "input": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("ResponsesInputItem")}]},
-            "instructions": {"type": "string"},
+            "instructions": {"oneOf": [{"type": "string"},
+                                       {"type": "array", "items": _ref("ResponsesContentPart")}]},
             "stream": {"type": "boolean", "description": "the reply as server-sent events of typed `response.*` events; a reasoning item's thinking rides one channel: `reasoning_summary_text` when `reasoning.summary` asks for a summary, else `reasoning_text`"},
             "stream_options": {"type": "object"},
             "tools": {"type": "array", "items": _ref("Tool")},
@@ -198,11 +257,13 @@ def _schemas() -> dict:
                                               "name": {"type": "string"}, "input": {"type": "object"}}},
             {"type": "object", "properties": {"type": {"const": "tool_result"}, "tool_use_id": {"type": "string"},
                                               "content": {}}}]},
+        "MessagesInputBlock": {"anyOf": [
+            {"allOf": [_ref("MessagesBlock"), without_uuid_images]}, *uuid_images]},
         "MessagesRequest": {"type": "object", "properties": {
             "model": {"type": "string"},
             "messages": {"type": "array", "items": {"type": "object", "properties": {
                 "role": {"type": "string", "enum": ["user", "assistant"]},
-                "content": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("MessagesBlock")}]}}},
+                "content": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("MessagesInputBlock")}]}}},
                 "required": ["role"]},
             "max_tokens": {"type": "integer"},
             "stream": {"type": "boolean", "description": "server-sent events of Anthropic's `message_*` events"},
@@ -218,7 +279,7 @@ def _schemas() -> dict:
             "model": {"type": "string"},
             "messages": {"type": "array", "items": {"type": "object", "properties": {
                 "role": {"type": "string", "enum": ["user", "assistant"]},
-                "content": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("MessagesBlock")}]}}},
+                "content": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("MessagesInputBlock")}]}}},
                 "required": ["role"]},
             "system": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "object"}}]},
             "tools": {"type": "array", "items": {"type": "object"}},
@@ -238,6 +299,7 @@ def _schemas() -> dict:
         "Model": {"type": "object", "properties": {
             "id": {"type": "string"}, "object": {"const": "model"}, "created": {"type": "integer"},
             "owned_by": {"type": "string"}, "context_length": {"type": "integer"},
+            "parent": {"type": "string", "description": "an adapter entry: the id of the model whose engine it runs on"},
             "reasoning": {"type": "object", "properties": {
                 "supported_efforts": {"type": "array", "items": {"type": "string"}},
                 "default_effort": {"type": ["string", "null"], "description": "the level a request naming no effort gets, one of supported_efforts; null for a model with no effort levels"}}}}},
@@ -271,6 +333,16 @@ def _schemas() -> dict:
 
 
 def _paths() -> dict:
+    image_session = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    image_session_parameter = {
+        "name": "X-Basalt-Image-Session", "in": "header", "required": False, "schema": image_session,
+        "description": "Optional, case-insensitive HTTP header. Without an API key, send the image-session token "
+                       "returned by an earlier UUID image upload. With an API key, images belong to that key."}
+    image_session_headers = {"X-Basalt-Image-Session": {
+        "required": False, "schema": image_session,
+        "description": "Returned for an unkeyed request containing UUID images. Send this token on later image "
+                       "requests to retain the same caller scope; absent on ordinary requests and keyed requests."}}
+
     def post(tag, op, desc, req, extra=None):
         out = {"tags": [tag], "summary": desc, "operationId": op,
                "requestBody": {"required": True, "content": {"application/json": {"schema": _ref(req)}}},
@@ -282,24 +354,47 @@ def _paths() -> dict:
     return {
         "/v1/chat/completions": {"post": post(
             "Chat", "createChatCompletion", "one answer, streamed or not", "ChatRequest",
-            {"responses": {"200": {"description": "the completion, or `text/event-stream` chunks under `stream`",
+            {"parameters": [image_session_parameter],
+             "responses": {"200": {"description": "the completion, or `text/event-stream` chunks under `stream`",
+                                   "headers": image_session_headers,
                                    "content": {"application/json": {"schema": _ref("ChatCompletion")},
                                                "text/event-stream": {"schema": _ref("ChatChunk")}}},
                            "400": _err(), "401": _err()}})},
         "/v1/completions": {"post": post("Chat", "createCompletion", "the raw completion path", "CompletionRequest")},
+        "/v1/completions/stream": {"post": {
+            "tags": ["Chat"], "summary": "a streaming-input session: the body's lines feed it as it runs",
+            "operationId": "createCompletionStream",
+            "requestBody": {"required": True, "content": {"application/x-ndjson": {
+                "schema": _ref("SessionRequest"),
+                "description": "NDJSON: the first line is the request object (SessionRequest); every line after "
+                               "is one input chunk, {\"prompt\": text} or {\"prompt_tokens\": [ids]}, optionally "
+                               "with \"sampling\" overrides or a \"max_tokens\" cap; each chunk continues the "
+                               "session's context. The body's end ends the session's input. Chunked or by "
+                               "Content-Length."}}},
+            "responses": {"200": {"description": "the session: text/event-stream events (\"chunk\"/\"text\", "
+                                                  "\"chunk\"/\"done\", \"done\", keep-alives) by default, or one "
+                                                  "JSON object under \"stream\": false",
+                                   "content": {"text/event-stream": {"schema": {"type": "string"}},
+                                               "application/json": {"schema": {"type": "string"}}}},
+                          "400": _err(), "401": _err()}}},
         "/v1/messages": {"post": post("Messages", "createMessage", "one answer, streamed or not", "MessagesRequest",
-                                      {"responses": {"200": {"description": "the message, or `text/event-stream` events under `stream`",
+                                      {"parameters": [image_session_parameter],
+                                       "responses": {"200": {"description": "the message, or `text/event-stream` events under `stream`",
+                                                             "headers": image_session_headers,
                                                              "content": {"application/json": {"schema": _ref("MessagesResponse")},
                                                                          "text/event-stream": {"schema": {"type": "string"}}}},
                                                      "400": _err(), "401": _err()}})},
         "/v1/messages/count_tokens": {"post": post(
             "Messages", "countTokens", "the prompt's token count", "CountTokensRequest",
-            {"responses": {"200": {"description": "the token count",
+            {"parameters": [image_session_parameter],
+             "responses": {"200": {"description": "the token count", "headers": image_session_headers,
                                    "content": {"application/json": {"schema": _ref("CountTokensResponse")}}},
                            "400": _err(), "401": _err()}})},
         "/v1/responses": {"post": post("Responses", "createResponse", "one stateless response, streamed or not",
                                        "ResponsesRequest",
-                                       {"responses": {"200": {"description": "the response object, or `text/event-stream` events under `stream`",
+                                       {"parameters": [image_session_parameter],
+                                        "responses": {"200": {"description": "the response object, or `text/event-stream` events under `stream`",
+                                                              "headers": image_session_headers,
                                                               "content": {"application/json": {"schema": _ref("ResponseObject")},
                                                                           "text/event-stream": {"schema": {"type": "string"}}}},
                                                       "400": _err(), "401": _err()}})},

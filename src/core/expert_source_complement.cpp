@@ -527,7 +527,7 @@ bool FileExpertSource::plan_cache_complement(
                 load_plan.add(it);
             }
     }
-    pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
+    pending_complement_ = PendingComplement{0, false, note, pin_t0, alloc_s, read_bytes, lend, n_slots,
                                             lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
                                             register_arena, std::move(bounds)};
     load_plan.after_reads([this](std::string&) {
@@ -625,7 +625,7 @@ uint64_t FileExpertSource::pin_pending() const {
     const PendingComplement& pc = pending_complement_;
     if (!pc.pin_after_reads || !pc.register_arena) return 0;
     if (complement_shared_.valid()) return complement_shared_.capacity();
-    return !complement_allocation_.allocation_pinned() ? complement_allocation_.capacity() : 0;
+    return complement_allocation_.needs_registration() ? complement_allocation_.capacity() : 0;
 }
 
 void FileExpertSource::release_complement() {
@@ -651,7 +651,6 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     err.clear();
     const PendingComplement& pc = pending_complement_;
     const std::string& note = pc.note;
-    const bool pin = pc.pin;
     const bool lend = pc.lend;
     const int64_t n_slots = pc.n_slots, lend_from_slot = pc.lend_from_slot;
     if (!unbuffered && !should_keep_page_cache(mapped_bytes_))
@@ -661,7 +660,7 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     // The GPU cache's experts are not in the complement: refilling a lent slot reads them through the view again.
     basalt::platform::ram_guard_reclaim_view(base_, mapped_bytes_);
     basalt::log::info("basalt", "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s",
-                 complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
+                 complement_pinned_ ? "mapped pinned" : complement_locked_ ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - pc.pin_t0).count(),
                  note.empty() ? "" : "; ", note.c_str());

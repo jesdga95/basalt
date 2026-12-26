@@ -2,6 +2,7 @@
 // cache's estimate charges: the checkpoint pool as the start reserves it (every session's part, the chains' demand, the
 // save's block) and the RAM copy of the experts under each residency mode, loan, peer tier and RAM bound (host only).
 #include "models/qwen4exp/load/pin_plan.hpp"
+#include "models/qwen4exp/load/profile_cache.hpp"
 
 #include <cstdio>
 
@@ -15,6 +16,13 @@ static void check(bool ok, const char* what) {
 
 int main() {
     constexpr uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
+
+    check(resident_copy_target(13 * GiB, 14 * GiB, 0, 11 * GiB, true) == 11 * GiB,
+          "a pinned budget cannot promise the whole copy above the available room");
+    check(resident_copy_target(13 * GiB, 8 * GiB, 0, 11 * GiB, true) == 8 * GiB, "a smaller budget holds");
+    check(resident_copy_target(13 * GiB, 14 * GiB, 0, 16 * GiB, true) == 13 * GiB, "only the complement needs a copy");
+    check(resident_copy_target(13 * GiB, 0, 12 * GiB, 11 * GiB, true) == 11 * GiB, "the automatic target still fits");
+    check(resident_copy_target(13 * GiB, 14 * GiB, 0, 11 * GiB, false) == 13 * GiB, "a forced pageable copy may go further");
 
     // the checkpoint pool: one session's 63 MiB part, the solo chain and one batch slot
     const uint64_t demand_blocks = basalt::program::conv_cache::pool_most(1, 1) + 1;
@@ -90,6 +98,27 @@ int main() {
     shortp.expert_bytes = 17 * GiB;
     shortp.cache_room = 10 * GiB;
     shortp.profile_blobs = {(int64_t) GiB, (int64_t) (GiB / 4), (int64_t) (GiB / 4), (int64_t) (GiB / 4), (int64_t) (GiB / 4)};
+    ProfileCache cache;
+    cache.reset(shortp.profile_blobs);
+    const auto fit = cache.fit(2 * GiB, GiB + GiB / 2);
+    check(fit.slots == 5 && fit.bytes == 2 * GiB && fit.full == 3, "mixed sizes: two largest slots hold five ranked pairs");
+    check(cache.fit(10 * GiB, 3 * GiB).full == 5, "the KV tail uses spare room before taking a slot");
+    check(cache.fit(GiB - 1, 0).slots == 0, "a large first pair cannot be skipped for smaller pairs");
+    cache.reset({1, 257, 1, 512});
+    const auto rounded = cache.fit(1024, 767);
+    check(rounded.slots == 3 && rounded.full == 1 && rounded.bytes == 1024, "round each ranked pair to its slot stride");
+    check(cache.fit(1024, 0).full == 0, "the KV tail exhausts the available room");
+    const auto exact = cache.fit(1536, 767, 2);
+    check(exact.slots == 2 && exact.full == 1 && exact.bytes == 768, "an explicit count caps both bytes and slots");
+    check(cache.fit(1536, 1536, 2).full == 2, "unused room leaves the requested slots in place");
+    check(cache.fit(767, 767, 2).slots == 1, "an explicit request one byte short cannot hold both slots");
+    check(cache.fit(4096, 4096, 10).slots == 4, "a request beyond the profile ends at its last pair");
+    check(cache.fit(1536, 1536, -1).slots == 4, "automatic sizing still uses every ranked slot that fits");
+    for (uint64_t budget : {0, 255, 256, 257, 767, 768, 769, 1023, 1024, 1025, 1535, 1536, 1537})
+        check(cache.fit(budget, budget).slots == basalt::core::blobs_within({1, 257, 1, 512}, budget),
+              "the plan matches the loader at padded slot boundaries");
+    cache.reset({512, 512, 512});
+    check(cache.fit(1024, 512).slots == 2 && cache.fit(1024, 512).full == 1, "uniform profile keeps the original counts");
     check(pinned_after_cache(shortp).experts == 15 * GiB, "a short profile: only its experts are held, not the slots' room");
     shortp.kv_tail_bytes = 5 * GiB;
     check(pinned_after_cache(shortp).experts == 17 * GiB, "a loan takes back no more than the cache holds");

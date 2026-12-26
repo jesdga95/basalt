@@ -6,10 +6,11 @@ import random
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from serve.engine.mock import MockEngine
 from serve.frontend import openai_to_messages
-from serve.models import dialect_for
+from serve.models import dialect_for, gemma4
 from serve.models.gemma4 import (BOS, CALL, CALL_END, CHANNEL, CLOSE, END_TURN, EOS, HEAD, IMAGE, IMAGE_END, IMAGE_PAD,
                                  OWN_TOKENS, QUOTE, RESPONSE, Gemma4, Gemma4Parser)
 from serve.prompt import PromptText
@@ -315,18 +316,18 @@ class Parse(unittest.TestCase):
                          [("tool_call", "enable_tools", {"tool_names": ["alert"], "opts": {}})])
 
     def test_malformed_and_truncated_top_level_quoted_keys(self):
-        for body, args in ((r'"\u12zz":1', {}), ('"a" 1', {}), ('<|"|>a<|"|> 1', {}), ('a:1, "b" 2', {"a": 1})):
+        for body, args in ((r'"\u12zz":1', "{"), ('"a" 1', "{"), ('<|"|>a<|"|> 1', "{"), ('a:1, "b" 2', '{"a":1')):
             reply = "Before." + call("f", body) + "After."
             for chunk in splits(reply):
                 events = parse(reply, chunk)
-                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), args, (body, chunk))
+                self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), args, (body, chunk))
                 self.assertFalse([e for e in events if e.kind == "tool_call"], body)
                 self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Before.After.", (body, chunk))
         head = CALL + "call:f{"
-        for cut, want in (('a:1, "b', {"a": 1}), ('a:1, "b" ', {"a": 1}), ('a:1, <|"|>b<|"|> ', {"a": 1}), ('a: ', {})):
+        for cut, want in (('a:1, "b', '{"a":1'), ('a:1, "b" ', '{"a":1'), ('a:1, <|"|>b<|"|> ', '{"a":1'), ('a: ', "{")):
             for chunk in splits(cut):
                 events = parse(head + cut, chunk)
-                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), want, (cut, chunk))
+                self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), want, (cut, chunk))
                 self.assertFalse([e for e in events if e.kind == "tool_call"], cut)
 
     def test_a_string_is_streamed_as_it_arrives(self):
@@ -366,24 +367,24 @@ class Parse(unittest.TestCase):
                 self.assertEqual(merged(events), [("content", reply)])
                 self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_args", "tool_call")])
 
-    def test_a_cut_off_call_is_not_a_call_and_streams_valid_json(self):
+    def test_a_cut_off_call_is_not_a_call_and_stays_open(self):
         head = CALL + "call:f{"
-        for cut, want in (('s:<|"|>hel', {"s": "hel"}), ('s:<|"|>hello<|"|>,', {"s": "hello"}), ("n:42,", {"n": 42}),
-                          ('s:<|"|>a<|"|>,n:tr', {"s": "a"}), ('s:<|"|>a<|"|>,k', {"s": "a"}), ('s:<|"|>a<|"|>,k:', {"s": "a"}),
-                          ("l:[1,2", {}), ("o:{p:[{q:null}", {}), ("n:4", {}), ("", {}), ('s:<|"|>x<|', {"s": "x<|"})):
+        for cut, want in (('s:<|"|>hel', '{"s":"hel'), ('s:<|"|>hello<|"|>,', '{"s":"hello"'), ("n:42,", '{"n":42'),
+                          ('s:<|"|>a<|"|>,n:tr', '{"s":"a"'), ('s:<|"|>a<|"|>,k', '{"s":"a"'), ('s:<|"|>a<|"|>,k:', '{"s":"a"'),
+                          ("l:[1,2", "{"), ("o:{p:[{q:null}", "{"), ("n:4", "{"), ("", "{"), ('s:<|"|>x<|', '{"s":"x')):
             for chunk in splits(cut):
                 events = parse(head + cut, chunk)
                 args = "".join(e.text for e in events if e.kind == "tool_args")
-                self.assertEqual(json.loads(args), want, (cut, chunk))
+                self.assertEqual(args, want, (cut, chunk))
                 self.assertFalse([e for e in events if e.kind == "tool_call"], cut)
 
     def test_a_call_that_makes_no_sense_is_dropped_and_the_answer_goes_on(self):
-        for body, args in (("a:1,b:what", {"a": 1}), ("a:[1;2]", {}), ('a:1 b:2', {}), ("a:{x 1}", {}),
-                           ('a:<|"|>x<|"|> junk', {"a": "x"}), (r'a:"\u12zz"', {}), (r'a:"\u12"', {})):
+        for body, args in (("a:1,b:what", '{"a":1'), ("a:[1;2]", "{"), ("a:1 b:2", "{"), ("a:{x 1}", "{"),
+                           ('a:<|"|>x<|"|> junk', '{"a":"x"'), (r'a:"\u12zz"', "{"), (r'a:"\u12"', "{")):
             reply = "Before." + call("f", body) + "After."
             for chunk in splits(reply):
                 events = parse(reply, chunk)
-                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), args, (body, chunk))
+                self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), args, (body, chunk))
                 self.assertFalse([e for e in events if e.kind == "tool_call"], body)
                 self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Before.After.", (body, chunk))
 
@@ -419,8 +420,16 @@ class Parse(unittest.TestCase):
             calls = [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"]
             self.assertEqual(calls, [("f", {"text": payload, "n": 7})], chunk)
 
+    def test_a_long_list_argument_is_read_once(self):
+        items = [{"id": i, "tags": ["a", "b"]} for i in range(300)]
+        body = "[" + ",".join('{id:%d,tags:[%sa%s,"b"]}' % (i, QUOTE, QUOTE) for i in range(300)) + "]"
+        with mock.patch("serve.models.gemma4._scalar", wraps=gemma4._scalar) as scalar:
+            got = merged(parse(call("f", "x:" + body), 8, tools=[{"name": "f", "parameters": {}}]))
+        self.assertEqual(got[-1], ("call", "f", {"x": items}))
+        self.assertLess(scalar.call_count, 10 * len(items))         # three values an item, each looked at a few times
+
     def test_truncated_and_aborted_long_string_tool_argument(self):
-        # Truncated mid-string (and mid-QUOTE): finish() materializes buffered chunks and closes valid JSON.
+        # Truncated mid-string (and mid-QUOTE): the call stays open where the string was cut.
         payload = "chunk-" * 400
         for tail in ("", "<|", "<|\""):
             p = Gemma4Parser(thinking=False, tools=TOOLS)
@@ -431,14 +440,13 @@ class Parse(unittest.TestCase):
                 evs += p.feed(tail)
             evs += p.finish()
             streamed = "".join(e.text for e in evs if e.kind == "tool_args")
-            self.assertEqual(json.loads(streamed), {"s": payload + tail}, tail)
-            self.assertEqual(p.args["s"], payload + tail, tail)
+            self.assertEqual(streamed, '{"s":"' + payload, tail)
             self.assertFalse([e for e in evs if e.kind == "tool_call"], tail)
 
-        # Malformed call after a long string closes cleanly and resumes content after CALL_END.
+        # Malformed call after a long string stays open, and content resumes after CALL_END.
         reply = "Pre." + call("f", 's:' + QUOTE + payload + QUOTE + " bad") + "Post."
         events = parse(reply, 11)
-        self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"s": payload})
+        self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), '{"s":"' + payload + '"')
         self.assertFalse([e for e in events if e.kind == "tool_call"])
         self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Pre.Post.")
 
@@ -485,6 +493,22 @@ class Run(unittest.TestCase):
         events = [item for kind, item in out if kind == "event"]
         self.assertEqual(merged(events), [("reasoning", "Look."), ("content", "On it."), ("args", '{"city":"Paris"}'),
                                           ("call", "get_weather", {"city": "Paris"})])
+
+    def test_a_fresh_turn_may_skip_the_thought_channel(self):
+        tools = [{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}]
+        weather = CALL + "call:get_weather{city:" + QUOTE + "Paris" + QUOTE + "}" + CALL_END
+        called = [("args", '{"city":"Paris"}'), ("call", "get_weather", {"city": "Paris"})]
+        for prefix, script, want in (
+            ("<|turn>model\n", "Four.", [("content", "Four.")]),
+            ("<|turn>model\n", weather, called),
+            ("<|turn>model\n", HEAD + "Look." + CLOSE + weather, [("reasoning", "Look."), *called]),
+            ("<|turn>model\n" + HEAD, "Look." + CLOSE + "Four.", [("reasoning", "Look."), ("content", "Four.")]),
+        ):
+            with self.subTest(prefix=prefix, script=script):
+                svc = service(script)
+                out = list(svc.run(svc.tok.encode(prefix, parse_special=True), True, tools, 256, {}, threading.Event()))
+                self.assertEqual(merged([item for kind, item in out if kind == "event"]), want)
+                self.assertEqual(len(svc.engine.requests), 1)
 
     def test_json_schema_grammar_think_flag(self):
         schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}

@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using basalt::spec::SuffixDrafter;
@@ -73,6 +74,62 @@ void unit_tests() {
         int32_t out[15] = {};
         check(middle.propose_series(24, 15, out, bytes, piece, true) == 11 && out[3] == 4 && out[10] == 8,
               "a field inside the row uses its matching column and stops before the next irregular token");
+    }
+    {   // One byte per token. The latest four line breaks delimit three complete rows and a partial row.
+        const std::string input = "42 Ada\n13 Roe\n91 Ted\n54 Kay\n87 Zoe\n35 Ben\n67 Gus\n92 Pat\n";
+        const std::string reply = "name,unit\nAda,42\nRoe,13\nTed,91\n";
+        const std::string tail = "Kay,54\nZoe,87\nBen,35\nGus,67\nPat,92\n";
+        std::string vocab;
+        for (int c = 0; c < 128; ++c) vocab.push_back((char) c);
+        auto bytes = [&](int32_t id) {
+            return id > 0 && id < 128 ? std::string_view(vocab).substr((size_t) id, 1) : std::string_view{};
+        };
+        bool supported = true, special = false;
+        auto encode = [&](std::string_view text, std::vector<int32_t>& ids) {
+            ids.assign(text.begin(), text.end());
+            if (special) ids[0] = 0;
+            return supported;
+        };
+        auto propose = [&](const std::string& prompt, const std::string& text, int cap = 31) {
+            SuffixDrafter d;
+            for (char c : prompt) d.append(c);
+            for (char c : text) d.append(c);
+            int32_t out[32] = {};
+            const int k = d.propose_fields(text.size(), cap, out, bytes, encode);
+            check(k >= 0 && k <= cap && k <= 31 && out[k] == 0, "a field lookup writes only the proposed tokens");
+            std::string result;
+            for (int i = 0; i < k; ++i) result += (char) out[i];
+            return result;
+        };
+        check(propose(input, reply) == tail.substr(0, 31), "copy two changing fields in the output order");
+        check(propose(input, reply + "Ka") == tail.substr(2, 31) && propose(input, reply + "Ke").empty(),
+              "a partial row must agree byte for byte");
+        auto gated = [&](bool greedy, bool grammar) {
+            return propose(input, reply, SuffixDrafter::lookup_rows(4, 32, 32, greedy, grammar) - 1);
+        };
+        check(gated(true, false) == tail.substr(0, 31) && gated(false, false).empty() && gated(true, true).empty(),
+              "sampling and grammars keep the neural width");
+        check(propose(input, reply, 14) == tail.substr(0, 11) && propose(input, reply, 7) == tail.substr(0, 7) &&
+              propose(input, reply, 6).empty(), "a short output or KV budget limits the window");
+        check(propose(input, R"([{"id":17,"name":"Amy"},{"id":42,"name":"Ada"},{"id":13,"name":"Roe"},{"id":91,"name":"Ted"},)", 15)
+              == std::string(R"({"id":54,"name":"Kay"},)").substr(0, 15), "compact records can have fixed field names");
+        check(propose(input + input, reply).empty(), "two matching input runs are ambiguous");
+        check(propose(input + "42 Ada\n13 Roe\n91 Ted", reply).empty(),
+              "a matching final row without a line ending still counts");
+        const std::string duplicate = "42 Ada 42\n13 Roe 13\n91 Ted 91\n54 Kay 54\n";
+        check(propose(duplicate, reply).empty() && propose(input + duplicate, reply).empty(),
+              "an ambiguous input column rules out the mapping even with another matching run");
+        check(propose(input, "name,unit\nAda,42\nAda,13\nAda,91\n").empty(), "one varying field stays with series lookup");
+        check(propose(input, "name,unit\nAda,42\nRoe;13\nTed,91\n").empty(), "inconsistent punctuation stops a run");
+        check(propose(input.substr(0, 7) + '\0' + input.substr(7), reply).empty() &&
+              propose(input, reply.substr(0, 11) + '\0' + reply.substr(11)).empty(), "a control token breaks either run");
+        check(propose(input + std::string(4096, 'x'), reply).empty() && propose(input, reply + std::string(192, 'x')).empty(),
+              "both history scans are bounded");
+        supported = false;
+        check(propose(input, reply).empty(), "a failed encoding supplies no proposals");
+        supported = true;
+        special = true;
+        check(propose(input, reply).empty(), "encoded control tokens cannot enter a proposal");
     }
     {
         SuffixDrafter d;
@@ -158,6 +215,29 @@ void unit_tests() {
         const int n = d.propose(4, out);
         check(n == 4 && out[0] == 1012 && out[3] == 1015, "an old source behind a common trigram is found");
         check(d.last_match() >= 12, "its match is the whole quoted stretch");
+    }
+    {   // a common trigram keeps its WAYS most recent positions through table growth, a copy and a reset
+        SuffixDrafter d;
+        for (const int earlier : {SuffixDrafter::WAYS - 1, SuffixDrafter::WAYS}) {
+            d.reset();
+            const int32_t oldest[] = {7, 8, 1, 2, 3, 100};
+            d.append(oldest, 6);
+            int32_t next = 1000;
+            for (int i = 1; i < earlier; ++i) {
+                for (int j = 0; j < 1000; ++j) d.append(next++);
+                const int32_t again[] = {1, 2, 3, 200 + i};
+                d.append(again, 4);
+            }
+            const int32_t suffix[] = {7, 8, 1, 2, 3};   // takes one of the positions itself
+            d.append(suffix, 5);
+            SuffixDrafter copy = d;
+            for (SuffixDrafter* s : {&d, &copy}) {
+                int32_t out[1] = {};
+                const bool kept = earlier < SuffixDrafter::WAYS;
+                check(s->propose(1, out) == 1 && out[0] == (kept ? 100 : 200 + earlier - 1) && s->last_match() == (kept ? 5 : 3),
+                      kept ? "the oldest kept position wins with the longer match" : "an older position gives way to the latest");
+            }
+        }
     }
     {   // a reset forgets the whole history
         SuffixDrafter d;
@@ -532,6 +612,13 @@ void unit_tests() {
         check(S::lookup_rows(4, 16, 4, true, false) == 4, "a KV boundary keeps the normal width");
         check(S::lookup_rows(4, 16, 16, true, true) == 4, "constrained requests keep the normal width");
         check(S::lookup_rows(1, 1, 100, true, false) == 1, "disabled drafting stays disabled");
+        check(S::lookup_rows(4, 32, 100, false, false, 8) == 8, "a sampled copy goes as wide as its cap");
+        check(S::lookup_rows(4, 32, 100, true, true, 32) == 32, "a constrained copy goes as wide as its cap");
+        check(S::lookup_rows(4, 32, 100, false, true, 64) == 32, "a cap past the verifier's rows is cut to them");
+        check(S::lookup_rows(4, 32, 11, false, true, 16) == 11, "a capped copy respects the remaining output budget");
+        check(S::lookup_rows(4, 32, 4, false, false, 16) == 4, "a capped copy keeps the normal width at a KV boundary");
+        check(S::lookup_rows(4, 32, 100, false, false, 3) == 4, "a cap under the normal width does not narrow it");
+        check(S::lookup_rows(4, 32, 100, true, false, 8) == 32, "a greedy, unconstrained copy does not ask the cap");
         SuffixDrafter d;   // the default cap: every model without a per-token side table runs this
         check(d.replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
         check(d.replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");

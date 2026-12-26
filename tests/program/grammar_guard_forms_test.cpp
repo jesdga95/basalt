@@ -420,6 +420,7 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
         mtf.param_close = "</atem:parameter>\n";
         mtf.text_end = "</atem:parameter>";
         mtf.trigger = "<atem:function_calls>";
+        mtf.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
         mtf.call_head = " to=";
         mtf.call_join = "<|eom|><|start|>assistant to=";
         mtf.call_join_end = "<|message|>";
@@ -448,6 +449,26 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
             CHECK(gl.begin(req_think, prompt, 2, merr) && gl.on());
             const int32_t think_first[] = {0, 4, 6, 16};   // " to=self<|message|>plan" stays legal before trigger
             CHECK(gl.scan(think_first, 4, 0) == -1);
+
+            // A call drafted inside thinking does not fire the grammar; a real call after <|message|> still does.
+            const std::string req_auto =
+                R"({"kind":"tools","tools":[{"type":"function","function":{"name":"fact"}}],"tool_choice":"auto"})";
+            Guard gd(mpv);
+            CHECK(gd.begin(req_auto, prompt, 2, merr) && gd.on());
+            const int32_t drafted_then_real[] = {
+                0, 4, 6, 16, 11, 12, 1, 13, 14, 15, 7, 8, 9,   // to=self<|message|>plan<atem:function_calls>...<|eom|><|start|>assistant
+                0, 3, 6, 16, 7, 8, 9,                          // to=user<|message|>plan<|eom|><|start|>assistant (still allowed!)
+                0, 1, 6, 11, 12, 1, 13, 14, 15, 10             // to=fact<|message|><atem:function_calls>...<|eot|>
+            };
+            CHECK(gd.scan(drafted_then_real, 30, 0) == -1);
+
+            Guard gb(mpv);
+            CHECK(gb.begin(req_auto, prompt, 2, merr) && gb.on());
+            const int32_t drafted_then_bad[] = {
+                0, 4, 6, 16, 11, 12, 2, 13, 14, 15, 7, 8, 9,   // undeclared "ping" inside thinking draft is unmasked
+                0, 1, 6, 11, 12, 2, 13, 14, 15, 10             // undeclared "ping" in real call is rejected
+            };
+            CHECK(gb.scan(drafted_then_bad, 23, 0) == 18);
         }
         set_tool_form(saved_tf);
     }
