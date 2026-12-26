@@ -110,11 +110,13 @@ void Runtime::clear_solo_book() {
         solo_out->live.clear();
         solo_out->live_imgs.clear();
         solo_out->live_ok = false;
+        solo_out->no_disk = false;
         solo_out->checks.clear();
     } else {
         live.clear();
         live_imgs.clear();
         live_ok = false;
+        live_no_disk = false;
         checks.clear();
     }
 }

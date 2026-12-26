@@ -113,7 +113,7 @@ void Request::respell_prompt() {
             best_imgs = &stored_imgs;
         }
     };
-    if (runtime_.disk.enabled()) runtime_.disk.each_live(want_adapter, offer_disk);
+    if (!req_no_disk && runtime_.disk.enabled()) runtime_.disk.each_live(want_adapter, offer_disk);
     runtime_.conversations->each_checkpoint(want_adapter, [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) {
         offer(held, imgs, [] { return std::string("a checkpoint parked in RAM"); });
     });
@@ -193,7 +193,7 @@ Flow Request::restore() {
     };
     if (in_slot) {
         slot_draft_out();
-        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.adapter_cached, std::move(runtime_.checks)};
+        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.live_no_disk, runtime_.adapter_cached, std::move(runtime_.checks)};
         runtime_.solo_out = &solo_book;   // idle while this request works in its slot
         slot_swapped = true;
         BSlot& sb = runtime_.bs[(size_t) slot_b];
@@ -201,11 +201,13 @@ Flow Request::restore() {
         runtime_.live_imgs.clear();
         runtime_.checks.clear();
         runtime_.live_ok = false;
+        runtime_.live_no_disk = false;
         runtime_.adapter_cached = sb.adapter;
         if (sb.cached) {
             runtime_.live = sb.ids;
             runtime_.live_imgs = sb.imgs;
             runtime_.live_ok = runtime_.o.prompt_cache > 0;
+            runtime_.live_no_disk = sb.no_disk;
             runtime_.checks = std::move(sb.checks);
             if (!slot_draft_in(slot_b)) runtime_.live_ok = false;
             take_partial(sb);
@@ -225,6 +227,7 @@ Flow Request::restore() {
         runtime_.live = std::move(s0.ids);
         runtime_.live_imgs = std::move(s0.imgs);
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
+        runtime_.live_no_disk = s0.no_disk;
         runtime_.adapter_cached = s0.adapter;
         merge_slot_checkpoints(s0.checks, runtime_.checks,
                                [](const int32_t* a, size_t n_ids, const int32_t* b) {
@@ -290,7 +293,7 @@ Flow Request::restore() {
         in_live = parked.live;
         // the disk tier, when it holds a longer start than every other source: read back cut at its match, after the
         // RAM guard's wait below (the read takes RAM)
-        on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_adapter)
+        on_disk = !req_no_disk && runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_adapter)
                            : basalt::core::ConversationStore::Match{};
         from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     };
@@ -550,6 +553,7 @@ Flow Request::restore() {
                 slot_tokens = (int64_t) source.ids.size();
             }
             runtime_.live_imgs = slot_ck != nullptr ? slot_ck->imgs : runtime_.bs[(size_t) slot_source].imgs;
+            runtime_.live_no_disk = source.no_disk;
             resume = slot_tokens;
             from_live = true;
             basalt::log::info("basalt batch", "slot %d gave back %lld tokens of this conversation (%s) in "
@@ -589,6 +593,7 @@ Flow Request::restore() {
         for (const ConvCheckpoint& c : incoming->checkpoints)
             if (is_stride(c) ? (int64_t) c.ids.size() == in_tokens : (int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
         runtime_.adapter_cached = incoming->adapter;
+        runtime_.live_no_disk = incoming->no_disk;
         resume = in_tokens;
         from_live = in_live;
         return_incoming();
@@ -597,6 +602,7 @@ Flow Request::restore() {
         runtime_.live_imgs = std::move(incoming->live.imgs);
         adopt_checkpoints();
         runtime_.adapter_cached = incoming->adapter;
+        runtime_.live_no_disk = incoming->no_disk;
         resume = in_tokens;
         from_live = in_live;
         retain_image();
@@ -655,7 +661,9 @@ Flow Request::restore() {
     if (resume == 0) {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
+        runtime_.live_no_disk = false;
     }
+    if (req_no_disk) runtime_.live_no_disk = true;
     runtime_.trim_check_pool(/*strides_only=*/true);   // the copies a slot or a parked conversation gave count too
     draft_begin();
     mark_first_phase(FirstTokenTiming::Restore);
