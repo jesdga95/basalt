@@ -198,7 +198,8 @@ each card holds half the attention heads, KV heads and MLP width, and half of ev
 and the attention's output projection are whole on both. The embedding, head, final norm and drafter stay on the main card, but
 for half of the drafter's MLPs and of the head it scores its candidates with, which the second card holds and runs (0.86 GiB);
 the image encoder runs on the main card. Decode windows run both cards (the drafter's tree is verified over both halves) and
-prompt chunks run two at a time over the sharded W4A4 projections. Partial sums cross as 10-bit codes with a BF16
+prompt chunks run two at a time over the sharded W4A4 projections. They stay at 2,048 positions (and the rings at 4,096): with two
+sets of buffers on each card, 4,096 took 1.3 GiB from the KV pool and read prompts no faster. Partial sums cross as 10-bit codes with a BF16
 scale per 32 values, a prompt's attention as NVFP4 rows: straight into the other card's memory when CUDA peer access works both
 ways, through page-locked memory otherwise. Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
 values (`fp16`, `int8`, `fp8` and
