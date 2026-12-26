@@ -306,6 +306,14 @@ size_t Session::running_bytes() const {
     return m_.tp2() ? 4 + 2 * one : one;   // a tensor pair: its 4-byte head, then each card's half of the heads
 }
 
+void Session::running_view(core::RunningState& st, bool marked) const {
+    const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
+    st.regions.push_back({marked ? gs_win_ : gs_, gs_floats_ * 4});
+    st.regions.push_back({marked ? rec_in_ : gconv_, conv});
+    if (m_.mtp()) st.regions.push_back({marked ? tap_ : h_last_, (size_t) g_.n_embd * 4});
+    st.stream = stream_;
+}
+
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (pos < 0) return {model::Status::Error, "mistral5: a negative checkpoint position"};
     std::string err;
@@ -315,12 +323,9 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
     }
-    const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
-    st.regions.push_back({gs_, gs_floats_ * 4});
-    st.regions.push_back({gconv_, conv});
-    if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
-    st.stream = stream_;
+    running_view(st, false);
     if (m_.tp2()) {
+        const size_t conv = st.regions[1].bytes;
         st.head = {'T', 'P', '2', 1};
         st.peer_regions.push_back({r1_.gs, gs_floats_ * 4});
         st.peer_regions.push_back({r1_.gconv, conv});

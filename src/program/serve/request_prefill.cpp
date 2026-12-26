@@ -118,7 +118,13 @@ Flow Request::read_prompt() {
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
-    std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
+    // The end of the system prompt needs no stop of its own where the model saves its state on the way. A part short enough
+    // to be read as decode windows keeps the stop.
+    root_inside = root_at - at > kWindowReadMax && root_at < (turn_at > 0 ? turn_at : n - 1) && ppl == nullptr &&
+                          runtime_.req_imgs.empty() && runtime_.slot_session(0).checkpoints_inside()
+                      ? root_at
+                      : -1;
+    std::vector<int64_t> stops{root_inside > 0 ? -1 : root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     std::sort(stops.begin(), stops.end());
     // the last window of the last windowed part carries the last prompt token too: the first generated
