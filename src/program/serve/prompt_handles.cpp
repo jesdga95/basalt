@@ -12,7 +12,7 @@ const std::vector<int32_t>* Runtime::idle_ids(int b) const {
     return bs[(size_t) b].cached && !bs[(size_t) b].ids.empty() ? &bs[(size_t) b].ids : nullptr;
 }
 
-std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media) const {
+std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media, uint64_t want_adapter) const {
     std::vector<SlotMeet> out(bs.size());
     const auto bytes = [this](int32_t id) { return token_bytes(id); };
     const int64_t n = (int64_t) prompt.size();
@@ -21,10 +21,14 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         const std::vector<int32_t>* h = idle_ids((int) b);
         if (h == nullptr) continue;
         out[b].held = (int64_t) h->size();
+        const bool solo0 = b == 0 && slot0_solo() && live_ok && !live.empty();
+        // A slot holding another adapter's KV cannot be restored for this request: keep `held` real (so pick_slot
+        // avoids evicting it when another slot is free) but report match 0.
+        const uint64_t slot_ad = solo0 ? solo_adapter() : bs[b].adapter;
+        if (slot_ad != want_adapter) continue;
         const int64_t shared = shared_start(prompt.data(), n, h->data(), (int64_t) h->size());
         int64_t match = slot_cover(prompt.data(), n, h->data(), (int64_t) h->size(), shared,
                                    !media && text_tokenizer_note.empty(), bytes);
-        const bool solo0 = b == 0 && slot0_solo() && live_ok && !live.empty();
         const auto& himgs = solo0 ? live_imgs : bs[b].imgs;
         if (media && first_media >= 0 && himgs.empty() && text_tokenizer_note.empty() && match < n - 1) {
             const HeldMeet m = meet_held(prompt.data(), n, h->data(), (int64_t) h->size(), true, bytes);
@@ -121,6 +125,19 @@ void Runtime::drain_partial_releases() {
     }
 }
 
+// The adapter whose slots a PMATCH line's request can go on in, as its GEN line resolves the name: without one it is the
+// engine's unnamed adapter, where it has one. A decode-only vector's prompts are the base model's.
+uint64_t Runtime::match_adapter(const std::string& words) {
+    std::istringstream rest(words);
+    std::string tok, name;
+    while (rest >> tok)
+        if (tok.rfind("adapter=", 0) == 0) name = tok.substr(8);
+    bool known = false;
+    const uint64_t id = adapter_id(name, known);
+    if (!known) return kNoAdapter;
+    return adapter_decode_only(id) ? 0 : id;
+}
+
 void Runtime::prompt_command(const std::string& cmd) {
     if (cmd.rfind("PFREE ", 0) == 0) {
         prompt_free_input(cmd);
@@ -128,7 +145,9 @@ void Runtime::prompt_command(const std::string& cmd) {
         return;
     }
     drain_partial_releases();
-    const uint64_t handle = std::strtoull(cmd.c_str() + 6, nullptr, 10);
+    char* end = nullptr;
+    const uint64_t handle = std::strtoull(cmd.c_str() + 6, &end, 10);
+    const uint64_t want_adapter = match_adapter(end);
     HeldPrompt p;
     {
         std::lock_guard<std::mutex> lk(gent_mu);
@@ -141,7 +160,7 @@ void Runtime::prompt_command(const std::string& cmd) {
         p = it->second;
     }
     std::string reply = "PMATCH " + std::to_string((unsigned long long) handle);
-    for (const SlotMeet& m : slot_meets(p.ids, p.media))
+    for (const SlotMeet& m : slot_meets(p.ids, p.media, want_adapter))
         reply += " " + std::to_string((long long) m.match) + ":" + std::to_string((long long) m.held) +
                  (m.turn ? ":turn" : "");
     std::printf("%s\n", reply.c_str());
@@ -149,7 +168,9 @@ void Runtime::prompt_command(const std::string& cmd) {
 }
 
 void Runtime::left_command(const std::string& cmd) {
-    const uint64_t handle = std::strtoull(cmd.c_str() + 5, nullptr, 10);
+    char* end = nullptr;
+    const uint64_t handle = std::strtoull(cmd.c_str() + 5, &end, 10);
+    const uint64_t want_adapter = match_adapter(end);
     HeldPrompt p;
     {
         std::lock_guard<std::mutex> lk(gent_mu);
@@ -158,8 +179,9 @@ void Runtime::left_command(const std::string& cmd) {
         p = it->second;
     }
     int64_t held = 0;
-    for (const SlotMeet& m : slot_meets(p.ids, p.media)) held = std::max(held, m.match);
-    if (conversations && !p.media) held = std::max(held, conversations->best(p.ids, {}, 0).tokens);
+    for (const SlotMeet& m : slot_meets(p.ids, p.media, want_adapter)) held = std::max(held, m.match);
+    if (conversations && !p.media && want_adapter != kNoAdapter)
+        held = std::max(held, conversations->best(p.ids, {}, want_adapter).tokens);
     std::printf("LEFT %llu %lld\n", (unsigned long long) handle, (long long) held);
     std::fflush(stdout);
 }

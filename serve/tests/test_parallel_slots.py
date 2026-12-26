@@ -8,6 +8,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from serve.engine.process import ProcessEngine
+from serve.prompt import ADAPTER_KEY
 from serve.tests import test_parallel
 
 
@@ -126,6 +127,35 @@ class ParallelSlots(test_parallel.ParallelCase):
         self.assertEqual(len(covered), 1, meet)
         self.assertEqual(meet[covered[0]], len(a) + len(first) - 1)
         self.assertEqual(self.engine.pick_slot(meet, n), covered[0])
+
+    def test_a_match_names_the_adapter_its_run_names(self):
+        """LEFT and PMATCH ask for the same adapter as GEN, including after a yield."""
+        self.start(3, left=True)
+        sent, send = [], self.engine._send
+        self.engine._send = lambda line, **kw: (sent.append(line), send(line, **kw))[1]
+        cancel = threading.Event()
+
+        def run(text, sampling):
+            return list(self.engine.generate(list(text), 64, sampling, cancel))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            bg = pool.submit(run, b"background LONGREPLY", {})
+            self._wait_log(lambda p: p[0] == "GEN", "background generation")
+            long = pool.submit(run, b"long " * 600, {ADAPTER_KEY: "Qwen4%20pi"})
+            self._wait_log(lambda p: p[0] == "BGEN" and int(p[2]) > 1000 and int(p[3]) > 0, "long admission")
+            run(b"short", {})
+            long.result()
+            bg.result()
+        self.assertTrue(any(x.startswith("YIELD ") for x in self.log.read_text().splitlines()))
+        runs = {}                                       # a prompt's handle -> whether its GEN lines name the adapter
+        for line in sent:
+            if "GEN " in line.split("#")[0] and "#" in line:
+                runs.setdefault(int(line.rsplit("#", 1)[1].split("+")[0]), set()).add(" adapter=Qwen4%20pi " in line)
+        matches = [line.split() for line in sent if line.startswith("PMATCH ")]
+        named = [m for m in matches if runs.get(int(m[1])) == {True}]
+        self.assertTrue(named, sent)
+        self.assertIn(f"LEFT {named[0][1]} adapter=Qwen4%20pi", sent)
+        for m in matches:
+            self.assertEqual(m[2:], ["adapter=Qwen4%20pi"] if runs.get(int(m[1])) == {True} else [], (m, sent))
 
     def test_a_failed_window_names_its_error(self):
         # a batch window fails while every request reads its own slot's lines, so no request reads the engine's ERR
