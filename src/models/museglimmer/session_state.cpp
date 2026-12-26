@@ -244,6 +244,8 @@ void Session::kv_trim(int64_t positions) {
         split_sync();
         clear_graphs();
         draft_reset(0);   // the drafter's rings go with the fixed region
+    } else if (ds_ && positions < ds_->end) {
+        ds_->rewind(positions);
     }
     for (int c = 0; c < m_.cut().cards(); ++c) {
         const core::OnDevice on(m_.device_of(c));
