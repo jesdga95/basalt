@@ -1,6 +1,7 @@
 """One long start shared by several slots of a running Mistral 5 server, greedy: a first chat reads a filler text with hidden
-passphrases, then a chat for every other slot asks for another of them at the same time. Prints each chat's prompt and reused
-tokens, its time to the first token and whether its passphrase came back; fails when one is wrong or read its start again.
+passphrases, then a chat for every slot asks for one of them at the same time, so all but one must copy the start from
+another slot. Prints each chat's prompt and reused tokens, its time to the first token and whether its passphrase came back;
+fails when one is wrong or read its start again.
 
     python tools/mistral5_slot_gate.py --base http://127.0.0.1:PORT --tokens 8192 --slots 4
 
@@ -36,7 +37,8 @@ def ask(base, text, which, timeout):
                     first = time.time() - start
                 answer += delta.get("content") or ""
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-    return usage.get("prompt_tokens", 0), cached, first or 0.0, CODES[which] in answer
+    named = [code for code in CODES if code in answer]
+    return usage.get("prompt_tokens", 0), cached, first or 0.0, named == [CODES[which]]
 
 
 def main() -> int:
@@ -54,7 +56,7 @@ def main() -> int:
     text = "".join(lines)
     runs = [ask(a.base, text, 0, a.timeout)]
     with ThreadPoolExecutor(a.slots) as pool:
-        runs += pool.map(lambda i: ask(a.base, text, i, a.timeout), range(1, a.slots))
+        runs += pool.map(lambda i: ask(a.base, text, i, a.timeout), range(a.slots))
     failed = 0
     for i, (prompt, cached, first, right) in enumerate(runs):
         ok = right and (i == 0 or cached >= a.min_reuse * prompt)
