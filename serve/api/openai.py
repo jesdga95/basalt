@@ -23,6 +23,16 @@ def checked_return_progress(req: dict) -> bool:
     return bool(value) and bool(req.get("stream"))
 
 
+def checked_timings_per_token(req: dict) -> bool:
+    """llama.cpp's `timings_per_token`: true attaches a live `timings` — the answer's tokens and milliseconds so far —
+    to the chunks of a stream, so a client shows the speed while they arrive; the finish chunk keeps the engine's
+    exact figures. ValueError (a 400 before streaming) for anything but a boolean."""
+    value = req.get("timings_per_token")
+    if value is not None and not isinstance(value, bool):
+        raise ValueError(f"timings_per_token: expected a boolean, not {value!r}")
+    return bool(value) and bool(req.get("stream"))
+
+
 def checked_n(req: dict) -> None:
     """`n`: this server answers one choice per request (the engine generates one sequence), so anything but 1 is a
     400 before streaming rather than a silently shorter reply."""
@@ -74,11 +84,28 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             lps.clear()
             lps_reasoning.clear()
             lps_tools.clear()
-        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [choice]}
+        c = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+             "choices": [choice]}
+        if per_token:
+            t = live_timings()
+            if t is not None:
+                c["timings"] = t                   # the finish path overwrites this with the engine's exact figures
+        return c
 
     progress = checked_return_progress(req)
     sent = None                                    # the last prompt_progress sent
+    per_token = checked_timings_per_token(req)
+
+    def live_timings():
+        """The `timings` shape with the answer's progress so far, from the request's live state; None before the
+        first token, so the reading chunks keep carrying only their `prompt_progress`."""
+        if live is None or live.t_decode is None:
+            return None
+        ms = (time.monotonic() - live.t_decode) * 1000
+        decoded = live.decoded
+        return {"prompt_n": len(ids) if ids is not None else 0, "predicted_n": decoded,
+                "predicted_ms": round(ms, 1),
+                "predicted_per_second": round(decoded / (ms / 1000), 1) if decoded and ms > 0 else None}
 
     def progress_chunk(final=False):
         """llama.cpp's way: a chunk with an empty assistant delta that carries `prompt_progress`; None when it says

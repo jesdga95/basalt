@@ -74,6 +74,13 @@ progress is `processed / total`, the timed progress `(processed - cache) / (tota
 delta `{"role": "assistant", "content": null}`; the last one has `processed` equal to `total`. Without the field, or when it is
 `false`, the stream is unchanged; a value that is not a boolean is a 400.
 
+## Live timings
+
+A streamed Chat Completions request with `timings_per_token: true` (llama.cpp's field) gets `timings` on every chunk after the
+first token: the answer's progress so far, in llama.cpp's names — `prompt_n`, `predicted_n`, `predicted_ms`,
+`predicted_per_second` — measured by the server from the first token. The finish chunk keeps the engine's exact figures. Without
+the field, or when it is `false`, the stream is unchanged; a value that is not a boolean is a 400.
+
 ## Logprobs
 
 A request can ask for each generated token's log probability and the likeliest tokens at its place. The engine computes them

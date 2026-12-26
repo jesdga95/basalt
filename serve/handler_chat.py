@@ -15,7 +15,7 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bia
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import checked_sampling
 from serve.frontend import anthropic_to_messages
-from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
+from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, checked_timings_per_token, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
@@ -42,6 +42,7 @@ class ChatRoutes:
         include_usage = checked_stream_options(req)       # and a stream_options that is not an object
         self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
         checked_return_progress(req)                      # and a return_progress that is not a boolean
+        checked_timings_per_token(req)                    # and a timings_per_token that is not a boolean
         max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
             tools, req.get("tool_choice"), req.get("tools"), req.get("response_format"),
