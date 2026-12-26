@@ -501,6 +501,12 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 }
 
+void Gemm::set_stream(void* stream) {
+    stream_ = stream;
+    note(cublasSetStream((cublasHandle_t) handle_, (cudaStream_t) stream), "cublasSetStream");
+    note(cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes_), "cublasSetWorkspace");   // (reset by the call above)
+}
+
 bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     // every failure names the call and the real status, so "no VRAM" can be told from a broken install
     int dev = 0;

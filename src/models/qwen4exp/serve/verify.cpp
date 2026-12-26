@@ -202,6 +202,7 @@ int Engine::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
+    split_read_share();
     // A lone active slot can bind the solo graphs even on a multi-slot server. Batched commits
     // still use the segmented kernels, whose per-slot bound is independent of the solo width.
     const int segment = std::min(o.spec, basalt::kernels::kSegMaxT);

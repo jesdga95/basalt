@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "pool_floor_room.hpp"
+#include "prompt_read.hpp"
 #include "regrow_refill.hpp"
 #include "session.hpp"
 #include "slot_back.hpp"

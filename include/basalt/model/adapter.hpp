@@ -225,9 +225,21 @@ public:
     /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
     /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.
     virtual int prefill_alone_min_rows() const { return 0; }
+    /// The fewest rows a chunk of a longer read holds while other slots decode; with one, the cuts lie multiples of 256 rows
+    /// from the read's start, off the grid. Under half of prefill_window_rows. 0: the first and last chunks are what the grid leaves.
+    virtual int prefill_running_min_rows() const { return 0; }
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
+    /// The position the next chunks read from (what the slot holds past it is replaced) and whether the request brings
+    /// pictures: told before the read is planned.
+    virtual void prefill_from(int64_t pos, bool pictures) { (void) pos; (void) pictures; }
+    /// Whether a chunk read beside the windows is paced by the step budget (model/beside.hpp). false: the rounds run as
+    /// soon as they are ready and the chunk is never held, the card's stream priorities sharing it between them.
+    virtual bool prefill_beside_paced() const { return true; }
+    /// Called on the serving thread at every turn of a beside read's loop, between rounds: a model whose chunk posts work
+    /// that must not run beside a window (state the windows also use) runs it here.
+    virtual void beside_service() {}
     /// The prompt tokens such a read may take between two rounds of the running slots (beside.hpp). A model whose chunk holds the
     /// card long for its tokens returns fewer than the default, so that the slots do not wait for it.
     virtual int64_t beside_step_tokens() const { return kStepTokens; }
