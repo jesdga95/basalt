@@ -143,7 +143,7 @@ struct CommonOptions {
     int mtp_max_t = model::flag_default::mtp_max_t;
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
-    /// fixed costs, and DeepSeek's drafter keeps a fixed set of experts, so greedy requests replayed one at a time repeat
+    /// fixed costs, and a drafter that moves its experts keeps a fixed set, so greedy requests replayed one at a time repeat
     /// their text and expert placement.  For benchmarks.
     bool reproducible = false;
     std::string spec_oracle;
