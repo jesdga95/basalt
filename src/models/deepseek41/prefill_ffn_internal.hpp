@@ -196,7 +196,7 @@ private:
     bool issue_next(std::string& err);
     bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
                       std::string& err, cudaEvent_t input_ready);
-    void stop_prefetch();
+    cudaError_t stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
     bool stage_next(int il, std::string& err);

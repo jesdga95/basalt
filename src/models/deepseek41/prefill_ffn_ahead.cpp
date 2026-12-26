@@ -795,14 +795,21 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             if (!issue_next(err)) return false;
     }
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, peer_acc);
-    if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {   // the pinned ring is shared: this card leaves no
-        stop_prefetch();                                       // read of it queued for the other card's turn
-        cudaStreamSynchronize(copy_);
+    if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
+        // The next card reuses the pinned ring. Drain the copies even when the event could not be recorded.
+        const cudaError_t recorded = stop_prefetch();
+        const cudaError_t drained = cudaStreamSynchronize(copy_);
+        if (recorded != cudaSuccess || drained != cudaSuccess) {
+            err = std::string("deepseek41: releasing the prompt ring: ") +
+                  cudaGetErrorString(recorded != cudaSuccess ? recorded : drained);
+            return false;
+        }
     }
     return true;
 }
 
-void PrefillFfnImpl::stop_prefetch() {
+cudaError_t PrefillFfnImpl::stop_prefetch() {
+    cudaError_t recorded = cudaSuccess;
     if (pf_th_.joinable()) {
         {
             std::lock_guard<std::mutex> lk(pf_mu_);
@@ -810,9 +817,10 @@ void PrefillFfnImpl::stop_prefetch() {
         }
         pf_cv_.notify_all();
         pf_th_.join();
-        cudaEventRecord(ring_free_, copy_);   // a chunk that ended early leaves copies out of the ring
+        recorded = cudaEventRecord(ring_free_, copy_);   // a chunk that ended early leaves copies out of the ring
     }
     pf_on_ = false;
+    return recorded;
 }
 
 // Blobs of the pack's file, around the file cache; all have landed on return. The read-ahead's thread and the plain path
