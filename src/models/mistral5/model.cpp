@@ -792,20 +792,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     prompt_peer_windows_ = !tier_->peers().empty() && !req.reproducible && !req.diag_tier_frozen &&
                            prompt_peer_resident(tier_->gpu_slots(), (int64_t) pack_.geo.n_expert * pack_.geo.n_moe,
                                                 tier_->peer_homes(), pack_.geo.n_expert);
-    // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
-    // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
-    // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of
-    // now: copies beside the homes that a shrink drops free far more than their staging takes (every layer against two).
+    // Prompt staging may drop every temporary copy. Size both banks for the experts
+    // outside permanent homes. Session::ensure credits reclaimable copies once.
     if (tier_->main_card_homes() == 0) prompt_reserve_bytes_ = 0;
     if (prompt_reserve_bytes_ > 0) {
-        int max_off = 0;
-        const int layers = (int) pack_.experts.size();
-        for (int l = 0; l < layers; ++l) {
-            int off = 0;
-            for (int e = 0; e < pack_.geo.n_expert; ++e)
-                off += tier_->locate(l, e).dev == nullptr;
-            max_off = std::max(max_off, off);
-        }
+        const int max_off = std::max(0, pack_.geo.n_expert - tier_->main_card_homes());
         prompt_reserve_bytes_ += 2ull * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
