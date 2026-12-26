@@ -419,6 +419,10 @@ void test_pending_utf8_guard() {
         }
     }
     check(any_finite, "hard-ban pending_utf8_bias falls back instead of collapsing all logits to -inf");
+    const uint8_t mixed[] = {0xE3u, 0x84u};
+    sv.pending_utf8_bias(mixed, 2, no_bias, kScriptCJK | kScriptHangul, true, fb);
+    check(fb[0] == 0.0f && std::isinf(fb[10]) && std::isinf(fb[11]),
+          "fallback cannot complete a banned Bopomofo or Hangul character");
 }
 
 }  // namespace

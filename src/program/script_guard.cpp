@@ -360,8 +360,12 @@ void ScriptVocab::pending_utf8_bias(const uint8_t* pending, uint8_t pending_len,
         if (out[i] > -std::numeric_limits<float>::infinity()) ++allowed_count;
     }
     if (hard_ban && allowed_count == 0) {
-        // Fallback so an uncompletable pending prefix can never collapse all logits to -inf.
-        combined_bias(req_bias, banned_mask, hard_ban, out);
+        // Start a fresh sequence if none can continue this prefix. A continuation may look
+        // harmless by itself but complete a banned character with the pending bytes.
+        for (size_t i = 0; i < n; ++i) {
+            if ((utf8_flags_[i] & kUtf8StartsCont) == 0 && (scripts_[i] & banned_mask) == 0)
+                out[i] = i < req_bias.size() ? req_bias[i] : 0.0f;
+        }
     }
 }
 
