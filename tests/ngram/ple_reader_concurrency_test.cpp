@@ -280,8 +280,13 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
             pages.insert({first % 4, first});
             pages.insert({first % 4, (kHeader + (uint64_t) r * rb + rb - 1) / ng::PAGE});
         }
-        CHECK(plain.snapshot().reads == pages.size(), "%llu reads for %zu pages",
-              (unsigned long long) plain.snapshot().reads, pages.size());
+        // where the reader cannot open its file again it reads undivided, each page once
+        std::set<uint64_t> once;
+        for (const auto& p : pages) once.insert(p.second);
+        const uint64_t reads = plain.snapshot().reads;
+        const bool reopens = std::filesystem::exists("/proc/self/fd");
+        CHECK(reads == pages.size() || (!reopens && reads == once.size()), "%llu reads for %zu pages, %zu undivided",
+              (unsigned long long) reads, pages.size(), once.size());
         rd.set_injected_delay_us(20000);   // closing with a wide ticket in flight
         const std::vector<uint32_t> last = window_rows(rng, 1500);
         std::vector<uint8_t> left(last.size() * rb);

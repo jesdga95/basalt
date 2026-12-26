@@ -241,9 +241,17 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
 
 bool DirectFile::open_again(const DirectFile& other, const std::string& path, std::string& err, int workers) {
     if (!other.is_open()) { err = "DirectFile: not open: " + path; return false; }
-    // `other` shares no delete access, so its file cannot be renamed or replaced while it is open.
-    // The path must not lead through a link that is pointed elsewhere meanwhile.
-    return open(path, err, workers, /*mapped_elsewhere=*/!other.impl_->no_buffering);
+    if (!open(path, err, workers, /*mapped_elsewhere=*/!other.impl_->no_buffering)) return false;
+    // `other` shares no delete access, so its file cannot be renamed or replaced while it is open, but the path may lead
+    // through a link that points elsewhere by now.
+    FILE_ID_INFO a{}, b{};
+    if (GetFileInformationByHandleEx(other.impl_->file, FileIdInfo, &a, sizeof a) &&
+        GetFileInformationByHandleEx(impl_->file, FileIdInfo, &b, sizeof b) &&
+        a.VolumeSerialNumber == b.VolumeSerialNumber && std::memcmp(&a.FileId, &b.FileId, sizeof a.FileId) == 0)
+        return true;
+    close();
+    err = "DirectFile: not the file that is open: " + path;
+    return false;
 }
 
 bool DirectFile::create_rw(const std::string& path, std::string& err, int workers) {
