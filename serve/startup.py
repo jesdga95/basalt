@@ -41,7 +41,7 @@ class Shared:
 
 @dataclass
 class Slot:
-    name: str                                   # the id /v1/models lists: the alias, else the model file's name
+    model: str | None                           # the configured alias, else unknown until the pack is read
     file: str                                   # the model file's name, a request route too
     state: str = STARTING
     error: str | None = None
@@ -51,13 +51,15 @@ class Slot:
     adapted: list[str] = field(default_factory=list)    # the names of the adapter entries on this model
     views: list = field(default_factory=list)           # their services (serve/adapted.py), once this one is ready
 
-    def answers_to(self, name: str) -> bool:
-        return name == self.name or name == self.file or name in self.names or name in self.adapted
+    @property
+    def name(self) -> str:
+        """The id /v1/models lists. A file standing in for an unknown id is still only a file route."""
+        return self.model or self.file
 
 
 class Registry:
     def __init__(self, entries: list[tuple]):
-        """`entries`: (name, model file name[, configured max_context[, names of its adapter entries]]) of each configured
+        """`entries`: (alias or None, model file name[, configured max_context[, names of its adapter entries]]) of each configured
         model, in order."""
         self.slots = [Slot(e[0], e[1], max_context=int(e[2]) if len(e) > 2 else 0, adapted=list(e[3]) if len(e) > 3 else [])
                       for e in entries]
@@ -66,17 +68,31 @@ class Registry:
         self.fatal: str | None = None           # a failure of the whole start, not of one model: the server ends
 
     def slot_for(self, name) -> Slot | None:
+        """A model or adapter id takes precedence over any file name, even while starting or after a failure."""
+        fallback = None
         if isinstance(name, str):
             for slot in self.slots:
-                if slot.answers_to(name):
+                if name == slot.model or name in slot.adapted:
                     return slot
-        return None
+                if fallback is None and (name == slot.file or name in slot.names):
+                    fallback = slot
+        return fallback
+
+    def service_for(self, name: str):
+        slot = self.slot_for(name)
+        if slot is None or slot.state != READY:
+            return None
+        for view in slot.views:
+            if view.model == name:
+                return view
+        return slot.svc
 
     def ready(self, index: int, svc, views=()) -> None:
         with self.cv:
             slot = self.slots[index]
             slot.views = list(views)
-            slot.state, slot.svc, slot.names, slot.name = READY, svc, svc.served_names(), svc.model
+            slot.svc, slot.names, slot.model = svc, svc.served_names(), svc.model
+            slot.state = READY
             self.cv.notify_all()
 
     def failed(self, index: int, why: str) -> None:
