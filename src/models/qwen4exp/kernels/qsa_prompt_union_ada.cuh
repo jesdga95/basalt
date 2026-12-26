@@ -5,7 +5,7 @@
 //     two int8 halves (128 hi + lo), and a key's four per-64 scales multiply the integer sums;
 //   - PV sums a stage in FP16 and joins the FP32 state a stage at a time.  The probabilities go in over a power of two
 //     set by the stage's largest V scale (prob_unit), so a sum stays inside FP16's range whatever the pool holds and a
-//     small V does not fall under it;
+//     small V does not fall under it.  From a V scale of 8 on the probabilities step more coarsely than FP16's 2^-24;
 //   - K and V of a stage arrive together, a stage ahead, so a stage waits for memory once.
 #pragma once
 
