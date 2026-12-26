@@ -5,6 +5,7 @@ import threading
 import time
 
 from serve.service_core import done_line, prompt_tokens_seen, request_timings
+from serve.util.energy import request_generation
 
 
 _COUNTER_GROUPS = (("drafts_offered", "drafts_accepted"), ("hits", "lookups"), ("offloaded",), ("file_reads",))
@@ -19,6 +20,7 @@ class ServiceFinish:
             self.status["queued"] -= 1
             self.waiting.pop(id(wait_key), None)
             st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
+                      energy_j=0.0, energy_gen=request_generation(),
                       generated=0, started=time.time(), first_token=None, tool=None, tail="",
                       path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
                       window_tokens=None, pass_counts={},
@@ -113,8 +115,10 @@ class ServiceFinish:
         seen = prompt_tokens_seen(len(ids), last)   # less than len(ids) when cancelled mid-read
         account = self.accounting
         account.requests_done += 1
+        energy_j = st.pop("energy_j", None) or 0.0      # what the meter charged this request while it ran
         for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
-                         ("prompt_ms", last.get("prompt_ms") or 0.0), ("decode_ms", last.get("decode_ms") or 0.0)):
+                         ("prompt_ms", last.get("prompt_ms") or 0.0), ("decode_ms", last.get("decode_ms") or 0.0),
+                         ("energy_j", energy_j)):
             account.totals[key] += add
         account._save_totals()
         if st.get("slot") is not None:
@@ -139,7 +143,7 @@ class ServiceFinish:
             "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
             "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
             "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
-            "prompt_ms": last.get("prompt_ms"),
+            "prompt_ms": last.get("prompt_ms"), "energy_j": round(energy_j, 1),
             "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
             if n and last.get("generated") and last.get("decode_ms") else None,
             "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,

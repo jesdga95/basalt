@@ -364,7 +364,8 @@ class ServiceCore:
         self.pool_gpu = None
         self.history = collections.deque(maxlen=500)    # finished requests, newest last
         self.requests_done = 0                           # finished requests since start
-        self.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}   # their sums
+        from serve.totals import totals_zero
+        self.totals = totals_zero()                   # their sums
         from serve.prometheus import PromStats
         self.prom = PromStats()                          # latency histograms & finish/draft totals for /metrics
         self.totals_path = None                          # persistent counters file (None: this start only)
@@ -416,7 +417,7 @@ class ServiceCore:
             with self.status_lock:
                 snap = {"since": int(self.totals_since), "requests": self.requests_done, **self.totals}
                 merged = totals_add_saved(snap, saved)
-                for k in ("prompt", "reused", "written", "prompt_ms", "decode_ms"):
+                for k in self.totals:                 # every counter the totals dict carries, energy included
                     if k in merged:
                         self.totals[k] = merged[k]
                 if "requests" in merged:
@@ -536,3 +537,9 @@ class ServiceCore:
                   flush=True)
             return room
         return budget
+
+    def card_indices(self) -> frozenset:
+        """The cards this replica's own work draws from: its engine's cards (one per replica in a pool, several for a
+        model spanning cards) and its numbered vision sidecar's, when it has one."""
+        return frozenset([*(getattr(self, "gpu_indices", None) or [int(getattr(self, "gpu_index", 0) or 0)]),
+                          *([self.vision_card] if self.vision_card is not None else [])])

@@ -11,7 +11,7 @@ from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.service import Service
-from serve.totals import totals_write_file
+from serve.totals import TOTALS_KEYS, totals_write_file
 from serve.util.text import ByteTokenizer
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
@@ -96,6 +96,8 @@ class TotalsUptime(unittest.TestCase):
         self.assertEqual(self.request("/api/totals-reset", {})["status"], "reset")
         metrics = self.request("/metrics")
         self.assertEqual(metrics["totals"]["requests"], 0)
+        self.assertEqual({k: 0 for k in TOTALS_KEYS}, {k: metrics["totals"].get(k) for k in TOTALS_KEYS},
+                         "a closed window still carries every counter, so the next request has one to add to")
         self.assertGreaterEqual(metrics["totals"]["since"], reset_start)
         self.assertEqual(json.loads(self.saved_path.read_text(encoding="utf-8"))["since"], metrics["totals"]["since"])
         self.assertEqual(self.request("/v1/status")["started"], self.started)

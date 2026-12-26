@@ -20,7 +20,7 @@ from serve.engine.process import ProcessEngine
 from serve.engine.process_lines import PreemptClock
 from serve.frontend import ChatTemplate
 from serve.handler import serve
-from serve.prometheus import QUEUE_BUCKETS, Peaks, PromStats, note_peaks, render_prometheus
+from serve.prometheus import QUEUE_BUCKETS, Peaks, PromStats, note_sample, render_prometheus
 from serve.service import Service
 from serve.service_status import pool_kv
 from serve.tests.test_prometheus import assert_valid_prometheus
@@ -222,7 +222,7 @@ class Server(unittest.TestCase):
             t.start()
         deadline = time.monotonic() + 30
         while any(t.is_alive() for t in threads) and time.monotonic() < deadline:
-            note_peaks(self.router)                           # the sampler's tick
+            note_sample(self.router)                          # the sampler's tick
             time.sleep(0.01)
         for t in threads:
             t.join(5)
