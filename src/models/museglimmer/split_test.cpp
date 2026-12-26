@@ -512,13 +512,17 @@ int main() {
             add("ffn_up", 19968, 6656, 48);
             add("ffn_down", 6656, 19968, 48);
         }
-        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(8704, 6656, 56)) +
+        const uint64_t unpacked_layer = basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(8704, 6656, 56)) +
                                         basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(6656, 4096, 56)) +
                                         2 * basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(19968, 6656, 48)) +
                                         basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(6656, 19968, 48));
+        LayerSlab stq_slab;
+        check(make_layer_slab(ps, 3, stq_slab), "STQ global layer packs into one device slab");
+        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(stq_slab.slab_bytes);
+        check(expected_layer < unpacked_layer, "STQ layer slab saves 2 MiB cudaMalloc rounding over 5 separate blobs");
         const basalt::model::SplitSpec ss = split_spec_of(ps, 8192, KvType::I8, c, 0, 0, kSplitMargin);
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
-        check(ss.layer[3] == expected_layer + 2 * gcell * 8192, "STQ global layer bytes include all 5 STQ blobs + KV");
+        check(ss.layer[3] == expected_layer + 2 * gcell * 8192, "STQ global layer bytes match packed STQ slab + KV");
         const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, false), pp_stq = PromptPath::bytes(ps.geo, false, true);
         check(pp_stq > pp_nv && (pp_stq - pp_nv) < 40 * (1ull << 20),
               "PromptPath::bytes aliases STQ activation scratch (< 40 MiB delta vs NVFP4)");
