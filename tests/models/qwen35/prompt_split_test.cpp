@@ -9,6 +9,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/program/gpu_select.hpp"
 #include "models/qwen35/adapter.hpp"
 
 #include <cstdio>
@@ -67,6 +68,8 @@ struct Read {
 basalt::model::GpuCards two_cards(basalt::program::GpuMode mode, int same_dev = -1) {
     basalt::model::GpuCards c;
     c.mode = mode;
+    bool known = false;
+    const auto visible = program::visible_gpus(known);
     for (int d = 0; d < 2; ++d) {
         basalt::model::GpuCards::Card k;
         k.device = same_dev >= 0 ? same_dev : d;
@@ -80,7 +83,8 @@ basalt::model::GpuCards two_cards(basalt::program::GpuMode mode, int same_dev = 
         k.info.cc_minor = mi;
         k.info.name = "CUDA" + std::to_string(k.device);
         // Match the CLI's bandwidth split. Missing rates give unlike cards equal shares.
-        k.info.mem_gbps = core::device_mem_bytes(k.device) / 1e9;
+        if (known && (size_t) k.device < visible.size()) k.info.mem_gbps = visible[(size_t) k.device].mem_gbps;
+        if (k.info.mem_gbps <= 0) k.info.mem_gbps = core::device_mem_bytes(k.device) / 1e9;
         size_t free_b = 0, total_b = 0;
         int prev_dev = 0;
         cudaGetDevice(&prev_dev);
