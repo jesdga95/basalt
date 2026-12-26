@@ -30,10 +30,9 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         int64_t match = slot_cover(prompt.data(), n, h->data(), (int64_t) h->size(), shared,
                                    !media && text_tokenizer_note.empty(), bytes);
         const auto& himgs = solo0 ? live_imgs : bs[b].imgs;
-        if (media && first_media >= 0 && himgs.empty() && text_tokenizer_note.empty() && match < n - 1) {
+        if (media && first_media >= 0 && text_tokenizer_note.empty() && match < n - 1) {
             const HeldMeet m = meet_held(prompt.data(), n, h->data(), (int64_t) h->size(), true, bytes);
-            if (respell_before_media(m, first_media) &&
-                !respell_introduces_pad(h->data(), shared, m, o.image_pad_id, o.video_pad_id))
+            if (respell_keeps_pads(prompt.data(), h->data(), m, !himgs.empty(), o.image_pad_id, o.video_pad_id))
                 match = std::max(match, std::min(m.held, n - 1));
         }
         // a checkpoint the prompt continues: the slot's canonical history, past the reply the model wrote in tokens

@@ -216,7 +216,7 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
         sh1 = std::make_unique<Shared>();
-        if (!sh1->init(m, rows, false, err, false) || !sh1->prompt.init(m, err)) {
+        if (!sh1->init(m, rows, Shared::Role::Later, err) || !sh1->prompt.init(m, err)) {
             err = "CUDA" + std::to_string(devs[1]) + ": " + err;
             return false;
         }

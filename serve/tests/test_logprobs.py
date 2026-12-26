@@ -133,6 +133,54 @@ class ChannelRules(unittest.TestCase):
         out = c.token(lp("</think>"), "reasoning", "content", [Event("reasoning", "\n")])
         self.assertEqual([(ch, e["token"]) for ch, e, _ in out], [("reasoning", "\n")])
 
+    def test_split_reasoning_close_after_held_whitespace(self):
+        from serve.models.deepseek41 import DeepseekParser
+
+        close = "</think>"
+        for gap in (" ", "\t", "\n"):
+            for cut in range(len(close)):
+                with self.subTest(gap=gap, cut=cut):
+                    parser = DeepseekParser(thinking=True, tools=[{"name": "read"}])
+                    channels, out = logprobs.Channels(True), []
+                    for piece in ("plan", gap, close[:cut], close[cut:], "answer"):
+                        if piece:
+                            before = parser.state
+                            events = parser.feed(piece)
+                            out.extend(channels.token(lp(piece), before, parser.state, events))
+                    out.extend(channels.finish(parser.finish()))
+                    self.assertEqual([(ch, e["token"]) for ch, e, _ in out],
+                                     [("reasoning", "plan"), ("reasoning", gap), ("content", "answer")])
+
+    def test_split_reasoning_close_and_next_opener_share_a_token(self):
+        from serve.models.deepseek41 import DeepseekParser
+
+        parser = DeepseekParser(thinking=True, tools=[{"name": "read"}])
+        channels = logprobs.Channels(True)
+        text, tokens = [], []
+        for piece in ("plan", " ", "</th", "ink><"):
+            before = parser.state
+            events = parser.feed(piece)
+            text.extend(ev.text for ev in events if ev.kind == "reasoning")
+            entries = channels.token(lp(piece), before, parser.state, events)
+            tokens.extend(e["token"] for ch, e, _ in entries if ch == "reasoning")
+        self.assertEqual("".join(text), "plan ")
+        self.assertEqual("".join(tokens), "".join(text))
+
+    def test_held_literal_before_a_complete_reasoning_close(self):
+        from serve.models.mistral5 import Mistral5Parser
+
+        for literal in ("<", "</", "</s"):
+            with self.subTest(literal=literal):
+                parser = Mistral5Parser()
+                parser.feed("[THINK]a")
+                channels = logprobs.Channels(True)
+                events = parser.feed(literal)
+                self.assertEqual(channels.token(lp(literal), "reasoning", parser.state, events), [])
+                events = parser.feed("[/THINK]")
+                self.assertEqual([(ev.kind, ev.text) for ev in events], [("reasoning", literal)])
+                out = channels.token(lp("[/THINK]"), "reasoning", parser.state, events)
+                self.assertEqual([(ch, e["token"]) for ch, e, _ in out], [("reasoning", literal)])
+
     def test_calls_and_their_markup(self):
         a, b = ToolCall("read", {}), ToolCall("bash", {})
         c, out = logprobs.Channels(thinking=False), []

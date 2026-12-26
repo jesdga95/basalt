@@ -143,8 +143,9 @@ modes it runs.
 
 - Chunks are 16,384 tokens, halved down to 256 to fit memory.
 - A read of more than 2,048 tokens normally gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
-  a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills from routing
-  order; if the card can no longer hold them, that is an error, not a smaller tier.
+  a main card without homes gives back all its slots. Afterwards the planned slots reopen, empty, and refill from routing
+  order; if the card cannot hold them all beside the prompt workspaces and KV growth, it opens the number that fits and
+  leaves the rest closed until room returns.
 - On one integrated GPU with all-STQ experts spilling directly to SSD, the read keeps the extra experts that fit beside
   its workspace, KV growth and memory reserve. With virtual memory it can release just the tail of that allocation.
   Returning to decode reuses the weights in compatible slots and reads the remaining experts from disk.
@@ -165,6 +166,8 @@ modes it runs.
   small-row rule. Read-ahead and decode use their own schedules.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
+- Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache, as decode reads those it
+  brings into RAM: a prompt goes through them once, and their copies in the cache would only cost CPU time and free RAM.
 - `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many

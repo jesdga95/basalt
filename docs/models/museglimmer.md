@@ -152,6 +152,7 @@ pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); 
 so greedy output is the target's token for token. With one slot and the NVFP4 pack, a greedy request at
 `--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. This works on a
 single card and on a two-card split when both cards have room for the wider windows at the same layer cut.
+An STQ pack on one card checks up to 32 rows of either.
 These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
 leaves the choice between a repeated passage and the neural drafts to the usual policy.
 When a whole series window matches and the series fills

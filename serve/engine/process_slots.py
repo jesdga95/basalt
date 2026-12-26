@@ -166,10 +166,10 @@ class EngineSlots:
             self.last = merged
         return merged
 
-    def _carry_drafts(self, carry: list[int], final: bool):
+    def _carry_drafts(self, carry: list[int], final: bool, *, base: dict | None = None):
         """Draft counts and windows of a request that ran in several engine runs (solo, then a slot, ...): the run
         just read adds to `carry`; at the request's last run `carry` joins its counts."""
-        last = self.last
+        last = self.last if base is None else base
         if not isinstance(last, dict):
             last = {}
         drafts = last.get("drafts_offered") is not None and last.get("drafts_accepted") is not None
@@ -198,11 +198,11 @@ class EngineSlots:
             except ValueError:
                 pass
 
-    def _note_first_reused(self, first: list, last0, totals: dict | None = None):
+    def _note_first_reused(self, first: list, last0, totals: dict | None = None, *, base: dict | None = None):
         """Keep the first engine run's prompt length and reused-prefix progress: later runs of the same request
         (solo, then a slot; a read that gave way) find its own prompt and tokens in the slot, which is not an
         earlier cache."""
-        last = self.last
+        last = self.last if base is None else base
         if not isinstance(last, dict) or last is last0:
             return
         if totals is not None and totals.get("prompt_tokens") is None and last.get("prompt_tokens") is not None:
@@ -244,16 +244,17 @@ class EngineSlots:
                     last["decode_ms"] = totals["decode_ms"] + float(last["decode_ms"])
         return last
 
-    def _carry_run(self, carry: list[int], first: list, last0, final: bool, *, totals: dict | None = None):
+    def _carry_run(self, carry: list[int], first: list, last0, final: bool, *, totals: dict | None = None, state=None):
         """After an engine run: carry draft, window and output totals and, at the request's last run, report the
         first run's reuse, the prompt-read time of all its runs, and the --request-lines summary once."""
-        self._note_first_reused(first, last0, totals)
-        last = self.last
+        state = self if state is None else state
+        last = state.last
+        self._note_first_reused(first, last0, totals, base=last)
         fresh = isinstance(last, dict) and last is not last0
         already = bool(totals is not None and fresh and last is totals.get("carried_last"))
         if final:
             if fresh:
-                self._merge_final(last, first, totals, self.read_ms, self.net_read, already_carried=already)
+                self._merge_final(last, first, totals, state.read_ms, state.net_read, already_carried=already)
                 first.clear()
             if already:
                 if last.get("drafts_offered") is not None and last.get("drafts_accepted") is not None:
@@ -262,7 +263,7 @@ class EngineSlots:
                     last["windows"] = carry[2]
                 carry[:] = [0, 0, 0]
             else:
-                self._carry_drafts(carry, True)
+                self._carry_drafts(carry, True, base=last)
             if totals is not None:
                 totals["generated"] = 0
                 totals["decode_ms"] = 0.0
@@ -270,9 +271,9 @@ class EngineSlots:
             if fresh and (totals is None or not totals.get("echoed")):
                 if totals is not None:
                     totals["echoed"] = True
-                self._echo_request(last, prompt_read=self.read_tokens)
+                self._echo_request(last, prompt_read=state.read_tokens, batch_stats=None if state is self else state)
         else:
-            self._carry_drafts(carry, False)
+            self._carry_drafts(carry, False, base=last)
             if totals is not None and fresh and not already:
                 totals["generated"] += int(last.get("generated") or 0)
                 totals["decode_ms"] += float(last.get("decode_ms") or 0.0)
