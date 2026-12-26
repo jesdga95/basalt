@@ -496,6 +496,9 @@ int check_sparse_down(int H, int FF) {
     std::vector<uint8_t> w_dn(dn_row * H);
     std::mt19937 rng(2026 + H);
     random_mxfp4(w_dn, rng);
+    // inject E8M0 subnormals (e = 0, 1) on the first two groups to exercise decode_e8m0_half_16's subnormal path
+    w_dn[0] = 0;
+    w_dn[dn_row + 17] = 1;
     // the column-major layout: a byte-exact round trip
     std::vector<uint8_t> w_perm = w_dn;
     cpu::mxfp4_permute_down_colmajor(w_perm.data(), H, FF);
@@ -576,27 +579,63 @@ int check_sparse_down(int H, int FF) {
                     for (int t = 0; t < nt; ++t)
                         if (std::memcmp(out[t], dn_out[t], (size_t) H * sizeof(float))) ++bad_sp;
                 }
-                if (nt == 3 && off == 0) {   // 64-row parts: the same bits as the whole rows
-                    std::vector<std::vector<float>> sl(3, std::vector<float>(H, -99.f));
-                    float* sp[3] = {sl[0].data(), sl[1].data(), sl[2].data()};
-                    sparse(w_perm.data(), H, FF, ffp, 3, sp, 0, 64);
-                    sparse(w_perm.data(), H, FF, ffp, 3, sp, 64, 320);
-                    sparse(w_perm.data(), H, FF, ffp, 3, sp, 320, H);
-                    for (int t = 0; t < 3; ++t)
+                if ((nt == 1 || nt == 2 || nt == 3 || nt == 4 || nt == 7) && off == 0) {
+                    // 64-row and non-128-aligned 128-row slices: identical bits to the whole rows
+                    std::vector<std::vector<float>> sl(nt, std::vector<float>(H, -99.f));
+                    float* sp[T];
+                    for (int t = 0; t < nt; ++t) sp[t] = sl[t].data();
+                    sparse(w_perm.data(), H, FF, ffp, nt, sp, 0, 64);
+                    sparse(w_perm.data(), H, FF, ffp, nt, sp, 64, 192);
+                    sparse(w_perm.data(), H, FF, ffp, nt, sp, 192, 320);
+                    sparse(w_perm.data(), H, FF, ffp, nt, sp, 320, H);
+                    for (int t = 0; t < nt; ++t)
                         if (std::memcmp(sp[t], dn_out[t], (size_t) H * sizeof(float)) != 0) ++bad_sp;
                 }
             }
         }
         bad_sp += batch_bits != 0;
-        {   // a NaN h propagates as it would through the dense rows
-            std::vector<float> fn(ff[0]), on(H);
+        {   // nt > kMaxT (10 tokens): exercises the multi-chunk token loop identically to single-token calls
+            constexpr int T10 = 10;
+            const float* f10[T10];
+            std::vector<std::vector<float>> o10_buf(T10, std::vector<float>(H, -99.f));
+            float* o10[T10];
+            for (int t = 0; t < T10; ++t) {
+                f10[t] = ffp[t % T];
+                o10[t] = o10_buf[t].data();
+            }
+            sparse(w_perm.data(), H, FF, f10, T10, o10, 0, H);
+            for (int t = 0; t < T10; ++t)
+                if (std::memcmp(o10[t], dn_single[t % T].data(), (size_t) H * sizeof(float)) != 0) ++bad_sp;
+        }
+        {   // all-zero / -0.0f h produces exact +0.0f for both nt == 1 and nt > 1 across 128-row and general paths
+            std::vector<float> fz(FF, 0.f);
+            fz[7] = -0.0f;
+            const float* f4[4] = {fz.data(), fz.data(), fz.data(), fz.data()};
+            std::vector<std::vector<float>> oz(4, std::vector<float>(H, -99.f));
+            float* o4[4] = {oz[0].data(), oz[1].data(), oz[2].data(), oz[3].data()};
+            const float pos_zero = 0.f;
+            sparse(w_perm.data(), H, FF, f4, 1, o4, 0, 128);
+            sparse(w_perm.data(), H, FF, f4, 1, o4, 128, H);
+            for (float v : oz[0])
+                if (std::memcmp(&v, &pos_zero, 4) != 0) ++bad_sp;
+            std::fill(oz[0].begin(), oz[0].end(), -99.f);
+            sparse(w_perm.data(), H, FF, f4, 4, o4, 0, H);
+            for (int t = 0; t < 4; ++t)
+                for (float v : oz[t])
+                    if (std::memcmp(&v, &pos_zero, 4) != 0) ++bad_sp;
+        }
+        {   // a NaN h propagates to its own token's outputs without polluting sibling tokens in the batch
+            std::vector<float> fn(ff[0]);
             fn[FF / 2 + 1] = std::nanf("");
-            const float* f1[1] = {fn.data()};
-            float* o1[1] = {on.data()};
-            sparse(w_perm.data(), H, FF, f1, 1, o1, 0, H);
+            const float* f4[4] = {fn.data(), ffp[1], ffp[2], ffp[3]};
+            std::vector<std::vector<float>> on(4, std::vector<float>(H));
+            float* o4[4] = {on[0].data(), on[1].data(), on[2].data(), on[3].data()};
+            sparse(w_perm.data(), H, FF, f4, 4, o4, 0, H);
             size_t nans = 0;
-            for (float v : on) nans += std::isnan(v);
+            for (float v : on[0]) nans += std::isnan(v);
             if (nans != (size_t) H) ++bad_sp;
+            for (int t = 1; t < 4; ++t)
+                if (std::memcmp(on[t].data(), dn_single[t].data(), (size_t) H * sizeof(float)) != 0) ++bad_sp;
         }
         {   // E8M0 0 and 1 have subnormal half-scales. Code 2 is +1, so a large h gives an exact normal result.
             uint8_t w[64 * 17] = {};
@@ -836,6 +875,10 @@ int main(int argc, char** argv) {
         bad += check(256, 33, true, false, m, cpu::SwiGlu{0.f, 0.f, 0.f, true});
         bad += check(2048, 37, true, false, m, cpu::SwiGlu{0.f, 4.f, 25.f, false});
         bad += check(2304, 37, false, false, m);
+        if (m == Mode::Avx512) {   // odd npairs (n % 128 == 64) + R=4/R=2/R=1 row tails
+            bad += check(192, 11, true, false, m);
+            bad += check(192, 11, false, false, m);
+        }
         if (m == Mode::Neon) {   // odd block counts (nb = 1, 3, 5) exercise the 1..3 block tail loop
             bad += check(32, 17, false, false, m);
             bad += check(96, 17, true, false, m);
@@ -860,7 +903,11 @@ int main(int argc, char** argv) {
         cpu::mxfp4_neon_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
     } else if (cpu::cpu_avx512_novbmi_ok()) {
         cpu::mxfp4_512_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 0, nullptr, 0, 1);
+        cpu::mxfp4_512_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 4, nullptr, 3, 3);
         cpu::mxfp4_512_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
+        cpu::mxfp4_512_down_rows(nullptr, 0, 256, nullptr, 4, nullptr, 5, 2);
+        cpu::mxfp4_512_sparse_down_rows(nullptr, 64, 64, nullptr, 0, nullptr, 0, 64);
+        cpu::mxfp4_512_sparse_down_rows(nullptr, 64, 64, nullptr, 4, nullptr, 64, 64);
     }
     bad += check_sectors(bench);
     bad += check_dispatch();
