@@ -496,7 +496,7 @@ void bench(cudaStream_t s, const char* pick, bool warm) {
                     wb / 1.79e6);
         std::printf("   T   native us   GB/s   dtc us   GB/s   speedup   dtc as 8-column launches us\n");
         const std::size_t qcol = basalt::kernels::native_q8_1_bytes(c->n_in, 1);
-        for (const int T : {1, 2, 4, 8, 16, 32, 64, 128, TB}) {
+        for (const int T : {1, 2, 4, 6, 7, 8, 16, 32, 64, 128, TB}) {
             const double tn = time_graph([&](int l) {
                 basalt::kernels::native_mmvq(c->type, dw + wb * (warm ? 0 : l), xq, y, c->n_in, c->n_out, T, s);
             }, NL, s);

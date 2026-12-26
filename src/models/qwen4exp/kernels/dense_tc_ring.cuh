@@ -148,7 +148,8 @@ __global__ void __launch_bounds__(MT * KS * 128) dense_tc_kernel(const uint8_t* 
 // block blk of nblk (256 threads); smem: tile_smem_bytes<TYPE>(rs) = 128 + 4096 (+ 2048: the IQ3_S codebook) + 2 tiles
 // of 16 rs bytes, 128-byte aligned.  rs: the staged rows' stride - the row's bytes (one bulk copy per tile) or more
 // (one per row, DEC_DTC2 & 32: one_row_stride)
-template<int TYPE>
+// REUSE: a warp's activation fragments are loaded once and held across its tiles (Q6_K and Q8_0)
+template<int TYPE, bool REUSE = TYPE == 14 || TYPE == 8>
 __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* smem, const uint8_t* __restrict__ w,
                                                     const uint8_t* __restrict__ x, float* __restrict__ y, int n_in,
                                                     int n_out, int ncols, int rs) {
@@ -220,10 +221,9 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
     pdl_wait();
     // Q6_K and Q8_0 fit at most six 512-value chunks in a tile. Each warp
     // handles alternate chunks, so its activation fragments fit in three slots.
-    constexpr bool reuse = TYPE == 14 || TYPE == 8;
-    static_assert(!reuse || kTileWeightBytes / (2 * 16 * 2 * SB) <= 6);
+    static_assert(!REUSE || kTileWeightBytes / (2 * 16 * 2 * SB) <= 6);
     XFrag xs[3];
-    if constexpr (reuse) {
+    if constexpr (REUSE) {
 #pragma unroll
         for (int j = 0; j < 3; ++j)
             if ((wp >> 2) + 2 * j < nchunk) pair_xfrag(xs[j], (wp >> 2) + 2 * j, hb, g, t, x, nb32, ncols);
@@ -245,7 +245,7 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
         const uint8_t* rowA = slot + g * rs;
         const uint8_t* rowB = slot + (g + 8) * rs;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if constexpr (reuse) {
+        if constexpr (REUSE) {
             pair_terms_xr<TYPE>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid);
         } else {
             pair_terms<TYPE>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid);
@@ -276,13 +276,13 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
 }
 #endif
 
-template<int TYPE>
+template<int TYPE, bool REUSE = TYPE == 14 || TYPE == 8>
 __global__ void __launch_bounds__(256) dense_tc_tile_kernel(const uint8_t* __restrict__ w,
                                                            const uint8_t* __restrict__ x, float* __restrict__ y,
                                                            int n_in, int n_out, int ncols, int rs) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
-    dense_tc_tile_block<TYPE>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols, rs);
+    dense_tc_tile_block<TYPE, REUSE>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols, rs);
 #elif defined(__CUDA_ARCH__)
     __trap();
 #endif

@@ -105,7 +105,7 @@ void launch_s(const void* w, const void* x, float* y, int n_in, int n_out, int n
                (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out, ncols);
 }
 
-template<int TYPE>
+template<int TYPE, bool REUSE = TYPE == 14 || TYPE == 8>
 void launch_tile(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     const int row_bytes = (n_in / 256) * Fmt<TYPE>::SB;
     const int rs = row_bytes;
@@ -113,15 +113,15 @@ void launch_tile(const void* w, const void* x, float* y, int n_in, int n_out, in
     static std::atomic<bool> attr[64];
     const int dev = opt_in_device("dense_tc_tile");
     if (!attr[dev].load(std::memory_order_acquire)) {
-        opt_in_check(cudaFuncSetAttribute(dense_tc_tile_kernel<TYPE>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024), "dense_tc_tile");
+        opt_in_check(cudaFuncSetAttribute(dense_tc_tile_kernel<TYPE, REUSE>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024), "dense_tc_tile");
         attr[dev].store(true, std::memory_order_release);
     }
     int occ = 0;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, dense_tc_tile_kernel<TYPE>, 256, smem);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, dense_tc_tile_kernel<TYPE, REUSE>, 256, smem);
     if (occ < 1) occ = 1;
     const int ntiles = (n_out + 15) / 16;
     const int grid = ntiles < occ * sm_count() ? ntiles : occ * sm_count();
-    launch_pdl(dense_tc_tile_kernel<TYPE>, dim3((unsigned) grid), dim3(256), (size_t) smem, s, (const uint8_t*) w,
+    launch_pdl(dense_tc_tile_kernel<TYPE, REUSE>, dim3((unsigned) grid), dim3(256), (size_t) smem, s, (const uint8_t*) w,
                (const uint8_t*) x, y, n_in, n_out, ncols, rs);
 }
 
@@ -172,7 +172,13 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
     static_assert(tile_smem_bytes<TYPE>(kTileWeightBytes / 32) <= 99 * 1024, "two tiles (and the codebook) fit the opt-in");
     const DenseTcLayout l = layout_of<TYPE>(w, n_in, n_out);
     if (l == DenseTcLayout::one) launch_one<TYPE, 24>(w, x, y, n_in, n_out, ncols, s);
-    else if (l == DenseTcLayout::tile) launch_tile<TYPE>(w, x, y, n_in, n_out, ncols, s);
+    else if (l == DenseTcLayout::tile) {
+        // Q6_K qkv and z at 7 and 8 columns: holding the fragments measured slower
+        if constexpr (TYPE == 14)
+            if (n_in == 2560 && (n_out == 10240 || n_out == 6144) && ncols >= 7)
+                return launch_tile<TYPE, false>(w, x, y, n_in, n_out, ncols, s);
+        launch_tile<TYPE>(w, x, y, n_in, n_out, ncols, s);
+    }
     else if (l == DenseTcLayout::split2) launch_s<TYPE, 3, 1, 2>(w, x, y, n_in, n_out, ncols, s);
     else launch_s<TYPE, 3, 1, 1>(w, x, y, n_in, n_out, ncols, s);
 }
