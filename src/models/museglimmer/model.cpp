@@ -6,6 +6,7 @@
 #include "models/museglimmer/places.hpp"
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/models/context_room.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
@@ -675,8 +676,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
     reads.append(card_reads);
     if (one_conv > free_b)
-        return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
-                                                            " MiB, " + std::to_string(free_b >> 20) + " MiB available; lower --max-context")};
+        return {model::Status::Error, core::refuse_settings(models::context_room_refusal(want, one_conv, spare + vision_extra, free_b))};
     ctx_ = want;
     floor_extras_ = {0};
     std::string mix_err;
@@ -908,8 +908,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.why = "museglimmer: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
     } else if (need > free_b) {
-        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB, " +
-                std::to_string(free_b >> 20) + " MiB available; lower --max-context";
+        p.why = models::context_room_refusal(want, need, c.reserve, free_b);
     } else {
         std::vector<uint8_t> host_layer;
         std::vector<core::KvFloorShape> shapes;

@@ -16,11 +16,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "models/mistral5/routed_split.hpp"
 
 namespace basalt::kernels {
 struct RouterArgs;
@@ -62,6 +66,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
+    static_assert(kMaxChunk == kRoutedRows, "a routed read's host room is sized for a whole chunk");
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
     static constexpr uint64_t kStageRoom = 32ull << 20;   // beside the staging's own bytes: its zeroed page and the allocation's granule
@@ -70,7 +75,8 @@ public:
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
     bool init(std::string& err);
-    /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
+    /// The device bytes the placement holds for it (the rest is borrowed while prompts are read; the routed reads'
+    /// choices keep a few hundred KiB).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
     /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows, beside its margin.
     static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
@@ -78,7 +84,8 @@ public:
     static uint64_t reserve_bytes(const Geometry& g, int64_t context);
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
-    /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
+    /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
+    /// and a pass; after decode windows (windows_ran()) it opens again.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
     bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
     /// The rows a chunk of the open buffers takes.
@@ -117,8 +124,9 @@ public:
     /// A nested loan restores only the arena mapped when that specific operation began.
     bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
     bool began() const { return began_; }
-    /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection.
-    bool own_scan_bufs() const { return own_scan_bufs_ && inp_alias_; }
+    /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection. A routed read
+    /// has its choices and activations back on the host before its experts run, so none of them run beside the mixer.
+    bool own_scan_bufs() const { return own_scan_bufs_ && inp_alias_ && !routed_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     /// Device-byte shortfall for opening prompt buffers and contiguous staging for `tokens` rows against
@@ -154,6 +162,23 @@ public:
     /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
     /// is free for the next layer using that bank.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
+    /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
+    void cpu_merge(float* out, cudaStream_t st);
+    // A routed read: at most a chunk of rows, every expert off the card in RAM, no second card. Copying in all of them costs the
+    // same for any read, and most take a few rows of a short one. So each layer's choices come back to the host first: the
+    // experts with the most rows are copied in, the CPU pool computes the others from their RAM copies as it does a window's,
+    // split so that the link and the pool end together. The staging holds what one layer copies in and the tier keeps its
+    // copies. A read goes this way when the measured link, pool and card say it takes less than copying all of them in
+    // (routed_split.hpp), so a fast link keeps it to short reads or to none.
+    static constexpr int kRoutedStage = 128;    // the experts a staging half holds then: a layer copies in up to two halves
+    /// Whether a read of `rows` rows pays as a routed one.
+    bool routed_pays(int rows);
+    /// Before a read: its pieces are judged by what is measured and off the card now.
+    void judge_routed() { judged_rows_ = -1; }
+    /// The start's last step, after every buffer it cannot do without: the routed reads' host room. It stays, as the experts in RAM do,
+    /// until the model is unloaded. Where the system refuses it every read is a pass. False when the card no longer answers after it.
+    bool start_routed(std::string& err);
+    bool routed() const { return routed_; }
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
@@ -266,6 +291,62 @@ private:
     std::chrono::steady_clock::time_point last_peer_ping_{};
     bool ping_direct_peers(std::string& err);
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+    // ---- a routed read (routed_pays())
+    /// Why no read of this start can be a routed one; null when one can.
+    const char* routed_unfit() const;
+    bool routed_fits() const { return routed_unfit() == nullptr; }
+    void routed_measure();
+    bool routed_pins_left(uint64_t& left) const;
+    double held_copy_ms() const;
+    bool routed_open();
+    void routed_close();
+    void routed_end();
+    bool take_open(cudaStream_t st, int rows);
+    bool write_tables(cudaStream_t st);
+    void experts_routed(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    int stage_of(int off) const;
+    struct PoolPair {
+        int pair, expert;      // [row * n_used + choice]
+        const uint8_t* blob;   // the expert in RAM
+    };
+    void pool_turn();
+    void pool_pair(const PoolPair& p);
+    std::vector<PoolPair> late_;                    // pairs past kRoutedPoolRows: cpu_merge() runs them in turns
+    const basalt::kernels::cpu::NativeFmt* late_f_ = nullptr;
+    std::vector<std::pair<uint8_t*, const uint8_t*>> held_;   // a layer's copies from memory that is not page-locked
+    bool routed_ = false;
+    int cpu_n_ = 0;                                 // pairs the pool computes for the layer in hand
+    bool cpu_pending_ = false;
+    std::future<double> cpu_fut_;                   // the pool's milliseconds
+    std::vector<const uint8_t*> off_host_;          // [n_moe * n_expert] RAM copy of an expert off the card, else null
+    std::vector<const void*> up_h_, dn_h_;          // the tables as begin() wrote them
+    int32_t* ids_h_ = nullptr;                      // pinned [rows * n_used] the choices, then the card's share of them
+    int32_t* dst_h_ = nullptr;                      // pinned [rows * n_used] the pair of each of the pool's rows
+    float* lat_h_ = nullptr;                        // pinned [rows][n_latent]
+    float* cpu_out_ = nullptr;                      // pinned [kRoutedPoolRows][n_latent]
+    const void** tab_h_ = nullptr;                  // pinned [2][n_expert] a layer's tables with its staged experts
+    int32_t* ids_d_ = nullptr;                      // [rows * n_used] the card's share
+    uint8_t* acts_ = nullptr;                       // [rows][act_stride_]
+    size_t act_stride_ = 0;
+    std::vector<int32_t> cnt_, chosen_, job_of_, order_;
+    std::vector<char> quant_;
+    std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_;
+    LinkTimes copy_ms_;                             // measured: the link's time an expert (-1: the probe failed), at the start and by each routed layer,
+    cudaEvent_t link_ev_[2] = {nullptr, nullptr};   // around that layer's copies,
+    int link_timed_ = 0;                            // so many of them,
+    bool link_locked_ = true;                       // from page-locked memory or not,
+    bool all_locked_ = true;                        // the driver page-locked every layer that has an expert off the card,
+    double job_ms_ = 0, units_ = 0;                 // the pool's a full job (0 before its first batch; units_: those of its turn),
+    double card_ms_ = 0, card_rows_ = 0;            // and the card's a layer until its choices are back, over as many rows
+    double pass_ms_ = 0;                            // the least a row and layer took in a pass: the card's part is not longer
+    cudaEvent_t pass_ev_[2] = {nullptr, nullptr};   // around a pass's layers,
+    bool pass_timed_ = false;                       // whether the first is recorded,
+    int pass_rows_ = 0, timed_rows_ = 0;            // its rows so far, and all of them once the second is
+    RoutedChoices choices_;
+    int judged_rows_ = -1;                          // routed_pays()'s last answer
+    bool judged_ = false;
+    bool small_ = false;                            // the path was opened for a routed read: a pass opens it again
+    uint64_t r_layers_ = 0, r_copies_ = 0, r_cpu_ = 0, r_off_ = 0;
 };
 
 }  // namespace basalt::models::mistral5
