@@ -5,10 +5,11 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 [quality suite](quality-suite.md).
 
 - **Drafting:** greedy output with either drafter on is bitwise identical to plain decoding. The DFlash 2 drafter with
-  the pack's draft vocabulary proposes only the listed and context-row tokens: their scores are the whole head's, so only
-  the drafts change, never what verify keeps; the same holds for the MTP drafter and for a list `--draft-vocab` gives
-  (under exact verification: greedy text is identical, sampled text keeps its distribution but a seeded reply can
-  differ; `--relaxed-drafting` gives no such guarantee). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
+  the pack's draft vocabulary proposes only the listed and context-row tokens: on an int8 head, a 2-bit copy screens
+  those rows and the rows near each position's best approximate score are scored exactly against the int8 head (falling
+  back to the exact pass when the copy does not fit); only the drafts change, never what verify keeps. The same holds
+  for the MTP drafter and for a list `--draft-vocab` gives (under exact verification: greedy text is identical, sampled
+  text keeps its distribution but a seeded reply can differ; `--relaxed-drafting` gives no such guarantee). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
   prompt chunk that commits only its tail moves that floor past the gap. One-slot serving keeps the usual draft window
   for checkpoint resumes and conversation restores.
   On one GPU with DFlash 2 and GPU KV, `--spec 32` lets a lone request verify repeating sequences in windows of
@@ -45,7 +46,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Output head | int8 rows, one FP32 scale per row (amax / 127), rounded once from BF16 (`head_i8`), its only copy |
 | Token embedding | Q8_0 |
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
-| DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16 (drafts only: the target verifies every draft) |
+| DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16; on an int8 head, the draft vocabulary is screened through a 2-bit copy with the rows near each position's best scored exactly (drafts only: the target verifies every draft) |
 | KV cache | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache](#kv-cache)); `k8v4` and `k8v5` are accepted and not measured on this model |
 
 ## Tensor mode
