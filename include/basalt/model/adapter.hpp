@@ -615,6 +615,15 @@ public:
     }
     /// Whether shared serving should read the next image before completing this one, to offer both to encode_image_pair.
     virtual bool pairs_images() const { return false; }
+    /// Several pictures of one request, in order: `done(i, image)` takes each one as encode_image gives it, before a later
+    /// one can fail (false: stop). Only called when batches_images() is true.
+    virtual Result encode_images(const std::vector<std::vector<uint8_t>>& files,
+                                 const std::function<bool(size_t, ImageEncoding&&)>& done) {
+        (void) files; (void) done;
+        return {Status::NotImplemented, "this model encodes one image at a time"};
+    }
+    /// Whether shared serving should read a request's pictures ahead and hand them to encode_images together.
+    virtual bool batches_images() const { return false; }
     /// For a model whose encoder reads the shared preprocessor's patches (basalt/vision/preprocess.hpp and video.hpp):
     /// one picture's [n][768] or one two-frame video group's [n][1536] patch rows, in merge order, of a w x h canvas,
     /// to n / 4 embedding rows.  What lets the server send it video.

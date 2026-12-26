@@ -176,6 +176,9 @@ public:
     // caches) while a request's pictures are read; images_done gives it back
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
+    model::Result encode_images(const std::vector<std::vector<uint8_t>>& files,
+                                const std::function<bool(size_t, model::ImageEncoding&&)>& done) override;
+    bool batches_images() const override { return true; }
     void images_done() override;
     model::Result encode_video(const std::string& path, double fps, int max_frames,
                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,

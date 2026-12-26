@@ -135,6 +135,22 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     return {};
 }
 
+model::Result Session::encode_images(const std::vector<std::vector<uint8_t>>& files,
+                                     const std::function<bool(size_t, model::ImageEncoding&&)>& done) {
+    if (model::Result r = lend_encoder(); !r.ok()) return r;
+    std::string err;
+    const auto put = [&](size_t i, std::vector<float>&& rows, int n, int w, int h) {
+        model::ImageEncoding image;
+        image.rows = std::move(rows);
+        image.n_rows = n;
+        image.grid.w = w;
+        image.grid.h = h;
+        return done(i, std::move(image));
+    };
+    if (!m_.encoder().encode_images(files, put, err)) return {model::Status::Error, "museglimmer: " + err};
+    return {};
+}
+
 // A video as MuseGlimmerVideoProcessor reads it: frames sampled at `fps` (at most max_frames, an even count), each resized
 // to the video plan as it is decoded, each pair encoded as one group; a group's time is its first frame's.
 model::Result Session::encode_video(const std::string& path, double fps, int max_frames,
