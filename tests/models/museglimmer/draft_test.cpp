@@ -178,7 +178,7 @@ void check_replay(model::ModelAdapter& adapter, model::LoadRequest req) {
 
 int main(int argc, char** argv) {
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
-    bool tensor = false;   // --tensor: the wide windows alone, on two cards in tensor mode
+    bool tensor = false;   // --tensor: the wide windows and the drafted text alone, on two cards in tensor mode
     std::string pack;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--tensor") == 0) tensor = true;
