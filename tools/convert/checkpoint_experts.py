@@ -243,7 +243,7 @@ def _expert_job(args):
                 tail.append(s2)
                 parts.append(nvfp4_rows(w, sc))
                 continue
-            (wp, wo, wshape), sent, (tp, to) = ent
+            (wp, wo, wshape), sent, scale = ent
             w = np.fromfile(wp, dtype=np.uint8, count=wshape[0] * wshape[1], offset=wo).reshape(wshape)
             try:
                 sc = _scales(sent)
@@ -251,7 +251,10 @@ def _expert_job(args):
                 return f"{err} (the matrix at {wp.name}+{wo})"
             if (sc & 0x80).any() or (sc == 0x7F).any():
                 return f"a UE4M3 scale with the sign bit set or NaN at {wp.name}+{wo}"
-            tail.append(np.fromfile(tp, dtype="<f4", count=1, offset=to)[0])
+            if isinstance(scale, tuple):
+                tp, to = scale
+                scale = np.fromfile(tp, dtype="<f4", count=1, offset=to)[0]
+            tail.append(scale)
             parts.append(nvfp4_rows(w, sc))
         t = np.array(tail + [0.0], dtype="<f4")
         if not (np.isfinite(t).all() and (t[:3] > 0).all()):

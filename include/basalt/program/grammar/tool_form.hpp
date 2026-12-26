@@ -24,6 +24,7 @@ struct ToolForm {
     /// up to the tool's name (call_join NAME call_join_end, then the call). The header of the first call is no part of the
     /// grammar, which starts at the trigger.
     std::string call_join, call_join_end;
+    std::string text_reopen;                          ///< CDATA opener for XML parameters accepting plain and wrapped values
     /// Prefix before NAME + call_join_end on the first call when ToolGrammarOptions::include_head enforces a forced opening.
     std::string call_head;
     /// Optional, with call_head and call_join_end (a control token): the first characters of call_open. The guard then

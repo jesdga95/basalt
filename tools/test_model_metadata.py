@@ -86,6 +86,9 @@ def source_kv(arch):
     if formats is None:
         return []
     body = formats.group(1)
+    if body == "cache_formats()":
+        header = (path.parent / "model.hpp").read_text(encoding="utf-8")
+        body = header.split("cache_formats() { return ", 1)[1].split(";", 1)[0]
     if "kv_formats()" in body:
         body = read(str((path.parent / "flags.cpp").relative_to(ROOT))).split("KvFormats formats =", 1)[1].split(";", 1)[0]
     return re.findall(r'\{"([^"]+)"', body)

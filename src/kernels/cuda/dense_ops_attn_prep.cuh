@@ -33,7 +33,7 @@ struct DevPrepSegs {
     const AttnSegKv* kv = nullptr;
     int kv_stride = 1;
 };
-template <int HDW, class In = float, class QO = float, class Segs = NoPrepSegs>
+template <int HDW, class In = float, class QO = float, class Segs = NoPrepSegs, bool Normalize = true>
 // (launched through launch_pdl: the earlier kernels' outputs are read after pdl_wait, so they are not __restrict__)
 __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, const In* k, const In* v,
                                                             const float* __restrict__ q_norm,
@@ -78,8 +78,11 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     const bool is_q = j < n_head;
     const int head = is_q ? j : j - n_head;
     const float x = is_q ? ldf(q_full + (t * n_head + head) * q_stride + d) : ldf(k + (t * n_kv + head) * HDW + d);
-    const float inv = rsqrtf(block_sum(x * x, red) / (float) HDW + eps);
-    float y = x * inv * (is_q ? q_norm[d] : k_norm[d]);
+    float y = x;
+    if constexpr (Normalize) {
+        const float inv = rsqrtf(block_sum(x * x, red) / (float) HDW + eps);
+        y = x * inv * (is_q ? q_norm[d] : k_norm[d]);
+    }
     const int half = rope.rot / 2;
     xs[d] = y;
     __syncthreads();

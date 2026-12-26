@@ -11,6 +11,7 @@ void replace_dangling_refs(JsonValue& node, const JsonValue& root);
 bool flatten_union(const JsonValue* params, JsonValue& out);
 
 bool is_text_type(const JsonValue& t);
+bool is_plain_text(const JsonValue* ps, const JsonValue* root);
 bool text_union(const JsonValue* ps, const JsonValue* root);
 bool bare_type_union(const JsonValue* ps, const JsonValue* root);
 bool only_objects(const JsonValue* ps, const JsonValue* root, int depth = 0);

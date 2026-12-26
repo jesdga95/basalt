@@ -161,6 +161,12 @@ class PreTokenizer(unittest.TestCase):
         tokens, merges, types = synthetic(CORPUS)
         return T.Tokenizer(tokens, merges, types, pre=pre)
 
+    def test_minicpm5_split(self):
+        tk = self.make("minicpm5")
+        self.assertFalse(tk.ignore_merges)
+        self.assertEqual(tk._split("a  123４５６7"), ["a", "  ", "123", "４５６", "7"])
+        self.assertEqual(tk._split("I'm'ſtring\r\nе́"), ["I", "'m", "'ſ", "tring", "\r\n", "е", "́"])
+
     def test_glm4_split(self):
         tk = self.make("glm4")
         self.assertTrue(tk.ignore_merges)                                     # llama.cpp gives CHATGLM4 ignore_merges

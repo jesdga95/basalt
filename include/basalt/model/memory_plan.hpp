@@ -159,6 +159,8 @@ struct TierAsk {
     int64_t cap = -1;               ///< --expert-cache's per-layer cap (-1: none)
     int diag_tier_ram = -1;         ///< RAM homes override (-1: auto, 0: no pinned RAM tier)
     uint64_t host_available = 0, host_total = 0, host_buffers = 0, ram_reserve = 0;
+    bool unified = false;          ///< GPU allocations consume host memory
+    bool keep_homes = false;       ///< retain GPU homes even when RAM fits all experts
     uint64_t host_physical = 0;   ///< the RAM alone where host_available is bounded by the commit charge, else 0
     uint64_t cgroup_available = ~uint64_t{0}, cgroup_limit = ~uint64_t{0};
     uint64_t resident_budget = 0;   ///< byte cap for resident experts across all layers (0: automatic)

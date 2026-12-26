@@ -44,7 +44,7 @@ _APOSTROPHE = re.compile(r"(?<=\w)'(?=\w)")           # the apostrophe INSIDE a 
 
 def _tail(text: str, tag: str) -> str:
     """The end of `text` that may still be the start of `tag`: its last len(tag) - 1 characters."""
-    return text[len(text) - len(tag) + 1:] if len(tag) > 1 else ""
+    return text[1 - len(tag):] if len(tag) > 1 else ""
 
 
 def _full_close_end(text: str, at: int, close: str = CALL_END) -> int:

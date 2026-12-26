@@ -16,6 +16,7 @@
     python3 tools/convert/convert.py --checkpoint QWEN4_MOE_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint MINICPM5_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint MISTRAL5_DIR --out MODEL.basalt [--no-vision] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
@@ -180,7 +181,6 @@ import argparse
 import gc
 import hashlib
 import json
-import math
 import re
 import sys
 import tempfile
@@ -199,17 +199,8 @@ from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, m
                          mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
-from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
+from convert_sources import from_checkpoint, from_exl3, requant_dense, source_tensors  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
-
-
-def json_safe(v):
-    """GGUF metadata as JSON: non-finite floats become strings, which JSON cannot carry."""
-    if isinstance(v, float) and not math.isfinite(v):
-        return repr(v)
-    if isinstance(v, list):
-        return [json_safe(x) for x in v]
-    return v
 
 
 def load_vision_helper():
@@ -228,23 +219,6 @@ def source_architecture(first_gguf: Path) -> str | None:
     """`general.architecture` from the first shard's header."""
     from gguf_reader import GGUFFile
     return GGUFFile(first_gguf).metadata.get("general.architecture")
-
-
-def source_tensors(model: S.SourceModel, own_sections=()):
-    """(kv, [(name, shard path, absolute offset, size, TensorInfo)]) over every shard, expert tensors and the tensors
-    that get a section of their own (`own_sections`) excluded."""
-    kv, tensors = {}, []
-    for p, g in zip(model.paths, model.files):
-        for k, v in g.metadata.items():
-            kv.setdefault(k, json_safe(v))
-    for name, (g, t, p) in model.where.items():
-        if S.is_expert(name) or name in own_sections:
-            continue
-        a, n = g.data_start + t.offset, t.expected_bytes()
-        tensors.append((name, p, a, n, t))
-    order = {p: i for i, p in enumerate(model.paths)}
-    tensors.sort(key=lambda x: (order[x[1]], x[2]))      # sequential reads per shard
-    return kv, tensors
 
 
 def source_paths(given) -> list[Path]:
@@ -682,7 +656,7 @@ def main():
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
-    ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
+    ap.add_argument("--drafter", metavar="DIR", help="MiniCPM5 DSpark directory or with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
@@ -916,6 +890,12 @@ def main():
                 ap.error("--drafter and --head go with a qwen35 checkpoint")
             import checkpoint_mistral5 as M5
             M5.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "minicpm5_moe":
+            if a.head:
+                ap.error("--head does not apply to minicpm5")
+            import checkpoint_minicpm5
+            checkpoint_minicpm5.build(a, Job, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "ernie5_5_moe":
             if a.drafter or a.head:

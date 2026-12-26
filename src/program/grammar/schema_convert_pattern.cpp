@@ -62,13 +62,27 @@ uint32_t pattern_cp(const std::string& s, size_t& i) {
 
 }  // namespace
 
-std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, const std::string& name) {
+std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, const std::string& name, bool text) {
     if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') {
         throw unsupported_pattern("not anchored with '^' and '$'");
     }
     std::string sub_pattern = pattern.substr(1, pattern.length() - 2);
     std::unordered_map<std::string, std::string> sub_rule_ids;
 
+    const bool delimited = !text && excl_tag_pts.size() == 1;
+    const auto literal = [&](uint32_t cp) {
+        if (!text) return json_encode_literal(cp);
+        const auto quoted = gbnf_format_literal(cpt_to_utf8(cp));
+        return quoted.substr(1, quoted.size() - 2);
+    };
+    const auto render = [&](CharSet cs) {
+        if (delimited) {
+            cs.negate();
+            cs.add(excl_tag_pts.front(), excl_tag_pts.front());
+            cs.negate();
+        }
+        return charset_to_gbnf(cs, text);
+    };
     size_t i = 0;
     size_t length = sub_pattern.length();
     int paren_depth = 0;
@@ -91,7 +105,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 cs.add(0x0B, 0x0C);
                 cs.add(0x0E, 0x10FFFF);
             }
-            return add_rule("dot", charset_to_gbnf(cs));
+            return add_rule("dot", render(cs));
         };
 
         // Joins the sequence, merging consecutive literals together.
@@ -253,7 +267,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 if (negated) cs.negate();
                 // A class without JSON specials keeps its plain text; one with them needs the escape-aware form
                 // so its string rule cannot cross the closing quote or admit a raw control byte.
-                seq.emplace_back(cs.has_json_specials() ? charset_to_gbnf(cs) : square_brackets, false);
+                seq.emplace_back(delimited || (!text && cs.has_json_specials()) ? render(cs) : square_brackets, false);
                 last_quantified = false;
             } else if (c == '|') {
                 seq.emplace_back("|", false);
@@ -330,13 +344,13 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                     if (!members.empty()) {
                         // One atom like a character class: a quantifier binds to it and join_seq keeps it apart
                         // from the literals it stands among.
-                        seq.emplace_back(charset_to_gbnf(shorthand_set(negated ? static_cast<char>(next + 32) : next, negated)), false);
+                        seq.emplace_back(render(shorthand_set(negated ? static_cast<char>(next + 32) : next, negated)), false);
                         i += 2;
                         last_quantified = false;
                         continue;
                     }
                     if (escaped_in_regexps_but_not_in_literals(next)) {
-                        atom = json_encode_literal((unsigned char) next);
+                        atom = literal((unsigned char) next);
                         i += 2;
                     } else {
                         auto escape_length = gbnf_escape_length(sub_pattern, i);
@@ -345,17 +359,22 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                         }
                         uint32_t cp = class_escape_cp(sub_pattern, i);
                         // JSON specials must match as their JSON escape; other escapes keep their text
-                        atom = (cp == '"' || cp == '\\' || cp < 0x20) ? json_encode_literal(cp)
-                                                                       : sub_pattern.substr(i, escape_length);
+                        atom = (cp == '"' || cp == '\\' || cp < 0x20) ? literal(cp)
+                                                                  : sub_pattern.substr(i, escape_length);
                         i += escape_length;
                     }
                 } else if (c == '"') {
-                    atom = json_encode_literal('"');
+                    atom = literal('"');
                     i++;
                 } else if (non_literal(c)) {
                     throw unsupported_pattern(std::string("unsupported character: ") + c);
                 } else {
-                    atom = json_encode_literal(pattern_cp(sub_pattern, i));
+                    atom = literal(pattern_cp(sub_pattern, i));
+                }
+                if (delimited) {
+                    if (atom.find('\\') != std::string::npos) throw unsupported_pattern("escaped JSON literal");
+                    if (atom == cpt_to_utf8(excl_tag_pts.front()))
+                        atom = "\\\\u00" + class_hex_escape(excl_tag_pts.front()).substr(2);
                 }
                 seq.emplace_back(std::move(atom), true);
                 last_quantified = false;
@@ -367,6 +386,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
     auto rule = to_rule(transform());
     if (paren_depth != 0) throw invalid_pattern("unbalanced parentheses");
 
+    if (text) return add_rule(name, rule);
     return add_rule(name, "\"\\\"\" (" + rule + ") \"\\\"\"");
 }
 
@@ -375,7 +395,7 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
     std::vector<std::string> encoded;
     encoded.reserve(strings.size());
     for (const auto& s : strings) {
-        std::string q = JsonValue::quote(s);
+        std::string q = escape_json(JsonValue::quote(s));
         encoded.push_back(q.substr(1, q.size() - 2));
     }
     Trie trie(encoded);
@@ -403,6 +423,7 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
     std::function<void(size_t, bool, int)> walk = [&](size_t idx, bool after_bs, int hex_rem) {
         const auto& node = trie.nodes[idx];
         std::string rejects;
+        if (excl_tag_pts.size() == 1) rejects = class_hex_escape(excl_tag_pts.front());
         bool has_backslash_child = false;
         bool first = true;
         for (const auto& kv : node.children) {

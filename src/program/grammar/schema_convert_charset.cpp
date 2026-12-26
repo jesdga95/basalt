@@ -152,7 +152,8 @@ std::string json_encode_literal(uint32_t cp) {
 
 // One atom matching the JSON encoding of one character of the set. A set without JSON specials keeps the
 // plain class form; otherwise the raw class is joined with the escape alternatives it needs.
-std::string charset_to_gbnf(const CharSet& s) {
+std::string charset_to_gbnf(const CharSet& s, bool text) {
+    if (text) return class_text(s.ranges, false);
     CharSet raw;
     for (const auto& r : s.ranges) {
         // the printable pieces of the range: without the control bytes, the quote, or the backslash

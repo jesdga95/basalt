@@ -1,9 +1,10 @@
-"""Conversions from a checkpoint and from an EXL3 folder, and the dense requantizer."""
+"""GGUF source tensors, conversions from a checkpoint and from an EXL3 folder, and the dense requantizer."""
 from __future__ import annotations
 
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import struct
@@ -25,6 +26,32 @@ from convert_job import (Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_mat
 
 
 QWEN = A.for_architecture("qwen4exp")
+
+
+def json_safe(v):
+    """GGUF metadata as JSON: non-finite floats become strings, which JSON cannot carry."""
+    if isinstance(v, float) and not math.isfinite(v):
+        return repr(v)
+    if isinstance(v, list):
+        return [json_safe(x) for x in v]
+    return v
+
+
+def source_tensors(model: S.SourceModel, own_sections=()):
+    """(kv, [(name, shard path, absolute offset, size, TensorInfo)]) over every shard, expert tensors and the tensors
+    that get a section of their own (`own_sections`) excluded."""
+    kv, tensors = {}, []
+    for p, g in zip(model.paths, model.files):
+        for k, v in g.metadata.items():
+            kv.setdefault(k, json_safe(v))
+    for name, (g, t, p) in model.where.items():
+        if S.is_expert(name) or name in own_sections:
+            continue
+        a, n = g.data_start + t.offset, t.expected_bytes()
+        tensors.append((name, p, a, n, t))
+    order = {p: i for i, p in enumerate(model.paths)}
+    tensors.sort(key=lambda x: (order[x[1]], x[2]))      # sequential reads per shard
+    return kv, tensors
 
 
 def model_license(kv: dict) -> dict:

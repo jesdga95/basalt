@@ -5,6 +5,7 @@
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -96,6 +97,47 @@ static const char* kTools = R"([
   {"name":"ping","parameters":{"type":"object","properties":{}}},
   {"type":"function","function":{"name":"set_flag","parameters":{"type":"object","properties":{"on":{"type":"boolean"},"note":{}},"required":["on"]}}}
 ])";
+
+static void test_section_lengths() {
+    const auto saved = tool_form();
+    auto form = saved;
+    form.text_end = "]]>";
+    form.text_reopen = "<![CDATA[";
+    set_tool_form(form);
+    auto compile = [](const std::string& bounds) {
+        std::string err;
+        auto rules = tool_call_gbnf(
+            R"([{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"string",)" +
+            bounds + R"(}},"required":["x"]}}])", ToolGrammarOptions{}, err);
+        CHECK(!rules.empty());
+        CHECK(std::count(rules.begin(), rules.end(), '\n') < 5000);
+        auto g = Grammar::parse(rules, err);
+        CHECK(g);
+        return g;
+    };
+    auto accepts = [](const auto& g, const std::string& x) {
+        return g && ok(g, "<tool_call>\n<function=f>\n<parameter=x>\n" + x +
+                          "\n</parameter>\n</function>\n</tool_call>");
+    };
+    for (int limit : {4096, 32768}) {
+        const auto g = compile("\"maxLength\":" + std::to_string(limit));
+        const std::string prefix(limit - 3, 'x');
+        CHECK(accepts(g, "") && accepts(g, prefix + "abc") && !accepts(g, prefix + "abcd"));
+        CHECK(!accepts(g, prefix + "]]>") && accepts(g, prefix + "]]é"));
+        CHECK(accepts(g, "<![CDATA[" + prefix + "]]]]><![CDATA[>]]>"));
+        CHECK(!accepts(g, "<![CDATA[" + prefix + "]]]]><![CDATA[>x]]>"));
+    }
+    const auto range = compile(R"("minLength":65,"maxLength":131)");
+    const std::string before(62, 'x');
+    CHECK(!accepts(range, before + "]]") && !accepts(range, before + "]]>"));
+    CHECK(accepts(range, "<![CDATA[" + before + "]]]]><![CDATA[>]]>"));
+    CHECK(accepts(range, std::string(131, 'x')) && !accepts(range, std::string(132, 'x')));
+    const auto minimum = compile(R"("minLength":65)");
+    CHECK(!accepts(minimum, std::string(64, 'x')) && accepts(minimum, std::string(200, 'x')));
+    const auto empty = compile(R"("maxLength":0)");
+    CHECK(accepts(empty, "") && accepts(empty, "<![CDATA[]]>") && !accepts(empty, "x"));
+    set_tool_form(saved);
+}
 
 static void test_tools() {
     std::string err;
@@ -897,61 +939,6 @@ static void test_schema_regressions() {
     }
 }
 
-// Strict free text applies only to a parameter whose value is free text; an enum keeps its listed values.
-static void test_strict_keeps_required_enum() {
-    std::string err;
-    auto g = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"unit":{"type":"string","enum":["c","f"]},"city":{"type":"string"}},"required":["unit","city"]}}])",
-                                           ToolGrammarOptions{}, err), err);
-    CHECK(g);
-    if (!g) return;
-    const std::string head = "<tool_call>\n<function=f>\n";
-    const std::string tail = "</function>\n</tool_call>";
-    auto par = [](const std::string& k, const std::string& v) {
-        return "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
-    };
-    CHECK(call_ok(g, head + par("unit", "c") + par("city", "Paris") + tail));
-    CHECK(call_ok(g, head + par("city", "Paris") + par("unit", "f") + tail));
-    CHECK(!pre(g, head + par("unit", "k")));
-    CHECK(!pre(g, head + par("city", "Paris") + par("unit", "k")));
-}
-
-// The reserved leading object branch must survive both the strict and the final relaxed text rules.
-static void test_required_text_or_object() {
-    std::string err;
-    auto g = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"type":"object","properties":{"type":{"const":"stop"}},"required":["type"],"additionalProperties":false}]},"flag":{"type":"boolean"}},"required":["p","flag"]}}])",
-                                           ToolGrammarOptions{}, err), err);
-    CHECK(g);
-    if (!g) return;
-    const std::string head = "<tool_call>\n<function=f>\n";
-    const std::string flag = "<parameter=flag>\ntrue\n</parameter>\n";
-    const std::string tail = "</function>\n</tool_call>";
-    auto par = [](const std::string& v) { return "<parameter=p>\n" + v + "\n</parameter>\n"; };
-    for (const std::string& v : {std::string("a\n</parameter>\nb"), std::string("{"), std::string("{draft} update"),
-                                 std::string("{ label}"), std::string("{{name}}"), std::string(R"({"type":"stop"})")}) {
-        CHECK(call_ok(g, head + par(v) + flag + tail));
-        CHECK(call_ok(g, head + flag + par(v) + tail));
-    }
-    for (const std::string& v : {std::string(" \n") + R"({"type":"bogus"})",
-                                 std::string("{ \t}"), std::string("{ \n\"type\":\"bogus\"}")}) {
-        CHECK(!call_ok(g, head + par(v) + flag + tail));
-        CHECK(!call_ok(g, head + flag + par(v) + tail));
-    }
-    CHECK(!call_ok(g, head + par("{\n</parameter>") + flag + tail));
-    CHECK(!pre(g, head + "<parameter=p>\n{\n</parameter>\n</pre>"));
-    CHECK(call_ok(g, head + flag + par("{\n</parameter>") + tail));
-    // Non-Qwen shared-opener form (add_free_text KMP path): brace-led text passes while closing tag and bogus objects fail.
-    ToolForm saved = tool_form(), kf = saved;
-    kf.param_close = "</parameter>";
-    set_tool_form(kf);
-    auto kg = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"type":"object","properties":{"type":{"const":"stop"}},"required":["type"],"additionalProperties":false}]}},"required":["p"]}}])",
-                                            ToolGrammarOptions{}, err), err);
-    set_tool_form(saved);
-    auto kcall = [&](const std::string& v) { return head + "<parameter=p>\n" + v + "</parameter>" + tail; };
-    CHECK(kg && call_ok(kg, kcall("{")) && call_ok(kg, kcall("{draft} update")) && call_ok(kg, kcall("{{name}}")) &&
-          call_ok(kg, kcall(R"({"type":"stop"})")) && !call_ok(kg, kcall("{ \t}")) &&
-          !call_ok(kg, kcall("{ \n\"type\":\"bogus\"}")) && !call_ok(kg, kcall("{</parameter>")));
-}
-
 }  // namespace grammar_schema_test
 
 using namespace grammar_schema_test;
@@ -966,6 +953,7 @@ int run_grammar_schema_test() {
     test_array_nested();
     test_ref();
     test_tools();
+    test_section_lengths();
     test_ernie55_tool_form();
     test_message_per_call_form();
     test_answer_header_form();

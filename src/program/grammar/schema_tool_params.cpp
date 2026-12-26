@@ -349,6 +349,11 @@ bool text_union(const JsonValue* ps, const JsonValue* root) {
     return has_text;
 }
 
+bool is_plain_text(const JsonValue* ps, const JsonValue* root) {
+    bool has_text = false;
+    return (plain_text_branch(ps, has_text) && has_text) || text_union(ps, root);
+}
+
 // A union whose every branch is only a type ({"anyOf":[{"type":"number"},{"type":"string"}]}) is the type list it
 // spells (["number","string"]), and takes raw text like that list (is_text_type) when one of its types is "string".
 // Clients that cannot send type arrays write every type list this way. Any other key in a branch (enum, items, a
@@ -430,7 +435,7 @@ std::vector<std::string> string_choice_union(const JsonValue& schema) {
                     return c < ' ' || c == 127 || c == '<';
                 })) return false;
             if (!seen.insert(v.s).second) return !one;
-            choices.push_back(gbnf_format_literal(v.s));
+            choices.push_back(v.s);
             return true;
         };
         if (en) {
