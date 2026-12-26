@@ -118,7 +118,7 @@ int Session::max_window() const {
 }
 
 bool Session::skip_draft_for_series(int rows) const {
-    return rows > max_window() && rows == max_lookup_window();
+    return rows > max_window() && (rows == max_lookup_window() || rows == solo_copy_rows());
 }
 
 int Session::solo_copy_rows() const {
