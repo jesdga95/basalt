@@ -13,6 +13,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/kernels/stamps.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -669,7 +670,7 @@ int main(int argc, char** argv) {
     }
 
     // per-phase times of single reads (globaltimer, relative to the first CTA's start)
-    {
+    if (K::kKernelStamps) {
         int sms = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
         unsigned long long* ddbg = nullptr;

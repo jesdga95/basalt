@@ -12,6 +12,7 @@
 #undef div_approx_ftz
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/kernels/stamps.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -664,6 +665,7 @@ using MFn = void (*)(MP);
 bool type_ok(int t) { return t == 8 || t == 12 || t == 13 || t == 14 || t == 21 || t == 23; }
 // Q8_0 has its own instance: all three types Q8_0, not the stamping build; so has the int8-row form
 bool types_ok(int q, int z, int o, bool st) {
+    if (st && !kKernelStamps) return false;
     if (q == kNativeI8Row && z == kNativeI8Row && o == kNativeI8Row) return I8ROW_FITS && !st;
     if (!type_ok(q) || !type_ok(z) || !type_ok(o)) return false;
     const int n8 = (q == 8) + (z == 8) + (o == 8);
@@ -685,23 +687,23 @@ MFn mid_pick_t(int q, int z, int o) {
 #undef X
     return k_mid<T, 0, 0, 0, false>;
 }
-// the stamping instances (bench only): (14, 14, 14) and the generic one
-template <int T>
+// the stamping instances (stamps.hpp): (14, 14, 14) and the generic one; types_ok refuses them in a build without
+template <int T, bool STAMPS = kKernelStamps>
 MFn mid_pick_st(int q, int z, int o) {
-    if (q == 14 && z == 14 && o == 14) return k_mid<T, 14, 14, 14, true>;
-    return k_mid<T, 0, 0, 0, true>;
+    if constexpr (STAMPS) {
+        if (q == 14 && z == 14 && o == 14) return k_mid<T, 14, 14, 14, true>;
+        return k_mid<T, 0, 0, 0, true>;
+    } else {
+        return nullptr;
+    }
 }
 // one instance per window width (the loops over the rows unroll) and type triple
 MFn mid_pick(int T, int q, int z, int o, bool st = false) {
     static_assert(XT == 8, "a case per window width");
     switch (T) {
-        case 1: return st ? mid_pick_st<1>(q, z, o) : mid_pick_t<1>(q, z, o);
-        case 2: return st ? mid_pick_st<2>(q, z, o) : mid_pick_t<2>(q, z, o);
-        case 3: return st ? mid_pick_st<3>(q, z, o) : mid_pick_t<3>(q, z, o);
-        case 4: return st ? mid_pick_st<4>(q, z, o) : mid_pick_t<4>(q, z, o);
-        case 5: return st ? mid_pick_st<5>(q, z, o) : mid_pick_t<5>(q, z, o);
-        case 6: return st ? mid_pick_st<6>(q, z, o) : mid_pick_t<6>(q, z, o);
-        case 7: return st ? mid_pick_st<7>(q, z, o) : mid_pick_t<7>(q, z, o);
+#define X(T) case T: return st ? mid_pick_st<T>(q, z, o) : mid_pick_t<T>(q, z, o);
+        X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#undef X
         default: return st ? mid_pick_st<XT>(q, z, o) : mid_pick_t<XT>(q, z, o);
     }
 }

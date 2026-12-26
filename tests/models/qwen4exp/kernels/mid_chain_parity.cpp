@@ -24,6 +24,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/kernels/stamps.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/wait_abort.hpp"
@@ -783,7 +784,7 @@ int main(int argc, char** argv) {
     }
     // the phase ledger of mid_chain (cold weights, a graph of distinct layers with PDL, the stamping instances): times in us
     // from the first CTA's pass of the grid-dependency wait, medians over the layers; first / median / last over the CTAs
-    if (sms >= K::kMidStampCtas) {   // the ledger's roles are those of the full-size grid
+    if (K::kKernelStamps && sms >= K::kMidStampCtas) {   // the ledger's roles are those of the full-size grid
         using K::kMidStampCtas;
         using K::kMidStampPts;
         const int NL = 48;

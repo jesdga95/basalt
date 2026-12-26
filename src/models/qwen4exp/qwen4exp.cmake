@@ -58,6 +58,9 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/dflash2_tap.cu
   src/models/qwen4exp/kernels/tp_qwen4.cu
 )
+if(BASALT_BUILD_BENCH)   # the benches' phase-time instances of mid_chain and hc_fused (include/basalt/kernels/stamps.hpp)
+  target_compile_definitions(model_qwen4exp_kernels PUBLIC BASALT_KERNEL_STAMPS)
+endif()
 # the v3 prompt attention and the decode attention (its NVFP4 tile decode) build in their own small static library for the arch-specific target, so its NVFP4 codes
 # convert with cvt.rn.f16x2.e2m1x2 (the pattern of the kernels_tile arch-specific target); model_qwen4exp_kernels
 # links it PUBLIC, so qsa_prompt_attn_parity and the engine still find it. It links kernels and kernels_cpu;

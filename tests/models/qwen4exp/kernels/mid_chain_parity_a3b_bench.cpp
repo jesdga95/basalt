@@ -3,6 +3,7 @@
 
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/kernels/stamps.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -123,7 +124,7 @@ int a3b_bench(int ty) {
             CK(cudaGraphExecDestroy(ge)); CK(cudaGraphDestroy(g));
         }
     }
-    if (ty == K::kNativeI8Row) {   // no stamping instance for the int8-row form
+    if (ty == K::kNativeI8Row || !K::kKernelStamps) {   // no stamping instance for the int8-row form
         const cudaError_t e = cudaDeviceSynchronize();
         std::printf("a3b bench: %s\n", cudaGetErrorString(e));
         return e == cudaSuccess ? 0 : 1;
