@@ -92,6 +92,33 @@ class DeepSeek41Test(unittest.TestCase):
         d.update(kw)
         return type("A", (), d)()
 
+    def test_separate_engram_companion_converts_without_changing_weights(self):
+        from gguf_reader import GGUFFile
+        source = GGUFFile(self.gguf)
+        data = self.gguf.read_bytes()
+        table = "per_layer_token_embd.weight"
+        groups = [[t for t in source.tensors if t.name != table],
+                  [t for t in source.tensors if t.name == table]]
+        paths = []
+        for i, tensors in enumerate(groups):
+            writer = GGUFWriter()
+            if i == 0:
+                for key, value in source.metadata.items():
+                    writer.add(key, value)
+            writer.add("split.count", i + 1, "u32")
+            writer.add("split.no", i, "u32")
+            writer.add("split.tensors.count", len(groups[0]) if i == 0 else len(source.tensors), "u32")
+            for t in tensors:
+                start = source.data_start + t.offset
+                writer.add_raw(t.name, t.shape, t.type_name, data[start:start + t.expected_bytes()])
+            paths.append(writer.write(self.t / f"part-{i}.gguf"))
+        convert.convert(self.args(out=str(self.t / "whole.basalt")))
+        convert.convert(self.args(gguf=[str(p) for p in paths]))
+        whole = ModelFile(str(self.t / "whole.basalt"))
+        split = ModelFile(str(self.t / "out.basalt"))
+        for name in ("engram", "dense", "experts", "experts.layout"):
+            self.assertEqual(whole.read(name), split.read(name), name)
+
     def test_sections_and_meta(self):
         convert.convert(self.args())
         m = ModelFile(str(self.t / "out.basalt"))

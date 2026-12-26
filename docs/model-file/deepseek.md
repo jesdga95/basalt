@@ -14,6 +14,21 @@ python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.basalt --undo
 
 `--roll-back --into PACK.basalt --undo-dir DIR` reverts it.
 
+## Separate Engram GGUF input
+
+For a backbone split into N GGUF shards and an architecture-owned Engram companion declaring itself shard N+1 of N+1,
+pass every backbone shard in order with repeated `--gguf` arguments, followed by the companion. For example:
+
+```sh
+python3 tools/convert/convert.py \
+    --gguf backbone-00001-of-00002.gguf --gguf backbone-00002-of-00002.gguf \
+    --gguf engram.gguf --out model.basalt
+```
+
+The converter validates the backbone's split metadata separately, accepts only architecture-owned tensors in the companion,
+and checks its combined tensor count. The table is copied into the pack's existing `engram` section; this does not add an
+external-table runtime option or change its row values.
+
 ## DeepSeek native pack
 
 From DeepSeek's release ([deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214),
