@@ -83,14 +83,14 @@ function liveBadge(pack) {
 
 function configButton(pack) {
   const label = `<span>${esc(BTI18N.t('models.configAdd'))}</span>`;
-  if (configing.has(pack.file)) return `<button type="button" class="btn q sm" disabled>${ICON.spinner}${label}</button>`;
-  return `<button type="button" class="btn sm" data-act="config" data-file="${esc(pack.file)}">${ICON.configured}${label}</button>`;
+  if (configing.has(pack.path)) return `<button type="button" class="btn q sm" disabled>${ICON.spinner}${label}</button>`;
+  return `<button type="button" class="btn sm" data-act="config" data-path="${esc(pack.path)}">${ICON.configured}${label}</button>`;
 }
 
 function deleteButton(pack) {
   const label = esc(BTI18N.t('models.delete'));
-  const busy = deleting.has(pack.file);
-  return `<button type="button" class="btn q sm mdel" data-act="delete" data-file="${esc(pack.file)}" aria-label="${label}" title="${label}"${busy ? " disabled" : ""}>${busy ? ICON.spinner : ICON.delete}</button>`;
+  const busy = deleting.has(pack.path);
+  return `<button type="button" class="btn q sm mdel" data-act="delete" data-path="${esc(pack.path)}" aria-label="${label}" title="${label}"${busy ? " disabled" : ""}>${busy ? ICON.spinner : ICON.delete}</button>`;
 }
 
 /* a pack's row: its configured state, what can be done with it — load or unload where the config names it, else add
@@ -103,7 +103,7 @@ function packRow(pack, live) {
     acts.push(deleteButton(pack));
   }
   const buttons = acts.filter(Boolean).join("");
-  const why = packErr[pack.file];
+  const why = packErr[pack.path];
   const restart = pack.registered && pack.size != null && !pack.serve
     ? `<p class="mnote">${ICON.restart}<span>${esc(BTI18N.t('models.restartToLoad'))}</span></p>` : "";
   return `<div class="mpack">
@@ -374,61 +374,62 @@ async function requestServe(act, alias) {
   if (ok) refresh(); else draw();
 }
 
-/* a pack on disk joins the --config file: the server loads it at its next start, so the row says the restart waits */
-async function requestConfig(file) {
-  if (!file || configing.has(file)) return;
-  configing.add(file);
-  delete packErr[file];
+/* a pack on disk joins the --config file: the server loads it at its next start, so the row says the restart waits.
+   A row is its file's path, so two folders holding a pack of the same name keep their own. */
+async function requestConfig(path) {
+  if (!path || configing.has(path)) return;
+  configing.add(path);
+  delete packErr[path];
   draw();
   try {
     const r = await fetch("api/model-catalog/config", { method: "POST", cache: "no-store",
       headers: Object.assign({ "Content-Type": "application/json" }, headers()),
-      body: JSON.stringify({ file }) });
+      body: JSON.stringify({ path }) });
     const body = await r.json().catch(() => ({}));
     if (r.status === 401) { BTLock.show(!!apiKey()); throw new Error(BTI18N.t('models.needKey')); }
     if (!r.ok) throw new Error((body.error && body.error.message) || `HTTP ${r.status}`);
     BTLock.hide();
     catalog = body; error = "";
   } catch (e) {
-    packErr[file] = e.message || String(e);
+    packErr[path] = e.message || String(e);
   }
-  configing.delete(file);
+  configing.delete(path);
   draw();
 }
 
 /* the pack of a row, wherever the page lists it: its configured state names the dialog a delete asks in */
-function findPack(file) {
+function findPack(path) {
   for (const m of (catalog && catalog.models) || []) {
-    const pack = (m.packs || []).find(p => p.file === file);
+    const pack = (m.packs || []).find(p => p.path === path);
     if (pack) return pack;
   }
-  return ((catalog && catalog.local) || []).find(p => p.file === file) || null;
+  return ((catalog && catalog.local) || []).find(p => p.path === path) || null;
 }
 
 /* deleting a pack on disk asks first, in the console's own dialog; a pack the config names leaves it too */
-async function requestDelete(file) {
-  if (!file || deleting.has(file)) return;
-  const box = BTViews.console, pack = findPack(file);
+async function requestDelete(path) {
+  if (!path || deleting.has(path)) return;
+  const box = BTViews.console, pack = findPack(path);
   const ask = pack && pack.registered ? "models.deleteAskConfig" : "models.deleteAsk";
   const yes = box && box.confirm
     ? await box.confirm({ title: ask, yes: "models.delete", no: "models.cancel" }) : false;
   if (!yes) return;
-  deleting.add(file);
-  delete packErr[file];
+  deleting.add(path);
+  delete packErr[path];
   draw();
   try {
     const r = await fetch("api/model-catalog/delete", { method: "POST", cache: "no-store",
       headers: Object.assign({ "Content-Type": "application/json" }, headers()),
-      body: JSON.stringify({ file }) });
+      body: JSON.stringify({ path }) });
     const body = await r.json().catch(() => ({}));
     if (r.status === 401) { BTLock.show(!!apiKey()); throw new Error(BTI18N.t('models.needKey')); }
     if (!r.ok) throw new Error((body.error && body.error.message) || `HTTP ${r.status}`);
     BTLock.hide();
     catalog = body; error = "";
   } catch (e) {
-    packErr[file] = e.message || String(e);
+    packErr[path] = e.message || String(e);
   }
-  deleting.delete(file);
+  deleting.delete(path);
   draw();
 }
 
@@ -470,8 +471,8 @@ function onAction(ev) {
   if (!btn) return;
   const id = btn.getAttribute("data-model"), act = btn.getAttribute("data-act");
   if (act === "load" || act === "unload") return requestServe(act, btn.getAttribute("data-serve"));
-  if (act === "config") return requestConfig(btn.getAttribute("data-file"));
-  if (act === "delete") return requestDelete(btn.getAttribute("data-file"));
+  if (act === "config") return requestConfig(btn.getAttribute("data-path"));
+  if (act === "delete") return requestDelete(btn.getAttribute("data-path"));
   if (!id) return;
   if (act === "download") requestDownload(id);
   else if (act === "cancel") cancelDownload(id);
