@@ -6,12 +6,19 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace basalt::vision {
+
+/// Optional activation clamp [lo, hi]; infinite bounds leave values unchanged.
+struct ClampRange {
+    float lo = -std::numeric_limits<float>::infinity();
+    float hi = std::numeric_limits<float>::infinity();
+};
 
 /// x[t] += patch bias + bilinear position embedding (48x48 table) for the patch at merge-order row t.
 void launch_embed_finish(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, cudaStream_t s);
@@ -23,10 +30,10 @@ void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloa
 /// g [n][3456] + bias, rotary on q and k, split into the fp16 head-major q, k, v.
 void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
                          cudaStream_t s);
-/// Full attention of the queries [q_begin, q_end) over all n tokens, 16 heads of `head_dim` (72 or 64): out
-/// [q_end - q_begin][16 * head_dim] bf16 (head h at columns h * head_dim).
+/// Full attention of the queries [q_begin, q_end) over all n tokens, `heads` (16 or 12) of `head_dim` (72 or 64): out
+/// [q_end - q_begin][heads * head_dim] bf16 (head h at columns h * head_dim), optionally clamped before bf16 rounding.
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
-                      int head_dim, float scale_log2, cudaStream_t s);
+                      int head_dim, float scale_log2, cudaStream_t s, int heads = 16, ClampRange out_clamp = {});
 /// x[t][c] += g[t][c] + bias[c]
 void launch_bias_residual(float* x, const float* g, const float* bias, int n, int cols, cudaStream_t s);
 /// y[t][c] = bf16(gelu(g[t][c] + bias[c]))
@@ -41,8 +48,9 @@ void launch_embed_finish_interp(float* x, const float* bias, const float* pos_ta
                                 cudaStream_t s);
 /// g [n][3456] + bias split into the fp16 head-major q, k, v (no rotation).
 void launch_qkv_plain(const float* g, const float* bias, __half* q, __half* k, __half* v, int n, cudaStream_t s);
-/// y[t] = x[t] / sqrt(mean(x[t]^2) + eps) * w, as bf16; rows of 1152.
-void launch_rmsnorm(const float* x, const float* w, __nv_bfloat16* y, int n, float eps, cudaStream_t s);
+/// y[t] = clamp(x[t] / sqrt(mean(x[t]^2) + eps) * w), as bf16; rows of `cols` (1152 or 768).
+void launch_rmsnorm(const float* x, const float* w, __nv_bfloat16* y, int n, float eps, cudaStream_t s, int cols = 1152,
+                    ClampRange out_clamp = {});
 /// y[t][c] = bf16(gelu_erf(g[t][c] + bias[c]))
 void launch_bias_gelu_erf(const float* g, const float* bias, __nv_bfloat16* y, int n, int cols, cudaStream_t s);
 /// The m merged rows g[m][cols] + bias as lines of `ow` rows, each followed by `newline`: y[m + m / ow][cols].
@@ -88,23 +96,26 @@ void launch_to_bf16(const float* x, __nv_bfloat16* y, size_t count, cudaStream_t
 /// pixels wide) in pool order of k x k cells: bf16(2 (v / 255 - 0.5)).
 void launch_pool_patch_rows(const uint8_t* rgb, int w, int gx, int k, __nv_bfloat16* rows, int n, cudaStream_t s);
 /// x[t] += col_table[px] + row_table[py] for the patch at pool-order row t: `tables` holds the column table, then the row
-/// table, `size` rows of 1152 each.
-void launch_pool_embed(float* x, const float* tables, int n, int gx, int k, int size, cudaStream_t s);
-/// tab[t][j] = (cos, sin) for pool-order row t and pair j of 36: pairs 0..17 turn by the patch's column, pairs 18..35 by its
-/// row, pair j by theta^(-2 (j % 18) / 36).
-void launch_rope_pool(float* tab, int n, int gx, int k, float theta, cudaStream_t s);
-/// g [n][3456] (q, k, v of 16 heads of 72) into the fp16 head-major q, k, v: each head of q and k RMS-normed with its weight
-/// (`q_norm`, `k_norm`, 72 each) and turned by `rope` (within each half of 36 dims, dim i with dim i + 18), each head of v
-/// RMS-normed without one.
+/// table, `size` rows of `cols` (1152 or 768) each.
+void launch_pool_embed(float* x, const float* tables, int n, int gx, int k, int size, cudaStream_t s, int cols = 1152);
+/// tab[t][j] = (cos, sin) for pool-order row t and pair j of head_dim / 2 (72 or 64): the first half turns by column,
+/// the second by row, pair j by theta^(-2 (j % (head_dim / 4)) / (head_dim / 2)).
+void launch_rope_pool(float* tab, int n, int gx, int k, float theta, cudaStream_t s, int head_dim = 72);
+/// g [n][3 * cols] (q, k, v of `heads` heads of `head_dim`) into fp16 head-major q, k, v: each part optionally clamped,
+/// then each head of q and k RMS-normed with its weight (`q_norm`, `k_norm`) and turned by `rope` (NeoX halves), each head
+/// of v RMS-normed without one.
 void launch_qkv_normed(const float* g, const float* q_norm, const float* k_norm, const float* rope, __half* q, __half* k,
-                       __half* v, int n, float eps, cudaStream_t s);
-/// x[t] += rms(g[t]) * w; rows of 1152.
-void launch_norm_residual(float* x, const float* g, const float* w, int n, float eps, cudaStream_t s);
-/// y[t][c] = bf16(gelu_tanh(g[t][c]) * g[t][f + c]) for c < f: the gate's and the up product's outputs side by side in g [n][2f].
-void launch_gelu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream_t s);
-/// y[i] = bf16(rms(((mean of rows i k^2 .. i k^2 + k^2 - 1 of x) sqrt(1152) - bias) * scale)): each cell's patches pooled,
-/// scaled, standardised and RMS-normed without a weight; m rows of 1152.
+                       __half* v, int n, float eps, cudaStream_t s, int cols = 1152, int heads = 16, int head_dim = 72,
+                       ClampRange q_clamp = {}, ClampRange k_clamp = {}, ClampRange v_clamp = {});
+/// x[t] += rms(clamp(g[t])) * w; rows of `cols` (1152 or 768).
+void launch_norm_residual(float* x, const float* g, const float* w, int n, float eps, cudaStream_t s, int cols = 1152,
+                          ClampRange in_clamp = {});
+/// y[t][c] = bf16(clamp(gelu_tanh(clamp(g[t][c])) * clamp(g[t][f + c]))) for c < f: gate and up side by side in g [n][2f].
+void launch_gelu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream_t s, ClampRange gate_clamp = {},
+                      ClampRange up_clamp = {}, ClampRange out_clamp = {});
+/// y[i] = bf16(rms(((mean of rows i k^2 .. i k^2 + k^2 - 1 of x) sqrt(cols) - bias) * scale)): each cell's patches pooled,
+/// scaled, standardised and RMS-normed without a weight; m rows of `cols` (1152 or 768).
 void launch_pool_finish(const float* x, const float* bias, const float* scale, __nv_bfloat16* y, int m, int k, float eps,
-                        cudaStream_t s);
+                        cudaStream_t s, int cols = 1152);
 
 }  // namespace basalt::vision

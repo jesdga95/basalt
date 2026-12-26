@@ -1,6 +1,6 @@
 # Gemma 4
 
-Google's Gemma 4 (Apache-2.0) instruction models: the 26B A4B (routed experts), the 31B and the 12B (dense). One adapter
+Google's Gemma 4 (Apache-2.0) instruction models: the 26B A4B (routed experts), the 31B, the 12B and the E4B (dense). One adapter
 runs every size; each runs with the same command as any model: `basalt serve PACK`. What it supports next to the others:
 [models](index.md).
 
@@ -15,6 +15,7 @@ Built from Google's BF16 checkpoint and, for drafting, its assistant drafter by
 | 26B A4B | `google/gemma-4-26B-A4B-it`, `-assistant` | 30 (25, 5) | 2,816, 2,112 + 128 experts of 704, top 8 | 17.2 GiB with vision (16.0 without) |
 | 31B | `google/gemma-4-31B-it`, `-assistant` | 60 (50, 10) | 5,376, 21,504 | 24.3 GiB with `--mlp-nvfp4`, vision included |
 | 12B | `google/gemma-4-12B-it`, `-assistant` | 48 (40, 8) | 3,840, 15,360 | 13.4 GiB, text only |
+| E4B | `google/gemma-4-E4B-it`, `-assistant` | 42 (35, 7; 18 KV-shared) | 2,560, 10,240 + PLE (256) | 11.9 GiB with vision + audio |
 
 - Routed experts: NVFP4 rounded once from BF16, the router's per-expert scale folded into each expert's down scale. The layers
   `--experts-mxfp8` names hold MXFP8 instead (E4M3, a power-of-two scale per 32 values, the per-expert scale folded into the
@@ -26,9 +27,11 @@ Built from Google's BF16 checkpoint and, for drafting, its assistant drafter by
   BF16, kept in RAM.
 - Router F32 with its input scale folded in; norms and layer scalars F32.
 - The assistant drafter's projections and head FP8 the same way.
-- Vision tower and its projection into the text model's width: BF16 and F32 as stored (`vision/mmproj`, 1.1 GiB). The 12B
-  (Gemma 4 Unified) has no tower but a patch embedder straight into the text model, and an audio projection: neither is
-  converted, so its pack reads text only.
+- Vision tower and its projection into the text model's width: BF16 and F32 as stored (`vision/mmproj`, 1.1 GiB on 26B/31B;
+  354 MiB with per-linear F32 clamp scalars on E4B). The 12B (Gemma 4 Unified) has no tower but a patch embedder straight
+  into the text model, and an audio projection: neither is converted, so its pack reads text only.
+- Audio tower (E4B): 12-layer Conformer and its projection into the text model's width (`audio/mmproj`, 589 MiB, BF16/F32
+  with per-linear F32 clamp scalars).
 
 ## Architecture
 
@@ -49,10 +52,16 @@ The `gemma4` architecture (code in `src/models/gemma4`):
   through its layers, whose queries read the caches of the model's last sliding and last full layer at the anchor's position;
   its head picks the draft and its state goes to the next step. `--spec` caps the window (default: the drafter's own draft
   count plus the anchor).
-- **Vision:** a 27-layer ViT on 16 x 16 patches (column and row position tables, RMS norms around attention and a gated
-  MLP, queries and keys RMS-normed per head with 2D rotary positions); each cell of 3 x 3 patches is pooled to one row,
-  standardised and projected to the text model's width. A picture's rows stand in for its `<|image|>` tokens and are read as
-  one prompt chunk: the window layers let them attend to each other both ways, the full layers keep them causal.
+- **Vision:** a ViT on 16 x 16 patches (27 layers, 1,152 wide on 26B/31B; 16 layers, 768 wide with clipped linears on E4B;
+  column and row position tables, RMS norms around attention and a gated MLP, queries and keys RMS-normed per head with 2D
+  rotary positions); each cell of 3 x 3 patches is pooled to one row, standardised when configured and projected to the text
+  model's width. A picture's rows stand in for its `<|image|>` tokens and are read as one prompt chunk: 26B/31B window layers
+  let them attend to each other both ways (full layers causal), while the E4B keeps every layer causal with pad-0 per-layer
+  inputs.
+- **Audio (E4B):** 16 kHz mono audio into 128-bin log-mel frames (20 ms window, 10 ms hop, 30 s chunks), two 2x strided
+  subsampling convolutions, 12 clipped-linear Conformer layers (macaron FFNs, chunked local attention with relative positions
+  and logit softcap, causal depthwise convolution) and an output projection into the text model's width (up to 750 tokens
+  per 30 s chunk), read with causal attention and pad-0 per-layer inputs.
 
 ## Prompt and decode
 
@@ -118,6 +127,17 @@ picture takes up to 280 tokens. Transparent pixels are laid over white. The enco
 request's pictures borrow from the prompt path's buffers (idle while pictures are read: they are read before the chunk that
 holds them), and the buffers come back when the pictures are read. On an RTX 5090 a request with one fresh picture gives
 its first token in 70 to 120 ms (the region's copy, the encoder and the prompt).
+
+## Video and audio
+
+- **Video:** sampled to at most 32 frames (uniform floor-spaced indices) and encoded with the vision tower at up to 70 cells
+  per frame (`max_soft_tokens=70`), interleaved with `mm:ss` timestamps (`<|video|>` placeholders wrapped in `<|image>...<image|>`).
+  A part's `fps` and `max_frames` are taken, a `max_frames` above 32 reads 32; `video-max-tokens` does not apply.
+- **Audio (E4B):** accepts OpenAI `input_audio` or `audio_url` parts and Anthropic `audio` blocks (PCM and float WAV directly; FLAC,
+  MP3, OGG, compressed WAV and container streams via FFmpeg), splits clips at 30 s boundaries into `<|audio>` + `<|audio|>` runs +
+  `<audio|>` (up to 750 tokens per chunk; needs `--vision`). A clip may be 600 s, 64 MiB and at most 768 kHz, a request's clips
+  256 MiB together, from the same [sources](../configuration/image-sources.md) as images. It streams its 12 Conformer
+  layers from page-locked RAM through a borrowed device region (~204 MiB) so it keeps no VRAM at rest.
 
 ## Speed
 

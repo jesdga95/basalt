@@ -1,8 +1,7 @@
 // include/basalt/vision/encoder_region.hpp - the device region a request's pictures take, its room lent by the model.
 #pragma once
 
-#include "basalt/vision/encoder_cuda.hpp"
-
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -16,7 +15,7 @@ struct RegionLender {
     std::function<void()> give_back;
 };
 
-/// A staged CudaEncoder's region: none at rest. `open` sizes one for `tokens` merged tokens, from the lender's room when a
+/// A staged encoder's region: none at rest. `open` sizes one for `tokens` merged tokens, from the lender's room when a
 /// lender is set, and attaches the encoder to it; `drop` gives the region back to the driver; `release` drops it and gives
 /// the lender its room back.
 class EncoderRegion {
@@ -27,15 +26,24 @@ public:
     EncoderRegion& operator=(const EncoderRegion&) = delete;
 
     void set_lender(RegionLender lender) { lender_ = std::move(lender); }
-    /// Replaces the open region (a larger picture after a smaller one: the lender adds to what it lent).
-    bool open(CudaEncoder& enc, int tokens, std::string& err);
+    /// Replaces the open region (a larger picture after a smaller one: the lender adds to what it lent).  `enc` is any
+    /// staged encoder with arena_bytes(tokens), attach(region, bytes, tokens, err) and detach().
+    template <class Encoder>
+    bool open(Encoder& enc, int tokens, std::string& err) {
+        drop();
+        detach_ = [&enc] { enc.detach(); };
+        return take(enc.arena_bytes(tokens),
+                    [&](void* region, size_t bytes) { return enc.attach(region, bytes, tokens, err); }, tokens, err);
+    }
     void drop();
     void release();
     /// The merged tokens the open region is sized for (0: none open).
     int tokens() const { return tokens_; }
 
 private:
-    CudaEncoder* enc_ = nullptr;
+    bool take(size_t bytes, const std::function<bool(void*, size_t)>& attach, int tokens, std::string& err);
+
+    std::function<void()> detach_;
     RegionLender lender_;
     void* region_ = nullptr;
     int tokens_ = 0;

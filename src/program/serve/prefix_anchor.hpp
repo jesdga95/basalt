@@ -27,17 +27,17 @@ inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
     return meet.respelled() && (media_start < 0 || meet.resume <= media_start);
 }
 
-/// Whether `id` is a configured image or video pad token (`< 0` disables that pad).
-inline bool is_media_pad(int64_t id, int64_t image_pad, int64_t video_pad) {
-    return (image_pad >= 0 && id == image_pad) || (video_pad >= 0 && id == video_pad);
+/// Whether `id` is a configured image, video or audio pad token (`< 0` disables that pad).
+inline bool is_media_pad(int64_t id, int64_t image_pad, int64_t video_pad, int64_t audio_pad) {
+    return id >= 0 && (id == image_pad || id == video_pad || id == audio_pad);
 }
 
-/// Position of the first configured image or video pad token in `ids[0..n)`, or `-1` when none is found.
+/// Position of the first configured image, video or audio pad token in `ids[0..n)`, or `-1` when none is found.
 template <class Token>
-inline int64_t first_media_pad(const Token* ids, int64_t n, int64_t image_pad, int64_t video_pad) {
-    if (image_pad < 0 && video_pad < 0) return -1;
+inline int64_t first_media_pad(const Token* ids, int64_t n, int64_t image_pad, int64_t video_pad, int64_t audio_pad) {
+    if (image_pad < 0 && video_pad < 0 && audio_pad < 0) return -1;
     for (int64_t i = 0; i < n; ++i)
-        if (is_media_pad((int64_t) ids[i], image_pad, video_pad)) return i;
+        if (is_media_pad((int64_t) ids[i], image_pad, video_pad, audio_pad)) return i;
     return -1;
 }
 
@@ -138,10 +138,10 @@ inline int64_t shared_start(const int32_t* a, int64_t an, const int32_t* b, int6
 
 /// Whether a respelled held prefix introduces a configured media pad token past the shared prefix.
 inline bool respell_introduces_pad(const int32_t* held, int64_t shared, const HeldMeet& meet,
-                                   int64_t image_pad, int64_t video_pad) {
-    if (!meet.respelled() || (image_pad < 0 && video_pad < 0)) return false;
+                                   int64_t image_pad, int64_t video_pad, int64_t audio_pad) {
+    if (!meet.respelled() || (image_pad < 0 && video_pad < 0 && audio_pad < 0)) return false;
     for (int64_t i = shared; i < meet.held; ++i)
-        if (is_media_pad((int64_t) held[i], image_pad, video_pad)) return true;
+        if (is_media_pad((int64_t) held[i], image_pad, video_pad, audio_pad)) return true;
     return false;
 }
 

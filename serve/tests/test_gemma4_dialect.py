@@ -607,3 +607,100 @@ class Run(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+E4B_CONFIG = {"text_config": {"use_bidirectional_attention": None}}
+
+
+class Gemma4VideoDialectTest(unittest.TestCase):
+    def test_only_the_e4b_reads_video_and_audio(self):
+        both_ways = {"text_config": {"use_bidirectional_attention": "vision"}, "audio_config": {}}   # the 12B's has audio
+        for config, video, audio in ((E4B_CONFIG, "<|video|>", "<|audio|>"), (both_ways, "", ""), (None, "", "")):
+            d = dialect_for("gemma4", hf_config=config)
+            self.assertEqual((d.video_pad, d.video_marker), (video, video))
+            self.assertEqual((d.audio_pad, d.audio_marker), (audio, audio))
+
+    def test_video_text_and_markers(self):
+        from serve.models.gemma4 import Gemma4
+        d = Gemma4(E4B_CONFIG)
+        self.assertEqual(d.video_pad, "<|video|>")
+        self.assertEqual(d.video_marker, "<|video|>")
+        got = d.video_text([0.0, 3.875, 65.9], 3)
+        self.assertEqual(got, (
+            "00:00 <|image><|video|><|video|><|video|><image|> "
+            "00:03 <|image><|video|><|video|><|video|><image|> "
+            "01:05 <|image><|video|><|video|><|video|><image|>"
+        ))
+
+
+class Gemma4AudioDialectTest(unittest.TestCase):
+    def test_audio_text_and_frontend(self):
+        from serve import frontend
+        from serve.models.gemma4 import Gemma4
+        d = Gemma4(E4B_CONFIG)
+        self.assertEqual(d.audio_pad, "<|audio|>")
+        self.assertEqual(d.audio_marker, "<|audio|>")
+        self.assertEqual(d.audio_text([3]), "<|audio><|audio|><|audio|><|audio|><audio|>")
+        self.assertEqual(d.audio_text([2, 1]), "<|audio><|audio|><|audio|><audio|><|audio><|audio|><audio|>")
+        parts = frontend._parts_of([
+            {"type": "text", "text": "Transcribe:"},
+            {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+        ])
+        self.assertEqual(parts[0], {"type": "text", "text": "Transcribe:"})
+        self.assertEqual(parts[1], {"type": "audio", "source": "data:audio/wav;base64,UklGRg=="})
+        media = frontend.media_of([{"role": "user", "content": parts}])
+        self.assertEqual(len(media), 1)
+        self.assertEqual(media[0]["type"], "audio")
+
+    def test_an_audio_format_that_is_no_string_is_refused(self):
+        from serve import frontend
+        with self.assertRaisesRegex(ValueError, "format must be a string"):
+            frontend._parts_of([{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": 5}}])
+
+
+class Gemma4AudioEndpointTest(unittest.TestCase):
+    """An audio block of every API reaches the media list, from a user turn and from a tool result."""
+
+    WAV = "data:audio/wav;base64,UklGRg=="
+    BLOCK = {"type": "audio", "source": {"type": "base64", "media_type": "audio/wav", "data": "UklGRg=="}}
+
+    def sources(self, messages):
+        from serve.frontend import media_of
+        return [(m["type"], m["source"]) for m in media_of(messages)]
+
+    def test_anthropic_user_turn(self):
+        from serve.frontend import anthropic_to_messages
+        messages = anthropic_to_messages({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}, self.BLOCK]}]})[0]
+        self.assertEqual(self.sources(messages), [("audio", self.WAV)])
+
+    def test_responses_tool_output_of_one_clip_is_no_text(self):
+        from serve.api.responses import ResponsesError, input_messages
+        output = {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+        items = [{"type": "function_call", "call_id": "c1", "name": "rec", "arguments": "{}"},
+                 {"type": "function_call_output", "call_id": "c1", "output": output}]
+        with self.assertRaisesRegex(ResponsesError, "input_audio"):
+            input_messages({"input": items})
+
+
+class Gemma4EarlierAudioTest(unittest.TestCase):
+    def test_an_earlier_clip_that_cannot_be_read_becomes_a_note(self):
+        import contextlib
+        import io
+        import tempfile
+
+        from serve.service_prompt import OMITTED_AUDIO
+        from serve.tests.test_video import FakeVision, service
+
+        def gone(source, allowed=None):
+            raise ValueError("no such file")
+        clip = {"role": "user", "content": [{"type": "audio", "source": "gone.wav"}]}
+        messages = [clip, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "and?"}]
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d)
+            vision.read_audio = gone
+            _, svc = service(vision)
+            with contextlib.redirect_stdout(io.StringIO()):
+                kept = svc._without_unreadable(messages, None)
+                asked = svc._without_unreadable([clip], None)
+        self.assertEqual(kept[0]["content"], [{"type": "text", "text": OMITTED_AUDIO}])
+        self.assertIsNone(asked)

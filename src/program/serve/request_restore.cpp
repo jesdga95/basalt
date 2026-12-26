@@ -34,7 +34,7 @@ void Request::respell_prompt() {
         }
     }
     if (geni && first_media_pad(ids32.data(), first_image >= 0 ? first_image : n,
-                                runtime_.o.image_pad_id, runtime_.o.video_pad_id) >= 0)
+                                runtime_.o.image_pad_id, runtime_.o.video_pad_id, runtime_.o.audio_pad_id) >= 0)
         return;
     const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
     const std::vector<int32_t>* best = nullptr;
@@ -57,7 +57,7 @@ void Request::respell_prompt() {
         // A continuation must keep the reply tokens already drawn, even when the prompt changes length.
         if (has_reply_boundary && m.respelled() && m.resume > req_reply) return false;
         if ((geni || first_image >= 0) &&
-            respell_introduces_pad(held.data(), shared, m, runtime_.o.image_pad_id, runtime_.o.video_pad_id))
+            respell_introduces_pad(held.data(), shared, m, runtime_.o.image_pad_id, runtime_.o.video_pad_id, runtime_.o.audio_pad_id))
             return false;
         const RespellRefusal refusal = respell_refusal(m, meet, n, want, ctx, req_clip, first_image, backed);
         if (refusal == RespellRefusal::PastCells && m.held > left.held) {

@@ -11,6 +11,17 @@ namespace {
 using core::Json;
 using namespace basalt::model::pack_json;
 
+// Each layer reads its own caches or those of an earlier layer of its kind that keeps its own.
+bool kv_sources_valid(const Geometry& g) {
+    if (g.kv_src.empty()) return true;
+    if ((int) g.kv_src.size() != g.n_layers) return false;
+    for (int l = 0; l < g.n_layers; ++l) {
+        const int s = g.kv_src[(size_t) l];
+        if (s < 0 || s > l || g.kv_src[(size_t) s] != s || g.swa[(size_t) s] != g.swa[(size_t) l]) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
@@ -63,6 +74,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         g.n_used = (int) num("expert_used_count");
         g.n_ff_exp = (int) num("expert_feed_forward_length");
     }
+    for (const double s : numbers(opt("attention.kv_source"))) g.kv_src.push_back((int) s);
+    if (opt("per_layer_input_length")) {
+        g.n_ple = (int) num("per_layer_input_length");
+        g.ple_scale = (float) num("per_layer_embedding_scale");
+    }
     if (opt("assistant.block_count")) {
         DrafterGeometry& d = g.drafter;
         d.present = true;
@@ -97,15 +113,33 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": a Gemma 4 expert layout this engine does not run (up to 256 experts, 16 a token, widths of 64s)";
         return false;
     }
+    if (!kv_sources_valid(g)) {
+        err = path + ": a Gemma 4 key sharing this engine does not run (each layer reads its own caches or an earlier layer's of "
+                     "its kind that keeps its own)";
+        return false;
+    }
+    if (g.n_ple < 0 || g.n_ple % 128 || (g.n_ple > 0 && g.ple_scale <= 0.f)) {
+        err = path + ": a Gemma 4 per-layer embedding this engine does not run (widths of 128s and a positive scale)";
+        return false;
+    }
     if (g.drafter.present && ((int) g.drafter.swa.size() != g.drafter.n_layers || g.drafter.n_embd % 128)) {
         err = path + ": the assistant drafter's geometry is incomplete";
         return false;
     }
 
     p.vision = p.file.range("vision/mmproj");
-    if (const Json* hf = meta.get("hf_config"); hf && hf->get("vision_config")) {
-        const Json* n = hf->get("vision_config")->get("default_output_length");
-        g.image_cells = n && n->is_number() ? (int) n->num() : 0;
+    p.audio = p.file.range("audio/mmproj");
+    if (const Json* hf = meta.get("hf_config")) {
+        if (const Json* vc = hf->get("vision_config")) {
+            const Json* n = vc->get("default_output_length");
+            g.image_cells = n && n->is_number() ? (int) n->num() : 0;
+        }
+        if (const Json* tc = hf->get("text_config")) {
+            if (const Json* p_id = tc->get("pad_token_id"); p_id && p_id->is_number())
+                g.pad_token = (int) p_id->num();
+            if (const Json* bidir = tc->get("use_bidirectional_attention"); bidir && bidir->is_string())
+                g.bidir_vision = bidir->s == "vision";
+        }
     }
     for (const auto& [name, t] : tj->members) {
         TensorRef r;

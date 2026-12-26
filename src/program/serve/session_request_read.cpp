@@ -102,8 +102,11 @@ Flow SessionRequest::prepare_image() {
         if (!manifest) std::rewind(ef);
     }
     const int64_t vpad = runtime_.o.video_pad_id;
+    const int64_t apad = runtime_.o.audio_pad_id;
     const int64_t expected_embd = rt_.desc().n_embd;
-    const auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (vpad >= 0 && id == vpad); };
+    const auto is_pad = [&](int64_t id) {
+        return id == runtime_.o.image_pad_id || (vpad >= 0 && id == vpad) || (apad >= 0 && id == apad);
+    };
     MediaHead head;   // of the picture or video the next record belongs to; a bare record has none
     int part = 0, item = -1;
     for (int64_t i = 0; bad.empty() && i < n;) {

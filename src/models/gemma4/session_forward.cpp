@@ -4,6 +4,8 @@
 
 #include "basalt/core/device_take.hpp"
 
+#include <cmath>
+
 namespace basalt::models::gemma4 {
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
@@ -126,19 +128,24 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
     const int32_t* pos = x.io + x.R;
     bk::PdlScope pdl(true, true);
     embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
+    if (g_.n_ple > 0) ple_inputs(rows);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
+        const bool own = g_.owns_kv(l);   // else its keys and values are in an earlier layer's caches: it takes none of its own
         {
             wg::Call c;
             c.fmt = wg::Format::F8;
             c.K = E;
             c.m[0] = {w.q.w, w.q.rows, w.q.scale, x.q, qd};
-            c.m[1] = {w.k.w, w.k.rows, w.k.scale, x.k, kd};
-            c.n = 2;
-            if (!s.one) {
+            c.n = 1;
+            if (own) {
+                c.m[1] = {w.k.w, w.k.rows, w.k.scale, x.k, kd};
+                c.n = 2;
+            }
+            if (own && !s.one) {
                 c.m[2] = {w.v.w, w.v.rows, w.v.scale, x.v, kd};
                 c.n = 3;
             }
@@ -151,6 +158,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         p.sh = s;
         p.kv_type = m_.kv_type();
         p.q_out = x.qp;
+        p.q_only = !own;
         p.kv = kv_segs(l);
         attn_prep(p, rows, stream_);
         Attn a;
@@ -198,6 +206,11 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
         product(w.down, x.mlp, E, rows);
         if (g_.moe()) cudaStreamWaitEvent(stream_, join_ev_, 0);
+        if (g_.n_ple > 0) {   // the per-layer input comes between the feed-forward's residual and the layer scalar
+            fe.scalar = m_.ones();
+            ffn_end(fe, rows, E, stream_);
+            fe = ple_layer(l, rows);
+        }
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
             fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
         } else {
@@ -219,6 +232,39 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         wg::gemm(c, x.act, head, x.ws, stream_);
     }
     softcap(logits, (int64_t) head * g_.n_vocab, g_.softcap, stream_);
+}
+
+// The per-layer embeddings' inputs of every layer for the rows of x.x (their scaled token embeddings) and the tokens of x.io:
+// the context product of the embeddings, then each layer's share normed and added to the token table's.
+void Session::ple_inputs(int rows) {
+    Shared& x = *x_;
+    const int E = g_.n_embd;
+    const Mat& m = m_.ple_model_proj();
+    wg::pack(x.x, E, E, rows, x.act, stream_);
+    wg::Call c;
+    c.fmt = wg::Format::F8;
+    c.K = E;
+    c.m[0] = {m.w, m.rows, m.scale, x.ple, m.rows};
+    c.n = 1;
+    wg::gemm(c, x.act, rows, x.ws, stream_);
+    ple_combine(x.ple, m_.ple_table(), x.io, m_.ple_proj_norm(), 1.f / std::sqrt((float) E), g_.ple_scale, g_.rms_eps, rows,
+                g_.n_layers, g_.n_ple, stream_);
+}
+
+// Layer l's per-layer input once its feed-forward's residual is in x.x: the gate of the residual, its GELU times the
+// layer's input, the projection; returns the layer's end for it (the projection normed and added, the layer scalar).
+FfnEnd Session::ple_layer(int l, int rows) {
+    Shared& x = *x_;
+    const LayerWeights& w = m_.layer(l);
+    const int E = g_.n_embd, n = g_.n_ple;
+    wg::pack(x.x, E, E, rows, x.act, stream_);
+    product(w.ple_gate, x.g, n, rows);
+    ple_gate_mul(x.g, n, x.ple + (size_t) l * n, (int64_t) g_.n_layers * n, n, rows, stream_);
+    wg::pack(x.g, n, n, rows, x.act, stream_);
+    product(w.ple_proj, x.tmp, E, rows);
+    FfnEnd fe;
+    fe.x = x.x, fe.mlp = x.tmp, fe.n_post = w.ple_norm, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
+    return fe;
 }
 
 void Session::dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, bool row_scales) {

@@ -87,7 +87,7 @@ void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o, const cor
     // so the first matching spelling and duplicate-key rules stay the same.
     std::vector<TokenPattern> patterns;
     for (const auto& name : names.eos) patterns.push_back({name});
-    for (const auto* name : {&names.turn, &names.image_pad, &names.video_pad, &names.reply_role, &names.system_role})
+    for (const auto* name : {&names.turn, &names.image_pad, &names.video_pad, &names.audio_pad, &names.reply_role, &names.system_role})
         patterns.push_back({*name});
     const auto wanted = [&](const std::string& key) {
         for (const auto& pattern : patterns)
@@ -113,6 +113,7 @@ void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o, const cor
     if (!names.system_role.empty()) o.system_role_token = id_of(names.system_role);
     if (!o.image_pad_given) o.image_pad_id = id_of(names.image_pad);
     if (!names.video_pad.empty()) o.video_pad_id = id_of(names.video_pad);
+    if (!names.audio_pad.empty()) o.audio_pad_id = id_of(names.audio_pad);
 }
 
 }  // namespace

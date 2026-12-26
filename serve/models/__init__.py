@@ -36,6 +36,8 @@ class Dialect:
     image_start = "<|vision_start|>"        # the token an image's pad run follows ("" : every pad is an image row)
     video_pad = ""                          # the prompt token for one row of a video group ("": the model reads no video)
     video_marker = ""                       # what the template writes for a video, replaced by video_text
+    audio_pad = ""                          # the prompt token for one row of an audio chunk ("": no audio)
+    audio_marker = ""                       # what the template writes for an audio clip, replaced by audio_text
     video_max_tokens = 0                    # one video's merged tokens when --video-max-tokens is not given (0: the server's)
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
     vision_layers_key = ""                  # metadata for encoders stored with the text tensors instead of vision/mmproj
@@ -105,6 +107,10 @@ class Dialect:
         prompt is rendered."""
         raise NotImplementedError
 
+    def audio_text(self, chunks: list[int]) -> str:
+        """The prompt text standing for one audio clip in place of audio_marker."""
+        return ""
+
     def image_ids(self, tok, pad: int, rows: int) -> list[int]:
         """The prompt ids for one picture in place of its pad: by default its run of `rows` pads."""
         return [pad] * rows
@@ -123,16 +129,18 @@ class Dialect:
         return self.forced_opening(name)
 
 
-def dialect_for(arch: str | None, template: str | None = None, protocol: str | None = None) -> Dialect:
+def dialect_for(arch: str | None, template: str | None = None, protocol: str | None = None,
+                hf_config: dict | None = None) -> Dialect:
     """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one. Qwen4's
     and Qwen3.5's are both architecture qwen4exp: the pack's chat `protocol` (its metadata, CHAT_PROTOCOL_KEY)
-    says Qwen4's, else the model's own chat `template` does by what it writes."""
+    says Qwen4's, else the model's own chat `template` does by what it writes. `hf_config`: the pack's copy of the
+    model's config.json, for an architecture whose models differ in the media they read."""
     if arch == "deepseek41":
         from serve.models.deepseek41 import DeepSeek41
         return DeepSeek41()
     if arch == "gemma4":
         from serve.models.gemma4 import Gemma4
-        return Gemma4()
+        return Gemma4(hf_config)
     if arch == "ernie55":
         from serve.models.ernie55 import Ernie55
         return Ernie55()

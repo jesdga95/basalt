@@ -148,6 +148,21 @@ add_library(basalt_bench_objects OBJECT src/program/bench_main.cpp src/program/b
 add_executable(basalt-bench)
 target_link_libraries(basalt-bench PRIVATE basalt_bench_objects)
 basalt_ship_to_bin(basalt-bench)
+# host audio frontend (log-mel spectrogram + WAV/FFmpeg decoder)
+add_library(audio_core STATIC
+  src/audio/mel.cpp
+  src/audio/ffmpeg_audio.cpp
+  src/audio/decode.cpp
+  src/audio/amproj.cpp)
+target_include_directories(audio_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(audio_core PUBLIC vision_core model_file platform warnings)
+
+add_library(audio_cuda STATIC
+  src/audio/audio_kernels.cu
+  src/audio/encoder_cuda.cu)
+target_include_directories(audio_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/audio)
+target_link_libraries(audio_cuda PUBLIC audio_core core CUDA::cudart_static cublas_library)
+
 # the image encoder sidecar, bin/basalt-vision (its own project, built with this one)
 add_subdirectory(tools/vision)
 if(BASALT_MODEL_QWEN4EXP)
@@ -192,6 +207,15 @@ if(BUILD_TESTING)
   add_executable(mrope_positions_test tests/vision/mrope_positions_test.cpp)
   target_link_libraries(mrope_positions_test PRIVATE vision_core warnings)
   basalt_cpu_test(NAME mrope_positions_test COMMAND mrope_positions_test)
+  add_executable(audio_mel_test tests/audio/mel_test.cpp)
+  target_link_libraries(audio_mel_test PRIVATE audio_core warnings)
+  basalt_embed_manifest(audio_mel_test)
+  basalt_cpu_test(NAME audio_mel_test COMMAND audio_mel_test)
+  add_executable(audio_encoder_parity tests/audio/audio_encoder_parity.cpp)
+  target_link_libraries(audio_encoder_parity PRIVATE audio_cuda)
+  add_executable(audio_kernels_parity tests/audio/audio_kernels_parity.cpp)
+  target_link_libraries(audio_kernels_parity PRIVATE audio_cuda warnings)
+  basalt_gpu_test(NAME audio_kernels_parity COMMAND audio_kernels_parity)
   # the hand-declared FFmpeg ABI against FFmpeg's own headers, where this machine has them (nothing is linked)
   find_path(BASALT_FFMPEG_HEADERS libavformat/avformat.h)
   if(BASALT_FFMPEG_HEADERS)

@@ -10,12 +10,12 @@ from this machine. A [document](documents.md) named by URL or path follows the s
 | path or `file:` URL | yes, any file the server's user can read | only under a directory named with `--image-dir` |
 
 Limits for every source: 32 MiB and 64 megapixels per image, 60 s per read, regular files only, 1 GiB of files per request.
-Videos follow the same rules, with 1 GiB per video and per request.
+Videos follow the same rules, with 1 GiB per video and per request; audio clips too, with 64 MiB per clip and 256 MiB per request.
 
-**Earlier pictures and videos:** one from the last user message on, which the model has not replied after, is refused when it cannot be
-read. An earlier one that does not read (a file gone, a link expired, bytes the encoder refuses) becomes `[image omitted: it could not
-be read]` or `[video omitted: it could not be read]` in the prompt, with a warning in the log, so the conversation goes on. A source the
-policy below refuses is refused in any turn.
+**Earlier pictures, videos and audio clips:** one from the last user message on, which the model has not replied after, is refused when
+it cannot be read. An earlier one that does not read (a file gone, a link expired, bytes the encoder refuses) becomes `[image omitted: it
+could not be read]`, `[video omitted: it could not be read]` or `[audio omitted: it could not be read]` in the prompt, with a warning in
+the log, so the conversation goes on. A source the policy below refuses is refused in any turn.
 
 **This machine** means a loopback peer with no forwarding header, no non-local `Host`, and no `Origin` or `Sec-Fetch-Site` other than
 `none` (any web page counts as remote, including the server's own page). `--image-remote-only` makes every request remote.

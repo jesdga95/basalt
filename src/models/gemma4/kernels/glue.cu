@@ -167,6 +167,39 @@ __global__ void softcap_kernel(float* __restrict__ x, int64_t n, float cap) {
 
 constexpr int kRingThreads = 256;
 
+// grid (layer, row): the layer's `width` values of the row's context projection normed (a row of the layer's own norm), the
+// token table's values added, both scaled; each thread's values are its own, the sum is the block's in a fixed order.
+__global__ void __launch_bounds__(kThreads) ple_combine_kernel(float* __restrict__ ctx, const uint16_t* table,
+                                                                const int32_t* __restrict__ tokens, const float* __restrict__ w,
+                                                                float proj_scale, float tok_scale, float eps, int n_layers, int width) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int l = blockIdx.x, r = blockIdx.y;
+    const int64_t at = (int64_t) l * width, row = (int64_t) n_layers * width;
+    float* seg = ctx + (size_t) r * row + at;
+    const uint16_t* tok = table + (size_t) tokens[r] * row + at;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float v = seg[i] * proj_scale;
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float c = seg[i] * proj_scale * inv * w[i];
+        const float t = __uint_as_float((uint32_t) tok[i] << 16) * tok_scale;
+        seg[i] = (c + t) * 0.70710678118654752f;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) ple_gate_mul_kernel(float* __restrict__ g, int64_t ld_g, const float* __restrict__ in,
+                                                                 int64_t ld_in, int n) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.y;
+    const int i = blockIdx.x * kThreads + threadIdx.x;
+    if (i < n) g[r * ld_g + i] = gelu_tanh(g[r * ld_g + i]) * in[r * ld_in + i];
+}
+
 // One block: the rows with a pair off the card, then (when any) the ticket, the choices, those rows' inputs and the ring.
 __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* __restrict__ ids, int rows, int k,
                                                                 const unsigned long long* __restrict__ tab,
@@ -267,6 +300,21 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     cudaFuncSetAttribute(ffn_end_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(ffn_end_kernel, dim3((unsigned) rows), dim3(kEndThreads), smem, (cudaStream_t) stream, f, width);
     check("ffn_end");
+}
+
+void ple_combine(float* ctx, const uint16_t* table, const int32_t* tokens, const float* w, float proj_scale, float tok_scale,
+                 float eps, int rows, int n_layers, int width, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(ple_combine_kernel, dim3((unsigned) n_layers, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, ctx,
+                   table, tokens, w, proj_scale, tok_scale, eps, n_layers, width);
+    check("ple_combine");
+}
+
+void ple_gate_mul(float* g, int64_t ld_g, const float* in, int64_t ld_in, int n, int rows, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(ple_gate_mul_kernel, dim3((unsigned) ((n + kThreads - 1) / kThreads), (unsigned) rows), dim3(kThreads), 0,
+                   (cudaStream_t) stream, g, ld_g, in, ld_in, n);
+    check("ple_gate_mul");
 }
 
 void softcap(float* x, int64_t n, float cap, void* stream) {

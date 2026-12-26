@@ -615,6 +615,14 @@ public:
         return {Status::NotImplemented, "this model reads no video"};
     }
     virtual bool reads_video() const { return false; }
+    /// Encodes an audio file into one or more 30 s embedding chunks, calling `chunk(rows, n)` per chunk.
+    virtual Result encode_audio(const std::string& path,
+                                const std::function<bool(const std::vector<float>& rows, int n)>& chunk,
+                                std::vector<int>& chunk_rows) {
+        (void) path; (void) chunk; (void) chunk_rows;
+        return {Status::NotImplemented, "this model reads no audio"};
+    }
+    virtual bool reads_audio() const { return false; }
     /// The sessions' positions to keep while encoding pictures, indexed by slot. The encoder may borrow spare KV
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };
@@ -670,6 +678,8 @@ struct TokenNames {
     std::string reply_role;
     /// The role word after `turn` that opens a system turn (empty: none known): leading system turns are one system prompt.
     std::string system_role;
+    /// The prompt token for one row of an audio chunk (empty: the model reads no audio).
+    std::string audio_pad = {};
 };
 
 class FlagArgs;

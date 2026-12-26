@@ -34,6 +34,10 @@ RESPONSE = "<|tool_response>"
 IMAGE = "<|image>"
 IMAGE_PAD = "<|image|>"
 IMAGE_END = "<image|>"
+VIDEO_PAD = "<|video|>"
+AUDIO = "<|audio>"
+AUDIO_PAD = "<|audio|>"
+AUDIO_END = "<audio|>"
 OWN_TOKENS = (BOS, EOS, "<pad>", "<|turn>", END_TURN, "<|think|>", CHANNEL, CLOSE, "<|tool>", "<tool|>", CALL, CALL_END,
               RESPONSE, "<tool_response|>", QUOTE, IMAGE, IMAGE_PAD, IMAGE_END, "<|audio>", "<|audio|>", "<audio|>", "<|video|>")
 MARK0 = 0xF2500                         # the marks of the dialect's own tokens while a message is rendered
@@ -511,6 +515,13 @@ class Gemma4(Dialect):
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": False,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 
+    def __init__(self, hf_config: dict | None = None):
+        """Only the E4B reads video and audio: the one whose pictures do not attend both ways, as the engine tells it."""
+        text = (hf_config or {}).get("text_config")
+        if text and text.get("use_bidirectional_attention") != "vision":
+            self.video_pad = self.video_marker = VIDEO_PAD
+            self.audio_pad = self.audio_marker = AUDIO_PAD
+
     def effort_level(self, level):
         """The frontend's level as the model takes it: every level thinks, `none` is the thinking switch's."""
         if isinstance(level, int):
@@ -528,6 +539,12 @@ class Gemma4(Dialect):
 
     def template(self, source):
         return _Renderer(source)
+
+    def video_text(self, times, rows):
+        return " ".join(f"{int(t // 60):02d}:{int(t % 60):02d} {IMAGE}{VIDEO_PAD * rows}{IMAGE_END}" for t in times)
+
+    def audio_text(self, chunks):
+        return "".join(f"{AUDIO}{AUDIO_PAD * n}{AUDIO_END}" for n in chunks)
 
     def parser(self, thinking, tools, stream_tools=True):
         return Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)

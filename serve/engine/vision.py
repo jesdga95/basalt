@@ -14,9 +14,10 @@ import queue
 from pathlib import Path
 
 from serve.engine import lifeline, vision_debug as debug
-from serve.engine.image_source import VIDEO, ImageSources, load_image
-from serve.engine.media_file import (DataUriHashCache, Media, MediaFile, MediaManifest, ReadMedia, VideoRows,
-                                     _unlink_quietly, note_rkey, read_cached_raw, rkey_of, trim_raw_keys, video_rows)
+from serve.engine.image_source import AUDIO, VIDEO, ImageSources, load_image
+from serve.engine.media_file import (AudioRows, DataUriHashCache, Media, MediaFile, MediaManifest, ReadMedia, VideoRows,
+                                     _unlink_quietly, audio_rows, note_rkey, read_cached_raw, rkey_of, trim_raw_keys,
+                                     video_rows)
 from serve.engine.vision_env import (GPU_MODES, VISION_MODES, VISION_USAGE, check_gpu, child_env, engine_args,
                                      gpu_card_name, gpu_list, gpu_text, gpus_in_play, vision_card, vision_env,
                                      vision_item, vision_mode)
@@ -32,6 +33,7 @@ IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImag
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
 VIDEO_REQUEST_BYTES = 1 << 30                   # one request's videos, as read
+AUDIO_REQUEST_BYTES = 256 << 20   # a request's audio clips together
 VIDEO_MAX_TOKENS = 8192                         # one video's merged tokens over all its groups (--video-max-tokens)
 # what Pillow decodes for a client: formats whose header gives the size that decoding will produce, and whose cost is
 # in proportion. Out: EPS (runs Ghostscript), ICO (the size checked is not the size decoded), JPEG 2000 (seconds of
@@ -200,6 +202,7 @@ class Vision:
         self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}                # image -> requests using it
         self.videos: dict[str, VideoRows] = {}          # a cached video's groups, beside its cache entry
+        self.audios: dict[str, AudioRows] = {}          # a cached audio's chunk rows, beside its cache entry
         self.raw_keys: dict[str, str] = {}              # raw image sha256 -> normalized cache key
         self._hash_local = threading.local()
         self._uri_cache = DataUriHashCache()
@@ -314,9 +317,16 @@ class Vision:
         """Whether the encoder reads video ("on ..." / "off <reason>"); None before it has said."""
         return self.video
 
+    def audio_state(self):
+        return None
+
     def read_video(self, source, allowed: ImageSources | None = None) -> bytes:
         """A video's bytes, read under the request's policy (VIDEO_MAX_BYTES at most). Decoding is the encoder's."""
         return load_image(source, allowed, VIDEO)
+
+    def read_audio(self, source, allowed: ImageSources | None = None) -> bytes:
+        """An audio clip's bytes, read under the request's policy (AUDIO_MAX_BYTES at most)."""
+        return load_image(source, allowed, AUDIO)
 
     def unload(self):
         """Stop the encoder; encoded images stay cached on disk."""
@@ -431,7 +441,7 @@ class Vision:
 
     def encode_media(self, jobs: list) -> tuple[Path, list]:
         """Encode a request's images and videos, (kind, bytes, video options) in prompt order, into one embeddings
-        file; return it and per item an image's token count or a video's VideoRows."""
+        file; return it and per item an image's token count, a video's VideoRows or an audio clip's AudioRows."""
         pins = []
         try:
             media = self._gather(jobs, pins)
@@ -445,8 +455,14 @@ class Vision:
         places = [i for i, (kind, _, _) in enumerate(jobs) if kind == "image"]
         images = dict(zip(places, self._encode_pinned([jobs[i][1] for i in places], pins,
                                                       {k for k, i in enumerate(places) if need and i in need})))
-        return [images[i] if kind == "image" else self._encode_video(data, opts or {}, pins, bool(need) and i in need)
-                for i, (kind, data, opts) in enumerate(jobs)]
+
+        def encode(i, kind, data, opts):
+            needed = bool(need) and i in need
+            if kind == "image":
+                return images[i]
+            return self._encode_audio(data, pins, needed) if kind == "audio" else self._encode_video(data, opts or {}, pins, needed)
+
+        return [encode(i, *job) for i, job in enumerate(jobs)]
 
     def _unpin(self, pins: list[str]) -> None:
         with self.lock:
@@ -469,8 +485,8 @@ class Vision:
         """A cached picture or video with its bytes. Encoded again it keeps the name the engine has read it under."""
         _, tokens, _, digest = self.cache[key]
         known = self.seen.get(key)
-        return Media(key, known.name if known else digest, self.videos.get(key, tokens), blob,
-                     getattr(self, "_fits", {}).get(key))
+        rows = self.videos.get(key) or getattr(self, "audios", {}).get(key, tokens)
+        return Media(key, known.name if known else digest, rows, blob, getattr(self, "_fits", {}).get(key))
 
     def _video_references(self) -> bool:
         return getattr(getattr(self, "engine", None), "info", {}).get("media_references") == 1
@@ -541,6 +557,39 @@ class Vision:
             self.videos[key] = rows
             blob, _ = self._remember(key, out, rows.groups * rows.rows)
             return self._carried(key, blob)
+
+    def _encode_audio(self, data: bytes, pins: list[str], needed: bool = False) -> Media:
+        """One audio clip through ENCA, cached by its bytes. A name gives every part the same rows, so only a clip of one
+        chunk can go by its name."""
+        key = hashlib.sha256(data + b"\0audio").hexdigest()[:32]   # no video key: its words end in a number
+        with self.lock:
+            named = self._named(key, needed)
+            if named is not None and len(named.rows.chunks) == 1:
+                return named
+            self._pin(key, pins)
+            blob = self._read_verified(key)
+            if blob is not None and key in self.audios:
+                return self._carried(key, blob)
+            tag = uuid.uuid4().hex[:8]
+            directory = self._ensure_workdir()
+            aud, part, out = directory / f"{key}-{tag}.aud", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
+            aud.write_bytes(data)
+            try:
+                line = self._enca(aud, part)
+                if not line.startswith("OK"):
+                    raise ValueError("the audio could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                         "the audio encoder stopped"))
+                os.replace(part, out)
+            finally:                                    # the engine's refusal raises out of _enca: nothing is left behind
+                _unlink_quietly(aud)
+                _unlink_quietly(part)
+            rows = audio_rows(line)
+            self.audios[key] = rows
+            blob, _ = self._remember(key, out, sum(rows.chunks))
+            return self._carried(key, blob)
+
+    def _enca(self, audio: Path, out: Path) -> str:
+        return "ERR this encoder reads no audio"
 
     def _encv(self, video: Path, out: Path, words: str) -> str:
         """One ENCV round trip with the sidecar: its `OK <groups> ...` or `ERR ...` line."""
@@ -696,6 +745,7 @@ class Vision:
             _unlink_quietly(entry[0])
             self.cache_bytes -= entry[2]
             self.videos.pop(key, None)
+            getattr(self, "audios", {}).pop(key, None)
 
     def _evict(self) -> None:
         for k in [k for k in self.cache if k not in self.pinned]:
@@ -749,6 +799,7 @@ class EngineVision(Vision):
         self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}
         self.videos: dict[str, VideoRows] = {}
+        self.audios: dict[str, AudioRows] = {}
         self.raw_keys: dict[str, str] = {}
         self._hash_local = threading.local()
         self._uri_cache = DataUriHashCache()
@@ -764,9 +815,17 @@ class EngineVision(Vision):
         """Whether the engine's encoder reads video, from its start lines; None before the engine has run."""
         return getattr(self.engine, "video", None)
 
+    def audio_state(self):
+        """Whether the engine's encoder reads audio, from its start lines; None before the engine has run."""
+        return getattr(self.engine, "audio", None)
+
     def _encv(self, video: Path, out: Path, words: str) -> str:
         """ENCV over the engine's own pipe: the engine borrows its slots once for the video's groups."""
         return self.engine.encode_video(video, out, words)
+
+    def _enca(self, audio: Path, out: Path) -> str:
+        """ENCA over the engine's own pipe: the engine borrows its slots once for the audio's chunks."""
+        return self.engine.encode_audio(audio, out)
 
     def alive(self) -> bool:                            # the engine's life is the engine's business
         return True

@@ -122,6 +122,26 @@ def video_rows(line: str) -> VideoRows:
     return VideoRows(int(w[1]), int(w[2]) * int(w[3]), [float(t) for t in w[5].split(",")])
 
 
+class AudioRows(NamedTuple):
+    """An encoded audio clip: one chunk row count per 30 s segment."""
+    chunks: list
+
+
+def audio_rows(line: str) -> AudioRows:
+    """An audio reply's `OK <n_chunks> <c0,c1,...> <ms>` as AudioRows."""
+    w = line.split()
+    return AudioRows([int(c) for c in w[2].split(",")])
+
+
+def head_shape(rows) -> tuple[int, int]:
+    """The parts of a picture, video or audio clip and the rows of each, for its head in the request's file."""
+    if isinstance(rows, VideoRows):
+        return rows.groups, rows.rows
+    if isinstance(rows, AudioRows):
+        return len(rows.chunks), rows.chunks[0]
+    return 1, rows
+
+
 class Media(NamedTuple):
     """A picture or video of a request: its key in the server's cache, its name for the engine (the digest of its rows as
     they were first encoded), its rows (an image's token count or a video's VideoRows) and their verified bytes, None
@@ -190,7 +210,7 @@ class MediaFile(os.PathLike):
                         else:
                             f.write(m.blob)
                         continue
-                    parts, rows = (m.rows.groups, m.rows.rows) if isinstance(m.rows, VideoRows) else (1, m.rows)
+                    parts, rows = head_shape(m.rows)
                     f.write(MEDIA_HEAD.pack(MEDIA_MAGIC, parts, rows if m.blob is None else 0, 0, int(m.name[:16], 16)))
                     if m.blob is not None:
                         f.write(m.blob)

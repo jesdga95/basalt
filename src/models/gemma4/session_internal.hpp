@@ -67,6 +67,7 @@ struct Shared {
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xr = nullptr, *xn = nullptr;   // [R][E]
     float *q = nullptr, *k = nullptr, *v = nullptr, *qp = nullptr;                      // [R][qmax] / [R][kmax]
     float *g = nullptr, *u = nullptr;                                                   // [R][n_ff_pad]
+    float* ple = nullptr;                                                               // [R][n_layers * n_ple]: each layer's per-layer input
     void* act = nullptr;                                                                // wgemm activations
     wg::Workspace ws;   // the NVFP4 MLP products' split-K sums (FP8 products take none: the drafters' chains never touch it)
     float *rlog = nullptr, *rw = nullptr;
@@ -137,7 +138,16 @@ public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
-    void images_done() override { m_.encoder().release(); }
+    // video is verified on the towers whose pictures are causal; a bidirectional one has not been read with it
+    bool reads_video() const override { return m_.encoder().staged() && !m_.geo().bidir_vision; }
+    model::Result encode_video(const std::string& path, double fps, int max_frames,
+                               const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                               model::ImageGrid& grid, std::vector<double>& times) override;
+    bool reads_audio() const override { return m_.audio_encoder().staged(); }
+    model::Result encode_audio(const std::string& path,
+                               const std::function<bool(const std::vector<float>& rows, int n)>& chunk,
+                               std::vector<int>& chunk_rows) override;
+    void images_done() override { m_.encoder().release(); m_.audio_encoder().release(); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                      const model::PrefillCallbacks&) override;
     // session_decode.cpp
@@ -206,6 +216,8 @@ private:
     void attn_rows(const Attn& a, int64_t qd, int rows);
     void product(const Mat& m, float* y, int64_t ld_y, int rows);
     void body(int rows, int head, int64_t full_keys, float* logits, float* tap);
+    void ple_inputs(int rows);
+    FfnEnd ple_layer(int l, int rows);
     void dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, bool row_scales = false);
     void draft_chain(int n);
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }

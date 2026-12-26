@@ -433,6 +433,10 @@ class EngineControl:
         `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
         return self._encode(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip(), 1, "video", timeout)[0]
 
+    def encode_audio(self, audio, out, timeout=None) -> str:
+        """ENCA: the engine's in-process audio encoder writes one record per 30 s chunk to `out`."""
+        return self._encode(f"ENCA {_enc_path(audio)} {_enc_path(out)}", 1, "audio", timeout)[0]
+
     def _retire(self, why: str) -> None:
         """End the engine after an encode timeout: a late reply leaves the command stream unsafe to
         reuse, so the next request restarts a fresh one; the child is stopped now, not left holding

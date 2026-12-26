@@ -27,6 +27,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xr = f(R * E), s.xn = f(R * E);
     s.q = f(R * qmax), s.k = f(R * kmax), s.v = f(R * kmax), s.qp = f(R * qmax);
     s.g_alloc(f, R, F);
+    s.ple = g.n_ple > 0 ? f(R * g.n_layers * g.n_ple) : nullptr;   // the per-layer embeddings' inputs of every layer
     s.act = a(wg::act_bytes(std::max({E, qmax, F})));
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));   // (attn_rows' groups)
     s.blog = blog ? f(R * g.n_vocab) : nullptr;   // a batch window's logits (the side scratch reads prompts: no head)
@@ -96,10 +97,8 @@ uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_
         d.n_embd = dg.n_embd;
         d.n_ff_pad = t && t->shape.size() == 2 ? (int64_t) t->shape[0] : 0;
         d.n_head = dg.n_head;
-        int last_swa = -1, last_full = -1;
-        for (int l = 0; l < g.n_layers; ++l) (g.swa[(size_t) l] ? last_swa : last_full) = l;
         for (int l = 0; l < dg.n_layers; ++l) {
-            const int src = dg.swa[(size_t) l] ? last_swa : last_full;
+            const int src = g.drafter_source(dg.swa[(size_t) l]);
             if (src >= 0) d.qmax = std::max<int64_t>(d.qmax, (int64_t) dg.n_head * g.shape(src).hd);
         }
     }
@@ -197,6 +196,10 @@ bool Session::init(std::string& err) {
     for (int l = 0; l < g_.n_layers; ++l) {
         const LayerShape s = g_.shape(l);
         SegKv& c = caches_[(size_t) l];
+        if (!g_.owns_kv(l)) {   // reads its owner's (an earlier layer, set already)
+            c = caches_[(size_t) g_.kv_owner(l)];
+            continue;
+        }
         c.cap = s.window > 0 ? (int64_t) s.window + kChunk : m_.context();
         if (s.window > 0) {
             c.k = ring_at[ring_next++];

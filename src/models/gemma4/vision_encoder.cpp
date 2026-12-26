@@ -3,6 +3,8 @@
 
 #include "basalt/vision/mmproj.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::gemma4 {
 
 ImageEncoder::ImageEncoder() = default;
@@ -62,6 +64,36 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
     if (rows.empty() || rows.size() % (size_t) n_rows != 0) {
         err = "the vision encoder returned an unexpected number of rows";
         return false;
+    }
+    return true;
+}
+
+bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n_frames, int w, int h, int max_cells,
+                                 const std::function<bool(const std::vector<float>&, int)>& group, ImagePlan& plan,
+                                 std::string& err) {
+    if (!enc_) { err = "started without --vision"; return false; }
+    if (n_frames < 1 || w <= 0 || h <= 0) { err = "no video frames to encode"; return false; }
+    const size_t stride = (size_t) w * (size_t) h * 3;
+    if (frames.size() != (size_t) n_frames * stride) { err = "video frame buffer size mismatch"; return false; }
+    const int budget = std::min(max_cells, max_cells_);
+    if (!plan_image(w, h, patch_, k_, budget, plan, err)) return false;
+    const int cells = plan.cells();
+    vision::Image frame;
+    frame.w = w;
+    frame.h = h;
+    frame.rgb.resize(stride);
+    std::vector<float> rows;
+    for (int f = 0; f < n_frames; ++f) {
+        std::copy_n(frames.data() + (size_t) f * stride, stride, frame.rgb.data());
+        if (!run(frame, {}, plan, rows, err)) return false;
+        if (rows.empty() || rows.size() % (size_t) cells != 0) {
+            err = "the vision encoder returned an unexpected number of rows";
+            return false;
+        }
+        if (!group(rows, cells)) {
+            err = "failed to write encoded video frame";
+            return false;
+        }
     }
     return true;
 }

@@ -142,8 +142,10 @@ std::string Session::info_words() const {
     core::ExpertTier* t = m_.tier();
     return t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
                    " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
-             : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
-                   " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + " " +
+             : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes()) +
+                                                         (m_.ple_in_ram() ? 0 : m_.ple_bytes())) +
+                   " host_weight_bytes=0 host_embedding_bytes=" +
+                   std::to_string((m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + (m_.ple_in_ram() ? m_.ple_bytes() : 0)) + " " +
                    program::spill_words({});   // dense: the weights on the card and the embedding in RAM, as the dense stack reports
 }
 

@@ -268,6 +268,7 @@ bool SessionRuntime::next_batch_window() {
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
 void SessionRuntime::enc_command(const std::string& cmd) {
     const bool video = cmd.rfind("ENCV ", 0) == 0;
+    const bool audio = cmd.rfind("ENCA ", 0) == 0;
     const bool retain = cmd.rfind("ENCM ", 0) == 0;
     std::vector<std::string> replies;
     std::string fail;
@@ -290,7 +291,41 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         const int32_t hdr[5] = {kEmbeddingsMagic, n, grid.nx, grid.ny, width};
         return std::fwrite(hdr, sizeof hdr, 1, fo) == 1 && std::fwrite(rows.data(), sizeof(float), rows.size(), fo) == rows.size();
     };
-    if (video) {
+    if (audio) {
+        std::istringstream in(cmd);
+        std::string word, apath, opath;
+        in >> word;
+        if (!(in >> std::quoted(apath)) || !(in >> std::quoted(opath)) || apath.empty() || opath.empty()) {
+            fail = "expected: ENCA <audio> <out>";
+        } else if (!session().reads_audio()) {
+            fail = "this model reads no audio";
+        } else {
+            const auto te = Clock::now();
+            std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
+            const int we = errno;
+            if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
+            std::vector<int> chunk_rows;
+            const auto put = [&](const std::vector<float>& rows, int n) {
+                if (write_record(fo, rows, n, {0, 0})) return true;
+                fail = "short write to " + opath;
+                return false;
+            };
+            if (fo) {
+                const basalt::model::Result er = session().encode_audio(apath, put, chunk_rows);
+                if (!er.ok() && fail.empty()) fail = er.message;
+                std::fclose(fo);
+            }
+            if (fail.empty()) {
+                std::string counts;
+                for (size_t i = 0; i < chunk_rows.size(); ++i) {
+                    if (i > 0) counts += ",";
+                    counts += std::to_string(chunk_rows[i]);
+                }
+                replies.push_back("ENC OK " + std::to_string(chunk_rows.size()) + " " + counts + " " +
+                                  std::to_string(ms_since(te)));
+            }
+        }
+    } else if (video) {
         std::string vpath, opath;
         basalt::vision::VideoOptions vo;
         const basalt::vision::Geometry geo;
@@ -405,7 +440,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     }
     session().images_done();
     // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
-    if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
+    if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", audio ? "audio" : video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);

@@ -1,3 +1,4 @@
+#include <tuple>
 // src/models/gemma4/vision_test.cpp - Gemma 4's image plan against the processor's get_aspect_ratio_preserving_size (the
 // sizes below are what it gives for 16-pixel patches pooled 3 x 3 and 280 soft tokens), and the picture the encoder reads:
 // transparency over white, the resize only when the plan says so.
@@ -58,6 +59,25 @@ int main() {
     big.w = 96, big.h = 48, big.resized = true;
     const vision::Image r = encoder_input(src, {}, big);
     expect(r.w == 96 && r.h == 48 && r.rgb.size() == (size_t) 96 * 48 * 3, "resized to the plan's size");
+    // 70-cell video plans and HF uniform frame sampling
+    for (auto [w, h, ew, eh] : {std::tuple{640, 480, 432, 336}, std::tuple{320, 240, 432, 336},
+                                std::tuple{1920, 1080, 528, 288}, std::tuple{1024, 1024, 384, 384}}) {
+        ImagePlan pl;
+        std::string er;
+        const bool ok = plan_image(w, h, 16, 3, 70, pl, er) && pl.w == ew && pl.h == eh;
+        expect(ok, "video70 " + std::to_string(w) + "x" + std::to_string(h) + " -> " + std::to_string(ew) + "x" + std::to_string(eh));
+    }
+    {
+        auto s40 = sample_video_frames(40, 10.0, 0.0, 32);
+        bool ok = s40.size() == 32 && s40.front() == 0 && s40.back() == 38 && s40[1] == 1 && s40[16] == 20;
+        auto s10 = sample_video_frames(10, 10.0, 0.0, 32);
+        ok = ok && s10.size() == 10 && s10.front() == 0 && s10.back() == 9;
+        auto s100 = sample_video_frames(100, 10.0, 0.0, 32);
+        ok = ok && s100.size() == 32 && s100.front() == 0 && s100.back() == 96;
+        auto sfps = sample_video_frames(100, 10.0, 1.0, 32);
+        ok = ok && sfps.size() == 10 && sfps.front() == 0 && sfps.back() == 90;
+        expect(ok, "sample_video_frames matches HF floor formula & caps");
+    }
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
     return g_fail ? 1 : 0;
 }

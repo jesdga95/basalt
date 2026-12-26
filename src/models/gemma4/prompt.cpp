@@ -16,6 +16,8 @@
 #include "models/gemma4/model.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <stdexcept>
 
 namespace basalt::models::gemma4 {
 
@@ -52,6 +54,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E), xn_ = c.take<float>(C * E);
     q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax), k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
     g_ = c.take<float>(C * (size_t) F), u_ = c.take<float>(C * (size_t) F);
+    ple_ = g.n_ple > 0 ? c.take<float>(C * (size_t) g.n_layers * g.n_ple) : nullptr;
     act_ = c.take<uint8_t>(fp8::act_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F})));
     if (mlp_nvfp4) a4m_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, (size_t) F))), gsm_ = c.take<float>(C);
     size_t one = 0;   // a full layer's cache cell whose keys are its values
@@ -232,13 +235,14 @@ void PromptPath::issue(int l) {
     cudaEventRecord(copied_[b], copy_);
 }
 
-void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st, int32_t pad) {
     cudaEventSynchronize(staged_);
+    const bool ids = tokens != nullptr || pad >= 0;
     for (int i = 0; i < rows; ++i) {
-        if (tokens) io_h_[i] = tokens[i];
+        if (ids) io_h_[i] = tokens ? tokens[i] : pad;
         io_h_[kChunk + i] = (int32_t) (pos0 + i);
     }
-    if (tokens) cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    if (ids) cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
 }
@@ -247,13 +251,40 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     const Geometry& g = m_->geo();
     stage(tokens, rows, pos0, st);
     embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
+    if (g.n_ple > 0) ple_inputs(rows, st);
     layers(rows, pos0, false, caches, st, paced);
 }
 
-void PromptPath::picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st) {
-    stage(nullptr, rows, pos0, st);
-    cudaMemcpyAsync(x_, emb, (size_t) rows * m_->geo().n_embd * sizeof(float), cudaMemcpyHostToDevice, st);
-    layers(rows, pos0, true, caches, st);
+void PromptPath::picture(const float* emb, int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    stage(nullptr, rows, pos0, st, g.n_ple > 0 ? g.pad_token : -1);   // the per-layer inputs read the pad token's row
+    cudaMemcpyAsync(x_, emb, (size_t) rows * g.n_embd * sizeof(float), cudaMemcpyHostToDevice, st);
+    if (g.n_ple > 0) ple_inputs(rows, st);
+    layers(rows, pos0, span, caches, st);
+}
+
+// The per-layer embeddings' inputs of every layer for the chunk's rows (x_ their scaled token embeddings, io_ their tokens).
+void PromptPath::ple_inputs(int rows, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    const Mat& m = m_->ple_model_proj();
+    fp8::quantize(x_, rows, g.n_embd, g.n_embd, act_, st);
+    fp8::gemm(m.w, m.rows, g.n_embd, m.scale, act_, rows, ple_, m.rows, fp8::Epilogue::Store, st);
+    ple_combine(ple_, m_->ple_table(), io_, m_->ple_proj_norm(), 1.f / std::sqrt((float) g.n_embd), g.ple_scale, g.rms_eps, rows,
+                g.n_layers, g.n_ple, st);
+}
+
+// Layer l's per-layer input once its feed-forward's residual is in x_ (ple_layer in session_forward.cpp): into mlp_ the
+// projection the layer's end norms and adds.
+void PromptPath::ple_layer(int l, int rows, cudaStream_t st) {
+    const Gemma4Model& m = *m_;
+    const Geometry& g = m.geo();
+    const LayerWeights& w = m.layer(l);
+    const int E = g.n_embd, n = g.n_ple;
+    fp8::quantize(x_, rows, E, E, act_, st);
+    fp8::gemm(w.ple_gate.w, n, E, w.ple_gate.scale, act_, rows, g_, n, fp8::Epilogue::Store, st);
+    ple_gate_mul(g_, n, ple_ + (size_t) l * n, (int64_t) g.n_layers * n, n, rows, st);
+    fp8::quantize(g_, rows, n, n, act_, st);
+    fp8::gemm(w.ple_proj.w, E, n, w.ple_proj.scale, act_, rows, mlp_, E, fp8::Epilogue::Store, st);
 }
 
 void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
@@ -263,27 +294,30 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     const int64_t F = m.n_ff_pad();
     const float eps = g.rms_eps;
     const int32_t* pos = io_ + kChunk;
+    const int n_layers = g.kv_layers();   // the layers after it write no caches, and no one reads a chunk's last state
     if (staging_)
-        for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l);
+        for (int l = 0; l < std::min(2, n_layers); ++l) issue(l);
     constexpr int kSlice = 4;   // layers a paced slice launches
-    for (int l = 0; l < g.n_layers; ++l) {
+    for (int l = 0; l < n_layers; ++l) {
         if (paced && l % kSlice == 0) {   // the slice's share of the step budget: its rows times its part of the layers
             const int i = l / kSlice;
             if (i >= 2) cudaEventSynchronize(pace_[i % 2]);   // the slice before the last has run
-            model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
+            model::beside_take(((int64_t) rows * std::min(kSlice, n_layers - l) + n_layers - 1) / n_layers);
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
+        const bool own = g.owns_kv(l);   // else its keys and values are in an earlier layer's caches: it takes none of its own
         // attention
         fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
         const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
                                      {w.v.w, w.v.rows, w.v.scale, v_, kd}};
-        fp8::gemm_segmented(qkv, s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
+        fp8::gemm_segmented(qkv, !own ? 1 : s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
         Prep p;
         p.q = q_, p.k = k_, p.v = v_, p.ldq = qd, p.ldk = kd, p.ldv = kd, p.pos = pos;
         p.q_norm = w.q_norm, p.k_norm = w.k_norm, p.rope = w.rope, p.eps = eps, p.sh = s, p.kv_type = m.kv_type();
         p.q_out = qp_;
+        p.q_only = !own;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
         AttnPrompt a;
@@ -347,7 +381,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             }
             if (staging_) {   // the buffer is free for the layer after the next
                 cudaEventRecord(done_[l & 1], moe_);
-                if (l + 2 < g.n_layers) issue(l + 2);
+                if (l + 2 < n_layers) issue(l + 2);
             }
             cudaEventRecord(join_ev_, moe_);
             fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
@@ -369,8 +403,16 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             fp8::gemm(w.down.w, E, F, w.down.scale, act_, rows, mlp_, E, fp8::Epilogue::Store, st);
         }
         if (g.moe()) cudaStreamWaitEvent(st, join_ev_, 0);
+        if (g.n_ple > 0) {   // the per-layer input comes between the feed-forward's residual and the layer scalar
+            fe.scalar = m.ones();
+            fe.next_w = nullptr;
+            ffn_end(fe, rows, E, st);
+            ple_layer(l, rows, st);
+            fe = FfnEnd{};
+            fe.x = x_, fe.mlp = mlp_, fe.n_post = w.ple_norm, fe.scalar = w.scalar, fe.eps = eps;
+        }
         ffn_end(fe, rows, E, st);
-        if (paced && (l % kSlice == kSlice - 1 || l + 1 == g.n_layers)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+        if (paced && (l % kSlice == kSlice - 1 || l + 1 == n_layers)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }
 

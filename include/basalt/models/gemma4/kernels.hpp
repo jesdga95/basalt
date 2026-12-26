@@ -169,6 +169,17 @@ struct FfnEnd {
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 
+// ---- the per-layer embeddings (E4B's hidden_size_per_layer_input)
+
+/// The inputs of every layer for `rows` rows: ctx [rows][n_layers * width] holds the context projection of the scaled token
+/// embedding (a product of `per_layer_model_projection`), and becomes (rms(ctx * proj_scale) * w + table[token] * tok_scale)
+/// * 2^-0.5 per layer's `width` values: `table` BF16 rows of n_layers * width (the per-layer token table, mapped host
+/// memory), `w` [width]. The layer l's input is at ctx + row * n_layers * width + l * width.
+void ple_combine(float* ctx, const uint16_t* table, const int32_t* tokens, const float* w, float proj_scale, float tok_scale,
+                 float eps, int rows, int n_layers, int width, void* stream);
+/// g[r][i] = gelu_tanh(g[r][i]) * in[r][i] for i < n (g rows `ld_g` apart, in rows `ld_in` apart): a layer's gate times its input.
+void ple_gate_mul(float* g, int64_t ld_g, const float* in, int64_t ld_in, int n, int rows, void* stream);
+
 // ---- the experts off the card (experts.hpp): the decode window's hand-off to the host through mapped memory
 
 /// The hand-off's words (mapped host memory): `ring` is 1 | layer << 8 | rows << 16 once a layer's rows and choices are

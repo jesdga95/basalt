@@ -2,6 +2,8 @@
 // and its rows.
 #include "models/gemma4/session_internal.hpp"
 
+#include "basalt/vision/video.hpp"
+
 namespace basalt::models::gemma4 {
 
 // A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
@@ -76,7 +78,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 }
 
 // ---- [vision] images (vision.hpp, vision_encoder.hpp): a picture's rows stand in for its <|image|> tokens' embeddings,
-// read as one prompt chunk whose window layers attend both ways among them.
+// read as one prompt chunk, its window layers attending both ways among them where the model asks.
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "gemma4: started without --vision"};
@@ -86,6 +88,42 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     grid = {};                                  // rows stand as a sequence; the canvas still tells what was kept
     grid.w = w;
     grid.h = h;
+    return {};
+}
+
+model::Result Session::encode_video(const std::string& path, double fps, int max_frames,
+                                    const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                                    model::ImageGrid& grid, std::vector<double>& times) {
+    ImageEncoder& enc = m_.encoder();
+    if (!enc.staged()) return {model::Status::NotImplemented, "gemma4: started without --vision"};
+    const int cap = max_frames > 0 ? std::min(max_frames, g_.video_max_frames) : g_.video_max_frames;
+    basalt::vision::VideoOptions vo;
+    vo.sample = [fps, cap](int64_t total, double src_fps) { return sample_video_frames(total, src_fps, fps, cap); };
+    vo.canvas = [](int w, int h) { return basalt::vision::Size{w, h}; };   // the encoder resizes to its own plan
+    vo.max_held_pixels = 1ll << 30;
+    basalt::vision::Video v;
+    std::string err;
+    if (!basalt::vision::read_video(path, vo, v, err)) return {model::Status::Error, "gemma4: " + err};
+    const int n = (int) v.indices.size();
+    ImagePlan plan;
+    if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, g_.video_cells, group, plan, err))
+        return {model::Status::Error, "gemma4: " + err};
+    groups = n;
+    grid = {plan.cols, plan.rows};
+    times.clear();
+    times.reserve((size_t) n);
+    const double rate = v.fps > 0.0 ? v.fps : 24.0;
+    for (int i = 0; i < n; ++i) times.push_back((double) v.indices[(size_t) i] / rate);
+    return {};
+}
+
+model::Result Session::encode_audio(const std::string& path,
+                                    const std::function<bool(const std::vector<float>& rows, int n)>& chunk,
+                                    std::vector<int>& chunk_rows) {
+    AudioEncoder& enc = m_.audio_encoder();
+    if (!enc.staged()) return {model::Status::NotImplemented, "gemma4: audio encoder not staged"};
+    std::string err;
+    if (!enc.encode_file(path, chunk, chunk_rows, err)) return {model::Status::Error, "gemma4: " + err};
     return {};
 }
 
@@ -106,7 +144,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         ~End() { p.end(); }
     } end{sh_->prompt};
     try {
-        sh_->prompt.picture(rows, n_rows, pos, caches_, stream_);
+        sh_->prompt.picture(rows, n_rows, pos, g_.bidir_vision, caches_, stream_);
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("gemma4: the picture: ") + e.what()};
     }
