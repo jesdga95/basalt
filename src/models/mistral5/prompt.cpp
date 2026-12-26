@@ -34,8 +34,6 @@ constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
 constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
-constexpr uint64_t kStageRoom = 32 * kMiB;   // beside the staging's own bytes: its zeroed page and the allocation's granule
-constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
@@ -192,6 +190,13 @@ uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
 }
 
 uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
+
+uint64_t PromptPath::layout_savings(int rows) const {
+    const Geometry& g = m_.geo();
+    const uint64_t budget = prompt_work_bytes(g, rows, m_.context(), false) + input_bytes(g, rows, false);
+    const uint64_t used = prompt_work_bytes(g, rows, m_.context(), true) + input_bytes(g, rows, true);
+    return budget > used ? budget - used : 0;
+}
 
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
@@ -364,11 +369,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     boundary_ = m_.vram_loan() ? tier->mapped_base() : -1;
     banks_ = boundary_ >= 0 ? 1 : 2;
     uint64_t own = work_bytes(rows_) + kMargin;
-    const auto savings = [&] {
-        const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false);
-        const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true) + input_bytes(g, rows_, true);
-        return budget > used ? budget - used : 0;
-    };
+    const auto savings = [&] { return layout_savings(rows_); };
     // An external loan unmaps whole segments. Only the ordinary scratch loan can retain displaced copies.
     const int staged_layers = boundary_ >= 0 ? 0 : (tier->peers().empty() ? 4 : 2);
     const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });

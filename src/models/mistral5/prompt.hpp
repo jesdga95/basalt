@@ -64,6 +64,8 @@ public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    static constexpr uint64_t kStageRoom = 32ull << 20;   // beside the staging's own bytes: its zeroed page and the allocation's granule
+    static constexpr uint64_t kMargin = 256ull << 20;     // beside the path's own bytes: the products' launch scratch
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -119,6 +121,9 @@ public:
     bool own_scan_bufs() const { return own_scan_bufs_ && inp_alias_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
+    /// Device-byte shortfall for opening prompt buffers and contiguous staging for `tokens` rows against
+    /// `free_bytes` of available VRAM, after reserving `kv_grow_bytes` of new KV backing; 0 when the prompt fits.
+    uint64_t room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_t kv_grow_bytes = 0) const;
     Work& work() { return *w_; }
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
@@ -181,6 +186,7 @@ private:
     bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
+    uint64_t layout_savings(int rows) const;
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;

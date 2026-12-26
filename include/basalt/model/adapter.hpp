@@ -587,6 +587,18 @@ public:
     /// when none. Without them the read borrows from the experts (and gives them back after it), so while it is above 0
     /// idle conversations leave VRAM before the read starts, as for kv_room_wanted.
     virtual uint64_t prompt_room_wanted(int64_t tokens) { (void) tokens; return 0; }
+    /// The device bytes a cold prompt of `prompt_tokens` tokens (backing up to `positions` positions; 0 when called
+    /// right before a read) needs to reclaim from unripe idle conversations (`idle[0..n_idle)`) before the prompt
+    /// starts, to avoid shrinking the prompt chunk, collapsing the expert cache, or falling back to decode windows;
+    /// 0 when the prompt runs cleanly beside them (preserving their idle grace).
+    virtual uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                           const ModelSession* const* idle = nullptr, int n_idle = 0) {
+        (void) positions;
+        (void) prompt_tokens;
+        (void) idle;
+        (void) n_idle;
+        return 0;
+    }
     /// Between windows, once caches gave room back: the experts take what is free.
     virtual void kv_room_take() {}
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
