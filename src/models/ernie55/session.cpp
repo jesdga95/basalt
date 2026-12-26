@@ -21,8 +21,7 @@ bool ErnieSession::init(std::string& err) {
     // builds card 1's, and the session is back on card 0 when they are done.
     stride_ = m_.expert_stride();
     if (kernels::native_q8_1_bytes(g_.hca_heads / g_.hca_o_groups * g_.hca_head_dim, 8) !=
-        8 * kernels::native_q8_1_bytes(g_.hca_heads / g_.hca_o_groups * g_.hca_head_dim, 1) ||
-        !kernels::native_mmvq_multi_exact()) {
+        8 * kernels::native_q8_1_bytes(g_.hca_heads / g_.hca_o_groups * g_.hca_head_dim, 1)) {
         err = "ernie55: the q8_1 layout of several columns is not the single-column one repeated";
         return false;
     }

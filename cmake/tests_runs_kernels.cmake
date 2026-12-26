@@ -380,8 +380,8 @@ else()
                  "were probed) - the iq_parity fixtures and its test and the converter tests are not registered; "
                  "they need python3 with numpy and gguf-py")
 endif()
-# native_mmvq's multi_exact contract, bitwise: a T-column call against T single-column calls on the same Q8_1
-# bytes, with the flag off as the negative control (synthetic, GPU, no model; the control assumes 32-lane warps)
+# native_mmvq's columns, bitwise: a T-column call against T single-column calls on the same Q8_1 bytes, with a changed
+# activation code as the negative control (synthetic, GPU, no model)
 add_executable(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
 target_include_directories(mmvq_multi_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mmvq_multi_parity PRIVATE kernels ${_gpu_runtime_target})

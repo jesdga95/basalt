@@ -16,6 +16,6 @@ void launch_kquant_columns(int ggml_type, const void* weights, const void* x_q8_
     else launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-void load_kquant_columns() { cuda_launch::load_module<native_mmvq_multi_kernel<Q4KTraits, 2, WARPS, 1>>(); }
+void load_kquant_columns() { cuda_launch::load_module<native_mmvq_multi_kernel<Q4KTraits, 2, 1>>(); }
 
 }  // namespace basalt::kernels::mmvq_files

@@ -29,7 +29,6 @@
 #pragma once
 
 #include "native_mmvq_files.hpp"
-#include "native_mmvq_iq4xs_mma.cuh"
 #include "native_mmvq_staged.cuh"
 
 #include "basalt/kernels/pdl.hpp"
@@ -37,6 +36,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -217,6 +217,28 @@ __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block*
                                                                  int ncols) {
     const SegPick p = seg_pick(a, int(blockIdx.x));
     q80_mma_body(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, ncols, p.bx);
+}
+
+// The current device's SM count if it runs int8 tensor cores and this build has device code for them, else 0; per device
+int mmvq_mma_sms() {
+    static std::atomic<int> known[64];   // 0 unknown, -1 no, else the SM count
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int major = 0, sms = 0;
+        cudaFuncAttributes f{};
+        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                       cudaFuncGetAttributes(&f, native_q80_mma_kernel) == cudaSuccess;
+        if (!q) (void) cudaGetLastError();
+        v = q && major >= 8 && f.ptxVersion >= 80 && sms > 0 ? sms : -1;
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0 ? v : 0;
 }
 
 bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {

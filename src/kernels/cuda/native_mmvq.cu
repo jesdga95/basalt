@@ -55,7 +55,6 @@
 #include "native_mmvq_small.cuh"
 #include "native_mmvq_multi.cuh"
 #include "native_mmvq_staged.cuh"
-#include "native_mmvq_iq4xs_mma.cuh"
 #include "native_mmvq_q80_mma.cuh"
 
 namespace basalt::kernels {
@@ -95,19 +94,9 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
-bool g_multi_exact = true;   // the upstream layout is not the default
-
 }  // namespace
 
 void mmvq_files::load_mmvq() { cuda_launch::load_module<native_quantize_q8_1_kernel>(); }
-
-void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
-bool native_mmvq_multi_exact() { return g_multi_exact; }
-
-void native_mmvq_set_mma(bool on) { g_mmvq_mma = on; g_mmvq_mma_min_t = 1; }   // tests: every column count
-bool native_mmvq_mma() { return g_mmvq_mma; }
-bool native_mmvq_mma_available() { return mmvq_mma_sms() > 0; }
-long native_mmvq_mma_launches() { return g_mmvq_mma_launches.load(std::memory_order_relaxed); }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
     validate_quant_shape(n_in, ncols);
@@ -256,13 +245,6 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     begin_launch(stream);
     if (ncols > 1) {
-        if (g_multi_exact && g_mmvq_mma && ncols >= g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0)) {
-            if (const int sms = mmvq_mma_sms()) {
-                launch_iq4_xs_mma(weights, x_q8_1, y, n_in, n_out, ncols, sms, static_cast<cudaStream_t>(stream));
-                launch_check();
-                return;
-            }
-        }
         launch_multi<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
@@ -459,7 +441,7 @@ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int 
         if (i == 0) mma = m;
         else if (m != mma) return separate();
     }
-    if (n_in / 32 < BPI || (ncols > 1 && !g_multi_exact)) return separate();
+    if (n_in / 32 < BPI) return separate();
     const int rows_a_block = mma ? 16 : 1;
     SegArgs a{};
     int end = 0;
@@ -749,7 +731,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                        ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
     if (tiled) {
         mmvq_files::load_modules();
-        if (g_multi_exact && n_out > 0 && n_in > 0 &&
+        if (n_out > 0 && n_in > 0 &&
             weights && (reinterpret_cast<std::uintptr_t>(weights) % 4 == 0) &&
             x_q8_1 && (reinterpret_cast<std::uintptr_t>(x_q8_1) % 4 == 0) &&
             y && (reinterpret_cast<std::uintptr_t>(y) % 4 == 0) &&
@@ -759,7 +741,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         }
         const size_t xrow = native_q8_1_bytes(n_in, 1);
         int c0 = 0;
-        if (ggml_type == 14 && g_multi_exact && n_in % 256 == 0 && n_out > 0) {   // Q6_K: the whole tiles in one launch
+        if (ggml_type == 14 && n_in % 256 == 0 && n_out > 0) {   // Q6_K: the whole tiles in one launch
             const int tiles = ncols / MAX_NCOLS;
             const auto* w = static_cast<const Q6KBlock*>(weights);
             const auto* x = static_cast<const Q81Block*>(x_q8_1);

@@ -212,10 +212,10 @@ void ple_key_rows(const float* emb, int T, const PleWeights& w, float* key, void
         bf16_gemv_fp32_mmvf_multi(emb, ple_n_embd(), w.key_bf16, key, ple_hc_dim(), ple_n_embd(), ple_hc_dim(), T, stream);
         return;
     }
-    if (!w.key_native_data || !q8_1 || !native_mmvq_multi_exact() ||
+    if (!w.key_native_data || !q8_1 ||
         (w.key_native_type != 42 && w.key_native_type != 18 && w.key_native_type != 23 && w.key_native_type != 8))
-        throw std::invalid_argument("ple_key_rows: the key needs BF16 or a Q2_0, IQ3_XXS, IQ4_XS or Q8_0 native key, "
-                                    "q8_1 scratch and the exact multi-column layout");
+        throw std::invalid_argument("ple_key_rows: the key needs BF16 or a Q2_0, IQ3_XXS, IQ4_XS or Q8_0 native key "
+                                    "and q8_1 scratch");
     native_quantize_q8_1(emb, q8_1, ple_n_embd(), T, stream);
     native_mmvq(w.key_native_type, w.key_native_data, q8_1, key, ple_n_embd(), ple_hc_dim(), T, stream);
 }
