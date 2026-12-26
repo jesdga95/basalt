@@ -465,7 +465,7 @@ void Session::experts_beside(Work& w, int rows) {
     cudaEventRecord(fork_ev_, stream_);
     cudaStreamWaitEvent(side_, fork_ev_, 0);
     join_pending_ = true;
-    prompt_->experts(scan_fork_, nullptr, w.ids, rows, w.ex_rows, side_, true);
+    prompt_->experts(scan_fork_, nullptr, w.ids, w.rw, rows, w.ex_rows, side_, true);
     cudaEventRecord(join_ev_, side_);
     scan_fork_ = -1;
 }
@@ -481,7 +481,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
             prompt_->quantize_latent(w.lat, rows, stream_);
             scan_fork_ = mw.layer;
         } else {
-            prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+            prompt_->experts(mw.layer, w.lat, w.ids, w.rw, rows, w.ex_rows, stream_);
         }
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -497,7 +497,8 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    if (w.prompt_rows(rows)) prompt_->combine(mw.layer, w.ex_rows, w.rw, rows, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    else latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
     adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
     adapt(w, {{At::LatUpAfter, out}}, E, out, rows, w.ad_zr);
@@ -673,6 +674,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
         const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
+        bool held = false;
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
             if (fork) {
@@ -698,7 +700,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             } else if (scan_beside) {
                 moe_start(w, b.moe, w.xr, rows, true, true);
             } else {
-                moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
+                // Release the expert rows for the mixer. With experts on a second card only this card's share is summed
+                // now, and the other's joins after the shared MLP: its trip back over the bus runs beside the mixer.
+                moe_start(w, b.moe, w.xr, rows, true);
+                held = !m_.adapters() && prompt_->hold(b.moe.layer, w.ex_rows, w.rw, rows, stream_);
+                if (!held) moe_finish(w, b.moe, rows, true, w.routed);
             }
         } else {
             step(attn, {}, 1);
@@ -714,6 +720,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         ffn(b, b.moe.sh_up, b.moe.sh_down, [&] {
             if (scan_beside) finish();
         });
+        if (held) prompt_->finish_held(b.moe.lat_up.w, rows, b.moe.lat_norm, eps, w.routed, stream_);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
