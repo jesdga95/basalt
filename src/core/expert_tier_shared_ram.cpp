@@ -221,14 +221,9 @@ bool ExpertTier::load_shared_ram(core::LoadPlan& plan) {
         cover_ = n_expert_;
         ram_.assign((size_t) n_layers_, nullptr);
         ram_idx_.assign((size_t) n_layers_ * (size_t) n_expert_, -1);
-        ram_compact_.assign((size_t) n_layers_, 0);
-        ram_compact_span_.assign((size_t) n_layers_, 0);
-        ram_compact_off_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);  // unused (compact off); sized like the private path
         last_miss_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);        // lookup() derefs this unguarded
-        spare_.assign((size_t) n_layers_, -1);  // canonical backing needs no swap spare: no home ever leaves for RAM
         for (int l = 0; l < n_layers_; ++l) {
             ram_[(size_t) l] = shared_ram_.data() + shared_layer_off_[(size_t) l];
-            ram_compact_span_[(size_t) l] = (uint64_t) n_expert_ * s_.layers[(size_t) l].blob_bytes;
             for (int e = 0; e < n_expert_; ++e)
                 ram_idx_[(size_t) l * (size_t) n_expert_ + (size_t) e] = e;
         }
