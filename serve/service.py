@@ -88,6 +88,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         parser = self.dialect.parser_for_prompt(ids, self.tok, thinking, tools, stream_tools=stream_tools, grammar=spec)
         if force and hasattr(parser, "set_forced_opening"):
             parser.set_forced_opening(force)
+        parallel = (sampling or {}).get("parallel_tool_calls") is not False
+        if parallel and isinstance(spec, dict) and spec.get("parallel") is False:
+            parallel = False
+        self.dialect.configure_tool_calls(parser, force, parallel=parallel)
         declared = [t.get("name") for t in tools or [] if t.get("name")]
         # The answer's text from a call opener at the start of a line is held until the reply shows whether it was a
         # call, so a reply that ends in call markup the parser did not read can be written again (once) in its place.
@@ -377,7 +381,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                 if t in self.stop_ids:
                                     for _ev in _drain_pending():
                                         yield "event", _ev
-                                    if not closed_early and can_close_thinking(parser, detok):
+                                    # When calls close the current message, the close marker flushes any held text.
+                                    if (not closed_early
+                                            and (can_close_thinking(parser, detok)
+                                                 or (self.dialect.closes_message_for_call
+                                                     and parser.state == "reasoning" and not detok.pending()))):
                                         n -= 1              # the end token is not part of the reply
                                         ended_thinking = True
                                         break
@@ -385,8 +393,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                             and ((self.dialect.thinks_in_blocks and not parser.buf
                                                   and parser.state in ("between", "content"))
                                                  or (self.dialect.closes_message_for_call
-                                                     and ((parser.state == "content" and not parser.buf)
-                                                          or parser.state == "header")))):
+                                                     and (parser.state in ("content", "header")
+                                                          or getattr(parser, "unmatched_empty_call", lambda: False)())))):
                                         n -= 1              # the end token is not part of the reply
                                         opens = True
                                         break
@@ -785,8 +793,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         in_call = not parser_done and parser.state == "call"
         if parser_done:
             last_evs = deferred_evs
-        elif finish == "length" and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
-            last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
+        elif (finish == "length" and (isinstance(parser, OutputParser) or self.dialect.capped_finish)) or (
+                finish == "cancel" and self.dialect.cancel_capped_finish):
+            last_evs = cut(parser.finish(capped=True))  # a call the cap cut (or cancel, where opted in) is dropped
         else:
             last_evs = cut(parser.finish())
         last_evs = last_evs + hold.release()
