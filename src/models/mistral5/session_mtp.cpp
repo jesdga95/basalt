@@ -338,11 +338,16 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
             bool stale_bucket = false;
             for (const auto& kv : ds_.graphs)
                 if (draft_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
-            if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
+            if (stale_bucket) {
+                if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
+                evict_graphs(keys);
+            }
             core::CapturedGraph gr;
-            const CaptureRun ran = capture_or_direct(gr, stream_, [&] { draft_chain(n, keys); }, [&] {
+            const CaptureRun ran = capture_or_direct(gr, stream_, [&] { draft_chain(n, keys); }, [&](std::string& e) {
                 (void) cudaGetLastError();
-                (void) cudaStreamSynchronize(stream_);
+                const cudaError_t rc = cudaStreamSynchronize(stream_);
+                if (rc != cudaSuccess) e = cudaGetErrorString(rc);
+                return rc == cudaSuccess;
             }, err);
             if (ran == CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
             if (ran == CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
