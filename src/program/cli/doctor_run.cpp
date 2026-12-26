@@ -96,6 +96,12 @@ MachineReport machine_report() {
         r.findings.push_back(check_commit((unsigned long long) (*commit >> 20), vram_mib));
     }
     if (Finding w = check_wsl(basalt::platform::host_os_name()); !w.text.empty()) r.findings.push_back(w);
+    {
+        basalt::platform::HostMemory hm;
+        (void) basalt::platform::host_available_memory(hm);
+        if (Finding w = check_kho_cma(hm.cma_total >> 20, hm.cma_free >> 20); !w.text.empty())
+            r.findings.push_back(w);
+    }
     return r;
 }
 
