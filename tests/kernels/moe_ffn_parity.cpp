@@ -7,6 +7,7 @@
 //     F=256 tensor-parallel shard width.
 //   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
+#include "basalt/core/pinned.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -449,6 +450,7 @@ int main() {
         std::printf("tile extended width invariance (2..160 rows, isolated RNG):\n");
         {
             int bad_ext = 0;
+            uint64_t bits = 0;
             for (const int spread : {E, 12}) {
                 const auto all = choices_from(rng_ext, RW_EXT, spread);
                 std::vector<float> y1, h1;
@@ -457,6 +459,7 @@ int main() {
                     std::vector<float> yy, hh;
                     run_for(ex, dtb, dgx_ext, F, t0, n,
                             std::vector<int32_t>(all.begin() + (size_t) t0 * K, all.begin() + (size_t) (t0 + n) * K), yy, hh);
+                    for (const auto* v : {&yy, &hh}) bits = basalt::core::fnv1a64(reinterpret_cast<const uint8_t*>(v->data()), v->size() * 4, bits);
                     const int row = 5 - t0;
                     const bool same = !std::memcmp(&yy[(size_t) row * K * H], y1.data(), (size_t) K * H * 4) &&
                                       !std::memcmp(&hh[(size_t) row * K * F], h1.data(), (size_t) K * F * 4);
@@ -465,7 +468,15 @@ int main() {
                     bad_ext += !same;
                 }
             }
-            fails += bad_ext != 0;
+            // every row's h and y, held to the bits the tile gave when all widths took one shape (the draws are libstdc++'s)
+            constexpr uint64_t kFrozen = 0x2665bb1c3d5c4fb7ull;
+#if defined(__GLIBCXX__)
+            const bool held = BASALT_CUDA_CC >= 90 || bits == kFrozen;
+#else
+            const bool held = true;
+#endif
+            std::printf("  all windows, h and y: hash %016llx, %s\n", (unsigned long long) bits, held ? "ok" : "not the frozen one");
+            fails += bad_ext != 0 || !held;
         }
         // PDL parity: PdlScope(true) and PdlScope(true, true) must match plain bit for bit with exact pdl_count()
         std::printf("tile PDL parity (PdlScope(true) and PdlScope(true, true) vs plain, spread %d and 12):\n", E);
