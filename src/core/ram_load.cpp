@@ -413,12 +413,13 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     allocation_pinned_ = std::exchange(other.allocation_pinned_, false);
     vmm_capped_ = std::exchange(other.vmm_capped_, false);
     vmm_shared_ = std::exchange(other.vmm_shared_, false);
+    vmm_placed_ = std::exchange(other.vmm_placed_, false);
     vmm_device_ = std::exchange(other.vmm_device_, -1);
     return *this;
 }
 
 bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devices, const std::vector<int>* host_devices,
-                             uint64_t card_slots) {
+                             uint64_t card_slots, uint8_t* at) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
@@ -523,7 +524,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             // Track cumulative host-VMM allocations per adapter (or across adapters for shared peer mappings)
             // so multi-layer loops stay below WDDM host commit and hidden local VidMm ceilings.
             if ((!track.budget_known && !known) || bytes <= remaining) {
-                data_ = vmm::alloc_host(bytes, capacity_, all_devices, host_devices);
+                data_ = vmm::alloc_host(bytes, capacity_, all_devices, host_devices, at);
                 if (data_ != nullptr) {
                     bool post_ok = true;
                     if constexpr (platform::kBoundHostRegistration) {
@@ -531,7 +532,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         post_ok = min_mapped_vram(after);
                     }
                     if (!post_ok) {
-                        vmm::free_host(data_, capacity_);
+                        vmm::free_host(data_, capacity_, at == nullptr);
                         data_ = nullptr;
                         capacity_ = 0;
                         vmm_capped_ = true;
@@ -560,6 +561,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     } else {
                         allocation_pinned_ = true;
                         vmm_shared_ = shared;
+                        vmm_placed_ = at != nullptr;
                         vmm_device_ = shared ? -1 : cur_dev;
                         track.pinned += capacity_;
                     }
@@ -616,7 +618,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
 
 void RamAllocation::reset() {
     if (allocation_pinned_) {
-        vmm::free_host(data_, capacity_);
+        vmm::free_host(data_, capacity_, !vmm_placed_);
         std::lock_guard<std::mutex> lk(g_host_vmm_mu);
         HostVmmTrack* track = vmm_shared_ ? &g_host_vmm_shared
                                           : (vmm_device_ >= 0 && vmm_device_ < kMaxTrackedDevices
@@ -638,6 +640,7 @@ void RamAllocation::reset() {
     allocation_pinned_ = false;
     vmm_capped_ = false;
     vmm_shared_ = false;
+    vmm_placed_ = false;
     vmm_device_ = -1;
 }
 

@@ -44,9 +44,11 @@ bool host_mappable(int dev);
 /// the process sees only for an offloaded encoder/drafter are not mapping consumers: a layer split's later stages read
 /// the RAM copy's device aliases on their own cards, and a host VMM range mapped into an extra card pressures that
 /// card's residency for no reader (ram_load.cpp, min_mapped_vram).
-/// Returns the padded mapping size for free_host; no portable registration is involved.
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices = true, const std::vector<int>* devices = nullptr);
-void free_host(uint8_t* ptr, uint64_t mapped);
+/// Returns the padded mapping size for free_host; no portable registration is involved.  `at`: maps it there, in a range
+/// that reserve() returned and that stays the caller's, instead of in one of its own; free_host then gets `own_range` false.
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices = true, const std::vector<int>* devices = nullptr,
+                    uint8_t* at = nullptr);
+void free_host(uint8_t* ptr, uint64_t mapped, bool own_range = true);
 /// Reserves `bytes` of address space (a multiple of the granularity), starting on a multiple of `align` (0: the driver's
 /// default); null on failure.
 uint8_t* reserve(uint64_t bytes, uint64_t align = 0);
