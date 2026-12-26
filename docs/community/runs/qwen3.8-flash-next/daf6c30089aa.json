@@ -1,0 +1,39 @@
+{
+  "submitter": "puiul",
+  "date": "2026-12-26",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.2,
+      "sm_mhz": 2887,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD EPYC 7663, 48 cores",
+  "ram_gbps": 155.6,
+  "os": "Linux",
+  "quant": "Q4_K_XL",
+  "kv": "int8",
+  "prefill_16k_tps": 6099.5,
+  "prefill_64k_tps": 9212.7,
+  "decode_tps": 363.1,
+  "decode_conv_tps": 210.0,
+  "decode_struct_tps": 486.1,
+  "decode_prose_tps": 200.5,
+  "accept_conv_pct": 70.2,
+  "accept_struct_pct": 97.1,
+  "accept_prose_pct": 60.2,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Pack on ZFS with 16K records."
+}
