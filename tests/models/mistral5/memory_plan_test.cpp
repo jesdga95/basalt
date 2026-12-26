@@ -95,6 +95,19 @@ int main() {
     ask.context = 32768;
     ask.kv = "fp8";
     int failures = 0;
+    {
+        auto tight = ask;
+        tight.host_available = available;
+        basalt::model::MemoryPlan roomy, full;
+        basalt::models::mistral5::plan_memory(tight, roomy);
+        tight.cards[0].free = roomy.cards.at(0).weights;
+        basalt::models::mistral5::plan_memory(tight, full);
+        if (full.why.find("512 MiB of it VRAM reserve), 0 MiB available after weights") == std::string::npos ||
+            full.why.find("Free VRAM") == std::string::npos) {
+            std::fprintf(stderr, "no room after weights: %s\n", full.why.c_str());
+            ++failures;
+        }
+    }
     const auto check = [&](uint64_t budget, int ram, int gpu, int cache = 0, int peer = 0) {
         ask.req.resident_budget = budget;
         ask.req.expert_cache = cache;
