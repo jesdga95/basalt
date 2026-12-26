@@ -64,7 +64,7 @@ int Prefill::Run::Chunk::finish() {
             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
             return -1;
         }
-        if (ss.kv_disk != nullptr && !ss.kv_disk->wait_async_flush(err)) return -1;
+        if (owner.on_stage_chunk && ss.kv_disk != nullptr && !ss.kv_disk->wait_async_flush(err)) return -1;
         if (m.history_busy && !m.sync_history_copy(err)) return -1;
         if (owner.on_stage_chunk && !owner.on_stage_chunk(p0 + T, err)) return -1;
         if (owner.on_chunk && !owner.on_chunk(m.R, T, p0, err)) return -1;

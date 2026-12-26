@@ -168,7 +168,9 @@ struct Prefill::Run::Chunk {
     bool grouped_stage_live = false;
     bool grouped_rb_preloaded = false;
     uint16_t* grouped_rb_host = nullptr;
-    std::function<bool()> before_ple_widen;
+    const basalt::kernels::KvHostPools* grouped_stages = nullptr;
+    int64_t grouped_qsa_base = 0;
+    int64_t grouped_qsa_count = 0;
     bool ple_pending = ple_on;
     cudaEvent_t ple_wait = nullptr;          // the side upload's event the compute stream still has to wait for
     enum class HistoryStage : uint8_t { Undecided, InlineFull, AsyncFull, Sparse };

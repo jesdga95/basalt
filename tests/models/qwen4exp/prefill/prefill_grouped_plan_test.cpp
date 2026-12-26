@@ -24,21 +24,31 @@ int test_build_layer_groups() {
     for (int64_t i = 0; i < 10; ++i) {
         CHECK(g40[(size_t) i].lb == i * 4);
         CHECK(g40[(size_t) i].le == (i + 1) * 4);
-        CHECK(g40[(size_t) i].qsa_layer == i * 4 + 3);
-        CHECK(g40[(size_t) i].qsa_ord == i);
+        CHECK(g40[(size_t) i].qsa_begin == i);
+        CHECK(g40[(size_t) i].qsa_end == i + 1);
     }
+
+    // Multi-QSA grouping (S=2, S=5, S=10): cuts group boundaries proportionally to spare staging pools.
+    const auto g40_s2 = build_layer_groups(0, 40, 4, 2);
+    CHECK(g40_s2.size() == 5);
+    CHECK(g40_s2[0].lb == 0 && g40_s2[0].le == 8 && g40_s2[0].qsa_begin == 0 && g40_s2[0].qsa_end == 2);
+    CHECK(g40_s2[4].lb == 32 && g40_s2[4].le == 40 && g40_s2[4].qsa_begin == 8 && g40_s2[4].qsa_end == 10);
+
+    const auto g40_s10 = build_layer_groups(0, 40, 4, 10);
+    CHECK(g40_s10.size() == 1);
+    CHECK(g40_s10[0].lb == 0 && g40_s10[0].le == 40 && g40_s10[0].qsa_begin == 0 && g40_s10[0].qsa_end == 10);
 
     // Trailing GDN layers after the last QSA layer form a final non-QSA group.
     const auto g42 = build_layer_groups(0, 42, 4);
     CHECK(g42.size() == 11);
     CHECK(g42[10].lb == 40 && g42[10].le == 42);
-    CHECK(g42[10].qsa_layer == -1 && g42[10].qsa_ord == -1);
+    CHECK(g42[10].qsa_begin == g42[10].qsa_end);
 
     // Sub-range keeps global QSA ordinals.
     const auto sub = build_layer_groups(4, 12, 4);
     CHECK(sub.size() == 2);
-    CHECK(sub[0].lb == 4 && sub[0].le == 8 && sub[0].qsa_layer == 7 && sub[0].qsa_ord == 1);
-    CHECK(sub[1].lb == 8 && sub[1].le == 12 && sub[1].qsa_layer == 11 && sub[1].qsa_ord == 2);
+    CHECK(sub[0].lb == 4 && sub[0].le == 8 && sub[0].qsa_begin == 1 && sub[0].qsa_end == 2);
+    CHECK(sub[1].lb == 8 && sub[1].le == 12 && sub[1].qsa_begin == 2 && sub[1].qsa_end == 3);
 
     CHECK(build_layer_groups(0, 0, 4).empty());
     return 0;
@@ -174,7 +184,7 @@ int test_plan_crossover() {
         CHECK(plan_layer_grouped(in).use_grouped);
     }
 
-    // Zero host RAM budget disables layer-grouped cleanly.
+    // Zero host RAM budget disables multi-group mode cleanly, while single-group persistent staging needs zero host Rb.
     {
         auto in = base;
         in.disk_kv = true;
@@ -182,6 +192,11 @@ int test_plan_crossover() {
         in.chunk_lens.assign(16, 8192);
         in.host_budget_bytes = 0;
         CHECK(!plan_layer_grouped(in).use_grouped);
+        in.n_groups = 1;
+        const auto p1 = plan_layer_grouped(in);
+        CHECK(p1.use_grouped);
+        CHECK(p1.windows.size() == 1);
+        CHECK(p1.est_rb_ms == 0.0);
     }
     return 0;
 }

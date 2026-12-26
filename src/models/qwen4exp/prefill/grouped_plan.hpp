@@ -6,27 +6,42 @@
 
 namespace basalt::prefill::detail {
 
-/// One layer group ending after a QSA layer (or trailing GDN layers after the last QSA layer).
+/// One layer group spanning one or more consecutive QSA layers (or trailing GDN layers after the last QSA layer).
 struct LayerGroup {
-    int64_t lb = 0;          ///< inclusive start layer
-    int64_t le = 0;          ///< exclusive end layer
-    int64_t qsa_layer = -1;  ///< global layer index of this group's QSA layer, or -1 if none
-    int64_t qsa_ord = -1;    ///< global QSA ordinal in SessionState::qsa_states, or -1 if none
+    int64_t lb = 0;         ///< inclusive start layer
+    int64_t le = 0;         ///< exclusive end layer
+    int64_t qsa_begin = 0;  ///< inclusive first QSA ordinal in this group (equals qsa_end when none)
+    int64_t qsa_end = 0;    ///< exclusive last QSA ordinal in this group
 };
 
-/// Partitions [lb, le) into contiguous groups ending at each QSA layer (`l % qsa_interval == qsa_interval - 1`).
-inline std::vector<LayerGroup> build_layer_groups(int64_t lb, int64_t le, int64_t qsa_interval) {
+/// Partitions [lb, le) into contiguous groups each containing up to `qsa_per_group` QSA layers
+/// (`l % qsa_interval == qsa_interval - 1`). Trailing GDN layers after the last QSA layer form a final group.
+inline std::vector<LayerGroup> build_layer_groups(int64_t lb, int64_t le, int64_t qsa_interval,
+                                                  int64_t qsa_per_group = 1) {
     std::vector<LayerGroup> groups;
     if (lb < 0 || le <= lb) return groups;
     const int64_t interval = qsa_interval > 0 ? qsa_interval : 1;
+    const int64_t per_grp = qsa_per_group > 0 ? qsa_per_group : 1;
     int64_t cur = lb;
+    int64_t q_begin = -1;
+    int64_t q_count = 0;
     for (int64_t l = lb; l < le; ++l) {
         if (l % interval == interval - 1) {
-            groups.push_back(LayerGroup{cur, l + 1, l, l / interval});
-            cur = l + 1;
+            const int64_t ord = l / interval;
+            if (q_count == 0) q_begin = ord;
+            ++q_count;
+            if (q_count == per_grp) {
+                groups.push_back(LayerGroup{cur, l + 1, q_begin, ord + 1});
+                cur = l + 1;
+                q_begin = -1;
+                q_count = 0;
+            }
         }
     }
-    if (cur < le) groups.push_back(LayerGroup{cur, le, -1, -1});
+    if (cur < le) {
+        const int64_t q_end = q_count > 0 ? (q_begin + q_count) : 0;
+        groups.push_back(LayerGroup{cur, le, q_count > 0 ? q_begin : 0, q_end});
+    }
     return groups;
 }
 
@@ -112,23 +127,33 @@ inline std::vector<SuperWindow> partition_super_windows(const std::vector<int64_
 /// Decides whether layer-grouped prefill beats chunk-major prefill under the hardware bandwidth and host RAM budget.
 inline GroupedPlan plan_layer_grouped(const GroupedPlanInput& in) {
     GroupedPlan plan;
-    if (in.chunk_lens.size() < 2 || in.n_groups < 2 || in.n_qsa_groups <= 0 || in.rb_row_bytes == 0 ||
-        in.kv_block_bytes == 0 || in.page_size <= 0 || in.host_budget_bytes == 0)
+    if (in.chunk_lens.size() < 2 || in.n_groups < 1 || in.n_qsa_groups <= 0 || in.kv_block_bytes == 0 ||
+        in.page_size <= 0)
         return plan;
 
-    plan.windows = partition_super_windows(in.chunk_lens, in.rb_row_bytes, in.tap_bytes_per_chunk,
-                                           in.host_budget_bytes);
-    if (plan.windows.empty()) return plan;
+    if (in.n_groups == 1) {
+        // Single-group persistent staging: all QSA layers stay live in VRAM across the prompt (zero host Rb traffic).
+        int64_t total_tok = 0;
+        for (int64_t cl : in.chunk_lens) total_tok += cl;
+        plan.windows.push_back(SuperWindow{0, in.chunk_lens.size(), 0, total_tok});
+        plan.max_win_tokens = total_tok;
+        plan.max_win_chunks = in.chunk_lens.size();
+    } else {
+        if (in.rb_row_bytes == 0 || in.host_budget_bytes == 0) return plan;
+        plan.windows = partition_super_windows(in.chunk_lens, in.rb_row_bytes, in.tap_bytes_per_chunk,
+                                               in.host_budget_bytes);
+        if (plan.windows.empty()) return plan;
 
-    bool any_multi = false;
-    for (const SuperWindow& w : plan.windows) {
-        if (w.chunk_end - w.chunk_begin >= 2) any_multi = true;
-        plan.max_win_tokens = std::max(plan.max_win_tokens, w.tok_count);
-        plan.max_win_chunks = std::max(plan.max_win_chunks, w.chunk_end - w.chunk_begin);
-    }
-    if (!any_multi) {
-        plan.windows.clear();
-        return plan;
+        bool any_multi = false;
+        for (const SuperWindow& w : plan.windows) {
+            if (w.chunk_end - w.chunk_begin >= 2) any_multi = true;
+            plan.max_win_tokens = std::max(plan.max_win_tokens, w.tok_count);
+            plan.max_win_chunks = std::max(plan.max_win_chunks, w.chunk_end - w.chunk_begin);
+        }
+        if (!any_multi) {
+            plan.windows.clear();
+            return plan;
+        }
     }
 
     const double kv_bytes_per_tok = (double) in.kv_block_bytes / (double) in.page_size;
@@ -146,9 +171,11 @@ inline GroupedPlan plan_layer_grouped(const GroupedPlanInput& in) {
             total_kv_written_bytes += (double) in.n_qsa_groups * (double) in.chunk_lens[idx] * kv_bytes_per_tok;
             c_off += in.chunk_lens[idx];
         }
-        // D2H + H2D across (n_groups - 1) inter-group boundaries plus any saved drafter taps.
-        total_rb_bytes += 2.0 * (double) (in.n_groups - 1) * (double) w.tok_count * (double) in.rb_row_bytes;
-        total_rb_bytes += 2.0 * (double) m * (double) in.tap_bytes_per_chunk;
+        if (in.n_groups > 1) {
+            // D2H + H2D across (n_groups - 1) inter-group boundaries plus any saved drafter taps.
+            total_rb_bytes += 2.0 * (double) (in.n_groups - 1) * (double) w.tok_count * (double) in.rb_row_bytes;
+            total_rb_bytes += 2.0 * (double) m * (double) in.tap_bytes_per_chunk;
+        }
     }
 
     const double link_gbps = in.link_gbps > 0.0 ? in.link_gbps : 28.0;

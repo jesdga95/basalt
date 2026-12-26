@@ -175,6 +175,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // async bulk D2H to the host copy when page-aligned.
     const bool staged = st.kv_mode == 1;
     const bool disk_kv = staged && st.kv_disk != nullptr;
+    const basalt::kernels::KvHostPools& stage_pool =
+        (grouped_stages != nullptr && qsa_index >= grouped_qsa_base &&
+         qsa_index < grouped_qsa_base + grouped_qsa_count)
+            ? grouped_stages[qsa_index - grouped_qsa_base]
+            : m.stage;
     const HistoryStage mode = history_stage;
     history_stage = HistoryStage::Undecided;
     const bool sparse_history = staged && !disk_kv && mode == HistoryStage::Sparse;
@@ -195,12 +200,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     }
     if (staged && !grouped_stage_live && mode != HistoryStage::AsyncFull && !sparse_history) {
         if (disk_kv) {
-            if (!st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(m.stage, m.ident_table),
+            if (!st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(stage_pool, m.ident_table),
                                              (p0 + s.page_size - 1) / s.page_size, m.cs, err,
                                              disk_selected ? disk_blocks : 0))
                 return false;
         } else if (p0 > 0) {
-            if (!basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+            if (!basalt::kernels::kv_stage_from_host(pools_of(stage_pool, m.ident_table), st.host,
                                                      core::qsa_kv_format(st),
                                                      (p0 + s.page_size - 1) / s.page_size, s, m.cs)) {
                 err = "prefill: staging KV history";
@@ -214,18 +219,18 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (m.qsa_bf16) {   // the default int8 / FP16 KV or NVFP4
         if (st.kv_fp4)
             basalt::kernels::kv_append_fp4_bf16(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kb, m.Vb, s, m.cs,
-                                                host_w, staged ? &m.stage : nullptr);
+                                                host_w, staged ? &stage_pool : nullptr);
         else
             kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                      host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
+                      host_w, staged ? &stage_pool : nullptr, (int) s.n_head_kv);
     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * s.n_head_kv, m.cs);
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
                   st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
-                  staged ? &m.stage : nullptr, (int) s.n_head_kv);
+                  staged ? &stage_pool : nullptr, (int) s.n_head_kv);
         basalt::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
-                                      nullptr, staged ? &m.stage : nullptr);
+                                      nullptr, staged ? &stage_pool : nullptr);
     } else {
         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
             basalt::kernels::fwht256_inplace_cuda(m.Kc, T * s.n_head_kv, m.cs);
@@ -235,21 +240,21 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             basalt::kernels::kv_append_k8v5(st.k_q80, st.v_q51, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                             (disk_kv || bulk_d2h) ? nullptr : st.host.k_q80,
                                             (disk_kv || bulk_d2h) ? nullptr : st.host.v_q51,
-                                            staged ? m.stage.k_q80 : nullptr, staged ? m.stage.v_q51 : nullptr);
+                                            staged ? stage_pool.k_q80 : nullptr, staged ? stage_pool.v_q51 : nullptr);
         else if (st.kv_q4)
             basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
-                                          host_w, staged ? &m.stage : nullptr, st.kv_fp4);
+                                          host_w, staged ? &stage_pool : nullptr, st.kv_fp4);
         else
             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                      host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
+                      host_w, staged ? &stage_pool : nullptr, (int) s.n_head_kv);
     }
     if (disk_kv) {
         const int64_t b0 = p0 / s.page_size;
         const int64_t b_complete = (p0 + T) / s.page_size;
         if (grouped_stage_live) {
             if (b_complete > b0) {
-                const basalt::kernels::QsaAttnPools full_stage = pools_of(m.stage, m.ident_table);
+                const basalt::kernels::QsaAttnPools full_stage = pools_of(stage_pool, m.ident_table);
                 if (m.history_copy != nullptr && m.stage_append_done != nullptr && m.history_done != nullptr) {
                     if (!st.kv_disk->begin_flush_from_stage(st.kv_disk_layer, full_stage, b0, b_complete - b0, m.cs,
                                                             m.history_copy, m.stage_append_done, m.history_done, err))
@@ -278,7 +283,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
             if (b_complete > b0) {
                 // flush the blocks this chunk completed, [b0, b_complete), from the stage
-                basalt::kernels::QsaAttnPools src = pools_of(m.stage, m.ident_table);
+                basalt::kernels::QsaAttnPools src = pools_of(stage_pool, m.ident_table);
                 const int64_t row_off = b0 * s.n_head_kv * s.page_size;
                 if (st.kv_int8) {
                     src.k_q += row_off * s.head_dim;
@@ -293,7 +298,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                 if (!st.kv_disk->flush_from_stage(st.kv_disk_layer, src, b0, b_complete - b0, m.cs, err)) return false;
             }
             if ((p0 + T) % s.page_size != 0) {
-                if (!st.kv_disk->copy_tail_block_to_ring(st.kv_disk_layer, pools_of(m.stage, m.ident_table), b_complete,
+                if (!st.kv_disk->copy_tail_block_to_ring(st.kv_disk_layer, pools_of(stage_pool, m.ident_table), b_complete,
                                                          m.cs, err))
                     return false;
             }
@@ -304,7 +309,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             err = "prefill: ordering host KV save";
             return false;
         }
-        if (!basalt::kernels::kv_save_to_host(pools_of(m.stage, m.ident_table), st.host, core::qsa_kv_format(st),
+        if (!basalt::kernels::kv_save_to_host(pools_of(stage_pool, m.ident_table), st.host, core::qsa_kv_format(st),
                                               p0 / s.page_size, (p0 + T) / s.page_size, s, m.history_copy)) {
             err = "prefill: queueing host KV save";
             return false;
@@ -459,7 +464,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (sparse_history) {
         // Resident slots stay coherent with `st.host` (paths that overwrite `host` directly reset `page_table`).
         const basalt::kernels::QsaAttnPools res_pools = core::qsa_attn_pools(st);
-        if (!basalt::kernels::kv_stage_selected(pools_of(m.stage, m.ident_table), st.host, core::qsa_kv_format(st), s,
+        if (!basalt::kernels::kv_stage_selected(pools_of(stage_pool, m.ident_table), st.host, core::qsa_kv_format(st), s,
                                                 p0, T, m.cap, m.sel_ids, m.steps_dev,
                                                 reinterpret_cast<uint32_t*>(m.attn), m.cs,
                                                 res_pools.page_table != nullptr ? &res_pools : nullptr)) {
@@ -468,11 +473,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         }
     }
     if (disk_selected &&
-        !st.kv_disk->stage_selected(st.kv_disk_layer, pools_of(m.stage, m.ident_table), core::qsa_attn_pools(st),
+        !st.kv_disk->stage_selected(st.kv_disk_layer, pools_of(stage_pool, m.ident_table), core::qsa_attn_pools(st),
                                     disk_blocks, T, m.cap, m.sel_ids, m.steps_dev, reinterpret_cast<uint32_t*>(m.attn),
                                     m.cs, err))
         return false;
-    basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
+    basalt::kernels::QsaAttnPools pools = staged ? pools_of(stage_pool, m.ident_table)
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
