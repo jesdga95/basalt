@@ -94,6 +94,7 @@ struct TpExpertStore::Impl {
     int promo_cursor = 0;
     tp_ex_homes::LentStore lent;
     tp_ex_homes::PinBounce bounce[2];
+    double h2d_ms_per_blob[2] = {0.0, 0.0};
     int64_t init_filled_main[2] = {0, 0}, init_filled_mtp[2] = {0, 0};
     std::vector<core::RamAllocation> ram;
     std::vector<core::RamPin> pins;
@@ -930,17 +931,18 @@ struct TpExpertStore::Impl {
                 }
             }
             bool need_copy_sync = false;
+            const auto fill_t0 = std::chrono::steady_clock::now();
             if (!dsts.empty()) {
                 if (!core::memcpy_batch_async(dsts, srcs, lens, copy_st[r]))
                     for (size_t i = 0; i < dsts.size() && ok[r]; ++i)
                         ok[r] = cuda_ok(cudaMemcpyAsync(dsts[i], srcs[i], lens[i], cudaMemcpyHostToDevice, copy_st[r]), "fill", e[r]);
                 need_copy_sync = true;
             }
-            if (ok[r] && !bounced.empty())
-                ok[r] = tp_ex_homes::fill_pageable_bounced(bounced, (size_t) cfg.slot_bytes, bounce[r], copy_st[r],
-                                                           need_copy_sync, e[r]);
-            if (ok[r] && need_copy_sync)
-                ok[r] = cuda_ok(cudaStreamSynchronize(copy_st[r]), "fill sync", e[r]);
+            if (ok[r] && !bounced.empty()) ok[r] = tp_ex_homes::fill_pageable_bounced(bounced, (size_t) cfg.slot_bytes, bounce[r], copy_st[r], need_copy_sync, e[r]);
+            if (ok[r] && need_copy_sync) ok[r] = cuda_ok(cudaStreamSynchronize(copy_st[r]), "fill sync", e[r]);
+            if (ok[r] && !dsts.empty() && bounced.empty() && dsts.size() >= 16)
+                if (const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fill_t0).count(); ms > 0.0)
+                    if ((h2d_ms_per_blob[r] = ms / (double) dsts.size()) > 0.0 && async[r].dma_ms_per_item <= 0.0) async[r].dma_ms_per_item = h2d_ms_per_blob[r];
             if (ok[r] && batched_main + bounced_main > 0) cache[r].note_filled(batched_main + bounced_main);
             if (ok[r] && batched_mtp + bounced_mtp > 0) mtp_cache[r].note_filled(batched_mtp + bounced_mtp);
             if (ok[r] && used_legacy && cache[r].valid()) ok[r] = cache[r].sync_queued(e[r]);

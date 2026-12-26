@@ -830,24 +830,23 @@ bool sliced_ar_step(const float* in_f32, const float* in_f32_2, float* scratch_x
     }
 }
 
-// Exact disjoint 50/50 staging count per rank if `d0`/`d1` main-layer residents per layer are evicted.
+// Disjoint staging count per rank if `d0`/`d1` main-layer residents per layer are evicted (bandwidth-balanced).
 inline void most_cold_after(const std::vector<int>& c0_l, const std::vector<int>& c1_l, int n_expert,
-                            int d0, int d1, int& m0, int& m1) {
+                            int d0, int d1, double ms0, double ms1, int& m0, int& m1) {
     m0 = m1 = 0;
     for (size_t l = 0; l < c0_l.size(); ++l) {
         const int a0 = std::max(0, c0_l[l] - d0), a1 = std::max(0, c1_l[l] - d1);
-        const int cold = n_expert - a0 - a1, diff = std::abs(a0 - a1);
-        const int st0 = a0 < a1 ? std::min(cold, diff) : 0, st1 = a1 < a0 ? std::min(cold, diff) : 0;
-        const int rem = cold - st0 - st1;
-        m0 = std::max(m0, st0 + (rem + 1) / 2);
-        m1 = std::max(m1, st1 + rem / 2);
+        int k0 = 0, k1 = 0;
+        tp_cold_split(a0, a1, n_expert, ms0, ms1, k0, k1);
+        m0 = std::max(m0, k0);
+        m1 = std::max(m1, k1);
     }
 }
 
 // Predict the post-lend staging growth (128 MiB segments after idle MTP cache) so lend() finishes in one round.
 inline void predict_lend_needs(const std::vector<int>& c0_l, const std::vector<int>& c1_l, int n_expert, uint64_t slot,
                                uint64_t own_b, uint64_t n0, uint64_t n1, uint64_t av0, uint64_t av1,
-                               uint64_t mm0, uint64_t mm1, uint64_t& e0, uint64_t& e1) {
+                               uint64_t mm0, uint64_t mm1, double ms0, double ms1, uint64_t& e0, uint64_t& e1) {
     const uint64_t av[2] = {av0, av1}, mm[2] = {mm0, mm1}, nl = (uint64_t) c0_l.size();
     constexpr uint64_t kSeg = 128ull << 20;
     e0 = n0; e1 = n1;
@@ -861,7 +860,7 @@ inline void predict_lend_needs(const std::vector<int>& c0_l, const std::vector<i
         }
         if (d[0] == 0 && d[1] == 0) break;
         int pm0 = 0, pm1 = 0;
-        most_cold_after(c0_l, c1_l, n_expert, d[0], d[1], pm0, pm1);
+        most_cold_after(c0_l, c1_l, n_expert, d[0], d[1], ms0, ms1, pm0, pm1);
         const uint64_t next0 = own_b + 2 * (uint64_t) pm0 * slot, next1 = own_b + 2 * (uint64_t) pm1 * slot;
         if (next0 == e0 && next1 == e1) break;
         e0 = next0; e1 = next1;

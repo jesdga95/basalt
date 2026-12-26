@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -676,7 +677,7 @@ private:
 template <class SlotPtrFn>
 inline bool permute_device_downs(int rank_dev, int64_t total_slots, const std::vector<int32_t>& slot_exp,
                                  SlotPtrFn&& slot_ptr, size_t down_off, size_t down_bytes, int width, int n_ff_exp,
-                                 cudaStream_t st, std::string& err) {
+                                 cudaStream_t st, std::string& err, double* h2d_ms_per_byte = nullptr) {
     constexpr size_t kBatch = 16;
     std::vector<uint8_t*> ptrs;
     ptrs.reserve((size_t) std::max<int64_t>(total_slots, 0));
@@ -697,6 +698,8 @@ inline bool permute_device_downs(int rank_dev, int64_t total_slots, const std::v
         if (!h) { err = "out of host memory permuting device W_down on GPU " + std::to_string(rank_dev); return false; }
     }
     bool ok = true;
+    double h2d_ms = 0.0;
+    uint64_t h2d_bytes = 0;
     for (size_t i = 0; i < ptrs.size() && ok; i += nbuf) {
         const size_t cnt = std::min(nbuf, ptrs.size() - i);
         for (size_t j = 0; j < cnt && ok; ++j)
@@ -704,10 +707,16 @@ inline bool permute_device_downs(int rank_dev, int64_t total_slots, const std::v
         if (ok) ok = cudaStreamSynchronize(st) == cudaSuccess;
         for (size_t j = 0; j < cnt && ok; ++j)
             kernels::cpu::mxfp4_permute_down_colmajor(h + j * down_bytes, width, n_ff_exp);
+        const auto t0 = std::chrono::steady_clock::now();
         for (size_t j = 0; j < cnt && ok; ++j)
             ok = cudaMemcpyAsync(ptrs[i + j], h + j * down_bytes, down_bytes, cudaMemcpyHostToDevice, st) == cudaSuccess;
         if (ok) ok = cudaStreamSynchronize(st) == cudaSuccess;
+        if (ok && pinned) {
+            h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            h2d_bytes += (uint64_t) cnt * down_bytes;
+        }
     }
+    if (ok && h2d_ms_per_byte && h2d_bytes > 0 && h2d_ms > 0.0) *h2d_ms_per_byte = h2d_ms / (double) h2d_bytes;
     if (pinned) cudaFreeHost(h);
     if (!ok) {
         const cudaError_t ce = cudaGetLastError();

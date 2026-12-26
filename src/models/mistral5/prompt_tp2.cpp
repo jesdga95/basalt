@@ -189,9 +189,10 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     int want_p = init_want_p(rows_);
     uint64_t extra_need = target_extra_bytes(rows_, want_p);
     uint64_t own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
+    const double ms0 = ex->h2d_ms_per_blob(0), ms1 = ex->h2d_ms_per_blob(1);
     int most0 = 0, most1 = 0;
     scan_res();
-    most_cold_after(c0_l, c1_l, NE, 0, 0, most0, most1);
+    most_cold_after(c0_l, c1_l, NE, 0, 0, ms0, ms1, most0, most1);
     bool did_lend = false;
     for (int round = 0;; ++round) {
         const uint64_t need0 = own + 2 * (uint64_t) most0 * slot;
@@ -209,7 +210,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         if (avail0 >= need0 && avail1 >= need1) break;
         uint64_t est0 = need0, est1 = need1;
         predict_lend_needs(c0_l, c1_l, NE, slot, own, need0, need1, avail0, avail1,
-                           ex->mtp_mapped_bytes(0), ex->mtp_mapped_bytes(1), est0, est1);
+                           ex->mtp_mapped_bytes(0), ex->mtp_mapped_bytes(1), ms0, ms1, est0, est1);
         const bool lent = round < 8 && (ex->lend(est0, est1, worker, /*allow_mtp=*/true) ||
                                         ((est0 > need0 || est1 > need1) && ex->lend(need0, need1, worker, /*allow_mtp=*/true)));
         if (lent) did_lend = true;
@@ -231,7 +232,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         }
         if (!lent) return fallback();
         scan_res();
-        most_cold_after(c0_l, c1_l, NE, 0, 0, most0, most1);
+        most_cold_after(c0_l, c1_l, NE, 0, 0, ms0, ms1, most0, most1);
     }
 
     // Unified pass_cap across BOTH GPUs from minimum spare VRAM above single-pass working set.
@@ -341,12 +342,13 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
                 dn[1][(size_t) l * NE + e] = d1 + L.down_off;
             }
         }
-        // Pass 2: balance remaining RAM experts across R0 and R1 (exact 256/256 total when both <= 256 resident).
+        // Pass 2: split remaining RAM experts by measured per-card H2D DMA rate (50/50 total when symmetric).
+        int tgt0 = 0, tgt1 = 0;
+        tp_cold_split(c0, c1, NE, ms0, ms1, tgt0, tgt1);
         for (int e = 0; e < NE; ++e) {
             if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e)) continue;
-            const int r = (c0 <= c1) ? 0 : 1;
+            const int r = (k0 < tgt0 && (k1 >= tgt1 || (int64_t) k0 * tgt1 <= (int64_t) k1 * tgt0)) ? 0 : 1;
             int& kr = (r == 0) ? k0 : k1;
-            if (r == 0) ++c0; else ++c1;
             const uint8_t* hb = ex->host_blob(l, e);
             if (!hb) {
                 free_both();

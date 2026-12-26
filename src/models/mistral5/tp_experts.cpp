@@ -222,20 +222,28 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
                                                             p.down_off, p.down_bytes, &p.ram_used);
         if (p.sparse_down_on) {
             bool ok[2] = {true, true};
+            double ms_pb[2] = {0.0, 0.0};
             std::string e[2];
             worker.run_pair(
                 [&] {
                     const core::OnDevice on(p.dev[0]);
                     ok[0] = tp_ex_homes::permute_device_downs(p.dev[0], p.total_slots[0], p.slot_exp[0],
                                                               [&](int32_t s) { return p.slot_ptr(0, s); },
-                                                              p.down_off, p.down_bytes, p.width, p.cfg.n_ff_exp, p.copy_st[0], e[0]);
+                                                              p.down_off, p.down_bytes, p.width, p.cfg.n_ff_exp,
+                                                              p.copy_st[0], e[0], &ms_pb[0]);
                 },
                 [&] {
                     ok[1] = tp_ex_homes::permute_device_downs(p.dev[1], p.total_slots[1], p.slot_exp[1],
                                                               [&](int32_t s) { return p.slot_ptr(1, s); },
-                                                              p.down_off, p.down_bytes, p.width, p.cfg.n_ff_exp, p.copy_st[1], e[1]);
+                                                              p.down_off, p.down_bytes, p.width, p.cfg.n_ff_exp,
+                                                              p.copy_st[1], e[1], &ms_pb[1]);
                 });
             if (!ok[0] || !ok[1]) return refuse(err, ok[0] ? e[1] : e[0]);
+            for (int r = 0; r < 2; ++r)
+                if (ms_pb[r] > 0.0) {
+                    p.h2d_ms_per_blob[r] = ms_pb[r] * (double) p.cfg.slot_bytes;
+                    if (p.async[r].dma_ms_per_item <= 0.0) p.async[r].dma_ms_per_item = p.h2d_ms_per_blob[r];
+                }
         }
         for (int r = 0; r < 2; ++r) {
             if (p.init_filled_main[r] > 0) p.cache[r].note_filled(p.init_filled_main[r]);
@@ -599,6 +607,11 @@ uint64_t TpExpertStore::mtp_mapped_bytes(int rank) const {
     const Impl& p = *impl_;
     const int r = rank & 1;
     return p.mtp_cache[r].valid() && p.mtp_cache[r].segmented() ? (uint64_t) p.mtp_cache[r].mapped_bytes() : 0;
+}
+double TpExpertStore::h2d_ms_per_blob(int rank) const {
+    const Impl& p = *impl_;
+    const int r = rank & 1;
+    return p.h2d_ms_per_blob[r] > 0.0 ? p.h2d_ms_per_blob[r] : p.async[r].dma_ms_per_item;
 }
 
 bool TpExpertStore::failed(std::string& err) const {

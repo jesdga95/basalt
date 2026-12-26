@@ -4,6 +4,8 @@
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/ram_load.hpp"
 
+#include <cmath>
+
 namespace basalt::models::mistral5 {
 
 struct TpSlotSplit {
@@ -245,5 +247,52 @@ inline int tp_pick_promo_rank(bool em0, bool em1, uint16_t vl0, uint64_t vt0, si
     if (vt0 != vt1) return vt0 < vt1 ? 0 : 1;
     return q0 <= q1 ? 0 : 1;
 }
+
+
+// Splits a layer's `NE - c0 - c1` off-card experts across ranks 0 and 1 for prefill staging.
+// On symmetric links (within 10%, or before H2D rates are measured), balances total experts (c0 + k0 ~= c1 + k1);
+// on asymmetric PCIe links, shifts cold-expert staging toward the faster H2D card to minimize max(k0 * ms0, k1 * ms1),
+// bounded to [25%, 75%] of cold experts and at most 3/4 of NE total experts per card so MoE compute stays balanced.
+inline void tp_cold_split(int c0, int c1, int n_expert, double ms0, double ms1, int& k0, int& k1) {
+    const int cold = std::max(0, n_expert - c0 - c1);
+    if (cold == 0) { k0 = k1 = 0; return; }
+    if (ms0 <= 0.0 || ms1 <= 0.0 || std::max(ms0, ms1) <= 1.1 * std::min(ms0, ms1)) {
+        const int diff = std::abs(c0 - c1);
+        const int st0 = c0 < c1 ? std::min(cold, diff) : 0;
+        const int st1 = c1 < c0 ? std::min(cold, diff) : 0;
+        const int rem = cold - st0 - st1;
+        k0 = st0 + (rem + 1) / 2;
+        k1 = st1 + rem / 2;
+        return;
+    }
+    const double frac0 = std::clamp(ms1 / (ms0 + ms1), 0.25, 0.75);
+    k0 = std::clamp((int) std::llround((double) cold * frac0), 0, cold);
+    const int max_tot = (3 * n_expert + 3) / 4;
+    if (c0 + k0 > max_tot) k0 = std::max(0, max_tot - c0);
+    k1 = cold - k0;
+    if (c1 + k1 > max_tot) {
+        k1 = std::max(0, max_tot - c1);
+        k0 = cold - k1;
+    }
+}
+
+// Breakeven prompt rows where TP=2's cold-expert prefill sweep beats reading in decode windows of `k_rows`.
+// Scales from measured per-card H2D transfer time (falling back to 320 when unmeasured, 2*k_rows when all experts
+// reside in VRAM) so fast PCIe links switch early and slower/asymmetric links fold short follow-ups into windows.
+inline int tp_chunk_from(int n_moe, int n_expert, int c0, int c1, double ms0, double ms1, int k_rows) {
+    constexpr int kMin = 320, kMax = 1536;
+    const int cold = std::max(0, n_expert - c0 - c1);
+    if (cold == 0) return 2 * k_rows;
+    if (ms0 <= 0.0 || ms1 <= 0.0 || n_moe <= 0) return kMin;
+    int k0 = 0, k1 = 0;
+    tp_cold_split(c0, c1, n_expert, ms0, ms1, k0, k1);
+    const double sweep_ms = (double) n_moe * std::max((double) k0 * ms0, (double) k1 * ms1);
+    const double off_frac = (double) cold / (double) std::max(n_expert, 1);
+    const double ms_per_row = std::max(0.5, 4.5 * off_frac);
+    const int rows = (int) (sweep_ms / ms_per_row);
+    const int aligned = ((rows + k_rows - 1) / k_rows) * k_rows;
+    return std::clamp(aligned, kMin, kMax);
+}
+
 
 }  // namespace basalt::models::mistral5

@@ -175,5 +175,33 @@ int main() {
         CHECK(tp_pick_promo_rank(false, false, 2, 10, 1, 1.0, 2, 10, 0, 1.0) == 1);
         CHECK(tp_pick_promo_rank(false, false, 2, 10, 0, 0.0, 2, 5, 0, 0.0) == 1);
     }
+    // Bandwidth-proportional prefill cold-expert split.
+    {
+        int k0 = 0, k1 = 0;
+        tp_cold_split(85, 101, 512, 0.0, 0.0, k0, k1);
+        CHECK(k0 == 171 && k1 == 155 && 85 + k0 == 256 && 101 + k1 == 256);
+        tp_cold_split(85, 101, 512, 0.50, 0.54, k0, k1);
+        CHECK(k0 == 171 && k1 == 155);
+        tp_cold_split(85, 101, 512, 0.50, 1.00, k0, k1);
+        CHECK(k0 == 217 && k1 == 109 && k0 + k1 == 326);
+        tp_cold_split(85, 101, 512, 1.00, 0.50, k0, k1);
+        CHECK(k0 == 109 && k1 == 217 && k0 + k1 == 326);
+        tp_cold_split(100, 100, 512, 0.10, 1.00, k0, k1);
+        CHECK(k0 == 234 && k1 == 78 && 100 + k0 <= 384 && k0 + k1 == 312);
+        tp_cold_split(200, 50, 512, 0.10, 1.00, k0, k1);
+        CHECK(200 + k0 == 384 && k0 == 184 && k1 == 78 && k0 + k1 == 262);
+        tp_cold_split(256, 256, 512, 0.50, 1.00, k0, k1);
+        CHECK(k0 == 0 && k1 == 0);
+    }
+
+    // DMA-derived TP=2 chunk threshold.
+    {
+        CHECK(tp_chunk_from(28, 512, 256, 256, 0.50, 1.00, 16) == 32);
+        CHECK(tp_chunk_from(28, 512, 85, 101, 0.0, 0.0, 16) == 320);
+        CHECK(tp_chunk_from(28, 512, 85, 101, 0.08, 0.08, 16) == 320);
+        const int asym = tp_chunk_from(28, 512, 85, 101, 0.50, 1.00, 16);
+        CHECK(asym >= 960 && asym <= 1280 && (asym % 16) == 0);
+        CHECK(tp_chunk_from(28, 512, 85, 101, 2.50, 2.50, 16) == 1536);
+    }
     std::puts("tensor expert limits OK");
 }
