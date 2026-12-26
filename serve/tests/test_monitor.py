@@ -49,6 +49,24 @@ class MonitorTest(unittest.TestCase):
         current["usage"] = {"input_tokens": 90, "output_tokens": 3}
         self.assertEqual(mon.snapshot(current["id"])["usage"], current["usage"])
 
+    def test_a_single_stream_reads_its_live_usage_from_the_status(self):
+        import threading
+        mon = _monitor()
+        mon.begin("/v1/messages", {})
+        mon.finish()
+        current = mon.begin("/v1/messages", {})
+        mon.svc.status = {"busy": True, "thread": threading.get_ident(), "slot": None,
+                          "prompt_tokens": 89, "generated": 0}
+        for generated in (0, 7):
+            mon.svc.status["generated"] = generated
+            snap = mon.snapshot()
+            self.assertEqual(snap["in_flight"], 1)
+            self.assertEqual(snap["requests"][0]["usage"], {"prompt_tokens": 89, "completion_tokens": generated})
+            self.assertEqual(snap["requests"][1]["usage"], {})
+        mon.svc.status["busy"] = False                  # idle: the last request's figures stay in the status
+        self.assertEqual(mon.snapshot()["in_flight"], 0)
+        self.assertEqual(mon.snapshot(current["id"])["usage"], {})
+
     def test_without_a_request_it_is_transparent(self):
         mon = _monitor()                                # no begin() on this thread: nothing to record into
         self.assertEqual(list(mon.capture(iter([{"choices": [{"delta": {"content": "hi"}}]}]), "openai")),

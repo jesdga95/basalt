@@ -428,8 +428,11 @@ class Monitor:
     def snapshot(self, request_id: str | None = None):
         """This model's records, newest first; with an id, that one record in full, or None."""
         with self.lock:
-            running = getattr(self.svc, "live_reqs", {}) or {}
-            by_thread = {st["thread"]: st for st, _ in running.values() if "thread" in st}
+            running = [st for st, _ in (getattr(self.svc, "live_reqs", {}) or {}).values()]
+            status = getattr(self.svc, "status", None) or {}
+            if not running and status.get("busy"):
+                running = [status]                      # one stream: the request is in the status itself
+            by_thread = {st["thread"]: st for st in running if "thread" in st}
 
             def snapshot_row(record):
                 row = self._detail(record) if request_id else self._summary(record)
