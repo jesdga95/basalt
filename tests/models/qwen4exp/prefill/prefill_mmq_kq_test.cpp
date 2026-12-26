@@ -13,6 +13,7 @@
 // (with its gathers, and its products alone), microseconds per expert and the achieved int8/fp16 TFLOP/s.
 // --no-ref, --bench.  Exit 77 without a CUDA device.
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/q6k_codes.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -549,6 +550,19 @@ void bench_pair(const Pair& p, cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Exhaust all four-byte combinations, including 0 and 63 beside each other.
+    for (uint32_t n = 0; n < (1u << 24); ++n) {
+        uint32_t codes = 0, want = 0;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t code = (n >> (6 * i)) & 63u;
+            codes |= code << (8 * i);
+            want |= ((code - 32u) & 255u) << (8 * i);
+        }
+        if (q6k_center_bytes(codes) != want) {
+            std::printf("Q6_K byte mismatch for 0x%08x\n", (unsigned) codes);
+            return 1;
+        }
+    }
     try {
         int n_dev = 0;
         if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
