@@ -84,7 +84,7 @@ jobs:
       - name: Engine log lines
         run: tools/check_stderr_logging.sh
       - name: Build structure
-        run: tools/check_cu_includes.sh
+        run: tools/check_cu_includes.sh && python3 tools/check_heavy_headers.py
       - name: File length
         run: python3 tools/check_file_lines.py
       # every release entry after the cutoff: its Summary line, the required sections, and an index row with the same summary
