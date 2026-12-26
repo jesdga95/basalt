@@ -118,6 +118,21 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e.pick_slot([10000, 0], 21000, turns={0}), 0)
         self.assertEqual(e.pick_slot([10000, 0], 21000), 1)                # a shared start alone
 
+    def test_an_unowned_turn_competes_with_shorter_continuations(self):
+        e = self.engine(3)
+        e.slot_held = [2048, 585600, 0]
+        meet = [2048, 584157, 0]
+        self.assertEqual(e.pick_slot(meet, 587182, turns={1}), 1)
+        self.assertEqual(e.pick_slot(meet, 587182), 0)  # a shared start alone
+        e.claim_slot(1, "other")
+        self.assertEqual(e.pick_slot(meet, 587182, turns={1}), 0)
+
+    def test_an_unowned_turn_below_the_shared_head_minimum(self):
+        e = self.engine(2)
+        e.slot_held = [0, 2000]
+        self.assertEqual(e.pick_slot([0, 800], 900, turns={1}), 1)
+        self.assertEqual(e.pick_slot([0, 800], 900), 0)
+
     def test_a_cancelled_slot_reuses_its_checkpoint(self):
         e = self.engine(3)
         e.slot_held = [400, 0, 400]                 # below SHARED_HEAD_MIN: slot 0 ended cancelled, slot 2 ended normally
