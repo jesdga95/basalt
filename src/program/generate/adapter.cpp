@@ -6,7 +6,7 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
@@ -297,8 +297,8 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         } else if (cap > 1) {
             basalt::model::Result dres = sess->draft_begin(next, pos, cap - 1);
             if (dres.ok()) dres = sess->draft_end(drafts.data(), conf.data(), cap - 1, n_draft, {});   // a fixed window verifies every draft
-            if (dres.ok() && !basalt::core::diagnostics().draft_log.empty()) {   // --draft-log: the position, the anchor and the drafts of each window
-                if (std::FILE* f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a")) {
+            if (dres.ok() && !basalt::core::diagnostic_names().draft_log.empty()) {   // --draft-log: the position, the anchor and the drafts of each window
+                if (std::FILE* f = basalt::platform::open_file_utf8(basalt::core::diagnostic_names().draft_log, "a")) {
                     std::fprintf(f, "D %lld %d", (long long) pos, next);
                     for (int i = 0; i < n_draft; ++i) std::fprintf(f, " %d/%.3f", drafts[(size_t) i], (double) conf[(size_t) i]);
                     std::fputc('\n', f);

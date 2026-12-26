@@ -30,7 +30,7 @@ endif()
 
 # ---- core_host (the parts of core that need no GPU runtime) -----------
 add_library(core_host STATIC src/core/conversation_buffer.cpp src/core/conversation_cache.cpp src/core/conversation_memory.cpp
-                             src/core/conversation_pool.cpp src/core/conversation_prefault.cpp
+                             src/core/conversation_pool.cpp src/core/conversation_prefault.cpp src/core/diag.cpp
                              src/core/kv_floor.cpp src/core/load_progress.cpp src/core/protocol.cpp src/core/tier_policy.cpp)
 target_include_directories(core_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(core_host PUBLIC platform warnings)
