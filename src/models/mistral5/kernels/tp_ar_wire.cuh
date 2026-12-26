@@ -151,8 +151,9 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
 
     // Trigger dependent pre-PDL weight preloads before the P2P wait so the next GEMV overlaps the exchange.
     basalt::kernels::pdl_launch_dependents();
-    if (tid == 0) exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
-    __syncthreads();
+    const bool failed = tid == 0 &&
+        !exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
+    if (__syncthreads_or(failed)) return;
 
     u = pair_sum(sa.rank, u, wire_pull<kWire>(my_slot, r, W, tid));
 #pragma unroll
@@ -242,8 +243,9 @@ tp_mtp_ffn_ar_norm_kernel(const float* __restrict__ a, const float* __restrict__
     const float4 nm = reinterpret_cast<const float4*>(norm)[tid];
 
     basalt::kernels::pdl_launch_dependents();
-    if (tid == 0) exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
-    __syncthreads();
+    const bool failed = tid == 0 &&
+        !exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
+    if (__syncthreads_or(failed)) return;
 
     const float4 x = add4(rv, pair_sum(sa.rank, loc, ld_cg_v4_f32(my_v + tid)));
     float ss = sq4(x);

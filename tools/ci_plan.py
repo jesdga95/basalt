@@ -5,7 +5,7 @@
     ci_plan.py explain PATH...                                                        (what each path would run)
 
 Everything outside a pull request builds everything: 4 full builds (ubuntu-24.04, ubuntu-24.04-arm, windows-2022,
-windows-11-arm) and every model alone on ubuntu-24.04. A pull request builds what its changed files
+windows-11-arm) and each non-deprecated model alone on ubuntu-24.04. A pull request builds what its changed files
 could break:
 
     Python server, UI, tools, docs only        no build
@@ -58,9 +58,11 @@ NO_BUILD_SUFFIXES = (".md",)
 NO_BUILD_TOOL_SUFFIXES = (".py", ".sh", ".allow", ".json", ".txt", ".toml")
 
 # Tools the CPU tests run: a change builds and tests like shared code.
-# check_isa_isolation.py is run by the build job itself.
+# check_isa_isolation.py and check_spills.py are run by the build job itself, and
+# spill_baseline.txt is the data check_spills.py gates on: a change to any of them
+# must exercise the build job's gate steps, so all three are shared.
 TOOLS_RUN_BY_CPU_TESTS = ("tools/tokenizer.py", "tools/check_benchmarks.py", "tools/iq_fixture.py",
-                          "tools/check_isa_isolation.py")
+                          "tools/check_isa_isolation.py", "tools/check_spills.py", "tools/spill_baseline.txt")
 # Under these, a file CMake names exactly (a test's input image, a check script a test runs) takes its owner from CMake.
 CMAKE_NAMED_PREFIXES = ("assets/", "tools/")
 
@@ -84,12 +86,16 @@ SOURCE_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".cu")
 
 # ---- reading CMake -------------------------------------------------------------------------------------------------
 
-def builtin_models(root):
+def model_list(root, name):
     text = (root / "cmake/models.cmake").read_text(encoding="utf-8")
-    m = re.search(r"^set\(BASALT_BUILTIN_MODELS ([^)]*)\)", text, re.M)
+    m = re.search(rf"^set\({name}\s*([^)]*)\)", text, re.M)
     if not m:
-        sys.exit("no BASALT_BUILTIN_MODELS in cmake/models.cmake")
+        sys.exit(f"no {name} in cmake/models.cmake")
     return m.group(1).split()
+
+
+def builtin_models(root):
+    return model_list(root, "BASALT_BUILTIN_MODELS")
 
 
 def commands(text):
@@ -208,7 +214,7 @@ class Ownership:
             d = path if "." not in parts[-1] else "/".join(parts[:-1])
             s0, m0 = self.direct.get(d, (False, set()))
             self.direct[d] = (s0 or shared, m0 | ms)
-        # the folders under src/models that CMake names, by their letters and digits (data/bench/glm5-next: glm5next)
+        # the folders under src/models that CMake names, by their letters and digits (a data folder delta-x: deltax)
         self.model_folders = {re.sub(r"[^a-z0-9]", "", d.split("/")[2].lower()): d
                               for d in self.under if d.startswith("src/models/") and d.count("/") == 2}
 
@@ -422,26 +428,26 @@ def entry(os_name, model):
             "save": "true" if full else "false"}
 
 
-def matrix(plan, models, event_everything, draft):
+def matrix(plan, models, event_everything, draft, deprecated=()):
     """The builds to run, as a list of entries. A draft runs none: the plan's `held` says whether it would have run any."""
-    wanted = _matrix(plan, models, event_everything)
+    wanted = _matrix(plan, models, event_everything, deprecated)
     if draft:
         plan.held = bool(wanted)
         return []
     return wanted
 
 
-def _matrix(plan, models, event_everything):
-    if event_everything or plan.everything:
-        return [entry(r, "all") for r in FULL_RUNNERS] + [entry("ubuntu-24.04", m) for m in models]
-    if plan.shared:
-        runners = FULL_RUNNERS if plan.arm else X64_RUNNERS
-        return [entry(r, "all") for r in runners]
-    if plan.models:
-        if len(plan.models) >= FULL_BUILD_IN_MODEL_BUILDS:
-            return [entry(r, "all") for r in X64_RUNNERS]
-        return [entry(r, m) for m in models if m in plan.models for r in X64_RUNNERS]
-    return []
+def _matrix(plan, models, event_everything, deprecated):
+    # Full builds omit deprecated adapters. Keep their explicit jobs when a PR touches their sources,
+    # even if a shared change or the number of models would normally collapse those jobs into "all".
+    everything = event_everything or plan.everything
+    if everything or plan.shared or len(plan.models) >= FULL_BUILD_IN_MODEL_BUILDS:
+        runners = FULL_RUNNERS if everything or plan.arm else X64_RUNNERS
+        jobs = [entry(r, "all") for r in runners]
+        if everything:
+            jobs += [entry("ubuntu-24.04", m) for m in models if m not in deprecated]
+        return jobs + [entry(r, m) for m in models if m in deprecated and m in plan.models for r in X64_RUNNERS]
+    return [entry(r, m) for m in models if m in plan.models for r in X64_RUNNERS]
 
 
 # ---- the command line ----------------------------------------------------------------------------------------------
@@ -494,7 +500,7 @@ def cmd_plan(args):
         if FULL_CI_LABEL in labels:
             everything = True
         print(f"{len(files)} changed file(s); draft={draft}; {FULL_CI_LABEL} label={FULL_CI_LABEL in labels}")
-    build = matrix(plan, models, everything, draft)
+    build = matrix(plan, models, everything, draft, model_list(ROOT, "BASALT_DEPRECATED_MODELS"))
     if draft:
         tier = "draft: its builds run once it is marked ready" if plan.held else "draft: no build needed"
     elif everything:

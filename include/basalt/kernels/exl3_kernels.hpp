@@ -59,8 +59,10 @@ struct Exl3ExpertDesc {
     uint32_t vec_off = 0;    ///< byte offset of [suh/svh] vectors inside expert blob
     uint32_t up_off = 0;     ///< byte offset of up matrix inside expert blob
     uint32_t down_off = 0;   ///< byte offset of down matrix inside expert blob
-    uint16_t gu_n = 0;       ///< PAIR1 rate N in 24..64 (even) for gate & up
-    uint16_t d_n = 0;        ///< PAIR1 rate N in 24..64 (even) for down
+    uint16_t gu_n = 0;       ///< PAIR1 rate N in 16..64 (even) for gate & up
+    uint16_t d_n = 0;        ///< PAIR1 rate N in 16..64 (even) for down
+    uint16_t gu_window = 16; ///< codeword window width for gate & up: 16 (W16) or 18 (W18)
+    uint16_t d_window = 16;  ///< codeword window width for down: 16 (W16) or 18 (W18)
     uint32_t gu_mult = 0, gu_mask0 = 0, gu_mask1 = 0;
     uint32_t d_mult = 0, d_mask0 = 0, d_mask1 = 0;
 };

@@ -11,7 +11,7 @@
 
 namespace basalt::kernels {
 
-/// Whether these kernels take a model's GDN geometry (32 or 48 value heads; `v_heads` below defaults to 48).
+/// Whether these kernels take a model's GDN geometry (32, 48 or 64 value heads; `v_heads` below defaults to 48).
 bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps);
 /// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, 48 + h])  (ab: [T, 96])
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream, int v_heads = 48);
@@ -33,7 +33,8 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
 /// straight to E4M3 (y8, y8_scale), or as the rows of an i8_gemm plane (yq, yq_scale: codes [T][v_heads * 128], scales
 /// [T]), or else rounded to BF16 (yn16) with each token's largest |value| as stored (rowmax, for
 /// fp4_dense::quantize_amax). The native FP16 product instead takes that same BF16 rounding converted
-/// to finite-range FP16 (yh), with no intermediate row or maximum.
+/// to finite-range FP16 (yh), with no intermediate row or maximum.  y is scratch for the recurrence before the
+/// closing norm (only the two-pass TP hook retains all T rows in y).
 void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16 = nullptr,

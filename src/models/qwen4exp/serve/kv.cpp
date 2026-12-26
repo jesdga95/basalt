@@ -9,6 +9,7 @@
 
 #include <optional>
 #include <thread>
+#include <unordered_set>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -28,21 +29,22 @@ void Engine::repro_prompt_note(const basalt::core::ExpertCache* cache, uint64_t 
 }
 
 int64_t Engine::tracked_kv_vram(int side) const {
+    std::unordered_set<unsigned long long> seen;
     if (side > 0) {   // a layer split's stage: what its own card maps after the start (no solo sets or drafter rings there)
         const size_t k = (size_t) side;
         const auto& st = *stages[k - 1];
-        uint64_t bytes = (uint64_t) st.cache.mapped_bytes() + basalt::core::session_kv_mapped_bytes(st.ss);
+        uint64_t bytes = (uint64_t) st.cache.mapped_bytes() + basalt::core::session_kv_unique_mapped_bytes(st.ss, seen);
         if (k < bslot_ss.size())
             for (const auto& slot : bslot_ss[k])
-                if (slot.get() != &st.ss) bytes += basalt::core::session_kv_mapped_bytes(*slot);
+                if (slot.get() != &st.ss) bytes += basalt::core::session_kv_unique_mapped_bytes(*slot, seen);
         bytes += st.ver.batch_graph_charge() + st.ver_b.batch_graph_charge();
         if (stage_repro_prompt_bytes_) bytes += stage_repro_prompt_bytes_[k - 1].load();
         return (int64_t) bytes + pool_floor_free(side);   // (a held floor's free pages are device memory too)
     }
-    uint64_t bytes = (uint64_t) xcache.mapped_bytes() + basalt::core::session_kv_mapped_bytes(ss);
+    uint64_t bytes = (uint64_t) xcache.mapped_bytes() + basalt::core::session_kv_unique_mapped_bytes(ss, seen);
     if (!bslot_ss.empty())
         for (const auto& slot : bslot_ss[0])
-            if (slot.get() != &ss) bytes += basalt::core::session_kv_mapped_bytes(*slot);
+            if (slot.get() != &ss) bytes += basalt::core::session_kv_unique_mapped_bytes(*slot, seen);
     bytes += (uint64_t) ver.solo_set_count() * kSoloGraphBytes + ver.batch_graph_charge();
     bytes += repro_prompt_bytes_.load();
     if (df_on) {
@@ -427,20 +429,15 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         }
         return pick;
     };
-    auto queue = [&](int64_t pick, int32_t slot, std::string& ferr) {
-        const int64_t layer = pick / g.n_expert, ex = pick % g.n_expert;
-        const uint8_t* b = srcp->blob(layer, ex);
-        if (b == nullptr) { ferr = "an expert has no host copy"; return false; }
-        return xc.fill_slot_queued(slot, b, ferr, (int64_t) lay.blob_size(layer, ex));
-    };
+    auto queue = [&](const RegrowFills& fills, std::string& ferr) { return xc.refill_queued(*srcp, fills, ferr); };
     auto sync = [&](std::string& ferr) { return xc.sync_queued(ferr); };
-    std::vector<RegrowFill> refilled;
+    RegrowFills refilled;
     // a failure publishes nothing: host_res and the eviction list stay as they were, and the next regrow (the cache is
     // grown by then, `owed` above) refills the same slots
     if (!regrow_refill(*sd.evicted, host_res, live, choose, queue, sync, refilled, e)) return false;
     if (live == before && refilled.empty()) return true;   // nothing mapped, nothing refilled: no table moved
     // the copies are in: the cache's own table names the refilled experts again (the shrink retired their entries)
-    for (const RegrowFill& f : refilled) xc.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);
+    for (const auto& [pick, slot] : refilled) xc.restore(pick / g.n_expert, pick % g.n_expert, slot);
     {   // res_upload() and relend() work on CUDA0
         const basalt::core::OnDevice on0(home_dev());
         res_upload();
@@ -922,10 +919,11 @@ bool Engine::kv_release_side(const KvSide& sd, basalt::core::SessionState& s, in
     // a slot past the first gives everything back, its state too, when its conversation leaves; a pool slot keeps what it
     // holds, the solo session at least its base
     cells = to_zero ? 0 : std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);
-    if (basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
-        basalt::core::session_kv_bytes_for(s, cells)) return true;
-    // a release that unmaps nothing (and no regrow) changes nothing: no wait on the pipeline
-    if (!regrow && basalt::core::session_kv_unmap_bytes(s, cells) == 0) return true;
+    // A failed grow can leave pages mapped in one arena while another still reports zero cells.
+    const uint64_t release_b = basalt::core::session_kv_unmap_bytes(s, cells);
+    if (release_b == 0 && (!regrow || basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
+                                          basalt::core::session_kv_bytes_for(s, cells)))
+        return true;
     std::optional<basalt::core::OnDevice> dev_on;   // the side's own card (side 0 is CUDA0, sd.dev < 0)
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
     const auto t0 = Clock::now();

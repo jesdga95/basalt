@@ -54,7 +54,7 @@ sys.path.insert(0, str(HERE.parent))
 from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "museglimmer"
-TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4_PLANES": 45, "MXFP8": V.MXFP8, "G6_32": 220, "G8_32": 221}
+TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4_PLANES": 45, "MXFP8": V.MXFP8, "G6_32": 228, "G8_32": 229}
 TEXT = "model.language_model."
 # the pre-tokenizer split of the release's tokenizer.json (OpenAI's o200k expression, digits in threes from the left)
 SPLIT = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -171,6 +171,12 @@ class Geometry:
         for n in (TEXT + "embed_tokens", "lm_head"):
             if layers.get(n, {}).get("quant_algo") != "W4A16_NVFP4":
                 raise S.ConvertError(f"quantization_config: {n} is not W4A16_NVFP4")
+
+
+def add_grouped_options(ap):
+    ap.add_argument("--mlp-bits", type=int, choices=(6, 8), default=0, help="Muse Glimmer BF16: quantize MLP weights")
+    ap.add_argument("--attention-int8", action="store_true",
+                    help="Muse Glimmer grouped MLP: include the Q, gate, K, V and O weights")
 
 
 def check_grouped_options(a, ap, checkpoint_model_type):

@@ -131,7 +131,7 @@ A pack built from a BF16 checkpoint holds the text model as MXFP8 (type 46: per 
 
 ## Grouped integer packs
 
-The embedding and head are BF16 (30). The stacked gate/up and down matrices are G6_32 (220) or G8_32 (221).
+The embedding and head are BF16 (30). The stacked gate/up and down matrices are G6_32 (228) or G8_32 (229).
 The stacked Q/gate/K/V and output projections are either BF16 or G8_32 throughout. `general.file_type` records
 the MLP type. The reader gets the two precisions from the first block and checks each matrix's type, dimensions
 and byte count. DFlash and vision keep their own layouts.

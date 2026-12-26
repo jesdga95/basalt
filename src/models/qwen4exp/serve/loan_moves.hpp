@@ -9,7 +9,9 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -45,6 +47,25 @@ struct LoanReturnState {
     bool reserves(size_t expert) const { return !protected_experts.empty() && protected_experts[expert]; }
     void begin(std::vector<LentEntry> lent, size_t n_experts);
     void clear();
+    void begin_window(const std::vector<float>& usage) { before_ = usage; }
+    void end_window(const std::vector<float>& usage);
+
+    // The worker claims a fixed prefix, including the batch in flight. Only the serving
+    // thread reorders the rest. Drop the lock before issuing any GPU work.
+    template <class Fill>
+    bool copy_batch(const std::vector<const uint8_t*>& blobs, Fill fill) {
+        size_t first, last;
+        {
+            std::lock_guard lock(order_mu_);
+            first = claimed_;
+            claimed_ = last = loan_return_batch_end(first, entries.size());
+        }
+        for (size_t i = first; i < last; ++i) {
+            const auto& [expert, slot] = entries[i];
+            if (!fill(expert, slot, blobs[(size_t) expert])) return false;
+        }
+        return true;
+    }
 
     // Events owns the fences. It joins before reuse on errors and reports only the completed prefix.
     template <class Events, class Upload>
@@ -76,7 +97,18 @@ struct LoanReturnState {
         clear();
         return restored;
     }
+
+private:
+    std::mutex order_mu_;
+    size_t claimed_ = 0;
+    std::vector<float> before_;
 };
+
+/// The latched loan-return failure a full wait re-reports: engaged only when the caller waits (`wait`) on a
+/// multi-slot server (`multi_slot`) with a kept copy failure (`failed`), and then carrying the exact terminal
+/// text the turn receives. Every other combination proceeds: a non-waiting caller does not fail on it yet,
+/// and the single-slot partial path warns and continues.
+std::optional<std::string> latched_loan_return_error(bool wait, bool multi_slot, const std::string& failed);
 
 /// One trade before a loan or the KV takes the cache's slots from `first` on: `hot`, an expert there that the decoding
 /// slots routed lately, takes slot `to` below `first` from `cold`, a less-routed expert of its layer with a RAM copy,

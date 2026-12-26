@@ -1,8 +1,11 @@
 // src/models/deepseek41/ops.cu - small device helpers for the DeepSeek layer loop.
 #include "models/deepseek41/ops.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -10,6 +13,11 @@
 
 namespace basalt::models::deepseek41 {
 namespace {
+
+struct Q81Block {
+    __half2 ds;
+    int8_t qs[32];
+};
 
 __global__ void k_add(const float* a, const float* b, float* out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -52,6 +60,8 @@ __global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n
 }
 
 __global__ void k_copy_words(const int* src, int* dst, int n) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 
@@ -68,6 +78,25 @@ __global__ void k_put_words(const PutWords<N> s, int* dst, int n) {
 __global__ void k_copy_rows(const float4* __restrict__ src, float4* __restrict__ dst, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i];
+}
+
+__global__ void k_stage_rows_q8_1(const float* __restrict__ x, float* __restrict__ dst_host,
+                                  Q81Block* __restrict__ dst_q8, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float xi = x[i];
+    dst_host[i] = xi;
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float d = kernels::q8_1_finite(amax / 127.0f);
+    const int8_t q = kernels::q8_1_quant(xi, d, amax);
+    const int ib = i >> 5, iqs = i & 31;
+    dst_q8[ib].qs[iqs] = q;
+    if (iqs == 0) dst_q8[ib].ds = kernels::q8_1_ds(d, sum);
 }
 
 __device__ __forceinline__ void broadcast_streams_block(const float4* __restrict__ src, float4* __restrict__ dst,
@@ -183,7 +212,8 @@ void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void
 }
 
 void copy_words(const void* src, void* dst, int n_words, void* stream) {
-    k_copy_words<<<1, 64, 0, (cudaStream_t) stream>>>((const int*) src, (int*) dst, n_words);
+    kernels::launch_pdl(k_copy_words, dim3(1), dim3(64), 0, (cudaStream_t) stream, (const int*) src, (int*) dst,
+                        n_words);
 }
 
 void put_words(const void* src, void* dst, int n_words, void* stream) {
@@ -211,6 +241,13 @@ void copy_rows(const float* src, float* dst, int n, void* stream) {
     const int n4 = n / 4;
     k_copy_rows<<<(n4 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(src),
                                                                       reinterpret_cast<float4*>(dst), n4);
+}
+
+void stage_rows_q8_1(const float* x, float* dst_host, void* dst_q8_1, int n_tokens, int n_embd, void* stream) {
+    const int n = n_tokens * n_embd;
+    if (n <= 0) return;
+    k_stage_rows_q8_1<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(x, dst_host,
+                                                                          static_cast<Q81Block*>(dst_q8_1), n);
 }
 
 void broadcast_streams(const float* src, float* dst, int n_tokens, int n_embd, void* stream) {

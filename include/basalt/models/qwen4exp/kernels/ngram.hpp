@@ -6,7 +6,8 @@
 //     with 64-bit multiply/xor and no tensor op at all.  The source computes it on the host
 //     because "ggml has no int64 and no xor".
 //   * `PleTable`  - the row gather.  `per_layer_token_embd.weight` is IQ4_NL in the official pack (a standalone table
-//     may also be Q5_0, Q5_1, Q8_0, BF16 or EXL3 rows) and is NOT IN THE DENSE POOL: it is 51.2e9 elements (28.8 GB) and is
+//     may also be Q5_0, Q5_1, Q8_0, BF16, scaled F8_E4M3 or EXL3 rows) and is NOT IN THE DENSE POOL: it is
+//     51.2e9 elements (28.8 GB in IQ4_NL) and is
 //     read straight from the source GGUF section of the model file.
 //
 // THE HASH IS THE ONE PLACE IN THIS MODEL WHERE A WRONG BIT IS SILENTLY PLAUSIBLE.  Every one of its
@@ -247,7 +248,7 @@ public:
     uint64_t rows() const;
     /// Values per row (the table's ne0: n_embd / 16, 160 for Flash-Next); a gathered token is 16 rows of it.
     int head_dim() const;
-    /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16" or "EXL3R_<K>".
+    /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16", "F8_E4M3" or "EXL3R_<K>".
     const char* format() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values
