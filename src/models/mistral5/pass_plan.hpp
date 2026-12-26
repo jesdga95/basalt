@@ -86,4 +86,49 @@ inline bool protect_loan(uint64_t loan, uint64_t savings, uint64_t free_out, uin
     return loan > 0 && loan <= savings && (!direct_staging || free_out >= need_outside);
 }
 
+inline constexpr int kPromptCopiedFrom = 320;    // full-staging prompt cutoff (peer, TP2, or non-demand)
+inline constexpr int kPromptDemandFrom = 128;    // single-bank demand-staged cutoff (single card, no peers)
+inline constexpr int kPromptDemandMaxRows = 1024;
+
+/// True when single-bank routed-only demand staging is available (single-card tier without peers or TP2).
+inline bool prompt_demand_available(bool tp2, bool has_tier, bool has_peers) {
+    return !tp2 && has_tier && !has_peers;
+}
+
+/// Rows above which a prompt read uses the prompt path rather than decode windows.
+/// Keeps the cutoff stable across single-card placement changes: 128 when single-card
+/// demand staging is available, 2 * window_rows for all-resident TP2, and 320 otherwise.
+inline int prompt_chunk_from(bool tp2, bool experts_off, bool demand_available, int window_rows) {
+    if (demand_available) return kPromptDemandFrom;
+    return tp2 && !experts_off ? 2 * window_rows : kPromptCopiedFrom;
+}
+
+/// True when PromptPath::begin() should open single-bank demand staging for `rows`.
+inline bool prompt_use_demand(int rows, bool demand_available) {
+    return demand_available && rows <= kPromptDemandMaxRows;
+}
+
+/// Open/re-open decision for PromptPath::begin() when a read of `rows` arrives.
+struct PromptBeginPlan {
+    int want = 0;
+    bool want_demand = false;
+    bool reuse = false;
+    bool reset_fit = false;
+};
+
+inline PromptBeginPlan plan_prompt_begin(bool began, bool cur_demand, int cur_rows, int fit, int rows,
+                                         int min_chunk, int max_chunk, bool demand_available) {
+    const int cap = began ? fit : max_chunk;
+    const auto round_want = [&](int limit) {
+        return std::min(limit, (std::max(rows, 1) + min_chunk - 1) / min_chunk * min_chunk);
+    };
+    const bool want_demand = prompt_use_demand(rows, demand_available);
+    const bool need_pipelined = cur_demand && !want_demand;
+    int want = round_want(cap);
+    if (began && cur_rows >= want && !need_pipelined) return {want, want_demand, true, false};
+    const bool reset_fit = began && need_pipelined;
+    if (reset_fit) want = round_want(max_chunk);
+    return {want, want_demand, false, reset_fit};
+}
+
 }  // namespace basalt::models::mistral5

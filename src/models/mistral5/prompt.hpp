@@ -64,6 +64,7 @@ public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    static constexpr int kDemandMaxRows = 1024;
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -181,10 +182,12 @@ private:
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
+    int32_t* bounds_h_ = nullptr;       // pinned [n_expert + 1] for demand-staged expert bounds
     PromptBuffers bufs_;
     int banks_ = 2;
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
+    bool demand_ = false;               // single-bank demand-staged mode for medium prompts (<= kDemandMaxRows)
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
@@ -209,6 +212,7 @@ private:
     bool kv_copy_pending_ = false;
     struct Staged {
         int k;
+        int e = -1;               // expert id within the layer
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
         uint64_t bytes;
         const uint8_t* peer = nullptr;

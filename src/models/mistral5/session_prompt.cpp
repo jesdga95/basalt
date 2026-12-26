@@ -6,6 +6,8 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/expert_plan.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -158,7 +160,11 @@ int Session::prefill_alone_rows() const {
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
 
 // Keep the prompt path stable across placement changes. Chunks and windows round differently.
-int Session::chunk_from() const { return m_.tp2() && !m_.experts_off() ? 2 * kRows : 320; }
+// Single-card demand staging lowers the cutoff to 128; peer and TP2 sessions keep main's cutoffs.
+int Session::chunk_from() const {
+    const bool demand_avail = prompt_demand_available(m_.tp2(), m_.tier() != nullptr, m_.tier() && !m_.tier()->peers().empty());
+    return prompt_chunk_from(m_.tp2(), m_.experts_off(), demand_avail, kRows);
+}
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
@@ -493,6 +499,118 @@ void PromptPath::stage_kv_wait(cudaStream_t st) {
     if (!kv_copy_pending_) return;
     (void) cudaStreamWaitEvent(st, kv_copied_, 0);
     kv_copy_pending_ = false;
+}
+
+size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
+    return std::max(prefill::mxfp8::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp),
+                    prefill::mxfp8::act_bytes(rows, g.n_ff));
+}
+
+static void run_sorted_expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
+                                       const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, int rows,
+                                       int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
+                                       const float* rw) {
+    namespace mx = basalt::prefill::mxfp8;
+    const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
+    mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
+    up.blobs = up_blobs;
+    up.w_rows = F;
+    up.w_cols = LT;
+    up.n = NE;
+    up.act = xq_lat;
+    up.act_rows = lat_rows;
+    up.bounds = b.bounds;
+    up.blk_off = b.blk;
+    up.blocks = mx::max_blocks_w4(max_pairs, NE);
+    up.ids = b.tok;
+    up.w_mxfp4 = true;
+    up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
+    up.relu2_rows = max_pairs;
+    up.relu2_cap = g.clamp;
+    mx::run(up, st);
+    mx::Product dn = up;
+    dn.relu2_act = nullptr;
+    dn.colmajor_w4 = colmajor_down;
+    dn.down_sectors = down_sectors;
+    dn.blobs = dn_blobs;
+    dn.w_rows = LT;
+    dn.w_cols = F;
+    dn.act = b.xq_h;
+    dn.act_rows = max_pairs;
+    dn.ids = nullptr;
+    dn.dst_ids = b.dst;
+    if (rw) {
+        cudaMemsetAsync(out, 0, (size_t) rows * (size_t) LT * sizeof(float), st);
+        dn.dst_tok = b.tok;
+        dn.dst_weights = rw;
+    }
+    dn.dst = out;
+    dn.ld_dst = LT;
+    mx::run(dn, st);
+}
+
+void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
+                     const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
+                     int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
+                     const float* rw) {
+    kernels::moe_sort(ids, rows, g.n_used, g.n_expert, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
+    prefill::mxfp8::plan_blocks_w4(b.bounds, g.n_expert, b.blk, st);
+    run_sorted_expert_products(g, b, up_blobs, dn_blobs, xq_lat, lat_rows, rows, max_pairs, out, st, colmajor_down,
+                               down_sectors, rw);
+}
+
+void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    namespace mx = basalt::prefill::mxfp8;
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert, LT = g.n_latent;
+    const auto* up = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
+    const auto* dn = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE);
+    const int64_t max_pairs = (int64_t) rows * g.n_used;
+    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+    const bool dn_sectors = m_.tier() && m_.tier()->fmt(l).down_sectors;
+    if (demand_) {
+        kernels::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
+        bool copied = false;
+        if (staging_ && !ram_[(size_t) l].empty()) {
+            cudaMemcpyAsync(bounds_h_, eb_.bounds, (size_t) (NE + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            const cudaError_t sync_err = cudaStreamSynchronize(st);
+            if (sync_err != cudaSuccess)
+                throw std::runtime_error(std::string("mistral5 prompt experts: ") + cudaGetErrorString(sync_err));
+            const uint64_t slot = m_.stage_slot();
+            for (const Staged& x : ram_[(size_t) l]) {
+                if (!x.host || bounds_h_[x.e + 1] <= bounds_h_[x.e]) continue;
+                uint8_t* to = staging_ + (size_t) x.k * slot;
+                if (x.batch) {
+                    batch_dst_.push_back(to);
+                    batch_src_.push_back(x.host);
+                    batch_len_.push_back(x.bytes);
+                } else {
+                    cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+                }
+                copied = true;
+            }
+            flush_copies(cudaMemcpyHostToDevice, copy_);
+            if (copied) cudaEventRecord(copied_[0], copy_);
+        }
+        // Plan blocks and quantize latent rows on st while the routed experts cross on copy_.
+        mx::plan_blocks_w4(eb_.bounds, NE, eb_.blk, st);
+        mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+        if (copied) cudaStreamWaitEvent(st, copied_[0], 0);
+        run_sorted_expert_products(g, eb_, up, dn, route_act_, rows, rows, max_pairs, out, st, colmajor_dn, dn_sectors,
+                                   nullptr);
+        return;
+    }
+    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
+    expert_products(g, eb_, up, dn, route_act_, rows, ids, rows, max_pairs, out, st, colmajor_dn, dn_sectors);
+    if (staging_ && !hold_) {
+        cudaEventRecord(done_[l % banks_], st);   // only the last chunk releases the layer's staging
+        // Let the first sort and products launch before another transfer can block their first use.
+        if (l + 1 < g.n_moe) {
+            std::string err;
+            if (!issue(l + 1, rows, err)) throw std::runtime_error(err);
+        }
+    }
 }
 
 }  // namespace basalt::models::mistral5
