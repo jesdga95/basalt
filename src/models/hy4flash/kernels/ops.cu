@@ -193,22 +193,6 @@ __global__ void wsum_tokens_kernel(const float* __restrict__ rows, const int32_t
     out[(size_t) t * n + i] = acc;
 }
 
-__global__ void wsum_tokens_mixed_kernel(const float* __restrict__ rows, const uint16_t* __restrict__ peer_f16,
-                                         int32_t peer_start, const int32_t* __restrict__ map,
-                                         const float* __restrict__ w, int K, int n, float* __restrict__ out) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
-    if (i >= n) return;
-    float acc = 0.f;
-    for (int k = 0; k < K; ++k) {
-        const int32_t r = map[(size_t) t * K + k];
-        const float v = r >= peer_start
-            ? __half2float(*reinterpret_cast<const __half*>(&peer_f16[(size_t) (r - peer_start) * n + i]))
-            : rows[(size_t) r * n + i];
-        acc += w[(size_t) t * K + k] * v;
-    }
-    out[(size_t) t * n + i] = acc;
-}
-
 __global__ void wsum_tokens_f16_vec8_kernel(const uint16_t* __restrict__ rows, const float* __restrict__ w, int K,
                                             int vecs, float* __restrict__ out) {
     __shared__ float sw[32];
@@ -612,14 +596,6 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tok, int K, int n, float* out, void* stream) {
     if (n_tok <= 0 || n <= 0) return;
     wsum_tokens_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, map, w, K, n, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
-}
-
-void weighted_sum_tokens_mixed(const float* rows, const uint16_t* peer_f16, int32_t peer_start, const int32_t* map,
-                               const float* w, int n_tok, int K, int n, float* out, void* stream) {
-    if (n_tok <= 0 || n <= 0) return;
-    wsum_tokens_mixed_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(
-        rows, peer_f16, peer_start, map, w, K, n, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

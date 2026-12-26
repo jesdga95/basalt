@@ -63,8 +63,8 @@ private:
 inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0, double rows1, int n_tokens,
                                         int n_embd, int fused_rows, bool peer_f16_ok, double main_work,
                                         double main_bytes, const std::vector<StqPeerItem>& peer_items,
-                                        const std::vector<StqPeerItem>& ram_items, bool out_f16 = false,
-                                        bool has_p2p = true, double peer_scale = 1.0) {
+                                        const std::vector<StqPeerItem>& ram_items, bool has_p2p = true,
+                                        double peer_scale = 1.0) {
     StqPeerSplit out;
     out.peer_f16_ok = peer_f16_ok;
     if (link0 <= 0.0 || link1 <= 0.0 || rows0 <= 0.0 || rows1 <= 0.0) return out;
@@ -73,7 +73,7 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
     auto exp_work = [&](int64_t ne) -> double {
         return ne > fused_rows ? (320.0 + 0.70 * (double) ne) : (40.0 + (double) ne);
     };
-    const double out_row = (out_f16 ? 2.0 : 4.0) * (double) n_embd;
+    const double out_row = sizeof(float) * (double) n_embd;
     const double inv_r0 = 1.0 / rows0;
     // Without direct P2P, per-expert host-bounce copies and cross-device stream sync add overhead to peer execution.
     const double inv_r1 = 1.0 / ((has_p2p ? 1.0 : 0.72) * rows1);
@@ -199,15 +199,12 @@ public:
     /// Launches one layer asynchronously on an internal persistent worker thread (created in open(), joined in
     /// close() — never a fresh thread per layer). `x_main` is [n_tokens][n_embd] fp32 on main_device, ready on
     /// `main_stream`. Copies `experts` metadata and all `tok` indices synchronously into internal pinned staging
-    /// BEFORE returning, so caller vectors may be destroyed right after `run()` returns. When `dst_f16_main` is
-    /// non-null, writes FP16 output rows (half the return bandwidth) to
-    /// `dst_f16_main + (e.out_off - dst_f16_base_off) * n_embd`; otherwise writes FP32 rows to
+    /// BEFORE returning, so caller vectors may be destroyed right after `run()` returns. Writes FP32 rows to
     /// `dst_main + e.out_off * n_embd` on main_device. When `x_f16_main` is non-null and every expert in `experts`
     /// uses the large FP16 GEMM path (> fused_rows rows), transfers pre-converted FP16 activations and gathers
     /// directly in FP16.
     bool run(const float* x_main, int n_tokens, float swiglu_limit, const std::vector<Expert>& experts,
-             float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main = nullptr,
-             uint16_t* dst_f16_main = nullptr, int64_t dst_f16_base_off = 0);
+             float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main = nullptr);
 
     /// Waits on host only until the worker thread finishes queuing peer work & D2Main copies, then orders
     /// `main_stream` (on main_device) behind `layer_done_ev_` via `cudaStreamWaitEvent`.

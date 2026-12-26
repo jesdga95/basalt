@@ -2,7 +2,7 @@
 // card (--gpu-mode peer), with the existing CUDA kernels only: small peer-resident experts (<= kFusedRows rows) batch
 // into grouped v8 launches (exl3_expert_grouped_v8) with single-expert exl3_expert_grouped fallback, large experts
 // dequantize to FP16 and run cuBLAS GEMMs + swiglu_interleaved_clamped_f16, matching the single-card prompt path.
-// Outputs return in FP16 when dst_f16_main is supplied (halving return bandwidth). When direct P2P access is
+// Outputs stay in FP32 through the weighted sum on the main card. When direct P2P access is
 // unavailable (e.g. consumer PHB hosts), transfers run asynchronously through double-buffered pinned host staging.
 // Lightweight same-device timing events feed StqPeerTuner to self-balance main vs. peer across arbitrary hardware.
 #include "models/hy4flash/stq_peer_prefill.hpp"
@@ -66,7 +66,6 @@ int64_t v8_max_rows_for(int64_t cr, int64_t n, int64_t ff) {
 uint64_t footprint(const StqPeerPrefill::Dims& d, int64_t chunk_rows) {
     const int64_t cr = std::max<int64_t>(1, std::min<int64_t>(chunk_rows, std::max<int64_t>(d.max_rows, 1)));
     const int64_t n = d.n_embd, ff = d.n_ff;
-    const int64_t v8_rows = std::max<int64_t>(v8_max_rows_for(cr, n, ff), kFusedRows);
     uint64_t b = 0;
     b += (uint64_t) d.max_tokens * (uint64_t) n * 4;                                  // d_x_
     b += (uint64_t) d.max_rows * 4;                                                   // d_tok_
@@ -78,7 +77,6 @@ uint64_t footprint(const StqPeerPrefill::Dims& d, int64_t chunk_rows) {
     b += 2 * 2 * (uint64_t) ff * (uint64_t) n * 2;                                    // dq_gu_[2]
     b += 2 * (uint64_t) n * (uint64_t) ff * 2;                                        // dq_dn_[2]
     b += 2 * (uint64_t) cr * (uint64_t) n * 4;                                        // d_out_[2]
-    b += (uint64_t) v8_rows * (uint64_t) n * 4;                                       // d_v8_out_
     b += (uint64_t) basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff);    // d_fused_scr_
     b += kFusedPlanBytes;                                                             // d_fused_plan_
     b += kV8PlanBytes;                                                                // d_v8_plan_
@@ -103,7 +101,7 @@ struct StqPeerPrefill::Impl {
     float* d_x_ = nullptr;
     int32_t *d_tok_ = nullptr, *d_ident_ = nullptr;
     uint16_t *d_xq1_ = nullptr, *d_xq2_ = nullptr;
-    float *d_gu_ = nullptr, *d_out_[2] = {nullptr, nullptr}, *d_v8_out_ = nullptr;
+    float *d_gu_ = nullptr, *d_out_[2] = {nullptr, nullptr};
     uint8_t* d_blob_[2] = {nullptr, nullptr};
     uint16_t *dq_gu_[2] = {nullptr, nullptr}, *dq_dn_[2] = {nullptr, nullptr};
     void* d_fused_scr_ = nullptr;
@@ -145,9 +143,6 @@ struct StqPeerPrefill::Impl {
         const uint16_t* x_f16_main = nullptr;
         bool use_f16_x = false;
         float* dst_main = nullptr;
-        uint16_t* dst_f16_main = nullptr;
-        int64_t dst_f16_base_off = 0;
-        bool use_f16_out = false;
         void* main_stream = nullptr;
         int n_tokens = 0;
         float swiglu_limit = 0;
@@ -249,7 +244,6 @@ struct StqPeerPrefill::Impl {
 
         OnDevice od(peer_device);
         const int64_t n = d.n_embd, ff = d.n_ff, cr = chunk_rows_;
-        const int64_t v8_out_rows = std::max<int64_t>(v8_max_rows_, kFusedRows);
         bool ok = dv(d_x_, (size_t) d.max_tokens * (size_t) n * 4) &&
                   dv(d_tok_, (size_t) d.max_rows * 4) && dv(d_ident_, (size_t) cr * 4) &&
                   dv(d_xq1_, (size_t) cr * (size_t) n * 2) && dv(d_xq2_, (size_t) cr * (size_t) ff * 2) &&
@@ -258,7 +252,6 @@ struct StqPeerPrefill::Impl {
                   dv(dq_gu_[0], 2 * (size_t) ff * (size_t) n * 2) && dv(dq_gu_[1], 2 * (size_t) ff * (size_t) n * 2) &&
                   dv(dq_dn_[0], (size_t) n * (size_t) ff * 2) && dv(dq_dn_[1], (size_t) n * (size_t) ff * 2) &&
                   dv(d_out_[0], (size_t) cr * (size_t) n * 4) && dv(d_out_[1], (size_t) cr * (size_t) n * 4) &&
-                  dv(d_v8_out_, (size_t) v8_out_rows * (size_t) n * 4) &&
                   dv(d_fused_scr_, basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff)) &&
                   dv(d_fused_plan_, kFusedPlanBytes) && dv(d_v8_plan_, kV8PlanBytes) &&
                   pv(h_tok_[0], (size_t) d.max_rows * 4) && pv(h_tok_[1], (size_t) d.max_rows * 4);
@@ -425,7 +418,7 @@ struct StqPeerPrefill::Impl {
         d_x_ = nullptr;
         d_tok_ = d_ident_ = nullptr;
         d_xq1_ = d_xq2_ = nullptr;
-        d_gu_ = d_v8_out_ = nullptr;
+        d_gu_ = nullptr;
         d_out_[0] = d_out_[1] = nullptr;
         d_blob_[0] = d_blob_[1] = nullptr;
         dq_gu_[0] = dq_gu_[1] = nullptr;
@@ -492,11 +485,8 @@ struct StqPeerPrefill::Impl {
 
     bool queue_out_copy(int ob, int64_t out_off, int n_rows, const Job& job) {
         const int n = d.n_embd;
-        const size_t elem_bytes = job.use_f16_out ? sizeof(uint16_t) : sizeof(float);
-        const size_t out_bytes = (size_t) n_rows * (size_t) n * elem_bytes;
-        void* const dst_ptr = job.use_f16_out
-            ? (void*) (job.dst_f16_main + (size_t) (out_off - job.dst_f16_base_off) * (size_t) n)
-            : (void*) (job.dst_main + (size_t) out_off * (size_t) n);
+        const size_t out_bytes = (size_t) n_rows * (size_t) n * sizeof(float);
+        float* const dst_ptr = job.dst_main + (size_t) out_off * (size_t) n;
         if (!ck(cudaEventRecord(out_ready_ev_[ob], comp_st_), "record out_ready")) return false;
         if (!ck(cudaStreamWaitEvent(out_st_, out_ready_ev_[ob], 0), "out wait ready")) return false;
         if (has_p2p_) {
@@ -614,21 +604,17 @@ struct StqPeerPrefill::Impl {
 
         const int ob = (int) (out_seq_++ & 1);
         if (!ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[ob], 0), "wait out_free")) return false;
-        float* const grouped_out = job.use_f16_out ? d_v8_out_ : d_out_[ob];
         basalt::kernels::exl3_expert_grouped_v8(n, ff, (const unsigned long long*) dp,
                                                 (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
                                                 d_ident_, d_tok_ + tok_off, dp + off_vec, dp + off_dn,
                                                 (const int32_t*) (dp + off_gui), gu_b, n_gu,
                                                 (const int32_t*) (dp + off_di), d_b, n_d, batch_rows, d_x_, d_gu_,
-                                                grouped_out, comp_st_, job.swiglu_limit);
-        if (job.use_f16_out)
-            f32_to_f16(d_v8_out_, reinterpret_cast<uint16_t*>(d_out_[ob]), batch_rows * (int64_t) n, comp_st_);
+                                                d_out_[ob], comp_st_, job.swiglu_limit);
         return queue_out_copy(ob, job.experts[b0].out_off, (int) batch_rows, job);
     }
 
     bool queue_fused(const StqPeerPrefill::Expert& e, const Job& job, int64_t tok_off, size_t plan_ring,
                      size_t& fused_idx) {
-        const int n = d.n_embd;
         const void* blob_dev = e.blob;
         int blob_slot = -1;
         if (!e.on_peer) {
@@ -663,14 +649,8 @@ struct StqPeerPrefill::Impl {
         if (!ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[ob], 0), "wait out_free")) return false;
         if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(comp_st_, blob_ready_ev_[blob_slot], 0), "comp wait blob"))
             return false;
-        if (job.use_f16_out) {
-            basalt::kernels::exl3_expert_grouped(e.L, &dp->ptr, dp->start, &dp->ng, d_ident_, d_tok_ + tok_off, 1, e.n,
-                                                 d_x_, d_fused_scr_, d_v8_out_, comp_st_, 1, job.swiglu_limit);
-            f32_to_f16(d_v8_out_, reinterpret_cast<uint16_t*>(d_out_[ob]), (int64_t) e.n * n, comp_st_);
-        } else {
-            basalt::kernels::exl3_expert_grouped(e.L, &dp->ptr, dp->start, &dp->ng, d_ident_, d_tok_ + tok_off, 1, e.n,
-                                                 d_x_, d_fused_scr_, d_out_[ob], comp_st_, 1, job.swiglu_limit);
-        }
+        basalt::kernels::exl3_expert_grouped(e.L, &dp->ptr, dp->start, &dp->ng, d_ident_, d_tok_ + tok_off, 1, e.n,
+                                             d_x_, d_fused_scr_, d_out_[ob], comp_st_, 1, job.swiglu_limit);
         if (blob_slot >= 0 && !ck(cudaEventRecord(blob_free_ev_[blob_slot], comp_st_), "record blob_free"))
             return false;
         return queue_out_copy(ob, e.out_off, e.n, job);
@@ -706,7 +686,6 @@ struct StqPeerPrefill::Impl {
             return false;
 
         if (!ck(cudaStreamWaitEvent(comp_st_, dq_ready_ev_[dq], 0), "comp wait dq")) return false;
-        const cudaDataType out_type = job.use_f16_out ? CUDA_R_16F : CUDA_R_32F;
         for (int64_t r0 = 0; r0 < e.n; r0 += chunk_rows_) {
             const int nc = (int) std::min<int64_t>(chunk_rows_, e.n - r0);
             const int ob = (int) (out_seq_++ & 1);
@@ -723,7 +702,7 @@ struct StqPeerPrefill::Impl {
             }
             swiglu_interleaved_clamped_f16(d_gu_, d_xq2_, nc, ff, job.swiglu_limit, comp_st_);
             if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, nc, ff, &one, dq_dn_[dq], CUDA_R_16F, ff, d_xq2_,
-                             CUDA_R_16F, ff, &zero, d_out_[ob], out_type, n, CUBLAS_COMPUTE_32F,
+                             CUDA_R_16F, ff, &zero, d_out_[ob], CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
                              CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
                 failc("down GEMM");
                 return false;
@@ -859,7 +838,7 @@ void StqPeerPrefill::close() { m_->close(); }
 
 bool StqPeerPrefill::run(const float* x_main, int n_tokens, float swiglu_limit,
                          const std::vector<Expert>& experts, float* dst_main, void* main_stream, std::string& err,
-                         const uint16_t* x_f16_main, uint16_t* dst_f16_main, int64_t dst_f16_base_off) {
+                         const uint16_t* x_f16_main) {
     Impl* const m = m_;
     if (!m->open_) {
         err = "hy4flash: stq peer prefill: not open";
@@ -872,8 +851,7 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float swiglu_limit,
     }
     int64_t total = 0;
     for (const Expert& e : experts) {
-        if (e.n <= 0 || e.blob == nullptr || e.tok == nullptr || e.out_off < 0 ||
-            (dst_f16_main != nullptr && e.out_off < dst_f16_base_off)) {
+        if (e.n <= 0 || e.blob == nullptr || e.tok == nullptr || e.out_off < 0 || e.out_off > m->d.max_rows - e.n) {
             err = "hy4flash: stq peer prefill: invalid expert";
             return false;
         }
@@ -938,9 +916,6 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float swiglu_limit,
     m->job_.x_f16_main = x_f16_main;
     m->job_.use_f16_x = (x_f16_main != nullptr && !any_fused);
     m->job_.dst_main = dst_main;
-    m->job_.dst_f16_main = dst_f16_main;
-    m->job_.dst_f16_base_off = dst_f16_base_off;
-    m->job_.use_f16_out = (dst_f16_main != nullptr);
     m->job_.main_stream = main_stream;
     m->job_.n_tokens = n_tokens;
     m->job_.swiglu_limit = swiglu_limit;
