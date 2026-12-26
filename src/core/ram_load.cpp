@@ -169,7 +169,7 @@ cudaError_t register_ram(void* base, size_t bytes, unsigned flags, const uint8_t
 }
 
 RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
-                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0)) {
+                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0), bool slice_first = false) {
     RamPin p;
     if (device) *device = nullptr;
     uint64_t allowance = 0;
@@ -194,7 +194,11 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
         return false;
     };
     const uint8_t* alias = nullptr;
-    if (bytes && !p.capped && register_range(0, bytes, alias)) {
+    // slice_first skips the whole-range attempt: one multi-GiB cudaHostRegister can stall inside the driver
+    // under memory pressure, while ~1 GiB slices progress. Only skip when the bounds can actually slice
+    // (an interior cut and a first cut at 0, as ram_pin_slices produces); otherwise keep the whole-range try.
+    const bool slice_only = slice_first && bounds.size() > 2 && bounds.front() == 0;
+    if (bytes && !p.capped && !slice_only && register_range(0, bytes, alias)) {
         p.registered_bytes = bytes;
         if (device) *device = alias;
     } else if (bytes && bounds.size() >= 2) {
@@ -232,9 +236,9 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
 }  // namespace
 
 RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device) {
+               const uint8_t** device, bool slice_first) {
     if (platform::kBoundHostRegistration || bounds.size() >= 2)
-        return pin_ram_bounded(base, register_bytes, lock_bytes, bounds, mapped, device);
+        return pin_ram_bounded(base, register_bytes, lock_bytes, bounds, mapped, device, ~uint64_t(0), slice_first);
     RamPin p;
     if (device) *device = nullptr;
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
@@ -642,7 +646,7 @@ void RamAllocation::reset() {
 }
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device) {
+               const uint8_t** device, bool slice_first) {
     if (device) *device = nullptr;
     if (!allocation.data()) return {};
     if (allocation.allocation_pinned()) {
@@ -652,7 +656,7 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
         if (device) *device = allocation.data();
         return p;
     }
-    return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device);
+    return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device, slice_first);
 }
 
 std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped) {

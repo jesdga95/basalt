@@ -410,6 +410,7 @@ void FileExpertSource::close() {
     complement_slice_at_.clear();
     complement_slice_dev_.clear();
     complement_bytes_ = 0;
+    arena_kind_ = ArenaKind::PrivatePacked;   // no backing selected any more
     complement_offsets_.clear();
     complement_pinned_ = false;
     unpinned_ = false;
