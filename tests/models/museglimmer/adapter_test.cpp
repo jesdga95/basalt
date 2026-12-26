@@ -186,6 +186,13 @@ int main(int argc, char** argv) {
         const uint64_t conv_bytes = 256ull << 20;
         const uint64_t full_need = all_weights + ws_bytes + res_bytes + conv_bytes;
 
+        // The late check measures free VRAM with just the input table and its device scale still to allocate.
+        const uint64_t mapped_need = ws_bytes + res_bytes + conv_bytes + core::cuda_malloc_bytes(sizeof(float));
+        const uint64_t resident_need = mapped_need + embd_vram;
+        const auto spill = [&](uint64_t free) { return mg::embedding_spill_fits(te_bytes, ws_bytes + res_bytes + conv_bytes, free); };
+        check(!spill(resident_need) && spill(resident_need - 1), "only spill a table that no longer fits on the card");
+        check(spill(mapped_need) && !spill(mapped_need - 1), "a mapped table still needs its device scale");
+
         const mg::SingleCardPlacement fitting =
             mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, full_need + (1ull << 30), true, 64ull << 30);
         check(!fitting.map_embd_host && fitting.host_embedding == 0 && fitting.gpu_weights == all_weights,

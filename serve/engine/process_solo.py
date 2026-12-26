@@ -116,7 +116,9 @@ class EngineSolo:
         else:
             head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
                 f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
-            payload = f"{head} {','.join(str(int(t)) for t in ids)}\n"
+            cached = getattr(ids, "geni_str", None)
+            id_text = cached if isinstance(cached, str) else ",".join(str(int(t)) for t in ids)
+            payload = f"{head} {id_text}\n"
         # A generator can be resumed or closed after restart. Keep both directions on its original child.
         proc, wlock, lines = run.proc, run.wlock, run.lines
         try:
