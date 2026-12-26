@@ -261,40 +261,4 @@ bool Verifier::warm_graphs(std::string& err) {
     return true;
 }
 
-bool Verifier::batch_rows_held(int R) const {
-    const int rb = batch_graph_rows(R);
-    const auto x = exec_bm_.find(bkey(rb) & ~1ull);
-    const auto c = commit_bm_.find(rb);
-    return x != exec_bm_.end() && x->second != nullptr && c != commit_bm_.end() && c->second != nullptr;
-}
-
-void Verifier::set_slot_rope_offset(int slot, int32_t offset) {
-    if (slot >= 0) {
-        if ((size_t) slot >= slot_rope_off_.size()) slot_rope_off_.resize((size_t) slot + 1, 0);
-        slot_rope_off_[(size_t) slot] = offset;
-    }
-    if (next_) next_->set_slot_rope_offset(slot, offset);
-    if (tp_peer_) tp_peer_->set_slot_rope_offset(slot, offset);
-}
-
-void Verifier::set_solo_rope_offset(int32_t offset) {
-    solo_rope_off_ = offset;
-    if (next_) next_->set_solo_rope_offset(offset);
-    if (tp_peer_) tp_peer_->set_solo_rope_offset(offset);
-}
-
-void Verifier::set_batch_history(const int32_t* rows, int len) {
-    bh_d_ = rows;
-    bh_len_ = len;
-    if (next_) next_->set_batch_history(rows, len);
-}
-
-bool Verifier::has_solo_set(SessionState* s) const {
-    if (s != ss_) return solo_sets_.count(s) > 0;
-    for (int f = 0; f < 2; ++f)
-        for (int b = 0; b < kCommitBuckets; ++b)
-            if (commit_exec_[f][b] != nullptr) return true;
-    return exec_[1] != nullptr;
-}
-
 }  // namespace basalt::core

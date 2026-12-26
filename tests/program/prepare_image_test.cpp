@@ -392,6 +392,23 @@ int main() {
         }
     }
 
+    // Pictures inside the text's chunks: their checkpoints cut the read, unless the model may save behind its end.
+    for (int64_t lag : {(int64_t) 1, (int64_t) 64}) {
+        const auto sve = dir / "late.sve";
+        write_sve(sve, {{4, 1.0f}, {6, 2.0f}});
+        Harness h(false, -1, 4);
+        h.opts.turn_token = 3;
+        h.opts.reply_role_token = 4;
+        h.rt->bs.resize(1);
+        h.rt->check_pool = 7;
+        h.sess->as_text = true;
+        h.sess->lag = lag;
+        const std::vector<int64_t> ids = {1, 3, 10, 10, 10, 10, 5, 10, 10, 10, 10, 10, 10, 6, 7, 3, 4};
+        CHECK(h.run_geni(sve, ids) == Flow::next);
+        CHECK(h.sess->text_parts == (lag == 64 ? std::vector<int>{16} : std::vector<int>({7, 6, 3})));
+        CHECK(h.sess->saved == std::vector<int64_t>({7, 13, 15}));
+    }
+
     // 1. Legacy .sve: two adjacent images with no separator token between them.
     {
         const auto sve = dir / "adj.sve";
