@@ -52,9 +52,27 @@ constexpr int kTypeMxfp8 = 46;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
+bool automatic_placement(const model::LoadRequest& req) {
+    return req.expert_cache <= 0 && !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 &&
+           req.diag_tier_ram < 0;
+}
+
 bool automatic_copies(const model::LoadRequest& req) {
-    return req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 && !req.resident_budget &&
-           !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0;
+    return req.gpus.mode == program::GpuMode::One && automatic_placement(req);
+}
+
+// The lendable tail is only usable when the KV array can back lazily (VMM); an eagerly backed
+// array would have to fit the whole context beside the copies at startup. Any failure (no cards,
+// no device, unsupported VMM, device restore) means no grant: the full reserve is the safe sizing.
+bool vmm_lazy_ok(const model::LoadRequest& req) {
+    if (req.gpus.cards.empty()) return false;
+    int cur = 0;
+    if (cudaGetDevice(&cur) != cudaSuccess) return false;
+    const int dev = req.gpus.cards[0].device;
+    if (dev == cur) return core::vmm::supported();
+    if (cudaSetDevice(dev) != cudaSuccess) return false;
+    const bool ok = core::vmm::supported();
+    return cudaSetDevice(cur) == cudaSuccess && ok;
 }
 
 }  // namespace
@@ -81,9 +99,15 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.kv_per_token = vram_row;
     z.kv_host_bytes = kv_host_vmm && full_row > idx_row ? (full_row - idx_row) * (uint64_t) context : 0;
     z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
-    // Admission and the pool still count the whole context. A single card's automatic copies can use
-    // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
-    if (context > kDefaultContext && z.slots == 1 && automatic_copies(req))
+    // Admission and the pool still count the whole context. Automatic copies can use the unbacked
+    // tail past the default context; Session::ensure returns segments as the cells map. A peer
+    // primary with roomy RAM homes is copies-only (0 main-card homes; plan_homes homes places on
+    // the main card only when RAM falls short, and those placements keep the tier's lend guards),
+    // so the same lendable tail applies there; the temporary decode copies gated by
+    // automatic_copies stay single-card only. The VMM probe runs last, inside the slot/context
+    // guards, so ineligible starts never touch the device.
+    const bool peer_auto = req.gpus.mode == program::GpuMode::Peer && automatic_placement(req);
+    if (context > kDefaultContext && z.slots == 1 && (automatic_copies(req) || (peer_auto && vmm_lazy_ok(req))))
         z.lendable = vram_row * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
     const uint64_t state_slack = kv_host_vmm ? (uint64_t) z.slots * (4ull << 20) : 0;
@@ -305,13 +329,21 @@ void* Mistral5Model::device_buf(uint64_t bytes, int rank) {
     return p;
 }
 
+void* Mistral5Model::dense_buf(uint64_t bytes) {
+    const uint64_t aligned = (bytes + 255) & ~uint64_t(255);
+    if (aligned > dense_arena_bytes_ - dense_at_) return nullptr;
+    void* p = dense_arena_ + dense_at_;
+    dense_at_ += aligned;
+    return p;
+}
+
 float* Mistral5Model::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
         err = name + (t ? " is not F32 of " + std::to_string(floats) + " values" : " is missing");
         return nullptr;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return nullptr;
@@ -333,7 +365,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
         err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -357,7 +389,7 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -467,6 +499,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         embd_host_ = static_cast<uint16_t*>(embd.host);
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
+    }
+    // Pack all dense weights into one 256-byte-aligned arena to avoid per-tensor 2 MiB CUDA allocation rounding.
+    {
+        const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
+        std::string missing;
+        dense_arena_bytes_ = dense_weight_bytes(pack_, want_mtp, missing);
+        if (!missing.empty()) return fail(missing + " is missing");
+        dense_arena_ = static_cast<uint8_t*>(device_buf(dense_arena_bytes_));
+        if (!dense_arena_) return fail("out of device memory for dense weights");
+        dense_at_ = 0;
     }
     if (!mx8("output", V, E, reads, file, head_[0], err) ||
         !(output_norm_[0] = small("output_norm", (uint64_t) E, reads, file, err)) ||

@@ -28,16 +28,23 @@ namespace basalt::models::museglimmer {
 
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
-constexpr int kChunk = 2048;
+constexpr int kChunk = 4096;
+constexpr int kCheckpointGrid = 2048;
+/// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
+constexpr int prompt_grid(int64_t interval) {
+    return interval % kChunk ? kCheckpointGrid : kChunk;
+}
 
-/// A lone DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
+/// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
+/// on an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows.
 /// The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
-    const bool nvfp4 = !pack.has_stq && !pack.mx8;   // an STQ or 8-bit pack keeps the block width
-    return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 ? kLookupRows : kRows;
+    const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
+    if (!lone || pack.mx8 || (pack.has_stq && split)) return kRows;   // an 8-bit pack or a split STQ keeps the block width
+    return pack.has_stq ? 2 * kRows : kLookupRows;
 }
 
 /// The next neural block already needs its pages. Before reserving them, take the widest proposal within

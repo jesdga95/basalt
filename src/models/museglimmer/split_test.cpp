@@ -171,8 +171,8 @@ int main() {
     const uint64_t cell = ((uint64_t) kv_cell_bytes(KvType::F16, 2, 64) + 15) & ~(uint64_t) 15;
     const uint64_t layer_alloc = basalt::core::cuda_malloc_bytes(1000) + basalt::core::cuda_malloc_bytes(500);
     const basalt::model::SplitSpec s = split_spec_of(p, 4096, KvType::F16, c, 3000, 200, reserve);
-    check(s.layer.size() == 4 && s.layer[0] == layer_alloc + 2 * cell * 2208,
-          "a window layer: its allocated tensors and its ring (128 + 2048, whole 96s)");
+    check(s.layer.size() == 4 && s.layer[0] == layer_alloc + 2 * cell * ((128 + kChunk + 95) / 96 * 96),
+          "a window layer: its allocated tensors and its ring (128 + a chunk, whole 96s)");
     check(s.layer[3] == layer_alloc + 2 * cell * 4096, "a global layer: its allocated tensors and its cells at the context");
     const basalt::model::SplitSpec sh = split_spec_of(p, 4096, KvType::F16, c, 3000, 200, reserve, /*kv_host_vmm=*/true);
     check(sh.layer[0] == s.layer[0] && sh.layer[3] == layer_alloc, "host-VMM split excludes global KV from VRAM layer bytes while keeping SWA rings");
@@ -456,6 +456,8 @@ int main() {
     cut.devices = {0, 1};
     cut.n_layers = 4;
     check(cut.split() && cut.card_of(2) == 0 && cut.card_of(3) == 1 && cut.end(0) == 3 && cut.end(1) == 4, "card_of and the ranges");
+    check(prompt_grid(0) == 4096 && prompt_grid(8192) == 4096, "full chunks without a mid-chunk checkpoint");
+    check(prompt_grid(2048) == 2048 && prompt_grid(6144) == 2048, "each checkpoint ends a chunk");
     CardCut one;
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
@@ -463,7 +465,7 @@ int main() {
     Pack pack;
     pack.geo.n_embd = 6656;
     cut.n_layers = 52;
-    check(split_ahead(pack, cut, true), "four later taps fit the projection and activation buffers");
+    check(!split_ahead(pack, cut, true), "four later taps exceed the projection buffer");
     cut.first[1] = 1;
     check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "without projection room only plain reads overlap");
     cut.first[1] = 26;
@@ -524,11 +526,11 @@ int main() {
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(ss.layer[3] == expected_layer + 2 * gcell * 8192, "STQ global layer bytes match packed STQ slab + KV");
         const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, false), pp_stq = PromptPath::bytes(ps.geo, false, true);
-        check(pp_stq > pp_nv && (pp_stq - pp_nv) < 40 * (1ull << 20),
-              "PromptPath::bytes aliases STQ activation scratch (< 40 MiB delta vs NVFP4)");
+        check(pp_stq > pp_nv && (pp_stq - pp_nv) < (uint64_t) kChunk * 20 * 1024,
+              "PromptPath::bytes aliases STQ activation scratch (< 20 KiB a row beside NVFP4)");
         check(PromptPath::bytes(ps.geo, false, true, 106496) == pp_stq,
               "the existing projection buffers cover 106496 INT8 cells");
-        check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + (152ull << 20),
+        check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + 2 * ((128ull << 20) - (uint64_t) kChunk * 6656 * 4),
               "host staging reserves the excess of both FP16 planes at 256K");
         // plan_split_memory queries window-GEMM residency, so run this check only when a CUDA device is present.
         int ndev = 0;
@@ -540,7 +542,7 @@ int main() {
                       "single-card device KV stages inside the projection buffers at every context");
             }
             check(attach_bytes(ps, 262144, KvType::I8, 1, false, kRows, true, 0) ==
-                      attach_bytes(ps, 262144, KvType::I8, 1, false) + (168ull << 20),
+                      attach_bytes(ps, 262144, KvType::I8, 1, false) + 2 * ((136ull << 20) - (uint64_t) kChunk * 6656 * 4),
                   "host INT8 still fits both decode slots in the prompt planes");
             const auto staging = [&](int sessions, int buffers) {
                 return attach_bytes(ps, 196608, KvType::N4, sessions, false, kRows, true, buffers) -

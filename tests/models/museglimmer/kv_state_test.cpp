@@ -288,6 +288,21 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split, bool
     std::string layout;
     check(s.disk_identity_extra(layout) && layout.starts_with("rings cut") && (layout == "rings cut") == !split,
           "the disk tier's words name how the cards hold the rings: \"" + layout + "\"" + at_kv);
+    auto check_plain = [&](int32_t anchor, int64_t pos, const char* label) {
+        int32_t tokens[16] = {anchor}, picks[16] = {};
+        std::copy_n(ids, nd, tokens + 1);
+        int accepted = -1;
+        model::DecodeRequest r;
+        r.tokens = tokens, r.n_tokens = nd + 1, r.pos = pos;
+        r.tree_accepted = &accepted, r.row_tokens = picks;
+        need(s.decode_window(r), "decode the previous offer");
+        check(accepted == -1, std::string(label) + at_kv);
+    };
+    if (drafter) {
+        check(restore(s, state, at), "restore with an outstanding offer" + at_kv);
+        check_plain(lead.back(), at, "restoring a prompt invalidates the previously offered tree");
+        check(restore(s, state, at), "restore after testing the previous offer" + at_kv);
+    }
     if (wide && s.max_lookup_window() == 64) split_lookup(s, at, state, started.model->desc().n_vocab);
     const std::vector<int32_t> first = greedy(s, lead.back(), at, 24);
     check(restore(s, state, at), "the wrapped state goes back" + at_kv);
@@ -332,6 +347,16 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split, bool
     }
     const std::vector<int32_t> last = greedy(s, prompt[0], end, 4);
     check(last.size() == 4 && last[0] >= 0, "the last positions still decode" + at_kv);
+    if (drafter) {
+        // The picture also replaces global cells. Run it after all checkpoint comparisons.
+        const auto& g = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model).geo();
+        need(s.draft_begin(prompt[0], end - 16, 15), "draft before picture replacement");
+        need(s.draft_end(ids, conf, 15, nd, {}), "finish before picture replacement");
+        check(nd == 15, "text before picture replacement can draft" + at_kv);
+        std::vector<float> picture((size_t) g.n_embd, 0.125f);
+        need(s.prefill_embeddings(picture.data(), 1, end - 17, {}, {}), "rewind over text with a picture");
+        check_plain(prompt[0], end - 16, "a picture invalidates the previously offered tree");
+    }
     // Capture a one-row window at the start of the context, then replay it after the ring wraps.
     // Dropping the slot's backing clears its graphs, so the second read has a fresh window at the same position.
     const auto tail = [&] {
