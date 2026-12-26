@@ -9,6 +9,7 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/sidecar.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
@@ -146,6 +147,8 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.path = path_;
     s.fd = fd_;
     s.range = pack_.experts_range;
+    s.spill_paths = flags_.expert_spill_paths;
+    if (const auto* sec = pack_.file.find("experts")) std::copy_n(sec->sha256, 32, s.experts_sha256.begin());
     if (cards() == 1) {
         s.gpus = gpus_;
     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
@@ -501,13 +504,27 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
         const EngramInfo& e = pack_.engram;
+        std::string engram_path = path;
+        uint64_t engram_off = e.file_offset;
+        bool engram_mapped = true;
+        if (!req.ple_path.empty()) {
+            if (!core::resolve_ple_sidecar(req.ple_path, e.rows, e.row_bytes, e.sha256, engram_off, err))
+                return {model::Status::Error, "hy4flash: " + err};
+            engram_path = req.ple_path;
+            engram_mapped = false;
+            basalt::log::info("basalt hy4flash", "engram sidecar: %s (offset %llu)", engram_path.c_str(),
+                              (unsigned long long) engram_off);
+        }
         if (req.ple_io == "ram") {
-            if (!engram_ram_.open(path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, reads, err) ||
+            if (!engram_ram_.open(engram_path, engram_off, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart,
+                                  reads, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return {model::Status::Error, "hy4flash: " + err};
-        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+        } else if (!engram_->open(engram_path, engram_off, e.rows, 256, 1 << 20, err, e.row_bytes, engram_mapped)) {
             return {model::Status::Error, "hy4flash: " + err};
         }
+    } else if (!req.ple_path.empty()) {
+        basalt::log::warn("basalt hy4flash", "--ple-path ignored: this pack has no Engram table");
     }
     // the context: refused when its caches would take more than half of what the weights leave; with a split, per card, and
     // the run takes what both cards agree on (--diag-gpu-same puts both parts on one card, which sizes as a single card does)

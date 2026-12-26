@@ -685,8 +685,15 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // Explicit tiers keep the usual policy for a mapped pack. Whether those reads use the cache depends on
         // the platform and file system.
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
-        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
+        const bool has_sha = std::any_of(s_.experts_sha256.begin(), s_.experts_sha256.end(),
+                                         [](uint8_t b) { return b != 0; });
+        if (!reads_.open(s_.path, s_.fd, s_.spill_paths, s_.range.offset, s_.range.bytes,
+                         has_sha ? s_.experts_sha256.data() : nullptr, err,
+                         /*mapped_elsewhere=*/!refill_around_cache))
+            return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+    } else if (!s_.spill_paths.empty()) {
+        basalt::log::info(s_.area.c_str(), "--expert-spill-path unused: every expert fits in VRAM/RAM");
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     // what the start picked by itself, on the server's auto line; secondary split tiers joining a shared pool omit a

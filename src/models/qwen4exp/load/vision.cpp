@@ -40,6 +40,9 @@ int vision(Context& context) {
     std::vector<float> ple_emb_host((size_t) basalt::kernels::ple_n_embd());
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
+    if (!has_ple && !o.ple_path.empty()) {
+        basalt::log::warn("basalt generate", "--ple-path ignored: this pack has no per-layer embedding table");
+    }
     if (has_ple) {
         if (!o.ple_io_given && basalt::core::current_device_integrated()) {
             const uint64_t table_b = basalt::kernels::PleTable::table_bytes(o.model);
@@ -65,6 +68,7 @@ int vision(Context& context) {
         pio.lock = o.ple_io == "ram";
         pio.reads = context.reads;   // the table in RAM is a part of the start's one pass
         pio.consts = ple_consts;
+        pio.sidecar_path = o.ple_path;
         pio.max_inflight = (uint32_t) o.ple_inflight;
         pio.cache_rows = (uint64_t) o.ple_row_cache;
         // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first reads
@@ -89,12 +93,13 @@ int vision(Context& context) {
         if (pio.mode == basalt::kernels::PleIo::Direct) {
             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
             // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
+            const std::string& ple_disk_path = o.ple_path.empty() ? o.model : o.ple_path;
             std::string dev;
-            if (basalt::platform::disk_rotational(o.model, dev) == 1)
+            if (basalt::platform::disk_rotational(ple_disk_path, dev) == 1)
                 basalt::log::warn("basalt generate", "the n-gram table (%s) is on a rotational disk (%s): "
                                      "--ple-io direct reads it at random and can stall a prompt for minutes. "
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
-                                     "recommended", o.model.c_str(), dev.c_str());
+                                     "recommended", ple_disk_path.c_str(), dev.c_str());
         }
         if (pio.keepalive_ms > 0)
             basalt::log::info("basalt generate", "the SSD is kept awake while rows are read: one page of the table after "

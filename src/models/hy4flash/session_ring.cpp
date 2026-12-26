@@ -233,7 +233,9 @@ bool Session::file_open(std::string& err) {
             return false;
         }
     }
-    if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err)) {
+    if (!file_reads_.is_open() &&
+        !file_reads_.open(m_.path(), m_.fd(), m_.expert_spill_paths(), m_.pack().experts_range.offset,
+                          m_.pack().experts_range.bytes, m_.experts_sha256(), err)) {
         file_close();
         return false;
     }

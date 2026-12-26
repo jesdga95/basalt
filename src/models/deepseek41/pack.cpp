@@ -320,6 +320,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         e.path = sec->path;
         e.file_offset = sec->offset;
+        std::memcpy(e.sha256, sec->sha256, sizeof e.sha256);
         e.rows = rows_j->u64();
         const uint64_t row_bytes_u = rb_j->u64();
         const uint64_t row_values_u = rv_j->u64();

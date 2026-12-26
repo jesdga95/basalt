@@ -1,6 +1,7 @@
 // src/core/file_reads.cpp - expert blobs read from the pack into RAM places, off the caller's thread.
 #include "basalt/core/file_reads.hpp"
 
+#include "basalt/core/sidecar.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -35,11 +36,59 @@ FileReads::~FileReads() {
 }
 
 bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere) {
+    return open(path, fd, {}, 0, 0, nullptr, err, mapped_elsewhere);
+}
+
+bool FileReads::open(const std::string& path, int fd, const std::vector<std::string>& spill_paths,
+                     uint64_t section_offset, uint64_t section_bytes, const uint8_t* section_sha256, std::string& err,
+                     bool mapped_elsewhere) {
     fd_ = fd;
     std::string why;
-    if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
+    bool direct_ok = false;
+    if (spill_paths.empty()) {
+        direct_ok = direct_.open_single(path, why, kReaders, mapped_elsewhere);
+    } else {
+        uint64_t primary_bytes = 0;
+        if (!platform::file_size(path, primary_bytes)) {
+            err = "cannot stat primary model pack: " + path;
+            return false;
+        }
+        std::vector<platform::DriveSpec> specs;
+        specs.reserve(1 + spill_paths.size());
+        platform::DriveSpec primary;
+        primary.path = path;
+        primary.workers = kReaders;
+        primary.mapped_elsewhere = mapped_elsewhere;
+        primary.full_coverage = true;
+        specs.push_back(std::move(primary));
+
+        for (const std::string& sp : spill_paths) {
+            if (sp == path) {
+                err = "expert spill sidecar duplicates primary pack path: " + sp;
+                return false;
+            }
+            platform::DriveSpec ds;
+            if (!resolve_expert_sidecar(sp, primary_bytes, section_offset, section_bytes, section_sha256, ds, err)) {
+                return false;
+            }
+            ds.workers = kReaders;
+            ds.mapped_elsewhere = false;
+            specs.push_back(std::move(ds));
+        }
+        direct_ok = direct_.open(specs, why);
+        if (!direct_ok) {
+            err = "cannot open multi-drive expert spill reader: " + why;
+            return false;
+        }
+        if (direct_.drive_count() > 1) {
+            basalt::log::info("basalt", "expert spill: %zu backing files active via JSWQ", direct_.drive_count());
+        }
+    }
+
+    if (direct_ok) {
         stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
         if (stage_ == nullptr) {
+            direct_.close();
             err = "cannot allocate the file read buffers";
             return false;
         }
@@ -49,6 +98,9 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, bool map
     try {
         thread_ = std::thread([this] { run(); });
     } catch (const std::exception& e) {
+        direct_.close();
+        platform::free_aligned(stage_);
+        stage_ = nullptr;
         err = std::string("cannot start the file read thread: ") + e.what();
         return false;
     }

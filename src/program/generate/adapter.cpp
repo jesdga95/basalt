@@ -11,6 +11,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/shipped_profiles.hpp"
+#include "basalt/core/sidecar.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_check.hpp"
@@ -464,6 +465,14 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.kv = o.kv;
     lreq.adapters = o.adapters;
     lreq.ple_io = o.ple_io;
+    lreq.ple_path = o.ple_path;
+    if (!o.expert_spill_path.empty()) {
+        std::string parse_err;
+        if (!core::parse_path_list(o.expert_spill_path, lreq.expert_spill_paths, parse_err)) {
+            basalt::log::error("basalt", "--expert-spill-path: %s", parse_err.c_str());
+            return false;
+        }
+    }
     lreq.ple_row_cache = o.engram_cache_rows;
     lreq.rope = o.rope;
     lreq.route = o.route;

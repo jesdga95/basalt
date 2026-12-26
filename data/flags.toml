@@ -55,6 +55,9 @@ tokens-file.doc_in = "tokens"
 ple-io.flag = {value = "direct|ram", type = "string", default = "direct", models = ["qwen4exp", "deepseek41", "hy4flash"]}
 ple-io.help = "n-gram table reads. direct (default): 4 KiB SSD\nreads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start"
 ple-io.doc = {type = "`direct`, `ram`", default = "`direct`", text = "Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it."}
+ple-path.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash"], by_hand = true}
+ple-path.help = "sidecar file holding the n-gram/Engram table on a separate drive\n(BASALTPL header or exact-size raw table)"
+ple-path.doc = {type = "file", default = "model pack", text = "Qwen4-35B-A3B, DeepSeek and Hy4-flash. Read the n-gram or Engram table from a validated sidecar file (`BASALTPL` header or exact-size raw table) instead of the model pack, isolating small random 4 KiB reads from large expert reads."}
 ple-row-cache.flag = {value = "N", type = "i64", default = 1048576, models = ["qwen4exp", "deepseek41"]}
 ple-row-cache.help = "bounded cache of fetched n-gram rows (default {default}; 0 = off)"
 ple-row-cache.doc = {type = "rows", default = "1048576 (`0` = off)", text = "Qwen4-35B-A3B and DeepSeek V4.1. Bounded cache of fetched n-gram rows with `--ple-io direct`. Row size depends on the pack. The index uses 8 bytes per slot up front; row data is allocated as the cache fills. `--ple-io ram` loads the table instead."}
@@ -403,6 +406,9 @@ resident-experts.doc = {type = "switch", default = "on with a profile", text = "
 resident-budget-gib.flag = {value = "N", type = "custom"}
 resident-budget-gib.help = "the resident mode with at most N GiB of experts in RAM (hottest first;\nauto when not set: what fits);\nthe page-locked copy can be smaller to leave the RAM floor free."
 resident-budget-gib.doc = {type = "GiB", default = "auto", text = "At most N GiB of experts in RAM, hottest first."}
+expert-spill-path.flag = {value = "PATHS", type = "string", models = ["deepseek41", "hy4flash", "mistral5", "ernie55", "glm5next", "gemma4"], by_hand = true}
+expert-spill-path.help = "comma-separated secondary expert-spill sidecars (BASALTXS partial\nextent sidecar, raw experts section copy, or full pack mirror) for\nweighted multi-drive reads"
+expert-spill-path.doc = {type = "comma-separated files", default = "none", text = "DeepSeek, Hy4-flash, Mistral, ERNIE, GLM and Gemma MoE models. Secondary sidecar files (`BASALTXS` partial extent map, raw `experts` section copy, or full pack mirror) on additional NVMe drives. File-backed expert reads dispatch across the primary pack and all covering sidecars via Join-Shortest-Weighted-Queue (JSWQ) using online per-drive bandwidth estimates."}
 diag-batch-check.flag = {by_hand = true}
 diag-batch-check.doc = {binary = "CLI", text = "With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only)."}
 diag-drafter-gpu.flag = {value = "N", type = "int", default = -1, models = ["deepseek41"], by_hand = true}

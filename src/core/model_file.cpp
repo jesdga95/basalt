@@ -412,6 +412,7 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
         s.name.assign(e.name, strnlen(e.name, sizeof e.name));
         s.offset = e.offset;
         s.bytes = e.bytes;
+        std::memcpy(s.sha256, e.sha256, sizeof s.sha256);
         if (e.part >= n_parts) { err = path + ": section '" + s.name + "' names a part the pack does not have"; return false; }
         s.path = part_paths_[e.part];
         const uint64_t fb = part_bytes[e.part];

@@ -6,6 +6,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/core/sidecar.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
@@ -392,16 +393,31 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
+    std::string source_path = gguf_path;
+    uint64_t source_offset = impl_->file->data_start() + t->offset;
+    bool source_mapped_elsewhere = true;
+    if (!io.sidecar_path.empty()) {
+        uint64_t sidecar_off = 0;
+        if (!core::resolve_ple_sidecar(io.sidecar_path, impl_->n_rows, impl_->rb, nullptr, sidecar_off, err)) {
+            close();
+            return false;
+        }
+        source_path = io.sidecar_path;
+        source_offset = sidecar_off;
+        source_mapped_elsewhere = false;
+        basalt::log::info("basalt", "PLE sidecar: %s (offset %llu, %llu rows x %u B)",
+                          source_path.c_str(), (unsigned long long) source_offset,
+                          (unsigned long long) impl_->n_rows, (unsigned) impl_->rb);
+    }
     if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
-        const uint64_t table_offset = impl_->file->data_start() + t->offset;
         const uint64_t n_rows = impl_->n_rows;
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
-        if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err,
-                                impl_->rb)) {
+        if (!impl_->reader.open(source_path, source_offset, n_rows, io.max_inflight, io.cache_rows, err,
+                                impl_->rb, source_mapped_elsewhere)) {
             close();
             return false;
         }
@@ -412,13 +428,12 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         // --ple-io ram: the table whole in anonymous memory on 2 MiB pages, held in RAM (core::RamTable, as
         // DeepSeek-V4.1 and Hy4-flash keep theirs) instead of a 4 KiB-stuck file view.  Its bytes come with the
         // start's pass (io.reads), or with a pass of their own here.
-        const uint64_t table_offset = impl_->file->data_start() + t->offset;
         const uint64_t n_rows = impl_->n_rows;
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
         core::LoadPlan own;
-        if (!impl_->ram.open(gguf_path, table_offset, n_rows * (uint64_t) impl_->rb, core::RamTable::kNgramPart,
+        if (!impl_->ram.open(source_path, source_offset, n_rows * (uint64_t) impl_->rb, core::RamTable::kNgramPart,
                              io.reads != nullptr ? *io.reads : own, err, /*defer_attach=*/io.reads != nullptr)) {
             close();
             return false;

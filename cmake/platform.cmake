@@ -64,6 +64,7 @@ add_library(platform STATIC
   ${BASALT_CMAKE_ROOT}/src/platform/file.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/memory_advise.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory_available.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/direct_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/direct_file_posix.cpp
+  ${BASALT_CMAKE_ROOT}/src/platform/multi_direct_file.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
@@ -76,9 +77,11 @@ if(WIN32)
   target_link_libraries(platform PUBLIC advapi32 dxgi)   # processor name and adapter memory budgets
 endif()
 
-# The .basalt reader (host-only like `platform`): the engine's `core` and the vision programs, which open a section in
-# place, link the one copy.
-add_library(model_file STATIC ${BASALT_CMAKE_ROOT}/src/core/model_file.cpp)
+# The .basalt reader and sidecar resolvers (host-only like `platform`): the engine's `core` and the vision programs,
+# which open a section in place, link the one copy.
+add_library(model_file STATIC
+  ${BASALT_CMAKE_ROOT}/src/core/model_file.cpp
+  ${BASALT_CMAKE_ROOT}/src/core/sidecar.cpp)
 target_include_directories(model_file PUBLIC ${BASALT_CMAKE_ROOT}/include)
 target_link_libraries(model_file PUBLIC platform warnings)
 
