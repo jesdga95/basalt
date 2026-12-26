@@ -301,7 +301,7 @@ bool test_streamed_kv_history_drain_on_fail(const basalt::core::WeightTable& wt,
     const uint64_t borrow_bytes = Prefill::bytes_needed(g, ss, kChunk);
     uint8_t* borrow = nullptr;
     bool ok = borrow_bytes > 0 && cudaMalloc((void**) &borrow, (size_t) borrow_bytes) == cudaSuccess;
-    // Disk-backed kv_mode == 1 sessions never use history_copy; verify init does not create it.
+    // Disk-backed kv_mode == 1 sessions also create history_copy for async stage flushing during layer-grouped prefill.
     if (ok) {
         basalt::core::QsaState qs_disk = qs;
         qs_disk.kv_disk = reinterpret_cast<k::KvDiskBacking*>(alignof(std::max_align_t));
@@ -310,7 +310,7 @@ bool test_streamed_kv_history_drain_on_fail(const basalt::core::WeightTable& wt,
         Prefill pf_disk;
         std::string derr;
         ok = pf_disk.init(wt, g, ss_disk, nullptr, nullptr, nullptr, kChunk, cs, derr, borrow, borrow_bytes) &&
-             basalt::prefill::PrefillCancelStreamSyncTest::history_stream(pf_disk) == nullptr;
+             basalt::prefill::PrefillCancelStreamSyncTest::history_stream(pf_disk) != nullptr;
         pf_disk.reset();
         ss_disk.qsa_states = nullptr;
     }
@@ -768,7 +768,7 @@ int main() {
               test_batched_kv_append_bulk_d2h(cs, refill_stream, 2) &&
                   test_batched_kv_append_bulk_d2h(cs, refill_stream, 1));
 
-        // (f) Streamed KV (kv_mode == 1) skips history_copy for disk-backed sessions and drains history_copy on failure.
+        // (f) Streamed KV (kv_mode == 1) creates history_copy for both RAM and disk-backed sessions and drains it on failure.
         check("kv_mode == 1 drains history_copy on failure independently of compute stream before borrowed-buffer refill",
               test_streamed_kv_history_drain_on_fail(wt, g, tokens.data(), kChunk, cs, refill_stream));
 
