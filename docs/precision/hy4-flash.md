@@ -2,10 +2,13 @@
 
 Where Hy4-flash rounds and how its output compares. Guide: [Hy4-flash](../models/hy4-flash.md).
 Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
+Hy4.1-flash has [its own page](hy41-flash.md).
 
 ## Summary
 
 - **Against BF16:** the published pack scores mean KLD 0.209 and top-1 86.14% ([below](#against-the-bf16-reference)).
+- **STQ-Trellis pack:** the community `4.000 bpw` v2 pack with FP16 KV scores mean KLD 0.1601 and top-1 87.82% against BF16
+  ([below](#stq-trellis-pair1-v8-pack)).
 - **Placement decides rounding.** A GPU expert and a CPU expert round their activations differently, so a different tier size
   can change the text. With the tiers pinned, a fixed prompt repeats exactly.
 - **Drafting does not change output.** With the tiers pinned, drafted decoding gives plain decoding's tokens.
@@ -35,11 +38,12 @@ down on 19 layers).
 | Stage | Format | Arithmetic |
 | --- | --- | --- |
 | Routed experts | NVFP4 | q8_1 activations on the GPU, Q8_0 on the CPU; prompt chunks of 256+ rows with all layer experts on the GPU run two-term FP4 activations on FP4 block-scaled tensor cores (fp16 SwiGLU and down intermediates, clamped SwiGLU limit 10, fp32 accumulation); shorter chunks and partial-GPU layers fall back to MMQ (int8 mma) |
+| Routed experts (STQ `PAIR1` v8 packs) | STQ `PAIR1`, each expert at its own rate | decode: `exl3_expert_grouped_v8` grouped kernels on the card and the peers, fp32 sums, clamped SwiGLU limit 10; prompt: experts of 24 rows or fewer run fused over the compressed blob, larger ones dequantize to FP16 for the gate/up GEMM, the clamped SwiGLU and the down GEMM (fp16 activations, fp32 sums); RAM experts on the CPU run the `q15` Hadamard-128 integer STQ kernels (bit-exact across scalar, AVX2, AVX-VNNI and AVX-512) |
 | Q8_0 projections | Q8_0 (2D dense projections repacked in-place to `q8_planes`) | decode: `q8_1` activations (`native_q8_planes_mmvq` / paired `native_q8_planes_mmvq_segments`, one fp32 block-chain order across all window widths); prompt: `prefill::q8` int8 tensor cores (fp32 activation block scales, fp16 weight scales transposed into scratch, fp32 accumulation; fused `mul_sigmoid_q8_planes` / `swiglu_q8_planes`); 3D per-head `attn_k_b` / `attn_v_b` stay on Q8_0 MMQ (prompt) and `q8_0_heads_gemv` (decode) |
 | Output head | Q8_0 | q8_1 activations, fp32 logits |
 | Engram rows | E4M3 | decoded to fp32; the per-head norms and everything after in fp32, every norm with FP32's machine epsilon ([below](#the-engram-gates-epsilon)) |
 | Norms, router, hyper-connections | F32 | fp32 |
-| Sparse layers' rows | fp16 (`--kv fp8`: FP8 row, [below](#attention-caches)) | decode: fp32 scores, softmax and accumulation; prompt: fp16 tensor cores, fp32 accumulation |
+| Sparse layers' rows | fp16 or [packed rows](#attention-caches) | decode: fp32 scores, softmax and accumulation; prompt: fp16 tensor cores, fp32 accumulation |
 | Window layers' rings | fp16 | as the sparse layers' rows |
 | Indexer pooled keys | fp16 | a prompt scores them on tensor cores with the query in two fp16 halves |
 
@@ -50,6 +54,13 @@ A decode row's arithmetic does not depend on how many rows share its window.
 - **`--kv fp16` (default):** the rows as fp16, as Basalt's other models keep theirs and as llama.cpp's BF16 reference run kept
   its cache. The values fit fp16 with room: the latent is at most sqrt(512) x 0.652 = 14.8 and the rope values at most 89 over
   all 42 layers' weights, and fp16 has 3 more mantissa bits than BF16.
+- **`--kv int8` (experimental)** stores 512 signed bytes, 16 FP32 scales (one per 32 values) and
+  64 BF16 rotary values. Each sparse row occupies 704 bytes.
+- **`--kv nvfp4` (experimental)** packs 512 E2M1 values into 256 bytes, even indices in the low nibble,
+  followed by 32 E4M3 scales (one per 16 values) and 64 BF16 rotary values. Each sparse row occupies 416 bytes.
+  Both formats encode the computed latent directly. They leave the expert weights, FP16 window rings
+  and FP16 pooled keys unchanged. DFly expands the selected rows to FP16 for draft attention.
+  Their cost against BF16 is measured on [Hy4.1-flash](hy41-flash.md#cache-precision) only.
 - **`--kv fp8`:** vLLM's `fp8_ds_mla` row of 656 bytes for the sparse layers. Bytes 0 to 511 are E4M3 codes of the 512 latent
   values, rounded to BF16 first; bytes 512 to 527 four fp32 scales, one per 128 values, each
   `2^ceil(log2(max(amax / 448, 1e-4)))`; bytes 528 to 655 the 64 roped values in BF16. A code is `E4M3(v / scale)`, to nearest
@@ -77,7 +88,7 @@ A decode row's arithmetic does not depend on how many rows share its window.
 
 ## Prompt path
 
-Prompt chunks run 2D dense Q8_0 projections via `prefill::q8` (int8 tensor cores over `q8_planes` weights with fp32 activation block scales, fp16 weight scales transposed on the fly into prompt scratch, fp32 accumulation, segmented multi-matrix launches, and 0-ULP fused `mul_sigmoid_q8_planes` / `swiglu_q8_planes`), 3D per-head `attn_k_b` / `attn_v_b` via Q8_0 MMQ, and attention on fp16 tensor cores; NVFP4 routed experts of 256 or more rows (when all layer experts are resident in VRAM or the prompt ring) run on the FP4 block-scaled tensor cores with two FP4 activation terms (`fp4::run(..., two=true)`, fp16 SwiGLU and down intermediates, clamped SwiGLU limit 10), while shorter chunks and partial-GPU layers stay on MMQ. Paired against the Q8_0 MMQ / `native_q8_0_mmvq` baseline over the 100-chunk wikitext KLD gate (25,500 rows, T 1, `hy4flash-bf16-base.kld`, GB10 100% VRAM residency): `prefill::q8` + `q8_planes` scores KLD mean 0.20792 vs 0.21089 (dKLD -0.00297, 95% 10k chunk-bootstrap CI [-0.01033, +0.00491]), top-1 86.17% vs 86.17% (+0.00 pp, CI [-0.33, +0.34]), PPL 17.4190 vs 17.5391 (dNLL -0.00687, CI [-0.01814, +0.00398]); all three 95% intervals include 0. Earlier, the two-term FP4 routed-expert prompt path paired against MMQ on the same gate scored KLD mean 0.21089 vs 0.20460 (dKLD +0.00629, CI [-0.00030, +0.01293]), top-1 86.17% vs 86.22% (-0.05 pp, CI [-0.40, +0.28]), PPL 17.5391 vs 17.6184 (dNLL -0.00451, CI [-0.01469, +0.00606]). The chunk size moves the rounding too: a 4,500-row prompt read in one chunk against 1,024-row chunks gives last-row KL 0.0032.
+Prompt chunks run 2D dense Q8_0 projections via `prefill::q8` (int8 tensor cores over `q8_planes` weights with fp32 activation block scales, fp16 weight scales transposed on the fly into prompt scratch, fp32 accumulation, segmented multi-matrix launches, and 0-ULP fused `mul_sigmoid_q8_planes` / `swiglu_q8_planes`), 3D per-head `attn_k_b` / `attn_v_b` via Q8_0 MMQ, and attention on fp16 tensor cores; NVFP4 routed experts of 256 or more rows (when all layer experts are resident in VRAM or the prompt ring) run on the FP4 block-scaled tensor cores with two FP4 activation terms (`fp4::run(..., two=true)`, fp16 SwiGLU and down intermediates, clamped SwiGLU limit 10), while shorter chunks and partial-GPU layers stay on MMQ. Paired against the Q8_0 MMQ / `native_q8_0_mmvq` baseline over the 100-chunk wikitext KLD gate (25,500 rows, T 1, `hy4flash-bf16-base.kld`, GB10 100% VRAM residency): `prefill::q8` + `q8_planes` scores KLD mean 0.20792 vs 0.21089 (dKLD -0.00297, 95% 10k chunk-bootstrap CI [-0.01033, +0.00491]), top-1 86.17% vs 86.17% (+0.00 pp, CI [-0.33, +0.34]), PPL 17.4190 vs 17.5391 (dNLL -0.00687, CI [-0.01814, +0.00398]); all three 95% intervals include 0. Earlier, the two-term FP4 routed-expert prompt path paired against MMQ on the same gate scored KLD mean 0.21089 vs 0.20460 (dKLD +0.00629, CI [-0.00030, +0.01293]), top-1 86.17% vs 86.22% (-0.05 pp, CI [-0.40, +0.28]), PPL 17.5391 vs 17.6184 (dNLL -0.00451, CI [-0.01469, +0.00606]). The chunk size moves the rounding too: a 4,500-row prompt read in one chunk against 1,024-row chunks gives last-row KL 0.0032. STQ `PAIR1` v8 packs run their own prompt path ([below](#stq-trellis-pair1-v8-pack)).
 
 - **FP8 prompt attention:** with `--kv fp8`, a chunk of 32-head rows runs a 16-warp kernel with the same arithmetic class as
   the other chunk kernel (fp16 q and p, fp32 accumulation and softmax statistics); its rows differ from that kernel's in
@@ -88,7 +99,7 @@ Prompt chunks run 2D dense Q8_0 projections via `prefill::q8` (int8 tensor cores
 
 ## Drafting
 
-`--spec` verifies up to 6 rows at once (the default). Each verify row equals plain decode's, including the indexer's pooled keys,
+`--spec` verifies up to 8 rows at once (the default; 6 with `--suffix-draft 0`). Each verify row equals plain decode's, including the indexer's pooled keys,
 which are built from the same raw rows whichever window completes a group. The drafter reads the target's caches without writing
 them and keeps its block's rows in scratch, so a rejected block leaves nothing behind. With the tiers pinned, drafted output is
 plain decoding's token for token. The drafter's own rounding (Q8_0 and Q4_0 projections, the head's 2-bit screen, FP8 block
@@ -117,6 +128,7 @@ dual 16 GB Blackwell split):
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 25L-Q6_K / 16L-NVFP4 | 169.6 GiB | 100.0 GiB (107.2) | 0.13973 | 0.01590 | 2.4752 | 89.29% | 0.21104 |
 | 25L-Q5_K / 16L-Q4_K-Q5_K | 159.7 GiB | 91.0 GiB (98.2) | 0.14435 | 0.01673 | 2.4083 | 88.86% | 0.21779 |
+| [STQ-Trellis 4.000 bpw (`v2`, `--kv fp16`)](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt) | 138.6 GiB | 69.6 GiB (79.6) | 0.16009 | 0.02198 | 2.5586 | 87.82% | - |
 | Official NVFP4 (above) | 147.8 GiB | 77.8 GiB (85.4) | 0.209 | - | ~3.21 | 86.14% | - |
 | 25L-Q4_K / 16L-Q3_K | 139.7 GiB | 71.0 GiB (78.2) | 0.23735 | 0.03671 | 3.7949 | 85.08% | 0.32346 |
 
@@ -148,6 +160,40 @@ a layer). Measured through the gate above (T 1, tiers frozen), against the same 
 
 At one placement the head moves mean KLD by +0.00001 and top-1 by 0.03 points (the largest change of one row's NLL 0.077). Placement
 alone moves more: the same 50 chunks with the BF16 head score 0.21549 at 133 copies against 0.21232 at 130.
+
+## STQ-Trellis (`PAIR1` v8) pack
+
+`Hy4-Flash-STQ-4.000bpw-v2.basalt` (138.59 GiB, 69.55 GiB routed experts, 79.58 GiB active RAM + VRAM beside the 59.01 GiB
+E4M3 Engram streamed from NVMe) quantizes all 41 × 512 routed experts directly from `tencent/Hy4-flash`'s BF16 weights with
+multi-domain Hessian-calibrated STQ-Trellis coding (uniform 4.000 bpw, activation-error compensation), keeping the Q8_0 /
+BF16 dense trunk, SigLIP2 vision tower, E4M3 Engram table and DFly2 drafter as published.
+SHA-256 `f0ab6e8d9929df6c2cc9a32eea3d679359deb81abfd7ce0eeed274ddbfd53be8` *(superseded `v1` archived under tag `v1`)*.
+
+Measured against the BF16 wikitext reference (`hy4flash-bf16-base.kld`, 100 chunks / 25,500 rows, T 1, dual 16 GB Blackwell
+`split`, 5,945 VRAM slots, 0% disk spill). The archived `v1` (`FullLDLQ`) pack is listed separately because it was measured with
+`--kv fp8` on an earlier build:
+
+| Pack (SHA-256 prefix) | KV | Mean KLD | Median KLD | p99 KLD | Top-1 | PPL (BF16 base) |
+|---|---|---:|---:|---:|---:|---:|
+| `Hy4-Flash-STQ-4.000bpw-v2.basalt` (`f0ab6e8d`) | `fp16` | 0.1601 | 0.0220 | 2.559 | 87.82% | 19.83 (18.42) |
+| `Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt` (`661502de`, archived `v1`) | `fp8` | 0.1741 | 0.0241 | 2.870 | 87.05% | 19.66 (18.42) |
+
+A separate [paired run](https://gist.github.com/florian862-art/6f240c897589c1d0ace0e97d772ef34c) on `2ef87fe3c` kept all
+experts on two RTX PRO 6000 Blackwell cards in split mode with FP16 KV and the Engram in RAM. Against the same BF16
+reference (100 WikiText chunks, 25,500 rows, T 1), v2 reduced mean KLD by 0.05127 ± 0.00605 and raised top-1 agreement
+by 1.56 ± 0.25 percentage points compared with NVFP4. Perplexity rose from 17.36 to 19.74 (ratio 1.13687 ± 0.01171).
+Errors are paired bootstrap standard errors over chunks.
+
+Separately (not a BF16 comparison), a 36-conversation multi-domain teacher-forced probe (`13,334` assistant rows, `--kv fp16`)
+scored `v2` against the `25L-Q5_K / 16L-Q4_K-Q5_K` hybrid pack at mean KLD `0.0135` (median `0.000047`), top-1 `97.05%`, PPL
+ratio `1.0098x` (archived `v1`: mean KLD `0.0155`, top-1 `96.85%`, PPL ratio `1.0120x`). Live `--vision dynamic`, parallel tool
+calls (`2/2`), continuous batching (`--max-running 2`), and an 18.3K-token needle-in-a-haystack check (`temp=0.0`) all pass.
+The prompt path's arithmetic:
+experts of 24 rows or fewer run fused over the compressed blob (fp32 activations, fp32 sums); larger experts dequantize to
+FP16 and run the gate/up GEMM, the clamped SwiGLU (limit 10) and the down GEMM in FP16 with fp32 sums; a `peer` chunk may
+take the activations in FP16 for the second card's copies. Throughput on dual 16 GB Blackwell split (`--kv fp16`, DFly2 on,
+5,945 VRAM expert slots, 0% disk spill): `pp8192` `1,441` tok/s, `pp16384` `1,801` tok/s, decode `conv / struct / prose`
+`52.0` / `95.9` / `51.9` tok/s (DFly2 acceptance `73.5%` / `98.2%` / `59.8%`).
 
 ## Lossy routing flags
 

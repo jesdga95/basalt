@@ -45,6 +45,9 @@ void fixed_cases() {
     CHECK(r.emit == 4 && r.ends && r.keep == 4);
     r = reply_rows(picks, 4, 4, 0, 1, kEos, false);   // a first window (four prompt rows), one pick: all five rows
     CHECK(r.emit == 1 && r.ends && r.keep == 5);
+    CHECK(!r.can_seed_slot(1) && !r.can_seed_slot(2) && r.can_seed_slot(3));
+    r = reply_rows(eos_last, 3, 3, 0, 1, kEos, false);
+    CHECK(r.eos && !r.can_seed_slot(3));
     r = reply_rows(eos_mid, 0, 5, 99, 100, kEos, true);   // scored: every row, nothing ends
     CHECK(!r.ends && r.keep == 6);
 }

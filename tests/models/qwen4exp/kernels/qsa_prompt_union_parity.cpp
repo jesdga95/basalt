@@ -604,6 +604,8 @@ int main(int argc, char** argv) {
                               {"identity edge", 2100, 120, false, Expect::Any}};             // every cell, then sparse
         for (const Case& cs : cases)
             if (!check(cs.name, cs.ctx, cs.nq, cs.aligned, sweep ? Expect::Any : cs.expect, 16)) ++fails;
+        // Selection widths 1 through 128 exercise every partial 64-key stage, including empty warp pairs.
+        if (!check("nvfp4 short", 128, 128, true, Expect::Any, 16, true)) ++fails;
         for (int i = 0; i < 4; ++i) {
             const char* nv4_names[] = {"nvfp4 16K", "nvfp4 tail", "nvfp4 across the depth", "nvfp4 deep"};
             if (!check(nv4_names[i], cases[i].ctx, cases[i].nq, cases[i].aligned, Expect::Any, 16, true)) ++fails;

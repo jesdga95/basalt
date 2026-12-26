@@ -10,7 +10,7 @@
 // The projector is read in place from the model file's `vision/mmproj` section; nothing is copied out.
 //
 // Resident: prints "VIDEO on|off ..." (whether it reads video, video.hpp) and "READY <n_embd>", then per stdin line
-//   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms> fit=WxH"  or  "ERR <message>"
 //   ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]
 //                                    ->  "OK <groups> <nx> <ny> <ms> <time,time,...>"  or  "ERR <message>"
 //   QUIT
@@ -240,11 +240,13 @@ int main(int argc, char** argv) {
         const bool read_ok = static_cast<bool>(f);
         f.close();   // the caller removes the input once it has the reply
         Image img;
-        if (!read_ok || bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err)) {
+        std::vector<uint8_t> alpha;
+        if (!read_ok || bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err, kMaxImagePixels, &alpha)) {
             std::printf("ERR cannot read the image %s\n", img_path.c_str());
             std::fflush(stdout);
             continue;
         }
+        over_white(img, alpha);
         const Size sz = fit_size(img.w, img.h, geo);
         std::vector<float> planar, patches, out;
         normalize_planar(to_canvas(img, sz), planar);
@@ -259,7 +261,7 @@ int main(int argc, char** argv) {
         std::fclose(o);
         if (!ok) { std::printf("ERR short write to %s\n", out_path.c_str()); std::fflush(stdout); continue; }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);
+        std::printf("OK %d %d %d %.0f fit=%dx%d\n", n, nx, ny, ms, sz.w, sz.h);
         std::fflush(stdout);
     }
     return 0;

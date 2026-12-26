@@ -22,12 +22,15 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
               int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream, uint32_t* tally = nullptr,
               unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
 
+/// Opts moe_plan_kernel<512> into its dynamic shared-memory budget on the current CUDA device (call before graph capture).
+void moe_plan_warm(int n_expert);
+
 /// Bytes of scratch moe_sort needs for `pairs` (row, slot) pairs.
 size_t moe_sort_scratch(int pairs, int n_expert);
 /// The pairs of `rows` rows' top-k choices ids [rows][k] sorted by expert, in pair order within an expert (a negative id
 /// is a pair another card computes: it is left out, and bounds[n_expert] counts the rest): bounds
 /// [n_expert + 1] (device), and for sorted entry i its token row tok[i], its pair dst[i] = row * k + slot and its expert
-/// exp[i]. The same order at any launch shape. n_expert <= 512.
+/// exp[i] if exp is non-null. The same order at any launch shape. n_expert <= 512.
 void moe_sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, int32_t* bounds, int32_t* tok, int32_t* dst,
               int32_t* exp, void* stream);
 

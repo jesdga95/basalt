@@ -35,7 +35,8 @@ import time
 import uuid
 
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
-from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _parts_of, effort_kwargs, place_late_system, stable_tool_order
+from serve.frontend import (IMAGE_PARTS, VIDEO_OPTIONS, VIDEO_PARTS, Event, _parts_of, effort_kwargs, place_late_system,
+                            stable_tool_order)
 
 ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
 COMPACTION_ITEMS = ("compaction", "context_compaction")
@@ -110,7 +111,7 @@ def _content(content, param):
             if not isinstance(part.get("video_url"), str) or not part["video_url"]:
                 raise ResponsesError("only videos given as video_url (a data: or http(s) URL) are supported; "
                                      "this server keeps no files", f"{param}[{j}]", "unsupported_parameter")
-            parts.append({**{k: part[k] for k in ("fps", "max_frames") if k in part},
+            parts.append({**{k: part[k] for k in VIDEO_OPTIONS if k in part},
                           "type": "input_video", "video_url": part["video_url"]})
         else:
             raise ResponsesError(f"content parts of type {kind!r} are not supported (text, images, videos and files are)",
@@ -210,7 +211,7 @@ def _search_arguments(raw) -> dict:
 def _tool_output(item, param):
     out = item.get("output")
     if isinstance(out, dict):
-        if out.get("type") in IMAGE_PARTS or out.get("type") == "input_file":
+        if out.get("type") in IMAGE_PARTS + VIDEO_PARTS or out.get("type") == "input_file":
             return _content([out], param + ".output")
         return json.dumps(out, ensure_ascii=False)   # some clients send a JSON result as an object
     return out if isinstance(out, str) else _content(out, param + ".output")
@@ -387,6 +388,31 @@ def request_tools(req: dict):
     given = req.get("tools") or []
     if not isinstance(given, list):
         raise ResponsesError("tools must be an array", "tools")
+    declared = [(tool, f"tools[{i}]") for i, tool in enumerate(given)]
+    if "tools" not in req:
+        # Some clients (Codex with use_responses_lite) send the live tool set only inside an
+        # additional_tools input item and no top-level `tools` array. With the field omitted,
+        # those declarations are the live set; when a top-level array exists (even an empty one)
+        # they stay replayed history, skipped like any other input item. Exact replays are deduplicated.
+        seen = set()
+        input_items = req.get("input")
+        if isinstance(input_items, list):
+            for i, item in enumerate(input_items):
+                if not isinstance(item, dict) or item.get("type") != "additional_tools":
+                    continue
+                extra = item.get("tools")
+                if not isinstance(extra, list):
+                    raise ResponsesError("additional_tools tools must be an array", f"input[{i}].tools")
+                for j, tool in enumerate(extra):
+                    try:
+                        fingerprint = json.dumps(tool, sort_keys=True, default=str)
+                    except (TypeError, ValueError):
+                        fingerprint = None
+                    if fingerprint is not None:
+                        if fingerprint in seen:
+                            continue
+                        seen.add(fingerprint)
+                    declared.append((tool, f"input[{i}].tools[{j}]"))
 
     def add(tool, param, namespace=None, ns_description=""):
         kind = tool.get("type")
@@ -424,8 +450,7 @@ def request_tools(req: dict):
         tools.append({"name": flat, "description": description, "parameters": params})
         names[flat] = (namespace, name, kind)
 
-    for i, tool in enumerate(given):
-        param = f"tools[{i}]"
+    for tool, param in declared:
         if not isinstance(tool, dict):
             raise ResponsesError("expected a tool object", param)
         kind = tool.get("type")
@@ -514,9 +539,6 @@ def request_tools(req: dict):
                 if isinstance(found, list):
                     for entry in found:
                         redeclare(entry)
-    choice = req.get("tool_choice")
-    if choice == "none":
-        return None, names, skipped
     return (stable_tool_order(tools, lambda t: t["name"]) if tools else None), names, skipped
 
 
@@ -893,6 +915,8 @@ class Assembler:
             "input_tokens": prompt, "input_tokens_details": {"cached_tokens": min(done.get("reused") or 0, prompt)},
             "output_tokens": n, "output_tokens_details": {"reasoning_tokens": done.get("reasoning_tokens", 0)},
             "total_tokens": prompt + n}
+        if done.get("reasoning_wrap_up"):
+            self.response["usage"]["output_tokens_details"]["reasoning_wrap_up"] = done["reasoning_wrap_up"]
         if length or unfinished:
             self.response["status"] = "incomplete"
             if length:

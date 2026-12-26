@@ -2,6 +2,7 @@
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+#include "basalt/kernels/host_wait.cuh"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "resident_plan.cuh"
@@ -52,17 +53,6 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
     if (n < 1 || n > 1024) { basalt::log::error("basalt", "ident_hits: n out of range"); std::exit(1); }
     ident_hits_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(ids, n, slot, dst, count);
     check("ident_hits");
-}
-
-void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
-    if (n <= 0) return;
-    map_ids_kernel<<<(unsigned) ((n + 63) / 64), 64, 0, (cudaStream_t) stream>>>(ids, table, n);
-    check("map_ids");
-}
-
-void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
-    row_top_prob_kernel<<<n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
-    check("row_top_prob");
 }
 
 namespace {
@@ -277,10 +267,16 @@ void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int
     check("gdn_step_norm_seg");
 }
 
-void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks) {
+template <int MAXT>
+static void commit_layers_seg_impl(const GdnCommitSeg& a, int conv_blocks, int blocks, void* stream) {
+    gdn_commit_layers_seg_kernel<MAXT><<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(a, conv_blocks);
+}
+
+void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0 || a.n_rows <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_layers_seg_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(a, conv_blocks);
+    if (std::min(max_n, kSegMaxT) <= kGlueMaxT) commit_layers_seg_impl<kGlueMaxT>(a, conv_blocks, blocks, stream);
+    else commit_layers_seg_impl<kSegMaxT>(a, conv_blocks, blocks, stream);
     check("gdn_commit_layers_seg");
 }
 
@@ -289,29 +285,54 @@ void gdn_commit_begin(CommitCtl* ctl, const int32_t* epoch, uint32_t* begun, voi
     check("gdn_commit_begin");
 }
 
-void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks) {
+template <int MAXT>
+static void commit_layers_dyn_impl(const GdnCommitLayers& a, CommitCtl* ctl, int conv_blocks, int blocks, void* stream) {
+    gdn_commit_layers_dyn_kernel<MAXT><<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+        a, conv_blocks, ctl);
+}
+
+void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_layers_dyn_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
-        a, conv_blocks, ctl);
+    const int m = std::min(max_n, kVerifySegMaxT);
+    if (m <= 8) commit_layers_dyn_impl<8>(a, ctl, conv_blocks, blocks, stream);
+    else if (m <= kSegMaxT) commit_layers_dyn_impl<kSegMaxT>(a, ctl, conv_blocks, blocks, stream);
+    else commit_layers_dyn_impl<kVerifySegMaxT>(a, ctl, conv_blocks, blocks, stream);
     check("gdn_commit_layers_dyn");
 }
 
-void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks) {
+template <int MAXT>
+static void commit_finish_impl(const GdnCommitLayers& a, CommitCtl* ctl, int conv_blocks, int blocks, void* stream) {
+    gdn_commit_finish_kernel<MAXT><<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+        a, conv_blocks, ctl, wait_abort_device_word());
+}
+
+void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_finish_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
-        a, conv_blocks, ctl, wait_abort_device_word());
+    const int m = std::min(max_n, kVerifySegMaxT);
+    if (m <= 8) commit_finish_impl<8>(a, ctl, conv_blocks, blocks, stream);
+    else if (m <= kSegMaxT) commit_finish_impl<kSegMaxT>(a, ctl, conv_blocks, blocks, stream);
+    else commit_finish_impl<kVerifySegMaxT>(a, ctl, conv_blocks, blocks, stream);
     check("gdn_commit_finish");
 }
 
 
+template <int MAXT>
+static void commit_lazy_impl(const GdnCommitLayers& a, CommitCtl* ctl, int conv_blocks, int blocks, void* stream,
+                             int must_layers, const uint32_t* stop, uint32_t stop_value, const GdnLazyPf* pf) {
+    gdn_commit_lazy_kernel<MAXT><<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+        a, conv_blocks, ctl, must_layers, stop, stop_value, pf != nullptr ? *pf : GdnLazyPf{});
+}
+
 void gdn_commit_lazy(const GdnCommitLayers& a, CommitCtl* ctl, int must_layers, const uint32_t* stop,
-                     uint32_t stop_value, void* stream, int blocks, const GdnLazyPf* pf) {
+                     uint32_t stop_value, void* stream, int blocks, const GdnLazyPf* pf, int max_n) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_lazy_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
-        a, conv_blocks, ctl, must_layers, stop, stop_value, pf != nullptr ? *pf : GdnLazyPf{});
+    const int m = std::min(max_n, kVerifySegMaxT);
+    if (m <= 8) commit_lazy_impl<8>(a, ctl, conv_blocks, blocks, stream, must_layers, stop, stop_value, pf);
+    else if (m <= kSegMaxT) commit_lazy_impl<kSegMaxT>(a, ctl, conv_blocks, blocks, stream, must_layers, stop, stop_value, pf);
+    else commit_lazy_impl<kVerifySegMaxT>(a, ctl, conv_blocks, blocks, stream, must_layers, stop, stop_value, pf);
     check("gdn_commit_lazy");
 }
 
@@ -331,11 +352,24 @@ static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uin
         else if (n_tok <= 6)
             launch_pdl(gdn_ab_multi_unrolled_kernel<6, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        else if (n_tok <= kGlueMaxT)
+            // the default window keeps the 8-row accumulator: the eight-row buckets are the common path
+            launch_pdl(gdn_ab_multi_unrolled_kernel<kGlueMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        else if (n_tok <= kSegMaxT)
+            launch_pdl(gdn_ab_multi_unrolled_kernel<kSegMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
         else
             launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifySegMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     } else if (n_tok <= 4) {
         launch_pdl(gdn_ab_multi_kernel<4>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+    } else if (n_tok <= kGlueMaxT) {
+        launch_pdl(gdn_ab_multi_kernel<kGlueMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+    } else if (n_tok <= kSegMaxT) {
+        launch_pdl(gdn_ab_multi_kernel<kSegMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                    x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     } else {
         launch_pdl(gdn_ab_multi_kernel<kVerifySegMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
@@ -344,17 +378,17 @@ static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uin
     check("gdn_ab_multi");
 }
 
-// A window of more rows than a segment takes runs in tiles of kVerifySegMaxT rows (each row's dots are its own, so a
-// row's bits do not depend on the tile).
+// A window of more rows than a tile runs in tiles of tile_rows rows (each row's dots are its own, so a row's bits do
+// not depend on the tile).
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
-                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
-    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
+                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream, int tile_rows) {
+    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT || tile_rows < 1 || tile_rows > kVerifySegMaxT) {
         basalt::log::error("basalt", "gdn_ab_multi: invalid arguments");
         std::exit(1);
     }
-    for (int t0 = 0; t0 < n_tok; t0 += kVerifySegMaxT)
+    for (int t0 = 0; t0 < n_tok; t0 += tile_rows)
         gdn_ab_multi_tile(x + (size_t) t0 * n_embd, w_alpha, w_beta, dt, ssm_a, gate + (size_t) t0 * h_v,
-                          beta + (size_t) t0 * h_v, n_embd, h_v, std::min(kVerifySegMaxT, n_tok - t0), stream);
+                          beta + (size_t) t0 * h_v, n_embd, h_v, std::min(tile_rows, n_tok - t0), stream);
 }
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
@@ -387,15 +421,18 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     resident_plan_block((int) threadIdx.x, ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring,
                         plan_err, tally);
 }
-__global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
+__global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip,
+                                    unsigned long long* abort) {
     if (*skip == value) return;
-    while (*flag < value) spin_pause();
+    host_wait([&] { return *flag >= value; }, abort, 2u);
     __threadfence_system();
 }
-__global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
-                                       const uint32_t* skip, uint32_t value) {
-    if (*skip == value) return;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+// One block: its threads agree on whether the wait before gave up, so a plan is copied whole or is all zeros.
+__global__ void copy_plan_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n, const uint32_t* skip,
+                                 uint32_t value, const volatile unsigned long long* abort) {
+    if (skip != nullptr && *skip == value) return;
+    const bool ended = __syncthreads_or(threadIdx.x == 0 && abort != nullptr && *abort != 0) != 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = ended ? 0 : src[i];
 }
 __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile float4* src, long long n4,
                                     const uint32_t* skip, uint32_t value) {
@@ -413,14 +450,15 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
-    wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);
+    wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip, wait_abort_device_word());
     check("wait_flag_ge_or");
 }
-void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
-                                 void* stream) {
+void copy_plan_from_mapped(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
+                           void* stream) {
     if (n <= 0) return;
-    copy_i32_unless_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value);
-    check("copy_i32_from_mapped_unless");
+    copy_plan_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value,
+                                                           wait_abort_device_word());
+    check("copy_plan_from_mapped");
 }
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream) {

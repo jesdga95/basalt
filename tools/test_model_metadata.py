@@ -2,8 +2,8 @@
 derived from there and compared. What the source holds: the registry table (the names, `type`), each model's adapter
 (`gpu_modes` for `maxGpus`, `kv_formats` for `recommend.kv`), data/flags.toml (which architectures take --kv) and the
 single-card refusal of a model that has one. What the docs hold (README.md's model table, docs/models/index.md):
-`maxContext`, `input`, `pack`. No source holds `expertsInRam` beyond "a dense model has no experts", nor `recommend.context`
-beyond "at most `maxContext`"; those two are choices."""
+`maxContext`, `input`, `pack` and one name of `packs`. No source holds `expertsInRam` beyond "a dense model has no experts",
+nor `recommend.context` beyond "at most `maxContext`"; those two are choices."""
 import json
 import re
 import tomllib
@@ -127,7 +127,7 @@ def test_one_entry_per_engine_model():
 
 def test_entries():
     for m in MODELS:
-        assert set(m) - {"recommend", "successor"} == KEYS, m["id"]
+        assert set(m) - {"recommend", "successor", "packs"} == KEYS, m["id"]
         assert m["type"] in ("moe", "dense"), m["id"]
         assert m["input"][0] == "text" and set(m["input"]) <= {"text", "image", "video", "audio"}, m["id"]
         assert m["maxContext"] > 0 and m["maxGpus"] >= 1 and isinstance(m["expertsInRam"], bool), m["id"]
@@ -173,6 +173,25 @@ def test_context_and_pack_follow_the_docs():
         numbers = re.findall(r"\bto (\d{1,3}(?:,\d{3})+)", index_columns()[m["guide"]]["Context"])
         if numbers:
             assert m["maxContext"] == int(numbers[-1].replace(",", "")), m["id"]
+
+
+def test_packs():
+    """`packs`: the file names of the packs published at `pack`, smallest first, one model each. Each list names a pack
+    the guide's column of docs/models/index.md names."""
+    seen = set()
+    columns = index_columns()
+    for m in MODELS:
+        if m["pack"] is None:
+            assert "packs" not in m, m["id"]
+            continue
+        names = m["packs"]
+        assert names and len(set(names)) == len(names), m["id"]
+        for name in names:
+            assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.basalt", name), (m["id"], name)
+            assert name not in seen, (m["id"], name)
+            seen.add(name)
+        stems = set(re.findall(r"`([^`]+)`", columns[m["guide"]]["Packs"]))
+        assert stems & {n.removesuffix(".basalt") for n in names}, m["id"]
 
 
 def test_input_follows_the_docs():

@@ -232,6 +232,8 @@ private:
     float* hand_ = nullptr;       // the layer split: page-locked slots of a chunk's rows crossing between the cards
     int tap_slot0_ = 0;           // the first drafter tap's slot
     cudaEvent_t done_[2] = {};
+    cudaEvent_t pace_[2] = {};        // a paced chunk's last two slices
+    cudaStream_t beside_stream_ = nullptr;   // lowest-priority stream for reads beside decode windows
     int32_t* routed_ids_ = nullptr;   // page-locked: a short chunk's pairs' expert ids, as the router chose them
     std::vector<uint8_t> routed_;     // [slot] whether a pair of the chunk routes to it
     std::vector<int> next_spill_;     // [step] the next step whose layer has RAM experts (-1: none)

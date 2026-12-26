@@ -74,7 +74,7 @@ class ThinkingTemperatureKeys(unittest.TestCase):
 
     def test_final_gen_keys_reject_control_bytes(self):
         for bad in ("\nQUIT", "\rSTOP", "\0STOP"):
-            with self.subTest(bad=bad), patch.object(ProcessEngine, "projection_key", return_value=bad):
+            with self.subTest(bad=bad), patch("serve.engine.process.logprobs_key", return_value=bad):
                 with self.assertRaisesRegex(ValueError, "engine sampling keys"):
                     ProcessEngine.sampling_keys({})
 

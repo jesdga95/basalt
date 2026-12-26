@@ -65,6 +65,9 @@ int main(int argc, char** argv) {
     expect("qwen35moe", true);
 #else
     expect("qwen35moe", false);
+    const std::string omitted = model::unavailable_architecture("qwen35moe");
+    check(omitted.find("deprecated") != std::string::npos && omitted.find("Qwen4-35B-A3B") != std::string::npos,
+          "the omitted deprecated model names its successor");
 #endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
@@ -223,8 +226,8 @@ int main(int argc, char** argv) {
     }
     if (const model::ModelAdapter* mt = model::find_adapter("mistral5")) {
         const program::GpuModes gm = mt->gpu_modes();
-        check(gm.peer == 6 && gm.split == 0 && gm.tensor == 0,
-              "mistral5 peer takes the main card and five peers, no split");
+        check(gm.peer == 6 && gm.split == 0 && gm.tensor == 2,
+              "mistral5 peer takes the main card and five peers, tensor takes two cards, no split");
     }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
         namespace gr = program::grammar;
@@ -255,7 +258,7 @@ int main(int argc, char** argv) {
         {"qwen35", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"deepseek41", {"fp8", "fp16"}, {}},
-        {"hy4flash", {"fp16", "fp8", "f32"}, {}},
+        {"hy4flash", {"fp16", "fp8", "int8", "nvfp4", "f32"}, {"int8", "nvfp4"}},
         {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
         {"ernie55", {"fp8", "fp16"}, {}},
         {"gemma4", {"fp16", "fp8"}, {}},

@@ -95,7 +95,8 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             cta_signal(&sy->down.v, tid);
             stamp<DBG>(dbg, b, 3, tid);
         } else if (item < it.rt) {
-            const UpSlice sl = up_slice(item - it.up, it.nu);
+            const int u = item - it.up;
+            const UpSlice sl = it.nu == CN_MIN_NU ? UpSlice{32 * u, 32} : up_slice(u, it.nu);
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 2;
             uint16_t* const sc8 = up_smem(smem, sl.nc, T).sc;
             float* const s_udw = reinterpret_cast<float*>(reinterpret_cast<char*>(sc8) + UPSC_B);   // the slots' row scales
@@ -112,7 +113,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             const bool lst = lst_off + (int) (lst_p + lst_s) <= SMEM;
             float* const lsm = reinterpret_cast<float*>(smem + lst_off);
             if (tid == 0) {
-                qpeek = *reinterpret_cast<const volatile unsigned*>(&sy->q.v);
+                qpeek = __nv_atomic_load_n(&sy->q.v, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
                 while (ld_acquire(&sy->down.v) < (unsigned) CN_ND) {}
                 if (lst) {
                     asm volatile("fence.proxy.async;" ::: "memory");
@@ -128,8 +129,6 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                                     I8 ? s_udw : nullptr);
             up_ph ^= 1u;
             if (lst) lo_ph ^= 1u;
-            if (a.xq != nullptr && a.w_router == nullptr && !up_q8_inline(a, sl.c0, sl.nc))
-                hc_up_q8<T>(a, sl.c0, sl.nc, tid, g_hc_q8cnt[L.slot]);
             if (a.w_router != nullptr) {   // nothing waits on it without a router
                 __syncthreads();
                 if (tid == 0) {
@@ -210,9 +209,11 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     stamp<DBG>(dbg, b, 7, tid);
     if (tid == 0) {
         __threadfence();
-        if (atomicAdd(&sy->exit.v, 1u) == (unsigned) nb - 1) {
-            sy->epoch.v += 1u; sy->q.v = 0; sy->down.v = 0; sy->up.v = 0; sy->exit.v = 0;
+        // Wrap the exit count atomically. Acquire all claims and stage updates
+        // before advancing the tag or recycling this slot's other counters.
+        if (atomicInc(&sy->exit.v, (unsigned) nb - 1) == (unsigned) nb - 1) {
             __threadfence();
+            sy->epoch.v += 1u; sy->q.v = 0; sy->down.v = 0; sy->up.v = 0;
         }
     }
 }

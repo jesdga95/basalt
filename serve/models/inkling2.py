@@ -246,9 +246,8 @@ class _Blocks:
                 return out
 
     def finish(self) -> list[Event]:
-        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call", and the arguments it
-        streamed are closed into valid JSON (a dangling key, separator or partial literal dropped); text that was only
-        the start of a marker is text."""
+        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call" and its arguments stay
+        open; text that was only the start of a marker is text."""
         out: list[Event] = []
         if self.state == "call":
             pending, self.buf = self.buf, ""    # at most the start of an end marker: not the call's
@@ -256,11 +255,6 @@ class _Blocks:
                 self._start(out)
                 self._stream_args(out)
                 self._end_call(out)
-            elif self.stream_tools and self.call is not None and self.started:
-                self._stream_args(out)
-                close = self.json.closer if self.streamed else "{}"
-                if close:
-                    out.append(Event("tool_args", close, call=self.call))
             elif not self.call.name and not self.started:
                 out.append(Event("content", TOOL_JSON + self.raw + pending))
             self.call = None
@@ -304,11 +298,13 @@ def _skip(s: str, pos: int) -> int:
 
 
 def _json_whole(s: str):
-    """The JSON value at the start of `s`: (value, end) once it is whole, (None, MORE) while more text may complete
+    """The JSON object at the start of `s`: (value, end) once it is whole, (None, MORE) while more text may complete
     it, (None, NO) when it is not JSON."""
     try:
         return json.JSONDecoder().raw_decode(s)
     except ValueError:
+        if s[1:].strip() and not frontend._starts_json_object(s):    # a brace of prose, LaTeX or code
+            return None, NO
         if "}" not in s and "]" not in s:
             return None, MORE
         return (None, MORE) if _json_may_grow(s) else (None, NO)

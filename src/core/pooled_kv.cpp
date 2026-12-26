@@ -89,9 +89,9 @@ bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err) {
     return err.empty();
 }
 
-void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err) {
+void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err, bool host_vmm) {
     auto a = std::make_unique<ElasticArray>();
-    if (!a->open(per_cell * (uint64_t) cells, err, 1)) return nullptr;
+    if (!a->open(per_cell * (uint64_t) cells, err, 1, false, host_vmm)) return nullptr;
     void* p = a->data();
     arrays_.push_back(std::move(a));
     cell_.push_back(per_cell);
@@ -99,7 +99,8 @@ void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err) {
     return p;
 }
 
-int64_t PooledKv::add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err) {
+int64_t PooledKv::add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err,
+                            bool host_vmm) {
     std::vector<uint64_t> off;
     uint64_t pos = 0;
     for (const uint64_t c : per_cell) {
@@ -108,7 +109,7 @@ int64_t PooledKv::add_cells(const std::vector<uint64_t>& per_cell, int64_t cells
     }
     at.clear();
     if (pos == 0) return 0;
-    uint8_t* base = static_cast<uint8_t*>(add(pos, cells, err));
+    uint8_t* base = static_cast<uint8_t*>(add(pos, cells, err, host_vmm));
     if (!base) return 0;
     if (stride_ == 0) stride_ = (int64_t) pos;
     for (const uint64_t o : off) at.push_back(base + o);
@@ -138,7 +139,9 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     const std::lock_guard<std::mutex> lk(shared.mu);
     uint64_t grow = backed_ == 0 ? unmapped_ : 0;
     const uint64_t extra = grow;
-    for (size_t i = 0; i < arrays_.size(); ++i) grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (!arrays_[i]->host_vmm())
+            grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     if (!shared.pool.take(grow)) {
         refused = true;
         err = "the KV pool has no room for " + std::to_string((long long) positions) + " positions (" +
@@ -151,7 +154,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     for (; done < arrays_.size(); ++done) {
         const uint64_t before = arrays_[done]->backed();
         ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free, err, stream, &shared.reservoir);
-        got += arrays_[done]->backed() - before;
+        if (!arrays_[done]->host_vmm()) got += arrays_[done]->backed() - before;
         if (!ok) break;
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
@@ -162,7 +165,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
         for (size_t i = 0; i < done; ++i) {
             const uint64_t had = arrays_[i]->backed();
             arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity()), &shared.reservoir);
-            undone += had - arrays_[i]->backed();
+            if (!arrays_[i]->host_vmm()) undone += had - arrays_[i]->backed();
         }
         shared.pool.give(undone);
         if (backed_ == 0) shared.pool.give(extra);
@@ -182,7 +185,7 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
     for (size_t i = 0; i < arrays_.size(); ++i) {
         const uint64_t before = arrays_[i]->backed();
         arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), &shared.reservoir);
-        freed += before - arrays_[i]->backed();
+        if (!arrays_[i]->host_vmm()) freed += before - arrays_[i]->backed();
     }
     shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
     backed_ = positions;
@@ -192,6 +195,28 @@ uint64_t PooledKv::backing() const {
     uint64_t n = 0;
     for (const auto& a : arrays_) n += a->backed();
     return n;
+}
+
+uint64_t PooledKv::device_backing() const {
+    uint64_t n = 0;
+    for (const auto& a : arrays_)
+        if (!a->host_vmm()) n += a->backed();
+    return n;
+}
+
+uint64_t PooledKv::pool_held() const {
+    if (backed_ <= 0) return 0;
+    uint64_t n = unmapped_;
+    for (const auto& a : arrays_)
+        if (!a->host_vmm()) n += a->reclaimable(0);
+    return n;
+}
+
+int PooledKv::fits_after(int64_t positions, const SharedKvPool& shared, const PooledKv& freed) const {
+    if (arrays_.empty()) return -1;
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    const KvCardNeed card{positions > backed_ ? growth(positions) : 0, shared.pool.free(), freed.pool_held()};
+    return kv_pool_fits_after(&card, 1);
 }
 
 uint64_t PooledKv::cell_backing() const {
@@ -209,19 +234,25 @@ uint64_t PooledKv::fixed_bytes() const {
 
 uint64_t PooledKv::least_backing() const {
     uint64_t n = 0;
-    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], 1, arrays_[i]->capacity())) + arrays_[i]->backed();
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (!arrays_[i]->host_vmm())
+            n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], 1, arrays_[i]->capacity())) + arrays_[i]->backed();
     return n + unmapped_;
 }
 
 uint64_t PooledKv::growth(int64_t positions) const {
     uint64_t n = backed_ == 0 && positions > 0 ? unmapped_ : 0;
-    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (!arrays_[i]->host_vmm())
+            n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     return n;
 }
 
 uint64_t PooledKv::pages_growth(int64_t positions) const {
     uint64_t n = 0;
-    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->span(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (!arrays_[i]->host_vmm())
+            n += arrays_[i]->span(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     return n;
 }
 

@@ -387,7 +387,7 @@ class Setting(unittest.TestCase):
     def plan(self, mib, services, mock_engine=False, linux=True, total=65536):
         a = SimpleNamespace(model_cache_mib=mib, mock_engine=mock_engine)
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), mock.patch("serve.server.suspend.available", return_value=linux), \
+        with contextlib.redirect_stdout(out), mock.patch("serve.engine.suspend.available", return_value=linux), \
                 mock.patch("serve.server.meminfo_mib", return_value=total):
             return server.model_cache_plan(a, services), out.getvalue()
 

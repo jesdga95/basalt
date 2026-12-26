@@ -15,7 +15,7 @@ int64_t Prefill::hand_rows() const { return impl_->hand[0] != nullptr && impl_->
 
 bool Prefill::reserve_hand_off(int64_t rows, std::string& err) {
     Impl& m = *impl_;
-    if (m.hand[0] != nullptr && m.hand[1] != nullptr && m.hand_rows >= rows) return true;
+    if (m.hand[0] != nullptr && m.hand[1] != nullptr && m.hand_rows >= rows && m.hand_row_bytes >= (size_t) D * 4) return true;
     for (int b = 0; b < 2; ++b) {
         if (m.hand[b] != nullptr) cudaFreeHost(m.hand[b]);
         m.hand[b] = nullptr;
@@ -28,6 +28,7 @@ bool Prefill::reserve_hand_off(int64_t rows, std::string& err) {
             return false;
         }
     m.hand_rows = rows;
+    m.hand_row_bytes = (size_t) D * 4;
     return true;
 }
 
@@ -53,6 +54,27 @@ bool Prefill::drain_pipeline(std::string& err) {
 }
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    bool settled = false;
+    struct PipelineGuard {
+        Prefill& self;
+        bool& settled;
+        ~PipelineGuard() noexcept {
+            if (settled) return;
+            try {
+                self.impl_->warm.pending = false;
+                if (self.impl_->warm.fut.valid()) {
+                    self.impl_->warm.stop.store(true, std::memory_order_release);
+                    self.impl_->warm.fut.wait();
+                }
+            } catch (...) {}
+            for (Prefill* stage = &self; stage != nullptr; stage = stage->next_) {
+                if (stage->next_run_.valid()) {
+                    try { (void) stage->next_run_.get(); } catch (...) {}
+                }
+            }
+        }
+    } guard{*this, settled};
+
     const bool body_ok = run_impl(tokens, n, pos0, err);
     // the tokens the warm-up reads belong to this request: wait for it once the run that reads them is over
     impl_->warm.pending = false;
@@ -64,6 +86,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);
+    settled = true;
 
     if (!body_ok) return false;
     if (!drain_ok) {

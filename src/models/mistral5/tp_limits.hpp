@@ -1,0 +1,60 @@
+// Shared budget checks for the tensor planner and the live expert store.
+#pragma once
+
+#include "basalt/core/exact_slots.hpp"
+#include "basalt/core/ram_load.hpp"
+
+namespace basalt::models::mistral5 {
+
+struct TpSlotSplit {
+    std::vector<int64_t> counts[2];
+    int64_t mtp_n[2] = {0, 0};
+    int64_t short_of[2] = {-1, -1};
+};
+
+// An explicit count covers both cards and all active layers. Spread each rank's slots in layer
+// order, starting the second rank where the first left off so their remainders never stack.
+inline bool tp_exact_slots(TpSlotSplit& sp, const int64_t avail[2], int main, int experts, bool mtp, int count,
+                           int diagnostic, uint64_t free_bytes, int reserve_mib, std::string& err) {
+    const int64_t layers = (int64_t) main + (mtp ? 1 : 0);
+    const int64_t fit = std::min(layers * experts, avail[0] + avail[1]);
+    if (count > fit) {
+        err = core::exact_slots_refusal(count, fit, "", free_bytes, reserve_mib);
+        return false;
+    }
+    if (diagnostic >= 0) {
+        err = "use either --expert-cache or --diag-tier-vram in tensor mode";
+        return false;
+    }
+    const int64_t first = std::clamp(((int64_t) count + 1) / 2, std::max<int64_t>(0, count - avail[1]), avail[0]);
+    for (int r = 0; r < 2; ++r) {
+        const int64_t n = r == 0 ? first : count - first;
+        const int64_t start = r == 0 ? 0 : first % layers;
+        sp.counts[r].assign((size_t) main, n / layers);
+        if (mtp) sp.mtp_n[r] = n / layers;
+        for (int64_t i = 0; i < n % layers; ++i) {
+            const auto layer = (size_t) ((start + i) % layers);
+            if (layer == (size_t) main) ++sp.mtp_n[r];
+            else ++sp.counts[r][layer];
+        }
+    }
+    return true;
+}
+
+inline bool tp_ram_fits(uint64_t bytes, uint64_t budget, uint64_t available, uint64_t pending,
+                        uint64_t reserve, std::string& err) {
+    if (budget && bytes > budget) {
+        err = "tensor mode needs " + std::to_string(bytes >> 20) + " MiB of expert RAM, above --resident-budget-gib";
+        return false;
+    }
+    // Hold back driver tracking for pending pinned buffers as well as for the store itself.
+    const uint64_t remaining = available > pending ? available - pending : 0;
+    const uint64_t tracking = core::pin_tracking_bytes(pending);
+    if (remaining <= tracking || bytes > core::ram_tier_room(remaining - tracking, core::plan_reserve(reserve), true)) {
+        err = "tensor mode cannot pin the full expert store above the RAM reserve";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace basalt::models::mistral5

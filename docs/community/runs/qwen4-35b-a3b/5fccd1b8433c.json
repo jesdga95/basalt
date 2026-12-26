@@ -1,0 +1,39 @@
+{
+  "submitter": "crisc2000",
+  "date": "2026-12-22",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 12.7,
+      "sm_mhz": 2887,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "13th Gen Intel Core i7-13700F, 16 cores",
+  "ram_gbps": 38.0,
+  "os": "Windows",
+  "quant": "STQ_P1_N48",
+  "kv": "int8",
+  "prefill_16k_tps": 3922.8,
+  "prefill_64k_tps": 5443.5,
+  "decode_tps": 330.0,
+  "decode_conv_tps": 189.4,
+  "decode_struct_tps": 439.5,
+  "decode_prose_tps": 166.5,
+  "accept_conv_pct": 56.4,
+  "accept_struct_pct": 95.6,
+  "accept_prose_pct": 52.4,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "florian862-art STQ 2.750bpw-12GB pack (PAIR1 v8, quant STQ_P1_N48): all experts in VRAM on one 16 GB card; the pack built-in DFlash 2 drafter at engine defaults (community-1 preset)."
+}
