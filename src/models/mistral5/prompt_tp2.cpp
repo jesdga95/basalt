@@ -9,6 +9,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
 #include "models/mistral5/prompt_tp2_sp.hpp"
+#include "models/mistral5/tp_limits.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +30,7 @@ struct TpPrompt {
     bool fp8_ag = false;        // P2P: the residual's all-gathers in FP8 (the host link: BF16)
     bool sp_layout = false;     // this arena holds own-row streams + SP planes (FP8-wire P2P prompts)
     bool warmed = false;        // the sliced / SP exchange kernels are loaded (warm_tp_exchange)
+    bool multi_pass_capped = false;   // active arena was memory-capped below requested pass count
     bool hold[2] = {false, false};
 };
 
@@ -113,11 +115,12 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     TpExpertStore* ex = m_.tp_experts();
     if (!began_) fit_ = kTpMaxChunk;
     const int want = std::min(fit_, std::max(kMinChunk, (rows + 127) / 128 * 128));
-    // Only reuse prompt tables when TpExpertStore's placement generation is unchanged, and release extra
-    // multi-pass stream buffers if a single-chunk prompt follows a multi-pass prompt (returns ~1.7 GiB to VRAM experts).
-    const bool need_multi_pass = rows > want;
-    if (began_ && rows_ >= want && tp_->ex_gen == ex->generation() &&
-        (need_multi_pass || tp_->pass_rows.size() == 1))
+    auto init_want_p = [&](int r_chunk) -> int {
+        return r_chunk < rows ? std::min(kMaxPass, std::min(4, (rows + r_chunk - 1) / r_chunk)) : 1;
+    };
+    const int want_passes = init_want_p(want);
+    if (tp_prompt_reuse_ok(began_, rows_, want, tp_->ex_gen == ex->generation(), tp_->pass_rows, rows, want_passes,
+                           tp_->multi_pass_capped))
         return true;
     if (began_ && !end(err)) return false;
     rows_ = want;
@@ -142,6 +145,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         worker.run_pair([&] { free_rank_pf(tp_->rk[0]); }, [&] { free_rank_pf(tp_->rk[1]); });
         bk::tp_sync_free(&m_.tp_pf(0));
         tp_->pass_rows.clear();
+        tp_->multi_pass_capped = false;
     };
     auto fallback = [&] {
         free_both();
@@ -179,9 +183,6 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     const bool sp = m_.tp_link() == bk::TpLink::P2P && g.idx_heads <= 4;
     const uint64_t rbytes = (uint64_t) kStreams * g.n_embd * 4u;
     auto st_rows = [&](int nr) -> uint64_t { return (uint64_t) (sp ? sp_stream_rows(nr) : nr); };
-    auto init_want_p = [&](int r_chunk) -> int {
-        return r_chunk < rows ? std::min(kMaxPass, std::min(4, (rows + r_chunk - 1) / r_chunk)) : 1;
-    };
     auto target_extra_bytes = [&](int r_chunk, int wp) -> uint64_t {
         if (r_chunk >= rows || wp <= 1) return 0;
         uint64_t eb = 0;
@@ -213,7 +214,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         if (avail0 >= need0 && avail1 >= need1) break;
         const bool lent = round < 8 && ex->lend(need0, need1, worker, /*allow_mtp=*/true);
         if (lent) did_lend = true;
-        if (!lent && want_p > 1) {
+        if (!lent && want_p > tp_min_want_p(most0 > 0 || most1 > 0, rows_, kMinChunk)) {
             --want_p;
             extra_need = target_extra_bytes(rows_, want_p);
             own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
@@ -383,6 +384,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
                       "tensor-mode prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG, streams=FP32, route=2pass, sp=%s)",
                       rows_, tp_->pass_rows.size(), most0, most1, lat_mode, res_mode, sp ? "on" : "off");
     tp_->ex_gen = ex->generation();
+    tp_->multi_pass_capped = (want_passes > 1 && (int) tp_->pass_rows.size() < want_passes);
     began_ = true;
     return true;
 }
@@ -390,6 +392,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
 bool TpPromptPath::end(std::string& err) {
     if (!began_) return true;
     began_ = false;
+    tp_->multi_pass_capped = false;
     TpWorker& worker = m_.tp_worker();
     auto cleanup = [&](int r) {
         cudaStreamSynchronize(m_.stream(r));

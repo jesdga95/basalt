@@ -54,5 +54,33 @@ int main() {
     CHECK(!tp_ram_fits(36 * mib, 0, staging - 1, staging, reserve, err));
     CHECK(!tp_ram_fits(36 * mib, 0, staging + 1, staging, reserve, err));
     CHECK(tp_ram_fits(36 * mib, 0, basalt::core::plan_reserve(reserve) + 37 * mib, 0, reserve, err));
+    // TpPromptPath arena reuse: upgrades 1-pass -> multi-pass, reuses trailing 1-pass slices, avoids capped thrashing.
+    {
+        const std::vector<int> p1{16384};
+        const std::vector<int> p2_short{16384, 8192};
+        const std::vector<int> p2_full{16384, 16384};
+        const std::vector<int> p4{16384, 16384, 16384, 16384};
+        CHECK(!tp_prompt_reuse_ok(false, 16384, 16384, true, p4, 65536, 4, false));
+        CHECK(!tp_prompt_reuse_ok(true, 8192, 16384, true, p1, 16384, 1, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, false, p4, 65536, 4, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p1, 16384, 1, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, p1, 65536, 4, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p4, 65536, 4, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 8192, true, p4, 8192, 1, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p2_short, 24576, 2, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, p2_short, 32768, 2, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p2_full, 32768, 2, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, p2_full, 65536, 4, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p2_full, 65536, 4, true));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p1, 65536, 4, true));
+    }
+
+    // Multi-chunk borrow floor before shrinking chunk width when cold experts are staged.
+    {
+        CHECK(tp_min_want_p(true, 16384, 512) == 2);
+        CHECK(tp_min_want_p(true, 8192, 512) == 2);
+        CHECK(tp_min_want_p(true, 512, 512) == 1);
+        CHECK(tp_min_want_p(false, 16384, 512) == 1);
+    }
     std::puts("tensor expert limits OK");
 }

@@ -281,7 +281,7 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
-    int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    int prefill_window_rows() const override;
     /// With no slot decoding: up to a pass of grid chunks at once, so the experts off the card are copied in once for all of them.
     /// Every chunk still ends on the grid (prefill_chunk).
     int prefill_alone_rows() const override;
