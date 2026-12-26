@@ -77,15 +77,28 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (r.pos + u);
     }
     std::string err;
+    const double pending_draft_ms = cap_draft_ms_;
+    const int pending_draft_cap = cap_draft_cap_;
+    cap_draft_ms_ = -1.0;   // a window that is not a tree window must not pair with this draft
+    if (cap_auto() && cap_ev_[0]) cudaEventRecord(cap_ev_[0], stream_);
     if (!forward(tok, N, r.pos, N, err, pos, true)) {
         res = {model::Status::Error, "museglimmer: " + err};
         return true;
     }
     head_rows_ = N;
     const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
+    // End event before the host sync: its timestamp is when the stream reaches it, so verify_ms
+    // covers only the enqueued device work (forward + draw), not host wake / post-processing.
+    // Elapsed is read after the sync, when both events have completed on the stream.
+    double verify_ms = -1.0;
+    if (cap_auto() && cap_ev_[1]) cudaEventRecord(cap_ev_[1], stream_);
     if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
+    }
+    if (cap_auto() && cap_ev_[1]) {
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, cap_ev_[0], cap_ev_[1]) == cudaSuccess && ms >= 0.0f) verify_ms = (double) ms;
     }
     // the kept path: path[k] the node at depth k, out[k] the pick after it
     TreeCompact tc;
@@ -101,6 +114,8 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         cur = next;
     }
     tc.len = L;
+    if (cap_auto() && pending_draft_ms >= 0.0 && verify_ms >= 0.0)
+        cap_observe_verify(L - 1, ds_->tree_offered, verify_ms, pending_draft_ms, pending_draft_cap);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);
     if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
@@ -108,14 +123,14 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         // each card moves its own layers' cells, on its own stream: the main card's on the session's, a later card's
         // ([split]) after its window's graph, and done before the call returns, so the later cards are idle between the
         // windows as they are after a path window (kv_back, a prompt chunk and the next window count on it)
-        for (int card = 0; card < m_.cut().cards(); ++card) {
+        std::vector<int32_t> cell_bytes((size_t) g_.n_layers);
+        for (int l = 0; l < g_.n_layers; ++l)
+            cell_bytes[(size_t) l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
+        const std::vector<TreeCompact> parts = tree_compacts_by_card(m_.cut(), caches_.data(), cell_bytes.data(), tc);
+        for (int card = 0; card < (int) parts.size(); ++card) {
+            if (parts[(size_t) card].n <= 0) continue;
             const core::OnDevice on(m_.device_of(card));
-            tc.n = 0;
-            for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l, ++tc.n) {
-                tc.c[tc.n] = caches_[(size_t) l];
-                tc.cell_bytes[tc.n] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
-            }
-            tree_compact(tc, card == 0 ? stream_ : sh_->split->cards[(size_t) card].stream);
+            tree_compact(parts[(size_t) card], card == 0 ? stream_ : sh_->split->cards[(size_t) card].stream);
         }
         if (m_.cut().split() && !split_sync()) {
             res = {model::Status::Error, "museglimmer: a card's stream failed"};

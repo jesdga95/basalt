@@ -169,17 +169,17 @@ void candidate_path_slots(const float* lp_rows, int stride, int top, const float
                           int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
                           const SelectorRows& sel = {}, const CandidateDraw* draws = nullptr);
 
-/// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
+/// Compact UBTree proposal (up to 64 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
 struct DraftTree {
-    int32_t tokens[32];   // node 0 = anchor, nodes 1..n_nodes-1 = drafted tree tokens
-    int32_t parent[32];   // parent[0] = -1, parent[i] in [0, i-1]
-    int32_t depth[32];    // depth[0] = 0, depth[i] = depth[parent[i]] + 1
-    uint32_t mask[32];    // bit j set iff j is an ancestor of i (including i)
-    float edge_p[32];     // edge_p[0] = 1.0f, edge_p[i] = q(tokens[i] | parent[i])
-    int32_t n_nodes;      // total nodes in [1, 32]
+    int32_t tokens[64];   // node 0 = anchor, nodes 1..n_nodes-1 = drafted tree tokens
+    int32_t parent[64];   // parent[0] = -1, parent[i] in [0, i-1]
+    int32_t depth[64];    // depth[0] = 0, depth[i] = depth[parent[i]] + 1
+    uint32_t mask[64];    // bit j set iff j is an ancestor of i (including i); defined for i < 32 (32-bit mask)
+    float edge_p[64];     // edge_p[0] = 1.0f, edge_p[i] = q(tokens[i] | parent[i])
+    int32_t n_nodes;      // total nodes in [1, 64]
 };
 
-/// Build a best-first `n_nodes`-node UBTree (<= 32) from `max_depth` candidate rows (top <= 64) and depth scales.
+/// Build a best-first `n_nodes`-node UBTree (<= 64) from `max_depth` candidate rows (top <= 64) and depth scales.
 /// `pairs` (device, candidate_path_pair_floats(max_depth, top), or null): scratch for every candidate pair's selector
 /// dot, all computed at once; the tree is then built from them in a few microseconds instead of one block computing
 /// each node's dots as it expands it. The same tree either way, bit for bit.

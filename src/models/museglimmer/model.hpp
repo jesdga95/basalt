@@ -15,6 +15,7 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
+#include "models/museglimmer/tree_cap.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
 
 #include <algorithm>
@@ -260,6 +261,8 @@ public:
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }             ///< the card's weight bytes (the load log's figure)
     uint64_t host_embedding_bytes() const { return host_embedding_bytes_; } ///< mapped pinned host bytes for token_embd (0 on card)
+    int tree_nodes() const { return tree_nodes_; }   ///< draft-tree node cap (root included; --tree-nodes, auto = 32)
+    bool tree_nodes_auto() const { return tree_nodes_auto_; }   ///< --tree-nodes auto: the runtime controller picks the cap
     int verify_rows() const { return cut_.split() ? split_rows_ : museglimmer::verify_rows(pack_, flags_, false); }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
@@ -339,6 +342,8 @@ private:
     bool kv_alias_prompt_ = false;           ///< alone(): decode staging reuses PromptPath::tmp_/mlp_ (0 extra VRAM)
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
+    int tree_nodes_ = kTreeCap32;
+    bool tree_nodes_auto_ = false;
     std::weak_ptr<void> shared_;
     int64_t kv_floor_ = 0;
     CardCut cut_;

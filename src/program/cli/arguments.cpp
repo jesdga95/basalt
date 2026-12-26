@@ -316,6 +316,15 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     }
     case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
+    case Flag::tree_nodes: {
+        const char* value = args.next(row.name);
+        if (std::strcmp(value, "auto") == 0) { o.tree_nodes = 0; break; }
+        model::FlagValue n;
+        int code = 0;
+        if (!model::read_number(row.name, value, model::FlagKind::Int, n, code)) return code;
+        o.tree_nodes = (int) n.number;
+        break;
+    }
     case Flag::spec_oracle: o.spec_oracle = text; break;
     case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;
     case Flag::draft_log: diag.draft_log = text; break;

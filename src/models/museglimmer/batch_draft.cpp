@@ -46,7 +46,7 @@ void Session::draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anch
     const DraftScratch& d = sh_->draft;
     bk::row_logprobs(sh_->hraw, B - 1, (int) g_.n_vocab, tok + 1, w.g.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
     bk::candidate_tree(d.lp, bk::kLogprobStride, w.g.top_k, d.sel, w.pred, w.succ, w.g.rank, anchor, B - 1,
-                       std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
+                       std::min(cap_nodes(), kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
 }
 
 // A lone session's block. Its tokens and positions go to the card in one copy and its kernels read them there, so while the
@@ -72,7 +72,7 @@ void Session::draft_solo(int32_t anchor, int64_t pos, int B) {
         }
         draft_tree(ds, tok, tok, B, stream_);
     };
-    if (dev) run_solo(block_graph_, d, B, B - 1, pass);
+    if (dev) run_solo(block_graph_, d, B, B - 1, pass, cap_nodes());
     else pass();
 }
 
@@ -134,6 +134,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     cudaStreamWaitEvent(s, sh.draft_done, 0);
     Session& first = *ss[act[0].slot];
     const bool solo = tree && first.graphs_drafts();
+    if (tree && first.cap_auto()) first.cap_record_draft_begin(s);
     if (solo) first.draft_solo(anchors[act[0].slot], pos[act[0].slot], B);
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
@@ -195,6 +196,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         }
     }
     if (tree) cudaMemcpyAsync(first.ds_->tree_h, first.ds_->tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
+    if (tree && first.cap_auto()) first.cap_record_draft_end(s);
     cudaEventRecord(sh.draft_done, s);
     // each session's draft_end syncs its own stream: it waits for the passes
     for (size_t a = 1; a < act.size(); ++a) cudaStreamWaitEvent(ss[act[a].slot]->stream_, sh.draft_done, 0);

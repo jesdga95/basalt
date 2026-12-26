@@ -361,6 +361,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
     }
     flags_ = req;
+    if (!tree_cap_valid_requested(req.tree_nodes))
+        return {model::Status::Error, "museglimmer: --tree-nodes is outside auto or 16..64"};
+    tree_nodes_auto_ = req.tree_nodes == kTreeCapAuto;
+    tree_nodes_ = tree_cap_resolve(req.tree_nodes);
     cudaGetDevice(&device_);
     load_dev_ = device_;
     kv_ = kv_type_of(req.kv);

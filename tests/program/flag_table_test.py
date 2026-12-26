@@ -64,6 +64,12 @@ CASES = [
     ("qwen4exp", [], None, "ple_io_given=false"),
     ("qwen4exp", ["--ple-io", "direct"], None, "ple_io_given=true"),
     ("qwen4exp", ["--ple-io", "ram"], None, "ple_io_given=true"),
+    ("museglimmer", ["--tree-nodes", "16"], None, "tree_nodes=16"),
+    ("museglimmer", ["--tree-nodes", "40"], None, "tree_nodes=40"),
+    ("museglimmer", ["--tree-nodes", "64"], None, "tree_nodes=64"),
+    ("museglimmer", ["--tree-nodes", "auto"], None, "tree_nodes=0"),
+    ("museglimmer", ["--tree-nodes", "128"], None, "tree_nodes=128"),   # the model refuses it at load
+    ("museglimmer", [], None, "tree_nodes=32"),
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("deepseek41", [], None, "engram_cache_rows=1048576"),

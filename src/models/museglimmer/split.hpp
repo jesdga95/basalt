@@ -44,6 +44,30 @@ inline SplitStage split_stage(const Pack& pack, const CardCut& cut, int l0, KvTy
     return l0 == 0 ? SplitStage::None : SplitStage::Whole;
 }
 
+/// A tree window's compact, one TreeCompact per card in card order: each card's part holds only its own layers'
+/// caches (a card's cells live on that card, so a part must run on that card's stream). `base` carries the kept
+/// path, its length and w0; `caches` and `cell_bytes` are indexed by layer. A card with no layers gets an empty part.
+inline std::vector<TreeCompact> tree_compacts_by_card(const CardCut& cut, const SegKv* caches, const int32_t* cell_bytes,
+                                                      const TreeCompact& base) {
+    std::vector<TreeCompact> parts;
+    parts.reserve((size_t) cut.cards());
+    for (int card = 0; card < cut.cards(); ++card) {
+        TreeCompact sub;
+        sub.len = base.len;
+        sub.w0 = base.w0;
+        std::copy(base.path, base.path + base.len, sub.path);
+        int idx = 0;
+        for (int l = cut.begin(card); l < cut.end(card); ++l) {
+            sub.c[idx] = caches[(size_t) l];
+            sub.cell_bytes[idx] = cell_bytes[(size_t) l];
+            ++idx;
+        }
+        sub.n = idx;
+        parts.push_back(std::move(sub));
+    }
+    return parts;
+}
+
 /// What a split divides (model::SplitSpec) for `cards`: per layer its device-allocated pack bytes (every blk.N tensor,
 /// BF16 norms widened to fp32) plus its 16-byte-aligned cells at `context` (a global layer) or a window and a chunk (a
 /// window layer) for one conversation; per card what it holds whatever its layers: the main card `main_fixed`

@@ -136,6 +136,7 @@ struct CommonOptions {
     /// 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for the exactness test).
     int spec = model::flag_default::spec;
     bool spec_given = false;           ///< --spec on the command line
+    int tree_nodes = 32;               ///< --tree-nodes: a count 16..64, or 0 for auto (Muse Glimmer only)
     /// The suffix drafter (prompt lookup): when the text being written repeats an earlier stretch of the context (code
     /// edits, quoted input, tool-call JSON) by at least this many tokens, a window may hold what followed it there instead
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models

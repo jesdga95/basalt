@@ -157,6 +157,9 @@ int main() {
         g.bind(keys, &scratch, 16, 15);
         check(g.holds(keys, &scratch, 16, 15) && !g.holds(ds, &scratch, 16, 15) && !g.warm && !g.failed && !g.graph.valid(),
               "bound to the new rings it starts over");
+        g.bind(ds, &scratch, 16, 15, 32);
+        check(g.holds(ds, &scratch, 16, 15, 32) && !g.holds(ds, &scratch, 16, 15, 64) && !g.holds(ds, &scratch, 16, 15),
+              "a graph bound for one tree cap holds no pass for another cap");
     }
     bool sound = true, whole = true;
     int64_t kept = 0, replays = 0, direct = 0;

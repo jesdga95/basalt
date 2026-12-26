@@ -73,7 +73,7 @@ struct DraftScratch {
 };
 
 /// A session's drafter: its rings, what they hold, and its last block's drafts.
-constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::DraftTree)
+constexpr int kTreeNodes = 64;   ///< a draft tree's nodes at most (kernels::DraftTree, sized for the 64 cap)
 /// The tree's edge scores are the selector's terms over this temperature: its stated chances run high (an edge stated 0.6
 /// is kept about a third of the time), so the softer scores spend the tree's nodes on alternatives near the root more and
 /// on long paths less, which keeps more tokens a window. Only which drafts are verified changes.
@@ -99,7 +99,7 @@ struct DraftState {
     /// solo window's drafts are its first nodes (draft_end), verified as a tree (tree_window). Device, then its pinned copy.
     kernels::DraftTree* tree = nullptr;
     kernels::DraftTree* tree_h = nullptr;
-    float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
+    float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth (sized for the 64 cap)
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
 
@@ -124,16 +124,16 @@ struct SoloGraph {
     bool failed = false;             ///< the graph could not be captured or launched: the passes run direct
     std::vector<uint16_t*> dk, dv;   ///< the rings, the scratch and the rows (the pass's, its head's) of the graph
     const DraftScratch* sc = nullptr;
-    int rp = 0, rn = 0;
+    int rp = 0, rn = 0, cap = 0;   ///< the tree cap baked into a captured draft pass (0: not cap-sensitive)
 
-    bool holds(const DraftState& ds, const DraftScratch* scratch, int rows, int n) const {
-        return dk == ds.dk && dv == ds.dv && scratch == sc && rows == rp && n == rn;
+    bool holds(const DraftState& ds, const DraftScratch* scratch, int rows, int n, int cap_ = 0) const {
+        return dk == ds.dk && dv == ds.dv && scratch == sc && rows == rp && n == rn && cap == cap_;
     }
-    void bind(const DraftState& ds, const DraftScratch* scratch, int rows, int n) {
+    void bind(const DraftState& ds, const DraftScratch* scratch, int rows, int n, int cap_ = 0) {
         graph = core::CapturedGraph();
         warm = failed = false;
         dk = ds.dk, dv = ds.dv;
-        sc = scratch, rp = rows, rn = n;
+        sc = scratch, rp = rows, rn = n, cap = cap_;
     }
 };
 

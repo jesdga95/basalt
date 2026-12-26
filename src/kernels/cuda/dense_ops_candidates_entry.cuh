@@ -65,14 +65,14 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
     __shared__ float edge_s[64];
     __shared__ float best_score[32];
     __shared__ int best_index[32];
-    __shared__ float pool_score[32 * 64];
-    __shared__ int32_t pool_tok[32 * 64];
-    __shared__ uint8_t pool_active[32 * 64];
-    __shared__ float node_score[32];
-    __shared__ float node_edge_p[32];
-    __shared__ int32_t node_tok[32];
-    __shared__ int32_t node_par[32];
-    __shared__ int32_t node_dep[32];
+    __shared__ float pool_score[64 * 64];
+    __shared__ int32_t pool_tok[64 * 64];
+    __shared__ uint8_t pool_active[64 * 64];
+    __shared__ float node_score[64];
+    __shared__ float node_edge_p[64];
+    __shared__ int32_t node_tok[64];
+    __shared__ int32_t node_par[64];
+    __shared__ int32_t node_dep[64];
     __shared__ int32_t expand_tok;
     __shared__ int32_t expand_dep;
     __shared__ float expand_base;
@@ -198,13 +198,13 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
 
     if (r == 0) {
         out->n_nodes = n_nodes;
-        uint32_t m[32];
+        uint32_t m[64];
         for (int i = 0; i < n_nodes; ++i) {
             out->tokens[i] = node_tok[i];
             out->parent[i] = node_par[i];
             out->depth[i] = node_dep[i];
             out->edge_p[i] = node_edge_p[i];
-            m[i] = (i == 0) ? 1u : (m[node_par[i]] | (1u << i));
+            m[i] = i < 32 ? (i == 0 ? 1u : (m[node_par[i]] | (1u << i))) : 0u;   // a 32-bit mask covers 32 nodes
             out->mask[i] = m[i];
         }
     }
@@ -216,15 +216,15 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
     const float* __restrict__ lp_rows, int stride, int top, const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
     DraftTree* __restrict__ out, const float* __restrict__ pairs) {
     pdl_wait();
-    __shared__ float pool[32 * 64];
-    __shared__ float rb_score[32];
-    __shared__ int rb_k[32];
-    __shared__ float node_score[32];
-    __shared__ float node_edge_p[32];
-    __shared__ int32_t node_tok[32];
-    __shared__ int32_t node_par[32];
-    __shared__ int32_t node_dep[32];
-    __shared__ int32_t node_k[32];   // a node's candidate in its row (the anchor's: 0)
+    __shared__ float pool[64 * 64];
+    __shared__ float rb_score[64];
+    __shared__ int rb_k[64];
+    __shared__ float node_score[64];
+    __shared__ float node_edge_p[64];
+    __shared__ int32_t node_tok[64];
+    __shared__ int32_t node_par[64];
+    __shared__ int32_t node_dep[64];
+    __shared__ int32_t node_k[64];   // a node's candidate in its row (the anchor's: 0)
     const int lane = threadIdx.x;
     const int32_t a0 = *anchor;
 
@@ -300,13 +300,13 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
     }
     if (lane == 0) {
         out->n_nodes = n_nodes;
-        uint32_t m[32];
+        uint32_t m[64];
         for (int i = 0; i < n_nodes; ++i) {
             out->tokens[i] = node_tok[i];
             out->parent[i] = node_par[i];
             out->depth[i] = node_dep[i];
             out->edge_p[i] = node_edge_p[i];
-            m[i] = (i == 0) ? 1u : (m[node_par[i]] | (1u << i));
+            m[i] = i < 32 ? (i == 0 ? 1u : (m[node_par[i]] | (1u << i))) : 0u;   // a 32-bit mask covers 32 nodes
             out->mask[i] = m[i];
         }
     }
@@ -315,7 +315,7 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
                     const float* u_scale, const float* c_scale, float* pairs) {
-    if (n_nodes <= 0 || n_nodes > 32 || top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
+    if (n_nodes <= 0 || n_nodes > 64 || top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_tree: invalid n_nodes=%d top=%d rank=%d", n_nodes, top, rank);
         std::exit(1);
     }

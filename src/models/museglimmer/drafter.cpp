@@ -138,8 +138,8 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
 
 // Direct the first time (kernels load lazily), then captured, then replayed. A graph that fails has written nothing the direct pass
 // does not write again.
-void Session::run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body) {
-    if (!gr.holds(*ds_, &d, rows, n)) gr.bind(*ds_, &d, rows, n);
+void Session::run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body, int cap) {
+    if (!gr.holds(*ds_, &d, rows, n, cap)) gr.bind(*ds_, &d, rows, n, cap);
     if (gr.failed || !gr.warm) {
         gr.warm = true;
         body();
@@ -164,6 +164,41 @@ void Session::drop_draft_graphs() {
     commit_graphs_.clear();
 }
 
+void Session::cap_record_draft_begin(cudaStream_t s) {
+    if (!cap_auto() || !cap_ev_[0]) return;
+    cudaEventRecord(cap_ev_[0], s);
+    cap_draft_cap_ = cap_nodes();
+    cap_draft_pending_ = true;
+}
+
+void Session::cap_record_draft_end(cudaStream_t s) {
+    if (!cap_auto() || !cap_ev_[1] || !cap_draft_pending_) return;
+    cudaEventRecord(cap_ev_[1], s);
+}
+
+// A tree window's verify elapsed, paired with the draft that fed it. The cap change takes effect for
+// the next draft only, and the draft graphs are dropped so no replay uses a graph captured for
+// another cap. Runs between windows, after the window's sync, so no graph is in flight.
+// Timings are stream-event elapsed times (draft: draft_begin..draft_end on the draft stream;
+// verify: forward..draw on the session stream), i.e. device-cycle time including stream idle gaps
+// between enqueued phases, excluding host time after the sync (compaction, token handling).
+void Session::cap_observe_verify(int accepted, int offered, double verify_ms, double draft_ms, int draft_cap) {
+    if (!cap_auto() || draft_ms < 0.0 || draft_cap == 0 || verify_ms < 0.0) return;
+    TreeCapObservation o;
+    o.cap = draft_cap;
+    o.accepted_draft = accepted;
+    o.offered = offered;
+    o.draft_ms = draft_ms;
+    o.verify_ms = verify_ms;
+    const int next = cap_ctl_.observe(o);
+    if (next != draft_cap) drop_draft_graphs();
+    for (const TreeCapEvent& e : cap_ctl_.take_events()) {
+        basalt::log::info("basalt museglimmer",
+                          "tree-nodes auto: cap %d -> %d (%.1f -> %.1f tok/s, %+0.1f%%, %d windows)",
+                          e.old_cap, e.new_cap, e.prior_rate, e.observed_rate, e.delta_pct, e.windows);
+    }
+}
+
 void Session::draft_reset(int64_t pos) {
     if (!ds_) return;
     if (pos == 0) drop_draft_graphs();   // an emptied slot's rings may be given back
@@ -184,6 +219,11 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         ds.clear_offer();
         return {model::Status::Error, "museglimmer: the drafter failed"};
+    }
+    if (cap_auto() && cap_draft_pending_ && cap_ev_[0] && cap_ev_[1]) {
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, cap_ev_[0], cap_ev_[1]) == cudaSuccess && ms >= 0.0f) cap_draft_ms_ = (double) ms;
+        cap_draft_pending_ = false;
     }
     if (ds.tree_ready) {
         // a solo window: the whole tree (a row costs a window about 1% of a plain step's time, less than a node far down

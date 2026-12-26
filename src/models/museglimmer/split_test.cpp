@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -456,6 +457,35 @@ int main() {
     cut.devices = {0, 1};
     cut.n_layers = 4;
     check(cut.split() && cut.card_of(2) == 0 && cut.card_of(3) == 1 && cut.end(0) == 3 && cut.end(1) == 4, "card_of and the ranges");
+    {   // a tree compact's parts: each card only its own layers' caches, path / length / w0 preserved
+        SegKv caches[4];
+        int32_t cell_bytes[4];
+        for (int l = 0; l < 4; ++l) {
+            caches[l].k = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000 * (2 * l + 1)));
+            caches[l].v = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000 * (2 * l + 2)));
+            caches[l].cap = 100;
+            cell_bytes[l] = 16 * (l + 1);
+        }
+        TreeCompact base;
+        base.path[0] = 0;
+        base.path[1] = 2;
+        base.path[2] = 1;
+        base.len = 3;
+        base.w0 = 7;
+        const std::vector<TreeCompact> parts = tree_compacts_by_card(cut, caches, cell_bytes, base);
+        check(parts.size() == 2 && parts[0].n == 3 && parts[1].n == 1, "a split tree compact's parts are per card");
+        check(parts[0].c[0].k == caches[0].k && parts[0].c[2].v == caches[2].v && parts[1].c[0].k == caches[3].k &&
+                  parts[1].cell_bytes[0] == cell_bytes[3],
+              "each part holds only its card's layers' caches and cell bytes");
+        check(parts[0].len == 3 && parts[0].w0 == 7 && parts[0].path[1] == 2 && parts[1].path[2] == 1,
+              "each part keeps the kept path, its length and w0");
+        CardCut empty_tail;
+        empty_tail.first = {0, 3, 4};
+        empty_tail.devices = {0, 1, 2};
+        empty_tail.n_layers = 4;
+        const std::vector<TreeCompact> tailed = tree_compacts_by_card(empty_tail, caches, cell_bytes, base);
+        check(tailed.size() == 3 && tailed[2].n == 0 && tailed[2].len == 3, "a card with no layers gets an empty part");
+    }
     check(prompt_grid(0) == 4096 && prompt_grid(8192) == 4096, "full chunks without a mid-chunk checkpoint");
     check(prompt_grid(2048) == 2048 && prompt_grid(6144) == 2048, "each checkpoint ends a chunk");
     CardCut one;

@@ -300,9 +300,16 @@ private:
     // passes are launched direct (its head's rows may lie in a plane of the prompt path).
     bool graphs_drafts() const { return alone() && !m_.cut().split(); }
     // drafter.cpp: a pass of `rows` rows (`n` through the head) on the scratch `d` from `gr`; `body` launches it, its position
-    // read on the card
-    void run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body);
+    // read on the card. `cap` is the tree cap a captured draft pass bakes in (0: not cap-sensitive).
+    void run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body, int cap = 0);
     void drop_draft_graphs();
+    // tree_cap.hpp: --tree-nodes auto. The cap for the next draft (the controller's, in auto; the
+    // requested cap otherwise), and the two timing events bracketing a draft / verify phase on stream_.
+    bool cap_auto() const { return m_.tree_nodes_auto() && ds_ != nullptr; }
+    int cap_nodes() const { return cap_auto() ? cap_ctl_.current_cap() : m_.tree_nodes(); }
+    void cap_record_draft_begin(cudaStream_t s);
+    void cap_record_draft_end(cudaStream_t s);
+    void cap_observe_verify(int accepted, int offered, double verify_ms, double draft_ms, int draft_cap);
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
     bool split_init(std::string& err);
@@ -376,6 +383,11 @@ private:
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
     SoloGraph block_graph_;                  // draft_solo's
     std::map<int, SoloGraph> commit_graphs_; // draft_commit's, by rows
+    TreeCapController cap_ctl_;              // --tree-nodes auto: bounded cap evaluation
+    cudaEvent_t cap_ev_[2] = {};             // auto only: [0] phase start, [1] phase end on stream_
+    double cap_draft_ms_ = -1.0;             // the last solo draft's elapsed (ms), awaiting its tree window
+    int cap_draft_cap_ = 0;                  // the cap that draft ran at
+    bool cap_draft_pending_ = false;         // a timed draft's elapsed is waiting in cap_ev_
 };
 
 }  // namespace basalt::models::museglimmer
