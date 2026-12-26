@@ -43,7 +43,7 @@ The minimum is the larger of the configured root boundary and its default. Short
 The Python scheduler records pending prefixes in handle order. A request waits only for an earlier compatible request
 with a longer reusable prefix than any already ready one. Compatibility includes the session and pinning boundary,
 control-vector and thinking keys, and the immutable media bytes. A request at most half its leader's length keeps the
-ordinary shorter-prompt yield priority. Waiting followers own no control lock, busy slot or admission ticket, emit
+ordinary shorter-prompt yield priority, and one that already holds the start itself waits for no one's. Waiting followers own no control lock, busy slot or admission ticket, emit
 keepalive heartbeats, and wake on cancellation, failure, readiness or a new engine generation. A yielded leader keeps
 its prefix claim while unrelated work runs. A shared start is ready once the leader's read has passed it, all of the
 prompt at the first output token; deferred prompt windows can still be pending at admission. Restarting registers fresh
@@ -131,6 +131,10 @@ for the rows in the conversation's picture keys, so a picture the engine has rea
 alone: the server neither encodes, reads nor writes its rows, and the engine allocates none. A turn then costs its new
 pictures, however many the history holds.
 
+If the engine rejects a named media file with `bad embeddings file`, check the engine version in `/props`
+(`build_info`). Releases before 0.11.0 cannot read the `SVI1` header. Install the matching release binaries
+or rebuild the engine when updating the Python server.
+
 The engine looks for the longest start of the prompt it holds before anything moves. When a picture past it came without its
 rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
 and the server sends the request again with those rows, from its cache or encoded again.
@@ -143,6 +147,12 @@ verified SVE output as `ENC` and adds an opaque `media=<handle>` to each reply.
 `GENI` also accepts an `SVM1` file: its first line is `SVM1`, followed by one
 handle per image in prompt order. The engine retains up to 256 MiB in an LRU.
 Active requests share ownership of the rows independently of that budget.
+When `INFO media_references=1` is advertised, a mixed embeddings file can contain `SVH1` image references
+(two little-endian uint32 fields for magic and handle length, followed by 1–256 handle bytes) beside video
+identity records. Images keep their canonical hashes across image-only and mixed requests. A video already
+held by KV needs only its identity header; a missing image handle or video prefix asks for the verified rows
+before generating output. The server retains the ordinary image manifest path for image-only requests.
+
 
 A missing handle returns `ERR media cache miss` before prompt evaluation. The
 server retries once from the immutable bytes verified when the encoder published

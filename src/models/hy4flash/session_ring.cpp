@@ -18,6 +18,13 @@ bool Session::all_layers_zero_copy() const {
     return true;
 }
 
+bool Session::all_card_layers_exl3() const {
+    if (tier_n_c_ <= 0) return false;
+    for (int l = tier_lo_c_; l < tier_lo_c_ + tier_n_c_; ++l)
+        if (!layer_is_exl3(m_.pack().experts[(size_t) l])) return false;
+    return true;
+}
+
 size_t Session::expert_past() const {
     namespace mmq = basalt::prefill::mmq;
     size_t past = 16;
@@ -158,6 +165,8 @@ void Session::ring_close() {
 
 // The main card's experts of tier layer `tl` packed into its slot, on the copy stream once the layer that used the slot is done.
 bool Session::ring_copy(int tl) {
+    // an EXL3/STQ layer's experts run staged or fused on their own path (moe_prompt_stq): the ring never copies them
+    if (layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)])) return true;
     const int slot = tl & 1;
     const ExpertLayer& el = m_.pack().experts[(size_t) (tl + tier_lo_c_)];
     uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
@@ -341,6 +350,11 @@ void Session::ring_start(int tl, int R) {
 
 // Layer `tl`'s experts are in their slot (waits for the worker thread that issued the copy); false when they could not be.
 bool Session::ring_ready(int tl, int R) {
+    // an EXL3/STQ layer's experts run staged or fused on their own path: the ring's slot layout (one stride per expert)
+    // does not fit their per-expert sizes
+    if (!ring_ || !tier_ || R < kRingRows || tl >= tier_n_c_ ||
+        layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)]))
+        return false;
     const int slot = tl & 1;
     if (ring_layer_[slot] != tl) ring_start(tl, R);
     std::unique_lock<std::mutex> lk(ring_m_);
@@ -353,6 +367,7 @@ void Session::ring_ahead(int l, int R) {
     if (!ring_ || !tier_ || R < kRingRows) return;
     const int target = l < tier_lo_c_ ? 0 : l - tier_lo_c_ + 1;
     if (target >= tier_n_c_) return;
+    if (layer_is_exl3(m_.pack().experts[(size_t) (target + tier_lo_c_)])) return;   // STQ layers do not ring (ring_ready)
     if (ring_layer_[target & 1] != target) ring_start(target, R);
 }
 
@@ -370,6 +385,7 @@ prefill::CpuBusRates Session::cpu_rates() {
 bool Session::plan_cpu(int tl, int R, const std::vector<int32_t>& by_off, const std::vector<int32_t>& by_pairs, std::vector<int>& used, CpuShare& s, std::string& err) {
     const int K = g_.n_used, L = g_.n_latent;
     if (!tier_ || !tier_->pool() || R > kRingRows) return true;
+    if (layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)])) return true;   // an STQ layer's rows run on the card (moe_prompt_stq)
     int bus = 0;
     for (int e : used) {
         const core::ExpertTier::Source src = tier_->locate(tl, e);
@@ -521,9 +537,10 @@ std::vector<uint8_t> Session::plan_away(int tl, const std::vector<int32_t>& by_o
 // A ringed chunk of R rows routes to every expert: the plan takes an even share of the rows each, before the routing, so the ring
 // copy leaves the second card's experts out.
 void Session::prepare_away(int tl, int R) {
-    prefill::PeerShare* share = tier_ ? tier_->share_for(tl) : nullptr;
     if (away_.size() != (size_t) tier_n_c_) away_.assign((size_t) tier_n_c_, {});
     away_[(size_t) tl].clear();
+    if (layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)])) return;   // an STQ layer does not ring (ring_ready)
+    prefill::PeerShare* share = tier_ ? tier_->share_for(tl) : nullptr;
     if (!share) return;
     away_[(size_t) tl] = away_of(tl, std::vector<int64_t>((size_t) g_.n_expert, std::max<int64_t>(1, (int64_t) R * g_.n_used / g_.n_expert)), R);
 }

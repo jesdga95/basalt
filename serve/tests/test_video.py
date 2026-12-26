@@ -83,7 +83,12 @@ class Shapes(unittest.TestCase):
                 ({"type": "video_url", "video_url": {"url": "https://x/a.mp4"}}, {"source": "https://x/a.mp4"}),
                 ({"type": "video_url", "video_url": "https://x/a.mp4", "fps": 1}, {"source": "https://x/a.mp4", "fps": 1}),
                 ({"type": "video_url", "video_url": {"url": "a.mp4", "max_frames": 16}}, {"source": "a.mp4", "max_frames": 16}),
-                ({"type": "input_video", "input_video": {"url": "b.webm"}}, {"source": "b.webm"}),
+                ({"type": "video_url", "video_url": {"url": "a.mp4"}, "timestamp_offset": 450},
+                 {"source": "a.mp4", "timestamp_offset": 450}),
+                ({"type": "video_url", "video_url": {"url": "a.mp4", "timestamp_offset": 450}, "timestamp_offset": 0},
+                 {"source": "a.mp4", "timestamp_offset": 0}),
+                ({"type": "input_video", "input_video": {"url": "b.webm", "timestamp_offset": 450}},
+                 {"source": "b.webm", "timestamp_offset": 450}),
                 ({"type": "input_video", "input_video": {"data": "AAAA", "format": "mov"}}, {"source": "data:video/mov;base64,AAAA"})):
             with self.subTest(part=part):
                 msgs, _, _ = openai_to_messages({"messages": [{"role": "user", "content": [{"type": "text", "text": "what"}, part]}]})
@@ -93,13 +98,14 @@ class Shapes(unittest.TestCase):
         for source, want in (({"type": "base64", "media_type": "video/webm", "data": "AAAA"}, "data:video/webm;base64,AAAA"),
                              ({"type": "url", "url": "https://x/a.mp4"}, "https://x/a.mp4")):
             msgs, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
-                {"type": "video", "source": source}, {"type": "text", "text": "what"}]}]})
-            self.assertEqual(self.item(msgs), {"type": "video", "source": want})
+                {"type": "video", "source": source, "timestamp_offset": 12.5}, {"type": "text", "text": "what"}]}]})
+            self.assertEqual(self.item(msgs), {"type": "video", "source": want, "timestamp_offset": 12.5})
 
     def test_responses(self):
         msgs = input_messages({"input": [{"role": "user", "content": [
-            {"type": "input_text", "text": "what"}, {"type": "input_video", "video_url": "https://x/a.mp4", "fps": 0.5}]}]})
-        self.assertEqual(self.item(msgs), {"type": "video", "source": "https://x/a.mp4", "fps": 0.5})
+            {"type": "input_text", "text": "what"},
+            {"type": "input_video", "video_url": "https://x/a.mp4", "fps": 0.5, "timestamp_offset": 12.5}]}]})
+        self.assertEqual(self.item(msgs), {"type": "video", "source": "https://x/a.mp4", "fps": 0.5, "timestamp_offset": 12.5})
 
 
 class Prompt(unittest.TestCase):
@@ -120,6 +126,27 @@ class Prompt(unittest.TestCase):
             pad = tok.encode("<|video_pad|>", parse_special=True)[0]
             self.assertEqual(ids.count(pad), 6)
             svc.embeddings.path.unlink(missing_ok=True)
+
+    def test_timestamp_offsets_only_shift_the_prompt(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d)
+            tok, svc = service(vision)
+            plain = svc.prepare(user(VIDEO), None, {})[0]
+            svc.drop_embeddings()
+            msgs = user(dict(VIDEO, timestamp_offset=450), {"type": "image", "source": "a.png"},
+                        dict(VIDEO, timestamp_offset=1.5))
+            ids = svc.prepare(msgs, None, {})[0]
+            svc.drop_embeddings()
+            text = tok.decode(ids)
+            self.assertLess(text.index("<450.2 seconds>"), text.index("<1.8 seconds>"))
+            self.assertIn("<451.4 seconds>", text)
+            self.assertIn("<2.9 seconds>", text)
+            self.assertEqual(vision.jobs[0], vision.jobs[2])
+            self.assertEqual(vision.jobs[0][2], {"max_tokens": 8192})
+            self.assertEqual(svc.count_media_tokens(msgs, None, {}, None, None, media_of(msgs)), len(ids))
+            self.assertEqual(vision.video.times, [0.25, 1.375])
+            self.assertEqual(svc.prepare(user(dict(VIDEO, timestamp_offset=0)), None, {})[0], plain)
+            svc.drop_embeddings()
 
     def test_pictures_and_videos_share_one_order(self):
         with tempfile.TemporaryDirectory() as d:
@@ -226,6 +253,16 @@ class Refusals(unittest.TestCase):
             for bad in ({"fps": 0}, {"fps": 61}, {"fps": "2"}, {"max_frames": 3}, {"max_frames": 769}, {"max_frames": 8.5}):
                 with self.subTest(bad=bad):
                     self.refused(svc, user(dict(VIDEO, **bad)), "fps|max_frames")
+
+    def test_invalid_timestamp_offset_before_reading(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d)
+            _, svc = service(vision)
+            with mock.patch.object(vision, "read_video") as read_video:
+                for bad in (True, False, -1, "10", float("nan"), float("inf"), 10**400):
+                    with self.subTest(offset=bad):
+                        self.refused(svc, user(dict(VIDEO, timestamp_offset=bad)), "timestamp_offset")
+                read_video.assert_not_called()
 
     def test_video_request_limit_stops_reading_once_exceeded(self):
         with tempfile.TemporaryDirectory() as d:

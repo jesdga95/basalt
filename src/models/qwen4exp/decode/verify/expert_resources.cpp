@@ -1,6 +1,7 @@
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
+#include "peer_coverage.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -15,6 +16,7 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
@@ -65,6 +67,8 @@ bool Verifier::dm_init(std::string& err) {
     const ModelGeometry& g = *g_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const char* why = nullptr;
+    peer_only_tail_ = false;
+    bool needs_coverage = false;
     bool fine = false;   // the planner is off because nothing needs it
     const bool peers = peer_ != nullptr || !xpeers_.empty();
     // an EXL3/STQ pack: the float-row layers (CPU warm-up and the peer's EXL3 product)
@@ -88,6 +92,9 @@ bool Verifier::dm_init(std::string& err) {
     else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
+        // A host-planned miss can run on the GPU over PCIe. The device plan always sends it to the CPU,
+        // whose Q5_K dot rounds differently. Keep these pairs on the host plan unless both cards cover the model.
+        if (f.d_type == 13 && (f.gu_type == 8 || f.gu_type == 13)) needs_coverage = true;
         if (!dec_moe_layer_ok(f, peers || split)) why = "an expert format the kernels do not cover";
         // a split stage with no peer keeps the 640-wide tail: its slot table covers its own cache. NVFP4 2048 x 512
         // joins when a peer card is present.
@@ -96,6 +103,21 @@ bool Verifier::dm_init(std::string& err) {
         else if (peers && f.gu_act == basalt::kernels::cpu::kNativeActF32 &&
                  (lay.has_per_expert(l) || !basalt::kernels::exl3_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)))
             why = "mixed-rate EXL3/STQ layers stay on the host-planned tail";
+    }
+    if (why == nullptr && needs_coverage) {
+        if (basalt::models::qwen4exp::shape_index() != basalt::models::qwen4exp::kA3bShape ||
+            split || all_resident_ || peer_ == nullptr || !xpeers_.empty() || route_prior_ > 0.0f || route_tail_skip_ > 0 ||
+            !peer_coverage(hits_.h_res, peer_->residency(), (size_t) g.n_layers * g.n_expert)) {
+            why = "these Q5_K down pairs require full two-card residency with standard routing";
+            fine = true;
+        } else if (kv_loan_expected_) {
+            // Even after a fallback the graph allocations change how many expert slots a KV grow takes.
+            // Keep the host plan from the start when the configured context already needs a loan.
+            why = "the configured KV needs room from the expert cache";
+            fine = true;
+        } else {
+            peer_only_tail_ = true;
+        }
     }
     if (why != nullptr) {
         if (fine) basalt::log::info("basalt verify", "the device-planned MoE tail is not needed: %s", why);
@@ -265,7 +287,7 @@ bool Verifier::dm_init(std::string& err) {
     }
     if (d->pdev >= 0) {
         hs_init();
-        gs_init();
+        if (!peer_only_tail_) gs_init();   // keep the recurrent state on the main card across planner changes
     }
     if (cpu_warm && codes_ok) {
         CpuWarm* w = new CpuWarm;

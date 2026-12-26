@@ -20,12 +20,12 @@
 namespace basalt::kernels {
 namespace {
 
-void check(const char* what) {
+bool check(const char* what, std::string* err = nullptr) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "kv_stream: %s: %s", what, cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e == cudaSuccess) return true;
+    if (err != nullptr) { *err = std::string("kv_stream: ") + what + ": " + cudaGetErrorString(e); return false; }
+    basalt::log::error("basalt", "kv_stream: %s: %s", what, cudaGetErrorString(e));
+    std::exit(1);
 }
 
 constexpr int RT = 1024;   // the resolve block
@@ -294,9 +294,9 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
                 : rows * (uint64_t) s.head_dim * 2 * 2;
 }
 
-void kv_stream_reset(const KvStreamMap& m, void* stream) {
+bool kv_stream_reset(const KvStreamMap& m, void* stream, std::string* err) {
     reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
-    check("reset");
+    return check("reset", err);
 }
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,

@@ -250,7 +250,7 @@ public:
     };
     /// Read on the tier's owning thread, outside the decode loop.
     SlotStats slot_stats() const;
-    double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
+    double ms_wait = 0;                               ///< cumulative host time in idle() waiting for this peer stream
 
 private:
     int device_ = -1;
@@ -310,6 +310,12 @@ private:
     int64_t armed_tok_ = 0, armed_k_ = 0;
     kernels::NativeExpertLayout armed_L_{};           ///< the armed share's kernels, which its fetched entries run too
     std::vector<int32_t> plan_experts_;               ///< [group] expert id for h_meta_
+    std::vector<int32_t> grp_of_;                     ///< plan() scratch: expert -> group, stamped per call
+    std::vector<int32_t> grp_stamp_;
+    std::vector<int32_t> grp_counts_;
+    int32_t grp_cur_ = 0;
+    std::vector<int32_t> slot_of_;                    ///< plan_fetched() scratch: expert -> scratch slot
+    std::vector<int32_t> slot_stamp_;
     std::vector<int32_t> fplan_experts_;              ///< [group] expert id for h_fplan_
     std::vector<std::vector<int>> stq_gu_types_;      ///< [layer][expert] per-expert STQ gate/up type (empty = uniform)
     std::vector<std::vector<int>> stq_d_types_;       ///< [layer][expert] per-expert STQ down type (empty = uniform)

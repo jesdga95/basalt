@@ -27,7 +27,7 @@
 #define BASALT_BENCH_HELP_COMMUNITY \
     "  --community        the fixed preset \"community-1\" for the public benchmark table: the three decode\n" \
     "                     fixtures, a 16384-token prefill and a 65536-token prefill, once each, with int8 KV cache\n" \
-    "                     where the model takes it, else the KV format the model's adapter names for community rows, else its own default (the row records the model and the\n" \
+    "                     where the model takes it and does not mark it experimental, else the KV format the model's adapter names for community rows, else its own default (the row records the model and the\n" \
     "                     KV format used), and the engine's own defaults otherwise (no warm-up, no repetition, drafting at its\n" \
     "                     default). The decode fixtures and each prefill run in their own fresh engine process, so\n" \
     "                     every number is cold. Prints the table, writes the row to its own file, runs/MODEL/ID.json, and prints it; the ID is a hash of the\n" \

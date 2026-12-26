@@ -223,6 +223,47 @@ int test_rows_type(const char* tag, KqRowsFn fn, ggml_type type, int rows, int c
     return failures;
 }
 
+// All-zero or all-one Q6_K codes give -32 and +31. Exercise both signs of the four-byte dot
+// and the signed scale, including the largest possible positive partial sum, 4 * 32 * 128.
+int test_q6_k_extremes(const char* tag, KqRowsFn fn) {
+    constexpr int cols = 256, rows = 4;
+    const size_t rb = ggml_row_size(GGML_TYPE_Q6_K, cols);
+    std::vector<uint8_t> w(rows * rb);
+    const uint16_t one_h = 0x3c00u;
+    for (int r = 0; r < rows; ++r) {
+        uint8_t* row = w.data() + r * rb;
+        std::memset(row, r & 1 ? 255 : 0, 192);
+        std::memset(row + 192, r & 2 ? 127 : 128, 16);
+        std::memcpy(row + 208, &one_h, sizeof(one_h));
+    }
+    std::vector<uint8_t> act[2];
+    const void* ap[2];
+    float out[2][rows] = {};
+    float* op[] = {out[0], out[1]};
+    for (int t = 0; t < 2; ++t) {
+        const int a = t ? 127 : -128;
+        const float one = 1.f;
+        act[t].resize(ggml_row_size(GGML_TYPE_Q8_K, cols));
+        ap[t] = act[t].data();
+        std::memcpy(act[t].data(), &one, sizeof(one));
+        std::memset(act[t].data() + 4, a, cols);
+        const int16_t sum = (int16_t) (16 * a);
+        for (int j = 0; j < 16; ++j) std::memcpy(act[t].data() + 4 + cols + 2 * j, &sum, sizeof(sum));
+    }
+    for (int nt : {1, 2}) {
+        fn(GGML_TYPE_Q6_K, w.data(), rb, cols, ap, nt, op, 0, rows);
+        for (int t = 0; t < nt; ++t)
+            for (int r = 0; r < rows; ++r) {
+                const float want = (float) (cols * (r & 1 ? 31 : -32) * (r & 2 ? 127 : -128) * (t ? 127 : -128));
+                if (out[t][r] != want) {
+                    std::printf("FAIL q6_K[%s] nt=%d row=%d got %g expected %g\n", tag, nt, r, out[t][r], want);
+                    return 1;
+                }
+            }
+    }
+    return 0;
+}
+
 // Extreme int8 saturation boundary check: Q8_0 with -128 weights and -128/+127 activations.
 // Note: when BOTH operands are -128, AVX2 vpsignb(-128, -128) wraps to -128 (producing -16384), whereas
 // AVX-VNNI-INT8 vpdpbssd computes exact signed (-128)*(-128) = +16384. For quantized activations in [-127, 127],
@@ -501,7 +542,7 @@ void run_bench() {
                 std::printf("%-8s %4d %10.1f %10.1f %10.2f %7.2fx\n", ggml_type_name(type), nt, g_us[2], b_us[2], gbs,
                             g_us[2] / b_us[2]);
             }
-            if (cpu_avxvnni_int8_ok() && (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0)) {
+            if (cpu_avxvnni_int8_ok() && (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q6_K)) {
                 std::vector<double> vi8_us;
                 for (int trial = 0; trial < 5; ++trial) {
                     auto t0 = std::chrono::steady_clock::now();
@@ -534,8 +575,8 @@ int main(int argc, char** argv) {
                 vnni ? "yes" : "no", vnni8 ? "yes" : "no");
     std::printf("  direct functions: kq256_rows_base, kq256_gu_rows_base%s%s\n",
                 vnni ? ", kq256_rows_vnni, kq256_gu_rows_vnni" : "",
-                vnni8 ? ", kq256_rows_vnni_int8 (Q8_0/Q5_0), kq256_gu_rows_vnni_int8 (Q8_0/Q5_0)" : "");
-    std::printf("  dispatched kq256_rows/kq256_gu_rows: Q8_0/Q5_0 -> %s, other K-quants -> %s\n",
+                vnni8 ? ", kq256_rows_vnni_int8 (Q8_0/Q5_0/Q6_K), kq256_gu_rows_vnni_int8 (Q8_0/Q5_0/Q6_K)" : "");
+    std::printf("  dispatched kq256_rows/kq256_gu_rows: Q8_0/Q5_0/multi-token Q6_K -> %s, remaining K-quants -> %s\n",
                 vnni8 ? "vnni_int8" : (vnni ? "vnni" : "base"),
                 vnni ? "vnni" : "base");
 
@@ -553,14 +594,21 @@ int main(int argc, char** argv) {
             failures += test_rows_type("vnni", kq256_rows_vnni, t, 37, 256, 10 + (uint32_t) t);
             failures += test_rows_type("vnni", kq256_rows_vnni, t, 29, 2304, 50 + (uint32_t) t);
         }
-        if (vnni8 && (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_0)) {
+        if (vnni8 && (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q6_K)) {
             failures += test_rows_type("vnni_int8", kq256_rows_vnni_int8, t, 37, 256, 10 + (uint32_t) t);
             failures += test_rows_type("vnni_int8", kq256_rows_vnni_int8, t, 29, 2304, 50 + (uint32_t) t);
+        }
+        if (vnni8 && (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_0)) {
             failures += test_rows_type("vnni_int8", kq256_rows_vnni_int8, t, 17, 64, 60 + (uint32_t) t);
             failures += test_rows_type("vnni_int8", kq256_rows_vnni_int8, t, 19, 640, 65 + (uint32_t) t);
         }
         failures += test_rows_type("disp", kq256_rows, t, 29, 2304, 70 + (uint32_t) t);
     }
+
+    failures += test_q6_k_extremes("base", kq256_rows_base);
+    if (vnni) failures += test_q6_k_extremes("vnni", kq256_rows_vnni);
+    if (vnni8) failures += test_q6_k_extremes("vnni_int8", kq256_rows_vnni_int8);
+    failures += test_q6_k_extremes("disp", kq256_rows);
 
     failures += test_q8_0_extremes("base", kq256_rows_base);
     if (vnni) failures += test_q8_0_extremes("vnni", kq256_rows_vnni);
@@ -571,7 +619,7 @@ int main(int argc, char** argv) {
     for (ggml_type t : types) {
         failures += test_kq256_gu("base", kq256_gu_rows_base, t, 25, 512, 300 + (uint32_t) t);
         if (vnni) failures += test_kq256_gu("vnni", kq256_gu_rows_vnni, t, 25, 512, 300 + (uint32_t) t);
-        if (vnni8 && (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_0))
+        if (vnni8 && (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q6_K))
             failures += test_kq256_gu("vnni_int8", kq256_gu_rows_vnni_int8, t, 25, 512, 300 + (uint32_t) t);
         failures += test_kq256_gu("disp", kq256_gu_rows, t, 25, 512, 350 + (uint32_t) t);
     }
