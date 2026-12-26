@@ -354,15 +354,7 @@ class Vision:
 
     @staticmethod
     def _exif_rotated(data: bytes) -> bool:
-        """A JPEG whose EXIF Orientation says it is stored turned (phones do this for portrait photos): the decoder
-        ignores the tag. False without Pillow, or when the tag is missing, 1 or unreadable."""
-        try:
-            import io
-            from PIL import Image
-            with Image.open(io.BytesIO(data), formats=["JPEG"]) as im:
-                return im.getexif().get(0x0112, 1) not in (None, 0, 1)
-        except Exception:  # noqa: BLE001 - any failure leaves the image as it was sent
-            return False
+        return debug.image_geometry(data, jpeg_only=True)[1]
 
     @staticmethod
     def normalize(data: bytes) -> bytes:

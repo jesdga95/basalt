@@ -74,6 +74,18 @@ check that both pages still render.
   A non-streaming reply omits the unfinished call.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
+- A client reading small text can set `"min_image_area_percent": 80` on Chat Completions, Messages,
+  Responses or Messages token counts. The integer range is 1 to 100. Each image must have a canvas
+  with at least the requested fraction of its input pixel count, including on a cache hit. A 1920×1080
+  image fitted to 1280×720 keeps about 44% and fails this example. The server returns HTTP 400 before
+  generation if it cannot verify the sizes or an image falls below the threshold. A failed check can
+  still incur encoding time. Submit a crop for a closer view. Omitting the field keeps normal resizing.
+  The check measures area only. It does not guarantee legibility or restore detail lost before upload.
+- With a loaded Qwen4 tensor encoder, `GET /v1/status` can include `vision.image_budget`. Its
+  `max_tokens` is the per-image limit at startup, `token_stride` is the pixel step on each axis,
+  and `device` is the CUDA ordinal seen by the engine. `room_mib` and `full_mib` describe the
+  memory available and the memory needed for the model's maximum image. A zero limit means no
+  image fits. Other encoders can omit this object. The actual canvas depends on the image shape.
 - On `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/messages/count_tokens`, an image part may
   name a `uuid`. On Responses use `input_image` in a message or in a function or custom tool's output.
   Send its data or URL on the first request. Later requests may send `{"type":"image_url","image_url":null,"uuid":"frame-1"}`.

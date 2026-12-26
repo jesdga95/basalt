@@ -334,6 +334,10 @@ class ServiceStatus:
         busy, ctx = bool(s.get("busy")), self.engine.max_context
         images = self.vision is not None
         info = getattr(self.engine, "info", {}) or {}
+        vision = {"enabled": images, "available": images, "error": None}
+        if images and self.loaded() and "image_max_tokens" in info:
+            fields = ("max_tokens", "token_stride", "room_mib", "full_mib", "device")
+            vision["image_budget"] = {k: info["image_" + k] for k in fields if "image_" + k in info}
         serving = max(1, int(getattr(self.engine, "batch", 0) or 0))
         asked = int(info.get("batch_slots_asked") or 0)
         requested = asked if asked > 0 else serving
@@ -351,7 +355,7 @@ class ServiceStatus:
                         "elastic_kv_ceiling": info.get("elastic_kv_ceiling")},
             "concurrency": {"serving": serving, "requested": requested, **self.scheduler()},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
-            "vision": {"enabled": images, "available": images, "error": None},
+            "vision": vision,
             "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,

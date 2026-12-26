@@ -239,3 +239,44 @@ class ImageContractOverHttp(unittest.TestCase):
         session, _ = self._post("/v1/responses", body)
         self.assertIsNone(session)
         self.assertEqual(self.service.vision.calls, [])
+
+    def test_minimum_area_is_request_local_and_validated_before_prepare(self):
+        levels = []
+        prepare = self.service.prepare
+
+        def observe(*args, **kwargs):
+            levels.append(self.service.request_ctx.min_image_area)
+            return prepare(*args, **kwargs)
+
+        self.service.prepare = observe
+        for path in ROUTES:
+            for options in ({"min_image_area_percent": 80}, {}):
+                payload = dict(request(copy.deepcopy(UPLOAD)), **options)
+                call = urllib.request.Request(self.base + path, json.dumps(payload).encode(),
+                                              {"Content-Type": "application/json"})
+                with urllib.request.urlopen(call, timeout=10) as response:
+                    self.assertEqual(response.status, 200)
+        for path in (*ROUTES, "/v1/messages/count_tokens", "/v1/responses"):
+            for value in (0, 101, -1, "40", True, None, 50.1):
+                payload = dict(request(copy.deepcopy(UPLOAD)), min_image_area_percent=value)
+                call = urllib.request.Request(self.base + path, json.dumps(payload).encode(),
+                                              {"Content-Type": "application/json"})
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(call, timeout=10)
+                with ctx.exception as error:
+                    self.assertEqual(error.code, 400)
+                    self.assertIn(b"min_image_area_percent", error.read())
+        self.assertEqual(levels, [80, 0, 80, 0])
+
+    def test_budget_only_when_reported_by_an_active_encoder(self):
+        engine = self.service.engine
+        engine.info = {}
+        self.assertNotIn("image_budget", self.service.v1_status()["vision"])
+        budget = dict(max_tokens=1390, token_stride=32, room_mib=1127, full_mib=3616, device=1)
+        engine.info = {"image_" + k: v for k, v in budget.items()}
+        self.assertEqual(self.service.v1_status()["vision"]["image_budget"], budget)
+        engine.alive = lambda: False
+        self.assertNotIn("image_budget", self.service.v1_status()["vision"])
+        engine.alive = lambda: True
+        self.service.vision = None
+        self.assertNotIn("image_budget", self.service.v1_status()["vision"])

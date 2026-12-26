@@ -28,6 +28,9 @@ def _err():
 
 
 def _schemas() -> dict:
+    min_area = {"type": "integer", "minimum": 1, "maximum": 100,
+                "description": "Require each image canvas to contain at least this percentage of its input pixels. "
+                               "Refuse unknown sizes or insufficient detail before generation."}
     text_part = {"type": "object", "properties": {"type": {"type": "string"}, "text": {"type": "string"}},
                  "required": ["type"]}
     image_part = {"type": "object", "properties": {"type": {"type": "string"},
@@ -157,6 +160,7 @@ def _schemas() -> dict:
             "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
             "additionalProperties": True},
         "ChatRequest": {"type": "object", "properties": {
+            "min_image_area_percent": min_area,
             "model": {"type": "string", "description": "the loaded model's alias; one model loaded: any name"},
             "messages": {"type": "array", "items": _ref("ChatMessage")},
             "stream": {"type": "boolean", "description": "the reply as server-sent events: one `chat.completion.chunk` per step, a final `usage` chunk under `stream_options`"},
@@ -221,6 +225,7 @@ def _schemas() -> dict:
                                      {"type": "array", "items": {"anyOf": [
                                          {"type": "string"}, _ref("ResponsesContentPart")]}}]}}}]},
         "ResponsesRequest": {"type": "object", "properties": {
+            "min_image_area_percent": min_area,
             "model": {"type": "string"},
             "input": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("ResponsesInputItem")}]},
             "instructions": {"oneOf": [{"type": "string"},
@@ -260,6 +265,7 @@ def _schemas() -> dict:
         "MessagesInputBlock": {"anyOf": [
             {"allOf": [_ref("MessagesBlock"), without_uuid_images]}, *uuid_images]},
         "MessagesRequest": {"type": "object", "properties": {
+            "min_image_area_percent": min_area,
             "model": {"type": "string"},
             "messages": {"type": "array", "items": {"type": "object", "properties": {
                 "role": {"type": "string", "enum": ["user", "assistant"]},
@@ -276,6 +282,7 @@ def _schemas() -> dict:
             "stop_sequences": {"type": "array", "items": {"type": "string"}}},
             "required": ["model", "messages", "max_tokens"], "additionalProperties": True},
         "CountTokensRequest": {"type": "object", "properties": {
+            "min_image_area_percent": min_area,
             "model": {"type": "string"},
             "messages": {"type": "array", "items": {"type": "object", "properties": {
                 "role": {"type": "string", "enum": ["user", "assistant"]},
