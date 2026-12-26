@@ -223,6 +223,7 @@ public:
     bool prompt_fold_headless() const override { return true; }
     void end_prompt() override;
     bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
+    bool checkpoints_inside() const override { return !m_.tp2(); }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
@@ -330,7 +331,6 @@ private:
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
-    void running_view(core::RunningState& st) const;
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);
@@ -359,6 +359,9 @@ private:
               int64_t prompt_end = 0, const std::function<void(size_t)>& progress = {});
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
+    // The running state's regions. On one card a prompt pass leaves the buffers of a window's rows alone, so the state at
+    // mark_ is kept there: `marked` names those.
+    void running_view(core::RunningState& st, bool marked) const;
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out, bool xq = false, int state = -1, int64_t prompt_end = 0);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
@@ -523,6 +526,10 @@ private:
     std::vector<int32_t> hist_;
     bool stale_ = false;
     const std::function<bool()>* stop_ = nullptr;   // the read in hand's stop test (prefill_chunk only)
+    // the position inside the read in hand whose state is copied on the way (prefill_chunk only; -1: none, or it is taken),
+    // and in a prompt pass the rows of the chunk in hand up to it (0: it lies in another chunk)
+    int64_t mark_ = -1;
+    int mark_rows_ = 0;
     core::HeadDraws draws_;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

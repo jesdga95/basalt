@@ -198,9 +198,22 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
+        const int cut = mark_rows_;
+        if (cut > 0) {   // the history at the mark, from the inputs before they are prepared in place
+            const size_t hist = (size_t) (s.conv - 1) * cc;
+            float* kept = rec_in_ + (size_t) b.state * hist;
+            cudaMemcpyAsync(kept, cst, hist * 4, cudaMemcpyDeviceToDevice, stream_);
+            gdp_conv_commit(w.proj, P, 0, kept, 1, cut, s, stream_);
+        }
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
-        gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+        if (cut > 0) {
+            gdp_scan_prompt(w.proj, P, ab, lab, st, st, cut, s, w.go, stream_);
+            cudaMemcpyAsync(gs_win_ + (size_t) b.state * sf, st, sf * 4, cudaMemcpyDeviceToDevice, stream_);
+        }
+        if (cut < rows)
+            gdp_scan_prompt(w.proj + (size_t) cut * P, P, ab + (size_t) cut * lab, lab, st, st, rows - cut, s,
+                            w.go + (size_t) cut * s.out_cols(), stream_);
     }
     const bool chunk = w.prompt_rows(rows);
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, touched(w, At::Out) ? w.go : nullptr,
