@@ -6,6 +6,7 @@ namespace native_expert_parity_test {
 // NVFP4 random weights with the pack's magnitudes: block values in the thousands, FP32 per-expert scales in the
 // blob's tail bring them back ({s_gate, s_up, s_down, 0}, s_gate == s_up).
 std::vector<uint8_t> synthetic_nvfp4_blob(const cpu::NativeFmt& f, int seed) {
+    const int64_t H = f.n_embd, FF = f.n_ff;
     std::vector<uint8_t> blob(f.bytes);
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -40,6 +41,7 @@ int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const s
 
 
 int check_nvfp4_multi(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, bool avx2) {
+    const int64_t H = f.n_embd, FF = f.n_ff;
     const char* isa = avx2 ? "avx2" : "avx512";
     if (!avx2 && !cpu::cpu_avx512_ok()) { std::printf("          nvfp4 multi-token avx512: no AVX-512 on this CPU\n"); return 0; }
     if (avx2 && !cpu::cpu_avx2_ok()) { std::printf("          nvfp4 multi-token avx2: no AVX2 on this CPU\n"); return 0; }
@@ -137,6 +139,7 @@ int check_nvfp4_multi(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob,
 
 int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
                     cudaStream_t s) {
+    const int64_t H = f.n_embd, FF = f.n_ff;
     int failures = 0;
     float sc[4];
     std::memcpy(sc, blob.data() + f.bytes - f.tail, sizeof sc);
@@ -282,6 +285,7 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
 int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const std::vector<float>& x,
               const std::vector<float>& G, const std::vector<float>& U, const std::vector<float>& D, const float* sc,
               const std::vector<float>& ref, const std::vector<float>& got_c, cudaStream_t s) {
+    const int64_t H = f.n_embd, FF = f.n_ff;
     namespace K = basalt::kernels;
     int failures = 0;
     if (!K::native_expert_supported(f.gu_type, f.d_type, H, FF)) {

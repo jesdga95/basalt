@@ -529,6 +529,16 @@ int run_batch_plan_test() {
             return std::make_pair(split_rounds, time / rounds);
         };
         // a window that is cheaper a row when wider (a resident model): one group stays, a split is only tried now and then
+        for (int slots : {4, 5, 6}) {
+            basalt::program::serve::GroupPolicy decode;
+            int splits = 0;
+            for (int i = 0; i < 512; ++i) {
+                const auto groups = decode.groups(Rows(slots, 1), 8, 8);
+                splits += groups.size() > 1;
+                decode.observe_round(slots, 20.0 + 15.0 * groups.size());
+            }
+            check(splits > 0 && splits < 32, "GroupPolicy: unreachable group counts do not force repeated splits");
+        }
         basalt::program::serve::GroupPolicy wide;
         const auto w = sim(wide, [](int r) { return 4.0 - 0.02 * r; }, 8, 960);
         check(w.first <= 960 / 8, "GroupPolicy: a model whose wide window is cheapest keeps one group (tries only)");
