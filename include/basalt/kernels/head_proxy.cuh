@@ -194,16 +194,18 @@ __device__ __forceinline__ void score_tile_batch(ScoreShared<N_IN>& sh, int tile
                                                  const int32_t* __restrict__ map, float2* __restrict__ cand,
                                                  float2* __restrict__ part) {
     constexpr int kNw4 = nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
+    // Cap register-resident weight chunks at 12 (3072-wide budget) so N_IN=4096 stays spill-free while keeping 75% in regs.
+    constexpr int kRegW = NW > 12 ? 12 : NW;
     static_assert(N_IN % 256 == 0 && NB <= 128, "rows of whole uint4 quarters, one q8_1 block a thread");
     int* xi = sh.xi;
     float *xs = sh.xs, *xdd = sh.xdd;
     float (*red)[32] = sh.red;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
-    uint4 w[NW];
-    uint32_t s[NW];
+    uint4 w[kRegW];
+    uint32_t s[kRegW];
 #pragma unroll
-    for (int j = 0; j < NW; ++j) {
+    for (int j = 0; j < kRegW; ++j) {
         w[j] = __ldcs(wq + base + (size_t) j * 32);
         s[j] = __ldcs(sc + base + (size_t) j * 32);
     }
@@ -228,7 +230,9 @@ __device__ __forceinline__ void score_tile_batch(ScoreShared<N_IN>& sh, int tile
 #pragma unroll
         for (int j = 0; j < NW; ++j) {
             const int w4 = warp * NW + j;
-            const uint32_t ww[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
+            const uint4 wj = j < kRegW ? w[j] : __ldg(wq + base + (size_t) j * 32);
+            const uint32_t sj = j < kRegW ? s[j] : __ldg(sc + base + (size_t) j * 32);
+            const uint32_t ww[4] = {wj.x, wj.y, wj.z, wj.w};
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int g = 2 * w4 + h;
@@ -242,7 +246,7 @@ __device__ __forceinline__ void score_tile_batch(ScoreShared<N_IN>& sh, int tile
                     P = DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
                     P = DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
                 }
-                const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
+                const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (sj >> 16) : (sj & 0xffff))));
                 acc += sg * (xdd[g] * (float) P - 1.5f * xs[g]);
             }
         }
