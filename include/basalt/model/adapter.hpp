@@ -266,11 +266,15 @@ public:
     /// widths a request runs (and with them everything counted in windows) do not vary with timing. True: measured.
     virtual bool timed_windows() const { return true; }
     /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp). When routed_experts() is
-    /// non-zero, DraftCost prices each draft row against a fitted single-window cost model (superseding group splitting and
-    /// whole-round draft switching); otherwise GroupPolicy cuts rounds into groups and SpecPolicy toggles drafts per round.
-    /// False keeps main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights
-    /// once, and drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
+    /// non-zero, DraftCost prices each draft row against a fitted single-window cost model (superseding group splitting);
+    /// otherwise GroupPolicy cuts rounds into groups. An adaptive_drafting() session also follows SpecPolicy's whole-round
+    /// draft switch. False keeps main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads
+    /// the weights once, and drafts every round (a model whose windows' bits depend on its drafter having seen every window
+    /// keeps false).
     virtual bool measured_rounds() const { return false; }
+    /// True: the batch rounds weigh drafting against plain rounds from their measured tokens a millisecond (SpecPolicy):
+    /// a round without drafts keeps one row a slot and launches no drafter. False keeps the model's fixed round draft rule.
+    virtual bool adaptive_drafting() const { return false; }
     /// A model whose batch rounds of `slots` running slots always draft and give every slot its whole draft window within
     /// round_rows(): no round without drafts, no per-slot or per-round draft share below what round_rows() holds.
     virtual bool full_draft_windows(int slots) const {

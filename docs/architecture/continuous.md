@@ -187,16 +187,40 @@ change the read's bits. They only advertise the alone grid on one card when the 
 hold every expert, and the prompt can keep its buffers in its own memory. A partial-residency or loaned read retains its
 one-part behavior.
 
-A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
-`batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. When the model also reports
-its routed experts (`routed_experts`), `DraftCost` fits `t(R) = a + b R + c U(R)` (where `U(R)` is expected unique experts
-across `R` rows) plus the drafter pass time and picks draft rows across slots in descending order of acceptance probability
-while expected tokens per millisecond rise, running one unsplit batch window (superseding `GroupPolicy` and `SpecPolicy`).
-DeepSeek-V4.1-Flash, whose wide window costs its missed experts' bytes, uses this path; Flash-Next drafts every round
-(`full_draft_windows`), and a dense or resident model keeps the default. For a `measured_rounds` model without `routed_experts`,
-`GroupPolicy` cuts a round's windows into one to four near-equal groups by measured rows/ms per row-count class, and
-`SpecPolicy` toggles drafts per slot-count class by measured tokens/ms. A pool admits a slot only with the VRAM for its state
-above the reserve and a few window graphs' room, so the requests past what memory admits wait (BWAIT) instead of failing.
+A model that declares `adaptive_drafting()` weighs whole drafted rounds against plain rounds from their measured tokens/ms.
+No built-in model enables it by default: it stays an opt-in hook until a model's measured runs show a consistent gain without a slowdown in the fixed-policy control.
+`SpecPolicy` keeps a small state per slot-count class (2 through 15 each their own; 16 and more share the last class):
+`DRAFTED_STABLE`, `PLAIN_STABLE`, and `DRAFT_RECOVERY` on the switch from plain to drafted. A round without drafts keeps
+one row a slot and launches no drafter. The first recovery rounds rebuild the drafter's chain and lose temporary
+productivity; their samples stay out of the steady drafted mean, but their tokens, time and per-round gap remain
+accounted as the switch's transition and recovery cost. Recovery ends when a round's measured tokens/ms, overhead
+included once, reaches the steady drafted mean within a tolerance; acceptance alone is not the signal, so a workload
+with naturally low acceptance is not treated as recovering. A retry in progress holds the drafted arm through recovery
+until it has steady observations to judge, and a retry closing during recovery neither restarts nor duplicates the
+cost. The policy compares expected tokens/ms over a fixed round horizon with the last measured switch cost charged
+before the steady mean, so a slow recovery is amortized rather than read as a permanently low drafted rate. Plain
+rounds must still beat drafted ones by a 4% margin before drafting is turned off. The initial plain exploration stops
+after one full run unless plain is clearly ahead by 8%; while it stays stopped, plain is reconsidered only if the
+drafted mean drops enough for plain to be 8% ahead. Once both arms have full samples, a drafted lead wider than 15%
+delays the plain retry probe and backs off its wait, and a retry that does not make the retried arm preferred blends its
+fresh mean in half and backs off instead of repeating every 16 runs. Graph-capture and uncaptured-first-run rounds stay
+out of the measured rates.
+`--reproducible` keeps the fixed rules, and an adaptive model outside the `measured_rounds()` bandit path leaves a round
+that reads prompt rows on the fixed rule. The engine logs the policy's measured tokens/ms and diagnostic counters under
+`basalt batch`: per slot class and arm (drafted/plain) the rounds, windows, warm-up rounds and draft tokens
+accepted/offered; per slot class the state, offered per slot, accepted/offered, draft lines and drafter windows,
+round and gap milliseconds, rounds since the last arm switch, transition rounds/milliseconds, recovery counts/rounds
+and the last switch milliseconds; plus
+retry runs, retry rounds, retry windows, fresh retry observations, discarded warm-up observations, retry draft tokens
+and fresh retry milliseconds (every 256 multi-slot rounds, when the round leaves no active slot, and at shutdown).
+While a round drafts, a `measured_rounds()` model with non-zero `routed_experts()` has `DraftCost` fit
+`t(R) = a + b R + c U(R)` (where `U(R)` is expected unique experts across `R` rows, and `R` the batch window's rows) plus
+the drafter pass time and pick draft rows across slots in descending order of acceptance probability while expected tokens
+per millisecond rise, running one unsplit batch window. A measured round that does not use `DraftCost` runs `GroupPolicy`
+to cut its windows into one to four near-equal groups by measured rows/ms per row-count class. Models without `DraftCost`
+keep their own draft split while a round drafts (`full_draft_windows`, stated chances, or a window's own rule). A pool
+admits a slot only with the VRAM for its state above the reserve and a few window graphs' room, so the requests past what
+memory admits wait (BWAIT) instead of failing.
 
 Every round runs every ready slot (vLLM's scheduler): each live slot gets a row before any slot gets draft rows, and no
 slot waits for another's turn.
@@ -212,7 +236,7 @@ slot waits for another's turn.
 | `running_state(pos, save, rs)`, `running_restored(pos, head)` | the recurrent state's checkpoints |
 | `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_between_min_rows()`, `prefill_alone_rows()`, `prefill_alone_min_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, the shortest read split between windows, the grid with no slot running and its shortest part, and reads beside windows |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
-| `measured_rounds()`, `routed_experts()` | when `measured_rounds()` is true with non-zero `routed_experts()`, `DraftCost` prices draft rows in one unsplit batch window from measured window timings; without `routed_experts()`, `GroupPolicy` and `SpecPolicy` shape groups and whole-round drafting |
+| `measured_rounds()`, `routed_experts()`, `adaptive_drafting()` | `adaptive_drafting()` follows `SpecPolicy`'s whole-round draft switch from measured tokens/ms; a `measured_rounds()` model with non-zero `routed_experts()` also prices draft rows with `DraftCost` in one unsplit batch window from measured window timings; measured rounds without `DraftCost` shape groups with `GroupPolicy` |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
 | `round_begin(slots)` | the model's work before a round's windows (an adaptive tier follows what the slots route); runs also when a model's rounds are sequential windows (`batch_rows` 0) |
 | `slot_logit_bias()` | true when each slot's own `logit_bias` applies to its windows (Qwen4, Flash-Next and Gemma 4, including shared batch windows) |

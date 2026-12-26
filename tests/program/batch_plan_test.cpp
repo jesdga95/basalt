@@ -617,22 +617,243 @@ int run_batch_plan_test() {
         check(sim(lone, 0.1, 0.9, 1, 64) == 64, "SpecPolicy: a lone slot always drafts");
         basalt::program::serve::SpecPolicy drift;
         sim(drift, 0.28, 0.35, 8, 320);
-        check(sim(drift, 0.45, 0.30, 8, 640) > 640 / 2, "SpecPolicy: the drafts come back once they pay again");
+        check(sim(drift, 0.45, 0.30, 8, 1280) > 1280 / 2, "SpecPolicy: the drafts come back once they pay again");
         basalt::program::serve::SpecPolicy settled;
-        check(sim(settled, 0.28, 0.35, 8, 2560) < 2560 / 32 / 2, "SpecPolicy: retries of an arm clearly behind back off");
+        check(sim(settled, 0.28, 0.35, 8, 2560) < 2560 / 16 / 2, "SpecPolicy: retries of an arm clearly behind back off");
         basalt::program::serve::SpecPolicy drop;
         bool retried = false;
         for (int i = 0; i < 640 && !retried; ++i) {
             const bool d = drop.draft(4);
             drop.observe(100, 100.0 / (d ? 0.28 : 0.35));
-            retried = i >= 16 && d;
+            retried = i >= 80 && d;
         }
         drop.draft(4);
         drop.observe(100, 100.0 / 0.28);
         drop.draft(1);
         check(retried && !drop.draft(4), "SpecPolicy: lone slot during a retry closes it cleanly");
+        // RoundArms classes each slot count of 2..15 on its own, so two, three and four slot rounds do not share means
+        check(basalt::program::serve::RoundArms::slot_class(2) != basalt::program::serve::RoundArms::slot_class(4) && basalt::program::serve::RoundArms::slot_class(4) != basalt::program::serve::RoundArms::slot_class(8), "SpecPolicy: slot counts 2, 4 and 8 each keep their own round measurements");
+        bool each_own = true;
+        for (int s = 2; s <= 15; ++s)
+            each_own = each_own &&
+                       basalt::program::serve::RoundArms::slot_class(s) == s - 2 &&
+                       basalt::program::serve::RoundArms::slot_class(s) != basalt::program::serve::RoundArms::slot_class(s + 1);
+        check(each_own, "SpecPolicy: every slot count from 2 to 15 has its own round class");
+        check(basalt::program::serve::RoundArms::slot_class(16) == basalt::program::serve::GroupPolicy::kClasses - 1 && basalt::program::serve::RoundArms::slot_class(64) == basalt::program::serve::RoundArms::slot_class(16), "SpecPolicy: slot counts of 16 and more share the last round class");
+        // A measurement taken at four slots does not decide a three-slot round: the two widths keep separate means
+        basalt::program::serve::SpecPolicy widths;
+        sim(widths, 0.28, 0.35, 4, 640);
+        int drafted3 = 0;
+        for (int i = 0; i < 4; ++i) {
+            const bool d = widths.draft(3);
+            drafted3 += d;
+            widths.observe(100, 100.0 / (d ? 0.28 : 0.35));
+        }
+        check(drafted3 == 4, "SpecPolicy: four-slot measurements do not turn off drafting at three slots");
+        // A near tie (plain only 3% faster) keeps drafting: plain must clearly beat drafting before the switch takes it off
+        basalt::program::serve::SpecPolicy tie;
+        check(sim(tie, 0.29, 0.30, 4, 640) > 640 * 3 / 4, "SpecPolicy: a near tie keeps drafting instead of flapping off from noise");
+        // A near tie whose retried arm is only marginally ahead (inside the plain margin) must not keep spending
+        // four-round retry probes every 32 runs: the probe wait backs off like a clear loss instead of flipping back
+        basalt::program::serve::SpecPolicy near_retry;
+        int plain_probe_rounds = 0;
+        for (int i = 0; i < 4000; ++i) {
+            const bool d = near_retry.draft(4);
+            if (!d) ++plain_probe_rounds;
+            near_retry.observe(100, 100.0 / (d ? 0.34 : 0.35));   // plain 2.9% faster: inside the 4% margin
+        }
+        check(plain_probe_rounds < 80, "SpecPolicy: near-tie retry probes back off instead of flipping every 32 runs");
+        // Per-round overhead is part of the measured rate: plain rounds that win 11% inside the round lose once the
+        // fixed overhead every round pays is counted, since plain needs more rounds for the same tokens
+        basalt::program::serve::SpecPolicy overhead;
+        int drafted_overhead = 0;
+        for (int i = 0; i < 640; ++i) {
+            const bool d = overhead.draft(8);
+            drafted_overhead += d;
+            overhead.observe(d ? 3 : 1, d ? 9.0 : 2.7, 1.2, 0, 0);
+        }
+        check(drafted_overhead > 640 * 3 / 4, "SpecPolicy: per-round overhead keeps drafting when plain only wins inside the round");
+        // Overhead is counted once: passing it separately gives the same policy as folding it into the round time
+        basalt::program::serve::SpecPolicy separate_overhead, folded_overhead;
+        bool overhead_same = true;
+        for (int i = 0; i < 64; ++i) {
+            const bool d1 = separate_overhead.draft(8);
+            const bool d2 = folded_overhead.draft(8);
+            overhead_same = overhead_same && d1 == d2;
+            separate_overhead.observe(100, 10.0, 2.0, 3, 2);
+            folded_overhead.observe(100, 12.0, 3, 2);
+        }
+        check(overhead_same && separate_overhead.describe() == folded_overhead.describe(), "SpecPolicy: round overhead is counted once and equals folding it into round ms");
+        // Alternating slot widths keep their own arm decisions and observations across class transitions
+        basalt::program::serve::SpecPolicy alternating;
+        int drafted4 = 0, drafted8 = 0;
+        for (int block = 0; block < 8; ++block) {
+            for (int i = 0; i < 64; ++i) {
+                const bool d = alternating.draft(8);
+                drafted8 += d;
+                alternating.observe(100, 100.0 / (d ? 0.28 : 0.35));
+            }
+            for (int i = 0; i < 64; ++i) {
+                const bool d = alternating.draft(4);
+                drafted4 += d;
+                alternating.observe(100, 100.0 / (d ? 0.40 : 0.30));
+            }
+        }
+        const std::string alt = alternating.describe();
+        check(drafted4 > 400 && drafted8 < 180 && alt.find(" [2: ") != std::string::npos && alt.find(" [6: ") != std::string::npos, "SpecPolicy: alternating slot widths keep their own measurements and decisions");
+        // A retry run is judged on its fresh mean: an arm that recovers during a retry is not locked out by its stale one
+        basalt::program::serve::SpecPolicy recover;
+        int drafted_after = 0;
+        for (int i = 0; i < 700; ++i) {
+            const bool d = recover.draft(4);
+            const double drafted_rate = i < 124 ? 0.28 : 0.44;   // the retried arm recovers from round 124 on
+            recover.observe(100, 100.0 / (d ? drafted_rate : 0.35));
+            if (i >= 129 && d) ++drafted_after;
+        }
+        check(drafted_after > 400, "SpecPolicy: a retry run replaces the arm's stale mean so a recovered arm wins");
     }
 
+    {   // adaptive_draft_round: adaptive models follow SpecPolicy on decode rounds, fixed models keep drafting every round
+        using basalt::program::serve::SpecPolicy;
+        using basalt::program::serve::adaptive_draft_round;
+        check(adaptive_draft_round(false, true, false, false), "adaptive drafting: an adaptive model's decode round follows SpecPolicy");
+        check(!adaptive_draft_round(false, false, false, false), "adaptive drafting: a fixed model keeps drafting every round");
+        check(!adaptive_draft_round(false, true, true, false), "adaptive drafting: --reproducible keeps the fixed round rule");
+        check(!adaptive_draft_round(false, true, false, true), "adaptive drafting: a prompt-reading round does not switch drafts");
+        check(adaptive_draft_round(true, false, false, true), "adaptive drafting: measured bandits keep their policy on reading rounds");
+        // Eight slots where plain rounds run faster: the adaptive switch turns drafting off and keeps it off.
+        SpecPolicy pol;
+        int drafted = 0;
+        for (int i = 0; i < 640; ++i) {
+            const bool spec =
+                !adaptive_draft_round(false, true, false, false) || pol.draft(8);
+            drafted += spec;
+            pol.observe(100, 100.0 / (spec ? 0.28 : 0.35));
+        }
+        check(drafted < 640 / 4, "adaptive drafting: an adaptive model stops drafting at eight slots where plain rounds win");
+    }
+
+    {   // SpecPolicy diagnostics: per-class round/window/draft counters and retry cost accounting
+        using basalt::program::serve::SpecPolicy;
+        SpecPolicy fresh;
+        check(!fresh.used(), "SpecPolicy diagnostics: unused policy reports no counters");
+        fresh.draft(1);
+        fresh.observe(100, 250.0, 0, 0);
+        check(!fresh.used(), "SpecPolicy diagnostics: a lone slot does not use a measured slot class");
+        // Two arm-0 runs at four slots: 8 rounds (32 windows), 2 warm-up rounds and 6 measured observations
+        SpecPolicy p;
+        for (int i = 0; i < 8; ++i) {
+            const bool d = p.draft(4);
+            p.observe(100, 100.0 / (d ? 0.40 : 0.30), d ? 3 : 0, d ? 2 : 0);
+        }
+        const std::string s = p.describe();
+        check(p.used() && s.find(" [2: ") != std::string::npos && s.find("rounds=8/0") != std::string::npos && s.find("obs=6/0") != std::string::npos && s.find("warm=2/0") != std::string::npos && s.find("win=32/0") != std::string::npos && s.find("acc=16/0") != std::string::npos && s.find("off=24/0") != std::string::npos && s.find("retry=0/0/0/0/0/0/0/") != std::string::npos, "SpecPolicy diagnostics: counts rounds, windows, warm-ups and drafts per slot class and arm");
+        // Plain rounds clearly faster; the first retry run (drafted arm) lasts kRun rounds: 6 fresh observations and
+        // its 2 warm-up observations discarded, replacing the stale mean
+        SpecPolicy r;
+        bool retry_seen = false;
+        for (int i = 0; i < 1000 && !retry_seen; ++i) {
+            const bool d = r.draft(4);
+            r.observe(100, 100.0 / (d ? 0.28 : 0.35), d ? 3 : 0, d ? 2 : 0);
+            retry_seen = r.describe().find("retry=1/8/32/6/2/16/24/") != std::string::npos;
+        }
+        check(retry_seen, "SpecPolicy diagnostics: retry cost counts rounds, windows, fresh observations, discarded warm-up and drafts");
+        // A second slot class keeps its own counters and retry accounting
+        SpecPolicy classes;
+        for (int i = 0; i < 8; ++i) {
+            classes.draft(4);
+            classes.observe(100, 250.0, 3, 2);
+        }
+        for (int i = 0; i < 8; ++i) {
+            classes.draft(8);
+            classes.observe(100, 250.0, 3, 2);
+        }
+        const std::string cs = classes.describe();
+        check(cs.find(" [0: ") == std::string::npos && cs.find(" [2: ") != std::string::npos && cs.find(" [6: ") != std::string::npos && cs.find("win=32/0") != std::string::npos && cs.find("win=64/0") != std::string::npos, "SpecPolicy diagnostics: each slot class keeps its own window counts");
+    }
+
+    {   // SpecPolicy transition and recovery: transition and slow recovery stay out of the steady drafted mean
+        using basalt::program::serve::SpecPolicy;
+        using State = SpecPolicy::State;
+        const auto stp = [](SpecPolicy& p, bool d, double rate, int slots) {
+            const double total = 100.0 / rate;
+            p.observe(100, total, 0.0, d ? 2 * slots : 0, d ? slots : 0, slots, d ? 7 * slots : 0, d ? slots : 0); };
+        {   // plain -> drafted: recovery is not confused with steady throughput
+            SpecPolicy p; bool seen = false, prev = true; int low = 0, rec = 0; double at = 0.0;
+            for (int i = 0; i < 200; ++i) {
+                bool d = p.draft(4); if (!d) seen = true; if (d && seen && !prev) low = 3; prev = d;
+                double r = d ? (low > 0 ? 0.12 : 0.40) : 0.30; if (d && low > 0) --low;
+                stp(p, d, r, 4); int n = p.switch_cost(4).recoveries; if (n > rec) { rec = n; at = p.steady_rate(4, 0); } }
+            auto sc = p.switch_cost(4); check(p.state(4) == State::DRAFTED_STABLE && rec >= 1 && sc.transition_rounds == 1 && sc.recovery_rounds == 3 && std::fabs(at - 0.40) < 0.03 && p.steady_rate(4, 0) > 0.38, "SpecPolicy recovery: plain->drafted recovery stays out of the steady drafted mean"); }
+        {   // drafted -> plain -> drafted: switch cost is charged once
+            SpecPolicy p; bool phase = false, done = false; int low = 0, exp = 0; double exp_ms = 0.0;
+            for (int i = 0; i < 420; ++i) {
+                bool d = p.draft(4); bool in = d && p.recovering(4); if (in && !phase) { phase = true; low = 2; exp = 0; exp_ms = 0.0; }
+                double r = !d ? 0.35 : (phase && !done && in ? (low > 0 ? 0.10 : 0.55) : (phase ? 0.55 : 0.28));
+                if (phase && !done && in) { if (low > 0) --low; exp_ms += 100.0 / r; ++exp; }
+                stp(p, d, r, 4); if (in && phase && p.state(4) == State::DRAFTED_STABLE) done = true; }
+            auto sc = p.switch_cost(4); check(done && sc.recoveries == 1 && sc.last_valid && sc.transition_rounds + sc.recovery_rounds == exp && sc.last_rounds == exp && std::fabs(sc.last_ms - exp_ms) < 1e-6, "SpecPolicy recovery: drafted->plain->drafted switch cost is accounted once"); }
+        {   // slow recovery is held and does not leave the policy stuck in plain
+            SpecPolicy p; bool phase = false; int low = 0, late = 0;
+            for (int i = 0; i < 700; ++i) {
+                bool d = p.draft(4); if (d && p.recovering(4) && !phase) { phase = true; low = 12; }
+                double r = !d ? 0.35 : (phase && low > 0 ? 0.10 : (phase ? 0.55 : 0.28));
+                if (d && phase && low > 0) { --low; } stp(p, d, r, 4); if (i >= 500 && d) ++late; }
+            auto sc = p.switch_cost(4); check(phase && p.state(4) == State::DRAFTED_STABLE && sc.transition_rounds + sc.recovery_rounds >= 12 && sc.recoveries >= 1 && late > 180, "SpecPolicy recovery: slow recovery is held and does not leave the policy stuck in plain"); }
+        {   // fast recovery completes in its first round
+            SpecPolicy p; bool phase = false; int done_at = 0;
+            for (int i = 0; i < 420; ++i) {
+                bool d = p.draft(4); if (d && p.recovering(4) && !phase) phase = true;
+                double r = d ? (phase ? 0.45 : 0.28) : 0.35; bool was = d && p.recovering(4);
+                stp(p, d, r, 4); if (phase && was && !done_at && p.state(4) == State::DRAFTED_STABLE) done_at = 1; }
+            auto sc = p.switch_cost(4); check(phase && p.state(4) == State::DRAFTED_STABLE && done_at == 1 && sc.transition_rounds == 1 && sc.recovery_rounds == 0 && sc.last_rounds == 1, "SpecPolicy recovery: fast recovery completes without waiting for extra rounds"); }
+        {   // naturally low acceptance is steady, not recovery
+            SpecPolicy p; bool phase = false, first = false;
+            for (int i = 0; i < 200; ++i) {
+                bool d = p.draft(4); if (d && p.recovering(4) && !phase) { phase = true; } bool was = d && p.recovering(4);
+                if (d) p.observe(100, 100.0 / 0.28, 0.0, 12, 4, 4, 28, 4); else p.observe(100, 100.0 / 0.35, 0.0, 0, 0, 4, 0, 0);
+                if (phase && was && !p.recovering(4)) first = true; }
+            auto sc = p.switch_cost(4); check(phase && first && sc.transition_rounds == 1 && sc.recovery_rounds == 0 && sc.last_rounds == 1 && p.state(4) == State::PLAIN_STABLE, "SpecPolicy recovery: low natural acceptance is not mistaken for recovery"); }
+        {   // a clear drafted lead stops plain exploration after one run and skips plain retry probes
+            SpecPolicy p; int plain = 0;
+            for (int i = 0; i < 160; ++i) { bool d = p.draft(4); plain += !d; stp(p, d, d ? 0.40 : 0.30, 4); }
+            check(plain == 8 && p.state(4) == State::DRAFTED_STABLE, "SpecPolicy: clear drafted lead stops plain exploration and probes"); }
+        {   // different slot classes keep independent recovery state and cost
+            SpecPolicy p; for (int i = 0; i < 80; ++i) { bool d = p.draft(8); stp(p, d, d ? 0.45 : 0.30, 8); }
+            auto c8 = p.switch_cost(8); int low = 0, exp = 0; double exp_ms = 0.0; bool clean = true;
+            for (int i = 0; i < 400; ++i) {
+                bool d4 = p.draft(4); if (!(d4 && p.recovering(4))) { stp(p, d4, d4 ? 0.28 : 0.35, 4); continue; } low = 5;
+                for (;;) {
+                    bool rec4 = d4 && p.recovering(4); double r = d4 ? 0.45 : 0.35;
+                    if (rec4) { r = low > 0 ? 0.10 : 0.45; if (low > 0) { --low; } exp_ms += 100.0 / r; ++exp; }
+                    stp(p, d4, r, 4); bool d8 = p.draft(8); if (p.recovering(8)) { clean = false; } stp(p, d8, d8 ? 0.45 : 0.30, 8);
+                    if (!p.recovering(4)) break;
+                    d4 = p.draft(4); }
+                break; }
+            auto c4 = p.switch_cost(4), c8b = p.switch_cost(8);
+            clean = clean && p.state(8) == State::DRAFTED_STABLE && c8b.recoveries == c8.recoveries &&
+                    c8b.transition_rounds == c8.transition_rounds && c8b.recovery_rounds == c8.recovery_rounds &&
+                    std::fabs(c8b.last_ms - c8.last_ms) < 1e-9;
+            check(clean && p.state(4) == State::DRAFTED_STABLE && c4.recoveries == 1 && c4.transition_rounds == 1 && c4.recovery_rounds == 5 && c4.last_rounds == exp && std::fabs(c4.last_ms - exp_ms) < 1e-6, "SpecPolicy recovery: 4-slot recovery does not contaminate the 8-slot class"); }
+        {   // a retry closing during recovery neither restarts nor duplicates its cost
+            SpecPolicy p; bool retry = false, cut = false, done = false; int low = 0, exp = 0; double exp_ms = 0.0;
+            for (int i = 0; i < 360 && !done; ++i) {
+                bool d = p.draft(4), rec = d && p.recovering(4); if (rec && !retry) { retry = true; low = 3; exp = 0; exp_ms = 0.0; }
+                double r = d ? (retry ? 0.50 : 0.28) : 0.35;
+                if (rec && retry) { if (low > 0) { r = 0.10; --low; } else r = 0.50; exp_ms += 100.0 / r; ++exp; }
+                stp(p, d, r, 4); if (rec && retry && !cut) { p.draft(1); cut = true; }
+                if (retry && p.state(4) == State::DRAFTED_STABLE) done = true; }
+            auto b = p.switch_cost(4); for (int i = 0; i < 3; ++i) { bool d = p.draft(4); stp(p, d, d ? 0.50 : 0.35, 4); }
+            auto a = p.switch_cost(4); check(done && cut && b.recoveries == 1 && b.transition_rounds + b.recovery_rounds == exp && b.last_rounds == exp && std::fabs(b.last_ms - exp_ms) < 1e-6 && a.recoveries == b.recoveries && a.transition_rounds == b.transition_rounds && a.recovery_rounds == b.recovery_rounds && std::fabs(a.last_ms - b.last_ms) < 1e-9, "SpecPolicy recovery: a retry closing during recovery neither restarts nor duplicates its cost"); }
+        {   // overhead is counted once in switch and recovery cost
+            SpecPolicy sep, fold; bool seen = false, prev = true, same = true; int low = 0; double exp_ms = 0.0;
+            for (int i = 0; i < 200; ++i) {
+                bool ds = sep.draft(4), df = fold.draft(4); same = same && ds == df; if (!ds) { seen = true; } if (ds && seen && !prev) { low = 2; } prev = ds;
+                double r = ds ? (low > 0 ? 0.12 : 0.40) : 0.30; if (ds && low > 0) --low;
+                if (ds && sep.recovering(4)) exp_ms += 100.0 / r;
+                const double total = 100.0 / r; const int off = ds ? 8 : 0, acc = ds ? 4 : 0, dl = ds ? 28 : 0, dw = ds ? 4 : 0;
+                sep.observe(100, total - 1.5, 1.5, off, acc, 4, dl, dw); fold.observe(100, total, 0.0, off, acc, 4, dl, dw); }
+            auto sc = sep.switch_cost(4), fc = fold.switch_cost(4); check(same && sep.describe() == fold.describe() && std::fabs(sc.last_ms - exp_ms) < 1e-6 && std::fabs(fc.last_ms - sc.last_ms) < 1e-9 && std::fabs(fc.transition_ms + fc.recovery_ms - sc.last_ms) < 1e-9, "SpecPolicy recovery: round overhead is counted once in switch and recovery cost"); } }
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor
         basalt::program::serve::DraftCost dc;
         dc.set_experts(384, 8);
@@ -749,7 +970,6 @@ int run_batch_plan_test() {
         check(sum_rows(sh_floor) == 35 && is_exec(35, 35),
               "DraftCost: n > trim_rows(n) keeps the 1-row-per-slot floor executable");
     }
-
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
