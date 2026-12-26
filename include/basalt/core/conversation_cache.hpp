@@ -2,7 +2,8 @@
 // Token equality, image identity, and steering mode are all required for reuse.
 #pragma once
 
-#include "basalt/core/checkpoint_storage.hpp"
+#include "basalt/core/conversation_pool.hpp"
+
 #include "basalt/core/conversation_buffer.hpp"
 #include "basalt/core/conversation_budget.hpp"
 #include "basalt/core/conversation_ids.hpp"

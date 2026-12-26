@@ -205,7 +205,15 @@ bool parse_cgroup_memory_stat(const std::string& text, uint64_t current, CgroupM
 /// Returns false when the required memory.stat counters were unavailable.
 bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64_t& bytes);
 
-/// the RAM this process can get.  `available`: MemAvailable, lowered to the room under the tightest cgroup limit;
+/// What the ZFS cache (ARC) gives back on demand, in bytes, from the text of its arcstats: the buffers its shrinker
+/// reports to the kernel as evictable, down to the cache's minimum size.  These pages belong to ZFS and not to the page
+/// cache, so MemAvailable leaves them out.  0 when a counter is missing.
+uint64_t arc_evictable_bytes(const std::string& arcstats);
+/// The same from a file, by default the system's own (platform::arcstats_path); 0 without ZFS.
+uint64_t arc_evictable_memory(const std::string& path = "");
+
+/// the RAM this process can get.  `available`: MemAvailable plus what the ZFS cache gives back (arc_evictable_bytes),
+/// lowered to the room under the tightest cgroup limit;
 /// `cgroup_limit`: that tightest limit itself (v2 memory.max of the group and its ancestors, or v1
 /// memory.limit_in_bytes), ~0 when there is none - what a container can never exceed.  `pinnable`: the part of
 /// `available` that page-locked memory may take: the CMA pageblocks (the larger of CmaTotal and CmaFree) are left out,
@@ -270,9 +278,13 @@ struct HostMemory {
 /// `<root>/memory/<path>` (memory.limit_in_bytes - memory.usage_in_bytes, clean inactive file cache counted as free),
 /// v2 reads `<root>/<path>` (memory.max, memory.current, memory.stat).  A group not visible here is read at the mount's
 /// root (a container's own namespace); groups without a readable limit add none; no cgroup file or line is MemAvailable
-/// alone.  False when MemAvailable is missing or a visible v2 limit or its memory.stat is malformed.
+/// alone.  A ZFS cache's evictable part counts as available when `meminfo` is the system's own.  False when MemAvailable
+/// is missing or a visible v2 limit or its memory.stat is malformed.
 bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const std::string& self_cgroup = "",
                            const std::string& cgroup_root = "");
+/// The same with the ZFS cache's counters from `arcstats`; "" reads none beside a given `meminfo`.
+bool host_available_memory(HostMemory& m, const std::string& meminfo, const std::string& self_cgroup,
+                           const std::string& cgroup_root, const std::string& arcstats);
 
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.

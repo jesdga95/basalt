@@ -1,15 +1,17 @@
-// Shared storage for the running states of parked conversations.
 #pragma once
 
+#include "basalt/core/conversation_buffer.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <mutex>
-#include <new>
 #include <cstring>
+#include <new>
 #include <utility>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 namespace basalt::core {
