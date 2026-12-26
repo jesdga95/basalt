@@ -271,8 +271,8 @@ __device__ __forceinline__ CnRows cn_rows(const HcFusedArgs& a, int d) {
     return {a.q_inject, a.s_inject, LR, HC, d - CN_G * CN_HS};
 }
 // Warp w's rows [4 w, 4 w + 4) (weights and scales of the half-stream) by two tensor copies into shared memory on
-// bars[w], its scales at CN_SWT per warp; warps past the rows arrive alone.  False: no rows (no w_inject), the barriers
-// untouched.
+// bars[w], its scales at CN_SWT per warp.  False: no rows for this warp (no w_inject, or 4 * warp >= w.nrows), leaving
+// the warp's barrier untouched.
 // dw (non-null, the int8-row form's w_down rows): the rows' scales into dw[0..nrows), read before the dependency wait
 __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint64_t* bars, const CUtensorMap* tm,
                          float* dw = nullptr) {
@@ -281,10 +281,7 @@ __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint6
     if (dw != nullptr && a.i8_down != nullptr && w.row0 < LR && tid < w.nrows)
         dw[tid] = __ldg(reinterpret_cast<const float*>(a.i8_down + (size_t) LR * D) + w.row0 + tid);
     const int warp = tid >> 5, lane = tid & 31;
-    if (4 * warp >= w.nrows) {
-        if (lane == 0) mbar_arrive(&bars[warp]);
-        return true;
-    }
+    if (4 * warp >= w.nrows) return false;
     if (lane == 0) {
         const CUtensorMap* m = w.row0 < LR ? &tm[0] : &tm[2];
         const int y = (w.row0 < LR ? w.row0 : 0) + 4 * warp;
