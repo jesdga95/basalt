@@ -632,14 +632,21 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
            std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(wait_ms))
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     if (d->done.exchange(2) == 0) {
-        err = "the cards did not finish within " + std::to_string(wait_ms) + " ms after an all-reduce timed out";
+        err = "the cards did not finish within " + std::to_string(wait_ms) + " ms during all-reduce recovery";
         return false;
     }
     const cudaError_t e0 = d->e[0], e1 = d->e[1];
     delete d;
     if (e0 != cudaSuccess || e1 != cudaSuccess) {
-        err = std::string("a card failed after an all-reduce timed out: ") +
-              cudaGetErrorString(e0 != cudaSuccess ? e0 : e1);
+        err = "device synchronization failed during all-reduce recovery:";
+        if (e0 != cudaSuccess) {
+            err += " rank 0: ";
+            err += cudaGetErrorString(e0);
+        }
+        if (e1 != cudaSuccess) {
+            err += e0 != cudaSuccess ? "; rank 1: " : " rank 1: ";
+            err += cudaGetErrorString(e1);
+        }
         return false;
     }
     bool ok = true;

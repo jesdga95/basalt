@@ -95,6 +95,12 @@ class EngineBatch:
         def note(slot: int) -> None:     # the slot now holds a start of the prompt: its own run's tokens
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
 
+        def to_read() -> int:
+            return max(1, size() - (max(meets(), default=0) or self._held_of(held)))
+
+        def pass_room() -> int | None:       # what may still pass this read (None: nothing has)
+            return whole - passed if passed else None
+
         def token(t):
             self._prefix_ready(held)
             pending.append(t)
@@ -152,7 +158,8 @@ class EngineBatch:
                 self.slot_cv.notify_all()
 
         def take_control(after_epoch=None):
-            return (yield from self._take_prefix_control(cancel, size(), held, ids, embeddings, sampling,
+            covered = max(meets(), default=0)       # what the slots said last, else the engine's answer to LEFT, when it comes
+            return (yield from self._take_prefix_control(cancel, max(1, size() - covered), covered == 0, held, ids, embeddings, sampling,
                                                          session, pin_session, after_epoch=after_epoch,
                                                          on_restart=restarted))
 
@@ -162,7 +169,8 @@ class EngineBatch:
         holding, born = True, self.gen                  # born: engine generation holding the control lines
         stop_sent = False
         place = self.admission.arrive()   # this request's place in the line for KV room
-        yields, solo_again = 0, 0
+        solo_again = 0
+        whole, passed, passing = 0, 0, 0   # tokens this request had to read, of the reads that passed it, of the one passing now
         carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
         first = []                     # [initial cached prefix, furthest prompt position] across this request's runs
         last0 = self.last              # `last` before this request's first DONE
@@ -219,7 +227,8 @@ class EngineBatch:
                     self._send(f"{head} {ref()}")
                     if stamps is not None:                  # a solo run reads the prompt at once
                         stamps.setdefault("admitted", time.time())
-                    run0, run_size, yield_sent = len(out), size(), False
+                    run0, run_size, yield_sent, reading = len(out), size(), False, to_read()
+                    whole = max(whole, reading)
                     if solo_slot is not None:
                         self._hold(solo_slot, 0)                # the run overwrites what the slot held
                     phase = "solo"
@@ -238,8 +247,8 @@ class EngineBatch:
                             out.append(t)
                             yield t
                         if x is None:                       # heartbeat
-                            if (not yield_sent and not out and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(size(), 2 if solo_slot is None else 1)):
+                            if (not yield_sent and not out and can_yield() and
+                                    (passing := self._shorter_waiting(self._unread(reading), pass_room(), 2 if solo_slot is None else 1))):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
                                         yield_meets = meets()
@@ -372,7 +381,7 @@ class EngineBatch:
                             # PP/PL and DONE prompt_ms share a clock, rounded to different precisions.
                             elapsed = max(self.read_ms, pp.get("ms", 0))
                             yielded_read = (first[0] if first else pp.get("cache", 0), reached, elapsed)
-                            yields += 1
+                            passed += max(passing, self.PASS_MIN)
                             self._release_control()
                             holding = False
                             with self.slot_cv:
@@ -413,6 +422,8 @@ class EngineBatch:
                         stamped = stamps is not None and "admitted" not in stamps
                         if stamped:
                             stamps["admitted"] = time.time()
+                        reading = to_read()
+                        whole = max(whole, reading)
                         self._hold(slot, 0)                     # admission overwrites the slot
                         phase = "admit"
                         self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
@@ -420,13 +431,13 @@ class EngineBatch:
                         asked = False
 
                         def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
-                            nonlocal asked
+                            nonlocal asked, passing
                             # A resumed request can have displayed more than the current engine has read.
                             progress = self.progress
                             if progress:
                                 self._prefix_read(held, progress[0])
-                            if (not asked and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(size())):
+                            if (not asked and can_yield() and not self._ends_soon(reading) and
+                                    (passing := self._shorter_waiting(self._unread(reading), pass_room()))):
                                 self._send(f"BYIELD {slot}")
                                 asked = True
                         for x in self._control(cancel, token, idle=ask_yield, prompt_len=size()):
@@ -604,7 +615,7 @@ class EngineBatch:
                             break
                         return
         finally:
-            if phase == "none" and yields and first and not out:
+            if phase == "none" and passed and first and not out:
                 # A client can leave between reads, including while waiting for KV room. No further DONE follows.
                 self._carry_run(carry, first, last0, True)
             # A closed stream can leave _control suspended. Clear before giving up control,

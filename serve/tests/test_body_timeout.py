@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import socket
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -189,6 +190,188 @@ class BodyTimeout(unittest.TestCase):
         that will not read the body must not wait for it either."""
         elapsed = self.refuse([b"Content-Length: 99999999"])                    # nothing follows the headers
         self.assertLess(elapsed, 1.0, f"the refusal held {elapsed:.1f} s for a body it must not read")
+
+
+class _SpyFile:
+    def __init__(self, events: list, name: str):
+        self.events = events
+        self.name = name
+        self.closed = False
+
+    def flush(self):
+        self.events.append((self.name, "flush"))
+
+    def close(self):
+        self.events.append((self.name, "close"))
+        self.closed = True
+
+
+class _SpySocket:
+    def __init__(self, events: list, chunks: list[bytes], *, shut_err: Exception | None = None):
+        self.events = events
+        self._chunks = list(chunks)
+        self._shut_err = shut_err
+        self.timeouts = []
+
+    def shutdown(self, how: int):
+        self.events.append(("sock", "shutdown", how))
+        if self._shut_err is not None:
+            raise self._shut_err
+
+    def settimeout(self, value: float):
+        self.timeouts.append(value)
+
+    def recv(self, size: int) -> bytes:
+        self.events.append(("sock", "recv", size))
+        if not self._chunks:
+            return b""
+        chunk = self._chunks.pop(0)
+        return chunk[:size]
+
+
+class CloseDrain(unittest.TestCase):
+    @staticmethod
+    def _make_handler_class():
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok,
+                      ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        return handler.make_handler(svc)
+
+    def test_finish_half_closes_and_drains_peer_eof_before_closing_files(self):
+        Handler = self._make_handler_class()
+        events = []
+        h = Handler.__new__(Handler)
+        h.wfile = _SpyFile(events, "wfile")
+        h.rfile = _SpyFile(events, "rfile")
+        h.connection = _SpySocket(events, [b"abc", b"de", b""])
+        h.finish()
+        self.assertEqual(events, [
+            ("wfile", "flush"),
+            ("sock", "shutdown", socket.SHUT_WR),
+            ("sock", "recv", 4096),
+            ("sock", "recv", 4096),
+            ("sock", "recv", 4096),
+            ("wfile", "close"),
+            ("rfile", "close"),
+        ])
+        self.assertTrue(h.wfile.closed)
+        self.assertTrue(h.rfile.closed)
+        self.assertEqual(len(h.connection.timeouts), 3)
+        self.assertTrue(all(0 < t <= handler_body.CLOSE_DRAIN_S for t in h.connection.timeouts))
+
+    def test_finish_joins_disconnect_watcher_before_draining(self):
+        Handler = self._make_handler_class()
+        client, server = socket.socketpair()
+        try:
+            events = []
+            h = Handler.__new__(Handler)
+            h.wfile = _SpyFile(events, "wfile")
+            h.rfile = _SpyFile(events, "rfile")
+            h.connection = server
+            h.cancel = None
+            h.watch_done = None
+            h._client_cancel()
+            watch_thread = h._watch_thread
+            self.assertIsNotNone(watch_thread)
+            client.shutdown(socket.SHUT_WR)
+            with mock.patch.object(handler_body, "CLOSE_DRAIN_S", 0.5):
+                h.finish()
+            self.assertFalse(watch_thread.is_alive())
+            self.assertTrue(h.watch_done.is_set())
+            self.assertTrue(h.wfile.closed)
+            self.assertTrue(h.rfile.closed)
+        finally:
+            client.close()
+            server.close()
+
+    def test_finish_caps_drain_at_close_drain_byte_limit(self):
+        Handler = self._make_handler_class()
+        events = []
+        h = Handler.__new__(Handler)
+        h.wfile = _SpyFile(events, "wfile")
+        h.rfile = _SpyFile(events, "rfile")
+        h.connection = _SpySocket(events, [b"x" * 4096] * 32)
+        with mock.patch.object(handler_body, "CLOSE_DRAIN_MAX", 6000):
+            h.finish()
+        recv_sizes = [ev[2] for ev in events if ev[:2] == ("sock", "recv")]
+        self.assertEqual(recv_sizes, [4096, 1904])
+        self.assertTrue(h.wfile.closed)
+        self.assertTrue(h.rfile.closed)
+
+    def test_finish_caps_drain_at_close_drain_deadline(self):
+        Handler = self._make_handler_class()
+        client, server = socket.socketpair()
+        try:
+            events = []
+            h = Handler.__new__(Handler)
+            h.wfile = _SpyFile(events, "wfile")
+            h.rfile = _SpyFile(events, "rfile")
+            h.connection = server
+            with mock.patch.object(handler_body, "CLOSE_DRAIN_S", 0.15):
+                t0 = time.monotonic()
+                h.finish()
+                elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.1)
+            self.assertLess(elapsed, 1.0)
+            client.settimeout(1.0)
+            self.assertEqual(client.recv(16), b"")
+            self.assertTrue(h.wfile.closed)
+            self.assertTrue(h.rfile.closed)
+        finally:
+            client.close()
+            server.close()
+
+    def test_finish_skips_drain_when_half_close_fails(self):
+        Handler = self._make_handler_class()
+        events = []
+        h = Handler.__new__(Handler)
+        h.wfile = _SpyFile(events, "wfile")
+        h.rfile = _SpyFile(events, "rfile")
+        h.connection = _SpySocket(events, [b"ignored"], shut_err=OSError("not connected"))
+        h.finish()
+        self.assertEqual(events, [
+            ("wfile", "flush"),
+            ("sock", "shutdown", socket.SHUT_WR),
+            ("wfile", "close"),
+            ("rfile", "close"),
+        ])
+
+    def test_unread_request_body_does_not_reset_early_response(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "hello", max_context=4096), tok,
+                      ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        try:
+            entered_finish = threading.Event()
+            orig_finish = httpd.RequestHandlerClass.finish
+
+            def tracked_finish(req_handler):
+                entered_finish.set()
+                return orig_finish(req_handler)
+
+            httpd.RequestHandlerClass.finish = tracked_finish
+            head = (b"POST /v1/chat/completions HTTP/1.1" + CRLF + b"Host: forbidden.invalid" + CRLF
+                    + b"Content-Type: application/json" + CRLF + b"Content-Length: 4096" + CRLF + CRLF)
+            for _ in range(5):
+                entered_finish.clear()
+                with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=10) as s:
+                    s.sendall(head)
+                    self.assertTrue(entered_finish.wait(timeout=5.0))
+                    self.assertEqual(s.recv(1, socket.MSG_PEEK), b"H")
+                    s.sendall(b"x" * 4096)
+                    s.shutdown(socket.SHUT_WR)
+                    data = b""
+                    while True:
+                        piece = s.recv(65536)
+                        if not piece:
+                            break
+                        data += piece
+                resp_head, _, body = data.partition(CRLF + CRLF)
+                self.assertEqual(int(resp_head.split(b" ", 2)[1]), 403)
+                self.assertEqual(json.loads(body)["error"]["type"], "forbidden")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":
