@@ -87,33 +87,49 @@ int main() {
           "redraw counters differ from original pick counter");
 
     int refused = 0, mask_y1 = 0, mask_y2 = 0, bias_y1 = 0, bias_y2 = 0;
+    int mask_all_y1 = 0, mask_all_y2 = 0, bias_all_y1 = 0, bias_all_y2 = 0;
     for (int i = 0; i < trials; ++i) {
         const uint64_t ctr = (uint64_t) i + 1000ull;
-        if (pick_from_probs(host_philox_uniform(seed, ctr), probs, false) != 0) continue;
+        const int first = pick_from_probs(host_philox_uniform(seed, ctr), probs, false);
+        if (first != 0) {
+            if (first == 1) { ++mask_all_y1; ++bias_all_y1; }
+            else if (first == 2) { ++mask_all_y2; ++bias_all_y2; }
+            continue;
+        }
         ++refused;
         const int ym = pick_from_probs(host_philox_uniform(seed, redraw_counter(ctr, true, false)), probs, true);
         const int yb = pick_from_probs(host_philox_uniform(seed, redraw_counter(ctr, false, true)), probs, true);
-        if (ym == 1) ++mask_y1;
-        else if (ym == 2) ++mask_y2;
-        if (yb == 1) ++bias_y1;
-        else if (yb == 2) ++bias_y2;
+        if (ym == 1) { ++mask_y1; ++mask_all_y1; }
+        else if (ym == 2) { ++mask_y2; ++mask_all_y2; }
+        if (yb == 1) { ++bias_y1; ++bias_all_y1; }
+        else if (yb == 2) { ++bias_y2; ++bias_all_y2; }
     }
 
     const double p_mask_1 = refused > 0 ? (double) mask_y1 / (double) refused : -1.0;
     const double p_mask_2 = refused > 0 ? (double) mask_y2 / (double) refused : -1.0;
     const double p_bias_1 = refused > 0 ? (double) bias_y1 / (double) refused : -1.0;
     const double p_bias_2 = refused > 0 ? (double) bias_y2 / (double) refused : -1.0;
+    const double p_mask_all_1 = (double) mask_all_y1 / (double) trials;
+    const double p_mask_all_2 = (double) mask_all_y2 / (double) trials;
+    const double p_bias_all_1 = (double) bias_all_y1 / (double) trials;
+    const double p_bias_all_2 = (double) bias_all_y2 / (double) trials;
 
     std::printf("redraw_counter_test (trials=%d, refused=%d, target P(y=1)=%.4f, P(y=2)=%.4f):\n",
                 trials, refused, target, 1.0 - target);
-    std::printf("  mask redraw: P(y=1)=%.4f P(y=2)=%.4f (err=%+.4f)\n", p_mask_1, p_mask_2, p_mask_1 - target);
-    std::printf("  bias redraw: P(y=1)=%.4f P(y=2)=%.4f (err=%+.4f)\n", p_bias_1, p_bias_2, p_bias_1 - target);
+    std::printf("  mask redraw:  P(y=1)=%.4f P(y=2)=%.4f (err=%+.4f)\n", p_mask_1, p_mask_2, p_mask_1 - target);
+    std::printf("  mask overall: P(y=1)=%.4f P(y=2)=%.4f (err=%+.4f)\n", p_mask_all_1, p_mask_all_2, p_mask_all_1 - target);
+    std::printf("  bias redraw:  P(y=1)=%.4f P(y=2)=%.4f (err=%+.4f)\n", p_bias_1, p_bias_2, p_bias_1 - target);
+    std::printf("  bias overall: P(y=1)=%.4f P(y=2)=%.4f (err=%+.4f)\n", p_bias_all_1, p_bias_all_2, p_bias_all_1 - target);
 
     check(refused > 7000 && refused < 9000, "expected ~40% refused picks");
     check(std::fabs(p_mask_1 - target) < 0.015, "mask redraw P(y=1) matches 0.35/0.60");
     check(std::fabs(p_mask_2 - (1.0 - target)) < 0.015, "mask redraw P(y=2) matches 0.25/0.60");
+    check(std::fabs(p_mask_all_1 - target) < 0.010, "mask overall P(y=1) matches 0.35/0.60");
+    check(std::fabs(p_mask_all_2 - (1.0 - target)) < 0.010, "mask overall P(y=2) matches 0.25/0.60");
     check(std::fabs(p_bias_1 - target) < 0.015, "bias redraw P(y=1) matches 0.35/0.60");
     check(std::fabs(p_bias_2 - (1.0 - target)) < 0.015, "bias redraw P(y=2) matches 0.25/0.60");
+    check(std::fabs(p_bias_all_1 - target) < 0.010, "bias overall P(y=1) matches 0.35/0.60");
+    check(std::fabs(p_bias_all_2 - (1.0 - target)) < 0.010, "bias overall P(y=2) matches 0.25/0.60");
 
     // Greedy argmax does not consult the counter.
     check(pick_greedy(probs, true) == 1, "greedy redraw picks token 1");
