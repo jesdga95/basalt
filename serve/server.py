@@ -688,7 +688,7 @@ def main() -> int:
                                         cards=list if a.mock_engine else machine_cards)
     shared.config_text = ConfigText(shared.config_editor)
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
-                    queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
+                    queue_timeout=a.queue_timeout, pool_spread=a.pool_spread, allow_shared=a.co_resident)
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
@@ -814,12 +814,15 @@ def main() -> int:
         services = list(router.services)
         if not services:
             return no_models()
-        refusal = co_resident_refusal(a.max_loaded_models, {s.model: router.cards(s) for s in services})
+        co_resident = a.co_resident
+        refusal = None if co_resident else co_resident_refusal(a.max_loaded_models,
+                                                               {s.model: router.cards(s) for s in services})
         if refusal:
             return give_up(refusal)
         if a.max_loaded_models > 1:
-            print(tagged("models", f"up to {a.max_loaded_models} loaded at once, one per card; the least recently used "
-                                   f"idle one makes room"), flush=True)
+            print(tagged("models", f"up to {a.max_loaded_models} loaded at once, "
+                                   f"{'models may share a card' if co_resident else 'one per card'}; the least recently "
+                                   f"used idle one makes room"), flush=True)
         try:
             if a.model_cache_mib and len(services) > 1:
                 router.set_cache(*model_cache_plan(a, services))
