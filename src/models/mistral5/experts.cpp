@@ -557,24 +557,28 @@ void TierExperts::issue_copies() {
 
 void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
-    if (!p.off) {
-        // launch_peers posts a direct-peer job for the window regardless of residency; settle it
-        // here too or the single mailbox can be overrun by the next window's post.
-        if (p.direct_on) {
-            if (std::string e; !p.pd->settle(e)) p.fail(e);
+    // launch_peers posts a direct-peer job for the window regardless of residency, so both paths
+    // settle it here or the single mailbox can be overrun by the next window's post. end() can
+    // throw from its wait check; latch that through fail() and always clear direct_on, so no
+    // later window reuses unfenced buffers.
+    auto finish_direct = [&]() {
+        if (!p.direct_on) return;
+        if (std::string e; !p.pd->settle(e)) p.fail(e);
+        try {
             p.pd->end(stream);
-            p.direct_on = false;
+        } catch (const std::exception& ex) {
+            p.fail(ex.what());
         }
+        p.direct_on = false;
+    };
+    if (!p.off) {
+        finish_direct();
         p.tier->record_resident_routes((int64_t) rows * p.k * p.learn_layers);
         return;
     }
     p.log_rows = rows;
     p.log_copies = p.copies.ready();
-    if (p.direct_on) {
-        if (std::string e; !p.pd->settle(e)) p.fail(e);
-        p.pd->end(stream);
-        p.direct_on = false;
-    }
+    finish_direct();
     std::fill(p.row_kept.begin(), p.row_kept.end(), (uint8_t) 0);
     if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, p.log_bytes(rows), cudaMemcpyDeviceToHost, stream);
         ce != cudaSuccess)
