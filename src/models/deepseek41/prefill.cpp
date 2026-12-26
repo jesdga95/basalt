@@ -639,8 +639,11 @@ private:
         const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
         if (narrow_ > 0 && T - cut > narrow_) return fail("deepseek41: " + std::to_string(T - cut) + " rows of a chunk past the cut, the second card holds " + std::to_string(narrow_));
         const int n_run = cut == T ? yl + 1 : g_.n_layers;
+        // Nothing reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
+        // attention has written the cache, the chunk is done. A dump still gets all of it.
+        const int n_ffn = cut == T ? yl : g_.n_layers - (dump_dir_.empty() ? 1 : 0);
         {
-            std::vector<int> layer_tokens((size_t) (cut == T ? yl : g_.n_layers));
+            std::vector<int> layer_tokens((size_t) n_ffn);
             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
@@ -746,7 +749,7 @@ private:
             // lab: LAB_NARROW: the second card's buffers of the rows that go on begin with the first of those
             const size_t aside = narrow_ > 0 && card == 1 ? (size_t) r1 : 0;
             float *const x2 = cd.x2 - aside * 4 * n, *const attn = cd.attn - aside * n;
-            if (cd.ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
+            if (cd.ffn && il < n_ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
             if (layer_tap && segs_.empty()) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
             for (const Seg& s : segs_)
                 if (const int off = std::max(0, r0 - s.r0); s.p->tap && off < s.n) s.p->tap(il, cd.x + (size_t) (s.r0 + off) * 4 * n, s.n - off, st);
@@ -773,7 +776,7 @@ private:
                     return fail(err);
             }
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
-            if (Tf > 0) {
+            if (Tf > 0 && il < n_ffn) {
                 dump_rows("attn_out", il, pos0 + r1, Tf, attn + (size_t) r1 * n, n, card);
                 hc_post(attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, x2 + (size_t) r1 * 4 * n, st);
 
