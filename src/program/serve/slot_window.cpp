@@ -204,12 +204,12 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                 std::vector<float> lg((size_t) n_vocab);
                 for (int t = 0; t < T; ++t) {
                     if (const basalt::model::Result r = s.copy_logits(t, lg.data()); !r.ok()) {
-                        std::printf("ERR %s\n", r.message.c_str());
+                        emit_err("%s", r.message.c_str());
                         return false;
                     }
                     std::string gerr;
                     if (!sl.gate->score(sl.p + t, std::vector<float>(lg), gerr)) {
-                        std::printf("ERR %s\n", gerr.c_str());
+                        emit_err("%s", gerr.c_str());
                         return false;
                     }
                 }
@@ -399,7 +399,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             const bool ok = sl.gate->finish(gerr);
             sl.gate.reset();
             if (!ok) {
-                std::printf("ERR %s\n", gerr.c_str());
+                emit_err("%s", gerr.c_str());
                 return false;
             }
             sl.gap_armed = false;

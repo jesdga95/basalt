@@ -49,7 +49,6 @@ Flow Request::execute() {
             runtime_.admit_slot = -1;
             if (!leave_in_slot()) {
                 emit_err("%s", runtime_.err.c_str());
-                std::fflush(stdout);
                 return Flow::error;
             }
             runtime_.release_unheld_slots();   // what the request's slot no longer keeps goes back to the KV pool
