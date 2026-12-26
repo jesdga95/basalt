@@ -658,7 +658,7 @@ class EngineBatch:
             raise
         finally:
             drain = None
-            solo_tokens = len(out) - run0 if phase == "solo" else 0
+            delivered = len(out) - run0 if phase == "solo" else len(out) - admit0 if phase == "admit" else 0
             try:
                 # A closed stream can leave _control suspended. Clear before giving up control,
                 # never from a decoding slot while another request could be reading.
@@ -674,10 +674,10 @@ class EngineBatch:
                     admit_line = None
                     if phase == "solo":
                         self._send("STOP")
-                        self._drain_control("DONE", born=born)
+                        self._drain_control("DONE", born=born, state=runs.state)
                     elif phase == "admit":
                         self._send("STOP")
-                        admit_line = self._drain_control(("BADM", "BWAIT"), born=born)
+                        admit_line = self._drain_control(("BADM", "BWAIT"), born=born, state=runs.state)
                         if admit_line and admit_line.startswith("BADM ") and admit_line.split()[2:3] in (["1"], ["2"]):
                             sync_resume(admit0)
                             # The control drain can consume the admission token before BADM.
@@ -712,10 +712,10 @@ class EngineBatch:
                     elif phase == "slot" and runs.has_result():
                         # A restart while suspended at yield leaves only the old child's admission and BT windows.
                         runs.state.last = self._slot_result(runs.state.last, received, "cancel")
-            # A restarted child cannot send DONE for the solo continuation. Count the tokens
+            # A restarted child cannot send DONE for a continuation. Count the tokens
             # already delivered only if the last record still belongs to the previous pass.
-            if solo_tokens and runs.state.last is runs.totals["carried_last"]:
-                runs.totals["generated"] += solo_tokens
+            if delivered and runs.state.last is runs.totals["carried_last"]:
+                runs.totals["generated"] += delivered
                 runs.state.last["finish"] = "cancel" if cancel.is_set() else "error"
             # Wait outside slot_cv. The reader needs it to deliver BDONE.
             self._finish_batch(runs, drain, cancel, stamp_eff)

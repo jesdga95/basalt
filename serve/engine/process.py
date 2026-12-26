@@ -742,36 +742,39 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
                 self.starting = False
                 self.slot_cv.notify_all()
 
-    def _parse_done(self, line):
+    def _parse_done(self, line, *, state=None):
+        # A control drain can run on behalf of a request on another thread.
+        if state is None or (self.batch and state is self._batch_stats):
+            state = self
         f = line.split()
-        self.read_ms = getattr(self, "read_ms", 0.0) + float(f[3])
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
-        pp = self.prompt_progress() if hasattr(self, "prompt_progress") else {}
+        state.read_ms = getattr(state, "read_ms", 0.0) + float(f[3])
+        state.last = last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
+                             "decode_ms": float(f[4]), "finish": f[5]}
+        pp = self.prompt_progress() if state is self and hasattr(self, "prompt_progress") else {}
         if pp.get("cap"):
-            self.last["effective_cap"] = pp["cap"]
+            last["effective_cap"] = pp["cap"]
         if pp.get("prompt"):
-            self.last["effective_prompt"] = pp["prompt"]
+            last["effective_prompt"] = pp["prompt"]
         if len(f) >= 9:                                   # conversation cache fields
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+            last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
+            last.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 13:                                  # decode lookups read from the expert file
-            self.last.update(file_reads=int(f[12]))
+            last.update(file_reads=int(f[12]))
         if len(f) >= 15:                                  # prompt tokens actually read
             read_n = int(f[14])
-            self.last.update(prompt_read=read_n)
-            self.read_tokens = (getattr(self, "read_tokens", None) or 0) + read_n
+            last.update(prompt_read=read_n)
+            state.read_tokens = (getattr(state, "read_tokens", None) or 0) + read_n
         if len(f) >= 16:                                  # experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
+            last.update(offloaded=int(f[15]))
         if len(f) >= 17:                                  # decode windows of this run
-            self.last.update(windows=int(f[16]))
+            last.update(windows=int(f[16]))
         if len(f) >= 18:                                  # the run's net prompt read: RESUME to the read's end
-            read_ms, read_n = float(f[17]), self.last["prompt_read"]
-            self.last.update(read_ms=read_ms, read_n=read_n)
-            prior_ms, prior_n = self.net_read or (0.0, 0)
-            self.net_read = prior_ms + read_ms, prior_n + read_n
-        if REQUEST_LINES and not getattr(self, "batch", 0):
+            read_ms, read_n = float(f[17]), last["prompt_read"]
+            last.update(read_ms=read_ms, read_n=read_n)
+            prior_ms, prior_n = state.net_read or (0.0, 0)
+            state.net_read = prior_ms + read_ms, prior_n + read_n
+        if REQUEST_LINES and state is self and not getattr(self, "batch", 0):
             self._echo_request()
 
     def request_lines(self):
