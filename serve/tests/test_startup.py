@@ -190,6 +190,45 @@ class Waiting(Up):
         self.assertEqual(self.chat("b.basalt")[0], 503)
 
 
+class FileAndAlias(Up):
+    names = [(None, "a.basalt"), ("a.basalt", "b.basalt")]
+
+    def chat(self):
+        return self.call(
+            "POST",
+            "/v1/chat/completions",
+            {"model": "a.basalt", "messages": MSGS, "max_tokens": 32},
+        )
+
+    def test_the_alias_answers_even_when_the_file_registered_first(self):
+        first = service("Alpha")
+        first.engine.model_path = "/packs/a.basalt"
+        self.router.add_service(first, 0)
+        with mock.patch("serve.router.REGISTER_WAIT_S", 0):
+            self.assertEqual(self.chat()[0], 503)
+        self.register(1, "a.basalt")
+        self.registry.finish()
+        status, body, _ = self.chat()
+        self.assertEqual((status, body["model"]), (200, "a.basalt"))
+
+    def test_a_failed_alias_never_sends_the_request_to_the_file(self):
+        self.register(0, "Alpha")
+        self.registry.failed(1, "bad pack")
+        self.registry.finish()
+        status, body, _ = self.chat()
+        self.assertEqual(status, 503)
+        self.assertIn("a.basalt did not start: bad pack", body["error"]["message"])
+        self.assertEqual(self.call("GET", "/props?model=a.basalt")[0], 404)
+
+    def test_a_failed_file_does_not_block_the_alias(self):
+        self.registry.failed(0, "bad pack")
+        self.register(1, "a.basalt")
+        self.registry.finish()
+        self.assertEqual(self.call("GET", "/v1/models/a.basalt")[1]["status"]["value"], "loaded")
+        status, body, _ = self.chat()
+        self.assertEqual((status, body["model"]), (200, "a.basalt"))
+
+
 class RegistryRules(unittest.TestCase):
     def test_wait_outcomes(self):
         r = Registry([("A", "a"), ("B", "b")])
