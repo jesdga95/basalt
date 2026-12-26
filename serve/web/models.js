@@ -395,6 +395,8 @@ const refreshBtn = document.getElementById("mcat-refresh");
 if (refreshBtn) refreshBtn.addEventListener("click", refresh);
 const gridEl = $("#mcat-grid");
 if (gridEl) { gridEl.addEventListener("click", onAction); gridEl.addEventListener("toggle", onToggle, true); }
+const localList = $("#mcat-local");
+if (localList) localList.addEventListener("click", onAction);
 const dirEl = $("#mcat-dir");
 if (dirEl) {
   dirEl.addEventListener("click", onDirAction);
