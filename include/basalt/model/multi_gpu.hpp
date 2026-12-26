@@ -22,6 +22,7 @@ struct GpuCards {
         int index = 0;                  ///< the number the user types for it in gpu
         std::string label;              ///< "GPU 1 (RTX 5060 Ti)", that number and the name
         uint64_t free = 0;              ///< bytes free at start, before any load
+        uint64_t tensor_keep = 0;       ///< planned bytes still needed after the last tensor slot
     };
     program::GpuMode mode = program::GpuMode::One;
     std::vector<Card> cards;
