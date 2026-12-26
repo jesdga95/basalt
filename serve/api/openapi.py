@@ -102,7 +102,7 @@ def _schemas() -> dict:
                                   {"type": "null"}]},
             "name": {"type": "string"}, "tool_call_id": {"type": "string"},
             "tool_calls": {"type": "array", "items": {"type": "object"}},
-            "reasoning_content": {"type": "string"}}, "required": ["role"]},
+            "reasoning_content": {"type": "string"}, "reasoning": {"type": "string"}}, "required": ["role"]},
         "Tool": {"type": "object", "properties": {
             "type": {"type": "string", "enum": ["function", "custom"]},
             "name": {"type": "string"}, "description": {"type": "string"},

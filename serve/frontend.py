@@ -709,10 +709,12 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
         out = {"role": role, "content": _parts_of(m.get("content"))}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
-        rc = m.get("reasoning_content")
+        # an earlier turn's thinking: clients and gateways send it under either name
+        name = "reasoning" if m.get("reasoning_content") is None else "reasoning_content"
+        rc = m.get(name)
         if rc is not None:
             if not isinstance(rc, str):
-                raise ValueError("reasoning_content must be a string")
+                raise ValueError(f"{name} must be a string")
             if rc:
                 out["reasoning_content"] = rc
         if m.get("tool_calls"):
