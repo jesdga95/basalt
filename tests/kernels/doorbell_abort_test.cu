@@ -2,6 +2,7 @@
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/elementwise.hpp"
 
+#include <cuda/atomic>
 #include <cuda_runtime.h>
 
 #include <chrono>
