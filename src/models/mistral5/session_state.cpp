@@ -136,10 +136,21 @@ model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 
 uint64_t Session::kv_room_wanted(int64_t positions) {
     if (m_.tp2() ? tp_prompt_->began() : prompt_->began()) return 0;
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    const auto net_grow = [](uint64_t g, uint64_t held) { return g > held ? g - held : 0; };
+    const auto rel_of = [](const core::SharedKvPool& pool) {
+        const auto& res = pool.reservoir;
+        return idle_kv_releasable_vram(res.active(), res.owned_pages(), res.floor_pages(), res.granule());
+    };
     if (m_.tp2()) {
         TpExpertStore* const ex = m_.tp_experts();
         if (!ex) return 0;
-        const auto net_grow = [](uint64_t g, uint64_t held) { return g > held ? g - held : 0; };
+        // Held reservoir floor pages serve growth without allocating new device VRAM.
+        const uint64_t grow0 = positions > backed_ ? net_grow(pk_.growth(positions), m_.kv_pool(0).reservoir.free_bytes()) : 0;
+        const uint64_t grow1 = positions > backed_ ? net_grow(r1_.pk.growth(positions), m_.kv_pool(1).reservoir.free_bytes()) : 0;
+        const bool help0 = grow0 > 0 || rel_of(m_.kv_pool(0)) > 0;
+        const bool help1 = grow1 > 0 || rel_of(m_.kv_pool(1)) > 0;
+        if (!help0 && !help1) return 0;
         size_t fr[2] = {}, tot[2] = {};
         bool ok[2] = {};
         m_.tp_worker().run_pair(
@@ -153,12 +164,9 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
                 if (!ok[1]) cudaGetLastError();
             });
         if (!ok[0] || !ok[1]) return 0;
-        // Held reservoir floor pages serve growth without allocating new device VRAM.
-        const uint64_t grow0 = positions > backed_ ? net_grow(pk_.growth(positions), m_.kv_pool(0).reservoir.free_bytes()) : 0;
-        const uint64_t grow1 = positions > backed_ ? net_grow(r1_.pk.growth(positions), m_.kv_pool(1).reservoir.free_bytes()) : 0;
         const uint64_t after0 = fr[0] > grow0 ? fr[0] - grow0 : 0;
         const uint64_t after1 = fr[1] > grow1 ? fr[1] - grow1 : 0;
-        if (const uint64_t closed = ex->closed_wanted(after0, after1); closed > 0) return closed;
+        if (const uint64_t closed = ex->closed_wanted(help0 ? after0 : kMax, help1 ? after1 : kMax); closed > 0) return closed;
         if (!ex->frozen()) {
             const uint64_t fl = ex->free_floor();
             uint64_t need = 0;
@@ -170,13 +178,14 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
     }
     core::ExpertTier* const t = m_.tier();
     if (!t) return 0;
+    const uint64_t grow = positions > backed_ ? net_grow(pk_.growth(positions), m_.kv_pool().reservoir.free_bytes()) : 0;
+    if (grow == 0 && rel_of(m_.kv_pool()) == 0) return 0;
     const core::OnDevice on(m_.device());
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();
         return 0;
     }
-    const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
     const uint64_t avail = free_b + m_.experts()->copy_bytes() + m_.idle_kept_bytes(this);
     const uint64_t after = avail > grow ? avail - grow : 0;
     if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;

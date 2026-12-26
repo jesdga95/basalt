@@ -21,6 +21,17 @@ inline bool idle_kv_vram_satisfied(uint64_t need_vram, uint64_t keep_free, uint6
     return keep_free <= avail && need_vram <= avail - keep_free;
 }
 
+// Maximum raw CUDA VRAM bytes that trimming idle slots can release back to the driver above a KV reservoir floor
+// (UINT64_MAX when no reservoir is active; 0 while owned_pages <= floor_pages so trimming only recycles floor pages).
+inline uint64_t idle_kv_releasable_vram(bool reservoir_active, uint64_t owned_pages, uint64_t floor_pages,
+                                        uint64_t granule) {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    if (!reservoir_active) return kMax;
+    if (owned_pages <= floor_pages) return 0;
+    const uint64_t above = owned_pages - floor_pages;
+    return granule > 0 && above > kMax / granule ? kMax : above * granule;
+}
+
 // Stop freeing idle slots into a full KV reservoir floor when the caller needs raw VRAM outside it.
 inline bool idle_kv_stop_for_reservoir_floor(bool count_reservoir, uint64_t need_pool, uint64_t need_vram,
                                              uint64_t keep_free, bool reservoir_active, uint64_t owned_pages,
