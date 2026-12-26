@@ -915,6 +915,8 @@ target_link_libraries(m5_mx_bench PRIVATE kernels ${_gpu_runtime_target})
 # The prompt path's GDN and gating projection at 64 value heads (the Ornith-1.5-122B's GDN): the gating
 # projection on BF16 rows against a double reference of its definition, and the chunked recurrence (FP32 and
 # BF16 activations) against the gated delta rule in its recurrent form in double precision.
+# a card before sm_90 builds no GDN or gating kernels: these tests call them
+if(BASALT_CUDA_CC GREATER_EQUAL 90)
 add_executable(gdn_gating_proj_parity tests/kernels/gdn_gating_proj_parity.cpp)
 target_link_libraries(gdn_gating_proj_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gdn_gating_proj_parity COMMAND gdn_gating_proj_parity 64 3072)
@@ -925,3 +927,4 @@ target_link_libraries(gdn_prompt_ref_parity PRIVATE kernels ${_gpu_runtime_targe
 basalt_gpu_test(NAME gdn_prompt_ref_parity COMMAND gdn_prompt_ref_parity 64)
 basalt_gpu_test(NAME gdn_prompt_ref_parity_32 COMMAND gdn_prompt_ref_parity 32)
 set_tests_properties(gdn_prompt_ref_parity gdn_prompt_ref_parity_32 PROPERTIES SKIP_RETURN_CODE 77)
+endif()
