@@ -3,7 +3,6 @@ import base64
 import io
 import json
 import urllib.error
-import urllib.request
 from unittest.mock import patch
 
 import pytest
@@ -13,7 +12,7 @@ from serve.api.openapi import spec
 from serve.frontend import _image_source
 from serve.image_ids import ImageIds
 from serve.tests.test_image_ids import request
-from serve.tests.test_openapi_image_ids import HEADER, REFERENCE, validator
+from serve.tests.test_openapi_image_ids import REFERENCE, validator
 
 
 def picture(fmt="PNG", orientation=None):
@@ -119,32 +118,59 @@ def test_upload_access_checks_apply_and_missing_id_is_rejected():
         assert not schema.is_valid({**REFERENCE, "uuid_crop": [0, -1, 1, 1]})
 
 
-def test_http_reference_in_a_tool_result():
+@pytest.fixture
+def image_server():
     from serve.tests.test_openapi_image_ids import ImageContractOverHttp
     server = ImageContractOverHttp()
     server.setUp()
     try:
         server.service.vision = Reader(picture())
-        def post(path, payload, token=None):
-            headers = {"Content-Type": "application/json"}
-            if token:
-                headers[HEADER] = token
-            req = urllib.request.Request(server.base + path, json.dumps(payload).encode(), headers)
-            with urllib.request.urlopen(req, timeout=5) as res:
-                return res.headers[HEADER], res.read()
-
-        session, _ = post("/v1/chat/completions", {"model": "mock", **request("frame", "https://example.com/a")})
-        ref = {"type": "image", "uuid": "frame", "uuid_crop": [1, 2, 4, 6]}
-        payload = {"model": "mock", "max_tokens": 8, "messages": [
-            {"role": "assistant", "content": [{"type": "tool_use", "id": "c", "name": "screen", "input": {}}]},
-            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": [ref]}]}]}
-        echoed, _ = post("/v1/messages", payload, session)
-        assert session == echoed
-        data = server.seen[-1][-1]["content"][0]["source"]
-        assert Image.open(io.BytesIO(base64.b64decode(data.split(",")[1]))).size == (3, 4)
-        ref["uuid_crop"][2] = 19
-        with pytest.raises(urllib.error.HTTPError) as exc:
-            post("/v1/messages", payload, session)
-        assert exc.value.code == 400
+        body = {"model": "mock", **request("frame", "https://example.com/a")}
+        session, _ = server._post("/v1/chat/completions", body)
+        assert session
+        yield server, session
     finally:
         server.tearDown()
+
+
+def pixels(messages):
+    source = messages[-1]["content"][0]["source"]
+    return base64.b64decode(source.split(",")[1])
+
+
+def test_http_reference_in_a_tool_result(image_server):
+    server, session = image_server
+    ref = {"type": "image", "uuid": "frame", "uuid_crop": [1, 2, 4, 6]}
+    payload = {"model": "mock", "max_tokens": 8, "messages": [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "c", "name": "screen", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": [ref]}]}]}
+    echoed, _ = server._post("/v1/messages", payload, session)
+    assert session == echoed
+    assert Image.open(io.BytesIO(pixels(server.seen[-1]))).size == (3, 4)
+    ref["uuid_crop"][2] = 19
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        server._post("/v1/messages", payload, session)
+    assert exc.value.code == 400
+
+
+def test_responses_tool_crop_matches_token_count_and_preserves_original(image_server):
+    server, session = image_server
+    ref = {"type": "input_image", "uuid": "frame", "image_url": None, "uuid_crop": [1, 2, 4, 6]}
+    body = {"model": "mock", "max_output_tokens": 16, "input": [
+        {"role": "user", "content": "read"},
+        {"type": "function_call", "name": "screen", "call_id": "c", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c", "output": [ref]}]}
+    echoed, _ = server._post("/v1/responses", body, session)
+    assert echoed == session
+    crop = pixels(server.seen[-1])
+    assert Image.open(io.BytesIO(crop)).size == (3, 4)
+    counted = []
+    server.service.count_media_tokens = lambda *args: counted.append(args[0]) or 37
+    count = {"model": "mock", "messages": [{"role": "user", "content": [ref]}]}
+    echoed, data = server._post("/v1/messages/count_tokens", count, session)
+    assert echoed == session and json.loads(data) == {"input_tokens": 37}
+    assert pixels(counted[0]) == crop
+    del ref["uuid_crop"]
+    server._post("/v1/responses", body, session)
+    assert pixels(server.seen[-1]) == picture()
+    assert server.service.vision.reads == 1
