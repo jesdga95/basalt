@@ -2,8 +2,10 @@
 
 `GET /metrics?format=prometheus` (or an `Accept: text/plain` scrape) answers the server's figures in Prometheus text
 format ([the stats page](running.md#the-stats-page)). This page lists the figures that size a shared server: how many requests run at
-once, how long they wait, whether the KV cache has room, and how much GPU memory that takes. Every per-model metric
-carries `model_name`; a pool of replicas of one model reports one series, its replicas' figures summed.
+once, how long they wait, whether the KV cache has room, and how much GPU memory that takes;
+[the console's figures](#the-console-figures) below list what the server also renders of the console's own panes. A per-model
+metric carries `model_name`, and a pool of replicas of one model reports one series, its replicas' figures summed; the
+host's figures carry no `model_name`, as they describe the machine, not a model.
 
 ## The metrics
 
@@ -58,6 +60,86 @@ An engine that restarts, unloads or sleeps keeps them.
 | `basalt_gpu_memory_used_bytes_peak{gpu,name}` | `basalt_gpu_memory_used_bytes` |
 
 The marks are sampled once a second and at every scrape, so a burst shorter than a second can fall between samples.
+
+## The console's figures
+
+`/metrics` carries most of the console's own figures too: the per-request token sizes, the session's bests and cost, the
+weights by where they live, every slot's live and last-request figures, and the hardware the cards and the host report.
+Not everything the console shows is a metric — the console composes some figures in the browser from the requests
+history — but everything below is rendered by the server itself. These gauges read like the console at the scrape's
+instant; the counters and histograms accumulate since the server started, but the token counters
+(`basalt_prompt_tokens_total`, `basalt_generation_tokens_total`, `basalt_prefix_cache_hit_tokens_total` and
+`basalt_prefix_cache_query_tokens_total`), `basalt_cost_usd_total` and `basalt_uptime_seconds` follow the totals
+window instead. A figure the engine never reported stays out of the output
+rather than reading as a zero of its own; which families appear depends on the model and the hardware, as each row
+says. The hardware block is emitted once per scrape, from the first model entry the scrape processes.
+
+Per-request token sizes, by finished request:
+
+| Metric | Type | What it is |
+| --- | --- | --- |
+| `basalt_api_requests_total{endpoint}` | counter | Finished requests by API path, e.g. `/v1/chat/completions`. |
+| `basalt_request_prompt_tokens` | histogram | Prompt tokens per finished request. Buckets from 16 to 1M. A request whose prompt was never counted has no sample. |
+| `basalt_request_output_tokens` | histogram | Output tokens per finished request. Buckets from 1 to 64K. A request that generated nothing has no sample. |
+
+Session figures, the console's top bar and Stats pane:
+
+| Metric | Type | What it is |
+| --- | --- | --- |
+| `basalt_uptime_seconds` | gauge | Seconds since the totals window opened. Resets with the totals. |
+| `basalt_best_decode_tokens_per_second` | gauge | The fastest whole request's decode rate since the server started, in tokens per second. An engine restart starts a new best. |
+| `basalt_best_prefill_tokens_per_second` | gauge | The fastest whole request's prefill rate, same rules. |
+| `basalt_model_load_progress` | gauge | Weight-load progress, a 0 to 1 ratio. Only while the weights load. |
+| `basalt_requests_waiting_prompt_tokens` | gauge | Prompt tokens of the requests waiting, for a slot or their model's turn. Zero with an empty queue. |
+| `basalt_requests_waiting_longest_seconds` | gauge | How long the longest-waiting request has waited, in seconds. Zero with an empty queue. |
+| `basalt_cost_usd_total` | counter | The cost of the work in the current totals window at the configured prices, in US dollars. Zero when no prices are configured. Window-scoped: the value can step down when totals are reset — Reset totals, the `/api/totals-reset` API or the `totals-reset` start setting — or when a start has no persisted totals to pick up. |
+| `basalt_model_weight_bytes{location}` | gauge | The model's weight bytes by where they live: `gpu`, `host`, `host_embedding`, `host_vision`, or `ssd` for the spilled experts. A location appears when the engine reports it. |
+
+Slots, the console's Slots pane. Every slot carries `model_name` and `slot`; a pool numbers its slots across its
+replicas, as the console numbers them. The live figures are the slot's now; the last-request ones are its newest
+finished request's, kept after the request ends, so an idle slot keeps its last request's figures.
+
+| Metric | Type | What it is |
+| --- | --- | --- |
+| `basalt_slot_state{state}` | gauge | The slot's state, 1 for the active one of `idle`, `prefill`, `decoding`, `preempted`. |
+| `basalt_slot_decode_tokens_per_second` | gauge | The slot's live decode rate in tokens per second. Zero while idle. |
+| `basalt_slot_context_tokens` | gauge | Context tokens the slot holds: its running request's, or what an idle slot keeps for the next turn. |
+| `basalt_slot_context_max_tokens` | gauge | The slot's maximum context in tokens. |
+| `basalt_slot_generated_tokens` | gauge | Tokens the slot's current request generated. An idle slot reports zero here; its last request's output is in the last-request figures below. |
+| `basalt_slot_max_output_tokens` | gauge | The running request's output cap in tokens. Only while a request runs. |
+| `basalt_slot_ttft_seconds` | gauge | The current request's time to first token in seconds. Only once it has produced its first token. |
+| `basalt_slot_draft_tokens_offered` | gauge | Draft tokens offered by the slot's running request, or by its last finished one when idle. |
+| `basalt_slot_draft_tokens_accepted` | gauge | Draft tokens accepted, same rules. |
+| `basalt_slot_expert_lookups_per_second{tier}` | gauge | The slot's routed expert lookups a second over its recent windows, by `tier`: `total`, `peer` (off the card) and `ram` (not a VRAM hit). Only for a MoE model with windows to rate. |
+
+The slot's last finished request, as the console's LAST REQUEST reads it — a request the server placed in no slot ran
+in slot 0. A field the engine never reported stays out:
+
+| Metric | Type | What it is |
+| --- | --- | --- |
+| `basalt_slot_last_request_prompt_tokens` | gauge | Prompt tokens of the slot's last finished request. |
+| `basalt_slot_last_request_prompt_duration_seconds` | gauge | Time that request spent reading its prompt, in seconds. |
+| `basalt_slot_last_request_prefix_cache_hit_ratio` | gauge | Share of its prompt tokens the prefix cache served, 0 to 1. A cache that served nothing reads 0; an engine that reported no reuse leaves it out. |
+| `basalt_slot_last_request_prefill_tokens_per_second` | gauge | Its prefill rate in tokens per second: the tokens the prefix cache did not serve (its prompt tokens minus `reused`) over the prompt read time (`prompt_ms`), the console's per-request figure. No sample below 512 newly read tokens, without the fields, or with a zero or negative read time — never a zero of its own. `prompt_ms` includes the cache lookup and restore time, as the engine measures the read phase. |
+| `basalt_slot_last_request_decode_tokens_per_second` | gauge | Its mean decode rate in tokens per second. A request that generated nothing has none. |
+
+Hardware, the console's Hardware pane. The GPU rows carry `gpu` and `name` (the card's model); the host rows carry neither.
+
+| Metric | Type | What it is |
+| --- | --- | --- |
+| `basalt_gpu_power_limit_watts` | gauge | The card's enforced power limit in Watts. |
+| `basalt_gpu_sm_clock_megahertz` | gauge | The card's SM clock in MHz. |
+| `basalt_gpu_memory_clock_megahertz` | gauge | The card's memory clock in MHz. |
+| `basalt_gpu_pcie_receive_bytes_per_second` | gauge | PCIe receive rate in bytes per second. |
+| `basalt_gpu_pcie_transmit_bytes_per_second` | gauge | PCIe transmit rate in bytes per second. |
+| `basalt_gpu_pcie_generation` | gauge | The PCIe link generation, the maximum when the engine knows it. |
+| `basalt_gpu_pcie_width` | gauge | The PCIe link width in lanes. |
+| `basalt_gpu_host_to_device_gigabytes_per_second` | gauge | Host-to-device bandwidth as the start measured it, in GB/s. |
+| `basalt_gpu_clocks_throttled{reason}` | gauge | A clocks-throttling reason, 1 when it holds the clocks down: `power_cap`, `hardware_slowdown`, `sync_boost`, `thermal`, `hardware_thermal`, `power_brake`. |
+| `basalt_cpu_utilization_ratio` | gauge | Host CPU utilization, a 0 to 1 ratio. |
+| `basalt_cpu_ccd_utilization_ratio{ccd}` | gauge | One CCD's (a group of cores sharing an L3 cache) utilization, a 0 to 1 ratio. |
+| `basalt_disk_read_bytes_per_second` | gauge | Host disk read rate in bytes per second. |
+| `basalt_build_info` | gauge | Build and platform info, always 1, labelled `version`, `commit`, `driver`, `cuda` and `cpu_model`. |
 
 ## Sizing context against concurrency
 
