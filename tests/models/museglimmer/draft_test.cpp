@@ -40,7 +40,8 @@ void need(const model::Result& e, const char* what) {
 }
 
 // With the same causal prefix each row must have exactly the same logits in either width, across the attention groups.
-void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
+// `widest`: 64 rows on an NVFP4 pack, 32 on an STQ one.
+void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req, int widest) {
     req.sessions = 1;
     req.kv = "int8";
     model::Started solo;
@@ -53,9 +54,9 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
         check(s.window_limit(pos) == limit, "backing a neural block leaves the lookup decision unchanged");
     }
     check(s.draft_on_admission(), "the solo session can seed its first slot window");
-    check(s.max_lookup_window() == 64 && s.max_window() == 16, "solo lookup leaves the neural block unchanged");
+    check(s.max_lookup_window() == widest && s.max_window() == 16, "solo lookup leaves the neural block unchanged");
     check(!s.skip_draft_for_series(16) && !s.skip_draft_for_series(31) && s.skip_draft_for_series(32) &&
-          !s.skip_draft_for_series(63) && s.skip_draft_for_series(64),
+          !s.skip_draft_for_series(63) && s.skip_draft_for_series(64) == (widest == 64),
           "only a full wide series can replace a draft pass");
     const int vocab = solo.model->desc().n_vocab;
     std::vector<float> ref((size_t) vocab * 64), row(vocab);
@@ -70,7 +71,8 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
         read(pos, 16);
         for (int i = 0; i < 16; ++i) need(s.copy_logits(i, ref.data() + (size_t) (pos + i) * vocab), "copy block logits");
     }
-    for (int n : {17, 31, 32, 33, 48, 63, 64, 64}) {
+    for (int n : {17, 31, 32, 32, 33, 48, 63, 64, 64}) {
+        if (n > widest) break;
         read(0, n);
         bool exact = true;
         for (int i = 0; i < n; ++i) {
@@ -93,10 +95,14 @@ int main(int argc, char** argv) {
     }
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     bool own_rounding = false;   // an STQ or 8-bit pack: its own rounding, not the reference drafts' NVFP4
+    int widest = 64;             // the lookup rows of a lone session; an 8-bit pack has only its block's 16
     {
         models::museglimmer::Pack pk;
         std::string perr;
-        if (models::museglimmer::open_pack(pack, pk, perr)) own_rounding = pk.has_stq || pk.mx8;
+        if (models::museglimmer::open_pack(pack, pk, perr)) {
+            own_rounding = pk.has_stq || pk.mx8;
+            widest = pk.mx8 ? 16 : pk.has_stq ? 32 : 64;
+        }
     }
     {
         program::CommonOptions o;
@@ -112,7 +118,7 @@ int main(int argc, char** argv) {
     req.sessions = 2;
     req.draft = true;
     req.spec = 16;
-    if (!own_rounding) check_lookup(*a, req);
+    if (widest > 16) check_lookup(*a, req, widest);
     model::Started started;
     need(a->start(req, started), "start");
     check(started.sessions.size() == 2, "two sessions start");
