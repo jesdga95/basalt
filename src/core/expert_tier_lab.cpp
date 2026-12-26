@@ -70,7 +70,7 @@ void ExpertTier::pool_open() {
     static const bool on = [] { const char* v = std::getenv("LAB_POOL"); return v != nullptr && v[0] == '1'; }();
     if (!on || span_ > 0 || homes_.file == 0 || homes_.main > 0 || cover_ <= 0 || !peers_.empty() || any_per_expert()) return;
     for (int l = 0; l < n_layers_; ++l)
-        if (!cuda_pinned(l) || (!ram_compact_.empty() && ram_compact_[(size_t) l])) return;
+        if (!cuda_pinned(l) || exact_places(l)) return;
     span_ = cover_ + 1;
     for (int l = 0; l < n_layers_; ++l)
         for (int e = 0; e < n_expert_; ++e)

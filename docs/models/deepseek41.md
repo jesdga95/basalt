@@ -73,6 +73,10 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
 bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode peer --ple-io direct
 ```
 
+On one card with every other expert in RAM, the card's homes follow use: in layers with per-expert sizes a home gives way to an
+expert of its own size, which takes one free RAM place per layer for each size found both on the card and in RAM. Without the
+RAM for those, such homes stay fixed and only the copy slots beside them adapt. The engine logs which at the start; no flag.
+
 ## Memory
 
 - **Start:** experts are dealt out in routing order and loaded once per start, the same way on one card and two. A peer card
