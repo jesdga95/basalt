@@ -206,7 +206,7 @@ public:
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return w_.R; }
     int max_lookup_window() const override {
-        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
+        return m_.slots() == 1 && (m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2())) ? w_.R : max_window();
     }
     int window_limit(int64_t pos) const override {
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
@@ -529,7 +529,6 @@ private:
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;
-    int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;

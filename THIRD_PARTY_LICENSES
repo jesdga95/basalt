@@ -722,8 +722,8 @@ This software is provided by the copyright holders and contributors “as is” 
 Cobble (https://github.com/DumiFlex/pixel-mascots, mascots/cobble), by DumiFlex, commit 66d52d56bf518a9edab8eb397d5a654c7f8fa98d
 ================================================================================
 
-The pixel Salty in the web console's chat: serve/web/salty-pixel.webp and serve/web/buddy-art.js hold his drawings, unchanged, made by
-tools/salty_frames.py with his own code.
+The pixel Salty in the web console's chat and on its share cards: serve/web/salty-pixel.webp, serve/web/buddy-art.js and
+serve/web/salty-cards.webp hold his drawings, unchanged, made by tools/salty_frames.py and tools/salty_cards.py with his own code.
 
 MIT License
 

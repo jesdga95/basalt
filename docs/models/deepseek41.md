@@ -143,8 +143,9 @@ modes it runs.
 
 - Chunks are 16,384 tokens, halved down to 256 to fit memory.
 - A read of more than 2,048 tokens normally gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
-  a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills from routing
-  order; if the card can no longer hold them, that is an error, not a smaller tier.
+  a main card without homes gives back all its slots. Afterwards the planned slots reopen, empty, and refill from routing
+  order; if the card cannot hold them all beside the prompt workspaces and KV growth, it opens the number that fits and
+  leaves the rest closed until room returns.
 - On one integrated GPU with all-STQ experts spilling directly to SSD, the read keeps the extra experts that fit beside
   its workspace, KV growth and memory reserve. With virtual memory it can release just the tail of that allocation.
   Returning to decode reuses the weights in compatible slots and reads the remaining experts from disk.
