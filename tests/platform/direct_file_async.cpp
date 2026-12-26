@@ -230,6 +230,37 @@ static void test_mapped_elsewhere() {
 #if defined(_WIN32)
 // ----------------------------------------------------------------------------------- Windows stress tests
 
+// One burst can finish before the first waiter returns. Each waiter has room for just one result.
+static void test_buffered_waiters() {
+    constexpr unsigned count = 8;
+    const uint32_t page = DirectFile::alignment();
+    Fixture fx(count, 'w');
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(fx.name, error, 4, true), error, "open for buffered waiters");
+    check(!f.bypasses_cache(), "expected buffered reads");
+    std::atomic<unsigned> ready{0};
+    Completion results[count]{};
+    int received[count]{};
+    std::vector<std::jthread> readers;
+    for (unsigned i = 0; i < count; ++i) readers.emplace_back([&, i] {
+        ++ready;
+        received[i] = f.wait(&results[i], 1, 5000);
+    });
+    while (ready.load() != count) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    for (unsigned i = 0; i < count; ++i)
+        call_ok(f.submit((uint64_t) i * page, fx.at(i), page, i, error), error, "submit to buffered waiters");
+    readers.clear();
+    bool seen[count]{};
+    for (unsigned i = 0; i < count; ++i) {
+        const Completion& c = results[i];
+        check(received[i] == 1 && c.ok && c.bytes == page, "buffered waiter missed a read");
+        check(c.tag < count && !seen[c.tag], "buffered waiter got a repeated or invalid tag");
+        seen[c.tag] = true;
+    }
+}
+
 /// The same descriptor serves concurrent positional reads without mixing offsets, including a short final sector.
 static void test_unbuffered_descriptor() {
     namespace fp = basalt::platform;
@@ -692,6 +723,7 @@ int main() {
         test_deep_batch_without_descriptors();
 #endif
 #if defined(_WIN32)
+        test_buffered_waiters();
         test_unbuffered_descriptor();
 #else
         test_buffered_fallback_on_tmpfs();
