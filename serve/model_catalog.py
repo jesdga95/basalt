@@ -47,6 +47,18 @@ def _path(entry: dict, base) -> Path | None:
     return path if path.is_absolute() else Path(base or ".") / path
 
 
+def scan_dirs(entries, base, model_dir=None) -> list[Path]:
+    """The folders the catalog scans for packs: each configured pack's folder, then the one the page chose."""
+    dirs: list[Path] = []
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            path = _path(entry, base)
+            if path is not None and path.parent not in dirs:
+                dirs.append(path.parent)
+    if model_dir is not None and Path(model_dir) not in dirs:
+        dirs.append(Path(model_dir))
+    return dirs or [ROOT / "model"]
+
 
 def _packs(entries, base, model_dir=None) -> list[dict]:
     """Every local pack the config names, then every .basalt file in the folder the page chose and the one the
@@ -68,17 +80,12 @@ def _packs(entries, base, model_dir=None) -> list[dict]:
         rows.append({"alias": alias or (path.name if registered else path.stem), "file": path.name, "size": size,
                      "registered": registered})
 
-    configs = [e for e in entries or [] if isinstance(e, dict)]
-    dirs: list[Path] = []
-    for entry in configs:
-        path = _path(entry, base)
-        if path is not None:
-            row(path, entry.get("alias"), True)
-            if path.parent not in dirs:
-                dirs.append(path.parent)
-    if model_dir is not None and Path(model_dir) not in dirs:
-        dirs.append(Path(model_dir))
-    for directory in dirs or [ROOT / "model"]:
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            path = _path(entry, base)
+            if path is not None:
+                row(path, entry.get("alias"), True)
+    for directory in scan_dirs(entries, base, model_dir):
         try:
             files = sorted(directory.glob("*.basalt"))
         except OSError:
@@ -86,6 +93,28 @@ def _packs(entries, base, model_dir=None) -> list[dict]:
         for path in files:
             row(path, None, False)
     return rows
+
+
+def pack_path(entries, base, model_dir, name) -> Path | None:
+    """The pack file a pack's file name alone names among the files the catalog scans, or None."""
+    if not isinstance(name, str) or not name or Path(name).name != name:
+        return None
+    for directory in scan_dirs(entries, base, model_dir):
+        path = directory / name
+        if path.is_file():
+            return path
+    return None
+
+
+def names_pack(entries, base, path) -> bool:
+    """Whether a model entry of the config names the pack file at path."""
+    want = os.path.abspath(str(path))
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            named = _path(entry, base)
+            if named is not None and os.path.abspath(str(named)) == want:
+                return True
+    return False
 
 
 def pack_dir(entries=None, base=None, model_dir=None) -> Path:

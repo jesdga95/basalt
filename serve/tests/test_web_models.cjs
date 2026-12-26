@@ -11,6 +11,8 @@ const web = f => fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8");
 const EN = {
   "models.badgeDownloaded": "Downloaded", "models.badgeNotDownloaded": "Not downloaded",
   "models.config": "Configured", "models.onDisk": "On disk", "models.noPack": "No pack here yet",
+  "models.configAdd": "Add to config", "models.delete": "Delete", "models.deleteAsk": "Delete this pack from disk?",
+  "models.packFailed": "Could not change the pack: {why}", "models.restartToLoad": "Restart the server to load this pack",
   "models.pause": "Pause", "models.paused": "Paused", "models.progress": "{percent}% \u00b7 {done} / {total}",
   "models.repo": "Hugging Face", "models.resume": "Resume", "models.footHint": "The server loads the packs its config names",
   "models.noConfig": "This server was not started from a config file", "models.loading": "Loading the model list",
@@ -68,19 +70,22 @@ function boot() {
   const state = { calls: 0, timer: null, cleared: [], answer: { status: 200, body: catalog() },
     downloadsAnswer: { status: 200, body: { downloads: {} } },
     dirAnswer: { status: 200, body: Object.assign(catalog(), { dir: "/root/basalt-src/model", custom: false, found: 2 }) },
-    posted: [], urls: [], lang: EN };
+    configAnswer: { status: 200, body: catalog() }, deleteAnswer: { status: 200, body: catalog() },
+    posted: [], urls: [], lang: EN, confirmYes: true };
   const ctx = {
     document: doc, console,
     fetch: async (url, opts) => { state.calls++; state.urls.push(String(url));
       if (opts && opts.body) state.posted.push(JSON.parse(opts.body));
       const a = String(url).endsWith("/downloads") ? state.downloadsAnswer
-        : String(url).endsWith("/dir") ? state.dirAnswer : state.answer;
+        : String(url).endsWith("/dir") ? state.dirAnswer
+        : String(url).endsWith("/config") ? state.configAnswer
+        : String(url).endsWith("/delete") ? state.deleteAnswer : state.answer;
       return { status: a.status, ok: a.status >= 200 && a.status < 300, json: async () => a.body }; },
     setTimeout: (fn, ms) => { state.timer = { fn, ms }; return 1; },
     clearTimeout: id => state.cleared.push(id),
     BTI18N: { t: (k, p) => t(k, p), num: n => String(n), onChange(fn) { state.onLang = fn; } },
     BTLock: { key: () => null, hide() { state.hidden = (state.hidden || 0) + 1; }, show() { state.shown = true; } },
-    BTViews: {},
+    BTViews: { console: { confirm: async () => { state.asked = (state.asked || 0) + 1; return state.confirmYes; } } },
   };
   vm.runInNewContext(web("models.js"), ctx);
   return { ctx, els, state, view: ctx.BTViews.models };
@@ -109,6 +114,9 @@ async function main() {
       "the download state is an icon badge labelled for assistive tech");
     assert.ok(html.includes('class="mstate done" role="img" aria-label="Downloaded"'), "a downloaded model shows the check badge");
     assert.ok(html.includes('class="mstate" role="img" aria-label="Not downloaded"'), "a model without a pack shows the download badge");
+    assert.ok(html.includes('class="mstate cfg" role="img" aria-label="Configured"'),
+      "a configured model shows the gear badge in its header");
+    assert.equal((html.match(/class="mstate cfg"/g) || []).length, 2, "only a configured model carries the header gear");
     assert.ok(html.includes(">MoE<") && html.includes(">256K<") && html.includes(">Text \u00b7 Image \u00b7 Video<"));
     assert.ok(html.includes(">Drafter<") && html.includes(">DFlash 2<"));
     assert.ok(html.includes(">Dense<") && html.includes(">512K<"));
@@ -116,13 +124,24 @@ async function main() {
     assert.ok(html.includes('href="https://github.com/jesdga95/basalt/blob/main/docs/precision/alpha.md"'));
     assert.ok(html.includes('href="https://github.com/jesdga95/basalt/blob/main/docs/models/beta.md#against-the-bf16-reference"'));
     assert.ok(html.includes("Alpha-NVFP4.basalt \u00b7 34.0 GiB"));
-    assert.ok(html.includes(">Configured<") && html.includes(">On disk<"));
+    assert.ok(html.includes('class="mstate sm cfg" role="img" aria-label="Configured"'),
+      "a pack the config names marks its state with the blue gear badge");
+    assert.ok(html.includes('class="mstate sm" role="img" aria-label="On disk"'),
+      "a pack only on disk marks its state with the grey gear badge");
+    assert.ok(!html.includes(">Configured<") && !html.includes(">On disk<"), "the configured state is an icon, not a text tag");
     assert.ok(html.includes("Gamma-OLD.basalt \u00b7 2.00 GiB"));
     assert.ok(html.includes(">No pack here yet<"));
     assert.ok(html.includes('href="https://huggingface.co/x/Alpha-Model"'));
     assert.ok(html.includes('data-act="unload"') && html.includes(">Unload<"), "a loaded pack offers unload");
     assert.ok(html.includes('data-act="load"') && html.includes(">Load<"), "an unloaded configured pack offers load");
-    assert.equal((html.match(/class="mserve"/g) || []).length, 2, "only a pack the config names has a serve button");
+    assert.equal((html.match(/class="mserve"/g) || []).length, 3,
+      "a pack the config names has its load button, a pack on disk the add and delete buttons");
+    assert.ok(html.includes('data-act="config" data-file="Gamma-OLD.basalt"') && html.includes(">Add to config<"),
+      "a pack on disk offers to join the config");
+    assert.ok(html.includes('data-act="delete" data-file="Gamma-OLD.basalt" aria-label="Delete"'),
+      "a pack on disk offers to be deleted");
+    assert.ok(!html.includes('data-act="delete" data-file="Alpha-NVFP4.basalt"'),
+      "a pack the config names cannot be deleted from the page");
     assert.equal(els.sum.textContent, "4 supported \u00b7 2 downloaded \u00b7 2 configured");
     assert.equal(els.foot.textContent, "The server loads the packs its config names");
     assert.equal((html.match(/<details class="mcard"/g) || []).length, 4, "each card is a details that folds");
@@ -140,8 +159,11 @@ async function main() {
     assert.ok(local.includes('class="mlocal-count">2<'), "the section counts its packs");
     assert.ok(local.includes("Swift-Qwen4-35B-A3B-MXFP8") && local.includes("Swift-Qwen4-35B-A3B-MXFP8.basalt \u00b7 57.0 GiB"), local);
     assert.ok(local.includes('data-act="load" data-serve="Swift-Qwen4-35B-A3B-MXFP8"'), "a configured local pack loads from its row");
-    assert.ok(local.includes("Orphan-Pack.basalt") && local.includes(">On disk<"), local);
+    assert.ok(local.includes("Orphan-Pack.basalt") && local.includes('aria-label="On disk"'), local);
+    assert.ok(local.includes('class="mstate sm cfg" role="img" aria-label="Configured"'), "a configured local pack carries the gear badge");
     assert.ok(!local.includes('data-serve="Orphan-Pack"'), "an unregistered local pack has no load button");
+    assert.ok(local.includes('data-act="config" data-file="Orphan-Pack.basalt"')
+      && local.includes('data-act="delete" data-file="Orphan-Pack.basalt"'), "a pack only on disk joins the config or goes");
 
     // an opened card stays open across the redraws the poll makes, and folds again
     const toggle = (els.grid.listeners.toggle || [])[0];
@@ -333,6 +355,56 @@ async function main() {
     assert.ok(state.posted.some(b => b && b.model === "Swift-Qwen4-35B-A3B-MXFP8"), "a local pack loads from its section");
     view.stop();
     console.log("models view: load and unload pass");
+  }
+
+  // a pack on disk joins the config in one click; the row then shows the gear and the restart that loads it
+  {
+    const { els, state, view } = boot();
+    view.start(); await tick();
+    const clickPack = (act, file) => els.grid.click({ target: { closest: () => ({ getAttribute: n =>
+      ({ "data-act": act, "data-file": file })[n] }) } });
+    const added = catalog();
+    added.models[2].packs[0] = { alias: "Gamma-OLD", file: "Gamma-OLD.basalt", size: 2 * 1024 ** 3, registered: true, serve: null };
+    state.configAnswer = { status: 200, body: added };
+    clickPack("config", "Gamma-OLD.basalt");
+    assert.ok(els.grid.innerHTML.includes('class="btn q sm" disabled'), "the button waits while the file is written");
+    assert.ok(!els.grid.innerHTML.includes('data-act="config"'), "the button cannot be pressed again while it runs");
+    await tick(); await tick();
+    assert.ok(state.urls.includes("api/model-catalog/config"), state.urls.join(","));
+    assert.ok(state.posted.some(b => b && b.file === "Gamma-OLD.basalt"), JSON.stringify(state.posted));
+    const html = els.grid.innerHTML;
+    assert.ok(!html.includes('data-act="config"'), "the added pack offers nothing more to add");
+    assert.ok(html.includes("Restart the server to load this pack"), "the row says the restart loads it");
+    assert.ok(html.includes('class="mstate sm cfg" role="img" aria-label="Configured"'), "the pack is configured at once");
+    view.stop();
+    console.log("models view: add to config passes");
+  }
+
+  // deleting a pack on disk asks in the console's dialog first; a refusal shows the server's reason
+  {
+    const { els, state, view } = boot();
+    view.start(); await tick();
+    const clickPack = (act, file) => els.grid.click({ target: { closest: () => ({ getAttribute: n =>
+      ({ "data-act": act, "data-file": file })[n] }) } });
+    state.confirmYes = false;
+    clickPack("delete", "Gamma-OLD.basalt");
+    await tick(); await tick();
+    assert.equal(state.asked, 1, "deleting asks first");
+    assert.ok(!state.urls.includes("api/model-catalog/delete"), "declining the dialog deletes nothing");
+    state.confirmYes = true;
+    state.deleteAnswer = { status: 409, body: { error: { message: "the config names Gamma-OLD.basalt: remove its entry from the config first" } } };
+    clickPack("delete", "Gamma-OLD.basalt");
+    await tick(); await tick();
+    assert.ok(state.urls.includes("api/model-catalog/delete"), state.urls.join(","));
+    assert.ok(els.grid.innerHTML.includes("Could not change the pack: the config names Gamma-OLD.basalt: remove its entry from the config first"),
+      els.grid.innerHTML);
+    const gone = catalog(); gone.models[2].packs = [];
+    state.deleteAnswer = { status: 200, body: gone };
+    clickPack("delete", "Gamma-OLD.basalt");
+    await tick(); await tick();
+    assert.ok(!els.grid.innerHTML.includes("Gamma-OLD.basalt"), "the deleted pack leaves the card");
+    view.stop();
+    console.log("models view: delete asks and passes");
   }
 
     console.log("Web models view: passed");
