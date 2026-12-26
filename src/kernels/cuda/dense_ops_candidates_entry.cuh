@@ -31,8 +31,12 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
     if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
         launch_pdl(candidate_pairs_kernel<false>, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
                    lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale);
-        launch_pdl(candidate_walk_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs, ids,
-                   conf, draw, u_scale, c_scale, draw_dev);
+        if (draw_dev != nullptr)
+            launch_pdl(candidate_walk_dev_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n,
+                       (const float*) pairs, ids, conf, draw_dev, u_scale, c_scale);
+        else
+            launch_pdl(candidate_walk_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs,
+                       ids, conf, draw, u_scale, c_scale);
     } else {
         candidate_path_kernel<<<1, rank, 0, st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw,
                                                   u_scale, c_scale, 0, 0, 0, 0, sel, draw_dev);

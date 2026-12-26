@@ -1,6 +1,7 @@
 # spill baseline: demangled
 # spill architectures: sm_120,sm_120a,sm_121,sm_121a
 8	basalt::kernels::(anonymous namespace)::block_scores_seg_wide_kernel(basalt::kernels::QsaSegTable, float const*, int const*, int, long, float*)
+272	basalt::kernels::(anonymous namespace)::candidate_walk_dev_kernel(float const*, int, int, int const*, int, float const*, int*, float*, basalt::kernels::CandidateDraw const*, float const*, float const*)
 256	basalt::kernels::(anonymous namespace)::candidate_walk_kernel(float const*, int, int, int const*, int, float const*, int*, float*, basalt::kernels::CandidateDraw, float const*, float const*)
 88	basalt::kernels::(anonymous namespace)::copy_kernel(basalt::kernels::KvStreamMap, basalt::kernels::(anonymous namespace)::Runs)
 88	basalt::kernels::(anonymous namespace)::copy_seg_kernel(basalt::kernels::QsaSegTable, basalt::kernels::QsaShapes)
@@ -602,6 +603,8 @@
 24	void mkmid::k_mid<7, 8, 8, 8, false>(mkmid::MP)
 8	void mkmid::k_mid<8, 0, 0, 0, false>(mkmid::MP)
 16	void mkmid::k_mid<8, 1001, 1001, 1001, false>(mkmid::MP)
+16	void mkmid::k_mid<8, 14, 14, 14, false>(mkmid::MP)
+16	void mkmid::k_mid<8, 14, 14, 14, true>(mkmid::MP)
 16	void mkmid::k_mid<8, 8, 8, 8, false>(mkmid::MP)
 8	void mkmid_a3b::k_mid<1, 14, 14, 14, false>(mkmid_a3b::MP)
 8	void mkmid_a3b::k_mid<1, 14, 14, 14, true>(mkmid_a3b::MP)
@@ -640,6 +643,8 @@
 8	void mkmid_a3b::k_mid<8, 0, 0, 0, false>(mkmid_a3b::MP)
 8	void mkmid_a3b::k_mid<8, 0, 0, 0, true>(mkmid_a3b::MP)
 8	void mkmid_a3b::k_mid<8, 1001, 1001, 1001, false>(mkmid_a3b::MP)
+8	void mkmid_a3b::k_mid<8, 14, 14, 14, true>(mkmid_a3b::MP)
+8	void mkmid_a3b::k_mid<8, 23, 21, 12, false>(mkmid_a3b::MP)
 8	void mkmid_a3b_tp2::k_mid<1, 14, 14, 14, false>(mkmid_a3b_tp2::MP)
 8	void mkmid_a3b_tp2::k_mid<1, 14, 14, 14, true>(mkmid_a3b_tp2::MP)
 8	void mkmid_a3b_tp2::k_mid<1, 23, 21, 12, false>(mkmid_a3b_tp2::MP)
