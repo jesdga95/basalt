@@ -452,6 +452,32 @@ RunOutcome run_restart_case(const std::string& dir, const EngineCfg& base,
     return r;
 }
 
+void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode mode, int disk_mib, bool streamed) {
+    remove_dir(dir);
+    {
+        EngineCfg cfg;
+        cfg.cache_dir = dir;
+        cfg.disk_mib = disk_mib;
+        cfg.mode = mode;
+        EngineInstance e(cfg);
+        e.rt->integrated_gpu = integrated;
+        e.rt->conversations.emplace(16u << 20, 4);
+        e.rt->conversations->set_spill(e.rt->disk.enabled());
+        e.run_gen(32, make_tokens(1024, 11));
+        e.rt->bs.resize(1);
+        if (pool) CHECK(e.rt->pool_park(-1, false, nullptr));
+        else (void) e.rt->park_idle_slot(-1);  // returns cells freed, zero for FakeSession
+        CHECK(e.rt->live.empty());
+        CHECK(e.rt->conversations->slot_size() == (streamed ? 0u : 1u));
+        CHECK(e.sess->save_cells_calls == (streamed ? 0 : 1));
+        if (streamed) {
+            e.rt->disk.flush();
+            CHECK(e.rt->disk.stats().streamed == 1);
+        }
+    }
+    remove_dir(dir);
+}
+
 void test_pre_capture_queue_cap_spill_and_restart(const std::string& base_dir) {
     const auto prompt1024 = make_tokens(1024, 11);
     const auto extra128 = make_tokens(128, 703);
@@ -598,6 +624,14 @@ int main() {
 
     test_pre_capture_queue_cap_spill_and_restart(base_dir);
     test_post_capture_vector_capacity_fallback_and_restart(base_dir);
+    for (bool pool : {false, true}) {
+        const auto dir = base_dir + "-idle";
+        test_idle_park(dir, pool, true, ParkMode::Auto, 128, true);
+        test_idle_park(dir, pool, false, ParkMode::Auto, 128, false);
+        test_idle_park(dir, pool, true, ParkMode::Image, 128, false);
+        test_idle_park(dir, pool, true, ParkMode::Stream, 0, false);
+        test_idle_park(dir, pool, true, ParkMode::Auto, 1, false);  // refused before writing
+    }
 
     if (g_fail) {
         std::printf("session_spill_test: FAIL (%d failures)\n", g_fail);

@@ -63,15 +63,31 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows on one card or with off-card experts, or 32 rows on fully resident TP2 runs in chunks
-  of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
+- **Prompt:** a read longer than 320 rows on one card or with off-card experts, 1,024 rows beside a peer when the cards start
+  with most of the experts (at least 75% of all, and at least 25% of a layer's on the peers), or 32 rows on fully resident TP2
+  runs in chunks of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
-  A final tail of up to 320 rows on one card or with off-card experts, or 32 rows on fully resident TP2 stays on the decode windows.
+  A final tail of up to that many rows stays on the decode windows. `--reproducible` and `--diag-tier-frozen` keep the 320 rows
+  beside a peer too.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
+  With every off-card expert in RAM on one card, a read of at most one chunk (also a tail that joins no pass) can be a
+  routed read. Each layer's choices come back to the host first. The experts with the most rows are copied in and the CPU
+  pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
+  both end together. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
+  it measured (the link, the pool, the card) and the experts its earlier reads chose put it below the time to copy every
+  off-card expert in. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
+  the engine has only a pass's time to go by, which holds the copies too: reads that are all of one length can stay passes.
+  A length the estimate refuses is tried again now and then. The choices, the rows and the pool's results need about 160 MiB of
+  RAM, which the start takes once from what the experts leave above the reserve, and `--gpu-plan` counts there. No expert gives up
+  its place for it: with less left the log says so and every read copies the off-card experts in. So does every read of a start
+  that held all experts on the card, also when the KV later takes some of their places, and of a card that shares the host's memory.
+  A layer the driver did not page-lock is routed too, its copies timed by themselves. What the driver still backs is asked first: where
+  that is less than the routed reads page-lock at the start, or a driver that refused a layer does not tell, the reads stay passes. The
+  log gives the reason whenever they do.
   With more than one slot the chunks end at multiples of 16,384 positions wherever the read starts. While no slot decodes, the server
   hands the read over a pass at a time rather than a chunk at a time, so its chunks share passes as with one slot.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
@@ -103,6 +119,12 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   temporarily hold the drafter's remaining RAM experts, then those of up to four early routed layers.
   Each layer switches over after its copies finish. Prompt staging, KV pressure and sleep return the space.
   Fixed expert placement, file-backed experts and `--reproducible` disable these copies.
+- **Experts in the file:** on one card with its own memory, the window that needs such an expert reads it into RAM, in
+  place of the expert of that layer the CPU was asked for longest ago. A layer's reads run side by side while the CPU pool
+  computes its experts already in RAM; each late one is computed as it lands. If a read fails, the request ends with an
+  error. On Linux the reads go around the OS file cache, so RAM serves better as the expert tier's
+  (`--resident-budget-gib`) than as file cache. A start with the free RAM to keep the whole file cached computes these
+  experts from there instead.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. When direct peer copies are active, staging uses `cudaMalloc` memory outside

@@ -19,7 +19,8 @@ ExpertTier::OpenProbe::OpenProbe(OpenProbe&& o) noexcept
     : reserve(o.reserve), device(o.device), one_each(o.one_each), one_each_ram(o.one_each_ram), max_blob(o.max_blob),
       compact_ram_total(o.compact_ram_total), free_b(o.free_b), ram_reserve(o.ram_reserve),
       eff_ram_reserve(o.eff_ram_reserve), vram_floor(o.vram_floor),
-      unified_gpu_reserve(o.unified_gpu_reserve), planned_vram_bytes(o.planned_vram_bytes), unified(o.unified),
+      unified_gpu_reserve(o.unified_gpu_reserve), planned_vram_bytes(o.planned_vram_bytes),
+      swap_ram_room(o.swap_ram_room), unified(o.unified),
       any_per_expert(o.any_per_expert), copies(o.copies), main_homes(o.main_homes),
       uniform_peer_slots(o.uniform_peer_slots), peer_slots(o.peer_slots), early_vram_guard(o.early_vram_guard),
       ranked_bytes(std::move(o.ranked_bytes)) {

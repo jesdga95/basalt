@@ -55,7 +55,10 @@ public:
     /// `t_mtp`: the MTP's window; `lookup_k`: the lookup proposal's length (0 = none); `match`: its match length.
     /// `sampled` (here and below): the copy's outcomes are those of requests that sample (temperature above 0). A greedy
     /// copy breaks off less often, so the two keep counts of their own and neither expects the other's acceptance.
-    Pick choose(int t_mtp, int lookup_k, int match, bool sampled = false) const;
+    /// `parts`: the window is a draft tree's, whose drafts state no chance, and the proposal does not go on as they do. One
+    /// of the two is wrong there. A drafter whose last window held to its end follows the source as well as the copy does
+    /// and has seen the edit the copy runs past, so it keeps the window; one that broke off is weighed as ever.
+    Pick choose(int t_mtp, int lookup_k, int match, bool sampled = false, bool parts = false) const;
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms, bool sampled = false);
 
@@ -111,6 +114,7 @@ private:
     std::array<long, kMaxT + 1> seen_{};                   // the round each size was last measured
     long round_ = 0;
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
+    bool held_ = false;                                    // the drafter's last window was accepted to its end
     struct LookupCount { std::array<double, kBuckets> ok{}, bad{}; };   // lookup drafts accepted / windows cut short, decayed
     LookupCount lookups_[2]{};                             // of greedy requests, of sampled ones
     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed

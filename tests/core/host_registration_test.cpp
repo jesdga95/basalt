@@ -12,6 +12,13 @@
 #include <vector>
 #include <utility>
 
+namespace basalt::core {
+struct RamAllocationFixture {
+    // Reproduce a refused VMM allocation without exhausting the host's pin budget.
+    static void cap(RamAllocation& span) { span.vmm_capped_ = true; }
+};
+}
+
 namespace {
 void require(bool ok, const char* what) {
     if (!ok) { std::printf("FAIL: %s\n", what); std::exit(1); }
@@ -74,6 +81,25 @@ int main() {
     }
 
     constexpr uint64_t chunk = 2ull << 20;
+    {
+        std::vector<RamAllocation> spans(1);
+        auto& span = spans.front();
+        require(span.allocate(chunk, false), "allocate capped span");
+        RamAllocationFixture::cap(span);
+        const uint8_t* alias = span.data();
+        auto single = pin_ram(span, {}, true, &alias);
+        unpin_ram(span.data(), single);
+        auto batch = pin_ram_spans(spans, true);
+        unpin_ram(span.data(), batch.front());
+        for (const auto* p : {&single, &batch.front()}) {
+            if constexpr (basalt::platform::kBoundHostRegistration) {
+                require(p->capped && !p->registered_bytes && !p->locked_bytes && !alias,
+                        "capped span must stay pageable");
+            } else {
+                require(p->registered_bytes >= chunk && alias, "unbounded registration skipped");
+            }
+        }
+    }
     auto* host = alloc_ram(3 * chunk);
     require(host != nullptr, "allocate registration fixture");
     std::memset(host, 0x6d, 3 * chunk);
@@ -217,6 +243,21 @@ int main() {
                 require(flags == (d == 0 ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE),
                         "card-local RamAllocation host access");
             }
+            // Two spans in one range of the caller's: each is mapped and freed by itself, and its place can be taken again.
+            uint8_t* range = vmm::reserve(2 * chunk);
+            require(range != nullptr, "reserve a range for two spans");
+            {
+                RamAllocation spans[2];
+                for (int round = 0; round < 2; ++round)
+                    for (int i = 0; i < 2; ++i) {
+                        require(spans[i].allocate(chunk, true, true, /*all_devices=*/false, nullptr, 0, range + i * chunk) &&
+                                    spans[i].allocation_pinned() && spans[i].data() == range + i * chunk,
+                                "a span is mapped at its place in the range");
+                        std::memset(spans[i].data(), 0x21 + i, chunk);
+                        roundtrip(spans[i].data(), chunk, 1);
+                    }
+            }
+            require(vmm::release_range(range, 2 * chunk), "the range is empty after its spans");
             uint64_t mapped = 0;
             uint8_t* p = vmm::alloc_host(chunk + 1, mapped, /*all_devices=*/false);
             require(p && mapped >= chunk + 1 && mapped % vmm::host_granularity() == 0, "single-device host mapping");

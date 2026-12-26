@@ -547,7 +547,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
         basalt::log::info("basalt mistral5",
                           "image encoder (tp2): %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of GPU 0 while read",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
+                          (double) vis_.weights_bytes() / (double) kGiB, (double) ImageEncoder::region_bytes(g) / (double) kGiB);
     }
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
@@ -573,7 +573,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     // Allocate decode (and MTP) TpSync pairs up front so their mailboxes are accounted for in free VRAM.
     // Decode max_f32_elems = 131072 (>= 65536 enables head top-k inbox; holds up to 32 rows x (3072 + 768) = 122880 floats).
     // Side-stream latent AR sync (tp_lat_) holds up to 32 rows x 768 = 24576 floats (128 KiB/card).
-    if (!bk::tp_sync_alloc(tp_dec_, device_, dev1_, 131072, 0, tp_link_, err)) return fail(err);
+    if (!bk::tp_sync_alloc(tp_dec_, device_, dev1_, 131072, 0, tp_link_, err, false, false, /*words=*/true)) return fail(err);
     if (!bk::tp_sync_alloc(tp_lat_, device_, dev1_, 32768, 0, tp_link_, err)) return fail(err);
     const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
     if (want_mtp && !bk::tp_sync_alloc(tp_mtp_, device_, dev1_, 4096, 0, tp_link_, err)) return fail(err);

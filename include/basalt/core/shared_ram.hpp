@@ -12,6 +12,10 @@ class SharedMemoryRegion;
 
 namespace basalt::core {
 
+/// Mixes the canonical form of `path` (the path as given when canonicalization fails) into the moving
+/// fingerprint hash `h`: the path binding shared by the region fingerprint helpers below.
+uint64_t mix_canonical_path(uint64_t h, const std::string& path);
+
 class SharedRamRegion {
 public:
     SharedRamRegion();

@@ -244,6 +244,13 @@ public:
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
+    /// An optional checkpoint before changed media that does not alter this model's native prompt partition. `from` is
+    /// the exact read-span start after existing server stops; `before` is the first media row. None by default.
+    virtual std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const {
+        (void) from;
+        (void) before;
+        return std::nullopt;
+    }
     /// Whether the server may insert mid-prompt checkpoints at boundaries shared by concurrent prompts. Models whose
     /// partial-residency prompt path changes expert dispatch or kernel precision on short tails return false.
     virtual bool shares_prompt_prefixes() const { return true; }
@@ -587,6 +594,18 @@ public:
     /// when none. Without them the read borrows from the experts (and gives them back after it), so while it is above 0
     /// idle conversations leave VRAM before the read starts, as for kv_room_wanted.
     virtual uint64_t prompt_room_wanted(int64_t tokens) { (void) tokens; return 0; }
+    /// The device bytes a cold prompt of `prompt_tokens` tokens (backing up to `positions` positions; 0 when called
+    /// right before a read) needs to reclaim from unripe idle conversations (`idle[0..n_idle)`) before the prompt
+    /// starts, to avoid shrinking the prompt chunk, collapsing the expert cache, or falling back to decode windows;
+    /// 0 when the prompt runs cleanly beside them (preserving their idle grace).
+    virtual uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                           const ModelSession* const* idle = nullptr, int n_idle = 0) {
+        (void) positions;
+        (void) prompt_tokens;
+        (void) idle;
+        (void) n_idle;
+        return 0;
+    }
     /// Between windows, once caches gave room back: the experts take what is free.
     virtual void kv_room_take() {}
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
@@ -615,6 +634,15 @@ public:
     }
     /// Whether shared serving should read the next image before completing this one, to offer both to encode_image_pair.
     virtual bool pairs_images() const { return false; }
+    /// Several pictures of one request, in order: `done(i, image)` takes each one as encode_image gives it, before a later
+    /// one can fail (false: stop). Only called when batches_images() is true.
+    virtual Result encode_images(const std::vector<std::vector<uint8_t>>& files,
+                                 const std::function<bool(size_t, ImageEncoding&&)>& done) {
+        (void) files; (void) done;
+        return {Status::NotImplemented, "this model encodes one image at a time"};
+    }
+    /// Whether shared serving should read a request's pictures ahead and hand them to encode_images together.
+    virtual bool batches_images() const { return false; }
     /// For a model whose encoder reads the shared preprocessor's patches (basalt/vision/preprocess.hpp and video.hpp):
     /// one picture's [n][768] or one two-frame video group's [n][1536] patch rows, in merge order, of a w x h canvas,
     /// to n / 4 embedding rows.  What lets the server send it video.

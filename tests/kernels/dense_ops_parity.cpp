@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -306,6 +307,48 @@ int main() {
                 want[(size_t) t * H + c] = a;
             }
         report("dyn_conv2", y, want, 1e-5);
+    }
+    struct ConvShape { int group, cols, rows; };
+    for (const auto [group, cols, rows] : {ConvShape{7, 546, T}, ConvShape{16, 6656, T}, ConvShape{16, 16, 65539}}) {
+        // Padded controls, partial blocks and a segment boundary after grid.y wraps.
+        const int groups = cols / group, ld = 2 * groups + 3;
+        const size_t n = (size_t) rows * cols;
+        auto x = randn(n), dyn = randn(rows * ld), base = randn(2 * cols);
+        auto *dx = up(x), *dd = up(dyn), *db = up(base), *dy = up(x), *da = up(x);
+        auto* dz = up(std::vector<uint16_t>(n));
+        basalt::kernels::WindowSegs segs{};
+        segs.n = 3;
+        segs.row0[1] = 1;
+        segs.row0[2] = rows > 65535 ? 65536 : 5;
+        segs.row0[3] = rows;
+        basalt::kernels::dyn_conv2(dx, dd, ld, db, dy, rows, cols, group, S, &segs);
+        basalt::kernels::dyn_conv2_add(dx, dd, ld, db, da, rows, cols, group, S, &segs);
+        basalt::kernels::dyn_conv2_bf16(dx, dd, ld, db, dz, rows, cols, group, S, &segs);
+        auto y = down(dy, n), a = down(da, n);
+        auto z = down(dz, n);
+        for (int j = 0; j < segs.n; ++j) {
+            const int t = segs.row0[j], len = segs.row0[j + 1] - t;
+            const int i = t * cols;
+            basalt::kernels::dyn_conv2(dx + i, dd + t * ld, ld, db, dy + i, len, cols, group, S);
+        }
+        if (down(dy, n) != y) ++fails;
+        std::vector<double> want(n);
+        for (int t = 0; t < rows; ++t) {
+            for (int c = 0; c < cols; ++c) {
+                const int i = t * cols + c, j = t * ld + c / group;
+                double v = ((double) base[c] + dyn[j]) * x[i];
+                if (t != 0 && t != 1 && t != segs.row0[2]) v += ((double) base[c + cols] + dyn[j + groups]) * x[i - cols];
+                want[i] = v;
+                if (z[i] != bf(y[i]) || a[i] != x[i] + y[i]) ++fails;
+            }
+        }
+        report("dyn_conv2 segments", y, want, 1e-5);
+        cudaFree(dx);
+        cudaFree(dd);
+        cudaFree(db);
+        cudaFree(dy);
+        cudaFree(da);
+        cudaFree(dz);
     }
     {   // candidate_path against the same walk on the CPU
         const int V = 4096, R = 256, K = 64, P = 7;
@@ -920,6 +963,29 @@ int main() {
             cudaFree(dy_1023);
             cudaFree(dy_1024);
             cudaFree(dy_long);
+        }
+        {   // BF16-weight f32_rows_dot: exact 0-ULP bitwise match to F32 f32_rows_dot across fallback (K=48) and all cpasync tiles
+            bool bf16_ok = true;
+            for (const auto& [TR, NR, KR] : std::vector<std::tuple<int, int, int>>{{65, 67, 48}, {1023, 130, 64}, {1024, 130, 64}, {3072, 130, 64}, {3073, 385, 5120}}) {
+                auto x = randn((size_t) TR * KR);
+                std::vector<uint16_t> wb((size_t) NR * KR);
+                std::vector<float> wf((size_t) NR * KR);
+                const float wscale = KR == 5120 ? 0.005f : 0.2f;
+                for (size_t i = 0; i < wb.size(); ++i) { wb[i] = bf(wscale * nd(rng)); wf[i] = fb(wb[i]); }
+                float *dx = up(x), *dwf = up(wf), *dyf = nullptr, *dyb = nullptr;
+                uint16_t* dwb = up(wb);
+                cudaMalloc(&dyf, (size_t) TR * NR * 4);
+                cudaMalloc(&dyb, (size_t) TR * NR * 4);
+                basalt::kernels::f32_rows_dot(dx, dwf, dyf, TR, NR, KR, S);
+                basalt::kernels::f32_rows_dot(dx, dwb, dyb, TR, NR, KR, S);
+                const auto yf = down(dyf, (size_t) TR * NR), yb = down(dyb, (size_t) TR * NR);
+                const bool same = std::memcmp(yf.data(), yb.data(), yf.size() * 4) == 0;
+                if (!same) std::printf("f32_rows_dot bf16     T=%d N=%d K=%d: FAIL\n", TR, NR, KR);
+                bf16_ok = bf16_ok && same;
+                cudaFree(dx); cudaFree(dwf); cudaFree(dwb); cudaFree(dyf); cudaFree(dyb);
+            }
+            std::printf("f32_rows_dot bf16     K=48 + T=1023/1024/3072 vs F32: %s\n", bf16_ok ? "bitwise" : "FAIL");
+            if (!bf16_ok) ++fails;
         }
     }
     std::printf("%s\n", fails ? "FAIL" : "PASS");

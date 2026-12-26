@@ -101,6 +101,9 @@ public:
     int32_t longest_match(std::string_view text, size_t& len) const;
     /// All tokens in the trie whose bytes are a non-empty prefix of `text`.
     void prefix_matches(std::string_view text, std::vector<int32_t>& out) const;
+    /// Non-empty, non-end tokens whose bytes contain `,`, and those containing `,`, `"`, or `\`.
+    const std::vector<int32_t>& json_comma_tokens() const { return json_comma_tokens_; }
+    const std::vector<int32_t>& json_key_tokens() const { return json_key_tokens_; }
 
 private:
     friend class GrammarState;
@@ -125,6 +128,8 @@ private:
     std::vector<Node> nodes_;
     std::vector<uint32_t> trie_tokens_;
     std::vector<SubtreeMask> sub_masks_;
+    std::vector<int32_t> json_comma_tokens_;
+    std::vector<int32_t> json_key_tokens_;
     uint32_t max_depth_ = 0;
 };
 
@@ -194,6 +199,7 @@ public:
     std::vector<std::vector<Element>> stack_elements() const;
 
 private:
+    friend struct JsonKeyAccess;
     struct Arena;
     struct PatternSet;
     struct Utf8 {
