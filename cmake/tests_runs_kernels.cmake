@@ -658,6 +658,13 @@ target_link_libraries(quantize_act_parity PRIVATE kernels ${_gpu_runtime_target}
 target_compile_options(quantize_act_parity PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
 basalt_gpu_test(NAME quantize_act_parity COMMAND quantize_act_parity --selftest)
 
+# masked and biased redraw Philox counter independence (GPU, synthetic).
+add_executable(redraw_counter_parity tests/kernels/redraw_counter_parity.cpp)
+target_include_directories(redraw_counter_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(redraw_counter_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME redraw_counter_parity COMMAND redraw_counter_parity)
+set_tests_properties(redraw_counter_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 if(BASALT_MODEL_QWEN4EXP)
 # the verify window's routing in one multi-column BF16 projection + one top-k, bitwise the per-token calls
 add_executable(route_window_parity tests/models/qwen4exp/kernels/route_window_parity.cpp)

@@ -26,6 +26,11 @@ target_link_libraries(capture_or_direct_test PRIVATE core ${_gpu_runtime_target}
 basalt_embed_manifest(capture_or_direct_test)
 basalt_cpu_test(NAME capture_or_direct_test COMMAND capture_or_direct_test)
 
+# masked and biased redraws use disjoint Philox counters (CPU only).
+add_executable(redraw_counter_test tests/core/redraw_counter_test.cpp)
+target_link_libraries(redraw_counter_test PRIVATE core ${_gpu_runtime_target})
+basalt_cpu_test(NAME redraw_counter_test COMMAND redraw_counter_test)
+
 # A path carried as UTF-8 reaching the OS intact: the seam in both directions, and a path past 260 chars
 # (longPathAware). The program also runs itself as a child with a non-ASCII name as one argument, which is how a
 # pack path typed by a user arrives; on Windows argv is decoded with the process code page, so that case only
