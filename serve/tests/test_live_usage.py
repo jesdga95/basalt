@@ -653,6 +653,29 @@ class UsageAndStatus(unittest.TestCase):
         self.assertEqual(last["usage"]["prompt_tokens_details"]["cached_tokens"], ClockedEngine.REUSED)
         self.assertEqual(last["timings"]["cache_n"], ClockedEngine.REUSED)
 
+    def test_responses_timings(self):
+        for stream in (False, True):
+            for limit, want in ((20, "completed"), (1, "incomplete")):
+                with self.subTest(stream=stream, max_output_tokens=limit):
+                    body = {"model": "basalt", "input": "hi", "max_output_tokens": limit, "stream": stream}
+                    status, raw = self.request("/v1/responses", body)
+                    self.assertEqual(status, 200)
+                    if stream:
+                        events = [json.loads(line[6:]) for line in raw.decode().splitlines()
+                                  if line.startswith("data: {")]
+                        for event in events[:-1]:
+                            self.assertNotIn("timings", event.get("response", {}))
+                        self.assertEqual(events[-1]["type"], f"response.{want}")
+                        b = events[-1]["response"]
+                    else:
+                        b = json.loads(raw)
+                    self.assertEqual(b["status"], want)
+                    u, t = b["usage"], b["timings"]
+                    self.assertEqual(t["cache_n"], ClockedEngine.REUSED)
+                    self.assertEqual(t["prompt_n"] + t["cache_n"], u["input_tokens"])
+                    self.assertEqual(t["predicted_n"], u["output_tokens"])
+                    self.assertEqual(t["prompt_ms"], 40.0)
+
     def test_anthropic(self):
         b = self.chat("/v1/messages")
         u, t = b["usage"], b["timings"]

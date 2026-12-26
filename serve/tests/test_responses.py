@@ -871,6 +871,7 @@ class AssemblerStreaming(unittest.TestCase):
 
         done_evs = asm.finish({"finish": "stop", "completion_tokens": 10})
         final = done_evs[-1]["response"]
+        self.assertNotIn("timings", final)
         self.assertEqual(final["output"][0]["content"][0]["text"], "step 1 + 2")
         self.assertTrue(final["output"][0]["encrypted_content"].startswith(ENCRYPTED_PREFIX))
         self.assertEqual(final["output"][1]["content"][0]["text"], "Hello 世界!")
