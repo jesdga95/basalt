@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -294,6 +295,13 @@ private:
     // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
     void draft_reset(int64_t pos);
+    // A lone session's drafter passes replay from CUDA graphs: no other session's stream runs on the scratch they keep. A split's
+    // passes are launched direct (its head's rows may lie in a plane of the prompt path).
+    bool graphs_drafts() const { return alone() && !m_.cut().split(); }
+    // drafter.cpp: a pass of `rows` rows (`n` through the head) on the scratch `d` from `gr`; `body` launches it, its position
+    // read on the card
+    void run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body);
+    void drop_draft_graphs();
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
     bool split_init(std::string& err);
@@ -314,6 +322,13 @@ private:
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
+    // batch_draft.cpp: a lone session's block of B rows, its tree left in ds_->tree; and the stages of any pass on the main
+    // scratch: the embedding and the layers, the head and the selector over normed rows, a single block's tree
+    void draft_solo(int32_t anchor, int64_t pos, int B);
+    void draft_layers(const int32_t* tok, const int32_t* bpos, const spec::dflash2::Seg* seg, int S, const int* r0, int R,
+                      cudaStream_t s);
+    void draft_head(const void* packed, int rows, cudaStream_t s);
+    void draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, cudaStream_t s);
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
     void batch_commit(const model::BatchView& v);
 
@@ -358,6 +373,8 @@ private:
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+    SoloGraph block_graph_;                  // draft_solo's
+    std::map<int, SoloGraph> commit_graphs_; // draft_commit's, by rows
 };
 
 }  // namespace basalt::models::museglimmer
