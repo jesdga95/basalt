@@ -141,12 +141,6 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                 g.bidir_vision = bidir->s == "vision";
         }
     }
-    if (const Json* vm = meta.get("vision")) {
-        if (const Json* vc = vm->get("video_cells"); vc && vc->is_number() && vc->num() >= 1)
-            g.video_cells = (int) vc->num();
-        if (const Json* vf = vm->get("video_max_frames"); vf && vf->is_number() && vf->num() >= 1)
-            g.video_max_frames = (int) vf->num();
-    }
     for (const auto& [name, t] : tj->members) {
         TensorRef r;
         r.name = name;

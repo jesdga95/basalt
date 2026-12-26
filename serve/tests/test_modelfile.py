@@ -221,6 +221,11 @@ class Vision(Tmp):
         self.assertEqual(cfg["vision"]["engine_bin"], cfg["engine_bin"])   # the encoder is the engine process
         self.assertEqual(cfg["vision"]["mode"], "dynamic")
 
+    def test_the_models_config_reaches_the_dialect(self):
+        config = {"text_config": {"use_bidirectional_attention": "vision"}}
+        path = self.build(meta={**META, "hf_config": config})
+        self.assertEqual(modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))["hf_config"], config)
+
     def test_mistral5_embedded_vision(self):
         kv = {"general.architecture": "mistral5", "mistral5.vision.block_count": 30}
         path = self.build(meta={"gguf_kv": kv})

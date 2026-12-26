@@ -15,7 +15,7 @@ Built from Google's BF16 checkpoint and, for drafting, its assistant drafter by
 | 26B A4B | `google/gemma-4-26B-A4B-it`, `-assistant` | 30 (25, 5) | 2,816, 2,112 + 128 experts of 704, top 8 | 17.2 GiB with vision (16.0 without) |
 | 31B | `google/gemma-4-31B-it`, `-assistant` | 60 (50, 10) | 5,376, 21,504 | 24.3 GiB with `--mlp-nvfp4`, vision included |
 | 12B | `google/gemma-4-12B-it`, `-assistant` | 48 (40, 8) | 3,840, 15,360 | 13.4 GiB, text only |
-| E4B | `google/gemma-4-E4B-it`, `-assistant` | 42 (35, 7; 18 KV-shared) | 2,560, 10,240 + PLE (256) | 11.8 GiB with vision + audio |
+| E4B | `google/gemma-4-E4B-it`, `-assistant` | 42 (35, 7; 18 KV-shared) | 2,560, 10,240 + PLE (256) | 11.9 GiB with vision + audio |
 
 - Routed experts: NVFP4 rounded once from BF16, the router's per-expert scale folded into each expert's down scale. The layers
   `--experts-mxfp8` names hold MXFP8 instead (E4M3, a power-of-two scale per 32 values, the per-expert scale folded into the
