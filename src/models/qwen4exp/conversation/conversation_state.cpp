@@ -182,6 +182,7 @@ ConversationBytes region_bytes(std::vector<DeviceRegion> regions) {
     ConversationBytes b;
     for (const DeviceRegion& r : regions) b.size += r.bytes;
     b.read = [regions = std::move(regions)](uint64_t o, uint8_t* d, uint64_t c) {
+        map_copy_target(d, c);
         for (const DeviceRegion& r : regions) {
             if (c == 0) break;
             if (o >= r.bytes) { o -= r.bytes; continue; }
