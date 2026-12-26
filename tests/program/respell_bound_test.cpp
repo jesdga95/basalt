@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -99,10 +100,12 @@ struct Harness {
     std::string err_s;
     int64_t nv = 0;
     std::optional<basalt::program::grammar::PackVocab> pv;
-    TestRuntime rt;
+    // A compiler can give every case its own stack slot. Keep the large runtime off the Windows thread stack.
+    std::unique_ptr<TestRuntime> runtime;
+    TestRuntime& rt;
     TestRequest req;
     explicit Harness(const std::vector<int32_t>& prompt, int64_t backed, int64_t vocab = 0)
-        : nv(vocab), rt(opts, model_file, err_s, nv, pv), req(rt) {
+        : nv(vocab), runtime(std::make_unique<TestRuntime>(opts, model_file, err_s, nv, pv)), rt(*runtime), req(rt) {
         opts.max_context = 64;
         rt.admit_slot = -1;   // a solo request: the context is the engine's, the answer cap the request's
         rt.admit_backed = backed;
@@ -316,7 +319,7 @@ int main() {
         for (const Case& c : {Case{{10, 12, 3, 12, 6}, {10, 12, 1, 2}, 1, 1, 3, 4, {10, 12, 1, 2, 12, 6}},
                               Case{{10, 3, 12, 11, 12, 6}, {10, 1, 2, 12, 11}, 2, 3, 4, 5, {10, 1, 2, 12, 11, 12, 6}},
                               Case{{10, 3, 12, 1, 2, 12, 6}, {10, 1, 2, 12, 3}, 2, 3, 5, 5, {10, 1, 2, 12, 3, 12, 6}}}) {
-            for (int where = 0; where < 3; ++where) {
+            for (int where = 0; where < 4; ++where) {
                 Harness h(c.prompt, 16);
                 h.opts.image_pad_id = 12;
                 h.req.geni = true;
@@ -339,6 +342,14 @@ int main() {
                     root.ids = {10};
                     root.state_a.resize(64, 7);
                     s.checkpoints = {root};
+                    if (where == 3) {   // the prompt leaves it past a checkpoint
+                        ConvCheckpoint ck;
+                        ck.ids = c.held;
+                        ck.imgs = s.live.imgs;
+                        ck.state_a.resize(64, 7);
+                        s.checkpoints.push_back(std::move(ck));
+                        s.live.ids.insert(s.live.ids.end(), {11, 11, 11});
+                    }
                     h.rt.conversations->put(std::move(s));
                 }
                 h.req.respell_prompt();
@@ -409,6 +420,23 @@ int main() {
         s.checkpoints = {root};
         return s;
     };
+    {   // A parked chat returns with an earlier reply in other tokens and its last reply cut: only its checkpoints
+        // meet the prompt, and the deepest one is not the last of the chain.
+        Harness h({10, 11, 3, 3, 5, 6}, 8);
+        auto s = make_parked({10, 11, 1, 2, 1, 2, 6, 6});
+        for (int len : {6, 4}) {
+            ConvCheckpoint c;
+            c.ids.assign(s.live.ids.begin(), s.live.ids.begin() + len);
+            c.state_a.resize(64, 7);
+            s.checkpoints.push_back(std::move(c));
+        }
+        h.rt.conversations->put_slot(std::move(s), 4);
+        CHECK(h.rt.conversations->best(h.req.ids32, {}, 0).tokens == 1);
+        h.req.respell_prompt();
+        CHECK(h.req.ids32 == std::vector<int32_t>({10, 11, 1, 2, 1, 2, 5, 6}));
+        const auto m = h.rt.conversations->best(h.req.ids32, {}, 0);
+        CHECK(m.tokens == 6 && !m.live);
+    }
     {   // Deferred admit_room() parks a third conversation and evicts the initially selected RAM entry:
         // restore() must reselect after admission instead of taking the wrong shifted index.
         Harness h({1, 2, 3, 4}, 0, 1000);

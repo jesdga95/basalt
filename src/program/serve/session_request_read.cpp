@@ -48,12 +48,18 @@ int64_t SessionRequest::held_tokens() {
     const bool in_own = runtime_.slot0_solo() && own > 0;
     const bool copies = runtime_.slots_copy_checkpoints();
     int64_t most = 0;
+    HeldMeet spelled;   // the one respell_prompt() will take: the longest held, the first of equals in its order
     // `respells`: respell_prompt() looks at it, so it may also spell the prompt's start in other pieces
     const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, int copied_from, bool respells) {
         const int64_t len = (int64_t) held.size();
-        if (len <= most || (copied_from >= 0 && !runtime_.slot_copy_possible(copied_from, len))) return;
+        if (len <= (respells ? spelled.held : most) || (copied_from >= 0 && !runtime_.slot_copy_possible(copied_from, len))) return;
+        if (!respells) {
+            if (starts_with(held, imgs)) most = len;
+            return;
+        }
         int64_t shared;
-        most = std::max(most, respells ? meets(held, imgs, shared).resume : starts_with(held, imgs) ? len : 0);
+        const HeldMeet m = meets(held, imgs, shared);
+        if (m.held > spelled.held) spelled = m;
     };
     const auto chain = [&](const std::vector<ConvCheckpoint>& checks, int copied_from) {
         for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from, copied_from < 0);
@@ -76,7 +82,9 @@ int64_t SessionRequest::held_tokens() {
         most = std::max(most, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
         runtime_.disk.each_live(adapter, offer_parked);
     }
-    return most;
+    runtime_.conversations->each_checkpoint(adapter, offer_parked);
+    // The held ids replace the prompt's: what matched it by ids past them no longer does.
+    return spelled.respelled() ? spelled.resume : std::max(most, spelled.resume);
 }
 
 // The refusal of a request that names pictures a read from `from` on needs the rows of: their places, for the server to
