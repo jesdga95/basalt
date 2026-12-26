@@ -103,6 +103,7 @@
     "penalty-last-n": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
     "seed": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
     "min-free-vram-mib": {"type": ["string", "number"], "description": "Load an unloaded model only when this much VRAM is free; else 503."},
+    "min-free-vram-wait": {"type": ["string", "number"], "description": "How long a load waits for the VRAM to come back above `min-free-vram-mib` before it answers 503; the same wait covers a wake from sleep. `0` waits without a limit: the request holds its model's turn until the memory is free, so what ends it is the memory or the server shutting down, not a ceiling. [memory floors](../running.md#memory-floors)"},
     "reasoning-effort": {"type": ["string", "number"], "description": "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."},
     "reasoning-budget-tokens": {"type": ["string", "number"], "description": "Thinking budget for requests that name none. A request's own value wins."},
     "reasoning-wrap-up": {"enum": ["model", "bare"], "description": "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."},

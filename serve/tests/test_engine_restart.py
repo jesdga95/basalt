@@ -52,6 +52,7 @@ class SharingTheGpu(unittest.TestCase):
         tok = ByteTokenizer()
         self.engine = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
         self.svc = Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.svc.min_free_vram_wait_s = 3.0                 # a refused load still waits, just not for 15 s
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -116,7 +117,7 @@ class SharingTheGpu(unittest.TestCase):
         self.assertEqual(s, 503)
         self.assertIn("in use by another program", b["error"]["message"])
         self.assertFalse(self.engine.alive())
-        self.assertGreater(time.time() - t0, 10)                    # waited for memory being given back first
+        self.assertGreater(time.time() - t0, 2.5)                   # waited its min_free_vram_wait_s for memory first
         self.svc.free_vram_mib = lambda: 9000
         self.assertEqual(self.chat()[0], 200)
 
@@ -125,6 +126,39 @@ class SharingTheGpu(unittest.TestCase):
         self.svc.free_vram_mib = lambda: None                       # no NVML: never refuse
         self.svc.unload()
         self.assertEqual(self.chat()[0], 200)
+
+    def test_min_free_vram_wait_without_limit_loads_when_the_memory_returns(self):
+        self.svc.min_free_vram_mib = 8000
+        self.svc.min_free_vram_wait_s = 0                           # no ceiling: the request waits it out
+        self.svc.free_vram_mib = lambda: 2000
+        self.svc.unload()
+
+        def frees_at_2s():
+            time.sleep(2.0)
+            self.svc.free_vram_mib = lambda: 9000
+        threading.Thread(target=frees_at_2s, daemon=True).start()
+        t0 = time.time()
+        s, _ = self.chat()
+        self.assertEqual(s, 200)
+        self.assertTrue(self.engine.alive())
+        self.assertGreater(time.time() - t0, 2.0)                   # past the 2 s it took to free, not past a ceiling
+
+    def test_min_free_vram_wait_without_limit_ends_at_shutdown(self):
+        self.svc.min_free_vram_mib = 8000
+        self.svc.min_free_vram_wait_s = 0
+        self.svc.free_vram_mib = lambda: 2000
+        self.svc.unload()
+
+        def stopping_at_2s():
+            time.sleep(2.0)
+            self.svc.stop()
+        threading.Thread(target=stopping_at_2s, daemon=True).start()
+        t0 = time.time()
+        s, b = self.chat()
+        self.assertEqual(s, 503)
+        self.assertIn("stopping", b["error"]["message"])
+        self.assertFalse(self.engine.alive())
+        self.assertLess(time.time() - t0, 15)                       # the shutdown ended it, no 503-after-a-ceiling
 
     def test_before_load_runs_first(self):
         mark = Path(tempfile.mkdtemp()) / "ran"

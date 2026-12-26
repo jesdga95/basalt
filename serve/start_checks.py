@@ -50,6 +50,8 @@ def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
         raise ValueError("gpu-mode pool needs the engine, not --mock-engine")
     if not a.mock_engine and not (a.model and a.engine_bin):
         raise ValueError("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
+    if not (a.min_free_vram_wait >= 0 and math.isfinite(a.min_free_vram_wait)):
+        raise ValueError(f"--min-free-vram-wait {a.min_free_vram_wait} must be 0 (no limit) or more seconds")
     if (file_engine or cli_engine) and not a.model:
         raise ValueError("engine flags need --model")
     if "--gpu-plan" in file_engine:

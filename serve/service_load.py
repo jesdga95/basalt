@@ -34,6 +34,10 @@ class ServiceLoad:
         except Exception:
             return None
 
+    def vram_wait_deadline(self) -> float | None:
+        """When a wait for VRAM gives up: None for no limit, which is what `min_free_vram_wait_s` 0 asks for."""
+        return None if not self.min_free_vram_wait_s else time.time() + self.min_free_vram_wait_s
+
     def stop(self):
         """Shutdown has begun: a request still in flight no longer restarts the engine."""
         self.stopping.set()
@@ -115,8 +119,12 @@ class ServiceLoad:
             reap()   # EngineStuck here means it is genuinely still exiting: the honest answer
         if self.min_free_vram_mib:
             free = self.free_vram_mib()
-            deadline = time.time() + 15                 # memory just released elsewhere may take a moment
-            while free is not None and free < self.min_free_vram_mib and time.time() < deadline:
+            deadline = self.vram_wait_deadline()        # memory just released elsewhere may take a moment
+            while free is not None and free < self.min_free_vram_mib:
+                if deadline is not None and time.time() >= deadline:
+                    break
+                if self.stopping.is_set():              # a wait with no limit ends at the shutdown, not never
+                    raise EngineDied("the server is stopping")
                 time.sleep(0.5)
                 free = self.free_vram_mib()
             if free is not None and free < self.min_free_vram_mib:
@@ -425,15 +433,13 @@ class ServiceLoad:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
         return True
 
-    WAKE_VRAM_WAIT_S = 15.0                              # for memory just released elsewhere
-
     def _wake_vram_check(self, parked: dict[int, int] | None) -> str | None:
         """Whether the VRAM a sleeping engine's state needs is free again on each card; None if so (or unknown), else who
         holds it. The driver restores the state at its old addresses, so each card's memory has to be there as it was: a
         restore into a card someone else filled fails halfway, and the state is then lost."""
         if not parked:
             return None
-        deadline = time.time() + self.WAKE_VRAM_WAIT_S
+        deadline = self.vram_wait_deadline()
         while True:
             short = {}
             for g, need in parked.items():
@@ -442,7 +448,7 @@ class ServiceLoad:
                     short[g] = (need, free)
             if not short:
                 return None
-            if time.time() >= deadline:
+            if (deadline is not None and time.time() >= deadline) or self.stopping.is_set():
                 held = vram.holders(list(short))
                 what = "; ".join(f"GPU {g} needs {n} MiB and has {f} MiB free" for g, (n, f) in short.items())
                 return what + (f"; held by {held}" if held else "") + " - the model stays asleep until that is free"
