@@ -169,8 +169,11 @@ multilingual, so decode keeps A16. Prompt reads of 1,024 tokens or more run the 
 measurable on the short kinds; on the long conversations' prompt reads it is KLD 0.0611 against 0.0537 with 16-bit
 activations, at about twice the prompt-read speed.
 
-On sm_89 the experts of a prompt chunk that reaches the streaming threshold run on the FP8 tensor cores: weights and activations
-as E4M3, sums in FP16; a shorter chunk keeps FP16 products. With every prompt read of the suite on those kernels (threshold
+On sm_89 the experts of a prompt chunk of 1,024 tokens or more are FP16 products, and from the streaming threshold on they run
+on the FP8 tensor cores: weights and activations as E4M3, sums in FP16. A shorter chunk keeps the int8 products with q8_1
+activations. The threshold is 2,048 tokens on one card, up to 16,384 on a slow link, and 6,144 with a peer card or a layer
+split. The FP8 products take experts 512, 1,024 or 2,048 values wide on each side, so the halved experts of tensor mode stay
+FP16 products at every size. With every prompt read of the suite on those kernels (threshold
 at 64 tokens in both builds, 417 conversations, 205,459 rows) the KLD is 0.0715 against 0.0714 with FP16 products (paired
 +0.0001 ± 0.0002) and top-1 93.65% against 93.68% (paired -0.02 ± 0.03).
 
