@@ -693,7 +693,7 @@ int parity(cudaStream_t s) {
     batch.tokens = T; batch.total_rows = rows; batch.down_off = DOWN_OFF; batch.tail_off = TAIL_OFF;
     batch.a4x = bx.p; batch.gsx = gx.as<float>(); batch.h_bf16 = bh.as<uint16_t>();
     batch.a4h = ah.p; batch.gsh = gh.as<float>(); batch.dm = bd.as<float>();
-    const bool batched = fp4::batch_supported();
+    const bool batched = fp4::batch_supported(N, FF);
     std::vector<uint16_t> hidden(hf.size());
     std::vector<float> batch_down;
     if (batched) {

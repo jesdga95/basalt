@@ -5,7 +5,8 @@
 // table with the stale entry and no routing, so every expert takes the resident branch: the refusal is the exact
 // words, returned before any launch.  The cache is checked first - the live slots resolve, the one past them does
 // not.  The geometry is the active shape's, with a small expert count and layer range; the layout is loaded
-// process-wide, because the fp4 and MXFP8 paths read their layer's row at construction.  Exit 77 without a CUDA
+// process-wide, because the fp4 and MXFP8 paths read their layer's row at construction.  The argument a3b takes the
+// 2048-wide shape.  Exit 77 without a CUDA
 // device.  The struct's name is the friend declaration prefill.hpp makes for it (the WeightTableFixture pattern).
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -73,6 +74,9 @@ struct PrefillFusedRefusalTest {
         // the geometry at the active shape's constants, with a small expert count and layer range
         ModelGeometry g;
         g.n_embd = s.embd;
+        g.n_head = s.heads;
+        g.ssm_v_heads = s.gdn_v;
+        g.idx_key_dim = s.idx_dim;
         g.hc_lr = s.lr;
         g.n_ff = s.ff;
         g.n_layers = LAYERS;
@@ -142,4 +146,8 @@ struct PrefillFusedRefusalTest {
 
 }  // namespace basalt::prefill
 
-int main() { return basalt::prefill::PrefillFusedRefusalTest::run(); }
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "a3b")
+        basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
+    return basalt::prefill::PrefillFusedRefusalTest::run();
+}

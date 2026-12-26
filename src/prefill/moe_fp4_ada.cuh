@@ -18,6 +18,7 @@ namespace basalt::prefill::fp4 {
 namespace {
 
 constexpr int kAdaBT = 128;          // 2 x kTileTokens (matches plan_blocks_kernel / max_blocks)
+constexpr int kAdaWide = 256;        // the rows of the FP8 kernel's blocks (blk_gate)
 constexpr int kAdaBR = 128;          // 128 weight rows per CTA (64 gate + 64 up for SWIGLU)
 constexpr int kAdaBK = 64;           // 64 K per cp.async stage (2 x k32 MMA steps)
 constexpr int kAdaSt = 2;            // double-buffered stages
@@ -70,27 +71,36 @@ __device__ __forceinline__ void ada_mma_s8(int (&d)[4], unsigned a0, unsigned a1
 // ------------------------------------------------------------------ planning
 
 __global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ tile_off,
-                                   int32_t* __restrict__ blk_off) {
-    __shared__ int32_t ts[1024], bs[1024];
+                                   int32_t* __restrict__ blk_off, int32_t* __restrict__ blk_wide,
+                                   int4* __restrict__ map) {
+    __shared__ int32_t ts[1024], bs[1024], ws[1024];
     const int j = threadIdx.x;
     const int cnt = j < n ? bounds[j + 1] - bounds[j] : 0;
     ts[j] = (cnt + kTileTokens - 1) / kTileTokens;
     bs[j] = (cnt + kAdaBT - 1) / kAdaBT;
+    ws[j] = (cnt + kAdaWide - 1) / kAdaWide;
     __syncthreads();
     for (int o = 1; o < (int) blockDim.x; o <<= 1) {
-        const int32_t a = j >= o ? ts[j - o] : 0, b = j >= o ? bs[j - o] : 0;
+        const int32_t a = j >= o ? ts[j - o] : 0, b = j >= o ? bs[j - o] : 0, w = j >= o ? ws[j - o] : 0;
         __syncthreads();
         ts[j] += a;
         bs[j] += b;
+        ws[j] += w;
         __syncthreads();
     }
     if (j < n) {
         tile_off[j + 1] = ts[j];
         blk_off[j + 1] = bs[j];
+        if (blk_wide) blk_wide[j + 1] = ws[j];
+        if (map && cnt > 0) {   // an expert's wide blocks take even shares of its rows, in whole warps of 64
+            const int nt = (cnt + kAdaWide - 1) / kAdaWide, per = ((cnt + nt - 1) / nt + 63) & ~63;
+            for (int t = 0; t < nt; ++t) map[ws[j] - nt + t] = make_int4(j, bounds[j] + t * per, min(cnt - t * per, per), 0);
+        }
     }
     if (j == 0) {
         tile_off[0] = 0;
         blk_off[0] = 0;
+        if (blk_wide) blk_wide[0] = 0;
     }
 }
 
@@ -634,6 +644,8 @@ AdaI8Scratch& ada_i8_scratch(int dev, size_t w_need, size_t s_need) {
     return sc;
 }
 
+#include "moe_fp8_ada.cuh"
+
 }  // namespace
 
 size_t a4_bytes(int64_t rows, int64_t cols, int) { return (size_t) rows * (size_t) cols; }
@@ -645,15 +657,16 @@ void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {
     plan_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(bounds, n, tile_off);
     ck(cudaGetLastError(), "plan");
 }
-void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate) {
-    (void) blk_gate;
+size_t batch_h_bytes(int64_t rows, int ff, int) { return (size_t) rows * (size_t) ff; }
+size_t map_bytes(int64_t rows, int n) { return (size_t) (rows / kAdaWide + n) * 16; }
+void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate, void* map) {
     if (n <= 0 || n > 1024) {
         basalt::log::error("basalt", "prefill fp4: plan_blocks supports 1..1024 experts (got %d)", n);
         std::exit(1);
     }
     int p2 = 1;
     while (p2 < n) p2 <<= 1;
-    plan_blocks_kernel<<<1, p2, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off);
+    plan_blocks_kernel<<<1, p2, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off, blk_gate, static_cast<int4*>(map));
     ck(cudaGetLastError(), "plan_blocks");
 }
 void rebase(const int32_t* bounds, int n, int32_t* out, void* stream) {
@@ -841,11 +854,76 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
     return runs;
 }
 
-bool batch_supported() { return false; }
-bool tma_fits(int, int) { return false; }
-void run_batch(const Batch&, void*) {
-    basalt::log::error("basalt", "prefill fp4: run_batch requires sm_100+");
-    std::exit(1);
+bool tma_fits(int n_embd, int ff) { return ada8::width_ok(n_embd) && ada8::width_ok(ff); }
+bool batch_supported(int n_embd, int ff) { return tma_fits(n_embd, ff); }
+void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
+    if (tokens <= 0) return;
+    if (gs) {
+        fill_ones_kernel<<<(unsigned) ((tokens + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gs, tokens);
+        ck(cudaGetLastError(), "ada quantize_tokens_f16 scales");
+    }
+    if (ld == cols) {
+        ck(cudaMemcpyAsync(a4, x, (size_t) tokens * (size_t) cols * 2, cudaMemcpyDeviceToDevice, (cudaStream_t) stream),
+           "ada quantize_tokens_f16 copy");
+    } else {
+        ck(cudaMemcpy2DAsync(a4, (size_t) cols * 2, x, (size_t) ld * 2, (size_t) cols * 2, (size_t) tokens,
+                             cudaMemcpyDeviceToDevice, (cudaStream_t) stream),
+           "ada quantize_tokens_f16 2d");
+    }
+}
+void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int ff, void* a4, float* gs, void* stream) {
+    if (tokens <= 0) return;
+    if (!tma_fits(cols, ff)) {
+        if (x32) quantize_tokens(x32, tokens, cols, cols, a4, gs, stream);
+        else quantize_tokens_f16(x16, tokens, cols, cols, a4, gs, stream);
+    } else if (x32) {
+        ada8::quantize_rows<ada8::In::F32>(x32, nullptr, 0, tokens, cols, static_cast<uint8_t*>(a4), gs, (cudaStream_t) stream);
+    } else {
+        ada8::quantize_rows<ada8::In::F16>(x16, nullptr, 0, tokens, cols, static_cast<uint8_t*>(a4), gs, (cudaStream_t) stream);
+    }
+}
+// run_batch on the FP8 tensor cores: gate/up to BF16 H rows, their E4M3 rows, down to BF16 rows
+static void run_batch_fp8(const Batch& b, cudaStream_t s) {
+    if (!b.blk_gate || !b.map) {
+        basalt::log::error("basalt", "prefill fp4: the FP8 batch names no wide plan");
+        std::exit(1);
+    }
+    const int64_t tiles = ada8::max_tiles(b.total_rows, b.n);
+    ada8::Args gu{};
+    for (int j = 0; j < b.n; ++j) gu.blob[j] = b.blob[j];
+    gu.w_off = 0;
+    gu.tail_off = b.tail_off;
+    gu.a = static_cast<const uint8_t*>(b.a4x);
+    gu.gs = b.gsx;
+    gu.tiles = b.blk_gate;
+    gu.map = static_cast<const ada8::Tile*>(b.map);
+    gu.first = b.first;
+    gu.ids = b.ids;
+    gu.dst = b.h_bf16;
+    gu.ld_dst = b.ff;
+    gu.n = b.n;
+    gu.w_cols = b.n_embd;
+    gu.half = b.ff;
+    ada8::launch<true>(gu, tiles * (2 * b.ff / ada8::kN), s);
+    ada8::quantize_rows<ada8::In::BF16>(b.h_bf16, b.bounds, b.n, b.total_rows, b.ff, static_cast<uint8_t*>(b.a4h), b.gsh, s);
+    ada8::Args dn = gu;
+    dn.w_off = b.down_off;
+    dn.a = static_cast<const uint8_t*>(b.a4h);
+    dn.gs = b.gsh;
+    dn.ids = nullptr;
+    dn.dst = b.dm16;
+    dn.ld_dst = b.n_embd;
+    dn.w_cols = b.ff;
+    dn.half = b.n_embd / 2;
+    ada8::launch<false>(dn, tiles * (b.n_embd / ada8::kN), s);
+}
+void run_batch(const Batch& b, void* stream) {
+    if (b.n <= 0 || b.total_rows <= 0) return;
+    if (b.n > kMaxBatch || !b.dm16 || !tma_fits(b.n_embd, b.ff)) {
+        basalt::log::error("basalt", "prefill fp4: no flat batch for %d experts of [%d x %d]", b.n, b.n_embd, b.ff);
+        std::exit(1);
+    }
+    run_batch_fp8(b, (cudaStream_t) stream);
 }
 void warm() {}
 

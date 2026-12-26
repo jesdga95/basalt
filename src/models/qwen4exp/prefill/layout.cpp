@@ -266,8 +266,10 @@ bool fp4_every_layer() {
 }
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
+// The widths are the layout's: experts halved between two cards are not the model's.
 bool fp4_fused_layout(size_t T, bool src) {
-    return src && fused::built() && fp4::batch_supported() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
+    const auto& fmt = basalt::kernels::cpu::expert_layout().fmt;
+    return src && fused::built() && !fused_ring() && fp4_every_layer() && fp4::batch_supported(fmt[0].n_embd, fmt[0].n_ff) && ring_slots(T) > STAGE &&
            (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
 }
 // Rows of GU and H a group's products hold at once.  The FP4 path indexes them by the group's own rows and splits a
@@ -292,11 +294,12 @@ MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
         const size_t qt = (size_t) std::min<int64_t>((int64_t) T, FP4_MIN_TOKENS - 1);
         const size_t gr = group_rows_cap(T);
         const size_t grp_b = al256(fused::group_bytes((int64_t) (T * K), (int) n_expert)) +
-                             al256(3 * (size_t) (n_expert + 1) * sizeof(int32_t));
+                             al256(3 * (size_t) (n_expert + 1) * sizeof(int32_t)) +
+                             fp4::map_bytes((int64_t) (T * K), (int) n_expert);
         const size_t gu_f = std::max<size_t>(qt * K * 2 * FF, (grp_b + 3) / 4);
         const size_t h_f = std::max({qt * K * FF, gr * FF, (T * K * FF * sizeof(uint16_t) + 3) / 4});
         const size_t xq = std::max<size_t>(mmq::q8_bytes((int64_t) (qt * K), N), fp4_x_bytes(T, n_expert));
-        const size_t hq_fused = al256(fp4::a4_bytes((int64_t) (T * K), FF, (int) n_expert)) +
+        const size_t hq_fused = al256(fp4::batch_h_bytes((int64_t) (T * K), (int) FF, (int) n_expert)) +
                                 al256(fp4::scale_count((int64_t) (T * K), (int) n_expert) * sizeof(float));
         const size_t hq = std::max({mmq::q8_bytes((int64_t) (qt * K), FF), fp4_h_bytes(gr), hq_fused});
         return {gu_f, h_f, xq, hq};
@@ -361,12 +364,13 @@ Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_e
     p.gsx = (float*) (x + al256(fp4::token_bytes(T, N)));
     uint8_t* h = (uint8_t*) hq;
     p.a4h = h;
-    p.gsh = (float*) (h + al256(fp4::a4_bytes(T * K, FF, (int) n_expert)));
+    p.gsh = (float*) (h + al256(fp4::batch_h_bytes(T * K, (int) FF, (int) n_expert)));
     p.grp = gu;
     uint8_t* g = (uint8_t*) gu + al256(fused::group_bytes(T * K, (int) n_expert));
     p.tile_off = (int32_t*) g;
     p.blk_off = p.tile_off + (n_expert + 1);
     p.blk_gate = p.blk_off + (n_expert + 1);
+    p.map = g + al256((size_t) (3 * (n_expert + 1)) * 4);
     return p;
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {

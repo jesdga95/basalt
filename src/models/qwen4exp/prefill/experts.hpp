@@ -104,7 +104,8 @@ struct Prefill::Run::Chunk::Experts {
         form.scale_down = mmq_dt == GGML_TYPE_NVFP4;
         return form;
     }
-    // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
+    // NVFP4 experts: read in place from the blobs, on the FP4 block-scaled tensor cores or, on sm_89, as FP16 products a
+    // group at a time and FP8 ones for the streamed walk's flat batches
     const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
                        lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
     const bool fused_nat = use_mmq && stream_all && lay.native &&
