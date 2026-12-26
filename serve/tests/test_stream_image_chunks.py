@@ -268,7 +268,8 @@ class StreamImageChunks(base.StreamSession):
         pad, start = self.wrap[1], self.wrap[0]
         for ids in ([65, 66],                                   # no pad
                     [65, pad],                                  # a pad not after vision_start is text
-                    [65, start, pad, start, pad, self.wrap[2]]):  # two pads, one image
+                    [65, start, pad, start, pad, self.wrap[2]],  # two wrappers, one image
+                    [65, start, pad, pad, self.wrap[2]]):         # two pads in one wrapper
             with self.subTest(ids=ids):
                 status, _, rest = self.post(ndjson(REQUEST, self.image_chunk(ids)))
                 self.assertEqual(status, 400)

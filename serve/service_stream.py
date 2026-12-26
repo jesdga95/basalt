@@ -194,8 +194,19 @@ class ServiceStream:
         """Check the caller's one image placeholder before doing any image I/O or encoder work."""
         pad = self.tok.encode(self.dialect.image_pad, parse_special=True)[0]
         start = self.tok.encode(self.dialect.image_start, parse_special=True)[0] if self.dialect.image_start else None
-        count = sum(1 for j, token in enumerate(prompt)
-                    if token == pad and (start is None or (j > 0 and prompt[j - 1] == start)))
+        count = 0
+        for j, token in enumerate(prompt):
+            if token != pad or (start is not None and (j == 0 or prompt[j - 1] != start)):
+                continue
+            count += 1
+            if start is not None:
+                # A second pad in the same post-start run is another image placeholder, not a literal
+                # pad: one image chunk must not silently keep it (the chat route's literal-pad rule
+                # applies elsewhere in the ids, not inside this caller-supplied wrapper).
+                k = j + 1
+                while k < len(prompt) and prompt[k] == pad:
+                    count += 1
+                    k += 1
         if count != 1:
             _refuse_images("the prompt and its images do not match")
 
