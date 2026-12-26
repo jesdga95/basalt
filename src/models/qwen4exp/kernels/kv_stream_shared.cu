@@ -12,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdlib>
 
 namespace basalt::kernels {
@@ -28,6 +29,23 @@ bool check(const char* what, std::string* err = nullptr) {
     }
     basalt::log::error("basalt", "kv_stream_shared: %s: %s", what, cudaGetErrorString(e));
     std::exit(1);
+}
+
+unsigned shared_copy_grid_ctas() {
+    static std::atomic<int> grid_of[64];   // two CTAs per multiprocessor
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+    int gx = grid_of[dev].load(std::memory_order_acquire);
+    if (gx == 0) {
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            cudaGetLastError();
+            sms = 0;
+        }
+        gx = 2 * (sms > 0 ? sms : 48);
+        grid_of[dev].store(gx, std::memory_order_release);
+    }
+    return static_cast<unsigned>(gx);
 }
 
 struct SharedRuns {
@@ -662,13 +680,13 @@ bool kv_shared_bind_owner(const KvSharedMap& m, int32_t owner, int32_t* page_tab
 
 bool kv_shared_reset_all(const KvSharedMap& m, void* stream, std::string* err) {
     if (m.ctl == nullptr || m.n_slots <= 0) return true;
-    reset_shared_all_kernel<<<128, 256, 0, static_cast<cudaStream_t>(stream)>>>(m);
+    reset_shared_all_kernel<<<shared_copy_grid_ctas(), 256, 0, static_cast<cudaStream_t>(stream)>>>(m);
     return check("reset_all", err);
 }
 
 bool kv_shared_evict_slot(const KvSharedMap& m, int32_t owner, void* stream, std::string* err, bool clear_page_table) {
     if (m.ctl == nullptr || m.n_slots <= 0 || owner < 0 || owner >= m.n_owners) return true;
-    evict_shared_slot_kernel<<<128, 256, 0, static_cast<cudaStream_t>(stream)>>>(m, owner, clear_page_table);
+    evict_shared_slot_kernel<<<shared_copy_grid_ctas(), 256, 0, static_cast<cudaStream_t>(stream)>>>(m, owner, clear_page_table);
     return check("evict_slot", err);
 }
 
@@ -688,7 +706,8 @@ void kv_stream_resolve_shared_solo(const KvSharedMap& m, int32_t owner, const Qs
     launch_pdl(resolve_shared_solo_kernel, dim3((unsigned) ((cap + RT - 1) / RT), (unsigned) n_q), dim3(RT), 0, cs, m,
                owner, ids, steps, (int) cap, (int) s.page_size);
     check("resolve shared solo");
-    launch_pdl(copy_shared_solo_kernel, dim3(96), dim3(128), 0, cs, m, runs_of(slots, host, fmt, s));
+    launch_pdl(copy_shared_solo_kernel, dim3(shared_copy_grid_ctas()), dim3(128), 0, cs, m,
+               runs_of(slots, host, fmt, s));
     check("copy shared solo");
 }
 
@@ -708,7 +727,7 @@ void kv_stream_resolve_shared_seg(const KvSharedMap& m, const QsaSegTable& t, co
     launch_pdl(resolve_shared_seg_kernel, dim3((unsigned) ((cap + RT - 1) / RT), (unsigned) t.n_seg), dim3(RT), 0, cs,
                m, t, ids, steps, (int) cap, (int) s.page_size);
     check("resolve shared seg");
-    launch_pdl(copy_shared_seg_kernel, dim3(96), dim3(128), 0, cs, m, t, s);
+    launch_pdl(copy_shared_seg_kernel, dim3(shared_copy_grid_ctas()), dim3(128), 0, cs, m, t, s);
     check("copy shared seg");
 }
 
@@ -728,13 +747,14 @@ void kv_stream_resolve_shared_disk_solo(const KvSharedMap& m, int32_t owner, con
     }
     unsigned long long* abort_word = wait_abort_device_word();
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const unsigned gx = shared_copy_grid_ctas();
     launch_pdl(resolve_shared_disk_solo_kernel, dim3((unsigned) ((cap + RT - 1) / RT), (unsigned) n_q), dim3(RT), 0, cs,
                m, owner, disk, stream_id, ids, steps, (int) cap, (int) s.page_size);
     check("resolve shared disk solo");
-    launch_pdl(disk_ring_wait_shared_solo_kernel, dim3(96), dim3(128), 0, cs, slots, host, disk, abort_word,
+    launch_pdl(disk_ring_wait_shared_solo_kernel, dim3(gx), dim3(128), 0, cs, slots, host, disk, abort_word,
                (unsigned long long) kKvDiskWaitTimeoutNs);
     check("disk ring wait shared solo");
-    launch_pdl(disk_copy_staging_shared_kernel, dim3(96), dim3(128), 0, cs, slots, disk);
+    launch_pdl(disk_copy_staging_shared_kernel, dim3(gx), dim3(128), 0, cs, slots, disk);
     check("disk copy staging shared solo");
 }
 
@@ -753,13 +773,14 @@ void kv_stream_resolve_shared_disk_seg(const KvSharedMap& m, const QsaSegTable& 
     }
     unsigned long long* abort_word = wait_abort_device_word();
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const unsigned gx = shared_copy_grid_ctas();
     launch_pdl(resolve_shared_disk_seg_kernel, dim3((unsigned) ((cap + RT - 1) / RT), (unsigned) t.n_seg), dim3(RT), 0,
                cs, m, t, disk, qsa_layer, ids, steps, (int) cap, (int) s.page_size);
     check("resolve shared disk seg");
-    launch_pdl(disk_ring_wait_shared_seg_kernel, dim3(96), dim3(128), 0, cs, t, disk, abort_word,
+    launch_pdl(disk_ring_wait_shared_seg_kernel, dim3(gx), dim3(128), 0, cs, t, disk, abort_word,
                (unsigned long long) kKvDiskWaitTimeoutNs);
     check("disk ring wait shared seg");
-    launch_pdl(disk_copy_staging_shared_seg_kernel, dim3(96), dim3(128), 0, cs, t, disk);
+    launch_pdl(disk_copy_staging_shared_seg_kernel, dim3(gx), dim3(128), 0, cs, t, disk);
     check("disk copy staging shared seg");
 }
 
