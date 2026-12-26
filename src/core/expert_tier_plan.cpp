@@ -931,6 +931,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
 void ExpertTier::grow_start() {
     if (ext_per_layer_ >= ext_n_ || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
     const int64_t n = fit_ext_slots(ext_n_);
+    if (keeping_for_prompt() && ext_.full_slots() != n * n_layers_) shrink_ext(0);   // a new stride needs a new arena
     if (n <= ext_per_layer_) return;
     if (ext_per_layer_ > 0) shrink_ext(0);
     std::vector<int64_t> slot_bytes;
@@ -969,7 +970,6 @@ void ExpertTier::grow_start() {
     else if (recalled()) restore_enqueue(true);   // what a shrink or lend took off the card goes back first
     else seed_copies_enqueue(n, /*base_shares=*/false);
 }
-
 bool ExpertTier::grow_finish() { return finish_bulk(); }
 void ExpertTier::grow() {
     grow_start();
