@@ -34,7 +34,7 @@ constexpr uint64_t kSlackBytes = 64ull << 20;   // headroom for streams, events 
 constexpr size_t kFusedPlanCap = 512;           // max single-expert fused plans per layer before ring wrap
 constexpr size_t kFusedPlanRings = 4;           // multi-layer parity ring so worker never stalls on comp_st_
 constexpr size_t kMaxV8Words = 4096;            // words per grouped v8 plan ring (covers 2x 256-group batches)
-constexpr int kMaxV8Buckets = 16;               // max distinct rate buckets per grouped v8 launch
+constexpr int kMaxV8Buckets = basalt::kernels::cpu::kExl3MaxRateBuckets;  // matches main GPU Phase 1
 constexpr int kMaxV8Groups = 256;               // max experts per grouped v8 launch (matches main GPU Phase 1)
 
 // The fused plan the single-expert grouped kernel reads: one group of rows over one blob, writing contiguously.
@@ -825,13 +825,14 @@ struct StqPeerPrefill::Impl {
         }
         if (any_fused && !ck(cudaEventRecord(plan_safe_ev_[plan_ring], comp_st_), "record plan_safe")) return;
         if (!ck(cudaEventRecord(x_free_ev_, comp_st_), "record x_free")) return;
-        if (!ck(cudaEventRecord(layer_done_ev_, out_st_), "record layer_done")) return;
         if (has_p2p_) {
             if (d.tune && !ck(cudaEventRecord(peer_t1_ev_[tslot], out_st_), "record peer_t1")) return;
+            if (!ck(cudaEventRecord(layer_done_ev_, out_st_), "record layer_done")) return;
         } else {
+            if (!ck(cudaEventRecord(layer_done_ev_, out_st_), "record layer_done")) return;
             OnDevice mod(main_device);
-            if (!ck(cudaEventRecord(main_layer_done_ev_, main_rx_st_), "record main_layer_done")) return;
             if (d.tune && !ck(cudaEventRecord(peer_t1_ev_[tslot], main_rx_st_), "record peer_t1")) return;
+            if (!ck(cudaEventRecord(main_layer_done_ev_, main_rx_st_), "record main_layer_done")) return;
         }
     }
 };
