@@ -234,6 +234,7 @@ void Session::clear_graphs() {
     direct_.clear();
     nocapture_.clear();
     split_graphs_.clear();
+    drop_draft_graphs();
     heads_.reset();
     mirrored_ = 0;
     tried_heads_ = false;
