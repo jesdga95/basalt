@@ -14,6 +14,7 @@
 // Needs an Inkling 2 pack (argument or BASALT_INKLING2_PACK) and a GPU; exits 77 without either.
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/inkling2/adapter.hpp"
@@ -261,6 +262,7 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
     req.paths = {pack};
     req.max_context = 4096;
     req.sessions = 2;
+    req.kv_floor = core::kKvFloorFull;   // both sessions hold a conversation at once
     req.draft = draft;
     req.spec = draft ? 8 : 0;
     model::Started started;
