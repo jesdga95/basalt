@@ -246,7 +246,9 @@ One request runs at a time unless `--max-running N` asks for up to 64 slots, on 
 rings, compressor state, logits and drafter rows are one region of the card's KV pool, mapped with its first position, and its
 compressed caches come from the same pool as the conversation grows; the expert tier is sized beside one conversation of the whole
 context, as with one slot. A slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between
-them ([continuous batching](../architecture/continuous.md#experts-in-ram)). With experts in RAM a batch's rows reach other experts
+them ([continuous batching](../architecture/continuous.md#experts-in-ram)). While no other slot writes, it reads in the largest
+chunks the cards hold (16,384 tokens at most), as with one slot, so its experts stream fewer times; a shorter request that waits
+gets its turn at a chunk's end. With experts in RAM a batch's rows reach other experts
 than one slot's window, so a request's tokens are not the same alone and batched.
 
 ## Lossy flags

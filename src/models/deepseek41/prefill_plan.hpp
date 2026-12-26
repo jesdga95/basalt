@@ -58,6 +58,10 @@ inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
 /// `held`: the positions read. Forward and the start need nothing behind them.
 inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos == 0 || pos >= held || pos >= whole; }
 
+/// The grid of a slot's read while no other slot decodes. Its workspaces are planned for the whole prompt (plan_chunk), so a part is
+/// the chunk they hold: every chunk streams the experts again. `open`: that chunk, 0 before the read's first part.
+inline int alone_rows(int open) { return open > 0 ? std::max(open, kHomeChunk) : kMaxChunk; }
+
 // A direct read can land in a pinned slot if both ends round out inside the expert
 // section. Otherwise FileReads handles the unaligned ends in its own scratch.
 struct FileSpan { uint64_t offset, bytes, skip; };

@@ -185,6 +185,11 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
+    // a slot's read alone goes on the grid of the chunk it holds: the largest one until the workspaces are open, never less than
+    // kHomeChunk, always a multiple of the grid beside running slots
+    CHECK(alone_rows(0) == kMaxChunk && alone_rows(kMaxChunk) == kMaxChunk);
+    CHECK(alone_rows(kHomeChunk) == kHomeChunk && alone_rows(kGridChunk) == kHomeChunk && alone_rows(kMinChunk) == kHomeChunk);
+    for (int c = kMinChunk; c <= kMaxChunk; c *= 2) CHECK(alone_rows(c) % kGridChunk == 0);
     // the staged groups count from the pairs a chunk of this prompt holds
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));
