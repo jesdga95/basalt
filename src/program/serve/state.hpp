@@ -533,6 +533,13 @@ public:
     std::atomic<bool> reader_stop_{};
     std::mutex in_mu{};
     std::condition_variable in_cv{};
+    // Generation numbers count only requests. Prompt reads can remove control lines out of order.
+    static bool is_request_line(const std::string& line);
+    void stop_request();
+    void take_input(std::string& out);   // in_mu held
+    uint64_t requests_taken = 0;
+    bool request_active = false;
+    std::deque<uint64_t> pending_stops;
     std::deque<std::string> in_lines{};
     bool in_eof{};
     std::mutex ram_stop_mu{};
