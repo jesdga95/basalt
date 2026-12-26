@@ -529,7 +529,6 @@
 16	void basalt::models::ernie55::(anonymous namespace)::hca_attention_split_fp8_kernel<8>(float const*, unsigned char const*, unsigned char const*, float const*, float const*, int const*, int, int, int, int, int, float*)
 16	void basalt::models::gemma4::(anonymous namespace)::attn_mma_kernel<512, 4, 4, false, false, false>(basalt::models::gemma4::(anonymous namespace)::MmaArgs, int)
 8	void basalt::models::gemma4::(anonymous namespace)::attn_mma_kernel<512, 4, 4, false, true, false>(basalt::models::gemma4::(anonymous namespace)::MmaArgs, int)
-16	void basalt::models::gemma4::(anonymous namespace)::attn_mma_kernel<512, 4, 4, false, true, true>(basalt::models::gemma4::(anonymous namespace)::MmaArgs, int)
 32	void basalt::models::hy4flash::(anonymous namespace)::prepare_kernel<float>(float const*, float const*, float const*, float const*, basalt::models::hy4flash::MlaArgs, int, int, float*, float*)
 32	void basalt::models::hy4flash::(anonymous namespace)::prepare_kernel<unsigned char>(float const*, float const*, float const*, float const*, basalt::models::hy4flash::MlaArgs, int, int, float*, unsigned char*)
 32	void basalt::models::hy4flash::(anonymous namespace)::prepare_kernel<unsigned short>(float const*, float const*, float const*, float const*, basalt::models::hy4flash::MlaArgs, int, int, float*, unsigned short*)
