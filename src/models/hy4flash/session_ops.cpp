@@ -164,10 +164,38 @@ void Session::q8p_mmvq_pair(const DevTensor* a, const DevTensor* b, const void* 
     bk::native_q8_planes_mmvq_segments(a->q8_planes_base, a->q8_planes_total, seg, n_in, ncols, stream_);
 }
 
+// A dense EXL3 (mul1) projection of a hybrid pack (DevTensor::exl3_k2), any R.
+// Prompt-sized calls (R >= kExl3Q8Rows): the matrix is dequantized once to Q8 planes in scratch and the product runs
+// through the INT8 tensor-core prefill::q8 gemm. Window / small calls: the blob's trellis, suh and svh are decoded on
+// the tensor cores in blocks of at most kDenseMul1Rows rows (kernels/dense_mul1.cu).
+void Session::gemm_exl3(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
+    namespace q8 = basalt::prefill::q8;
+    if (R >= kExl3Q8Rows && mmq_xq_ && exl3_q8_ && (n_in % 64) == 0 && (n_out % 2) == 0) {
+        bk::dense_mul1_to_q8(w->ptr, exl3_q8_, exl3_q8_bytes_, n_in, n_out, w->exl3_k2, stream_);
+        const int8_t* codes = (const int8_t*) exl3_q8_;
+        const uint16_t* scales = (const uint16_t*) ((const char*) exl3_q8_ +
+                                                    bk::dense_q8_scales_offset((int64_t) n_out, (int64_t) n_in));
+        const int max_r = std::max(1, q8_max_rows(n_in));
+        for (int r0 = 0; r0 < R; r0 += max_r) {
+            const int nb = std::min(max_r, R - r0);
+            q8::quantize(x + (size_t) r0 * n_in, nb, n_in, n_in, mmq_xq_, stream_);
+            q8::gemm(codes, scales, n_out, n_in, mmq_xq_, nb, y + (size_t) r0 * n_out, n_out, q8::Epilogue::Store,
+                     stream_);
+        }
+        return;
+    }
+    for (int r0 = 0; r0 < R; r0 += bk::kDenseMul1Rows) {
+        const int g = std::min(R - r0, bk::kDenseMul1Rows);
+        bk::dense_mul1_gemm(w->ptr, x + (size_t) r0 * n_in, y + (size_t) r0 * n_out, n_in, n_out, g, w->exl3_k2,
+                            exl3_scratch_, exl3_scratch_bytes_, stream_);
+    }
+}
+
 // y[r] = W x[r] for R rows, 8 at a time: a row's product does not depend on the rows beside it
 void Session::gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
     namespace mmq = basalt::prefill::mmq;
     namespace q8 = basalt::prefill::q8;
+    if (w->exl3_k2) { gemm_exl3(w, x, y, n_in, n_out, R); return; }
     if (!win(R) && q8_ok(w, n_in, n_out, R)) {
         const int max_r = q8_max_rows(n_in);
         uint16_t* sc_t = q8_sc_get(w, n_in, n_out);
@@ -272,6 +300,7 @@ void Session::quant_n(int R) {
 void Session::gemm_n(const DevTensor* w, float* y, int n_out, int R) {
     namespace mmq = basalt::prefill::mmq;
     namespace q8 = basalt::prefill::q8;
+    if (w->exl3_k2) { gemm_exl3(w, xn_, y, g_.n_embd, n_out, R); return; }
     if (!win(R)) {
         if (R <= arows_ && xq_xn_ && q8_ok(w, g_.n_embd, n_out, R)) {
             if (!xq_n_q8p_) {

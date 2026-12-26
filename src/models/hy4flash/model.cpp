@@ -251,6 +251,19 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
+        // dense EXL3 (mul1) projections of a hybrid pack: type 224 + k2, blob [trellis output-major | suh | svh];
+        // inputs are whole 128-value blocks, outputs a multiple of 64 (a 64-row tail is stored at 128 rows: the blob
+        // covers dense_exl3_rows_padded(shape[1]) rows, e.g. attn_kv_a_mqa 576 -> 640)
+        if (t.type >= kernels::kDenseExl3TypeBase && t.type <= kernels::kDenseExl3TypeBase + 16) {
+            const int k2 = kernels::dense_exl3_k2(t.type);
+            const int64_t k_in = t.shape.size() == 2 ? (int64_t) t.shape[0] : 0;
+            const int64_t rows = t.shape.size() == 2 ? (int64_t) t.shape[1] : 0;
+            if (!k2 || t.shape.size() != 2 || k_in <= 0 || rows <= 0 || k_in % kernels::cpu::kExl3Had || rows % 64 ||
+                t.bytes != kernels::dense_exl3_blob_bytes(k_in, kernels::dense_exl3_rows_padded(rows), k2))
+                return {model::Status::Error, "hy4flash: dense EXL3 tensor " + name + " is not a type 224+k2 blob of"
+                        " 128-input blocks and 64-output blocks with a matching size"};
+            d.exl3_k2 = k2;
+        }
         // the output head: the pack's BF16 rows rounded to Q8_0 as they load, read by the target and the drafts alike
         const bool head_q8 = name == "output.weight";
         if (head_q8) {

@@ -22,6 +22,23 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     sc.attw = alloc(attw, ok);
     if (ok) cudaMemset(sc.attw, 0, attw);
     sc.q8 = alloc(std::max<size_t>(bk::native_q8_1_bytes(16384, kMaxWindow), 1 << 16), ok);
+    {
+        // dense EXL3 (mul1) projections of a hybrid pack: the transformed activations and inner products of one row block
+        int64_t exl3_in = 0, exl3_out = 0;
+        size_t exl3_q8 = 0;
+        for (const auto& [name, t] : m_.pack().tensors)
+            if (t.type >= bk::kDenseExl3TypeBase && t.type <= bk::kDenseExl3TypeBase + 16 && t.shape.size() == 2) {
+                exl3_in = std::max(exl3_in, (int64_t) t.shape[0]);
+                exl3_out = std::max(exl3_out, (int64_t) t.shape[1]);
+                exl3_q8 = std::max(exl3_q8, bk::dense_q8_scratch_bytes((int64_t) t.shape[1], (int64_t) t.shape[0]));
+            }
+        if (exl3_in > 0) {
+            sc.exl3_bytes = bk::dense_mul1_scratch_bytes(bk::kDenseMul1Rows, exl3_in, exl3_out);
+            sc.exl3 = alloc(sc.exl3_bytes, ok);
+            sc.exl3_q8_bytes = exl3_q8;
+            sc.exl3_q8 = alloc(exl3_q8, ok);
+        }
+    }
     const int rows = m_.batch_rows();
     sc.xq_n = alloc(bk::native_q8_1_bytes(g_.n_embd, rows), ok);
     sc.ex_xq = alloc(bk::native_q8_1_bytes(g_.n_latent, rows), ok);
@@ -149,6 +166,8 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
 // The session's pointers into the shared scratch.
 void Session::adopt(Scratch& sc) {
     iscore_ = sc.iscore; iidx_meta_ = sc.iidx_meta; pos_d_ = sc.pos_d; pos_h_ = sc.pos_h; attw_ = sc.attw; q8_ = sc.q8;
+    exl3_scratch_ = sc.exl3; exl3_scratch_bytes_ = sc.exl3_bytes;
+    exl3_q8_ = sc.exl3_q8; exl3_q8_bytes_ = sc.exl3_q8_bytes;
     xq_n_ = sc.xq_n; ex_xq_ = sc.ex_xq; ex_scr_ = sc.ex_scr; ex_rows_ = sc.ex_rows; ex_plan_ = sc.ex_plan; ex_plan2_ = sc.ex_plan2;
     for (int i = 0; i < 2; ++i) {
         stage_[i].blobs = sc.stage[i].blobs;

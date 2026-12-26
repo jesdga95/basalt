@@ -40,6 +40,7 @@ struct DevTensor {
     const uint16_t* q8_planes_scales = nullptr;///< slice's fp16 scale plane inside q8_planes_base (null when standalone)
     int q8_planes_row0 = 0;                    ///< row offset inside q8_planes_base
     int q8_planes_total = 0;                   ///< total rows in q8_planes_base (0 when standalone)
+    int exl3_k2 = 0;                           ///< dense EXL3 (mul1) projection: k2 = type - 224 (0: not one)
     std::vector<uint64_t> shape;
 };
 

@@ -164,6 +164,10 @@ struct Scratch {
     StqFusedPlan *h_stq_fused_plan = nullptr;  // pinned host twin
     cudaStream_t stq_dq_stream = nullptr;
     cudaEvent_t stq_dq_done[kStqDqSlots] = {}, stq_dq_free[kStqDqSlots] = {};
+    void* exl3 = nullptr;   ///< dense EXL3 projections' scratch (null on a pack without them)
+    size_t exl3_bytes = 0;
+    void* exl3_q8 = nullptr;   ///< dense EXL3 prompt path: the dequantized Q8 planes of one matrix
+    size_t exl3_q8_bytes = 0;
     struct Staged {
         uint8_t* blobs = nullptr;
         int32_t *tok = nullptr, *bounds = nullptr;

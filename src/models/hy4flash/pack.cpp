@@ -239,6 +239,24 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.offset = sec->offset + off->u64();
         p.tensors.emplace(name, std::move(r));
     }
+    {
+        bool any_exl3 = false;
+        for (const auto& [name, t] : p.tensors) any_exl3 = any_exl3 || (t.type >= 224 && t.type <= 240);
+        if (any_exl3) {
+            auto str = [](const Json* o, const char* k, const char* want) {
+                const Json* v = o ? o->get(k) : nullptr;
+                return v && v->is_string() && v->s == want;
+            };
+            const Json* ex = meta.get("exl3");
+            if (!ex || !ex->is_object() || !str(ex, "format", "exl3 dense mul1 v1") || !str(ex, "codebook", "mul1") ||
+                !str(ex, "tile_order", "output_major") || !str(ex, "mult", "83dcd12d") ||
+                (int) num_or(ex->get("hadamard"), 0) != 128) {
+                err = path + ": dense EXL3 tensors (type 224+k2) need meta.exl3 {format: 'exl3 dense mul1 v1', "
+                      "codebook: 'mul1', tile_order: 'output_major', hadamard: 128, mult: '83dcd12d'}";
+                return false;
+            }
+        }
+    }
 
     p.experts_range = p.file.range("experts");
     std::vector<uint8_t> text;
