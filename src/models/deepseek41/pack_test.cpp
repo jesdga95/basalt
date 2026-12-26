@@ -4,6 +4,7 @@
 #include "models/deepseek41/pack.hpp"
 
 #include "basalt/core/model_format.hpp"
+#include "basalt/platform/file.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 
 #include <cstdint>
@@ -463,6 +464,39 @@ int main() {
         sp.tensors = std::string(R"({"token_embd.weight":{"type_id":14,"shape":[256,4],"offset":0,"bytes":32},")") +
                      tname + R"(":{"type_id":)" + std::to_string(tid) + R"(,"shape":[256,4],"offset":32,"bytes":32}})";
         expect_reject(sp, tname, want);
+    }
+
+    // is_router_weight and f32_range_is_bf16 validation
+    {
+        check(is_router_weight("blk.0.ffn_gate_inp.weight"), "is_router_weight matches layer router");
+        check(is_router_weight("blk.39.ffn_gate_inp.weight"), "is_router_weight matches last layer router");
+        check(!is_router_weight("ffn_gate_inp.weight"), "is_router_weight requires prefix");
+        check(!is_router_weight("blk.0.ffn_gate_inp.weight.bias"), "is_router_weight requires suffix");
+
+        const auto dir = std::filesystem::temp_directory_path();
+        TempPack tf{dir / ("ds41_bf16_check_" + std::to_string(++g_case_id) + ".bin")};
+        // > 256 KiB payload to cross the chunk boundary, with odd element count at tail and single non-BF16 at end
+        constexpr size_t kExact = 65539;
+        std::vector<uint32_t> vals(kExact + 1);
+        for (size_t i = 0; i < kExact; ++i) vals[i] = ((uint32_t) (0x3f80u + (i & 0x7fu))) << 16;
+        vals[kExact] = 0x3f800001u;
+        {
+            std::ofstream os(tf.path, std::ios::binary);
+            os.write(reinterpret_cast<const char*>(vals.data()), (std::streamsize) (vals.size() * sizeof(uint32_t)));
+        }
+        const int fd = basalt::platform::open_fd_utf8(utf8_path(tf.path));
+        check(fd >= 0, "open bf16 tmp");
+        if (fd >= 0) {
+            bool exact = false;
+            std::string err;
+            check(f32_range_is_bf16(fd, 0, kExact * 4, exact, err) && exact, "exact bf16 across chunk + odd tail");
+            check(f32_range_is_bf16(fd, 0, (kExact + 1) * 4, exact, err) && !exact, "non-zero low-16 rejected at tail");
+            check(f32_range_is_bf16(fd, kExact * 4, 4, exact, err) && !exact, "single non-bf16 float rejected");
+            check(f32_range_is_bf16(fd, 0, 0, exact, err) && !exact, "empty range returns exact=false");
+            check(f32_range_is_bf16(fd, 0, 6, exact, err) && !exact, "unaligned bytes returns exact=false");
+            check(f32_range_is_bf16(-1, 0, 16, exact, err) && !exact, "negative fd returns exact=false");
+            basalt::platform::close_fd(fd);
+        }
     }
 
     if (g_fail == 0) std::printf("ds41_pack_test: ok\n");

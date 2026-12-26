@@ -718,5 +718,6 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
 }
 
 int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chunk); }
+bool Prefill::uses_fused_fp4(int64_t rows) const { return fp4_fused_layout((size_t) rows, impl_->src != nullptr); }
 
 }  // namespace basalt::prefill
