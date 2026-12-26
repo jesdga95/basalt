@@ -892,12 +892,35 @@ class SessionAffinity(PickSlot):
         self.hold(e, [[1, 2, 3, 4], [1, 2], [9]])
         self.assertEqual(self.pick(e, [7, 8], session="s1"), 1)            # all occupied: its least recently used
 
+    def test_sessionless_replacement_releases_the_previous_owner(self):
+        e = self.engine(2)
+        e.claim_slot(0, "old")
+        e.claim_slot(1, "other")
+        e.slot_used = [1.0, 2.0]
+        e.slot_held = [4096, 2048]
+        self.assertEqual(e.pick_slot([0, 0], 1200), 0)
+        e.claim_slot(0, None)
+        e.slot_busy[0] = True
+        # The old session has no request running and can take the other idle slot.
+        self.assertEqual(e.pick_slot([0, 0], 5000, "old", pin_session=True), 1)
+        self.assertEqual(e.slot_owner, {1: "other"})
+
+    def test_sessionless_turn_stays_on_a_reclaimed_slot(self):
+        e = self.engine(2)
+        e.claim_slot(1, "old")
+        e.slot_busy[0] = True
+        self.assertEqual(e.pick_slot([0, 0], 584157), 1)
+        e.claim_slot(1, None)
+        e.slot_busy[0] = False
+        e.slot_held = [2048, 585600]
+        self.assertEqual(e.pick_slot([2048, 584157], 587182, turns={1}), 1)
+
     def test_no_session_behaves_exactly_as_before(self):
         e = self.engine(3)
         self.hold(e, [[1, 2, 3], [], [1, 2, 3, 4, 5]])
         e.slot_used = [5.0, 0.0, 9.0]
         before = [self.pick(e, p) for p in ([1, 2, 3, 4, 5, 6], [1, 2, 3, 9], [7, 8], [1, 2, 3])]
-        e.claim_slot(0, None)            # a claim with no session is a no-op
+        e.claim_slot(0, None)            # an unowned slot stays unowned
         self.assertEqual(e.slot_owner, {})
         after = [self.pick(e, p, None) for p in ([1, 2, 3, 4, 5, 6], [1, 2, 3, 9], [7, 8], [1, 2, 3])]
         self.assertEqual(before, after)

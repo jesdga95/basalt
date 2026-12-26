@@ -669,6 +669,9 @@ class EngineSlots:
         keeps every slot it took: its agents' conversations may run in several at once."""
         self.slot_thread[slot] = threading.get_ident()
         if session is None:
+            # A sessionless request can replace an owned conversation when every
+            # unowned slot is busy. Its work no longer belongs to the old session.
+            self.slot_owner.pop(slot, None)
             return
         self.slot_owner[slot] = session
 
