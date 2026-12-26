@@ -205,9 +205,9 @@ struct PackRead {
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
-/// What a start allocates after `--kv-resident auto` has measured the free memory and decided, and no plan counts: the
-/// prompt path's cuBLAS handle, kernel modules, stream resources (about 120 MiB seen). attach() cannot spill any more, so
-/// auto leaves this free.
+/// Room for allocations after auto placement, when attach can no longer spill. A lone device session is covered by
+/// shared_bytes' 256 MiB. With several slots the measured cost can exceed that estimate (134 MiB over on a 5090).
+/// The spilling path keeps this allowance for its KV floor check as well.
 inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
