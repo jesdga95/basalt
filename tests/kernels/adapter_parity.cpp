@@ -1,5 +1,5 @@
 // tests/kernels/adapter_parity.cpp - the adapter kernels against the plain sum in double precision (GPU, synthetic).
-//   1. a window's rows, every activation and output type, ranks 1 to 256, on the widths of real projections;
+//   1. a window's rows, every activation and output type, ranks 1 to 512, on the widths of real projections;
 //   2. a row's bits: the same alone, in any company, at any position, in a prompt chunk;
 //   3. rows of different adapters in one window; the base's rows, places an adapter leaves alone and the columns between
 //      rows keep their bits;
@@ -325,8 +325,9 @@ void residual() {   // 4: four streams a token, x and y the same rows
 
 void embedding() {
     constexpr int kVocab = 5000, kN = 2304, kRows = 21;
-    for (Num ft : {Num::F32, Num::BF16, Num::F16}) {
-        const Pair p(kVocab, kN, 5, ft);
+    for (Num ft : {Num::F32, Num::BF16, Num::F16})
+      for (int rank : {5, 280, 304, 512}) {
+        const Pair p(kVocab, kN, rank, ft);
         std::vector<int32_t> ids((size_t) kRows);
         for (int32_t& i : ids) i = (int32_t) (rng() % kVocab);
         ids[3] = kVocab - 1;
@@ -342,7 +343,7 @@ void embedding() {
             ok &= row_ok(p, 0, p.scale, Num::F32, [&](int i) { return i == ids[(size_t) t] ? 1.0f : 0.0f; },
                          [&](int j) { return read(got, Num::F32, (size_t) t * kN + j); },
                          [&](int j) { return base.v[(size_t) t * kN + j]; }, worst);
-        check(ok, std::string("one-hot inputs [") + name(ft) + "]" + told(worst));
+        check(ok, std::string("one-hot inputs [") + name(ft) + "] r=" + std::to_string(rank) + told(worst));
     }
 }
 
@@ -498,7 +499,9 @@ int main() {
     std::printf("adapter_parity\n");
     for (Num x : {Num::F32, Num::F16, Num::BF16})
         for (Num y : {Num::F32, Num::BF16}) widths("q+k+v", 2048, {8192, 512, 512}, 8, x, y, false);
-    for (int r : {1, 2, 7, 16, 17, 37, 64, 96, 256}) widths("qkv+z+a+b", 2048, {8192, 4096, 32, 32}, r, Num::F32, Num::F32, false);
+    for (int r : {1, 2, 7, 16, 17, 37, 64, 96, 256, 257, 280, 304, 512}) widths("qkv+z+a+b", 2048, {8192, 4096, 32, 32}, r, Num::F32, Num::F32, false);
+    widths("high-rank ssm out", 4096, {2048}, 280, Num::F32, Num::F32, false, Num::BF16);
+    widths("high-rank ssm out", 4096, {2048}, 304, Num::F16, Num::BF16, false, Num::F16);
     widths("attention out", 4096, {2048}, 16, Num::F16, Num::F32, false);
     widths("attention out", 4096, {2048}, 17, Num::F16, Num::F32, false);
     widths("attention out", 6144, {2560}, 32, Num::F32, Num::BF16, true);
@@ -599,7 +602,7 @@ int main() {
                          [&](int j) { return base.v[(size_t) t * kOut + j]; }, worst);
         check(ok, "multi-slab chunk 4097 rows (r=33, BF16->F32)" + told(worst));
     }
-    for (int r : {17, 64}) {
+    for (int r : {17, 64, 280, 304, 512}) {
         constexpr int kD = 512, kRows = 17;
         const Pair p(kD, kD, r, Num::F32, true);
         const Vals base((size_t) kRows * kD, Num::F32, 1.0f);
@@ -674,6 +677,9 @@ int main() {
     experts(512, 2048, 256, 2, Num::BF16);
     experts(512, 2048, 256, 2, Num::F16);
     experts(640, 2560, 512, 1, Num::F32);
+    experts(512, 2048, 5, 280, Num::BF16);
+    experts(512, 2048, 5, 304, Num::F16);
+    experts(512, 2048, 5, 509, Num::F32);
     experts(1152, 2304, 128, 16, Num::F32);
     std::printf("%s\n", g_fail ? "FAIL" : "PASS");
     return g_fail != 0;
