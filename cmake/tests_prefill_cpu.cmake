@@ -351,7 +351,7 @@ if(BUILD_TESTING)
   endif()
   add_executable(q5_projection_parity tests/kernels/q5_projection_parity.cpp)
   target_include_directories(q5_projection_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(q5_projection_parity PRIVATE kernels artifact ggml_quants ${_gpu_runtime_target})
+  target_link_libraries(q5_projection_parity PRIVATE dequant_forms artifact ggml_quants ${_gpu_runtime_target})
 endif()
 
 if(BUILD_TESTING)
@@ -370,7 +370,7 @@ if(BUILD_TESTING)
   # the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
   # the full model; run it by hand)
   add_executable(dequant_bf16_test tests/kernels/dequant_bf16_test.cpp)
-  target_link_libraries(dequant_bf16_test PRIVATE kernels artifact ${_gpu_runtime_target})
+  target_link_libraries(dequant_bf16_test PRIVATE dequant_forms artifact ${_gpu_runtime_target})
 
   # the CPU expert kernels on each instruction set side by side (timing; the parity checks are native_expert_parity)
   if(BASALT_BUILD_BENCH)
