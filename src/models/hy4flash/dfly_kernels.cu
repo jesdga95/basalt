@@ -1,13 +1,13 @@
 // src/models/hy4flash/dfly_kernels.cu - kernels of the DFly2 drafter (include/basalt/models/hy4flash/dfly_kernels.hpp).
 #include "basalt/models/hy4flash/dfly_kernels.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "basalt/throw.hpp"
 #include "kernels/kv_latent.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
-#include <stdexcept>
 #include <type_traits>
 
 namespace basalt::models::hy4flash {
@@ -131,13 +131,13 @@ __global__ void gate_add_kernel(const float* __restrict__ base, const float* __r
 }  // namespace
 
 void dfly_absorb_k(const uint16_t* kvb, const float* q, int q_stride, int q_head, int rows, int heads, float* q_abs, void* stream) {
-    if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("dfly_absorb_k: rows");
+    if (rows < 1 || rows > kMaxRows) basalt::throw_invalid("dfly_absorb_k: rows");
     absorb_k_kernel<<<dim3(heads, kDflyRank / 128), dim3(64, kAbsorbSlices), 0, (cudaStream_t) stream>>>(kvb, q, q_stride, q_head, rows, q_abs, heads);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
 void dfly_expand_v(const uint16_t* kvb, const float* olat, int rows, int heads, float* out, void* stream) {
-    if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("dfly_expand_v: rows");
+    if (rows < 1 || rows > kMaxRows) basalt::throw_invalid("dfly_expand_v: rows");
     expand_v_kernel<<<dim3(heads, kDflyV / 8), 256, 0, (cudaStream_t) stream>>>(kvb, olat, rows, heads, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
@@ -161,7 +161,7 @@ void dfly_gather_packed(const uint8_t* cache, const int32_t* cells, int n, KvRow
         case KvRow::Fp8: gather_packed_kernel<KvRow::Fp8><<<n, 192, 0, st>>>(cache, cells, out); break;
         case KvRow::Int8: gather_packed_kernel<KvRow::Int8><<<n, 192, 0, st>>>(cache, cells, out); break;
         case KvRow::Nvfp4: gather_packed_kernel<KvRow::Nvfp4><<<n, 192, 0, st>>>(cache, cells, out); break;
-        default: throw std::invalid_argument("dfly_gather_packed: expected a packed sparse cache");
+        default: basalt::throw_invalid("dfly_gather_packed: expected a packed sparse cache");
     }
     if (!stream) cudaStreamSynchronize(nullptr);
 }

@@ -10,6 +10,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/log_text.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"

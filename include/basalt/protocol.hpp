@@ -12,7 +12,7 @@
 #include <string>
 
 #include "basalt/core/conversation_memory.hpp"
-#include "basalt/log.hpp"
+#include "basalt/log_text.hpp"
 #include "basalt/platform/format_check.hpp"
 
 namespace basalt::protocol {
@@ -27,7 +27,7 @@ inline void emit(const char* fmt, ...) BASALT_PRINTF_FORMAT(1, 2);
 inline void emit(const char* fmt, ...) {
     std::va_list ap;
     va_start(ap, fmt);
-    emit_text(basalt::log::detail::format(fmt, ap));
+    emit_text(basalt::log::format_v(fmt, ap));
     va_end(ap);
 }
 

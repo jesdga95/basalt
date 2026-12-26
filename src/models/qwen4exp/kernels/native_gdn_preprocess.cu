@@ -23,12 +23,12 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_gdn_preprocess.hpp"
+#include "basalt/throw.hpp"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
-#include <stdexcept>
 
 namespace basalt::kernels {
 namespace {
@@ -117,25 +117,25 @@ struct Span { const void* pointer; size_t bytes; };
 void valid(Span span) {
     const auto address = reinterpret_cast<uintptr_t>(span.pointer);
     if (!span.pointer || address % sizeof(float) || span.bytes > UINTPTR_MAX - address)
-        throw std::invalid_argument("native GDN preprocessing requires aligned nonnull valid spans");
+        basalt::throw_invalid("native GDN preprocessing requires aligned nonnull valid spans");
 }
 void disjoint(Span a, Span b) {
     const auto ap = reinterpret_cast<uintptr_t>(a.pointer), bp = reinterpret_cast<uintptr_t>(b.pointer);
     if (ap < bp + b.bytes && bp < ap + a.bytes)
-        throw std::invalid_argument("native GDN preprocessing requires disjoint writable spans");
+        basalt::throw_invalid("native GDN preprocessing requires disjoint writable spans");
 }
 void count_and_stream(int64_t count, void* stream) {
     if (!stream || count <= 0 || count > 65535)
-        throw std::invalid_argument("native GDN preprocessing requires a stream and count in [1,65535]");
+        basalt::throw_invalid("native GDN preprocessing requires a stream and count in [1,65535]");
 }
 void norm_geometry(int64_t rows, int64_t cols, float epsilon, void* stream) {
     count_and_stream(rows, stream);
     if (cols != S || !std::isfinite(epsilon) || epsilon < 0.0f)
-        throw std::invalid_argument("native GDN norm requires width 128 and finite nonnegative epsilon");
+        basalt::throw_invalid("native GDN norm requires width 128 and finite nonnegative epsilon");
 }
 void check_launch() {
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 }
 
@@ -143,7 +143,7 @@ void native_gdn_conv_silu(float* history, const float* input, const float* weigh
                           float* raw_output, float* silu_output, int64_t channels,
                           int64_t d_conv, void* stream) {
     count_and_stream(channels, stream);
-    if (d_conv != 4) throw std::invalid_argument("native GDN convolution requires four taps");
+    if (d_conv != 4) basalt::throw_invalid("native GDN convolution requires four taps");
     const size_t bytes = size_t(channels) * sizeof(float);
     const Span writable[] = {{history, 3 * bytes}, {raw_output, bytes}, {silu_output, bytes}};
     const Span inputs[] = {{input, bytes}, {weights, 4 * bytes}};

@@ -19,6 +19,7 @@
 //     - SM120 invariant: fence.proxy.async.shared::cta + __syncwarp() before every mbar_arrive(empty).
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -26,8 +27,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -36,7 +35,7 @@ namespace bk = basalt::kernels;
 
 void check_tc(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
@@ -683,7 +682,7 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
             if (const cudaError_t e = cudaFuncSetAttribute(gdp_scan_tc_stage_b_kernel,
                                                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemB);
                 e != cudaSuccess)
-                throw std::runtime_error(std::string("mistral5 gdp_scan_tc_stage_b smem: ") + cudaGetErrorString(e));
+                basalt::throw_runtime("mistral5 gdp_scan_tc_stage_b smem: %s", cudaGetErrorString(e));
             if (cached) set_smem[dev].store((int) kSmemB, std::memory_order_release);
         }
         const dim3 grid((unsigned) (s.heads * (kGdpV / kTcVTile)));
