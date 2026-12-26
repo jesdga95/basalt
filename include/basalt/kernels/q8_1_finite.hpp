@@ -38,10 +38,11 @@ __device__ __forceinline__ q8_group q8_group_quant(const float amax) {
     return {sbits, sf, qcap};
 }
 
-/// The block's quantized value of `xi` for the (finite) scale `d`; `amax` = 0 is an all-zero block.
+/// The block's quantized value of `xi` for the (finite) scale `d`; `amax` = 0 is an all-zero block. __fdiv_rn pins the
+/// division: native_mmvq.cu is a fast-math translation unit, and an approximate quotient rounds a near tie the other way.
 __device__ __forceinline__ int8_t q8_1_quant(const float xi, const float d, const float amax) {
     if (amax == 0.0f) return 0;
-    const float q = roundf(xi / d);
+    const float q = roundf(__fdiv_rn(xi, d));
     return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
 }
 

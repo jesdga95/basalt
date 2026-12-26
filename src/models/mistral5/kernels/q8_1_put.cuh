@@ -24,7 +24,7 @@ __device__ __forceinline__ void q8_1_put(float xi, Q81* y, int64_t i) {
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
         sum += __shfl_xor_sync(0xffffffffu, sum, o);
     }
-    const float d = basalt::kernels::q8_1_finite(amax / 127.0f);
+    const float d = basalt::kernels::q8_1_finite(__fdiv_rn(amax, 127.0f));
     y[i / 32].qs[i % 32] = basalt::kernels::q8_1_quant(xi, d, amax);
     if (i % 32 == 0) y[i / 32].ds = basalt::kernels::q8_1_ds(d, sum);
 }
