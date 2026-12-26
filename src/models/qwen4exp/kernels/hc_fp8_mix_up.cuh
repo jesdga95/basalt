@@ -22,7 +22,7 @@ struct GroupedUpSchedule : Fp8A8MmaSchedule<Tokens, 32, Sg::kUpGroup, Tokens / 1
     static constexpr int kSharedBytes = kNormalizedOffset + Tokens * 32 * 2;
 };
 
-// Scales and normalized values enter shared memory with the first K group.
+// Weight scales stage with the weights. Activation scales and normalized values follow the producer wait.
 // Latent (the stream route): the rank vector arrives as FP32 values (finish_small_down's SiLU outputs) and is quantized
 // here as finish_small_down quantizes it; the staged rows are copied to `updated`.
 template <class Sg, int Tokens, bool Latent>
@@ -75,9 +75,6 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
                 const int bytes = min(16, max(0, (output.columns * Groups - tid * 4) * 4));
                 cp_async_zfill<16, Cache::ca>(scales + tid * 4, input_scales + (bytes ? tid * 4 : 0), bytes);
             }
-            if (tid < Sg::kStreams)
-                cp_async<16, Cache::ca>(row_scales + tid * (Rows / Sg::kStreams),
-                                        weight_scales + tid * Sg::kWidth + row_begin / Sg::kStreams);
             if (tid < Tokens * Sg::kStreams) {
                 const int token = tid / Sg::kStreams, stream = tid % Sg::kStreams;
                 const bool valid = token < output.columns;
@@ -96,6 +93,9 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     // Weight reads are independent of the preceding down projection.
     stage_weight(0, 0);
     if constexpr (Groups > 1) stage_weight(1, 1);
+    if (tid < Sg::kStreams)
+        cp_async<16, Cache::ca>(row_scales + tid * (Rows / Sg::kStreams),
+                                weight_scales + tid * Sg::kWidth + row_begin / Sg::kStreams);
     // the next kernel (the q8_1 rows, then the attention or the MoE) stages its weights while this one finishes
     if (threadIdx.x == 0) trigger_dependents();
     wait_for_dependencies();
