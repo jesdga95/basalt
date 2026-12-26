@@ -1,5 +1,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "context.hpp"
@@ -122,12 +124,20 @@ int resident_plan(Context& context) {
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
     // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
     // from the file here and held only on the peers.
-    auto open_peer = [&]() -> int {
+    auto open_peer = [&](uint64_t planned_arena) -> int {
         // the GDN mixer split loads the first peer's key heads after its tier is filled, beside its prompt buffers
         int d0 = 0;
         cudaGetDevice(&d0);
-        // the RAM copy, when it is registered after the start's pass, maps itself on each card then
-        const uint64_t pin_map = basalt::core::pin_mapping_bytes(context.src->pin_pending());
+        const bool host_vmm_main_only = stages.empty() && basalt::platform::kPreferHostVmm &&
+                                        basalt::core::vmm::host_granularity() > 0;
+        const engine_local::PeerPinMapAsk pin_ask{
+            context.src->pin_pending(),
+            planned_arena > 0,
+            host_vmm_main_only,
+            o.resident_cpu_experts && o.resident_pin,
+            basalt::core::ram_padded(planned_arena),
+        };
+        const uint64_t pin_map = engine_local::peer_pin_map_bytes(pin_ask, basalt::core::pin_mapping_bytes);
         // the keep each peer holds before its deal (peer_keep.hpp): the free figure is measured after the tier loads, so
         // the tier's term is 0; the first peer's split and prompt rows load after its tier fills
         const engine_local::PeerKeep keep{0, pin_map, (uint64_t) peer_split_bytes(d0), peer_prompt_bytes()};
@@ -346,7 +356,11 @@ int resident_plan(Context& context) {
     std::vector<std::pair<int32_t, int32_t>> peer_only;   // experts only the peer holds (--peer-exclusive)
     uint64_t peer_only_bytes = 0;
     if (o.resident_cpu_experts && o.peer_exclusive && o.peer_device >= 1) {
-        if (const int rc = open_peer()) return rc;
+        // The peer deal itself spends the mapping reserve. Crediting its estimated free bytes as experts here
+        // understates the RAM copy when the peer takes fewer slots or the registered rows need page padding.
+        const int64_t spares = adapt_fast_on ? o.adapt_swaps * kSatBoost + std::max(o.peer_adapt_swaps, o.adapt_swaps) : 0;
+        const uint64_t bound = o.resident_pin ? context.src->pinned_complement_bound(xcache, lend_from, spares, o.resident_budget) : 0;
+        if (const int rc = open_peer(bound)) return rc;
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e)
                 if (peer.has(l, e)) {
@@ -360,7 +374,7 @@ int resident_plan(Context& context) {
     context.auto_lend_pct = &auto_lend_pct;
     context.kMaxAutoChunk = &kMaxAutoChunk;
     context.auto_ceiling = &auto_ceiling;
-    context.open_peer = open_peer;
+    context.open_peer = [open_peer]() { return open_peer(/*planned_arena=*/0); };
     context.adapt_fast_on = &adapt_fast_on;
     context.file_cache = &file_cache;
     context.lend_from = &lend_from;

@@ -25,6 +25,7 @@
 #include "basalt/platform/mapped_file.hpp"
 
 #include <atomic>
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <cstddef>
@@ -52,6 +53,13 @@ namespace detail {
 /// Space for one resident expert, including padding before the next registration boundary.
 inline uint64_t cache_complement_stride(uint64_t bytes, uint64_t alignment) {
     return bytes + (alignment - bytes % alignment) % alignment;
+}
+
+/// An explicit budget caps the experts first. If the places fit beside them, its remainder can back loans.
+inline uint64_t complement_bound(uint64_t budget, uint64_t experts, uint64_t lend, uint64_t spares) {
+    if (!budget) return experts + spares + lend;
+    if (budget < experts + spares) return (std::min)(budget, experts) + spares;
+    return (std::min)(budget, experts + spares + lend);
 }
 
 /// Sentinel used by the pure complement planner for a blob that remains in the mmap fallback.
@@ -99,9 +107,8 @@ int64_t select_victim_reserve(const std::vector<std::pair<int32_t, int32_t>>& pr
 /// and the budget keeps the hottest experts it holds with no lend region.
 uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes);
 
-/// The lend region's room for a budget: budget_lend_room, except that the derived 45% roof (`derived_roof`, not a
-/// --resident-budget-gib) keeps no lend region when the experts run on more than one card (`peer_start`): the peer
-/// cards' expert streams are created after the pin and need the RAM the region would take.
+/// The lend region's room for a budget: budget_lend_room for both single-card and peer starts, staying strictly inside
+/// the budget (or the derived 45% pinned arena roof) so peer starts keep their pinned lend region when room allows.
 uint64_t complement_lend_room(bool derived_roof, bool peer_start, uint64_t budget_bytes, uint64_t complement_bytes);
 
 /// The share of total RAM a page-locked arena's roof allows (pinned_arena_roof).
@@ -313,6 +320,8 @@ public:
     /// The bytes of a planned copy its step registers with the driver once its reads have landed (0 when there is none
     /// or it is registered): a tier sized before then leaves their mapping free (pin_mapping_bytes).
     uint64_t pin_pending() const;
+    /// Page-aligned bytes for experts outside the main cache, its lendable slots and swap places, before a peer takes any.
+    uint64_t pinned_complement_bound(const ExpertCache& cache, int64_t lend_from, int64_t spares, uint64_t budget) const;
     void close();
 
     bool mapped() const { return base_ != nullptr; }
