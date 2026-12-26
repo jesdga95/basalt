@@ -1,5 +1,6 @@
 // tests/program/batch_plan_test.cpp - a round's windows over a batch's rows: each slot's rows of the cap by its drafts'
 // chances or max-min fair over its own window, and the first-fit groups that run as one batch (CPU).
+#include "program/serve/batch_lookup.hpp"
 #include "program/serve/batch_plan.hpp"
 #include "program/serve/prompt_window.hpp"
 #include "basalt/model/prefill_yield.hpp"
@@ -375,12 +376,83 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
         if (s != 1) return false;
     return true;
 }
+
+void lookup_windows() {
+    using basalt::program::serve::DraftCost;
+    using basalt::program::serve::LookupOffer;
+    using basalt::program::serve::plan_lookups;
+    const auto fitted = [](double fixed, double per_row) {
+        DraftCost cost;
+        for (int i = 0; i < 64; ++i) {
+            const int rows = 1 + i % 32;
+            cost.observe(rows, fixed + per_row * rows);
+        }
+        return cost;
+    };
+    const DraftCost cheap = fitted(10.0, 0.005), costly = fitted(1.0, 1.0), moderate = fitted(10.0, 0.4);
+    constexpr LookupOffer copy{4, 4.0, 16, 0.95};
+    LookupOffer pair[] = {copy, copy};
+    plan_lookups(DraftCost{}, pair, 4, 32, 0);
+    check(pair[0].rows == 4 && pair[1].rows == 4, "lookups wait for calibrated costs");
+    plan_lookups(costly, pair, 4, 32, 0);
+    check(pair[0].rows == 4 && pair[1].rows == 4, "expensive verification keeps ordinary windows");
+    plan_lookups(cheap, pair, 4, 8, 0);
+    check(pair[0].rows == 4 && pair[1].rows == 4, "a saturated batch cannot borrow a sibling's rows");
+    plan_lookups(cheap, pair, 4, 11, 0);
+    check(pair[0].rows == 4 && pair[1].rows == 4, "partial spare room cannot fund a whole trial");
+    plan_lookups(cheap, pair, 4, 16, 0);
+    check(pair[0].rows == 8 && pair[1].rows == 8, "two doubled lookups exactly fill sixteen rows");
+
+    for (size_t first : {0u, 3u}) {
+        LookupOffer tied[] = {copy, copy};
+        plan_lookups(cheap, tied, 4, 15, first);
+        check(tied[first % 2].rows == 8 && tied[1 - first % 2].rows == 4, "the only whole lookup rotates on a tie");
+    }
+    LookupOffer two[] = {copy, copy};
+    plan_lookups(cheap, two, 4, 20, 1);
+    check(two[0].rows == 4 && two[1].rows == 16, "one long copy beats two with higher gain per spare row");
+    LookupOffer three[] = {{4, 4.0, 16, 0.96}, copy, copy};
+    plan_lookups(cheap, three, 4, 24, 0);
+    check(three[0].rows == 8 && three[1].rows == 8 && three[2].rows == 8,
+          "three doubles together beat the largest individual gain");
+    LookupOffer mixed[] = {{1, 1.0, 0, 0.0}, {3, 2.5, 8, 1.0}, {4, 4.0, 16, 0.5}};
+    plan_lookups(cheap, mixed, 4, 32, 0);
+    check(mixed[0].rows == 1 && mixed[1].rows == 8 && mixed[2].rows == 4,
+          "only the profitable nonleader widens, within its tail limit");
+    std::vector<LookupOffer> full(basalt::kernels::kWindowSegsMax, {1, 1.0, 0, 0.0});
+    full.back() = {1, 1.0, 8, 1.0};
+    plan_lookups(cheap, full, 4, basalt::kernels::kWindowSegsMax + 7, 0);
+    check(full.back().rows == 8 && full.front().rows == 1, "the last segment can spend spare rows in a full segment table");
+    LookupOffer marginal[] = {{4, 1.95, 8, 0.5}};
+    plan_lookups(cheap, marginal, 4, 8, 0);
+    check(marginal[0].rows == 4, "a small positive gain does not clear the rate margin");
+
+    LookupOffer balanced[] = {copy, copy};
+    plan_lookups(moderate, balanced, 4, 12, 0);
+    check(balanced[0].rows == 4 && balanced[1].rows == 4, "a longer round would hold back an ordinary sibling");
+    plan_lookups(fitted(10.0, 0.2), balanced, 4, 12, 0);
+    check(balanced[0].rows == 4 && balanced[1].rows == 4, "even a modest slowdown must fit the sibling's latency budget");
+    plan_lookups(moderate, balanced, 4, 32, 0);
+    check(balanced[0].rows == 16 && balanced[1].rows == 8, "both may benefit from a longer round, up to the latency bound");
+    LookupOffer uneven[] = {copy, {4, 3.4, 8, 0.75}};
+    plan_lookups(moderate, uneven, 4, 16, 0);
+    check(uneven[0].rows == 4 && uneven[1].rows == 4, "a long round must pay for even the weakest copy");
+    LookupOffer paced[] = {{4, 4.0, 16, 0.90}, {4, 4.0, 16, 0.83}};
+    plan_lookups(fitted(10.0, 0.25), paced, 4, 24, 0);
+    check(paced[0].rows == 8 && paced[1].rows == 16,
+          "the weaker copy needs the extra rows to keep pace even though the stronger one would gain more");
+    DraftCost draft_bound = moderate;
+    draft_bound.observe_draft(20.0);
+    plan_lookups(draft_bound, uneven, 4, 12, 0);
+    check(uneven[0].rows == 8 && uneven[1].rows == 4, "shared draft time counts toward the round's latency budget");
+}
 }  // namespace
 
 int run_batch_plan_test() {
     prompt_windows();
     prompt_yield();
     tail_window();
+    lookup_windows();
     using basalt::program::serve::batch_groups;
     using basalt::program::serve::batch_fair_shares;
     using basalt::program::serve::batch_shares;

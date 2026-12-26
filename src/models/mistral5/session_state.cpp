@@ -28,7 +28,7 @@ namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
 }
 
-int Session::lone_lookup_window(std::optional<int64_t> pos) const {
+int Session::batch_lookup_window(std::optional<int64_t> pos) const {
     if (m_.slots() <= 1 || m_.drafts() != kMaxDrafts || m_.tp2() || m_.kv_host_vmm()) return max_lookup_window();
     if (!pos) return w_.R;
     if (!m_.experts()->all_on_card()) return max_window();

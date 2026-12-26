@@ -181,21 +181,19 @@ int main() {
         public:
             using Fake::Fake;
             int max_window() const override { return 4; }
-            int lone_lookup_window(std::optional<int64_t> pos) const override { return pos && *pos > 48 ? 8 : 16; }
+            int batch_lookup_window(std::optional<int64_t> pos) const override { return pos && *pos > 48 ? 8 : 16; }
         };
         Engine e;
         Borrowing s(e, 0);
         using basalt::program::serve::batch_groups;
         using basalt::program::serve::drafts_ahead;
-        const int first = s.round_lookup_window(true, 32);
+        const int first = s.batch_lookup_window(32);
         check(first == 16 && drafts_ahead(first, s.max_window()) == 3, "a borrowed verifier still asks for three drafts");
-        const std::vector<int> ready{4, 4};
-        const auto groups = batch_groups(ready, 4);
-        check(groups.size() == 2 && groups.front().size() == 1 && s.round_lookup_window(ready.size() == 1, 48) == 4,
-              "a second ready slot stops borrowing even when each group runs alone");
-        check(s.round_lookup_window(true, 52) == 8, "after cancellation the next round checks its new position");
+        const std::vector<int> ready{first, s.batch_lookup_window(52)};
+        check(batch_groups(ready, 24).size() == 1 && batch_groups(ready, 16).size() == 2,
+              "each segment respects its page bound and both share the same batch budget");
         Fake ordinary(e, 1);
-        check(ordinary.round_lookup_window(true, 32) == ordinary.max_lookup_window(), "other sessions retain their lookup cap");
+        check(ordinary.batch_lookup_window(32) == ordinary.max_lookup_window(), "other sessions retain their lookup cap");
     }
     {
         BatchCheck out;

@@ -181,6 +181,7 @@ public:
     void observe_draft(double ms);
     bool ready() const { return ok_; }
     double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows)); }
+    double round_ms(int rows) const { return predict(rows) + draft_ms_; }
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
     /// When `trim_rows` is given (window_rows_class), only executable widths that will not be silently trimmed are scored.

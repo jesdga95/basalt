@@ -283,45 +283,32 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 ## Flags
 
 - `--max-context N`: default 8,192, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
-- `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
-  already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
-  the reply, including cycles and numbers that advance by a constant step. Unless `--reproducible` is set,
-  a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
-  three identify a unique next numeric token. For a table with several changing fields, three completed
-  rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
-  agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
-  copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
-  grammars keep the ordinary window in this configuration. With multiple slots, three drafts and all experts on
-  the card, a lone ready decoder can verify a reliable suffix or repeating sequence in 8 then 16 rows on already
-  mapped device KV pages. Sampling and grammar constraints use the same per-request backoff. A second ready slot
-  restores the ordinary shared windows; the MTP drafter never makes more than three drafts.
+- `--spec N`: MTP window including the anchor (default 4, at most three drafts). Below 2 the drafter is not loaded.
+  With one slot, greedy lookup on mapped KV can propose 31 tokens with three drafts, or 15 with one or two drafts
+  outside tensor mode. Sampling and grammars keep the ordinary window with one or two drafts. Copies can follow a
+  matching suffix, a cycle or numbers with a constant step. Without `--reproducible`, three numbers can identify a
+  unique next number in the last 2,048 prompt tokens. Three complete table rows can identify columns in the last
+  4,096 prompt tokens if the mapping is unique and fits the unfinished row.
+  With multiple slots, three drafts and all experts on the card, reliable copies can use 8 then 16 rows on mapped
+  device KV. Shared rounds use spare rows only when the measured cost justifies them, without taking another slot's
+  rows. An early miss backs off that request. The model verifies every copy and keeps only the matching prefix.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 
 ## Speed
 
-`basalt-bench`, `--kv int8`, `--seed 1`, the default `--max-context`, one request at a time, each row a cold engine (the mean of
-two runs). RTX 5090 at 400 W alone, and with an RTX 5060 Ti at 180 W as a peer (`--gpu 0,1 --gpu-mode peer`).
-Decode, tok/s (the fixtures are `conv`, `struct` and `prose`):
+`basalt-bench --kv int8 --seed 1`, default context, one request at a time, mean of two cold runs in tok/s.
+Decode uses `conv`, `struct`, `prose`; prompt reads use `-p 16384` and `-p 65536`. The 5090 runs at 400 W,
+the 5060 Ti at 180 W. The pair uses `--gpu 0,1 --gpu-mode peer`; the 5060 Ti alone uses `--gpu 1`.
 
-| Cards | Drafter | Conversation | Structured output | Prose |
-| --- | --- | ---: | ---: | ---: |
-| 5090 | off (`--spec 0`) | 269 | 269 | 271 |
-| 5090 | MTP (`--spec 4`, the default) | 401 | 1,770 | 372 |
-| 5090 + 5060 Ti | off (`--spec 0`) | 255 | 255 | 252 |
-| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 366 | 1,222 | 367 |
+| Cards | `--spec` | Conversation | Structured output | Prose | 16K prompt | 64K prompt |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5090 | 0 | 269 | 269 | 271 | | |
+| 5090 | 4 | 401 | 1,770 | 372 | 14,565 | 15,986 |
+| 5090 + 5060 Ti | 0 | 255 | 255 | 252 | | |
+| 5090 + 5060 Ti | 4 | 366 | 1,222 | 367 | 13,730 | 15,894 |
+| 5060 Ti | 0 | 87 | 86 | 87 | | |
+| 5060 Ti | 4 | 115 | 503 | 109 | 5,627 | |
 
-Prompt read, tok/s (the same tool and flags, the default drafter, `-p 16384` and `-p 65536`):
-
-| Cards | 16K tokens | 64K tokens |
-| --- | ---: | ---: |
-| 5090 | 14,565 | 15,986 |
-| 5090 + 5060 Ti | 13,730 | 15,894 |
-
-The 5090 alone is the faster choice on this PC, whose RAM holds every expert: the smaller second card slows decode and the 16K
-read. Drafted conversation rows move by about 5% between two runs.
-
-The 5060 Ti alone (`--gpu 1`, same flags) decodes 87 / 86 / 87 tok/s without the drafter and 115 / 503 / 109 with it, and reads a
-16K prompt at 5,627 tok/s.
+With all experts fitting in RAM, the 5090 alone decodes and reads 16K faster than the pair. Drafted conversation rates vary by about 5%.

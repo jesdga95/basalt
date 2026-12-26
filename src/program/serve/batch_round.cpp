@@ -673,6 +673,9 @@ bool Runtime::batch_round() {
                 rows[i] = wins[i].T;
             }
     }
+    // Price spare rows only for one executable batch. A split group's costs are not the whole round's.
+    if (dcost_on && n_act > 1 && groups.size() == 1 && dcost.ready())
+        plan_shared_lookups(act, wins, rows, cap);
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
     if (bandits && n_act > 1 && ++gp_rounds_ % 256 == 0)

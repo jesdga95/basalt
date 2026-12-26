@@ -32,6 +32,7 @@ struct Session final : basalt::model::ModelSession {
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
     int window_rows_ = 0;
+    int neural_rows = 1, lookup_rows = 1;
     int64_t step_tokens_ = basalt::model::kStepTokens;
     std::atomic<int> beside_calls{0};
     int64_t max_restore_positions = -1;
@@ -53,6 +54,8 @@ struct Session final : basalt::model::ModelSession {
         return {};
     }
     int prefill_window_rows() const override { return window_rows_; }
+    int max_window() const override { return neural_rows; }
+    int batch_lookup_window(std::optional<int64_t>) const override { return lookup_rows; }
     int64_t beside_step_tokens() const override { return step_tokens_; }
     Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
         counts.full_reads += r.pos == 0;

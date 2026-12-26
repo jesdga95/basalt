@@ -1,8 +1,84 @@
 #include "serving_session_fixture.hpp"
+#include "program/serve/slot_window.hpp"
 
 using namespace serving_session_test;
 void serving_session_edges();
 void serving_session_lifetime();
+
+static void shared_lookup_tail() {
+    Fixture fixture(false, 16 << 20, 2);
+    auto& rt = *fixture.runtime;
+    rt.bpolicy.emplace(8);
+    for (int i = 0; i < 32; ++i) rt.dcost.observe(1 + i % 16, 1.0);
+    const std::vector<int> slots{1, 0};
+    std::vector<SlotWin> wins(2);
+    std::vector<int> rows(2);
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const int b = slots[i];
+        fixture.sessions[(size_t) b]->neural_rows = 4;
+        fixture.sessions[(size_t) b]->lookup_rows = 8;
+        auto& sl = rt.bs[(size_t) b];
+        sl.active = true;
+        sl.drawn0 = 10 + b;
+        sl.produced = 3;
+        sl.max_new = b == 0 ? 18 : 10;
+        sl.pen_n = 3;
+        // Both replies quote a prompt span, but one has only seven draws left.
+        const int base = 100 * b;
+        for (int j = 1; j <= 48; ++j) sl.ids.push_back(base + j);
+        for (int j = 1; j < 24; ++j) sl.ids.push_back(base + j);
+        sl.p = (int64_t) sl.ids.size();
+        sl.x = base + 24;
+        sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>();
+        sl.sfx->append(sl.ids.data(), sl.ids.size());
+        sl.sfx->append(sl.x);
+        sl.n_dr = sl.n_dr_neural = 1;
+        sl.dr[0] = base + 70;
+        sl.dprob[0] = 0.5f;
+        wins[i].cost_planned = true;
+        rt.slot_window_begin(b, wins[i], 2);
+        rows[i] = wins[i].T;
+    }
+    const auto plan_quote = [&](int32_t first, float chance) {
+        rt.bs[0].dr[0] = first;
+        rt.bs[0].dprob[0] = chance;
+        rt.slot_window_begin(0, wins[1], 2);
+        rows[1] = wins[1].T;
+        rt.plan_shared_lookups(slots, wins, rows, 16);
+    };
+    for (int32_t first : {25, 70}) {
+        plan_quote(first, 0.99f);
+        check(rows[1] == 2 && wins[1].d.drawn_drafts && wins[1].win[1] == first,
+              "a sampled lookup cannot replace a confident draft based on first-token agreement");
+    }
+    plan_quote(70, 0.5f);
+    const auto& sibling = wins[0];
+    check(rows[0] == 2 && sibling.T == 2 && sibling.d.drawn_drafts && sibling.win == std::vector<int32_t>{124, 170} &&
+          sibling.out == std::vector<int32_t>{-1, -1} && sibling.history == std::vector<int32_t>{122, 123, 124, 123, 124, 170},
+          "a short output budget preserves the sibling's neural window and penalty rows");
+    auto& wide = wins[1];
+    const auto& d = wide.d;
+    check(rows[1] == 8 && wide.T == 8 && wide.from_sfx && wide.match == 24 && d.n_tokens == 8 &&
+          !d.drawn_drafts && !d.tree_accepted && !d.next_token && d.row_tokens == wide.out.data() && wide.out.size() == 8,
+          "a long match replaces the neural draft with independently verified rows");
+    check(d.pos == 71 && d.output_remaining == 15 && d.sampling && d.sampling->counter == 13 &&
+          d.tokens == wide.win.data() && wide.win.size() == 8 && d.history_len == 3 &&
+          d.history == wide.history.data() && wide.history.size() == 24,
+          "the widened request resumes its own draw stream and history");
+    for (int t = 0; t < d.n_tokens; ++t) {
+        check(d.tokens[t] == 24 + t, "the anchor is followed by the quoted continuation");
+        for (int j = 0; j < d.history_len; ++j)
+            check(d.history[t * d.history_len + j] == 22 + t + j, "penalties see only the prefix through this row");
+        d.row_tokens[t] = 25 + t;
+    }
+    check(rt.slot_window_accept(0, wide) && wide.kept == 8 && rt.bs[0].x == 32,
+          "verified copies advance through the bonus pick");
+    rt.slot_window_begin(0, wide, 2);
+    rows[1] = wide.T;
+    rt.plan_shared_lookups(slots, wins, rows, 16);
+    check(wide.match >= 24 && wide.T <= 2 && d.output_remaining == 7 && d.sampling && d.sampling->counter == 21 &&
+          d.tokens[0] == 32, "a continuing match stops borrowing once fewer than eight draws remain");
+}
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--prompt-protocol") == 0) {
@@ -97,6 +173,7 @@ int main(int argc, char** argv) {
         check(fixture.admit(1, handle, false, 4, "alt") == 0, "adapter boundaries never share cells");
         fixture.finish();
     }
+    shared_lookup_tail();
     serving_session_edges();
     serving_session_lifetime();
     std::printf("serving_session_test: %d checks passed\n", assertions);

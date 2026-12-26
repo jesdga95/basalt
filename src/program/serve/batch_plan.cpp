@@ -385,7 +385,7 @@ std::vector<int> DraftCost::shares(const std::vector<std::vector<double>>& joint
             take = best_c;
         }
     } else {
-        double tok = n, best = n / (predict(n) + draft_ms_);
+        double tok = n, best = n / round_ms(n);
         take = 0;
         for (int m = 1; m <= room; ++m) {
             tok += marg[(size_t) m - 1].first;
@@ -393,7 +393,7 @@ std::vector<int> DraftCost::shares(const std::vector<std::vector<double>>& joint
                 if (causal) break;
                 continue;
             }
-            const double v = tok / (predict(n + m) + draft_ms_);
+            const double v = tok / round_ms(n + m);
             if (v > best) {
                 best = v;
                 take = m;

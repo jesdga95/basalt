@@ -45,8 +45,9 @@ public:
     /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
     /// unmeasured prior from resident GPU Tensor Core scaling (0) to CPU-spilled MoE scaling (1).
     /// `stabilize_width` favors the last measured size in near ties between neural windows of up to four rows.
+    /// Up to `dense_rows` the verifier takes any width. Beyond it, it borrows only successive doublings.
     explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0,
-                         bool stabilize_width = false);
+                         bool stabilize_width = false, int dense_rows = kMaxT);
 
     struct Pick {
         bool lookup = false;
@@ -58,10 +59,11 @@ public:
     /// `parts`: the window is a draft tree's, whose drafts state no chance, and the proposal does not go on as they do. One
     /// of the two is wrong there. A drafter whose last window held to its end follows the source as well as the copy does
     /// and has seen the edit the copy runs past, so it keeps the window; one that broke off is weighed as ever.
-    /// Above dense_rows only successive doublings can run, for both lookup comparisons.
-    Pick choose(int t_mtp, int lookup_k, int match, bool sampled = false, bool parts = false, int dense_rows = kMaxT) const;
+    Pick choose(int t_mtp, int lookup_k, int match, bool sampled = false, bool parts = false) const;
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms, bool sampled = false);
+    /// A shared window: learn suffix acceptance without charging the batch's time to this width. Series have no match.
+    void observe_lookup(int t, int accepted, int match, bool sampled);
 
     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
     /// When `causal` is true, decides draft by draft left to right so whether draft j is verified depends only on
@@ -77,8 +79,7 @@ public:
     /// The same drafter's window against a lookup proposal of `lookup_k` tokens behind a match of `match`: the lookup
     /// window when its expected tokens per ms beat the drafter's best by the margin.
     /// When `causal` is true, compares the lookup against at most two rows (using only chance[0]).
-    Pick choose_window(const float* chance, int n, int lookup_k, int match, bool sampled = false, bool causal = false,
-                       int dense_rows = kMaxT) const;
+    Pick choose_window(const float* chance, int n, int lookup_k, int match, bool sampled = false, bool causal = false) const;
     /// After such a window: the chances of its t - 1 drafts, the drafts accepted, and the round's time.
     void observe_window(const float* chance, int t, int accepted, double round_ms);
     /// A window whose time is not its own (a batch's): only what its drafts' chances turned out to be worth.
@@ -110,10 +111,11 @@ private:
     double base(int t) const;              // a size's cost relative to the scale, measured or inferred
     double base_from(int t, bool lately) const;   // t's base from the other (recent) sizes; < 0 without any
     double mtp_tokens(int t) const;
-    Pick lookup_over(int t, double rate, int lookup_k, int match, bool sampled, int dense_rows) const;
+    Pick lookup_over(int t, double rate, int lookup_k, int match, bool sampled) const;   // the lookup window, if it beats `rate` at t
     double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
 
     int max_t_;
+    int dense_rows_;
     double margin_;
     bool timed_;
     bool stabilize_width_;
@@ -148,7 +150,7 @@ private:
 class WideCopy {
 public:
     static constexpr int kCooldown = 2;       // rounds at the neural width after a wide miss
-    static constexpr int kSeriesMisses = 3;   // wide series that broke off in a row before the request proposes no more
+    static constexpr int kSeriesMisses = 3;   // early series misses without a clean series before giving up
 
     /// The widest window for a copy behind a match of `match` tokens. `neural`: the drafter's widest window; `lookup`: the
     /// verifier's. At most `neural` means no wide window.
@@ -157,14 +159,17 @@ public:
     int series_cap(int neural, int lookup) const;
     /// Borrow complete widths only. A periodic proposal (match zero) or long suffix earns a first double-width trial.
     int borrowed_rows(int neural, int lookup, int room, int match) const;
+    /// This request's acceptance rate for borrowed periodic drafts, starting with three hits and one miss.
+    double series_rate() const { return series_ok_ / (series_ok_ + series_bad_); }
     /// After a round: its rows `t` and the drafts accepted. `copied`: its drafts were a copy; `match`: the copy's match
-    /// length, 0 for a series.
+    /// length, 0 for a series. When borrowing, only report an unmodified, verified proposal as copied.
     void observe(int neural, int lookup, bool copied, int match, int t, int accepted, bool borrowing = false);
 
 private:
     int wide_cap_ = 0;        // the width reached so far (0: the neural one)
     int wide_cooldown_ = 0;   // rounds left at the neural width
     int series_misses_ = 0;
+    double series_ok_ = 3.0, series_bad_ = 1.0;
 };
 
 }  // namespace basalt::spec

@@ -51,8 +51,9 @@ constexpr double kPlainSure = 1.5;
 
 }  // namespace
 
-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool stabilize_width)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed), stabilize_width_(timed && stabilize_width) {
+DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool stabilize_width, int dense_rows)
+    : max_t_(std::clamp(max_t, 1, kMaxT)), dense_rows_(dense_rows), margin_(margin), timed_(timed),
+      stabilize_width_(timed && stabilize_width) {
     const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
     shape_[0] = 0.0;
     shape_[1] = 1.0;
@@ -137,18 +138,17 @@ double DraftPolicy::mtp_tokens(int t) const {
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
 }
 
-DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, bool sampled, bool parts, int dense_rows) const {
+DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, bool sampled, bool parts) const {
     const int t = std::clamp(t_mtp, 1, max_t_);
     if (lookup_k <= 0 || (!sampled && parts && held_)) {
         Pick p;
         p.t = t;
         return p;
     }
-    return lookup_over(t, mtp_tokens(t) / cost_ms(t), lookup_k, match, sampled, dense_rows);
+    return lookup_over(t, mtp_tokens(t) / cost_ms(t), lookup_k, match, sampled);
 }
 
-DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int lookup_k, int match, bool sampled, bool causal,
-                                            int dense_rows) const {
+DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int lookup_k, int match, bool sampled, bool causal) const {
     Pick p;
     p.t = window(chance, n, causal);
     if (lookup_k <= 0) return p;
@@ -158,10 +158,10 @@ DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int loo
                            neural_rate(2, 1.0 + chance_rate(chance[0])) > neural_rate(1, 1.0))
                               ? 2
                               : 1;
-        const Pick lk = lookup_over(t_cmp, drafter_tokens(chance, t_cmp) / cost_ms(t_cmp), lookup_k, match, sampled, dense_rows);
+        const Pick lk = lookup_over(t_cmp, drafter_tokens(chance, t_cmp) / cost_ms(t_cmp), lookup_k, match, sampled);
         return lk.lookup ? lk : p;
     }
-    return lookup_over(p.t, drafter_tokens(chance, p.t) / cost_ms(p.t), lookup_k, match, sampled, dense_rows);
+    return lookup_over(p.t, drafter_tokens(chance, p.t) / cost_ms(p.t), lookup_k, match, sampled);
 }
 
 double DraftPolicy::drafter_tokens(const float* chance, int t) const {
@@ -174,7 +174,7 @@ double DraftPolicy::drafter_tokens(const float* chance, int t) const {
 }
 
 // `base`: the expected tokens per ms of the window of t the drafter would run
-DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int match, bool sampled, int dense_rows) const {
+DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int match, bool sampled) const {
     Pick p;
     p.t = t;
     const double q = lookup_rate(match, sampled);
@@ -184,7 +184,7 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
         qi *= q;
         e += qi;
         // Count every row's chance, but only compare and probe shapes the verifier will actually run.
-        if (k + 1 > dense_rows && k + 1 != 2 * t_full) continue;
+        if (k + 1 > dense_rows_ && k + 1 != 2 * t_full) continue;
         t_full = k + 1;
         const double r = e / cost_ms(k + 1);
         if (r > best) { best = r; best_t = k + 1; }
@@ -326,16 +326,20 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
     }
 }
 
+void DraftPolicy::observe_lookup(int t, int accepted, int match, bool sampled) {
+    if (!match) return;   // a series has no suffix match to train
+    LookupCount& n = lookups_[sampled ? 1 : 0];
+    const int b = bucket(match);
+    n.ok[b] = kDecay * n.ok[b] + accepted;
+    n.bad[b] = kDecay * n.bad[b] + (accepted < t - 1 ? 1.0 : 0.0);
+}
+
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms, bool sampled) {
     if (lookup && !match && t > kMaxT) return;   // a longer series says nothing about the cost at kMaxT
     t = std::clamp(t, 1, kMaxT);
     observe_cost(t, round_ms);
     if (lookup) {
-        if (!match) return;   // a series has no suffix match to train
-        LookupCount& n = lookups_[sampled ? 1 : 0];
-        const int b = bucket(match);
-        n.ok[b] = kDecay * n.ok[b] + accepted;
-        n.bad[b] = kDecay * n.bad[b] + (accepted < t - 1 ? 1.0 : 0.0);
+        observe_lookup(t, accepted, match, sampled);
     } else {
         const double got = accepted + 1.0;
         held_ = t > 1 && accepted == t - 1;
@@ -410,26 +414,33 @@ int WideCopy::series_cap(int neural, int lookup) const {
 }
 
 int WideCopy::borrowed_rows(int neural, int lookup, int room, int match) const {
-    if (match && match < SuffixDrafter::LONG_ORDER) return neural;
-    const int limit = match ? cap(neural, lookup, match) : series_cap(neural, lookup);
-    const int allowed = std::min({limit, room, std::max(2 * neural, wide_cap_)});
-    int rows = neural;
-    while (rows <= allowed / 2) rows *= 2;
-    return rows;
+    if (wide_cooldown_ > 0 || (match ? match < SuffixDrafter::LONG_ORDER : series_misses_ >= kSeriesMisses)) return neural;
+    const int available = std::min(lookup, room);
+    if (available >= 4 * neural && wide_cap_ >= 4 * neural) return 4 * neural;
+    return available >= 2 * neural ? 2 * neural : neural;
 }
 
 void WideCopy::observe(int neural, int lookup, bool copied, int match, int t, int accepted, bool borrowing) {
     if (lookup <= neural) return;
     const bool wide = t > neural;
+    if (borrowing) {
+        if (!wide) {
+            if (wide_cooldown_ > 0) --wide_cooldown_;
+            return;
+        }
+        if (!copied || borrowed_rows(neural, lookup, t, match) != t) return;
+        if (!match) {
+            series_ok_ += accepted;
+            if (accepted < t - 1) ++series_bad_;   // nothing after the first miss was tested
+        }
+    }
     // two accepted drafts at least: a window of two rows accepts t - 2 = 0 of them by failing
-    // Ordinary copies and grammar-shortened trials cannot promote a borrowed shape they never verified.
-    const bool clean = copied && (!borrowing || t >= 2 * neural) && accepted >= 2 &&
-                       (accepted >= t - 2 || accepted >= 0.75 * (t - 1));
+    const bool clean = copied && accepted >= 2 && (accepted >= t - 2 || accepted >= 0.75 * (t - 1));
     if (clean && match == 0) series_misses_ = 0;
-    // while cooling down only a wide copy (a long match let it through) or a long match ends the wait early
+    // Only solo copies can end the wait early on a long match.
     if (clean && (wide_cooldown_ == 0 || wide || match >= 2 * SuffixDrafter::LONG_ORDER)) {
-        const int reached = std::clamp(std::max(wide_cap_, t), neural, lookup);
-        wide_cap_ = std::min(lookup, 2 * reached);
+        const int next = borrowing ? 4 * neural : 2 * std::clamp(std::max(wide_cap_, t), neural, lookup);
+        wide_cap_ = std::min(lookup, next);
         wide_cooldown_ = 0;
         return;
     }
