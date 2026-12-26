@@ -7,11 +7,11 @@
 #include "basalt/models/ernie55/kernels.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <stdexcept>
 
 #include <cfloat>
 #include <cmath>
@@ -459,7 +459,7 @@ void dspark_swa_block_attn(const float* q, const uint16_t* ctx_ring_f16, const f
                            int64_t pos0, int64_t ctx_start, int n_block, int n_heads, int head_dim, int win_size,
                            int win_cap, float* out, void* stream) {
     if (n_block <= 0) return;
-    if (head_dim % 64) throw std::runtime_error("ernie55 dspark_swa_block_attn: head_dim");
+    if (head_dim % 64) basalt::throw_runtime("ernie55 dspark_swa_block_attn: head_dim");
     const size_t smem = (size_t) (head_dim + win_size + n_block) * sizeof(float);
     bk::launch_pdl(dspark_swa_block_attn_kernel, dim3(n_heads, n_block), dim3(256), smem, (cudaStream_t) stream,
                    q, ctx_ring_f16, block_kv, attn_sink, pos0, ctx_start, n_block, n_heads, head_dim, win_size,
@@ -490,7 +490,7 @@ void dspark_conf_h(const float* conf_w, const float* hcout, int n_gen, int n_emb
 void dspark_markov_q8_multimax_argmax(const float* base_logits, const void* mw2_q8, const float* markov_embed,
                                       const float* mmr, const float* mmt, int n_vocab, int rank, float* scratch_val,
                                       int32_t* scratch_idx, int32_t* out_tok, void* stream) {
-    if (rank <= 0 || rank % 32) throw std::invalid_argument("ernie55 dspark_markov_q8_multimax_argmax: rank");
+    if (rank <= 0 || rank % 32) basalt::throw_invalid("ernie55 dspark_markov_q8_multimax_argmax: rank");
     cudaStream_t st = (cudaStream_t) stream;
     const int nb = rank >> 5;
     const size_t me_bytes = ((size_t) rank * sizeof(float) + 15u) & ~size_t(15u);

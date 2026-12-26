@@ -12,12 +12,12 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>

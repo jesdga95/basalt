@@ -2,6 +2,7 @@
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/profile_learning.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
@@ -18,7 +19,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <string>

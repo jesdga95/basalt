@@ -40,19 +40,10 @@ option(BASALT_TEST_INJECTION "Compile the loan-return failure-injection test hoo
 if(BASALT_TEST_INJECTION)
   add_compile_definitions(BASALT_TEST_INJECTION=1)
 endif()
-# The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
-# translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
+# A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
 if(BASALT_NVTX)
   find_path(BASALT_NVTX_INCLUDE_DIR nvtx3/nvToolsExt.h HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH)
-  if(BASALT_NVTX_INCLUDE_DIR)
-    add_compile_definitions(BASALT_NVTX=1)
-    include_directories(SYSTEM ${BASALT_NVTX_INCLUDE_DIR})
-    # The NVTX headers include <windows.h>, so trace.hpp carries it into engine code: the two defines of
-    # platform/win.hpp keep its min and max macros from breaking std::min and std::max there.
-    if(WIN32)
-      add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
-    endif()
-  else()
+  if(NOT BASALT_NVTX_INCLUDE_DIR)
     message(STATUS "basalt: NVTX off, the CUDA toolkit has no nvtx3/nvToolsExt.h")
   endif()
 endif()
@@ -190,3 +181,5 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_host.cmake)
 endif()
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/cpu_prefill_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_prefill_cpu.cmake)
+# The standard library as one precompiled header, after every target.
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/precompiled_header.cmake)

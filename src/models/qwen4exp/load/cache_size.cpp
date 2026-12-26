@@ -3,6 +3,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -16,7 +17,6 @@
 #include "pin_plan.hpp"
 #include "split_budget.hpp"
 #include "tensor_budget.hpp"
-#include <chrono>
 #include <thread>
 
 namespace basalt::models::qwen4exp::generate {

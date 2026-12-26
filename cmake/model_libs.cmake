@@ -1,17 +1,9 @@
 # cmake/model_libs.cmake - the model registry, every model's libraries and their tests, and the composition root that registers them.
 # Included from the top-level CMakeLists.txt at its place in the order.
 
-# ---- artifact -------------------------------------------------------
-# Header-only, and that is a deliberate property rather than an unfinished split: the GGUF reader and the
-# scalar dequantizers hold no state worth hiding, and a header-only boundary cannot introduce a
-# duplicate-symbol or missing-declaration bug into code that is already validated against the real artifact.
-add_library(artifact INTERFACE)
-target_include_directories(artifact INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(artifact INTERFACE platform warnings)
-
 # LoRA adapters and control vectors read from their files (host only)
 add_library(adapter_files STATIC src/adapter/adapter.cpp src/adapter/read_gguf.cpp src/adapter/read_peft.cpp)
-target_link_libraries(adapter_files PUBLIC artifact platform warnings)
+target_link_libraries(adapter_files PUBLIC artifact json platform warnings)
 # and held on the cards beside the weights
 add_library(adapter_bank STATIC src/adapter/bank.cpp src/adapter/apply.cpp)
 target_include_directories(adapter_bank PRIVATE ${_gpu_include_directories})
@@ -21,10 +13,10 @@ target_link_libraries(adapter_bank PUBLIC adapter_files kernels core ${_gpu_runt
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/session_check.cpp src/model/session_continuation.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/session_check.cpp src/model/session_continuation.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/batch_driver.cpp src/model/batch_window.cpp src/model/adapter.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_BINARY_DIR}/generated)
-target_link_libraries(model PUBLIC artifact warnings)
+target_link_libraries(model PUBLIC artifact core core_host trace warnings ${_gpu_runtime_target})
 
 if(BASALT_MODEL_QWEN4EXP)
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
@@ -120,16 +112,16 @@ if(BUILD_TESTING)
   add_executable(qwen4exp_peer_deal_test tests/models/qwen4exp/load/peer_deal_test.cpp src/model/multi_gpu.cpp
                  src/model/peer_hooks.cpp src/model/split_hooks.cpp)
   target_include_directories(qwen4exp_peer_deal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(qwen4exp_peer_deal_test PRIVATE warnings)
+  target_link_libraries(qwen4exp_peer_deal_test PRIVATE core_host warnings)
   basalt_cpu_test(NAME qwen4exp_peer_deal_test COMMAND qwen4exp_peer_deal_test)
   add_executable(qwen4exp_tier_rank_test tests/models/qwen4exp/serve/tier_rank_test.cpp)
-  target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_tier_rank_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_tier_rank_test COMMAND qwen4exp_tier_rank_test)
   # a record on the wrong device is fenced by draining the stream, not left as a stale event (GPU only)
   add_executable(qwen4exp_record_event_test tests/models/qwen4exp/serve/record_event_test.cpp)
   target_include_directories(qwen4exp_record_event_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(qwen4exp_record_event_test PRIVATE warnings ${_gpu_runtime_target})
+  target_link_libraries(qwen4exp_record_event_test PRIVATE platform warnings ${_gpu_runtime_target})
   basalt_gpu_test(NAME qwen4exp_record_event_test COMMAND qwen4exp_record_event_test)
   set_tests_properties(qwen4exp_record_event_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(qwen4exp_verify_table_puts_test tests/models/qwen4exp/verify_table_puts_test.cpp)
@@ -206,7 +198,7 @@ if(BUILD_TESTING)
   target_link_libraries(qwen4exp_dflash2_proposal_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_proposal_test COMMAND qwen4exp_dflash2_proposal_test)
   # a draft vocabulary given on its own (--draft-vocab): the lists accepted and refused, read once (host only)
-  add_executable(qwen4exp_draft_list_test tests/models/qwen4exp/draft_list_test.cpp)
+  add_executable(qwen4exp_draft_list_test tests/models/qwen4exp/draft_list_test.cpp src/models/qwen4exp/decode/dflash2_vocab.cpp)
   target_include_directories(qwen4exp_draft_list_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_draft_list_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_draft_list_test COMMAND qwen4exp_draft_list_test)
@@ -232,10 +224,11 @@ if(BUILD_TESTING)
   # the dmtp section's kernels: the tap layouts, the positions and the selector's mix (a GPU check)
   add_executable(qwen4exp_dmtp_ops_test tests/models/qwen4exp/dmtp_ops_test.cpp src/models/qwen4exp/kernels/dmtp_ops.cu)
   target_include_directories(qwen4exp_dmtp_ops_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(qwen4exp_dmtp_ops_test PRIVATE ${_gpu_runtime_target})
+  target_link_libraries(qwen4exp_dmtp_ops_test PRIVATE platform ${_gpu_runtime_target})
   basalt_gpu_test(NAME qwen4exp_dmtp_ops_test COMMAND qwen4exp_dmtp_ops_test)
   add_executable(qwen4exp_dmtp_forward_test tests/models/qwen4exp/dmtp_forward_test.cpp src/models/qwen4exp/decode/dmtp.cpp src/models/qwen4exp/decode/dmtp_load.cpp
-    src/models/qwen4exp/decode/native_head.cpp)
+                 src/models/qwen4exp/decode/dflash2_vocab.cpp src/models/qwen4exp/decode/dflash2_vocab_map.cpp
+                 src/models/qwen4exp/decode/native_head.cpp)
   target_include_directories(qwen4exp_dmtp_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_dmtp_forward_test PRIVATE model_qwen4exp_kernels window_gemm core model ${_gpu_runtime_target})
 # per-phase sampling (thinking temperature until the closing token), host only
@@ -273,7 +266,7 @@ target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels exp
 # the DFly2 drafter (src/models/hy4flash/dfly*)
 add_library(hy4flash_dfly_kernels STATIC src/models/hy4flash/dfly_kernels.cu)
 target_include_directories(hy4flash_dfly_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(hy4flash_dfly_kernels PUBLIC ${_gpu_runtime_target})
+target_link_libraries(hy4flash_dfly_kernels PUBLIC $<LINK_ONLY:platform> ${_gpu_runtime_target})
 target_sources(model_hy4flash PRIVATE src/models/hy4flash/dfly.cpp src/models/hy4flash/dfly_meta.cpp)
 target_link_libraries(model_hy4flash PUBLIC hy4flash_dfly_kernels)
 if(BUILD_TESTING)
@@ -322,7 +315,7 @@ if(BASALT_MODEL_GEMMA4)
 add_library(gemma4_kernels STATIC src/models/gemma4/kernels/attn.cu src/models/gemma4/kernels/attn_mma.cu
   src/models/gemma4/kernels/glue.cu)
 target_include_directories(gemma4_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(gemma4_kernels PUBLIC ${_gpu_runtime_target})
+target_link_libraries(gemma4_kernels PUBLIC $<LINK_ONLY:core> ${_gpu_runtime_target})
 add_library(model_gemma4 STATIC src/models/gemma4/adapter.cpp src/models/gemma4/pack.cpp src/models/gemma4/model.cpp
   src/models/gemma4/prompt.cpp src/models/gemma4/session.cpp src/models/gemma4/session_decode.cpp src/models/gemma4/session_forward.cpp
   src/models/gemma4/session_prompt.cpp src/models/gemma4/session_state.cpp src/models/gemma4/vision.cpp src/models/gemma4/vision_encoder.cpp
@@ -378,7 +371,7 @@ target_include_directories(inkling2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/i
 add_library(inkling2_experts STATIC src/models/inkling2/kernels/experts.cu)
 set_target_properties(inkling2_experts PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(inkling2_experts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(inkling2_experts PUBLIC ${_gpu_runtime_target})
+target_link_libraries(inkling2_experts PUBLIC $<LINK_ONLY:core> ${_gpu_runtime_target})
 target_link_libraries(inkling2_kernels PUBLIC inkling2_experts ${_gpu_runtime_target})
 add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/inkling2/pretok_inkling2.cpp
   src/models/inkling2/pack.cpp src/models/inkling2/model.cpp src/models/inkling2/model_experts.cpp src/models/inkling2/memory_plan.cpp src/models/inkling2/model_loans.cpp src/models/inkling2/session.cpp src/models/inkling2/session_decode.cpp src/models/inkling2/session_forward.cpp src/models/inkling2/session_prompt.cpp src/models/inkling2/session_state.cpp src/models/inkling2/walk.cpp
@@ -530,7 +523,7 @@ if(BUILD_TESTING)
   # the matrix types and shapes the 27B reads, and the re-convert refusal for a pack older than NVFP4_PLANES (host only)
   add_executable(qwen35_linear_types_test tests/models/qwen35/linear_types_test.cpp)
   target_include_directories(qwen35_linear_types_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(qwen35_linear_types_test PRIVATE warnings)
+  target_link_libraries(qwen35_linear_types_test PRIVATE artifact warnings)
   basalt_cpu_test(NAME qwen35_linear_types_test COMMAND qwen35_linear_types_test)
   if(BASALT_MODEL_QWEN35MOE)
     # a qwen35moe pack's routed experts: the per-pair INT8 kernels against the grouped FP4 products and a host reference (a pack:

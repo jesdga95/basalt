@@ -13,6 +13,8 @@
 // write asked from within a write on the same thread is refused instead of waiting for itself.
 #include "conversation_store_fixture.hpp"
 
+#include <filesystem>
+
 using namespace conversation_store_test;
 
 namespace conversation_store_test {

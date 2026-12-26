@@ -3,7 +3,7 @@
 
 #include "memory_test_fixture.hpp"
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <cstdio>
 #include <filesystem>
 #include <fstream>

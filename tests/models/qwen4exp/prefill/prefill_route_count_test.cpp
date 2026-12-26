@@ -6,7 +6,8 @@
 
 #include <cuda_runtime.h>
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <random>
