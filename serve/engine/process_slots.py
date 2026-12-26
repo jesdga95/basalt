@@ -271,7 +271,7 @@ class EngineSlots:
             if fresh and (totals is None or not totals.get("echoed")):
                 if totals is not None:
                     totals["echoed"] = True
-                self._echo_request(last, prompt_read=state.read_tokens)
+                self._echo_request(last, prompt_read=state.read_tokens, batch_stats=None if state is self else state)
         else:
             self._carry_drafts(carry, False, base=last)
             if totals is not None and fresh and not already:

@@ -15,6 +15,16 @@ SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond 
 
 
 @dataclass
+class BatchStats:
+    """The request owns its DONE figures, even when another thread closes its stream."""
+    last: dict = field(default_factory=dict)
+    request_passes: list | None = None
+    read_ms: float = 0.0
+    read_tokens: int | None = None
+    net_read: tuple[float, int] | None = None
+
+
+@dataclass
 class BatchRuns:
     """Request counters that survive a handover from solo to a slot or back."""
     last0: dict | None
@@ -41,6 +51,13 @@ class SlotDrain:
 
 class EngineBatch:
     """ProcessEngine's batched generation."""
+
+    @property
+    def _batch_stats(self) -> BatchStats:
+        tl = self._tl
+        if not hasattr(tl, "stats"):
+            tl.stats = BatchStats()
+        return tl.stats
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
                          pin_session=False, stamps=None):
@@ -203,9 +220,13 @@ class EngineBatch:
         place = self.admission.arrive()   # this request's place in the line for KV room
         solo_again = 0
         whole, passed, passing = 0, 0, 0   # tokens this request had to read, of the reads that passed it, of the one passing now
-        # _start clears batch while the new child loads. Keep using this thread's DONE and read
-        # totals through finalisation, even when the engine properties switch back to shared storage.
-        runs = BatchRuns(self.last, self._tl if self.batch else self)
+        # _start clears batch while loading. Keep the request's counters through a restart or a
+        # close on another thread, without looking them up again on the thread doing the cleanup.
+        last0 = self.last
+        state = self
+        if self.batch:
+            state = self._tl.stats = BatchStats(last0, getattr(self._tl, "request_passes", None))
+        runs = BatchRuns(last0, state)
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
         self.read_tokens = None        # ... and the prompt tokens read across every run
         self.net_read = None           # ... and the time and tokens of the runs that report a net read
@@ -637,6 +658,7 @@ class EngineBatch:
             raise
         finally:
             drain = None
+            solo_tokens = len(out) - run0 if phase == "solo" else 0
             try:
                 # A closed stream can leave _control suspended. Clear before giving up control,
                 # never from a decoding slot while another request could be reading.
@@ -690,6 +712,11 @@ class EngineBatch:
                     elif phase == "slot" and runs.has_result():
                         # A restart while suspended at yield leaves only the old child's admission and BT windows.
                         runs.state.last = self._slot_result(runs.state.last, received, "cancel")
+            # A restarted child cannot send DONE for the solo continuation. Count the tokens
+            # already delivered only if the last record still belongs to the previous pass.
+            if solo_tokens and runs.state.last is runs.totals["carried_last"]:
+                runs.totals["generated"] += solo_tokens
+                runs.state.last["finish"] = "cancel" if cancel.is_set() else "error"
             # Wait outside slot_cv. The reader needs it to deliver BDONE.
             self._finish_batch(runs, drain, cancel, stamp_eff)
 
@@ -720,8 +747,10 @@ class EngineBatch:
         """Snapshot the admission before adding earlier runs to the caller's known counts."""
         admission = dict(runs.state.last)
         read_ms, net_read, read_tokens = runs.state.read_ms, runs.state.net_read, runs.state.read_tokens
-        prior_passes = getattr(self._tl, "request_passes", None) or []
-        self._tl.request_passes = None
+        passes = getattr(runs.state, "request_passes", None)
+        prior_passes = list(passes or ())
+        if passes is not None:
+            passes.clear()
         self._merge_final(runs.state.last, runs.first, runs.totals, read_ms, net_read)
         runs.totals["echoed"] = True
 
