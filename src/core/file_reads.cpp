@@ -87,6 +87,32 @@ bool FileReads::wait_one(const ReadState& state, std::string& err) {
     return false;
 }
 
+int FileReads::next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n) {
+    for (;;) {
+        const ReadState* first_pending = nullptr;
+        int count = 0;
+        for (int i = 0; i < n; ++i) {
+            landed[i] = false;
+            if (!reading[i]) continue;
+            const ReadState& state = states[index[i]];
+            switch (state.load(std::memory_order_acquire)) {
+                case State::Pending:
+                    if (!first_pending) first_pending = &state;
+                    break;
+                case State::Ready:
+                    reading[i] = false;
+                    landed[i] = true;
+                    ++count;
+                    break;
+                case State::Failed:
+                    return -1;
+            }
+        }
+        if (count > 0 || !first_pending) return count;
+        if (std::string err; !wait_one(*first_pending, err)) return -1;
+    }
+}
+
 void FileReads::complete(const Blob& blob, bool ok) {
     if (!blob.state) return;
     {
