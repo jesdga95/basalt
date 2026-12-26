@@ -701,9 +701,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
     target_compile_options(kv_arena_cow_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-lto>)
     target_compile_definitions(kv_arena_cow_test PRIVATE BASALT_TEST_VMM_FAULTS=1)
     target_link_options(kv_arena_cow_test PRIVATE
-        "-Wl,--wrap=_ZN6basalt4core3vmm8map_onlyEPhmy"
-        "-Wl,--wrap=_ZN6basalt4core3vmm10set_accessEPhmbPb"
-        "-Wl,--wrap=_ZN6basalt4core3vmm8map_hostEPhmPb")
+        "-Wl,--wrap=_ZN6basalt4core3vmm8map_onlyEPhmyPb"
+        "-Wl,--wrap=_ZN6basalt4core3vmm10set_accessEPhmbPb")
 endif()
 basalt_gpu_test(NAME kv_arena_cow_test COMMAND kv_arena_cow_test)
 set_tests_properties(kv_arena_cow_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
