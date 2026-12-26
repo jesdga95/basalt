@@ -133,6 +133,24 @@ class ChannelRules(unittest.TestCase):
         out = c.token(lp("</think>"), "reasoning", "content", [Event("reasoning", "\n")])
         self.assertEqual([(ch, e["token"]) for ch, e, _ in out], [("reasoning", "\n")])
 
+    def test_split_reasoning_close_after_held_whitespace(self):
+        from serve.models.deepseek41 import DeepseekParser
+
+        close = "</think>"
+        for gap in (" ", "\t", "\n"):
+            for cut in range(len(close)):
+                with self.subTest(gap=gap, cut=cut):
+                    parser = DeepseekParser(thinking=True, tools=[{"name": "read"}])
+                    channels, out = logprobs.Channels(True), []
+                    for piece in ("plan", gap, close[:cut], close[cut:], "answer"):
+                        if piece:
+                            before = parser.state
+                            events = parser.feed(piece)
+                            out.extend(channels.token(lp(piece), before, parser.state, events))
+                    out.extend(channels.finish(parser.finish()))
+                    self.assertEqual([(ch, e["token"]) for ch, e, _ in out],
+                                     [("reasoning", "plan"), ("reasoning", gap), ("content", "answer")])
+
     def test_calls_and_their_markup(self):
         a, b = ToolCall("read", {}), ToolCall("bash", {})
         c, out = logprobs.Channels(thinking=False), []
