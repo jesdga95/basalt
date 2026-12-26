@@ -799,15 +799,15 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // can stage ready RAM hits into non-evicting fetch scratch without evicting warm VRAM slots
     if (spilling && (!s_.fetch_spill_hits || !use_scratch)) return 0;
     int np = 0, nf = 0;
-    // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
-    // every pinned RAM miss is eligible (hot ones claim a permanent slot, cold ones stage in scratch without thrashing LRU).
+    // Without scratch a fetch needs a permanent slot. The read-ahead path chooses those fetches by use,
+    // including first misses. With scratch even a miss that cannot take a slot can cross the bus.
     const auto warmed = [&](int i) {
         return warm && std::find(warm->begin(), warm->end(), lk.experts[i]) != warm->end();
     };
     const auto eligible = [&](int i) {
         // read_misses assigns a pinned destination before the read completes. Only the CPU waits for that read.
         return !lk.dropped[i] && !lk.reading[i] && pinned(layer, lk.experts[i]) && cuda_pinned(layer) &&
-               (use_scratch || s_.admit_uses == 0 || lk.again[i]);
+               (warm || use_scratch || s_.admit_uses == 0 || lk.again[i]);
     };
     for (int i = 0; i < lk.k; ++i)
         if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i] && !warmed(i)) ++(eligible(i) ? np : nf);
@@ -881,6 +881,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             if (per_exp) {
                 if (ord_earns[a] != ord_earns[b]) return ord_earns[a];
                 if (ord_bytes[a] != ord_bytes[b]) return ord_bytes[a] < ord_bytes[b];
+            }
+            if (warm && !looks_.empty()) {
+                const size_t offset = (size_t) layer * n_expert_;
+                return looks_[offset + lk.experts[a]] > looks_[offset + lk.experts[b]];
             }
             return lk.again[a] && !lk.again[b];
         });

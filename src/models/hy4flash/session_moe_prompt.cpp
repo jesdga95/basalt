@@ -677,7 +677,8 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     if (pd.cpu || pd.reading || on_peer) pd.word = ++sc_->join_seq;   // the weighted sum waits for the host's rows
     // a promotion only queues its copies (they go out at a later pump), so it is decided now and the copies start behind
     // this layer's sum; experts still being read from the file are decided once they landed
-    if (pd.cpu && !pd.reading) tier_->promote(tl, lk);
+    // During read-ahead the bus fetches fill the cache. Copying CPU experts again competes with the next read.
+    if (pd.cpu && !pd.reading && !warm) tier_->promote(tl, lk);
     // then the CPU's share: it takes longest, and the pool's workers run it while the card's share launches
     if (pd.cpu) tier_->start_cpu_rows(tl, h_x_, lk, start, pd.tok, pd.row, h_rows_);
     // an EXL3/STQ layer takes the rows' FP32 values directly (the grouped kernels quantise inside); the
