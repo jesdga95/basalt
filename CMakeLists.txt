@@ -60,6 +60,14 @@ if(BUILD_TESTING)
   enable_testing()
 endif()
 
+# With Ninja a static library's archive waits for its own files only, not for the archives it names. Ninja starts the
+# files with the longest chain of steps behind them first; without the false steps between archives those are the kernels
+# (their stack sizes are measured before the engine links), in the order their libraries are declared, and the C++
+# files fill the end of the build. Not for Makefiles: `make -j` without a number would start every compile at once.
+if(CMAKE_GENERATOR MATCHES "Ninja")
+  set(CMAKE_OPTIMIZE_DEPENDENCIES ON)
+endif()
+
 # Every test is registered through one of these so it carries a label: `cpu` tests run with no GPU or driver present,
 # `gpu` tests need a device. `ctest -L cpu` is what the hosted CI runs.
 function(_basalt_labelled_test label)
@@ -171,6 +179,7 @@ else()
   set(_isa_avx1_flags "-mavx;-mno-avx512f")
 endif()
 
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/long_compiles.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/model_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/artifact_tools.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/core_libs.cmake)
