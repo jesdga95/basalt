@@ -300,11 +300,11 @@ void test_slot_meets_media_prefix() {
 
     // 7. The picture the slot holds, then its reply in the tokenizer's pieces and another picture: the slot's conversation.
     {
-        auto m = rt.slot_meets({10, 12, 3, 12, 5, 6}, /*media=*/true);
+        auto m = rt.slot_meets({10, 12, 3, 12, 5, 6}, /*media=*/true, 0);
         CHECK(m[2].match == 4 && m[2].held == 4 && !m[2].turn);
         CHECK(m[0].match == 1 && m[1].match == 0);
         rt.bs[2].imgs.clear();   // a pad the model wrote itself is no picture
-        m = rt.slot_meets({10, 12, 3, 12, 5, 6}, /*media=*/true);
+        m = rt.slot_meets({10, 12, 3, 12, 5, 6}, /*media=*/true, 0);
         CHECK(m[2].match == 0);
     }
 
