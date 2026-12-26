@@ -130,6 +130,7 @@ struct LoadRequest {
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
     int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: fetched n-gram rows (0: off)
+    std::string external_engram_gguf;  ///< --deepseek-engram-gguf: external Engram table for a split pack
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)

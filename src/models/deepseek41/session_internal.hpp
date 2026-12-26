@@ -179,6 +179,11 @@ public:
 
     // a read of a few thousand tokens streams every expert over the bus
     int64_t disk_min_tokens() const override { return 2048; }
+    bool disk_identity_extra(std::string& out) const override {
+        if (m_.external_engram_identity().empty()) return true;
+        out = "external-engram " + m_.external_engram_identity();
+        return true;
+    }
     /// Each card's tier, made by its operations at the first ask.
     std::array<core::ExpertTier*, 2> tiers() const {
         std::string e;
