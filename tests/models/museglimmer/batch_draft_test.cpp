@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
         need(s[(size_t) i]->kv_back(256), "kv_back");
         model::DecodeRequest r;
         r.tokens = p.data(), r.n_tokens = (int) p.size(), r.pos = 0, r.next_token = &next[i];
-        if (i >= kSlots && !split) {
+        if (i >= kSlots && !split && !tensor) {   // (two cards read no prompt beside the windows: prefill_window_rows is 0)
             // The twin reads all but the last token on the side scratch. Its taps must reach the same draft ring.
             model::PrefillRequest prefix;
             prefix.tokens = p.data(), prefix.n_tokens = prefix.total_tokens = r.n_tokens - 1, prefix.pos = 0, prefix.beside = true;
