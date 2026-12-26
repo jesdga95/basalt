@@ -230,7 +230,7 @@ public:
     /// DFly2.1 computes all base logits together once the first slot passes this check.
     bool finish(int32_t* ids, float* conf, int& made, void* stream, std::string& err,
                 const std::function<void(int, int32_t)>& on_row = nullptr,
-                const std::function<bool(const float*, int)>& need = nullptr);
+                const std::function<bool(const float*, int)>& need = nullptr, bool sampled_chance = false);
     /// The block's outputs after the final norm, `rows` rows of E floats, to the host (for the tests against a reference).
     void copy_block(float* host, int rows, void* stream) const;
 
@@ -268,7 +268,7 @@ public:
     /// as DflyRunner::begin.
     model::Result draft_begin(int32_t anchor, int64_t pos, int n, const std::vector<uint8_t*>& cache, void* stream,
                               int64_t rope_pos = -1);
-    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream, const model::ModelSession::DraftNeed& need);
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream, const model::ModelSession::DraftNeed& need, bool sampled_chance = false);
     /// Called in the heads with each draft row's token as it is known (DflyRunner::finish's on_row).
     void on_row(std::function<void(int, int32_t)> f) { on_row_ = std::move(f); }
 
@@ -285,6 +285,9 @@ private:
     int64_t ctx_ = 0;
     KvRow row_ = KvRow::Fp16;
 };
+
+/// Estimate sampled acceptance from the confidence head and the top token's probability. Affects window size only.
+float dfly_sampled_chance(float confidence, float top_prob);
 
 /// The drafts of a block in order, `step(j, previous)` giving draft j after the token before it (the anchor first), or
 /// ending the block before it (`go` false): `made` drafts. The loop DflyRunner::finish runs, apart from the device, so a

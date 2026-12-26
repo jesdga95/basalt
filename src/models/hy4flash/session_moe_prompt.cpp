@@ -444,6 +444,15 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             else bounds_buf_.push_back((int32_t) tok_buf_.size());
         }
         cudaStreamWaitEvent(st, B.copied, 0);
+        // A short prompt keeps the card's slots. Retain copies already on the card before this stage is reused.
+        if (warm_routes_ && !ring_ && !lent_ && R < kRingRows && !tier_->frozen()) {
+            for (int q = 0; q < nb; ++q) {
+                if (!tier_->retain_staged(tl, used[b0 + (size_t) q], B.blobs + stride_ * (size_t) q, by_off_, st)) {
+                    err = "could not retain a staged prompt expert";
+                    return false;
+                }
+            }
+        }
         launch(B, B.blobs, nullptr, nullptr, nb, rows, max_rows, pinned_host ? tok_h : tok_buf_.data(),
                pinned_host ? bnd_h : bounds_buf_.data());
         if (pinned_host) bnd_off += (size_t) (nb + 1);
@@ -513,12 +522,11 @@ bool Session::await_ids(std::string& err) {
 
 void Session::read_ahead(int l, uint32_t word, cudaStream_t st) {
     if (ra_.empty()) {   // every layer's ranges, once
-        // Cap read-ahead to 7/12 of the card's L2 cache
-        // so the tail of the prefetch does not evict its own head or active KV/expert lines.
+        // Leave room for the active KV and expert traffic alongside the projections.
         int l2 = 0;
         uint64_t cap = kReadAheadBytes;
         if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, m_.card_device(card_)) == cudaSuccess && l2 > 0)
-            cap = std::min<uint64_t>(kReadAheadBytes, ((uint64_t) l2 * 7 / 12) & ~15ull);
+            cap = std::min<uint64_t>(kReadAheadBytes, ((uint64_t) l2 * 5 / 6) & ~15ull);
         ra_.resize((size_t) g_.n_layers);
         for (int k = 0; k < g_.n_layers; ++k) {
             L2Ranges& r = ra_[(size_t) k];
@@ -534,6 +542,7 @@ void Session::read_ahead(int l, uint32_t word, cudaStream_t st) {
             if (k + 1 < g_.n_layers) {
                 if (m_.card_of(k + 1) == m_.card_of(k)) {
                     add(T(k + 1, "attn_gate.weight"));
+                    add(T(k + 1, "attn_q_b.weight"));
                     add(T(k + 1, "attn_output.weight"));
                 }
             } else if (m_.card_of(k) == m_.head_card()) {
@@ -545,6 +554,30 @@ void Session::read_ahead(int l, uint32_t word, cudaStream_t st) {
     cudaEventRecord(ra_ev_, st);
     cudaStreamWaitEvent(ra_st_, ra_ev_, 0);
     l2_read_ahead(ra_[(size_t) l], ra_mark_, word, ra_st_);
+}
+
+// Only the read order is speculative. The tier and the weighted sum see the regular router's picks.
+bool Session::warm_experts(int tl, int rows, std::string& err) {
+    if (cudaEventSynchronize(hint_event(tl)) != cudaSuccess) {
+        err = "the expert read-ahead failed";
+        return false;
+    }
+    constexpr size_t count = 2;
+    warm_ids_.clear();
+    auto* pool = tier_->pool();
+    pool->warm_clear();
+    for (int j = 0; j < g_.n_used && warm_ids_.size() < count; ++j) {
+        for (int r = 0; r < rows && warm_ids_.size() < count; ++r) {
+            const int e = h_ids_[hint_offset(tl) + r * g_.n_used + j];
+            if (e < 0 || e >= g_.n_expert || std::find(warm_ids_.begin(), warm_ids_.end(), e) != warm_ids_.end()) continue;
+            if (const auto* p = tier_->locate(tl, e).pinned) {
+                pool->warm_expert(tier_->fmt(tl), p);
+                warm_ids_.push_back(e);
+            }
+        }
+    }
+    if (!warm_ids_.empty()) pool->warm_start();
+    return true;
 }
 
 // The routed experts of rows g0..g0+G of a layer, as DeepSeek's decode places them: the tier is asked once per distinct
@@ -592,7 +625,11 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         if (!peer->arm(limited, h_x_, G, K, core::policy::peer_groups(G), err)) return false;
         pd.peer = peer;
     }
-    if (!await_ids(err)) return false;
+    const bool warm = warm_routes_ && graphs_ && bsegs_.empty() && tl > 0;
+    if (warm && !warm_experts(tl, G, err)) return false;
+    const bool ready = await_ids(err);
+    if (warm) tier_->pool()->warm_stop();
+    if (!ready) return false;
     // the window's distinct experts in the order they first appear, each with its entries in row order (start: their
     // ranges, CSR); -1 is an entry --route-tail-skip dropped (no rows)
     int32_t uniq[core::ExpertTier::kMaxK];
@@ -632,7 +669,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     }
     core::ExpertTier::Lookup& lk = pd.lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-    const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start) : tier_->fetch(tl, lk);
+    const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start) : tier_->fetch(tl, lk, nullptr, warm ? &warm_ids_ : nullptr);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land
     if (peer) {
         int32_t kind[kLookupK] = {};
@@ -649,7 +686,9 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     if (pd.cpu || pd.reading || on_peer) pd.word = ++sc_->join_seq;   // the weighted sum waits for the host's rows
     // a promotion only queues its copies (they go out at a later pump), so it is decided now and the copies start behind
     // this layer's sum; experts still being read from the file are decided once they landed
-    if (pd.cpu && !pd.reading) tier_->promote(tl, lk);
+    // On one card the bus fetches fill the cache during read-ahead. With a peer, repeat CPU misses
+    // can also replace idle peer homes, so keep considering them for promotion.
+    if (pd.cpu && !pd.reading && (!warm || peer)) tier_->promote(tl, lk);
     // then the CPU's share: it takes longest, and the pool's workers run it while the card's share launches
     if (pd.cpu) tier_->start_cpu_rows(tl, h_x_, lk, start, pd.tok, pd.row, h_rows_);
     // an EXL3/STQ layer takes the rows' FP32 values directly (the grouped kernels quantise inside); the

@@ -399,7 +399,7 @@ void ExpertPool::drain_groups(int id, uint32_t epoch) {
 void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
     const int n = fused_n_, pg = group_gu_parts_, pd = group_d_parts_, G = n_groups_;
     if (i < n * pg) {
-        const int e = i / pg, part = i % pg;
+        const int e = i % n, part = i / n;
         int lo = 0, hi = 0;
         group_rows(g, G, (int) nfmt_->n_ff, lo, hi);
         native_gu_range(e, lo + part_row_tail(part, pg, hi - lo, group_tail_),
@@ -411,7 +411,7 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
         }
         return;
     }
-    const int k = i - n * pg, e = k / pd, part = k % pd;
+    const int k = i - n * pg, e = k % n, part = k / n;
     int lo = 0, hi = 0;
     group_rows(g, G, (int) nfmt_->n_embd, lo, hi);
     const int gran = nfmt_->down_sectors ? fused_d_gran_ : 1;
