@@ -113,6 +113,9 @@ void Request::respell_prompt() {
                 best_imgs = &stored_imgs;
             }
         });
+    runtime_.conversations->each_checkpoint(want_adapter, [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) {
+        offer(held, imgs, [] { return std::string("a checkpoint parked in RAM"); });
+    });
     if (left.held > meet.held)
         basalt::log::info("basalt serve",
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "

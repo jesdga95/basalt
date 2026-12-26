@@ -60,6 +60,7 @@ struct FakeSession final : basalt::model::ModelSession {
         return {};
     }
 
+    basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>&, int64_t) override { return {}; }
     bool prefill_mixed_images() const override { return mixed; }
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
 
@@ -465,8 +466,9 @@ int main() {
     }
 
     // 12. The reply after a picture comes back in the tokenizer's pieces: the conversation still holds the picture, so its
-    // name is enough, and only the new picture is read, where the held ids put it.
-    {
+    // name is enough, and only the new picture is read, where the held ids put it. The same from a parked conversation's
+    // checkpoint, whose live end the prompt leaves.
+    for (const bool parked : {false, true}) {
         const auto file = dir / "respelled.sve";
         Harness h(/*mixed=*/false, -1, /*prompt_cache=*/4);
         std::string terr;
@@ -480,12 +482,66 @@ int main() {
             CHECK(first.run_geni(file, {7, kImagePad, kImagePad, kImagePad, 6}) == Flow::next);
             h.rt->live_imgs = first.rt->req_imgs;
         }
+        if (parked) {
+            basalt::core::SavedConversation s;
+            s.live.ids = h.rt->live;
+            s.live.imgs = h.rt->live_imgs;
+            s.live.state_a.resize(1, 1);
+            basalt::core::ConversationCheckpoint root = s.live;
+            root.source = basalt::core::ConversationCheckpoint::kRoot;
+            root.ids = {7};
+            root.imgs.clear();
+            s.checkpoints = {root, s.live};
+            s.live.ids.insert(s.live.ids.end(), {8, 8, 8});
+            h.rt->conversations->put(std::move(s));
+            h.rt->live.clear();
+            h.rt->live_imgs.clear();
+            h.rt->live_ok = false;
+        }
         write_media(file, {{0xA1, 1, 3, 0.0f, true}, {0xC3, 1, 2, 2.0f, false}});
         CHECK(h.run_geni(file, ids) == Flow::next);
         CHECK(h.sess->decode_calls == 1 && h.sess->embeds.size() == 1);
         if (h.sess->embeds.size() == 1)
             CHECK(h.sess->embeds[0].pos == 7 && h.sess->embeds[0].n_rows == 2 && h.sess->embeds[0].first == 2.0f);
         CHECK(h.rt->req_imgs.size() == 2 && h.rt->req_imgs[0].start == 1 && h.rt->req_imgs[1].start == 7);
+    }
+
+    // The live conversation and a parked checkpoint both meet the prompt, and only the checkpoint read the picture: its
+    // rows are asked for only where the live one stands for the prompt's start (the longest held, the live one of equals).
+    {
+        struct Case { std::vector<int32_t> live, parked; std::vector<int64_t> ids; int64_t at; bool asks; };
+        for (const Case& c : {Case{{7, 3, 5}, {7, 3, 5, kImagePad}, {7, 1, 2, 5, kImagePad, 8, 6}, 3, false},
+                              Case{{7, 1, 2, 1, 2}, {7, 1, 2, 3, kImagePad}, {7, 3, 1, 2, kImagePad, 8, 6}, 4, true},
+                              Case{{7, 1, 2, 1, 2}, {7, 3, 1, 2, kImagePad}, {7, 3, 1, 2, kImagePad, 8, 6}, 4, true}}) {
+            const auto file = dir / "either.sve";
+            Harness h(/*mixed=*/false, -1, /*prompt_cache=*/4);
+            std::string terr;
+            CHECK(h.rt->text_tokenizer.load(R"({"a":1,"b":2,"ab":3,"\n":5,"c":6,"<sys>":7,"hi":8})", "", "[1,1,1,1,1,1,1,1,1]", terr));
+            write_media(file, {{0xA1, 1, 1, 1.0f, false}});
+            basalt::core::SavedConversation s;
+            {   // the key the engine gives that picture
+                Harness first;
+                CHECK(first.run_geni(file, {7, kImagePad, 6}) == Flow::next);
+                s.live.imgs = first.rt->req_imgs;
+            }
+            s.live.imgs[0].start = c.at;
+            s.live.ids = c.parked;
+            s.live.state_a.resize(1, 1);
+            basalt::core::ConversationCheckpoint root = s.live;
+            root.source = basalt::core::ConversationCheckpoint::kRoot;
+            root.ids = {7};
+            root.imgs.clear();
+            s.checkpoints = {root, s.live};
+            s.live.ids.insert(s.live.ids.end(), {6, 6});
+            h.rt->conversations->put(std::move(s));
+            h.rt->live = c.live;
+            h.rt->live_ok = true;
+            write_media(file, {{0xA1, 1, 1, 0.0f, true}});
+            CHECK(h.run_geni(file, c.ids) == Flow::next);
+            CHECK(h.sess->decode_calls == (c.asks ? 0 : 1) && h.sess->embeds.empty());
+            CHECK((h.rt->live == c.live) == c.asks);
+            if (c.asks) CHECK(h.rt->req_imgs[0].start == 4);   // asked for before the prompt is respelled
+        }
     }
 
     // 13. A head that does not fit its records or the prompt is refused.
