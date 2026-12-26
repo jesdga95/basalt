@@ -1,0 +1,38 @@
+{
+  "submitter": "syaffers",
+  "date": "2026-12-26",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5050",
+      "vram_gib": 8,
+      "power_w": 130,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.8,
+      "sm_mhz": 2955,
+      "mem_mhz": 9801
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen 5 7600, 6 cores",
+  "ram_gbps": 63.4,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 174.3,
+  "prefill_64k_tps": 176.6,
+  "decode_tps": 131.1,
+  "decode_conv_tps": 71.3,
+  "decode_struct_tps": 172.6,
+  "decode_prose_tps": 79.2,
+  "accept_conv_pct": 58.9,
+  "accept_struct_pct": 97.8,
+  "accept_prose_pct": 60.9,
+  "draft_len_conv": 1.2,
+  "draft_len_struct": 15.3,
+  "draft_len_prose": 1.1,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}
