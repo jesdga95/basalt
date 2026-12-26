@@ -14,6 +14,8 @@ public:
     static constexpr int kBetweenRowsPeer = 4096;   ///< with a peer card (= Engine::kBesideChunkFloor)
     static constexpr int kAloneRows = 65536;    ///< a read's part while none does (prefill_alone_rows)
     static constexpr int kAloneMinRows = 16384; ///< the fewest rows of such a part (prefill_alone_min_rows)
+    static constexpr int kBesideMinRows = 2048;   ///< beside the windows, the fewest rows of a longer read's chunk
+    static constexpr int kBesideOnePartRows = 1024;   ///< beside the windows, a read shorter than this goes whole
     Session(Engine& e, int b);
     ~Session() override;
     Session(const Session&) = delete;
@@ -29,11 +31,13 @@ public:
     int prefill_alone_rows() const override;
     // a short part's chunks run the experts below the streamed chunk's size, on another path with other bits
     int prefill_alone_min_rows() const override { return kAloneMinRows; }
-    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // between rounds, never beside
-    int64_t prefill_between_min_rows() const override {
-        const int w = prefill_window_rows();
-        return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
-    }
+    int prefill_running_min_rows() const override;
+    /// Beside the rounds while Engine::read_beside_ok holds (checked at every chunk), else between them.
+    int prefill_beside_rows() const override;
+    void prefill_from(int64_t pos, bool pictures) override { read_from_ = pos; read_pictures_ = pictures; }
+    bool prefill_beside_paced() const override { return false; }
+    void beside_service() override { e_.mail_.service(); }
+    int64_t prefill_between_min_rows() const override;
     int64_t prompt_checkpoint_rows() const override;
     bool shares_prompt_prefixes() const override;
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
@@ -172,6 +176,12 @@ private:
         sp.logit_bias = draws_.bias();
         return sp;
     }
+    int64_t read_from_ = INT64_MAX;   ///< prefill_from (a picture before it keeps the read between the windows)
+    bool read_pictures_ = false;      ///< prefill_from: the request brings pictures, which keep it there too
+    /// Engine::read_beside_ok for this slot's read; else `why`.
+    bool beside_ok(std::string& why) const;
+    /// A chunk of this slot's read on the read's worker, beside the windows (Engine::slot_read_beside).
+    basalt::model::Result prefill_beside(const basalt::model::PrefillRequest& r);
     // its segment of the last window: first row, rows, position, whether the drafts were its drafter's, the rows kept
     int r0_ = 0, rows_ = 0, kept_ = 0;
     int64_t pos0_ = 0;

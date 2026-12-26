@@ -212,6 +212,10 @@ public:
     /// them find the rows in memory.  Needs `from >= 2`; `to` is cut to what the cache holds.  Cleared by that run.
     void set_ple_warm(const int64_t* tokens, int64_t run_pos0, int64_t from, int64_t to);
 
+    /// On: the runs go beside other work on the card, so none waits for the whole device: no new product size is warmed
+    /// (that allocates and frees), and the first layer's checkpoint waits for the run's own stream.
+    void set_beside(bool on) { beside_ = on; }
+
     const PrefillStats& stats() const { return stats_; }
 
     /// Starts counting, per (layer, expert), the routed entries of the prompt rows this stage and the stages after it
@@ -323,6 +327,7 @@ private:
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    bool beside_ = false;               ///< set_beside
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
 

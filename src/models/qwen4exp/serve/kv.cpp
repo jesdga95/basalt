@@ -567,6 +567,13 @@ bool Engine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e
 }
 
 bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink, int64_t min_cells) {
+    // a chunk read beside the windows reads every expert where it lies: the cells come out of free memory, else the cache
+    // shrinks only once the chunk's layers are done
+    if (shrink && mail_.on()) {
+        if (kv_fit_side(sd, s, cells, e, false, min_cells)) return true;
+        if (!e.empty()) return false;
+        mail_.drain(beside_busy_);
+    }
     basalt::core::ExpertCache& xc = *sd.cache;
     kv_short = false;
     if (kv_floor <= 0) return true;
@@ -841,6 +848,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
             std::to_string(others) + " other slots (" + std::to_string(room >> 20) + " MiB free above the reserve)";
         return false;
     }
+    if (mail_.on()) mail_.drain(beside_busy_);   // a chunk beside the windows reads the experts the shrink takes (as kv_fit_side)
     if (!kv_drain(e)) return false;
     std::string ge;
     if (pipe_give_back(ge)) {   // chain B's memory is free now: the room is read again

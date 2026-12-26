@@ -55,10 +55,10 @@ inline bool cuda_drain_error(const char* what) {
     return false;
 }
 
-/// A checkpoint: the whole device synchronized, then the latch drained.  An error that surfaced since the last
-/// checkpoint is reported under `what` instead of at the next sync point.
-inline bool cuda_checkpoint(const char* what) {
-    const cudaError_t s = cudaDeviceSynchronize();
+/// A checkpoint: the whole device (or only `stream`, when given) synchronized, then the latch drained.  An error that
+/// surfaced since the last checkpoint is reported under `what` instead of at the next sync point.
+inline bool cuda_checkpoint(const char* what, cudaStream_t stream = nullptr) {
+    const cudaError_t s = stream != nullptr ? cudaStreamSynchronize(stream) : cudaDeviceSynchronize();
     const cudaError_t l = cudaGetLastError();
     if (s == cudaSuccess && l == cudaSuccess) return true;
     basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(s != cudaSuccess ? s : l));
