@@ -1,6 +1,8 @@
 // src/models/mistral5/kernels/moe_ring_parity.hpp - observe the hand-off as the pool thread does, before any CUDA sync.
 #pragma once
 
+#include "basalt/kernels/expert_plan.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "kernel_test.hpp"
 
@@ -91,6 +93,47 @@ inline bool test_moe_ring() {
     ok &= cudaDeviceSynchronize() == cudaSuccess && ticket.load() == 65 && ring.load() == (1u | 3u << 8 | 4u << 16);
     ok &= std::equal(h->ids, h->ids + 4 * K, ids.data()) && std::equal(h->x, h->x + W, x.data());
     cudaFree(out), cudaFree(seq), cudaFree(tab), cudaFree(di), cudaFree(dx), cudaFreeHost(h);
+    // moe_plan_q8: bit-identical to native_quantize_q8_1 + moe_plan across 1..32 rows (incl. duplicate & off-card ids).
+    {
+        constexpr int NE = 512, MR = 32, MP = MR * K;
+        const auto lat = rnd(MR * W, -2, 2, 77);
+        std::vector<unsigned long long> htab(NE, 0);
+        for (int e = 0; e < NE; ++e)
+            if (e % 3 != 0) htab[(size_t) e] = 0x10000000ULL + (unsigned long long) e * 4096ULL;
+        auto* dlat = dev(lat);
+        auto* dtab = dev(htab);
+        const size_t q8b = (size_t) MR * (W / 32) * 36;
+        uint8_t *q0 = zeros<uint8_t>(q8b), *q1 = zeros<uint8_t>(q8b);
+        unsigned long long *p0 = zeros<unsigned long long>(MP), *p1 = zeros<unsigned long long>(MP);
+        int32_t *s0 = zeros<int32_t>(MP + 2), *s1 = zeros<int32_t>(MP + 2);
+        int32_t *n0 = zeros<int32_t>(1), *n1 = zeros<int32_t>(1);
+        int32_t *d0 = zeros<int32_t>(MP), *d1 = zeros<int32_t>(MP);
+        int32_t *t0 = zeros<int32_t>(MP), *t1 = zeros<int32_t>(MP);
+        cudaStream_t st = nullptr;
+        cudaStreamCreate(&st);
+        for (int r : {1, 4, 6, 7, 9, 10, 12, 13, 16, 17, 32}) {
+            std::vector<int32_t> rids((size_t) r * K);
+            for (int i = 0; i < r * K; ++i) rids[(size_t) i] = (i * 37 + r * 13) % NE;
+            auto* dr = dev(rids);
+            basalt::kernels::native_quantize_q8_1(dlat, q0, W, r, st);
+            basalt::kernels::moe_plan(dr, r, K, NE, dtab, p0, s0, n0, d0, t0, st);
+            moe_plan_q8(dr, r, dtab, dlat, q1, p1, s1, n1, d1, t1, st);
+            cudaStreamSynchronize(st);
+            const size_t qb = (size_t) r * (W / 32) * 36;
+            const auto hq0 = host(q0, qb), hq1 = host(q1, qb);
+            const int ng0 = host(n0, 1)[0], ng1 = host(n1, 1)[0];
+            ok &= hq0 == hq1 && ng0 == ng1;
+            const auto hs0 = host(s0, (size_t) ng0 + 2), hs1 = host(s1, (size_t) ng0 + 2);
+            const int ent = hs0[(size_t) ng0];
+            ok &= hs0 == hs1 && host(p0, (size_t) ng0) == host(p1, (size_t) ng0) &&
+                  host(d0, (size_t) ent) == host(d1, (size_t) ent) && host(t0, (size_t) ent) == host(t1, (size_t) ent);
+            cudaFree(dr);
+        }
+        cudaStreamDestroy(st);
+        cudaFree(t1), cudaFree(t0), cudaFree(d1), cudaFree(d0), cudaFree(n1), cudaFree(n0);
+        cudaFree(s1), cudaFree(s0), cudaFree(p1), cudaFree(p0), cudaFree(q1), cudaFree(q0);
+        cudaFree(dtab), cudaFree(dlat);
+    }
     return ok;
 }
 

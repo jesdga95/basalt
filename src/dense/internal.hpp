@@ -35,13 +35,13 @@ constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
 constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES matrices (Linear::type, nvfp4_planes.hpp)
 
-/// The priority of every stream a decode window runs on: the lowest. A prompt chunk read beside windows (pre_stream, the
-/// greatest) takes the card first, so a newcomer's prompt reads about as fast as alone; the windows run in what it leaves,
-/// and the chunk holds its next layers while a round's drafts run (model::beside_yield), so decoding never stalls.
+/// The priority of every stream a decode window runs on: the greatest. A prompt chunk read beside windows (pre_stream,
+/// the lowest) takes what the card leaves between decode blocks, and holds its next layers while a round's drafts run
+/// (model::beside_yield), so decoding comes first.
 inline int decode_priority() {
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    return lo;
+    return hi;
 }
 
 /// Device buffers carved from one allocation.
@@ -187,8 +187,8 @@ public:
                                                  // GDN buffer (batch windows commit instead), so a slot costs less
     std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
-    // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run
-    // beside it in what it leaves
+    // a prompt chunk runs on pre_stream, at the lowest priority: decode windows of other sessions (at the greatest)
+    // take the card first and the chunk runs in what they leave
     cudaStream_t pre_stream = nullptr;
     cudaStream_t clear_stream = nullptr;         // new KV pages are cleared here, at the greatest priority, behind nothing
     cudaEvent_t pre_in = nullptr, pre_out = nullptr;

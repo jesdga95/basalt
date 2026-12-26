@@ -84,16 +84,25 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         b.n_embd = (int) N; b.ff = (int) FF;
         if (tma) b.dm16 = reinterpret_cast<uint16_t*>(m.Dm);
         if (k > k0) {
-            wait_issued(k - 1);
-            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+            if (!wait_issued(k - 1) || !chunk.wait_copy((int) ((k - 1) % (size_t) m.ring))) return false;
         }
         core::progress_beat();
         if (tp && k == k0) { tp_batches.push_back(b); continue; }
         if (tp) { err = "prefill: a streamed expert under gpu-mode tensor"; return false; }
         fp4::run_batch(b, m.cs);
+        if (chunk.expert_steps) {
+            int32_t of[fp4::kMaxBatch];
+            const float* scale[fp4::kMaxBatch];
+            for (int i = 0; i < b.n; ++i) {
+                of[i] = e0 + i;
+                scale[i] = reinterpret_cast<const float*>(b.blob[i] + b.tail_off) + 2;   // s_down
+            }
+            chunk.adapt_experts(l, of, b.n, T * K * b.n / E, b.bounds, b.h_bf16, basalt::adapter::Num::BF16, 0, m.Dm,
+                                tma ? basalt::adapter::Num::BF16 : basalt::adapter::Num::F32, scale);
+        }
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
-            cudaEventRecord(m.used[rel], m.cs);
+            if (!chunk.record_used(rel, m.cs)) return false;
             for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
             consumed = k;
             give_back(consumed);
@@ -111,9 +120,9 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     return true;
 }
 
-void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
-    if (fp4_n == 0) return;
-    if (gg_nslots > 0) cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
+bool Prefill::Run::Chunk::Experts::Group::fp4_flush() {
+    if (fp4_n == 0) return true;
+    if (gg_nslots > 0 && !experts.chunk.wait_copy(gg_slots[gg_nslots - 1])) return false;
     const Fp4Ptrs fp = fp4_ptrs(m.Xq, m.Hq, m.T, m.g->n_expert);
     // runs of consecutive experts of at most the rows H holds: H indexes a run's own rows, the
     // layer's Dm and row -> token table the absolute ones
@@ -128,14 +137,25 @@ void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fg.h = m.H; fg.dm = m.Dm;
     fg.n_embd = (int) N; fg.ff = (int) FF;
     fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel;
-    fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
+    if (!chunk.expert_steps) fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
+    else
+        for (int i0 = 0; i0 < fg.n;) {   // the same runs: H holds one at a time
+            const int n = fp4::run_length(fg, i0, (int64_t) group_rows_cap((size_t) m.T));
+            fp4::run_experts(fg, i0, n, m.cs);
+            const float* scale[MMQ_GROUP];
+            for (int i = 0; i < n; ++i) scale[i] = reinterpret_cast<const float*>(fg.blob[i0 + i] + fg.tail_off) + 2;   // s_down
+            chunk.adapt_experts(l, order.data() + fp4_j0 + (size_t) i0, n, fg.bounds_host[i0 + n] - fg.bounds_host[i0], fg.bounds_dev + i0, m.H,
+                                basalt::adapter::Num::F32, fg.bounds_host[i0], m.Dm, basalt::adapter::Num::F32, scale);
+            i0 += n;
+        }
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
-        cudaEventRecord(m.used[rel_slot], m.cs);
+        if (!experts.chunk.record_used(rel_slot, m.cs)) return false;
         for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel_slot;
         gg_nslots = 0;
     }
     fp4_n = 0;
+    return true;
 }
 
 bool Prefill::Run::Chunk::Experts::Group::compute_fp4(size_t j, const uint8_t* blob_dev, int slot) {
@@ -146,8 +166,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp4(size_t j, const uint8_t* b
     // holds two groups (each copy is waited for before its expert joins the group)
     if ((group_gather || !stream_all) && j % MMQ_GROUP != MMQ_GROUP - 1 && j + 1 < order.size())
         return true;
-    fp4_flush();
-    return true;
+    return fp4_flush();
 
 }
 

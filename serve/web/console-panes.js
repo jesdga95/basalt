@@ -41,7 +41,7 @@ function slotRows(rows, series, all = rows) {
 }
 const seg = parts => `<div class="sbar">${parts.map(p => `<i style="width:${(clamp(p[1], 0, 1) * 100).toFixed(2)}%;background:${p[0]}"></i>`).join("")}</div>`;
 const ep = p => String(p || "-").replace("/v1/", "").replace("chat/completions", "chat");
-const kv = (k, v) => `<div><dt>${k}</dt><dd>${v}</dd></div>`;
+const kv = (k, v, cls) => `<div><dt>${k}</dt><dd${cls ? ` class="${cls}"` : ""}>${v}</dd></div>`;
 const kvs = rows => `<dl class="kv sm">${rows.filter(Boolean).map(r => kv(r[0], r[1])).join("")}</dl>`;
 // each section: heading, the headline figure, its graphic right under it, then the rows that detail it. A row whose field the
 // server does not send yet (PENDING) is left out
@@ -57,7 +57,7 @@ function slotParts(s) {
   const n = s.n_ctx || 1, used = s.ctx_used || 0, known = cachedTok + read + gen, k = known > 0 ? Math.min(1, used / known) : 0;
   return { n, used, cached: cachedTok * k, read: read * k, gen: gen * k, other: Math.max(0, used - known * k) };
 }
-function slotSections(slot, series, reqs, size) {
+function slotSections(slot, series, reqs, size, pool) {
   const last = mine(reqs, slot)[0] || null, s = settled(slot, last);
   const run = s.is_processing, st = busyStats(series), acc = accept(s), now = Date.now() / 1000;
   const C = slotParts(s), hit = s.hit;
@@ -86,11 +86,12 @@ function slotSections(slot, series, reqs, size) {
     + `<div class="vis grow">${pos.length ? `<div class="pos" title="${esc(BTI18N.t('slots.acceptanceTitle', { n: pos.length }))}">${pos.map((p, i) => `<i style="height:${(p * 100).toFixed(0)}%" title="${esc(BTI18N.t('slots.positionTitle', { n: i + 1, pct: Math.round(p * 100) }))}"></i>`).join("")}</div>` : ""}</div>`
     + kvs([[esc(BTI18N.t('slots.avgWindow')), num(s.draft_len) ? s.draft_len.toFixed(1) : "-"], [esc(BTI18N.t('slots.drafts')), num(s.drafts_offered) ? `${fmt(s.drafts_accepted)} <span class="u">/ ${fmt(s.drafts_offered)}</span>` : "-"],
       [esc(BTI18N.t('slots.tokensStep')), num(s.draft_len) && acc != null ? (1 + s.draft_len * acc / 100).toFixed(2) : "-"], [esc(BTI18N.t('slots.rejected')), num(s.drafts_offered) ? fmt(s.drafts_offered - s.drafts_accepted) : "-"]]) + `</section>`;
-  const tiers = hit ? [["var(--t-vram)", hit.vram], ["var(--t-peer)", hit.peer || 0], ["var(--t-cpu)", hit.cpu]] : null;
+  const tiers = hit ? [["var(--t-vram)", hit.vram], ["var(--t-peer)", hit.peer || 0], ["var(--t-bus)", hit.bus || 0], ["var(--t-cpu)", hit.cpu]] : null;
   const experts = !hit ? "" : `<section>${head(esc(BTI18N.t('slots.expertLookups')), `<b>${pct(hit.vram)}</b><span class="u"> ${esc(BTI18N.t('slots.inVram'))}</span>`)}`
     + `<div class="vis grow">${size === "quarter" ? seg(tiers) : cellBlock(tiers)}</div>`
-    + kvs([hit.peer != null ? [esc(BTI18N.t('slots.peerCard')), pct(hit.peer)] : null, [esc(BTI18N.t('slots.lookups')), per(hit.lookups_s)],
-      hit.peer != null ? [esc(BTI18N.t('slots.overPcie')), per(hit.peer_s)] : null, [esc(BTI18N.t('slots.fromRam')), per(hit.ram_s)]]) + `</section>`;
+    + kvs([hit.peer > 0 && !pool ? [esc(BTI18N.t('slots.peerCard')), pct(hit.peer)] : null, hit.bus != null ? ["PCIe", pct(hit.bus)] : null,
+      [esc(BTI18N.t('slots.lookups')), per(hit.lookups_s)], hit.bus != null ? [esc(BTI18N.t('slots.overPcie')), per(hit.bus_s)] : null,
+      [esc(BTI18N.t('slots.fromRam')), per(hit.ram_s)]]) + `</section>`;
   const H = mine(reqs, s).slice(0, 6);
   const history = `<section><h4>${esc(BTI18N.t('slots.recent'))}</h4>${H.length ? `<table class="mini"><thead><tr><th>${esc(BTI18N.t('slots.thTime'))}</th><th>${esc(BTI18N.t('slots.thEndpoint'))}</th><th class="r">${esc(BTI18N.t('slots.thOut'))}</th><th class="r">${esc(BTI18N.t('slots.tokS'))}</th></tr></thead><tbody>${H.map(r => `<tr><td>${clock(r.time * 1000)}</td><td class="dim">${esc(ep(r.path))}</td><td class="r">${fmt(r.output_tokens)}</td><td class="r">${num(r.decode_tok_s) ? r.decode_tok_s.toFixed(1) : "-"}</td></tr>`).join("")}</tbody></table>` : `<div class="dim">${esc(BTI18N.t('slots.noneYet'))}</div>`}</section>`;
   return { request, context, drafting, experts, history, where };
@@ -119,7 +120,7 @@ function slotStrip(s, series, max) {
     + `<div class="sc"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${baseLine}${ticks}${line}</svg></div></div>`;
 }
 function slotCard(s, series, reqs, max, size, want) {
-  const run = s.is_processing, X = slotSections(s, series, reqs, size), gap = "<section></section>";
+  const run = s.is_processing, X = slotSections(s, series, reqs, size, want.pool), gap = "<section></section>";
   // "Slot 1 · OpenAI · chat", the API name in orange while the slot runs, then the request's endpoint; the state word is the tooltip
   const head = `<header title="${esc(BTI18N.t('slots.slotTitle', { n: s.id + 1, state: slotWord(s) }))}"><b>${esc(BTI18N.t('slots.slotNamed', { n: s.id + 1 }))}</b><span class="sep">·</span><span class="${run ? "hot" : ""}">${esc(API[s.api] || s.api || slotWord(s))}</span>`
     + `${X.where ? `<span class="sep">·</span><span>${esc(ep(X.where))}</span>` : ""}</header>`;
@@ -135,31 +136,50 @@ function slotsDown(total) {
     + `<section><h4>${esc(BTI18N.t('slots.context'))}</h4><div class="big"><b>-</b></div><div class="vis">${seg([])}</div></section></div></article>`;
   return `<div class="sdown"><div class="scards n${n}">${Array.from({ length: n }, (_, k) => card(k)).join("")}</div></div>`;
 }
+// one row per replica of a pool: its GPU, live state, slots busy and decode rate
+function replicaRows(replicas) {
+  if (!replicas || !replicas.length) return "";
+  return `<div class="reps">${replicas.map(r => {
+    const s = r.slots || {}, hot = r.state === "generating" || r.state === "reading";
+    const total = num(s.total) ? s.total : 0, active = num(s.active) ? s.active : 0;
+    const slots = !total ? "" : active ? BTI18N.t('hero.slotsBusy', { total, active }) : BTI18N.t('hero.slotsIdle', { total });
+    return `<div class="rep"><span class="gp">${esc(BTI18N.t('hardware.thGpu'))} ${esc(r.gpu)}</span>`
+      + `<span class="st${hot ? " hot" : ""}">${esc(BTI18N.stateLabel(r.state))}</span>`
+      + `<span class="sb">${esc(slots)}</span>`
+      + `<span class="rt">${num(r.tok_s) ? `${fmt(r.tok_s, 1)} ${esc(BTI18N.t('slots.tokS'))}` : "-"}</span></div>`;
+  }).join("")}</div>`;
+}
 // with many slots only the busy ones and those that ran in the last 60 s are listed, the rest being idle capacity
-function drawSlots(all, allSeries, reqs, total) {
+function drawSlots(all, allSeries, reqs, total, pool, replicas = []) {
+  const reps = replicaRows(replicas), pane = body => html($("#p-slots"), reps ? `<div class="slp">${reps}${body}</div>` : body);
   const slots = all.filter((s, k) => total <= 4 || s.is_processing || allSeries[k].some(x => x > 0)), series = [];
   all.forEach((s, k) => { series[s.id] = allSeries[k]; });
   const n = slots.length;
-  if (!all.length) return html($("#p-slots"), slotsDown(total));
-  if (!n) return html($("#p-slots"), `<div class="sidle"><b>${esc(BTI18N.t('slots.noSlotsInUse'))}</b><span> ${esc(BTI18N.t('slots.slotsAvailable', { total }))}</span></div>`);
-  if (n > 4) return html($("#p-slots"), slotRows(slots, series));
+  if (!all.length) return pane(slotsDown(total));
+  if (!n) return pane(`<div class="sidle"><b>${esc(BTI18N.t('slots.noSlotsInUse'))}</b><span> ${esc(BTI18N.t('slots.slotsAvailable', { total }))}</span></div>`);
+  if (n > 4) return pane(slotRows(slots, series));
   // the strips' axis covers each card's number too, so an idle strip's axis is not under it
   const shown = slots.map(s => s.is_processing ? s.tok_s : (mine(reqs, s)[0] || {}).decode_tok_s).filter(num);
   const max = nice(Math.max(20, ...shown, ...series.flatMap(a => a.filter(num)))), size = n === 1 ? "full" : n === 2 ? "half" : "quarter";
   // one column per section any slot shows
   const draft = slots.some(drafts), hit = slots.some(s => s.hit != null);
-  const want = { draft, hit, cols: `repeat(${2 + draft + hit}, minmax(0, 1fr))${size === "full" ? " minmax(0, 1.3fr)" : ""}` };
-  html($("#p-slots"), `<div class="scards n${n}">${slots.map(s => slotCard(s, series[s.id], reqs, max, size, want)).join("")}</div>`);
+  const want = { draft, hit, pool, cols: `repeat(${2 + draft + hit}, minmax(0, 1fr))${size === "full" ? " minmax(0, 1.3fr)" : ""}` };
+  pane(`<div class="scards n${n}">${slots.map(s => slotCard(s, series[s.id], reqs, max, size, want)).join("")}</div>`);
 }
 
 /* ---- Requests: queue and history | tokens per request | last and best, cache | totals ---- */
-// with several models loaded, live.models holds each one's own run and the table names each row's model
-function requestsPane(live, reqs, multi) {
+// the pane's rows: one Running row per generating model, then the finished requests, newest first
+function reqRows(live, reqs, multi) {
   const rows = [], many = Array.isArray(live.models), busy = x => x.state === "reading" || x.state === "generating";
   const running = x => ({ t: Date.now() / 1000 - (x.elapsed_s || 0), id: BTI18N.t('requests.running'), model: x.model, path: "", out: x.generated, tps: x.tok_s, dur: x.elapsed_s, live: true });
   if (many) live.models.filter(busy).forEach(x => rows.push(running(x)));
   else if (!multi && busy(live)) rows.push(running(live));
   reqs.forEach(r => rows.push({ t: r.time, id: r.id, model: r.model, slot: r.slot, path: r.path, out: r.output_tokens, tps: r.decode_tok_s, dur: r.duration_s, finish: r.finish, r }));
+  return rows;
+}
+// with several models loaded, live.models holds each one's own run and the table names each row's model
+function requestsPane(live, reqs, multi) {
+  const rows = reqRows(live, reqs, multi), many = Array.isArray(live.models);
   if (!rows.length) return `<div class="qnone">${esc(BTI18N.t('requests.noRequestsYet'))}</div>`;
   // a finished request keeps what its slot card showed: prompt and cache, prefill rate, TTFT, drafting and expert lookups;
   // the drafting and experts columns appear only when some request has them
@@ -228,15 +248,114 @@ function lastList(reqs, best) {
     + (bp ? `<div title="${esc(BTI18N.t('requests.bestPrefillTitle', { id: bp.id, tokens: fmt(bp.read_tokens), time: clock(bp.time * 1000) }) + (bp.recent ? `, ${esc(BTI18N.t('requests.fastestRecent'))}` : ""))}"><dt>${esc(BTI18N.t('requests.prefill'))}</dt><dd>${fmt(bp.tok_s)} tok/s</dd></div>` : kv(BTI18N.t('requests.prefill'), "-")) + `</dl>`;
 }
 function cacheList(conv, live) {
-  const up = !["unloaded", "asleep", "loading"].includes(live.state) && conv, refused = up && num(conv.refused) && conv.refused > 0;
-  if (!cached(conv, live) && !refused) return "";
-  return `<h3>${esc(BTI18N.t('requests.conversationCache'))}</h3><dl class="kv">${cached(conv, live) ? kv(esc(BTI18N.t('requests.cached')), esc(BTI18N.t('requests.chatCachedLine', { n: conv.parked, gib: gib(conv.bytes) }))) : ""}`
-    + (num(conv.evictions) && cached(conv, live) ? kv(esc(BTI18N.t('requests.evictedToMakeRoom')), fmt(conv.evictions)) : "")
-    + (refused ? kv(esc(BTI18N.t('requests.parkingRefused')), fmt(conv.refused)) : "")
-    + (num(conv.restored) && cached(conv, live) ? kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) }))) : "") + `</dl>`;
+  const up = !["unloaded", "asleep", "loading"].includes(live.state) && conv;
+  if (!up) return "";
+  // an off tier is said, not hidden: the server seeds the configured sizes (0 = that tier off); an engine too old
+  // to seed reports nothing and its figures stand in for the state
+  const ramOff = conv.cache_mib !== undefined && !(conv.cache_mib > 0 && (conv.cache_slots ?? 4) > 0);
+  const diskOn = conv.disk_files !== undefined;
+  // only a seeded zero budget says the tier is off: an engine too old to report a disk figure leaves the tier unknown,
+  // and an unknown tier has no row (the figures above still stand in for whatever it is)
+  const diskOff = conv.disk_mib !== undefined ? conv.disk_mib <= 0 : false;
+  const ram = num(conv.parked) ? conv.parked : 0;
+  const diskN = diskOn ? conv.disk_files : 0;
+  const refused = num(conv.refused) ? conv.refused : 0;
+  const evicted = num(conv.evictions) ? conv.evictions : 0;
+  const dropped = num(conv.dropped) ? conv.dropped : 0;
+  const retained = num(conv.retained) ? conv.retained : 0;
+  const restored = num(conv.restored) ? conv.restored : 0;      // num() asks "is a number", so the value is what counts
+  // the disk tier's own activity, summed here because the panel's own visibility depends on it: a tier that has
+  // streamed parks and trimmed files but holds none right now has done work, and a quiet RAM tier must not hide it.
+  // num() is a predicate (true/false, not the value), so the sums add the raw metrics: a zero counter sums to zero
+  const io = (conv.disk_read_bytes || 0) + (conv.disk_written_bytes || 0) + (conv.disk_streamed_bytes || 0);
+  const lost = (conv.disk_evicted || 0) + (conv.disk_dropped || 0);
+  const declined = (conv.disk_refused_budget || 0) + (conv.disk_refused_queue || 0) + (conv.disk_refused_volume || 0);
+  const active = ram || diskN || refused || evicted || dropped || retained || io || lost || declined || restored;
+  if (!active && !ramOff && !diskOff) return "";
+  // the GiB is what the tier's budget is charged, and the K/V retained for the next turn is part of it without being
+  // a parked conversation: said on its own row, so an emptied tier does not read as 0 chats holding 0.3 GiB
+  let rows = ramOff ? kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.tierOff')), "off")
+                    : kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.ramTierLine', {
+                        n: ram, gib: gib(conv.bytes), budget: gib((conv.cache_mib || 0) * 1024 * 1024) })));
+  if (!ramOff && retained) rows += kv(esc(BTI18N.t('requests.kvRetained')), esc(BTI18N.t('requests.kvRetainedLine', { gib: gib(retained) })));
+  // both tiers' evictions say the same pair: what left the tier, and what of that was lost rather than handed down
+  if (evicted || dropped) rows += kv(esc(BTI18N.t('requests.ramEvictions')), esc(BTI18N.t('requests.ramEvictionsLine', { evicted: fmt(evicted), dropped: fmt(dropped) })));
+  if (refused) rows += `<div title="${esc(BTI18N.t('requests.ramTierDeclinesTip'))}"><dt>${esc(BTI18N.t('requests.ramTierDeclines'))}</dt><dd>${fmt(refused)}</dd></div>`;
+  // the GiB beside the budget is the figure the tier's cap is enforced against: disk_bytes counts the conversations
+  // queued for the writer too, whose files do not exist yet, so one park in flight read as a tier near its cap while
+  // the trim's own figure sat well under it (#2581). An engine too old to report the counted figure keeps its number.
+  rows += diskOff ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.tierOff')), "off")
+                  : diskOn ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.diskTierLine', {
+                      n: diskN, gib: gib(num(conv.disk_counted) ? conv.disk_counted : conv.disk_bytes), budget: gib(conv.disk_budget) })))
+                           : "";
+  if (diskOn) {
+    // the tier's own counters, already summed above: what moved, what was lost, and what admission turned away
+    if (io) rows += kv(esc(BTI18N.t('requests.diskIo')), esc(BTI18N.t('requests.diskIoLine', { read: gib(conv.disk_read_bytes), written: gib(conv.disk_written_bytes), streamed: gib(conv.disk_streamed_bytes) })));
+    if (lost) rows += kv(esc(BTI18N.t('requests.diskEvictions')), esc(BTI18N.t('requests.diskEvictionsLine', { evicted: fmt(conv.disk_evicted), dropped: fmt(conv.disk_dropped) })));
+    if (declined) rows += kv(esc(BTI18N.t('requests.diskTierDeclines')), esc(BTI18N.t('requests.diskTierDeclinesLine', { budget: fmt(conv.disk_refused_budget), queue: fmt(conv.disk_refused_queue), volume: fmt(conv.disk_refused_volume) })));
+  }
+  if (restored) rows += kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) })));
+  return `<h3>${esc(BTI18N.t('requests.conversationCache'))}</h3><dl class="kv">${rows}</dl>`;
 }
+// the pane's skeleton is built once and the queue and the table below it are patched in place, so a running request
+// updates its own row instead of rebuilding the whole pane every poll. A DOM that does not parse innerHTML (the tests')
+// never finds the skeleton's holes and falls back to drawing the whole pane, as before.
 function drawReq(live, reqs, total) {
-  html($("#p-req"), `<div class="rq"><div class="rq-main"><h3>${esc(BTI18N.t('requests.queue'))}</h3>${queuePane(live)}<h3>${esc(BTI18N.t('requests.recentRequests'))}</h3>${requestsPane(live, reqs, total > 1)}</div></div>`);
+  const el = $("#p-req");
+  let q = el.querySelector(".req-q"), t = el.querySelector(".req-t");
+  if (!q) {
+    el.innerHTML = `<div class="rq"><div class="rq-main"><h3 data-i18n="requests.queue">${esc(BTI18N.t('requests.queue'))}</h3>`
+      + `<div class="req-q"></div><h3 data-i18n="requests.recentRequests">${esc(BTI18N.t('requests.recentRequests'))}</h3><div class="req-t"></div></div></div>`;
+    q = el.querySelector(".req-q"); t = el.querySelector(".req-t");
+  }
+  if (!q || !t) {
+    el.innerHTML = `<div class="rq"><div class="rq-main"><h3>${esc(BTI18N.t('requests.queue'))}</h3>${queuePane(live)}`
+      + `<h3>${esc(BTI18N.t('requests.recentRequests'))}</h3>${requestsPane(live, reqs, total > 1)}</div></div>`;
+    return;
+  }
+  html(q, queuePane(live));
+  reqTable(t, live, reqs, total > 1);
+}
+// a row's key: the request's id, with a #n suffix when the same id repeats (the Running rows carry no id of their own)
+function reqKeys(rows) {
+  const occ = {};
+  return rows.map(r => { const id = r.live ? "run" : r.id, n = occ[id] = (occ[id] || 0) + 1; return n > 1 ? `${id}#${n}` : id; });
+}
+// rows keyed by request id: finished rows keep their nodes, and a row is rewritten, cell by cell, only when its
+// content changed, so the table's steady state is no mutations at all and a live row moves a handful of cells
+let reqScratch = null;
+function reqTable(host, live, reqs, multi) {
+  reqScratch = reqScratch || document.createElement("div");
+  reqScratch.innerHTML = requestsPane(live, reqs, multi);
+  const src = reqScratch.firstElementChild;
+  if (!src || src.localName !== "table") { host.innerHTML = reqScratch.innerHTML; return; }   // empty list: the qnone note
+  const hth = host.querySelector("thead"), tb = host.querySelector("tbody");
+  if (!hth || !tb || hth.innerHTML !== src.querySelector("thead").innerHTML) {
+    host.innerHTML = reqScratch.innerHTML;   // first draw, or the columns came and went: rebuild the table
+    const tb2 = host.querySelector("tbody");   // the rebuilt rows carry their keys, so the next tick pairs them whole
+    if (tb2) reqKeys(reqRows(live, reqs, multi)).forEach((k, i) => { if (tb2.children[i]) tb2.children[i].dataset.k = k; });
+    return;
+  }
+  const rows = reqRows(live, reqs, multi), keys = reqKeys(rows), srcTr = src.querySelectorAll("tbody tr");
+  const old = new Map(), paired = new Set();
+  for (const tr of [...tb.children]) old.set(tr.dataset.k, tr);
+  let cursor = tb.firstElementChild;
+  rows.forEach((r, i) => {
+    const k = keys[i];
+    let tr = old.get(k);
+    old.delete(k);
+    if (!tr) {
+      tr = document.createElement("tr"); tr.dataset.k = k; tr.className = srcTr[i].className;
+      tr.innerHTML = srcTr[i].innerHTML;
+    } else if (tr.children.length !== srcTr[i].children.length) tr.innerHTML = srcTr[i].innerHTML;
+    else for (let j = 0; j < srcTr[i].children.length; j++)
+      if (tr.children[j].innerHTML !== srcTr[i].children[j].innerHTML) tr.children[j].innerHTML = srcTr[i].children[j].innerHTML;
+    paired.add(tr);
+    if (tr === cursor) cursor = cursor.nextElementSibling;
+    else { tb.insertBefore(tr, cursor); cursor = tr.nextElementSibling; }
+  });
+  // every row this tick did not pair goes, keyed or not, so a stray can never drain one tick at a time
+  for (const tr of [...tb.children]) if (!paired.has(tr)) tr.remove();
 }
 return { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, drawReq };
 })();

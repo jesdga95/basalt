@@ -65,24 +65,46 @@ public:
         t.name = "tekken";
         return {pretokenizer(), t};
     }
-    // one card, or the experts' blocks of layers on up to kMaxSecondCards peer cards
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0, true}; }   // peer_ada: an older peer in a -DPEER_ADA / -DPEER_AMPERE build
+    // one card, the experts' blocks of layers on up to kMaxSecondCards peer cards, or two cards in tensor parallel
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 2, true}; }   // peer_ada: an older peer in a -DPEER_ADA / -DPEER_AMPERE build
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { mistral5::plan_memory(ask, out); }
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window; a round of more rows runs several windows
     // every slot's cells and state come from the model's KV pool (session_state.cpp)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads alone or between the slots' windows: its path lends the expert tier the windows read
     bool reads_beside(const program::CommonOptions&) const override { return false; }
+    // the prompt paths' handles (prompt.cpp, prompt_tp2_helpers.hpp) and the image encoder's set their workspace after
+    // their stream
+    bool blas_own_workspaces() const override { return true; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
-    // --draft-vocab: the MTP head's tokens
+    bool kv_resident_host() const override { return true; }
+    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
-        if (row.id != model::Flag::draft_vocab) return false;
-        draft_vocab_file() = value.text;
-        return true;
+        if (row.id == model::Flag::draft_vocab) {
+            draft_vocab_file() = value.text;
+            return true;
+        }
+        if (row.id == model::Flag::diag_tensor_link) {
+            tensor_link_mode() = value.text;
+            return true;
+        }
+        return false;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
+        if (o.mmap_experts && o.gpu_mode == "tensor") {
+            basalt::log::error("basalt mistral5", "--mmap-experts is not supported with --gpu-mode tensor");
+            return 2;
+        }
+        if (o.kv_host_vmm && (o.gpu_mode == "tensor" || o.gpu_mode == "peer")) {
+            basalt::log::error("basalt mistral5", "--kv-resident host is not supported with --gpu-mode %s", o.gpu_mode.c_str());
+            return 2;
+        }
+        if (o.kv_resident > 0) {
+            basalt::log::error("basalt mistral5", "--kv-resident %lld: mistral5 supports 0 or host", (long long) o.kv_resident);
+            return 2;
+        }
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
         return std::nullopt;

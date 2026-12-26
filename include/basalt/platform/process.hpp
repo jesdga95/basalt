@@ -106,6 +106,10 @@ void set_env(const std::string& name, const std::string& value);
 /// is not there, EINVAL for an empty argv.
 int spawn_and_wait(const std::vector<std::string>& argv);
 
+/// Windows: runs `fn` when the console asks this process to end (Ctrl+C, Ctrl+Break, its window closed, a log-off or shut-down), before
+/// the system ends it - about 5 s at most. The process then ends as it would have. Elsewhere the system cleans up after a signal.
+void on_console_end(void (*fn)());
+
 /// Gives `argv` this process's place. It does not return when it works. -1 with errno set when the program cannot
 /// be run, which is the caller's message. Linux replaces the process; Windows has no exec, so the child is run,
 /// waited on, and this process ends with the child's exit code - which is what makes a wrapper's exit status mean

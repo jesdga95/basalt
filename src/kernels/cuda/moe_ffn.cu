@@ -70,6 +70,7 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
                 const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
+            __syncwarp();
             if (lane == 0) { top_v[k] = bv; top_i[k] = bi; p[bi] = -2.0f; }
             sum += bv;
             __syncwarp();
@@ -181,13 +182,15 @@ size_t blob_bytes(int hidden, int ff) { return (tail_offset(hidden, ff) + 16 + 1
 
 void router(const float* x, const uint16_t* w, int T, int hidden, int rows, float* logits, int ld, void* stream) {
     if (T <= 0) return;
-    if (hidden != 2048) {
-        basalt::log::error("basalt", "moe router: hidden %d (the kernel is built for 2048)", hidden);
+    if (hidden != 2048 && hidden != 3072) {
+        basalt::log::error("basalt", "moe router: hidden %d (the kernel is built for 2048 and 3072)", hidden);
         std::abort();
     }
-    // a window's tokens over block rows of about four each, so many rows do not walk one block's tokens in turn
-    launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4)), dim3(256), 0, (cudaStream_t) stream, x, w, T,
-               rows, logits, ld);
+    // a window's tokens over block rows of about four each, so many rows do not walk one block's tokens in turn; NC is the
+    // hidden size in 256-value blocks
+    const dim3 grid((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4));
+    if (hidden == 2048) launch_pdl(router_kernel<8>, grid, dim3(256), 0, (cudaStream_t) stream, x, w, T, rows, logits, ld);
+    else launch_pdl(router_kernel<12>, grid, dim3(256), 0, (cudaStream_t) stream, x, w, T, rows, logits, ld);
     check("moe router");
 }
 

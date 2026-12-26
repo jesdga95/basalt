@@ -30,6 +30,25 @@ void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff
 void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const int32_t* ids, int n_tokens, int k,
                      const int32_t* live_rows, float* d, void* stream, int live_stride = 0);
 
+/// Workspace bytes required by `dspark_moe_group` (holds up to 256 grouped expert pairs).
+size_t dspark_moe_group_workspace_bytes();
+
+/// Groups active routed expert pairs (`n_tokens * k <= 256`) by expert id on-device for `dspark_moe_gate_up_grouped`
+/// and `dspark_moe_down_grouped`, recording inactive pairs (per `live_rows` / `live_stride`) for zeroing.
+void dspark_moe_group(const int32_t* ids, int n_tokens, int k, const int32_t* live_rows, int live_stride,
+                      void* workspace, void* stream);
+
+/// Grouped cp.async MXFP4 gate+up+SwiGLU+q8_1 over `group_ws` from `dspark_moe_group`. Bitwise identical to
+/// `dspark_moe_gate_up`. Requires 16-byte aligned weight matrices, `n_in` a multiple of 1024, `n_ff` a multiple of 32.
+void dspark_moe_gate_up_grouped(const void* gate_w, const void* up_w, int n_in, int n_ff, const void* x_q8_1,
+                                const void* group_ws, int max_pairs, float clamp, void* h_q8_1, void* stream);
+
+/// Grouped cp.async MXFP4 down projection over `group_ws` from `dspark_moe_group`. Bitwise identical to
+/// `dspark_moe_down`, including zeroing inactive pairs when `has_live` is true. Requires 16-byte aligned `down_w`,
+/// `n_ff == 2304`, `n_out` a multiple of 16.
+void dspark_moe_down_grouped(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const void* group_ws,
+                             int max_pairs, bool has_live, float* d, void* stream);
+
 /// out[t][i] = sum_k w[t*K + k] * d[(t*K + k)][i] + shared[t][i].
 void dspark_moe_combine(const float* d, const float* w, const float* shared, int n_tokens, int k, int n, float* out,
                         void* stream);
@@ -100,6 +119,38 @@ size_t dspark_argmax_batch_workspace_bytes(int max_slots);
 /// `dtok_batch[s * tok_stride + dst_offset]`. Bitwise identical tie-breaking to `argmax_index`.
 void dspark_argmax_batch(const float* col_batch, int n_vocab, int n_slots, int32_t* dtok_batch, int tok_stride,
                          int dst_offset, void* workspace, void* stream);
+
+/// Workspace bytes for `dspark_markov_step_greedy` and `dspark_markov_step_greedy_batch`. Must be zero-initialized once
+/// before first use (self-resetting across calls and CUDA graph replays).
+size_t dspark_markov_workspace_bytes();
+
+/// Precomputes per-lane partial sums of `w[0..n_hidden) . hcout[s, i]` into `conf_hp[(s * conf_stride + i) * 256]`
+/// for `s < n_slots` and `i < n_steps`, matching `dspark_conf` accumulation order bit-for-bit.
+void dspark_conf_h(const float* w, const float* hcout, int h_rows_per_slot, int n_steps, int n_hidden, int n_slots,
+                   int conf_stride, float* conf_hp, void* stream);
+
+/// Fused solo Markov gather + confidence tail + Markov bias + greedy argmax. Writes `*tok_out` and (if non-null)
+/// `*conf_out`. Bitwise identical to `dspark_markov_gather` + `dspark_conf` + `dspark_markov_bias` + `argmax_index`.
+void dspark_markov_step_greedy(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
+                               const float* conf_hp_row, const int32_t* tok_in, int n_vocab, int32_t* tok_out,
+                               float* conf_out, void* workspace, void* stream);
+
+/// Fused batched Markov gather + confidence tail + Markov bias + greedy argmax for `n_slots` in 1..kDsparkMaxBatchSlots.
+void dspark_markov_step_greedy_batch(const uint16_t* w1, const uint16_t* w2, const float* logits,
+                                     const float* conf_w_tail, const float* conf_hp, int32_t* dtok_batch,
+                                     int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
+                                     int conf_stride, float* dconf_batch, void* workspace, void* stream);
+
+/// Fused solo Markov gather + confidence tail + Markov bias writing `col[0..n_vocab)` for stochastic sampling.
+void dspark_markov_bias_conf(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
+                             const float* conf_hp_row, const int32_t* tok_in, int n_vocab, float* col, float* conf_out,
+                             void* stream);
+
+/// Fused batched Markov gather + confidence tail + Markov bias writing `col_batch[n_slots * n_vocab]` for sampling.
+void dspark_markov_bias_conf_batch(const uint16_t* w1, const uint16_t* w2, const float* logits,
+                                   const float* conf_w_tail, const float* conf_hp, const int32_t* dtok_batch,
+                                   int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
+                                   int conf_stride, float* col_batch, float* dconf_batch, void* stream);
 
 constexpr int kDsparkQMax = 64;   ///< maximum proposal support size (matches kernels::kSamplerNarrowMax)
 

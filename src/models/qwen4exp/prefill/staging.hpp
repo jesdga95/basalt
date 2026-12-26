@@ -178,9 +178,10 @@ struct Stager {
         return buf[j % kRing];
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
-    void issued_one(int j, cudaStream_t copy) {
-        cudaEventRecord(dma_done[j % kRing], copy);
-        issued.store(j + 1, std::memory_order_release);
+    cudaError_t issued_one(int j, cudaStream_t copy) {
+        const cudaError_t e = cudaEventRecord(dma_done[j % kRing], copy);
+        if (e == cudaSuccess) issued.store(j + 1, std::memory_order_release);
+        return e;
     }
     /// No job is running after this (the end of a layer, or an early return in the middle of one).
     void finish() {

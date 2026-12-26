@@ -19,7 +19,7 @@ TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
 class Startup(unittest.TestCase):
     """main() over a config of two models: what each entry's checks do, with no engine and no weights."""
 
-    def run_main(self, cfg, plan=None, refused=None, argv=(), listen=None):
+    def run_main(self, cfg, plan=None, refused=None, argv=(), listen=None, lazy=True):
         """main() to the end of the registration: (exit code, stderr, the plan calls, the registry). The server's own
         HTTP listener is a stand-in; the loop ends once every model has been checked."""
         import io
@@ -63,7 +63,9 @@ class Startup(unittest.TestCase):
             for entry in cfg.get("models", []):                  # the launch check wants every model file to exist
                 (Path(d) / entry["model"]).write_bytes(b"")
             # port 0: the start's port probe never meets a server already running on the box
-            args = ["server", "--config", str(conf), "--engine-bin", str(eng), "--lazy", "--port", "0", *argv]
+            args = ["server", "--config", str(conf), "--engine-bin", str(eng), "--port", "0", *argv]
+            if lazy:
+                args.append("--lazy")
             tok = {"vocab.json": b"{}", "merges.txt": b"", "token_type.json": b"[]"}
             # Later converter tests fork pool workers that must not inherit the server's SIGTERM handler.
             with mock.patch.object(sys, "argv", args), mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", sys.stdout), \
@@ -81,6 +83,20 @@ class Startup(unittest.TestCase):
                 except SystemExit as e:
                     code = e.code
         return code, err.getvalue(), p.call_args_list, made[0] if made else None
+
+    def test_open_is_armed_even_if_the_engine_finishes_before_start_load_returns(self):
+        events = []
+
+        def fast_load(svc):
+            events.append("load")
+            svc.on_loaded()
+            events.append("return")
+
+        with mock.patch.object(Service, "start_load", fast_load), \
+                mock.patch("webbrowser.open", side_effect=lambda url: events.append("open")):
+            code, err, _, _ = self.run_main({"models": [{"model": "a.basalt"}]}, argv=("--open",), lazy=False)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(events, ["load", "open", "return"])
 
     def test_every_entry_is_checked_with_its_own_words(self):
         code, _, calls, _ = self.run_main({"engine": {"pool-workers": 8},
@@ -104,6 +120,16 @@ class Startup(unittest.TestCase):
         self.assertIn("b.basalt: unknown argument: --spec", err)
         self.assertEqual([s.state for s in reg.slots], ["ready", "failed"])
         self.assertIn("unknown argument: --spec", reg.slots[1].error)
+
+    def test_a_name_that_cannot_name_a_totals_file_leaves_only_that_model_out(self):
+        names = ["Qwen4", "千问", "智谱", "\U0001f642", "千 问"]
+        code, err, _, reg = self.run_main({"models": [{"model": f"{i}.basalt", "alias": n} for i, n in enumerate(names)]})
+        self.assertEqual(code, 0, err)
+        self.assertEqual([s.state for s in reg.slots], ["ready", "ready", "ready", "failed", "failed"])
+        self.assertEqual([Path(s.svc.totals_path).name for s in reg.slots[:3]],
+                         ["c.totals.qwen4.json", "c.totals.千问.json", "c.totals.智谱.json"])
+        self.assertIn("no letters or digits", reg.slots[3].error)
+        self.assertIn("would share the totals file", reg.slots[4].error)
 
     def test_the_kv_formats_in_the_engines_plan_reach_the_models_row(self):
         kv = {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}

@@ -109,3 +109,22 @@ norms, vision tower, and DFlash 2 drafter unchanged:
   (attention allocated `0.50 bpw` higher than MLP on average): `3.50bpw-Attn4.00` (`4.00` attn / `3.00–4.00` MLP,
   weighted avg `3.59 bpw`), `3.00bpw-Attn3.50` (`3.25–3.75` / `2.50–3.625`, avg `3.09 bpw`), `2.50bpw-Attn3.00`
   (`2.75–3.25` / `2.00–3.125`, avg `2.59 bpw`), and `2.00bpw-Attn2.50` (`2.25–2.75` / `1.625–2.625`, avg `2.09 bpw`).
+
+## 8-bit packs
+
+A pack built from a BF16 checkpoint holds the text model as MXFP8 (type 46: per 128 values four UE8M0 scale bytes, then
+128 E4M3 codes; shape `[K, rows]`) and `general.file_type` 46:
+
+- **Tensors:** `token_embd.weight` and `output.weight` (the vocabulary padded with zero rows to whole tiles of 128), and
+  per layer `attn_qgkv`, `attn_output`, `ffn_gate_up` (gate's rows, then up's) and `ffn_down`. The norms are the
+  checkpoint's BF16 bytes. There are no tensor scales, input scales or separate `ffn_gate` and `ffn_up`: a pack that
+  mixes the two formats is refused at open, by the tensor's name.
+- **Tower and drafter:** the `v.` tensors are those of the NVFP4 release given with `--vision-from` and the `dflash.`
+  tensors those of `--drafter`, byte for byte as in the NVFP4 pack. `meta.vision` records the release they came from
+  (its `config.json` hash and shard fingerprints).
+- **Metadata:** `meta.checkpoint` names the BF16 checkpoint and the rounding; the text tensors' provenance is
+  `mxfp8_own`.
+- **Verification:** `convert.py --verify PACK --checkpoint BF16_DIR --drafter DIR --vision-from NVFP4_DIR` repeats the
+  conversion and compares every text tensor with it, and compares the tower and the drafter with their releases byte for
+  byte. `tools/convert/test_checkpoint_museglimmer_mx8.py` converts and verifies a small synthetic checkpoint, checks
+  every code against the nearest E4M3 value and shows that a changed byte is refused.

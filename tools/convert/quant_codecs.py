@@ -1,4 +1,4 @@
-"""The numeric codecs: Q2_0, Q8_0, IQ4_NL and Q6_K quantizers and the FP8 E4M3 table."""
+"""The numeric codecs: Q2_0, Q8_0, IQ4_NL, Q5_K and Q6_K quantizers and the FP8 E4M3 table."""
 from __future__ import annotations
 
 import sys
@@ -252,6 +252,91 @@ def iq4_nl(x: np.ndarray, chunk: int = 1024) -> bytes:
             codes = _IQ4_NL_HALF_LUT[cidx]
             out[i:i + n, :2] = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
             out[i:i + n, 2:] = codes[:, :16] | (codes[:, 16:] << u4)
+    return out.tobytes()
+
+
+Q5K_BLOCK, Q5K_BYTES = 256, 176
+
+
+def q5_k(x: np.ndarray, chunk: int = 128) -> bytes:
+    """Q5_K blocks of 256 over a float32 array (length a multiple of 256), rounded as ggml's `quantize_row_q5_K_ref`: per
+    32-value group the scale and min of least weighted squared error over 16 grids (each from the best min so far), 6-bit group scales and mins
+    against two fp16 super-scales, values re-rounded against them as stored. A group whose stored scale is 0 gets codes 0
+    (ggml leaves its search's codes there; they decode to the same values).
+
+    Groups are columns of (32, groups) arrays, so a sum over axis 0 adds in ggml's order."""
+    nb = x.size // Q5K_BLOCK
+    x = np.ascontiguousarray(x, dtype=np.float32).reshape(nb, Q5K_BLOCK)
+    out = np.empty((nb, Q5K_BYTES), np.uint8)
+    f = np.float32
+    top = f(31)
+    for i in range(0, nb, chunk):
+        xc = x[i:i + chunk]
+        n = xc.shape[0]
+        g = np.ascontiguousarray(xc.reshape(n * 8, 32).T)
+        w = np.sqrt((g * g).sum(axis=0) / f(32)) + np.abs(g)
+        lo, hi = np.minimum(g.min(axis=0), f(0)), g.max(axis=0)
+        live = hi != lo
+        span = np.where(live, hi - lo, f(1))
+        sum_w, sum_x = w.sum(axis=0), (w * g).sum(axis=0)
+        codes, wl, t = np.empty_like(g), np.empty_like(g), np.empty_like(g)
+
+        def grid(iscale, low):
+            np.subtract(g, low, out=codes)
+            np.multiply(codes, iscale, out=codes)
+            np.rint(codes, out=codes)
+            np.clip(codes, f(0), top, out=codes)
+
+        def error(scale, low):
+            np.multiply(codes, scale, out=t)
+            np.add(t, low, out=t)
+            np.subtract(t, g, out=t)
+            np.multiply(t, t, out=t)
+            np.multiply(t, w, out=t)
+            return t.sum(axis=0)
+
+        inv = top / span
+        scale, low = f(1) / inv, lo.copy()
+        grid(inv, low)
+        best = error(scale, low)
+        for step in range(16):
+            grid((f(-0.5) + f(0.1) * f(step) + top) / np.where(live, hi - low, f(1)), low)
+            np.multiply(w, codes, out=wl)
+            sum_l = wl.sum(axis=0)
+            sum_l2 = np.multiply(wl, codes, out=t).sum(axis=0)
+            sum_xl = np.multiply(wl, g, out=t).sum(axis=0)
+            det = sum_w * sum_l2 - sum_l * sum_l
+            ok = live & (det > 0)
+            det = np.where(ok, det, f(1))
+            s = (sum_w * sum_xl - sum_x * sum_l) / det
+            m = (sum_l2 * sum_x - sum_l * sum_xl) / det
+            over = ok & (m > 0)
+            s = np.where(over, sum_xl / np.where(over, sum_l2, f(1)), s)
+            m = np.where(over, f(0), m)
+            err = error(s, m)
+            take = ok & (err < best)
+            best, scale, low = np.where(take, err, best), np.where(take, s, scale), np.where(take, m, low)
+        scale = np.where(live, scale, f(0)).reshape(n, 8)
+        mins = (-low).reshape(n, 8)
+        stored, eff = [], []
+        for v in (scale, mins):
+            vmax = np.maximum(v.max(axis=1, keepdims=True), f(0))
+            v_inv = np.where(vmax > 0, f(63) / np.where(vmax > 0, vmax, f(1)), f(0))
+            q = np.clip(np.rint(v_inv * v), f(0), f(63))
+            d16 = (vmax / f(63)).astype(np.float16)
+            stored.append((d16, q.astype(np.uint8)))
+            eff.append((d16.astype(np.float32) * q)[..., None])
+        d, dm = eff
+        xg = xc.reshape(n, 8, 32)
+        q = np.where(d != 0, np.clip(np.rint((xg + dm) / np.where(d != 0, d, f(1))), f(0), top), f(0)).astype(np.uint8)
+        (d16, ls), (m16, lm) = stored
+        o = out[i:i + n]
+        o[:, 0:2], o[:, 2:4] = d16.view(np.uint8), m16.view(np.uint8)
+        o[:, 4:8] = ls[:, :4] | ((ls[:, 4:] >> 4) << 6)
+        o[:, 8:12] = lm[:, :4] | ((lm[:, 4:] >> 4) << 6)
+        o[:, 12:16] = (ls[:, 4:] & 15) | ((lm[:, 4:] & 15) << 4)
+        o[:, 16:48] = np.bitwise_or.reduce((q >> 4) << np.arange(8, dtype=np.uint8)[None, :, None], axis=1)
+        o[:, 48:176] = ((q[:, 0::2] & 15) | ((q[:, 1::2] & 15) << 4)).reshape(n, 128)
     return out.tobytes()
 
 

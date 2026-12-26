@@ -136,7 +136,7 @@ class Builder {
     SchemaPtr build_ref(const JsonValue& value, const std::string& path) {
         if (value.type != Type::String) fail(path, "$ref must be a string");
         const std::string& ref = value.s;
-        if (ref.compare(0, 2, "#/") != 0) {
+        if (ref != "#" && ref.compare(0, 2, "#/") != 0) {
             fail(path, "unsupported $ref " + ref + ", only references into the same document are supported");
         }
         if (refs_.find(ref) == refs_.end()) {

@@ -4,6 +4,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -67,6 +68,62 @@ int main() {
     CHECK(std::memcmp(again.data(), data.data() + 10, 5000) == 0);
     CHECK(reads.wait(err));   // nothing out: returns at once
 
+    // Each state belongs to one entire blob. A multi-piece short read fails without poisoning a successful sibling.
+    FileReads::ReadState good_state{}, bad_state{}, empty_state{};
+    std::vector<uint8_t> short_blob((2u << 20) + 1), good_blob((2u << 20) + 1);
+    reads.start({{1, good_blob.size(), good_blob.data(), &good_state},
+                 {kBytes - (2u << 20), short_blob.size(), short_blob.data(), &bad_state},
+                 {0, 0, nullptr, &empty_state}});
+    CHECK(reads.wait_one(empty_state, err));
+    CHECK(reads.wait_one(good_state, err));
+    CHECK(std::memcmp(good_blob.data(), data.data() + 1, good_blob.size()) == 0);
+    CHECK(!reads.wait_one(bad_state, err));
+    CHECK(bad_state.load() == FileReads::State::Failed);
+    CHECK(!reads.wait(err));
+    reads.start({{10, again.size(), again.data(), &bad_state}});
+    CHECK(reads.wait_one(bad_state, err));
+    CHECK(bad_state.load() == FileReads::State::Ready);
+    CHECK(reads.wait(err));
+    CHECK(std::memcmp(again.data(), data.data() + 10, again.size()) == 0);
+
+    // next_landed: the entries of the blobs that landed, each once, and those that share a blob; never one still out
+    {
+        using State = FileReads::State;
+        FileReads::ReadState states[3]{State::Ready, State::Pending, State::Ready};
+        const int index[] = {2, 0, 1, 2};
+        bool reading[] = {true, false, true, true}, landed[4];
+        CHECK(reads.next_landed(states, index, reading, landed, 4) == 2);
+        CHECK(landed[0] && !landed[1] && !landed[2] && landed[3]);
+        CHECK(!reading[0] && !reading[1] && reading[2] && !reading[3]);
+        states[1] = State::Failed;
+        CHECK(reads.next_landed(states, index, reading, landed, 4) == -1);
+        reading[2] = false;
+        CHECK(reads.next_landed(states, index, reading, landed, 4) == 0);
+
+        for (const bool fails : {false, true}) {
+            std::vector<uint8_t> dst[3];
+            std::vector<FileReads::Blob> blobs;
+            for (int b = 0; b < 3; ++b) {
+                const uint64_t bytes = 1000 + ((uint64_t) b << 20), off = fails && b == 2 ? kBytes - bytes / 2 : 77;
+                dst[b].resize(bytes);
+                blobs.push_back({off, bytes, dst[b].data(), &states[b]});
+            }
+            bool out[] = {true, true, true, true};
+            int seen[4] = {}, n;
+            reads.start(blobs);
+            while ((n = reads.next_landed(states, index, out, landed, 4)) > 0) {
+                CHECK(std::count(landed, landed + 4, true) == n);
+                for (int i = 0; i < 4; ++i) {
+                    if (!landed[i]) continue;
+                    ++seen[i];
+                    CHECK(std::memcmp(dst[index[i]].data(), data.data() + 77, dst[index[i]].size()) == 0);
+                }
+            }
+            CHECK(n == (fails ? -1 : 0) && reads.wait(err) == !fails);
+            CHECK(seen[0] == !fails && seen[3] == !fails && (fails || (seen[1] == 1 && seen[2] == 1)));
+        }
+    }
+
     // the same blobs read around the file cache, as a split stage or a peer tier sized by itself refills them (on
     // Windows too): the misaligned pieces go through the staging buffer and the last one is a short read at the end of
     // the file
@@ -112,7 +169,8 @@ int main() {
     }
     // a direct candidate past the end of the file fails the batch, and the next batch works again
     uint8_t* past_al = (uint8_t*) basalt::platform::alloc_aligned(8192, 4096);
-    areads.start({{kABytes - 4096, 8192, past_al}});
+    areads.start({{kABytes - 4096, 8192, past_al, &bad_state}});
+    CHECK(!areads.wait_one(bad_state, err));
     CHECK(!areads.wait(err));
     basalt::platform::free_aligned(past_al);
     uint8_t* again_al = (uint8_t*) basalt::platform::alloc_aligned(4096, 4096);

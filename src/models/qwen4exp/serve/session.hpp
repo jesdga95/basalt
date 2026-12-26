@@ -3,6 +3,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include "fixed_prefix.hpp"
 #include "basalt/core/head_draws.hpp"
 #include <limits>
 
@@ -34,6 +35,13 @@ public:
         const int w = prefill_window_rows();
         return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
     }
+    int64_t prompt_checkpoint_rows() const override;
+    std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const override {
+        if (!e_.tp.active || !e_.pf_parts.empty() || e_.o.prompt_cache_every != 0) return std::nullopt;
+        return fixed_prefix_cut(from, before, e_.sp.chunk(), e_.tp.sp.chunk(), e_.o.short_read,
+                                prefill_mixed_images());
+    }
+    bool shares_prompt_prefixes() const override;
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;
@@ -49,10 +57,16 @@ public:
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
+    int max_lookup_window() const override;
+    int solo_series_rows(const SeriesHistory& h) const override;
+    int window_limit(int64_t pos) const override;
+    bool skip_draft_for_series(int rows) const override;
     int prompt_fold_window() const override;
     int64_t prompt_fold_turn_limit() const override { return e_.o.short_read; }
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
+    // the model's PLE table: its lookup fills its window's whole room
+    bool owns_side_table() const override { return true; }   // the PLE table: its lookup fills the window
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     void set_draft_launch_hook(const std::function<void()>* hook) override { e_.solo_hook_ = hook; }
     basalt::model::Result draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,
@@ -63,7 +77,9 @@ public:
     basalt::model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     basalt::model::Result set_logit_bias(const float* bias) override;
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
-    void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
+    uint64_t adapter_id(const std::string& name, bool& known) const override;
+    bool adapter_decode_only(uint64_t id) const override;
+    void set_adapter(uint64_t id) override;
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return true; }
     bool split_pipeline_overlap_check() const override;
@@ -72,10 +88,15 @@ public:
     basalt::model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
+    uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                   const ModelSession* const* idle = nullptr, int n_idle = 0) override {
+        return e_.slot_preempt_room_wanted(b_, positions, prompt_tokens, idle, n_idle);
+    }
     void kv_room_take() override;
     int64_t kv_ceiling() override;
     std::string take_vram_line() override;
@@ -107,9 +128,15 @@ public:
 
     // pictures
     bool reads_patches() const override;
-    void images_begin(const std::vector<ImageKvHold>& holds) override { e_.vis_kv_holds = holds; }
+    void images_begin(const std::vector<ImageKvHold>& holds) override;
     basalt::model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                        basalt::model::ImageGrid& grid) override;
+    basalt::model::Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
+                                            size_t second_bytes, basalt::model::ImageEncoding& first,
+                                            basalt::model::ImageEncoding& second) override;
+    bool pairs_images() const override {
+        return e_.o.vision_in_engine && e_.tp.active && e_.aux_vis_enc != nullptr && e_.aux_vis_command;
+    }
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     void images_done() override;
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
@@ -197,6 +224,7 @@ private:
     bool experts_all_resident() const;
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     float batch_scale_ = 1.0f;   ///< the factor on the slot's draft threshold in its last batch round
+    int64_t prior_rounds_ = 0;   ///< adaptive rankings before this slot started decoding
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
 };
 

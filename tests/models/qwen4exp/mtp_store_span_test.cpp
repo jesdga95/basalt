@@ -110,12 +110,13 @@ int main() {
           MtpDrafter::prompt_first_needed(reach - 1, window) == 0 &&
           MtpDrafter::prompt_first_needed(reach, window) == 0 &&
           MtpDrafter::prompt_first_needed(reach + 1, window) == 1, "prompt trimming starts just beyond the draft reach");
-    const int64_t end = reach + 3 * page;
+    // the first needed cell is one prefill group past the bounce start (page + group on the page grid)
+    const int64_t end = reach + page + group;
     const int64_t first = MtpDrafter::prompt_first_needed(end, window);
     const int64_t keep = reach / page;
     const int64_t held = MtpDrafter::held_from(0, 0, end, keep, keep + 4, page);
     s = MtpDrafter::store_span(end, held, page, window, keep);
-    check(first == held && s.ok && s.first == 3, "the first needed cell is on the oldest retained page");
+    check(first == held && s.ok && s.first == first / page, "the first needed cell is on the oldest retained page");
     check(!MtpDrafter::store_span(end, held + 1, page, window, keep).ok, "losing the first needed cell refuses the copy");
     using basalt::core::split_bounce_first_row;
     check(split_bounce_first_row(0, page, 2 * group, group) == 0, "catch-up keeps every group");

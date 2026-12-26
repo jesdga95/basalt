@@ -93,6 +93,32 @@ int run_resident_pack_room_test() {
     check(ram_tier_room(avail, reserve, true) - ram_tier_pack_bytes(room, room, kSpares, kPlace) == kSpares,
           "the pinned room leaves the places beside the pack");
 
+    // HostMemory-aware ram_tier_room and file_cache_keep under a cgroup limit vs no-cgroup parity.
+    {
+        basalt::platform::HostMemory cg;
+        cg.host_available = cg.host_pinnable = gib(115);
+        cg.cgroup_available = cg.cgroup_limit = gib(71.5);
+        cg.available = cg.pinnable = gib(71.5);
+        const uint64_t host_res = gib(32), extra = kPostPlanHostBytes;
+        check(ram_tier_room(cg, host_res, true, extra) == ram_tier_room(gib(69.5), extra, true),
+              "cgroup HostMemory ram_tier_room (pinned) uses cgroup_ram_reserve plus extra");
+        check(ram_tier_room(cg, host_res, false, extra) == ram_tier_room(gib(69.5), extra, false),
+              "cgroup HostMemory ram_tier_room (pageable) uses cgroup_ram_reserve plus extra");
+        const FileCache fc{gib(2), 0};
+        const uint64_t usable = basalt::platform::ram_usable(cg, host_res, true);
+        check(file_cache_keep(usable, extra, true, gib(60), fc) == 0,
+              "60 GiB complement fits in 71.5 GiB cgroup with 32 GiB host reserve and zero file-cache keep");
+        basalt::platform::HostMemory tight = cg;
+        tight.host_available = tight.host_pinnable = tight.available = tight.pinnable = gib(40);
+        check(file_cache_keep(basalt::platform::ram_usable(tight, host_res, true), extra, true, gib(60), fc) > 0,
+              "tight host RAM still spills and keeps file-cache headroom");
+        basalt::platform::HostMemory nocg;
+        nocg.host_available = nocg.host_pinnable = nocg.available = nocg.pinnable = gib(100);
+        check(ram_tier_room(nocg, host_res, true, extra) == ram_tier_room(gib(100), host_res + extra, true) &&
+                  ram_tier_room(nocg, host_res, false, extra) == ram_tier_room(gib(100), host_res + extra, false),
+              "no-cgroup HostMemory overload matches scalar ram_tier_room");
+    }
+
     std::printf("resident_pack_room_test: %d checks\n", checks);
     return 0;
 }

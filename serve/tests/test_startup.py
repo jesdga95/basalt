@@ -40,15 +40,18 @@ class Up(unittest.TestCase):
 
     def setUp(self):
         self.registry = Registry(self.names)
-        self.router = Router([], shared=Shared(None), registry=self.registry)
+        shared = Shared(None)
+        shared.build = {"version": "0.10.0", "commit": "2b6848c5cb"}
+        self.router = Router([], shared=shared, registry=self.registry)
         self.httpd = handler.serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
         self.addCleanup(self.httpd.shutdown)
         self.addCleanup(self.httpd.server_close)
 
-    def call(self, method, path, body=None):
+    def call(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
-        c.request(method, path, json.dumps(body) if body is not None else None, {"Content-Type": "application/json"})
+        hdrs = {"Content-Type": "application/json", **(headers or {})}
+        c.request(method, path, json.dumps(body) if body is not None else None, hdrs)
         r = c.getresponse()
         data = r.read()
         c.close()
@@ -79,6 +82,7 @@ class Loading(Up):
         self.registry.failed(1, "no such flag")
         self.registry.finish()
         body = self.call("GET", "/v1/status")[1]
+        self.assertEqual(body["engine"], "0.10.0")
         self.assertEqual(body["startup"], {"state": "ready", "total": 2, "checked": 2,
                                             "failed": [{"model": "Beta", "error": "no such flag"}]})
         rows = {m["id"]: m["status"] for m in body["models"]}
@@ -91,6 +95,8 @@ class Loading(Up):
         self.assertEqual(r.getheader("Retry-After"), "5")
         frame = self.router.starting_frame()
         self.assertEqual(frame["startup"]["checked"], 0)
+        self.assertEqual(frame["build"], {"version": "0.10.0", "commit": "2b6848c5cb"})   # the top bar's, with no model yet
+        self.assertEqual(self.call("GET", "/openapi.json")[1]["info"]["version"], "0.10.0")
         self.assertEqual(len(frame["models"]), 2)
 
     def test_a_route_that_needs_a_model_answers_503_with_retry_after(self):
@@ -98,6 +104,48 @@ class Loading(Up):
         self.assertEqual(status, 503)
         self.assertEqual(r.getheader("Retry-After"), "5")
         self.assertIn("starting", body["error"]["message"])
+
+    def test_prometheus_metrics_answers_503_until_a_model_is_registered(self):
+        prom_accept = (
+            "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.6,"
+            "application/openmetrics-text;version=0.0.1;q=0.5,"
+            "text/plain;version=0.0.4;q=0.4,*/*;q=0.2"
+        )
+        for path, hdrs in (
+            ("/metrics?format=prometheus", None),
+            ("/metrics", {"Accept": prom_accept}),
+            ("/metrics", {"Accept": "text/plain; version=0.0.4"}),
+        ):
+            with self.subTest(path=path, headers=hdrs):
+                status, body, r = self.call("GET", path, headers=hdrs)
+                self.assertEqual(status, 503)
+                self.assertEqual(r.getheader("Retry-After"), "5")
+                self.assertIn("starting", body["error"]["message"])
+
+        self.router.shared.api_key = "k3y"
+        try:
+            status, _, _ = self.call("GET", "/metrics?format=prometheus")
+            self.assertEqual(status, 401)
+            status, body, r = self.call("GET", "/metrics?format=prometheus",
+                                        headers={"Authorization": "Bearer k3y"})
+            self.assertEqual(status, 503)
+            self.assertEqual(r.getheader("Retry-After"), "5")
+            self.assertIn("starting", body["error"]["message"])
+        finally:
+            self.router.shared.api_key = ""
+
+        self.register(0, "Alpha")
+        for path, hdrs in (
+            ("/metrics?format=prometheus", None),
+            ("/metrics", {"Accept": prom_accept}),
+        ):
+            with self.subTest(after_register=path):
+                status, body, r = self.call("GET", path, headers=hdrs)
+                self.assertEqual(status, 200)
+                self.assertIn("text/plain", r.getheader("Content-Type") or "")
+                text = body.decode("utf-8")
+                self.assertIn('basalt_requests_running{model_name="Alpha"} 0', text)
+                self.assertNotIn('model_name="Beta"', text)
 
 
 class Waiting(Up):
@@ -267,6 +315,12 @@ class BackgroundChecks(unittest.TestCase):
             sys.modules.pop("tokenizer", None)
             server.build_model(self.a(), cfg, None, False, set())
 
+    def test_a_tree_without_tools_tokenizer_names_the_file_not_a_package(self):
+        cfg = {"tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED}, "items": [], "start_lines": []}
+        with mock.patch.dict(sys.modules, {"tokenizer": None}), \
+                self.assertRaisesRegex(server.ModelError, r"tools[/\\]tokenizer\.py is missing"):
+            server.build_model(self.a(), cfg, None, False, set())
+
     def test_no_model_plan_without_an_engine_to_ask(self):
         self.assertIsNone(server.plan_of(self.a(mock_engine=True), [], []))
 
@@ -406,6 +460,18 @@ class ListFlags(unittest.TestCase):
             with self.run_engine(out, code), self.assertRaisesRegex(ValueError, "does not list its flags"):
                 config.engine_flags_of("/e/basalt")
         self.assertIsNone(config.engine_flags_of("/no/such/engine"))
+
+    def test_the_build_is_what_the_engine_version_prints(self):
+        for out, want in (("v0.10.0 (2b6848c5cb)\n", {"version": "0.10.0", "commit": "2b6848c5cb"}),
+                          ("v0.10.0 (2b6848c5cb-dirty)\n", {"version": "0.10.0", "commit": "2b6848c5cb-dirty"}),
+                          ("v0.10.0\n", {"version": "0.10.0", "commit": None}),      # built outside a git checkout
+                          ("basalt\n", None), ("", None)):
+            with self.run_engine(out) as run:
+                self.assertEqual(config.engine_build_of("/e/basalt"), want, out)
+        self.assertEqual(run.call_args.args[0], ["/e/basalt", "--version"])
+        with self.run_engine("v0.10.0 (2b6848c5cb)\n", code=2):
+            self.assertIsNone(config.engine_build_of("/e/basalt"))
+        self.assertIsNone(config.engine_build_of("/no/such/engine"))
 
     def test_the_built_engine_lists_the_flags_its_parser_takes(self):
         binary = Path(__file__).resolve().parents[2] / "bin/basalt"

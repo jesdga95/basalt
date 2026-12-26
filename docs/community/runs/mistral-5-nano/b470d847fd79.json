@@ -1,0 +1,38 @@
+{
+  "submitter": "SHXJ",
+  "date": "2026-12-22",
+  "commit": "59ded3c35e",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.5,
+      "sm_mhz": 3000,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 64,
+  "cpu": "11th Gen Intel Core i5-11400, 6 cores",
+  "ram_gbps": 35.5,
+  "os": "Windows",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5800.9,
+  "prefill_64k_tps": 6214.0,
+  "decode_tps": 136.1,
+  "decode_conv_tps": 68.8,
+  "decode_struct_tps": 187.3,
+  "decode_prose_tps": 75.7,
+  "accept_conv_pct": 71.2,
+  "accept_struct_pct": 98.2,
+  "accept_prose_pct": 60.7,
+  "draft_len_conv": 0.8,
+  "draft_len_struct": 16.0,
+  "draft_len_prose": 0.7,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

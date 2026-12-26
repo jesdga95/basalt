@@ -7,7 +7,8 @@
 // quantization, the down rows).  The check runs the formats of the i-quant and NVFP4 packs on random blobs, 1 to 130
 // experts (more than the pool's buffers too), 1 to 8 tokens per expert, at several active worker counts, with a
 // pause longer than the workers' spin in the middle, and fails on the first differing word or untouched output.
-// `--bench` prints the time and rate of one layer of 15 experts.
+// The trellis packs (EXL3, STQ PAIR1, and layers that mix them) have a check of their own in pool_native_trellis.inc.
+// `--bench` prints the time and rate of one layer of 15 experts, and of PAIR1 layers of 1 to 6 experts.
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -17,16 +18,21 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "../../platform/guard_pages.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace cpu = basalt::kernels::cpu;
@@ -58,7 +64,7 @@ void fill_nvfp4_blob(uint8_t* p, const cpu::NativeFmt& f, uint64_t seed) {
     std::memcpy(p + f.bytes - cpu::kNvfp4Tail, tail, sizeof tail);
 }
 
-// Random bytes with a valid small fp16 scale at the start of every block of the gate/up and down parts.
+// Random bytes with a valid small fp16 scale in each block of the gate/up and down parts.
 void fill_blob(uint8_t* p, const cpu::NativeFmt& f, uint64_t seed) {
     if (f.gu_type == GGML_TYPE_NVFP4) { fill_nvfp4_blob(p, f, seed); return; }
     std::mt19937_64 rng(seed);
@@ -75,6 +81,11 @@ void fill_blob(uint8_t* p, const cpu::NativeFmt& f, uint64_t seed) {
                 std::memcpy(sc, p + off + b + bs - 8, 8);
                 for (int k = 0; k < 4; ++k) sc[k] = (uint16_t) ((sc[k] & 0x0fffu) | (((d >> (4 * k)) & 0xfu) << 12));
                 std::memcpy(p + off + b + bs - 8, sc, 8);
+            } else if (type == GGML_TYPE_Q6_K) {
+                std::memcpy(p + off + b + bs - sizeof(d), &d, sizeof(d));
+            } else if (type == GGML_TYPE_Q5_K) {   // the block starts with d and dmin
+                const uint16_t sc[2] = {d, (uint16_t) (0x2800 + (p[off + b + 2] & 0xff))};
+                std::memcpy(p + off + b, sc, sizeof(sc));
             } else {
                 std::memcpy(p + off + b, &d, 2);
             }
@@ -110,7 +121,7 @@ void serial_expert(const Format& fm, const uint8_t* blob, int nt, float* const* 
         for (int t = 0; t < nt; ++t)
             for (int r = 0; r < FF; ++r) ff[t][r] = (gate[t][r] / (1.f + std::exp(-gate[t][r]))) * up[t][r];
     } else {
-        cpu::native_gu_rows(f, blob, act, nt, ffp, 0, FF);
+        cpu::native_gu_rows(f, blob, act, nt, ffp, 0, (int) f.n_ff);
     }
     if (cpu::q2_native_kernels(f.d_type)) {
         cpu::ActQ a2[MAXT];
@@ -129,21 +140,26 @@ double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+#include "pool_native_trellis.inc"
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
-    if (!cpu::cpu_avx2_ok()) {
-        std::printf("pool_native_test SKIPPED: this CPU lacks AVX2\n");
-        return 0;
+    if (!cpu::cpu_kernels_ok()) {
+        std::printf("pool_native_test SKIPPED: neither AVX2 nor NEON is available\n");
+        return 77;
     }
     std::vector<Format> formats;
-    for (auto g : {std::pair<int, int>{22, 20}, {18, 20}, {21, 20}, {23, 20}, {22, 42}, {21, 42}, {42, 20}, {42, 42}, {40, 40}}) {
+    for (auto g : {std::pair<int, int>{22, 20}, {18, 20}, {21, 20}, {23, 20}, {22, 42}, {21, 42}, {42, 20}, {42, 42}, {40, 40},
+                   {GGML_TYPE_Q5_K, GGML_TYPE_Q5_K}, {GGML_TYPE_Q6_K, GGML_TYPE_Q6_K}}) {
         Format fm;
         fm.gu = g.first;
         fm.d = g.second;
         std::string err;
-        if (!cpu::native_fmt(fm.gu, fm.d, H, FF, fm.f, err)) {
+        // Q5_K and Q6_K need a multiple of 256 for the down projection's input width.
+        const int width = fm.d == GGML_TYPE_Q5_K || fm.d == GGML_TYPE_Q6_K ? 512 : FF;
+        if (!cpu::native_fmt(fm.gu, fm.d, H, width, fm.f, err)) {
             std::printf("native_fmt(%d, %d): %s\n", fm.gu, fm.d, err.c_str());
             return 1;
         }
@@ -229,8 +245,26 @@ int main(int argc, char** argv) {
                 }
                 serial_expert(fm, j.blob, 2, o);
             }
-            pool.run_split_multi_native(fm.f, jobs.data(), n);
+            // and `after` sees each job's rows once, with the input its down product read
+            int seen = 0, same = 0;
+            const bool keeps = !cpu::exl3_supported(fm.f.gu_type) && !cpu::stq_pair_supported(fm.f.gu_type);
+            const cpu::ExpertPool::AfterDown after = [&](const cpu::ExpertJobMulti& j, int t, const float* h) {
+                ++seen;
+                if (!keeps || fm.f.sparse_down || cpu::q2_native_kernels(fm.f.d_type)) { ++same; return; }
+                std::vector<uint8_t> hq((size_t) cpu::kNativeActBytes);
+                std::vector<float> y(H);
+                cpu::native_quant_h(fm.f, h, hq.data());
+                const void* hp = hq.data();
+                float* yp = y.data();
+                cpu::native_down_rows(fm.f, j.blob, &hp, 1, &yp, 0, (int) H);
+                same += std::memcmp(y.data(), j.out[t], H * sizeof(float)) == 0;
+            };
+            pool.run_split_multi_native(fm.f, jobs.data(), n, false, &after);
             ++checked;
+            if (seen != 2 * n || same != seen) {
+                std::printf("MISMATCH gu %d down %d: `after` saw %d rows, %d with their input\n", fm.gu, fm.d, seen, same);
+                ++bad;
+            }
             for (int e = 0; e < n; ++e)
                 for (int t = 0; t < 2; ++t)
                     if (std::memcmp(want[(size_t) e * MAXT + (size_t) t].data(), got[(size_t) e * MAXT + (size_t) t].data(), H * sizeof(float)) != 0) {
@@ -242,6 +276,7 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("pool_native_test: %d runs over %zu formats, %d mismatches\n", checked, formats.size(), bad);
+    bad += trellis_pool_check(W);
 
     // Bounds checks in native_fmt and expert_layout_load_text, Q2_0 null-act fallback, and Q2_0 swiglu_limit parity.
     {
@@ -432,6 +467,80 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // STQ_PAIR1 batches through start/finish as the expert tier issues them: experts of mixed rates, one to three
+        // tokens each, against native_gu_rows / native_down_rows one expert at a time.
+        {
+            constexpr int kSH = 1280, kSF = 768, kSE = 13;
+            std::mt19937 srng(0x5791u);
+            std::normal_distribution<float> snd(0.f, 1.f);
+            std::uniform_real_distribution<float> svd(0.5f, 1.5f);
+            const int rates[3][2] = {{3, 4}, {4, 5}, {7, 8}};
+            cpu::NativeFmt sf[3];
+            bool fmt_ok = true;
+            for (int k = 0; k < 3; ++k)
+                if (!cpu::native_fmt(cpu::kStqPairTypeBase + rates[k][0], cpu::kStqPairTypeBase + rates[k][1], kSH, kSF,
+                                     sf[k], ferr)) {
+                    std::printf("FAIL: native_fmt(STQ %d, %d): %s\n", rates[k][0], rates[k][1], ferr.c_str());
+                    ++bad;
+                    fmt_ok = false;
+                }
+            std::vector<std::vector<uint8_t>> sblob(kSE);
+            for (int e = 0; fmt_ok && e < kSE; ++e) {
+                const cpu::NativeFmt& f = sf[e % 3];
+                sblob[(size_t) e].resize(f.bytes);
+                uint8_t* p = sblob[(size_t) e].data();
+                for (size_t i = 0; i < f.bytes - f.tail; ++i) p[i] = (uint8_t) (srng() & 0xffu);
+                for (size_t i = 0; i < f.tail / 2; ++i) {
+                    const uint16_t h16 = basalt::kernels::f16_from_f32(svd(srng));
+                    std::memcpy(p + f.bytes - f.tail + 2 * i, &h16, 2);
+                }
+            }
+            std::vector<std::vector<float>> sx(3, std::vector<float>(kSH));
+            std::vector<std::vector<uint8_t>> sact(3, std::vector<uint8_t>(fmt_ok ? sf[0].act_bytes : 0));
+            for (int t = 0; fmt_ok && t < 3; ++t) {
+                for (int i = 0; i < kSH; ++i) sx[(size_t) t][(size_t) i] = snd(srng);
+                cpu::native_quant_act(sf[0], sx[(size_t) t].data(), sact[(size_t) t].data());
+            }
+            for (int nb : {1, 2, 3, 7, 13}) {
+                if (!fmt_ok) break;
+                cpu::ExpertJobMulti jobs[kSE];
+                std::vector<std::vector<float>> got((size_t) 3 * nb, std::vector<float>(kSH, kSentinel));
+                std::vector<std::vector<float>> want((size_t) 3 * nb, std::vector<float>(kSH));
+                for (int e = 0; e < nb; ++e) {
+                    const cpu::NativeFmt& f = sf[e % 3];
+                    const int nt = 1 + (e + nb) % 3;
+                    const void* ap[3];
+                    float* wp[3];
+                    std::vector<std::vector<float>> ff(3, std::vector<float>(kSF));
+                    std::vector<std::vector<uint8_t>> hq(3, std::vector<uint8_t>(f.h_bytes));
+                    float* fp[3];
+                    const void* hp[3];
+                    jobs[e] = cpu::ExpertJobMulti{};
+                    jobs[e].blob = sblob[(size_t) e].data();
+                    jobs[e].fmt = &f;
+                    jobs[e].nt = nt;
+                    for (int t = 0; t < nt; ++t) {
+                        ap[t] = jobs[e].nact[t] = sact[(size_t) ((e + t) % 3)].data();
+                        jobs[e].out[t] = got[(size_t) (3 * e + t)].data();
+                        wp[t] = want[(size_t) (3 * e + t)].data();
+                        fp[t] = ff[(size_t) t].data();
+                        hp[t] = hq[(size_t) t].data();
+                    }
+                    cpu::native_gu_rows(f, jobs[e].blob, ap, nt, fp, 0, kSF);
+                    for (int t = 0; t < nt; ++t) cpu::native_quant_h(f, fp[t], hq[(size_t) t].data());
+                    cpu::native_down_rows(f, jobs[e].blob, hp, nt, wp, 0, kSH);
+                }
+                if (pool.start_split_multi_native(sf[0], jobs, nb)) pool.finish_split_multi_native();
+                for (int e = 0; e < nb; ++e)
+                    for (int t = 0; t < jobs[e].nt; ++t)
+                        if (std::memcmp(got[(size_t) (3 * e + t)].data(), want[(size_t) (3 * e + t)].data(),
+                                        kSH * sizeof(float)) != 0) {
+                            std::printf("FAIL: STQ batch of %d experts: expert %d token %d differs from the reference\n",
+                                        nb, e, t);
+                            ++bad;
+                        }
+            }
+        }
         // Non-64B-aligned byte slices in warm_work and prefetch_until_ready (Q2_0 tails with bytes % 64 in 1..7).
         {
             cpu::ExpertPool tail_pool(std::max(3, std::min(7, W)));
@@ -595,6 +704,82 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Exercise both sides of the 16-bit batch limit and a partial third batch.
+    {
+        for (int n_tasks : {0, 1, 2, 17, 1000, 65534, 65535, 65536, 70000, 131071}) {
+            std::vector<int> hits((size_t) n_tasks, 0);
+            pool.parallel_for(
+                n_tasks,
+                [](void* p, int i) {
+                    auto* h = (int*) p;
+                    h[i] += 1;
+                },
+                hits.data());
+            for (int i = 0; i < n_tasks; ++i) {
+                if (hits[(size_t) i] != 1) {
+                    std::printf("FAIL: parallel_for(n=%d) idx=%d count=%d\n", n_tasks, i, hits[(size_t) i]);
+                    ++bad;
+                    break;
+                }
+            }
+        }
+        const int prev_active = pool.active_workers();
+        pool.set_active_workers(1);
+        std::vector<int> one_hits(64, 0);
+        pool.parallel_for(
+            64,
+            [](void* p, int i) {
+                auto* h = (int*) p;
+                h[i] = i + 1;
+            },
+            one_hits.data());
+        pool.set_active_workers(prev_active);
+        for (int i = 0; i < 64; ++i) {
+            if (one_hits[(size_t) i] != i + 1) {
+                std::printf("FAIL: parallel_for(active=1) idx=%d got=%d\n", i, one_hits[(size_t) i]);
+                ++bad;
+                break;
+            }
+        }
+        // Parallel native_quant_act matches serial native_quant_act bit-for-bit across non-zero tokens.
+        for (const Format& fm : formats) {
+            constexpr int kToks = 161;
+            static constexpr int kChunk = 16;
+            const cpu::NativeFmt& qf = fm.f;
+            std::vector<float> qx((size_t) kToks * (size_t) H);
+            for (size_t i = 0; i < qx.size(); ++i) qx[i] = (float) ((int) (i % 257) - 128) * 0.01f + 0.005f;
+            std::vector<uint8_t> ref_act((size_t) kToks * cpu::kNativeActBytes, 0);
+            std::vector<uint8_t> par_act((size_t) kToks * cpu::kNativeActBytes, 0);
+            for (int i = 0; i < kToks; ++i) {
+                cpu::native_quant_act(qf, qx.data() + (size_t) i * (size_t) H,
+                                      ref_act.data() + (size_t) i * cpu::kNativeActBytes);
+            }
+            struct QParCtx {
+                const cpu::NativeFmt* f;
+                const float* x;
+                uint8_t* dst;
+                int h;
+                int n;
+            } qctx{&qf, qx.data(), par_act.data(), H, kToks};
+            pool.parallel_for(
+                (kToks + kChunk - 1) / kChunk,
+                [](void* p, int c) {
+                    const auto* q = (const QParCtx*) p;
+                    const int i0 = c * kChunk;
+                    const int i1 = std::min(q->n, i0 + kChunk);
+                    for (int i = i0; i < i1; ++i) {
+                        cpu::native_quant_act(*q->f, q->x + (size_t) i * (size_t) q->h,
+                                              q->dst + (size_t) i * cpu::kNativeActBytes);
+                    }
+                },
+                &qctx);
+            if (std::memcmp(ref_act.data(), par_act.data(), ref_act.size()) != 0) {
+                std::printf("FAIL: parallel_for native_quant_act mismatch vs serial (%d/%d)\n", fm.gu, fm.d);
+                ++bad;
+            }
+        }
+    }
+
     if (bench) {   // a decode layer (15 experts x 2 tokens) and a prompt-sized one (96 x 8), experts far apart in memory
         for (const Format& fm : formats) {
             for (auto shape : {std::pair<int, int>{15, 2}, {96, 8}}) {
@@ -623,6 +808,7 @@ int main(int argc, char** argv) {
                             pool.workers(), med, (double) n * (double) fm.f.bytes / (med * 1e3));
             }
         }
+        trellis_pool_bench(pool);
     }
     return bad == 0 ? 0 : 1;
 }
