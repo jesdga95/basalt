@@ -682,7 +682,9 @@ bool is_ready(const MidDev& d, int q, int z, int o, bool st) {
 #define MID_TRIPLES X(14, 14, 14) X(23, 21, 12) X(8, 8, 8) X(kNativeI8Row, kNativeI8Row, kNativeI8Row)
 template <int T>
 MFn mid_pick_t(int q, int z, int o) {
-#define X(a, b, c) if (q == a && z == b && o == c) return k_mid<T, a, b, c, false>;
+#define X(a, b, c)                                                                    \
+    if constexpr (a != kNativeI8Row || I8ROW_FITS)                                    \
+        if (q == a && z == b && o == c) return k_mid<T, a, b, c, false>;
     MID_TRIPLES
 #undef X
     return k_mid<T, 0, 0, 0, false>;
