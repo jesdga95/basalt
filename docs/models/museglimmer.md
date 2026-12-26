@@ -50,6 +50,11 @@ takes the format from the pack's tensor types ([model file](../model-file/musegl
 [precision](../precision/museglimmer.md#8-bit-packs)). It is closer to the BF16 model than the NVFP4 pack (mean KLD 0.0084
 against 0.0493) and decodes at about half the speed ([speed](#8-bit-and-nvfp4-packs)).
 
+`--mx8-layers SPEC` keeps only the layers it names in MXFP8, with the embedding and the head, and rounds the others to
+NVFP4 from the same BF16 weights, for a size between the two packs
+([mixed packs](../model-file/museglimmer.md#mixed-packs), [precision](../precision/museglimmer.md#mixed-packs)).
+`--drafter-from-basalt PACK` and `--vision-from-basalt PACK` take the drafter and the tower from a pack that has them.
+
 ## Architecture
 
 The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,656 wide, dense.

@@ -40,7 +40,7 @@ enum class SplitStage { None, Whole, Slabs };
 
 inline SplitStage split_stage(const Pack& pack, const CardCut& cut, int l0, KvType kv) {
     if (cut.cards() != 2 || pack.has_stq || kv != KvType::I8) return SplitStage::None;
-    if (!pack.mx8 && cut.device_of(0) != cut.device_of(1)) return SplitStage::Slabs;
+    if (!pack.mx8_use().any && cut.device_of(0) != cut.device_of(1)) return SplitStage::Slabs;
     return l0 == 0 ? SplitStage::None : SplitStage::Whole;
 }
 

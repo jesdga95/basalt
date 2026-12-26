@@ -753,6 +753,63 @@ int main() {
         check(agrees(full - 1, tight), "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
     }
 
+    // A mixed pack (CPU only): per-layer slab/split bytes, tight MXFP8 host embedding, and combined prompt scratch.
+    {
+        Pack pm;
+        pm.geo.n_layers = 4, pm.geo.n_embd = 6656, pm.geo.n_ff = 19968, pm.geo.n_head = 32, pm.geo.n_kv = 2, pm.geo.hd = 128;
+        pm.geo.window = 2048, pm.geo.n_vocab = 202048, pm.geo.swa = {true, true, true, false};
+        const auto fp4_bytes = [](int64_t rows, int64_t K) { return (uint64_t) (rows * K / 2 + rows * K / 16); };
+        const auto add = [&](const std::string& name, int64_t rows, int64_t K, bool mx8) {
+            TensorRef t;
+            t.name = name + ".weight", t.type = mx8 ? kTypeMxfp8 : kTypeNvfp4Planes, t.shape = {(uint64_t) K, (uint64_t) rows};
+            t.bytes = mx8 ? mx8_bytes(rows, K) : fp4_bytes(rows, K);
+            pm.tensors[t.name] = t;
+            if (!mx8) {
+                TensorRef s;
+                s.name = name + ".scale", s.shape = {1}, s.bytes = 4;
+                pm.tensors[s.name] = s;
+            }
+        };
+        add("token_embd", pm.geo.vocab_rows(), 6656, true);
+        add("output", pm.geo.vocab_rows(), 6656, true);
+        for (int l = 0; l < 4; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            const bool mx8 = l == 0 || l == 3;
+            add(b + "attn_qgkv", 8704, 6656, mx8), add(b + "attn_output", 6656, 4096, mx8);
+            if (mx8) add(b + "ffn_gate_up", 2 * 19968, 6656, true);
+            else add(b + "ffn_gate", 19968, 6656, false), add(b + "ffn_up", 19968, 6656, false);
+            add(b + "ffn_down", 6656, 19968, mx8);
+        }
+        std::string err;
+        const bool taken = text_table(pm, err);
+        if (!taken) std::printf("   %s\n", err.c_str());
+        check(taken && !pm.mx8 && pm.has_mx8 && pm.has_nvfp4 && pm.layer_mx8 == std::vector<bool>({true, false, false, true}),
+              "text_table takes a mixed pack, each layer in its own format");
+        const uint64_t mx_layer = basalt::core::cuda_malloc_bytes(mx8_bytes(8704, 6656)) +
+                                  basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 4096)) +
+                                  basalt::core::cuda_malloc_bytes(mx8_bytes(2 * 19968, 6656)) +
+                                  basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 19968));
+        LayerSlab fp4_slab;
+        check(!make_layer_slab(pm, 0, fp4_slab) && make_layer_slab(pm, 1, fp4_slab),
+              "a mixed pack packs only its NVFP4 layers into slabs");
+        const uint64_t fp4_layer = basalt::core::cuda_malloc_bytes(fp4_slab.slab_bytes) + 5 * basalt::core::cuda_malloc_bytes(4);
+        const basalt::model::SplitSpec sm = split_spec_of(pm, 8192, KvType::I8, c, 0, 0, kSplitMargin);
+        const uint64_t rcell = ((uint64_t) kv_cell_bytes(layer_kv(KvType::I8, true), 2, 128) + 15) & ~(uint64_t) 15;
+        const uint64_t gcell = ((uint64_t) kv_cell_bytes(layer_kv(KvType::I8, false), 2, 128) + 15) & ~(uint64_t) 15;
+        const uint64_t ring = 2 * rcell * (uint64_t) ring_cells(pm.geo), cells = 2 * gcell * 8192;
+        check(sm.layer[0] == mx_layer + ring && sm.layer[1] == fp4_layer + ring && sm.layer[2] == fp4_layer + ring &&
+                  sm.layer[3] == mx_layer + cells,
+              "a mixed pack's layers: each one's bytes in its own format and its cells");
+        const uint64_t pm_embd = pm.tensors.at("token_embd.weight").bytes;
+        const uint64_t pm_embd_vram = basalt::core::cuda_malloc_bytes(pm_embd);
+        const SingleCardPlacement pl_mx = decide_single_card_placement(pm, 10ull << 30, 1ull << 30, 1ull << 30, 1ull << 30, 8ull << 30, true, 16ull << 30);
+        check(pl_mx.map_embd_host && pl_mx.host_embedding == pm_embd && pl_mx.gpu_weights == (10ull << 30) - pm_embd_vram,
+              "a mixed pack with MXFP8 token_embd maps it to host RAM when VRAM is tight");
+        const uint64_t pp_nv = PromptPath::bytes(pm.geo, false, false), pp_mx = PromptPath::bytes(pm.geo, false, false, 0, true);
+        const uint64_t pp_mixed = PromptPath::bytes(pm.geo, false, false, 0, pm.mx8_use());
+        check(pp_mixed > pp_nv && pp_mixed > pp_mx && pp_mixed < pp_nv + pp_mx, "the prompt path of a mixed pack holds both formats' buffers");
+    }
+
     // Wide-K (> kExl3MaxN = 8192) CPU PAIR1 reference parity: K = 19968 (ffn_down width), rows = 128, n = 48.
     {
         namespace cpu = basalt::kernels::cpu;

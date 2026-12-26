@@ -71,7 +71,9 @@ int main(int argc, char** argv) {
         one.sessions = 1;
         synthetic.has_stq = false, synthetic.mx8 = true;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "an 8-bit pack keeps the block width");
-        synthetic.mx8 = false;
+        synthetic.mx8 = false, synthetic.has_mx8 = true;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "a mixed pack keeps the block width");
+        synthetic.has_mx8 = false;
         const uint64_t pp_off = mg::PromptPath::bytes(g, false);
         const uint64_t pp_on = mg::PromptPath::bytes(g, true);
         const uint64_t att_off = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false);
@@ -129,7 +131,7 @@ int main(int argc, char** argv) {
     {
         mg::Pack pk;
         std::string perr;
-        if (mg::open_pack(pack, pk, perr)) own_rounding = pk.has_stq || pk.mx8;
+        if (mg::open_pack(pack, pk, perr)) own_rounding = pk.has_stq || pk.has_mx8;
     }
     model::LoadRequest req;
     req.paths = {pack};

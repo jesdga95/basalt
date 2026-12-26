@@ -154,3 +154,23 @@ two that brings the largest magnitude within E4M3's 448, each value divided by i
 - **Quality suite:** Meta's BF16 checkpoint as an 8-bit pack, over the [suite above](#quality-suite) (417 conversations,
   322,164 assistant rows, `--kv int8`, `--spec 0`, decode): mean KLD 0.0084 +- 0.0002, top-1 97.19 +- 0.07%, PPL ratio
   1.0072 +- 0.0002. The NVFP4 pack on the same rows: 0.0493 +- 0.0012, 93.09 +- 0.16%, 1.071 +- 0.002.
+
+## Mixed packs
+
+A mixed pack's MXFP8 layers, embedding and head run as an 8-bit pack's, its NVFP4 layers as an NVFP4 pack's. The residual
+between layers is fp32 in both.
+
+- **NVFP4 layers, decode:** NVFP4 weights against bf16 activations; no activation is rounded to four bits.
+- **NVFP4 layers, prompt:** W4A4. The pack has no static input scales for the MLP, so each token's row takes its own tensor
+  scale from its largest magnitude, as the attention projections' rows do. No value is clipped; the rounding to four-bit
+  codes remains.
+- **Weights:** the NVFP4 layers are rounded from the BF16 checkpoint, not taken from the NVFP4 release's quantization-aware
+  trained weights.
+- **Quality suite:** Meta's BF16 checkpoint with `--mx8-layers auto:36` (36 MXFP8 layers covering all 13 global layers and
+  boundary layers `0..15`, `37..51`, 16 middle sliding-window layers NVFP4, MXFP8 embedding and head; `23.37 GiB` text
+  weights), over the [suite above](#quality-suite) (417 conversations, 322,164 assistant rows, `--kv int8`, `--spec 0`,
+  `--quality-max-context 36864`, `--quality-boot 2000`, decode): mean KLD `0.0366 +- 0.0008` (median `0.0012`, p99 `0.4533`),
+  top-1 `94.10 +- 0.13%`, PPL ratio `1.0398 +- 0.0010` (pack PPL `1.2397 +- 0.0062` vs base `1.1923 +- 0.0050`). On the
+  same rows: published NVFP4 scores `0.0493 +- 0.0012` / `93.09 +- 0.16%` / `1.071 +- 0.002`, and pure 8-bit MXFP8 scores
+  `0.0084 +- 0.0002` / `97.19 +- 0.07%` / `1.0072 +- 0.0002`. Greedy decode matches bit for bit across `--spec 0` and
+  `--spec 16`.

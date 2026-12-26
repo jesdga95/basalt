@@ -44,7 +44,7 @@ no rotary positions), hidden 6,656, 32 query heads and 2 key/value heads of 128,
 | Part | Format |
 | --- | --- |
 | Attention projections (`attn_qgkv`: q, gate, k, v; `attn_output`), MLP (`ffn_gate`, `ffn_up`, `ffn_down`), token embedding, output head | NVFP4 (type 45, `NVFP4_PLANES`): E2M1 codes as stored, then the UE4M3 block scales in tiles; the FP32 `weight_scale_2` as `<name>.scale` |
-| The MLP's static activation scales (`input_scale`) | F32 `<name>.input_scale`, as stored (the engine scales the MLP's prompt activations per token, as the model was trained) |
+| The MLP's static activation scales (`input_scale`) | F32 `<name>.input_scale`, as stored (the engine rounds the MLP's prompt activations with them) |
 | Norms (a layer's four centered norms, the final norm) | BF16, as stored (the engine applies `1 + w` for the centered norms) |
 | Vision attention (`v.blk.N.attn_qkv`, `v.blk.N.attn_out`) and the MLP's second product (`v.blk.N.ffn_down`) | MXFP8 (type 46), codes and scales as stored |
 | Vision MLP's first product (`v.blk.N.ffn_up`) | NVFP4 (type 45), as the text model's |
@@ -117,8 +117,7 @@ A pack built from a BF16 checkpoint holds the text model as MXFP8 (type 46: per 
 
 - **Tensors:** `token_embd.weight` and `output.weight` (the vocabulary padded with zero rows to whole tiles of 128), and
   per layer `attn_qgkv`, `attn_output`, `ffn_gate_up` (gate's rows, then up's) and `ffn_down`. The norms are the
-  checkpoint's BF16 bytes. There are no tensor scales, input scales or separate `ffn_gate` and `ffn_up`: a pack that
-  mixes the two formats is refused at open, by the tensor's name.
+  checkpoint's BF16 bytes. There are no tensor scales, input scales or separate `ffn_gate` and `ffn_up`.
 - **Tower and drafter:** the `v.` tensors are those of the NVFP4 release given with `--vision-from` and the `dflash.`
   tensors those of `--drafter`, byte for byte as in the NVFP4 pack. `meta.vision` records the release they came from
   (its `config.json` hash and shard fingerprints).
@@ -128,3 +127,30 @@ A pack built from a BF16 checkpoint holds the text model as MXFP8 (type 46: per 
   conversion and compares every text tensor with it, and compares the tower and the drafter with their releases byte for
   byte. `tools/convert/test_checkpoint_museglimmer_mx8.py` converts and verifies a small synthetic checkpoint, checks
   every code against the nearest E4M3 value and shows that a changed byte is refused.
+
+## Mixed packs
+
+With `--mx8-layers SPEC` a BF16 checkpoint's layers are held in two formats: the layers `SPEC` names as in an 8-bit pack,
+the others NVFP4.
+
+```sh
+python3 tools/convert/convert.py --checkpoint Muse-Glimmer-1.5-30B --mx8-layers auto:36 \
+    --drafter-from-basalt Muse-Glimmer-1.5-30B-NVFP4.basalt --vision-from-basalt Muse-Glimmer-1.5-30B-NVFP4.basalt \
+    --out Muse-Glimmer-1.5-30B-MXFP8-NVFP4.basalt
+```
+
+- **`SPEC`:** layers and ranges (`0-5,7,11,50-51`), `all`, or `auto:N`: N layers picked by place alone, the global ones
+  first, then the sliding-window ones, each kind from both ends of the model inward.
+- **NVFP4 layers:** `attn_qgkv`, `attn_output`, `ffn_gate`, `ffn_up` and `ffn_down` as `NVFP4_PLANES`, rounded once from the
+  BF16 weights: `<name>.scale` is the matrix's largest magnitude / (6 x 448) (one for the whole `attn_qgkv`), and each 16
+  values take the UE4M3 scale of least squared error. They have no `<name>.input_scale`, as the checkpoint has no
+  calibrated one: the engine then scales the MLP's prompt activations per token.
+- **Embedding and head:** MXFP8, or NVFP4 with `--embd-nvfp4`.
+- **A layer has one format.** A layer with matrices of both is refused at open, by the tensor's name.
+- **Copied parts:** `--drafter-from-basalt PACK` and `--vision-from-basalt PACK` copy the `dflash.` and `v.` tensors and
+  their settings from a pack that holds them, in place of `--drafter` and `--vision-from`. `meta.drafter` and `meta.vision`
+  record that pack and the release it names.
+- **Metadata:** `meta.checkpoint.mx8_layers` and `embd_nvfp4` hold the choice; the NVFP4 tensors' provenance is
+  `nvfp4_own` and `nvfp4_own_scale`; `general.file_type` is 46 when any text matrix is MXFP8.
+- **Verification:** `--verify` reads the choice from the pack and repeats both roundings; give it the same
+  `-from-basalt` packs.
