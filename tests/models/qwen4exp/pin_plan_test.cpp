@@ -17,6 +17,11 @@ static void check(bool ok, const char* what) {
 int main() {
     constexpr uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
 
+    check(resident_arena_budget(13 * GiB, 9 * GiB, true) == 9 * GiB &&
+              resident_copy_target(8 * GiB, 13 * GiB, 0, 9 * GiB, true) == 8 * GiB,
+          "a pinned arena can shrink even when the whole expert copy fits");
+    check(resident_arena_budget(13 * GiB, 9 * GiB, false) == 13 * GiB, "pageable budgets are not capped at free RAM");
+    check(resident_arena_budget(0, 9 * GiB, true) == 0, "automatic sizing has no explicit budget to reduce");
     check(resident_copy_target(13 * GiB, 14 * GiB, 0, 11 * GiB, true) == 11 * GiB,
           "a pinned budget cannot promise the whole copy above the available room");
     check(resident_copy_target(13 * GiB, 8 * GiB, 0, 11 * GiB, true) == 8 * GiB, "a smaller budget holds");
