@@ -369,6 +369,13 @@ target_include_directories(gpu_check_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/in
 target_link_libraries(gpu_check_test PRIVATE warnings)
 basalt_cpu_test(NAME gpu_check_test COMMAND gpu_check_test)
 set_tests_properties(gpu_check_test PROPERTIES TIMEOUT 60)
+# Tensor mode's slot and expert budget on one card (CPU only)
+add_executable(tensor_slot_budget_test tests/model/tensor_slot_budget_test.cpp)
+target_include_directories(tensor_slot_budget_test PRIVATE src/models/qwen4exp/load include)
+target_link_libraries(tensor_slot_budget_test PRIVATE warnings)
+basalt_cpu_test(NAME tensor_slot_budget_test COMMAND tensor_slot_budget_test)
+set_tests_properties(tensor_slot_budget_test PROPERTIES TIMEOUT 60)
+
 # --gpu-plan's memory section: the largest-context search, the verdict and the JSON (CPU only)
 add_executable(memory_plan_test tests/model/memory_plan_test.cpp)
 target_include_directories(memory_plan_test PRIVATE src/models/qwen4exp/load)
