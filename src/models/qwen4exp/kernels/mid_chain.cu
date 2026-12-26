@@ -722,7 +722,6 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
 namespace basalt::kernels {
 #ifndef MID_VARIANT
 void mid_chain_init_a3b();
-void mid_chain_clear_counters_a3b(void* stream);
 void mid_chain_ready_a3b(int n_embd, int type_q, int type_z, int type_o, bool stamps);
 bool mid_chain_supported_a3b(const MidChainArgs& a);
 void mid_chain_a3b(const MidChainArgs& a, void* stream);
@@ -829,15 +828,6 @@ void MID_FN(mid_chain_init)() {
     }
 }
 
-void MID_FN(mid_chain_clear_counters)(void* stream) {
-#ifndef MID_VARIANT
-    mid_chain_clear_counters_a3b(stream);
-#endif
-    MidDev& d = mid_dev();
-    if (d.ok && d.cnt != nullptr)
-        cudaMemsetAsync(d.cnt, 0, (FLG0 + 2 * NFLG) * 4, (cudaStream_t) stream);
-}
-
 // the instances are loaded per type triple (mid_chain_ready): a module's kernels take device memory once loaded
 void MID_FN(mid_chain_ready)(int n_embd, int type_q, int type_z, int type_o, bool stamps) {
 #ifndef MID_VARIANT
@@ -923,7 +913,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     // consecutive launches of a graph alternate between two counter sets; the first zeroes both, the others clear the
     // set the next one uses once their predecessor has completed (see the kernel)
     p.par = (unsigned) (a.ord & 1);
-    if (a.ord == 0 && !a.no_clear) cudaMemsetAsync(d.cnt, 0, (FLG0 + 2 * NFLG) * 4, (cudaStream_t) stream);
+    if (a.ord == 0) cudaMemsetAsync(d.cnt, 0, (FLG0 + 2 * NFLG) * 4, (cudaStream_t) stream);
     launch_pdl(mid_pick(a.T, a.type_q, a.type_z, a.type_o, a.stamps != nullptr), dim3(a.ctas > 0 ? a.ctas : d.ctas), dim3(CT), (size_t) SMEM_MAX, (cudaStream_t) stream, p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
