@@ -700,6 +700,10 @@ public:
     // turn reads it back like any parked conversation.  Before a prompt is refused for want of VRAM, any idle
     // conversation goes.
     static constexpr double kParkAfterBusy = 15.0;
+    /// Whether a prompt takes the room of an idle conversation without waiting out kParkAfterBusy: it has a full chunk or
+    /// more to read (`chunk`: the session's prefill_window_rows(), 0 for none), and a whole read beside a smaller expert
+    /// cache costs more than moving the conversation out and back. `cold_tokens`: the tokens no held conversation covers.
+    static constexpr bool waive_park_grace(int64_t cold_tokens, int64_t chunk) { return chunk > 0 && cold_tokens >= chunk; }
     static constexpr int kExpireCheckMs = 30000;   // how often a quiet engine looks for expired conversations
     /// the solo session's conversation while a request works in another slot (that request's, moved out of `live`)
     struct SoloBook {

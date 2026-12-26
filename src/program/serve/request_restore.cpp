@@ -272,6 +272,7 @@ Flow Request::restore() {
     select_sources();
     const bool will_copy_slot = slot_source >= 0 && !from_disk && parked.tokens <= std::max(resume, slot_tokens);
     if (!room_admitted_ && !will_copy_slot) {
+        room_held_ = std::max({resume, slot_tokens, parked.tokens, on_disk.tokens});
         if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
         room_admitted_ = true;
         // Admission can park or preempt another slot into the RAM/disk cache, invalidating
@@ -534,6 +535,7 @@ Flow Request::restore() {
     }
     runtime_.park_keep = -1;
     if (!room_admitted_) {
+        room_held_ = resume;
         if (const Flow flow = admit_room(); flow != Flow::proceed) {
             if (slot_source >= 0) {
                 runtime_.slot_session(slot_b).kv_trim(0);
@@ -621,6 +623,7 @@ Flow Request::restore() {
             resume = 0;
             from_live = false;
             // Re-verify admitted KV backing (and fail closed if a failed mount trimmed or poisoned an arena).
+            room_held_ = resume;
             if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
         }
     }

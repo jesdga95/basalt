@@ -14,8 +14,9 @@ Flow SessionRequest::admit_room() {
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
     const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
+    const int64_t cold = cold_tokens(b);
     mark_first_phase(FirstTokenTiming::Other);
-    const basalt::model::Result r = batch ? rt_.pool_admit(b, want) : rt_.pool_back(b, want, b != 0);
+    const basalt::model::Result r = batch ? rt_.pool_admit(b, want, cold) : rt_.pool_back(b, want, b != 0, /*force_yield=*/false, cold);
     mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) {
         runtime_.admit_backed = want;
@@ -40,18 +41,23 @@ Flow SessionRequest::admit_room() {
 }
 
 // The most of this prompt that a conversation held here covers, as restore() will look for it: the session's own (or its
-// slot's) and its checkpoints, the other slots' where they can be copied, the parked ones and the stored ones.
-int64_t SessionRequest::held_tokens() {
+// slot's) and its checkpoints, the other slots' where they can be copied, the parked ones and the stored ones. `source`
+// gets the slot it would be copied from (-1: none).
+int64_t SessionRequest::held_tokens(int* source) {
+    if (source != nullptr) *source = -1;
     if (runtime_.o.prompt_cache <= 0) return 0;
     const uint64_t adapter = adapter_wanted();
     const int own = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
     const bool in_own = runtime_.slot0_solo() && own > 0;
     const bool copies = runtime_.slots_copy_checkpoints();
     int64_t most = 0;
+    int from = -1;
     const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, int copied_from) {
         if ((int64_t) held.size() > most && starts_with(held, imgs) &&
-            (copied_from < 0 || runtime_.slot_copy_possible(copied_from, (int64_t) held.size())))
+            (copied_from < 0 || runtime_.slot_copy_possible(copied_from, (int64_t) held.size()))) {
             most = (int64_t) held.size();
+            from = copied_from;
+        }
     };
     const auto chain = [&](const std::vector<ConvCheckpoint>& checks, int copied_from) {
         for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from);
@@ -67,10 +73,25 @@ int64_t SessionRequest::held_tokens() {
         if (mine || (!in_own && !sl.active && runtime_.slots_share_cells())) offer(sl.ids, sl.imgs, mine ? -1 : b);
         chain(sl.checks, mine ? -1 : b);
     }
-    most = std::max(most, runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens);
+    int64_t tiers = runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens;
     if (runtime_.disk.enabled())
-        most = std::max(most, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
-    return most;
+        tiers = std::max(tiers, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
+    if (source != nullptr && tiers <= most) *source = from;   // restore() takes a slot's start before an equal parked one
+    return std::max(most, tiers);
+}
+
+// The prompt tokens the request will read, for its admission in slot `b` (waive_park_grace). restore() says what it found
+// (room_held_). An admission before it looks here, as slot `b`'s request, and the slot the prompt's start would be copied
+// from stays (park_keep): the copy comes after the room. A prompt under a chunk is not looked up: its length answers.
+int64_t SessionRequest::cold_tokens(int b) {
+    if (room_held_ >= 0) return n - room_held_;
+    if (!Runtime::waive_park_grace(n, runtime_.slot_session(b).prefill_window_rows())) return n;
+    ids32.assign(ids.begin(), ids.end());
+    const int active = rt_.active_slot();
+    rt_.set_active(b);
+    const int64_t held = held_tokens(&runtime_.park_keep);
+    rt_.set_active(active);
+    return n - held;
 }
 
 // The refusal of a request that names pictures a read from `from` on needs the rows of: their places, for the server to

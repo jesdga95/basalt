@@ -122,6 +122,7 @@ protected:
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
     bool room_admitted_{true};
+    int64_t room_held_{-1};   ///< the prompt tokens restore() has a source for at its admit_room() (-1: not looked for yet)
     Clock::time_point restore_t0{};
     int64_t read_from{};
 

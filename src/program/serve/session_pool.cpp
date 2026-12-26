@@ -318,8 +318,8 @@ bool SessionRuntime::release_partials(int b) {
 /// read that gave way has not reached (pool_trim_partials). Refused when none is left to go; an error when a window
 /// beside one's write failed (pool_park). `force_yield`: a preempted slot resumes (it needs the cells, not the experts'
 /// room): if the pool already backs it no idle conversation moves; otherwise eligible idle conversations leave one at a
-/// time, stopping as soon as the back fits, before the short path offers every idle conversation.
-basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield) {
+/// time, stopping as soon as the back fits, before the short path offers every idle conversation. `cold`: pool_yield's.
+basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield, int64_t cold) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     bool failed = false;
     basalt::model::Result r;
@@ -348,7 +348,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             basalt::log::info("basalt serve", "KV pool: %d idle conversation%s left VRAM for a resume (%s)", parked,
                               parked == 1 ? "" : "s", s.kv_pool_line().c_str());
     } else {
-        const bool yielded = pool_yield(b, positions, solo, failed);
+        const bool yielded = pool_yield(b, positions, solo, cold, failed);
         if (failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
         if (r.ok() && yielded) s.kv_room_take();
@@ -381,10 +381,11 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
 /// The room of a batch admission's prompt and first window in slot `b`. Refused while running slots wait for room or none
 /// is left to take, but not before it asked preempt_for: one starved slot must not park every longer admission in BWAIT.
 /// With no slot running, whose end would give room back, the reads that gave way (to this very request, it may be) leave
-/// VRAM like idle conversations: waiting for one could have two of them wait for each other.
-basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions) {
+/// VRAM like idle conversations: waiting for one could have two of them wait for each other. `cold` counts for the first
+/// back only: a refused one has offered every idle conversation, whatever its grace.
+basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions, int64_t cold) {
     basalt::model::Result r{basalt::model::Status::Refused, "running slots wait for room"};
-    if (pool_waiting() == 0) r = pool_back(b, positions, b != 0);
+    if (pool_waiting() == 0) r = pool_back(b, positions, b != 0, /*force_yield=*/false, cold);
     if (r.status == basalt::model::Status::Refused) r = preempt_for(b, positions, r);
     if (r.status == basalt::model::Status::Refused && !batch_running() && release_partials(b)) r = pool_back(b, positions, b != 0);
     return r;
@@ -394,19 +395,23 @@ basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions) {
 /// conversations other than b's leave VRAM, the longest idle first, so that cached KV never holds the card that the
 /// experts give up to running conversations - each to RAM or the disk tier: one neither keeps stays (pool_park's
 /// yield), since its next turn would read it all again, and is not offered again in that idle spell (park_refused).
-/// True when one left: the experts then take the room the back leaves. `failed`: a window beside a write failed
-/// (pool_park), and no other conversation leaves.
-bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& failed) {
+/// True when one left: the experts then take the room the back leaves. `cold`: the prompt tokens read after the back (0:
+/// none). `failed`: a window beside a write failed (pool_park), and no other conversation leaves.
+bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, int64_t cold, bool& failed) {
     // An idle conversation keeps its KV until the work beside it has run kParkAfterBusy seconds (state.hpp): until then
     // the cells a back needs come from the expert cache, a few slots against moving the conversation out and back at its
-    // next turn (both stall the running slot, and each move halves the expert cache for a moment). Past that time it goes
-    // before the expert cache, as the design says; one no tier keeps stays (pool_park's yield).
-    const double now = busy_now();
-    std::vector<std::pair<double, int>> idle;
-    for (const auto& it : pool_idle(b, solo))
-        if (now - it.first >= kParkAfterBusy || idle_expired(it.second)) idle.push_back(it);
-    if (idle.empty()) return false;
+    // next turn (both stall the running slot, and each move halves the expert cache for a moment). Past that time, or
+    // before a prompt with a full chunk to read (waive_park_grace), it goes before the expert cache, as the design says;
+    // one no tier keeps stays (pool_park's yield), and so does the one the request copies its start from (park_keep).
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
+    const double now = busy_now();
+    const bool waived = waive_park_grace(cold, s.prefill_window_rows());
+    std::vector<std::pair<double, int>> idle;
+    for (const auto& it : pool_idle(b, solo)) {
+        if (park_keep >= 0 && std::max(it.second, 0) == park_keep) continue;   // (the solo session, -1, is slot 0's)
+        if (waived || now - it.first >= kParkAfterBusy || idle_expired(it.second)) idle.push_back(it);
+    }
+    if (idle.empty()) return false;
     int parked = 0;
     for (const auto& it : idle) {
         if (s.kv_room_wanted(positions) == 0) break;
@@ -430,13 +435,15 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
 bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     if (s.prompt_room_wanted(tokens) == 0) return true;
+    const bool waived = waive_park_grace(tokens, s.prefill_window_rows());
     int parked = 0;
     bool ok = true;
     for (const auto& it : pool_idle(b, b != 0)) {
-        // the same grace as pool_yield: a conversation idle for less than kParkAfterBusy keeps its KV, and the read borrows the
-        // experts' slots for its buffers as it does with no idle conversation beside it (a request's first read is a few tokens:
-        // evicting for it cost the other session a restore at every turn)
-        if (!idle_expired(it.second) && (park_refused(it.second) || busy_now() - it.first < kParkAfterBusy)) continue;
+        // the same grace as pool_yield, waived for a full chunk: beside a shorter read a conversation idle for less than
+        // kParkAfterBusy keeps its KV, and the read borrows the experts' slots for its buffers as it does with no idle
+        // conversation beside it (evicting for a few tokens cost the other session a restore at every turn)
+        const bool grace = !waived && busy_now() - it.first < kParkAfterBusy;
+        if (!idle_expired(it.second) && (park_refused(it.second) || grace)) continue;
         bool beside_failed = false;
         const bool left = pool_park(it.second, true, &beside_failed);
         ok = !beside_failed;

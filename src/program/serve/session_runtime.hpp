@@ -180,9 +180,10 @@ public:
     bool pool_park(int b, bool yield, bool* failed = nullptr, int requester = -1);
     bool pool_trim_partials(int b);
     bool release_partials(int b);
-    basalt::model::Result pool_admit(int b, int64_t positions);
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false);
-    bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
+    /// `cold`: the prompt tokens an admission will read, for waive_park_grace (0: no prompt read follows the back).
+    basalt::model::Result pool_admit(int b, int64_t positions, int64_t cold = 0);
+    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, int64_t cold = 0);
+    bool pool_yield(int b, int64_t positions, bool solo, int64_t cold, bool& failed);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
@@ -378,7 +379,8 @@ private:
     void shift_media(int64_t delta) override {
         for (Block& b : blocks_) b.at += delta;
     }
-    int64_t held_tokens();
+    int64_t held_tokens(int* source = nullptr);
+    int64_t cold_tokens(int b);
     std::string rows_needed(int64_t from) const;
     Flow admit_room() override;
     Flow decode() override;
