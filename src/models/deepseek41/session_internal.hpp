@@ -311,12 +311,9 @@ private:
             const bool ok = body();
             cudaGraph_t g = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
-            if (!ok || ce != cudaSuccess) {
-                if (g) cudaGraphDestroy(g);
-                return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
-            }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
-            cudaGraphDestroy(g);
+            const cudaError_t ci = ok && ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority) : ce;
+            if (g) cudaGraphDestroy(g);
+            if (!ok) return false;
             if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
                 (void) cudaGetLastError();
                 exec = nullptr;
@@ -324,12 +321,11 @@ private:
                 basalt::log::warn("basalt deepseek41", "no device memory for a window's graph: its kernels are launched one by one");
                 return body();
             }
-            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
+            if (ci != cudaSuccess) return fail(std::string("graph capture: ") + cudaGetErrorString(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
     }
-    static constexpr int kGraphPause = 4096;   ///< launches without a graph before a full card is asked for one again
     int graph_pause_ = 0;
 
     int graph_row(int T) const { return T - 1; }

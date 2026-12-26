@@ -158,6 +158,7 @@ struct DsparkDrafter::Impl {
     std::string kept_note;
     uint64_t bytes_taken = 0;
     int64_t blocks = 0;
+    int graph_pause = 0;   // kGraphPause
     double ms_body = 0, ms_head = 0;
 
     explicit Impl(const DsModel& m) : main(m) {}
@@ -189,6 +190,11 @@ struct DsparkDrafter::Impl {
     // Captures `body` into `exec` once, then launches the instance.
     template <class F>
     bool launch(cudaGraphExec_t& exec, F&& body, std::string& err) {
+        if (!exec && graph_pause > 0) {
+            --graph_pause;
+            body();
+            return true;
+        }
         if (!exec) {
             if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
                 err = "dspark: cannot begin a graph capture";
@@ -202,6 +208,7 @@ struct DsparkDrafter::Impl {
             if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
                 (void) cudaGetLastError();
                 exec = nullptr;
+                graph_pause = kGraphPause;
                 body();
                 return true;
             }
