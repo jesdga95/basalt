@@ -249,7 +249,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!basalt::kernels::native_mmvq_supported(tensor.type)) continue;
                 // the file keeps an unquantized key here, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
-                if (!ref.quantized() || tensor.shape.size() != 2 ||
+                // A BF16 (type 30) projection is unquantized in the canonical table, but its GGUF blocks are
+                // the raw BF16 values the native kernel reads directly; every other unquantized form is not a
+                // native matrix.
+                if ((!ref.quantized() && tensor.type != 30) || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;

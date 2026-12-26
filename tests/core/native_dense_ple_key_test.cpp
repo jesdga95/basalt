@@ -6,6 +6,7 @@
 //      still gets its native upload.
 //   2. A quantized key row (a shape-only row) + a Q8_0 source key: the key stays skipped and is served natively.
 //   3. index_code_bits on a missing row and a missing index.
+//   4. A BF16 (type 30) attn_k projection: unquantized in the canonical table, served natively from the GGUF blocks.
 // Synthetic files at small dimensions; needs a CUDA device for the arena (exits 77 without one).
 #include "basalt/models/builtin.hpp"
 #include "gguf_fixture.hpp"
@@ -49,6 +50,7 @@ struct TempDir {
 
 const char* KEY = "blk.1.ple_key.weight";
 const char* QKV = "blk.0.attn_qkv.weight";
+const char* ATTN_K = "blk.11.attn_k.weight";   // a BF16 (type 30) attention projection, as in #3902
 constexpr uint64_t NE0 = 256, NE1 = 4;
 
 std::vector<fixture::Kv> arch_keys() {
@@ -60,16 +62,16 @@ std::vector<fixture::Kv> arch_keys() {
 
 // A shape-only quantized row (what the converter writes for a tensor the source tensors serve) and, with `bf16_key`,
 // the key as a raw BF16 row (index kind 4) in dense.bin.
-void write_pack(const fs::path& dir, bool bf16_key) {
+void write_pack(const fs::path& dir, bool bf16_key, const char* bf16_name = KEY) {
     fs::create_directories(dir);
     const uint64_t key_bytes = NE0 * NE1 * 2;
     std::string idx = "# align 256 pool " + std::to_string(bf16_key ? 2048 + 256 : 256) + " tensors 2\n";
     idx += std::string(QKV) + " 0 0 0 0 0 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
     if (bf16_key)
-        idx += std::string(KEY) + " 0 4 0 " + std::to_string(key_bytes) + " 256 " + std::to_string(key_bytes) +
+        idx += std::string(bf16_name) + " 0 4 0 " + std::to_string(key_bytes) + " 256 " + std::to_string(key_bytes) +
                " 256 4 0 0 1 0 0 0 0 0 0 0\n";
     else
-        idx += std::string(KEY) + " 0 0 0 0 256 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
+        idx += std::string(bf16_name) + " 0 0 0 0 256 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
     std::ofstream(dir / "index.txt", std::ios::binary) << idx;
     std::vector<char> bytes(bf16_key ? key_bytes : 16);
     for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (char) fixture::pattern(9, i);
@@ -170,6 +172,23 @@ int main() {
         std::set<std::string> skip{QKV};
         check(NativeDense::keep_unquantized_ple_key(pack_of(tmp.path / "none"), skip, err) && skip.size() == 1,
               "no key in the skip set: the index is not read");
+    }
+
+    std::printf("4. BF16 attn_k projection: native, not refused\n");
+    {
+        const fs::path pack = tmp.path / "bf16k";
+        write_pack(pack, true, ATTN_K);   // a BF16 index row for the attention projection
+        const std::string shard = (tmp.path / "bf16k.gguf").string();
+        fixture::write(shard, arch_keys(), {{QKV, {NE0, NE1}, 8, 1}, {ATTN_K, {NE0, NE1}, 30, 2}});
+        Loaded l;
+        load(pack, shard, l);
+        check(l.ok, "the pack with a BF16 attn_k loads " + l.err);
+        check(l.skip.count(ATTN_K) == 1, "attn_k stays skipped for the arena");
+        const auto* k = l.wt.find(ATTN_K);
+        check(k && !k->quantized() && k->native_data && k->native_type == 30, "attn_k is served natively as BF16");
+        const auto* q = l.wt.find(QKV);
+        check(q && q->native_data && q->native_type == 8, "qkv still served natively (Q8_0)");
+        check(l.dense.tensor_count() == 2, "two native matrices");
     }
 
     std::printf(g_fail ? "native_dense_ple_key_test: %d FAILED\n" : "native_dense_ple_key_test: all passed\n", g_fail);
