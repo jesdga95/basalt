@@ -57,11 +57,11 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 ## Prompt path
 
-Prompt chunks run MMQ products (q8_1, int8 mma, fp32 accumulation). Against decode they change numerics:
+Prompt chunks run INT8 tensor-core products (`moe_iq` with per-32 INT8 activations and fp32 accumulation for IQ/`Q2_K` routed experts; MMQ `q8_1` for other formats and multi-card peer/split paths). Against decode they change numerics:
 
 | Part | Change |
 |---|---|
-| Routed experts in prompt chunks | a different int8 reduction order |
+| Routed experts in prompt chunks | different int8 activation quantization and reduction order (`moe_iq` per-32 INT8 vs MMQ `q8_1`) |
 | Shared expert | about 1e-3 per layer |
 | Attention projections | about 2e-3 relative RMS per layer |
 | Compressed rows | the same packed rows as decode (bitwise on random inputs); selected ids identical |
@@ -176,6 +176,8 @@ On WikiText-2 it scored **3.3746 PPL** (100 chunks, 25,500 scored tokens, one to
 The [published reference](quality.md#the-bf16-reference) is **1017 BF16**. Against it, mean KLD was 0.39776
 (median 0.10294, p99 3.6053) and top-1 agreement was 80.24%. These measure both the checkpoint change and
 quantization. Isolating quantization error requires a 1214 reference.
+
+Switching IQ/`Q2_K` prompt routed experts from `moe_mmq` to the INT8 tensor-core `moe_iq` kernel stays within noise against `dsv41-bf16-base.kld` (SHA-256 `f3b1a7e2d6d9ab47b98f7c18de8558a2455f907aae2f26dd53144f484aa63608`, 100 chunks / 25,500 rows, `--kv fp8 --diag-tier-frozen`, pinned placement 235 VRAM / 149 RAM homes per layer, 80.7% VRAM / 19.3% CPU): mean KLD `0.40044 -> 0.40036` (paired `-0.00008`, chunk-paired bootstrap 95% CI `-0.00221` to `+0.00209`), median `0.10587 -> 0.10511`, p99 `3.6537 -> 3.6388`, top-1 `80.23% -> 80.17%` (`-0.06` pp, 95% CI `-0.29` to `+0.16`), and PPL `3.3791 -> 3.3844` (ratio `1.00158`, 95% CI `0.99846` to `1.00471`).
 
 One cold decode run on an RTX 5090 at 400 W and RTX 5060 Ti at 180 W, 121 GiB RAM, FP8 KV, default drafting.
 The quality and decode runs both placed 37 experts per layer on the main card, 45 on the peer, 302 in RAM and none on disk.
