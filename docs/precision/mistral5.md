@@ -46,9 +46,10 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   ([the model page](../models/mistral5.md#prompt-and-decode)). A prompt chunk's DeltaProduct scan sums a row's dot products of
   the state in a different order from a window's scan (all of a row's dots together, the steps' coupling from the rows' inner
   products), so a prompt's states and a window's differ in the last FP32 bits; both are within 1e-6 of an FP64 reference.
-- **System prompt's checkpoint:** With one slot on one card, a text prompt with more than 128 tokens to read up to the system prompt's end is not
-  split there: the checkpoint keeps the state the pass computed up to that row, and the first chat's logits do not depend on it.
-  Other reads, and all with `--reproducible`, are split at that row. A chat that resumes runs its own rows in other passes than a
+- **System prompt's checkpoint:** With one slot, not in tensor-parallel mode, a text prompt with more than 128 tokens to read up to the system
+  prompt's end is not split there where it is read in chunks: the checkpoint keeps the state the pass computed up to that row, and
+  the first chat's logits do not depend on it. Where it runs as decode windows, a window ends at that row; the logits are the same
+  while the experts sit in the same places. Other reads, and all with `--reproducible`, are split at that row. A chat that resumes runs its own rows in other passes than a
   full read, so its state and logits are rounded differently. Measured on Basalt-Ada, RTX 4090, KLD against the full read from the top 20:
   with 13 further rows 0.0066, where a split read gives 0.0015 (46 chats); with 493 or more 0.0086 against 0.0088, no
   difference measured (166 chats).

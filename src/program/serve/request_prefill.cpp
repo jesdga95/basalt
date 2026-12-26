@@ -140,8 +140,8 @@ Flow Request::read_prompt() {
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
-    // The end of the system prompt needs no stop of its own where the model saves its state on the way. A part short enough
-    // to be read as decode windows keeps the stop, and so does --reproducible: a chat that resumes at the checkpoint then
+    // The end of the system prompt needs no stop of its own where the model saves its state on the way (a read that runs as
+    // decode windows ends one there by itself). A part of kWindowReadMax rows or fewer keeps the stop, and so does --reproducible: a chat that resumes at the checkpoint then
     // reads its rows in the same pieces as this one.
     root_inside = root_at - at > kWindowReadMax && root_at < (turn_at > 0 ? turn_at : n - 1) && ppl == nullptr && !runtime_.o.reproducible &&
                           runtime_.o.batch == 1 &&
