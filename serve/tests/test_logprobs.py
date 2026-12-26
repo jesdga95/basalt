@@ -151,6 +151,21 @@ class ChannelRules(unittest.TestCase):
                     self.assertEqual([(ch, e["token"]) for ch, e, _ in out],
                                      [("reasoning", "plan"), ("reasoning", gap), ("content", "answer")])
 
+    def test_split_reasoning_close_and_next_opener_share_a_token(self):
+        from serve.models.deepseek41 import DeepseekParser
+
+        parser = DeepseekParser(thinking=True, tools=[{"name": "read"}])
+        channels = logprobs.Channels(True)
+        text, tokens = [], []
+        for piece in ("plan", " ", "</th", "ink><"):
+            before = parser.state
+            events = parser.feed(piece)
+            text.extend(ev.text for ev in events if ev.kind == "reasoning")
+            entries = channels.token(lp(piece), before, parser.state, events)
+            tokens.extend(e["token"] for ch, e, _ in entries if ch == "reasoning")
+        self.assertEqual("".join(text), "plan ")
+        self.assertEqual("".join(tokens), "".join(text))
+
     def test_held_literal_before_a_complete_reasoning_close(self):
         from serve.models.mistral5 import Mistral5Parser
 

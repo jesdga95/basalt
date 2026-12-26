@@ -126,10 +126,12 @@ class Channels:
         if state0 == "reasoning" and state1 != "reasoning":
             if not any(ev.kind == "reasoning" and ev.text for ev in evs):
                 self.pending.clear()
-            elif entry is not None and ">" in entry["token"] and "<" not in entry["token"]:
-                # Only a closing fragment can have an earlier '<' in pending. A whole close
-                # can release a literal '<' belonging to the reasoning itself.
-                self._drop_tag(entry, keep_text=True)
+            elif entry is not None:
+                # A token can end one tag and start another. Ignore any '<' after the first '>'
+                # when deciding whether the closing tag began in an earlier token.
+                prefix, end, _ = entry["token"].partition(">")
+                if end and "<" not in prefix:
+                    self._drop_tag(entry, keep_text=True)
             entry = None                                 # the thinking's close: in neither text
         elif state0 not in _FRAMING_STATES and state1 in _FRAMING_STATES:
             if state0 in ("content", "literal_call") and not any(ev.kind == "content" and ev.text for ev in evs):
