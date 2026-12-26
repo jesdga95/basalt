@@ -8,9 +8,13 @@
 // segment's attention reading and writing its own session's caches.
 #pragma once
 
+#include "basalt/core/cell_copy.hpp"
+
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_map.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/tier_reports.hpp"
@@ -44,6 +48,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::gemma4 {
@@ -102,6 +107,7 @@ struct Drafts {
     float* lp_h = nullptr;          // pinned: each draft's log probability row
     std::map<int, core::CapturedGraph> graphs;
     std::set<int> direct;
+    std::set<int> nocapture;        // draft counts whose graph found no device memory: they run direct
     int pending = 0;
 };
 
@@ -124,6 +130,7 @@ protected:
     cudaStream_t batch_stream() const override { return stream_; }
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
+    bool batch_end(std::optional<cudaError_t> synced) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
@@ -169,8 +176,13 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override { return true; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
+    uint64_t kv_room_wanted(int64_t positions) override;
+    void kv_room_take() override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
@@ -184,6 +196,7 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
 
 private:
+    bool cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const;
     static model::Result stale() {
         return {model::Status::Error, "gemma4: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
@@ -215,6 +228,12 @@ private:
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: full layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
+    std::set<uint64_t> nocapture_;                     // the shapes whose graph found no device memory: they run direct
+    bool no_graph_noted_ = false;                      // the warning below was given
+    void note_no_graph() {
+        if (!std::exchange(no_graph_noted_, true))
+            basalt::log::warn("basalt gemma4", "no device memory for a window's graph: such windows run without one, a little slower");
+    }
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
     float* lp_ = nullptr;
@@ -226,6 +245,8 @@ private:
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
+    int64_t cells_valid_ = 0;                // completed contiguous cells; history alone does not establish them
+    std::vector<std::pair<Session*, int64_t>> batch_cells_;
     bool stale_ = false;
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
     int32_t* d_hist_ = nullptr;

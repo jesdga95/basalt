@@ -48,9 +48,10 @@ class Up(unittest.TestCase):
         self.addCleanup(self.httpd.shutdown)
         self.addCleanup(self.httpd.server_close)
 
-    def call(self, method, path, body=None):
+    def call(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
-        c.request(method, path, json.dumps(body) if body is not None else None, {"Content-Type": "application/json"})
+        hdrs = {"Content-Type": "application/json", **(headers or {})}
+        c.request(method, path, json.dumps(body) if body is not None else None, hdrs)
         r = c.getresponse()
         data = r.read()
         c.close()
@@ -103,6 +104,48 @@ class Loading(Up):
         self.assertEqual(status, 503)
         self.assertEqual(r.getheader("Retry-After"), "5")
         self.assertIn("starting", body["error"]["message"])
+
+    def test_prometheus_metrics_answers_503_until_a_model_is_registered(self):
+        prom_accept = (
+            "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.6,"
+            "application/openmetrics-text;version=0.0.1;q=0.5,"
+            "text/plain;version=0.0.4;q=0.4,*/*;q=0.2"
+        )
+        for path, hdrs in (
+            ("/metrics?format=prometheus", None),
+            ("/metrics", {"Accept": prom_accept}),
+            ("/metrics", {"Accept": "text/plain; version=0.0.4"}),
+        ):
+            with self.subTest(path=path, headers=hdrs):
+                status, body, r = self.call("GET", path, headers=hdrs)
+                self.assertEqual(status, 503)
+                self.assertEqual(r.getheader("Retry-After"), "5")
+                self.assertIn("starting", body["error"]["message"])
+
+        self.router.shared.api_key = "k3y"
+        try:
+            status, _, _ = self.call("GET", "/metrics?format=prometheus")
+            self.assertEqual(status, 401)
+            status, body, r = self.call("GET", "/metrics?format=prometheus",
+                                        headers={"Authorization": "Bearer k3y"})
+            self.assertEqual(status, 503)
+            self.assertEqual(r.getheader("Retry-After"), "5")
+            self.assertIn("starting", body["error"]["message"])
+        finally:
+            self.router.shared.api_key = ""
+
+        self.register(0, "Alpha")
+        for path, hdrs in (
+            ("/metrics?format=prometheus", None),
+            ("/metrics", {"Accept": prom_accept}),
+        ):
+            with self.subTest(after_register=path):
+                status, body, r = self.call("GET", path, headers=hdrs)
+                self.assertEqual(status, 200)
+                self.assertIn("text/plain", r.getheader("Content-Type") or "")
+                text = body.decode("utf-8")
+                self.assertIn('basalt_requests_running{model_name="Alpha"} 0', text)
+                self.assertNotIn('model_name="Beta"', text)
 
 
 class Waiting(Up):

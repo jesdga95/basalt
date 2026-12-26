@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -46,17 +47,25 @@ void host_ranges(const TestFile& f, int threads) {
     const int file = plan.file(f.path);
     std::vector<std::vector<uint8_t>> out;
     for (const R& r : ranges) out.emplace_back(r.len + 8, (uint8_t) 0xEE);
+    std::atomic<int> completions{0};
+    auto ready = std::make_shared<std::function<void()>>([&] {
+        for (size_t i = 0; i < out.size(); ++i)
+            if (std::memcmp(out[i].data(), f.bytes.data() + ranges[i].off, ranges[i].len) != 0) return;
+        ++completions;
+    });
     for (size_t i = 0; i < out.size(); ++i) {
         LoadItem it;
         it.file = file;
         it.off = ranges[i].off;
         it.bytes = ranges[i].len;
         it.host = out[i].data();
+        it.ready = ready;
         plan.add(it);
     }
     Loader loader(threads);
     std::string err;
     check(loader.run(plan, err), "host ranges run");
+    check(completions == 1, "group completes once after every host piece lands");
     for (size_t i = 0; i < out.size(); ++i) {
         check(std::memcmp(out[i].data(), f.bytes.data() + ranges[i].off, ranges[i].len) == 0, "host range bytes");
         check(out[i][ranges[i].len] == 0xEE, "host range wrote past its end");
@@ -85,10 +94,59 @@ void coalescing(const TestFile& f) {
     gap.count = 0;
     plan.add(gap);
     check(plan.items().size() == 2 && plan.counted() == 8000, "a gap starts an item; a count of 0 adds nothing");
+    int completed = 0;
+    gap.ready = std::make_shared<std::function<void()>>([&] { ++completed; });
+    for (int i = 0; i < 2; ++i) {
+        gap.off += gap.bytes;
+        gap.host += gap.bytes;
+        plan.add(gap);
+    }
+    check(plan.items().size() == 3 && plan.items().back().bytes == 20, "coalescing respects completion groups");
     Loader loader;
     std::string err;
     check(loader.run(plan, err), "coalesced run");
+    check(completed == 1, "a coalesced group completes once");
+    check(loader.run(plan, err) && completed == 2, "each run counts its own pieces");
     check(std::memcmp(dst.data(), f.bytes.data() + 4096, 8000) == 0, "coalesced bytes");
+}
+
+// Reads whose memory another thread is still backing: they wait for it, follow a span that landed elsewhere than planned,
+// and fail the run when nothing could back it.
+void host_spans(const TestFile& f) {
+    constexpr uint64_t kBytes = (18ull << 20) + 77;
+    std::vector<uint8_t> planned(2 * kBytes, (uint8_t) 0xEE), other(kBytes + 1, (uint8_t) 0xEE);
+    for (uint8_t* second : {planned.data() + kBytes, other.data(), (uint8_t*) nullptr}) {
+        std::shared_ptr<HostSpan> spans[2];
+        LoadPlan plan;
+        for (size_t i = 0; i < 2; ++i) {
+            spans[i] = std::make_shared<HostSpan>(planned.data() + i * kBytes);
+            LoadItem it;
+            it.file = plan.file(f.path);
+            it.off = 5 + i * kBytes;
+            it.bytes = kBytes;
+            it.host = planned.data() + i * kBytes;
+            it.span = spans[i];
+            plan.add(it);
+        }
+        check(plan.items().size() == 2, "host spans: ranges of two spans stay two");
+        std::thread backing([&] {
+            for (size_t i = 0; i < 2; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                spans[i]->backed(i == 0 ? planned.data() : second);
+            }
+        });
+        Loader loader(4);
+        std::string err;
+        const bool ok = loader.run(plan, err);
+        backing.join();
+        check(ok == (second != nullptr), "host spans: a run ends as its spans were backed");
+        check(ok || err.find("host memory") != std::string::npos, "host spans: a span nothing backs is named");
+        if (!ok) continue;
+        check(std::memcmp(planned.data(), f.bytes.data() + 5, kBytes) == 0, "host spans: a span where it was planned");
+        check(std::memcmp(second, f.bytes.data() + 5 + kBytes, kBytes) == 0, "host spans: a span's bytes where it landed");
+        check(other[kBytes] == 0xEE, "host spans: a read stays in its span");
+        std::fill(planned.begin(), planned.end(), (uint8_t) 0xEE);
+    }
 }
 
 // The bar's share per destination comes from the plan: what each item counts, summed where it lands, the main card
@@ -380,10 +438,13 @@ void errors(const TestFile& f) {
         it.off = f.bytes.size() - 10;
         it.bytes = 100;
         it.host = dst.data();
+        bool finished = false;
+        it.ready = std::make_shared<std::function<void()>>([&] { finished = true; });
         plan.add(it);
         Loader loader;
         std::string err;
         check(!loader.run(plan, err) && !err.empty(), "a read past the end fails with a reason");
+        check(!finished, "a failed read does not publish its group");
     }
     {   // a file that is not there
         LoadPlan plan;
@@ -698,6 +759,7 @@ int main() {
     host_ranges(f, 1);
     host_ranges(f, 8);
     coalescing(f);
+    host_spans(f);
     shares_by_target();
     ram_table(f);
     ram_table_shared(f);

@@ -143,7 +143,15 @@ __device__ void l2_read_ahead_block(const L2Ranges& r, uint32_t* mark, uint32_t 
             const uint64_t take = min(min(o1 - o, r.n[i] - ro), (uint64_t) 32768);
             const char* src = (const char*) r.p[i] + ro;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
+            // The gate is consumed first. Keep later ranges through the intervening attention products.
+            if (i > 0) {
+                uint64_t policy;
+                asm volatile("createpolicy.fractional.L2::evict_last.L2::evict_unchanged.b64 %0, 1.0;" : "=l"(policy));
+                asm volatile("cp.async.bulk.prefetch.L2.global.L2::cache_hint [%0], %1, %2;"
+                             : : "l"(src), "r"((unsigned) take), "l"(policy) : "memory");
+            } else {
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
+            }
 #endif   // an sm_89 peer build: the main card's read-ahead never runs there
             last = src + take - 16;
             o += take;
@@ -441,6 +449,71 @@ __global__ void swa_meta_kernel(const int32_t* __restrict__ pos0, int R, int win
     meta[3 * arows + t] = pos;
 }
 
+// a STQ prompt launch's rows, gathered from the latent's FP32 rows and narrowed to fp16 for the GEMMs
+__global__ void k_gather_f32_to_f16(const float* __restrict__ x, const int32_t* __restrict__ tok,
+                                    uint16_t* __restrict__ dst, int64_t total, int n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t r = i / n;
+    const int c = (int) (i - r * n);
+    dst[i] = __half_as_ushort(__float2half_rn(x[(size_t) tok[r] * (size_t) n + (size_t) c]));
+}
+
+// the gate/up GEMM's interleaved fp32 rows (row t: gate j at 2j, up j at 2j + 1) through the clamped SwiGLU, narrowed to
+// fp16; gate capped at `limit`, up clamped to [-limit, limit] (limit 0: unclamped) -- the same clamp as the decode's
+__global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, uint16_t* __restrict__ h, int64_t n,
+                                                 float limit) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gu[2 * i], u = gu[2 * i + 1];
+    if (limit > 0.f) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+    }
+    const float v = g / (1.f + expf(-g)) * u;
+    h[i] = __half_as_ushort(__float2half_rn(v));
+}
+
+// the chunk's latent rows narrowed to fp16 once per layer: four values a thread on the fast path (a float4 load, a
+// uint2 store), one a thread otherwise
+__global__ void k_f32_to_f16_vec4_kernel(const float4* __restrict__ x, uint2* __restrict__ dst, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = x[i];
+    const __half2 h01 = __float22half2_rn(make_float2(v.x, v.y));
+    const __half2 h23 = __float22half2_rn(make_float2(v.z, v.w));
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&h01);
+    out.y = *reinterpret_cast<const uint32_t*>(&h23);
+    dst[i] = out;
+}
+
+__global__ void k_f32_to_f16_scalar_kernel(const float* __restrict__ x, uint16_t* __restrict__ dst, int64_t total) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    dst[i] = __half_as_ushort(__float2half_rn(x[i]));
+}
+
+// a launch's rows gathered from the chunk's fp16 latent rows: eight values a thread on the fast path (a uint4 load
+// and store each), one a thread otherwise
+__global__ void k_gather_f16_to_f16_vec8_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
+                                                uint4* __restrict__ dst, int64_t rows, int n8) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n8) return;
+    const int64_t r = blockIdx.y;
+    if (r >= rows) return;
+    dst[(size_t) r * (size_t) n8 + (size_t) c] = x[(size_t) tok[r] * (size_t) n8 + (size_t) c];
+}
+
+__global__ void k_gather_f16_to_f16_scalar_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ tok,
+                                                  uint16_t* __restrict__ dst, int64_t total, int n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t r = i / n;
+    const int c = (int) (i - r * n);
+    dst[i] = x[(size_t) tok[r] * (size_t) n + (size_t) c];
+}
+
 void swa_meta(const int32_t* pos0, int R, int window, int arows, int32_t* meta, void* stream) {
     if (R < 0 || R > arows || window <= 0) throw std::invalid_argument("swa_meta: invalid bounds");
     if (R == 0) return;
@@ -457,6 +530,42 @@ void weighted_sum_window(const float* const* rows, const float* w, int n_tok, in
     if (n_tok <= 0 || n <= 0) return;
     wsum_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, w, K, n, out);
     if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
+    const int64_t total = rows * n;
+    if (total <= 0) return;
+    k_gather_f32_to_f16<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, tok, dst, total, n);
+}
+
+void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream) {
+    const int64_t n = rows * n_ff;
+    if (n <= 0) return;
+    k_swiglu_interleaved_clamped_f16<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gu, h, n, limit);
+}
+
+void f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream) {
+    if (total <= 0) return;
+    if ((total & 3) == 0 && (((uintptr_t) x & 15) == 0) && (((uintptr_t) dst & 7) == 0)) {
+        const int64_t n4 = total >> 2;
+        k_f32_to_f16_vec4_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (const float4*) x, (uint2*) dst, n4);
+    } else {
+        k_f32_to_f16_scalar_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, dst, total);
+    }
+}
+
+void gather_f16_to_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
+    if (rows <= 0 || n <= 0) return;
+    if ((n & 7) == 0 && rows <= 65535 && (((uintptr_t) x_f16 & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {
+        const int n8 = n >> 3;
+        k_gather_f16_to_f16_vec8_kernel<<<dim3((unsigned) ((n8 + 255) / 256), (unsigned) rows), 256, 0,
+                                          (cudaStream_t) stream>>>((const uint4*) x_f16, tok, (uint4*) dst, rows, n8);
+    } else {
+        const int64_t total = rows * (int64_t) n;
+        k_gather_f16_to_f16_scalar_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            x_f16, tok, dst, total, n);
+    }
 }
 
 void put_words(const void* src, void* dst, int n_words, void* stream) {

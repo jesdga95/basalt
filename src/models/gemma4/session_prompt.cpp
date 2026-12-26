@@ -12,16 +12,20 @@ namespace basalt::models::gemma4 {
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
+    if (r.pos < 0 || r.pos > cells_valid_ || r.n_tokens < 0)
+        return {model::Status::Error, "gemma4: the prompt starts past valid cells"};
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    cells_valid_ = r.pos;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
-    if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
-    int windows = 0;
-    for (int t0 = 0; t0 < r.n_tokens;) {
+    if (r.beside && cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "gemma4: the session stream failed"};
+    int windows = 0, t0 = 0;
+    for (; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
@@ -60,11 +64,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         t0 += n;
         if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
-            cudaStreamSynchronize(stream_);
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+            cells_valid_ = r.pos + t0;
             r.progress(t0);
         }
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+    cells_valid_ = r.pos + t0;
     stale_ = false;
     return {};
 }
@@ -85,10 +91,12 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
+    if (pos < 0 || pos > cells_valid_) return {model::Status::Error, "gemma4: the picture starts past valid cells"};
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1 || n_rows > kChunk) return {model::Status::Error, "gemma4: a picture of more rows than a prompt chunk"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
     if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
+    cells_valid_ = pos;
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in
     std::string berr;
@@ -108,6 +116,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     win_rows_ = 0;     // no drafter state and no logits for these rows
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the picture failed"};
+    cells_valid_ = pos + n_rows;
     stale_ = false;
     return {};
 }

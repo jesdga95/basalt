@@ -17,6 +17,11 @@ static void check(bool ok, const char* what) {
 int main() {
     constexpr uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
 
+    check(resident_arena_budget(13 * GiB, 9 * GiB, true) == 9 * GiB &&
+              resident_copy_target(8 * GiB, 13 * GiB, 0, 9 * GiB, true) == 8 * GiB,
+          "a pinned arena can shrink even when the whole expert copy fits");
+    check(resident_arena_budget(13 * GiB, 9 * GiB, false) == 13 * GiB, "pageable budgets are not capped at free RAM");
+    check(resident_arena_budget(0, 9 * GiB, true) == 0, "automatic sizing has no explicit budget to reduce");
     check(resident_copy_target(13 * GiB, 14 * GiB, 0, 11 * GiB, true) == 11 * GiB,
           "a pinned budget cannot promise the whole copy above the available room");
     check(resident_copy_target(13 * GiB, 8 * GiB, 0, 11 * GiB, true) == 8 * GiB, "a smaller budget holds");
@@ -108,6 +113,12 @@ int main() {
     const auto rounded = cache.fit(1024, 767);
     check(rounded.slots == 3 && rounded.full == 1 && rounded.bytes == 1024, "round each ranked pair to its slot stride");
     check(cache.fit(1024, 0).full == 0, "the KV tail exhausts the available room");
+    const auto exact = cache.fit(1536, 767, 2);
+    check(exact.slots == 2 && exact.full == 1 && exact.bytes == 768, "an explicit count caps both bytes and slots");
+    check(cache.fit(1536, 1536, 2).full == 2, "unused room leaves the requested slots in place");
+    check(cache.fit(767, 767, 2).slots == 1, "an explicit request one byte short cannot hold both slots");
+    check(cache.fit(4096, 4096, 10).slots == 4, "a request beyond the profile ends at its last pair");
+    check(cache.fit(1536, 1536, -1).slots == 4, "automatic sizing still uses every ranked slot that fits");
     for (uint64_t budget : {0, 255, 256, 257, 767, 768, 769, 1023, 1024, 1025, 1535, 1536, 1537})
         check(cache.fit(budget, budget).slots == basalt::core::blobs_within({1, 257, 1, 512}, budget),
               "the plan matches the loader at padded slot boundaries");

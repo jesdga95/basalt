@@ -34,7 +34,7 @@ Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the
 `enable_thinking`, `reasoning_budget_tokens` (`0` = no thinking budget). Anthropic's `thinking.budget_tokens` is the same budget.
 
 llama.cpp clients also work: `POST /tokenize` (`content`, `parse_special`) and `/detokenize` (`tokens`) use the model's tokenizer, `/props` reports `chat_template_caps` for the model (tool calls, parallel calls, reasoning effort,
-system role, preserve reasoning), `chat_template_kwargs.preserve_reasoning` keeps earlier turns' thinking in the prompt, and
+system role, preserve reasoning, reasoning effort levels, reasoning effort rejected), `chat_template_kwargs.preserve_reasoning` keeps earlier turns' thinking in the prompt, and
 `reasoning_budget` is read on the chat endpoint: `0` is thinking off, `-1` is no cap at the highest effort, and N > 0 is an N-token
 budget at the level it names (up to 2048 low, up to 8192 medium, else high; DeepSeek renders medium as high, 75 of 100; Hy4-flash renders low and medium as high). When fields disagree, off from any of them wins, then
 `chat_template_kwargs.reasoning_effort`, then `reasoning_effort`, then the level a `reasoning_budget` implies, and last the entry's
@@ -46,9 +46,10 @@ its own system turn after the effort/tools turn when none leads); off by default
 Turning it on, or changing it within a conversation, changes the first system turn, so a stored conversation or its
 checkpoint misses once and the prompt is read again.
 
-When the server closes the thinking itself, the usage says why in `reasoning_wrap_up`: `budget` (the token budget was reached) or
-`loop` (a repeated token or code block). It is in `usage.completion_tokens_details` on the chat endpoint, in `usage.output_tokens_details` on
-`/v1/responses` and in `usage` on the Messages endpoint, and is absent when the thinking ended on its own. It adds no text to the reply.
+`reasoning_wrap_up` reports the first budget or loop stop in a reply: `budget` for the token budget, `loop` for a repeated
+token, the code-block limit or thinking reopened after the server closed it. It is in `usage.completion_tokens_details` on
+the chat endpoint, `usage.output_tokens_details` on `/v1/responses` and `usage` on the Messages endpoint. It is absent
+when neither stop occurred and adds no text to the reply.
 
 A conversation whose last message is the assistant's own text (no tool calls), with thinking off, is a prefill: the reply goes on
 from that text, as llama.cpp's server and Anthropic's Messages API continue it. With thinking on, or on a template whose thinking

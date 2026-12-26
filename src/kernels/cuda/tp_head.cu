@@ -42,10 +42,7 @@ tp_push_logits_f32_kernel(const float* __restrict__ local_y, float* __restrict__
 
     __syncthreads();
     if (tid == 0) {
-        __threadfence_system();
-        const uint32_t arrived = atomicAdd(head_arrive, 1u) + 1u;
-        if (arrived == (uint32_t) gridDim.x) {
-            *head_arrive = 0u;
+        if (last_arrival(head_arrive, gridDim.x)) {
             const uint64_t ep = *head_epoch + 1;
             *head_epoch = ep;
             st_release_sys_u64(peer_head_sig, ep);
@@ -208,10 +205,7 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
 
     __syncthreads();
     if (tid == 0) {
-        __threadfence_system();
-        const uint32_t arrived = atomicAdd(head_arrive, 1u) + 1u;
-        if (arrived == (uint32_t) (gridDim.x * gridDim.y)) {
-            *head_arrive = 0u;
+        if (last_arrival(head_arrive, gridDim.x * gridDim.y)) {
             *head_epoch = ep;
             st_release_sys_u64(peer_head_sig, ep);
         }
@@ -277,17 +271,13 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
             wv = warp_max_u64(wv);
             if (lane == 0) {
                 head_r0_arg[(size_t) t * TpSync::kHeadSub + sub] = wv;
-                __threadfence();
-                s_last_row = (atomicAdd(&head_row_arr[t], 1u) + 1u == (uint32_t) TpSync::kHeadSub) ? 1 : 0;
+                s_last_row = last_arrival(&head_row_arr[t], TpSync::kHeadSub) ? 1 : 0;
             }
         }
         __syncthreads();
         if (s_last_row) {
-            if (tid == 0) {
-                head_row_arr[t] = 0u;
-                spin_wait_sig(head_sig, ep, abort_flag, timeout_flag);
-            }
-            __syncthreads();
+            const bool failed = tid == 0 && !spin_wait_sig(head_sig, ep, abort_flag, timeout_flag);
+            if (__syncthreads_or(failed)) return;
             if (warp == 0) {
                 uint64_t k = 0ull;
                 if (lane < TpSync::kHeadSub) {
@@ -309,16 +299,12 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
         }
         __syncthreads();
         if (tid == 0) {
-            __threadfence();
-            s_last_row = (atomicAdd(&head_row_arr[t], 1u) + 1u == (uint32_t) TpSync::kHeadSub) ? 1 : 0;
+            s_last_row = last_arrival(&head_row_arr[t], TpSync::kHeadSub) ? 1 : 0;
         }
         __syncthreads();
         if (s_last_row) {
-            if (tid == 0) {
-                head_row_arr[t] = 0u;
-                spin_wait_sig(head_sig, ep, abort_flag, timeout_flag);
-            }
-            __syncthreads();
+            const bool failed = tid == 0 && !spin_wait_sig(head_sig, ep, abort_flag, timeout_flag);
+            if (__syncthreads_or(failed)) return;
             const int total = TpSync::kHeadSub * keep;
             for (int i = tid; i < total; i += 256) {
                 const int s = i / keep;
@@ -341,8 +327,8 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
             const uint64_t k2 = tp_head_order_key(v.z, base + 2); if (k2 > best) best = k2;
             const uint64_t k3 = tp_head_order_key(v.w, base + 3); if (k3 > best) best = k3;
         }
-        if (tid == 0) spin_wait_sig(head_sig, ep, abort_flag, timeout_flag);
-        __syncthreads();
+        const bool failed = tid == 0 && !spin_wait_sig(head_sig, ep, abort_flag, timeout_flag);
+        if (__syncthreads_or(failed)) return;
         const int v1_lo = (int) (((int64_t) sub * r1_vec) / TpSync::kHeadSub);
         const int v1_hi = (int) (((int64_t) (sub + 1) * r1_vec) / TpSync::kHeadSub);
         // rank 1's: pushed in place over P2P, or (host link) in its own order in r1_rows, placed here
@@ -365,14 +351,12 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
             wv = warp_max_u64(wv);
             if (lane == 0) {
                 head_r0_arg[(size_t) t * TpSync::kHeadSub + sub] = wv;
-                __threadfence();
-                s_last_row = (atomicAdd(&head_row_arr[t], 1u) + 1u == (uint32_t) TpSync::kHeadSub) ? 1 : 0;
+                s_last_row = last_arrival(&head_row_arr[t], TpSync::kHeadSub) ? 1 : 0;
             }
         }
         __syncthreads();
         if (s_last_row) {
-            if (tid == 0) head_row_arr[t] = 0u;
-            __syncthreads();
+            // The winning warp acquired all row partials before the block barrier.
             if (warp == 0) {
                 uint64_t k = lane < TpSync::kHeadSub ? ld_cg_u64(head_r0_arg + (size_t) t * TpSync::kHeadSub + lane) : 0ull;
                 k = warp_max_u64(k);
@@ -383,11 +367,7 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
 
     __syncthreads();
     if (tid == 0) {
-        const uint32_t done = atomicAdd(head_arrive, 1u) + 1u;
-        if (done == (uint32_t) (gridDim.x * gridDim.y)) {
-            *head_arrive = 0u;
-            *head_epoch = ep;
-        }
+        if (last_arrival(head_arrive, gridDim.x * gridDim.y)) *head_epoch = ep;
     }
 }
 
@@ -403,10 +383,24 @@ void tp_push_logits_f32(const float* local_y, float* peer_logits_dst, int T, int
         sync.head_epoch, sync.peer_head_sig, sync.head_arrive);
 }
 
-void tp_wait_logits(const TpSync& sync, void* stream) {
+// A queued DMA would still read the staging area after a timeout. Keep the
+// conditional copy on the device so captured windows need no host round trip.
+static __global__ void gather_logits(const uint32_t* timeout, const float4* staged, float4* logits,
+                                     int r0, int r1, bool striped) {
+    if (__syncthreads_or(threadIdx.x == 0 && doorbell_load_relaxed(timeout))) return;
+    const int t = blockIdx.y;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < r1 / 4; i += gridDim.x * blockDim.x)
+        logits[t * ((r0 + r1) / 4) + tp_head_gid(4 * i, 1, r0, striped) / 4] = staged[t * (r1 / 4) + i];
+}
+
+void tp_wait_logits(const TpSync& sync, void* stream, const float* staged, float* logits,
+                    int T, int r0, int r1, bool striped) {
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     launch_pdl(tp_wait_logits_kernel, dim3(1), dim3(32), 0, cs,
                sync.head_epoch, sync.head_sig, sync.d_abort, sync.d_timeout);
+    if (staged && T > 0)
+        gather_logits<<<dim3(32, T), 256, 0, cs>>>(sync.d_timeout, reinterpret_cast<const float4*>(staged),
+                                                  reinterpret_cast<float4*>(logits), r0, r1, striped);
 }
 
 void tp_head_push(const float* local_y, float* peer_logits_dst, const int32_t* keep_d,

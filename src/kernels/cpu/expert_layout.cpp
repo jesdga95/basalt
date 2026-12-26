@@ -367,9 +367,9 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     return true;
 }
 
-static bool can_halve_ff() {
-    if (!g_layout.native || g_layout.fmt.empty()) return false;
-    for (const auto& f : g_layout.fmt) {
+static bool can_halve_ff(const ExpertLayout& full) {
+    if (!full.native || full.fmt.empty()) return false;
+    for (const auto& f : full.fmt) {
         if (f.gu_type != 40 || f.up_type != 40 || f.d_type != 40) return false;
         if (f.n_embd != 2048 || f.n_ff != 512) return false;
         if (f.tail != 16) return false;
@@ -377,17 +377,17 @@ static bool can_halve_ff() {
     return true;
 }
 
-bool expert_layout_halve_ff(std::string& err) {
-    if (!can_halve_ff()) {
+bool expert_layout_halved(const ExpertLayout& full, ExpertLayout& half, std::string& err) {
+    if (!can_halve_ff(full)) {
         err = "the experts are not all NVFP4 2048 x 512, the only experts it splits";
         return false;
     }
-    ExpertLayout L = g_layout;
+    ExpertLayout L = full;
     L.max_blob = 0;
     uint64_t at = 0;
     const uint64_t ne = (uint64_t) L.n_expert;
     for (int64_t l = 0; l < L.n_layers; ++l) {
-        const auto& old = g_layout.fmt[(size_t) l];
+        const auto& old = full.fmt[(size_t) l];
         NativeFmt f;
         if (!native_fmt(old.gu_type, old.d_type, old.n_embd, old.n_ff / 2, f, err, old.swiglu_limit, old.up_type))
             return false;
@@ -398,9 +398,14 @@ bool expert_layout_halve_ff(std::string& err) {
         at += f.bytes * ne;
     }
     L.total = at;
-    g_layout = std::move(L);
+    half = std::move(L);
     return true;
 }
+
+bool expert_layout_halve_ff(std::string& err) { return expert_layout_halved(g_layout, g_layout, err); }
+
+ExpertLayoutScope::ExpertLayoutScope(ExpertLayout layout) : before_(std::move(layout)) { std::swap(g_layout, before_); }
+ExpertLayoutScope::~ExpertLayoutScope() { std::swap(g_layout, before_); }
 
 // ---- the column-major MXFP4 W_down (mxfp4_avx512.hpp): plain bytes, so every build has it ----
 bool mxfp4_sparse_down_fits(int n_embd, int n_ff) noexcept {

@@ -1,4 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 
@@ -111,11 +113,11 @@ int64_t stream_all_min_for_gbps(double gbps, int64_t base, int64_t cap) {
 // The current card's host-to-device rate the plans use: the startup probe's best burst, or under --reproducible the
 // link the driver reports (generation and width, never timed) times what a copy reaches of it, so every start plans the
 // same.  `how` (when given) says which, for the log; 0 when neither can say.
-double link_gbps(bool reproducible, std::string* how) {
+double link_gbps(bool reproducible, std::string* how, const std::function<void()>& quiet) {
     if (!reproducible) {
-        if (how == nullptr) return basalt::core::probe_h2d_gbps();
+        if (how == nullptr) return basalt::core::probe_h2d_gbps(nullptr, quiet);
         std::string bursts;
-        const double gbps = basalt::core::probe_h2d_gbps(&bursts);
+        const double gbps = basalt::core::probe_h2d_gbps(&bursts, quiet);
         *how = "best of " + bursts;
         return gbps;
     }
@@ -129,5 +131,14 @@ double link_gbps(bool reproducible, std::string* how) {
     return basalt::core::device_rates(dev).link_bytes * kCopyShare / 1e9;
 }
 
+bool peer_moe_tail_ok() {
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    for (size_t l = 0; l < lay.fmt.size(); ++l) {
+        const auto& f = lay.fmt[l];
+        if (!basalt::kernels::dec_moe_layer_ok(f, true)) return false;
+        if (f.gu_act == basalt::kernels::cpu::kNativeActF32 && lay.has_per_expert((int) l)) return false;   // mixed-rate layers stay host-planned
+    }
+    return true;
+}
 
 }  // namespace

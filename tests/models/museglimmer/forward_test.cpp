@@ -7,8 +7,10 @@
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <cuda_runtime.h>
 
@@ -53,7 +55,7 @@ int main(int argc, char** argv) {
         model::LoadRequest one;
         one.sessions = 1, one.spec = mg::kRows, one.draft = true;
         const int wide = mg::verify_rows(synthetic, one, false);
-        check(wide == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows, "only a single card expands lookup");
+        check(wide == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows, "one card expands lookup, a split needs a device pair");
         check(mg::pool_fixed_bytes(g, true, wide) - mg::pool_fixed_bytes(g, true) ==
                   (uint64_t) (wide - mg::kRows) * g.n_vocab * sizeof(float), "extra lookup logits fit beside the same draft rings");
         one.sessions = 2;
@@ -61,7 +63,12 @@ int main(int argc, char** argv) {
         one.sessions = 1, one.spec = 8;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "a shorter draft keeps the block width");
         one.spec = mg::kRows, synthetic.has_stq = true;
-        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ keeps the block width");
+        check(mg::verify_rows(synthetic, one, false) == 2 * mg::kRows, "STQ checks two blocks of lookup");
+        check(mg::pool_fixed_bytes(g, true, 2 * mg::kRows) - mg::pool_fixed_bytes(g, true) ==
+                  (uint64_t) mg::kRows * g.n_vocab * sizeof(float), "STQ lookup reserves one more block of logits");
+        one.sessions = 2;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ batch slots keep the block width");
+        one.sessions = 1;
         synthetic.has_stq = false, synthetic.mx8 = true;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "an 8-bit pack keeps the block width");
         synthetic.mx8 = false;
@@ -85,6 +92,37 @@ int main(int argc, char** argv) {
                   mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false) ==
                       mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true),
               "packs without a drafter match regardless of the drafter flag");
+        // Device-dependent single-card placement (shared_bytes -> window GEMM occupancy)
+        {
+            g.swa.assign((size_t) g.n_layers, true);
+            for (int l = 3; l < g.n_layers; l += 4) g.swa[(size_t) l] = false;
+            const uint64_t te_bytes = (uint64_t) kernels::nvfp4p::bytes(g.vocab_rows(), g.n_embd);
+            mg::TensorRef te;
+            te.name = "token_embd.weight";
+            te.type = 45;
+            te.bytes = te_bytes;
+            synthetic.tensors[te.name] = te;
+            model::LoadRequest pl_req;
+            pl_req.sessions = 1;
+            pl_req.draft = false;
+            const int64_t pl_ctx = 8192;
+            const uint64_t w_all = mg::packed_card_weight_bytes(synthetic, pl_req, pl_ctx);
+            const uint64_t embd_vram = core::cuda_malloc_bytes(te_bytes);
+            const mg::SingleCardPlacement fit =
+                mg::plan_single_card_placement(synthetic, pl_req, pl_ctx, mg::KvType::I8, 64ull << 30, true, te_bytes * 2);
+            const uint64_t need = w_all + fit.workspace + fit.reserve + fit.conv;
+            check(!fit.map_embd_host && fit.workspace > 0 && fit.gpu_weights == w_all,
+                  "plan_single_card_placement keeps token_embd on GPU when card fits");
+            const mg::SingleCardPlacement tight_ok =
+                mg::plan_single_card_placement(synthetic, pl_req, pl_ctx, mg::KvType::I8, need - 1, true, te_bytes);
+            check(tight_ok.map_embd_host && tight_ok.host_embedding == te_bytes &&
+                      tight_ok.gpu_weights == w_all - embd_vram,
+                  "plan_single_card_placement maps token_embd on tight card at pinnable cutoff");
+            const mg::SingleCardPlacement tight_zero =
+                mg::plan_single_card_placement(synthetic, pl_req, pl_ctx, mg::KvType::I8, need - 1, true, uint64_t{0});
+            check(!tight_zero.map_embd_host && tight_zero.host_embedding == 0 && tight_zero.gpu_weights == w_all,
+                  "plan_single_card_placement respects known-zero pinnable budget on tight card");
+        }
     }
     const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
     bool own_rounding = false;   // an STQ or 8-bit pack: its own rounding, not the frozen tokens' NVFP4

@@ -40,6 +40,11 @@ inline void count_look(uint16_t& looks) {
     if (looks < kLookCap) ++looks;
 }
 
+/// A recent hit is worth two extra lookups for replacement only. Zero is an untouched slot.
+inline uint16_t look_score(uint16_t looks, uint64_t stamp, uint64_t now, uint64_t recent_span) {
+    return stamp && recent_span && now - stamp <= recent_span ? (uint16_t) (looks + 2) : looks;
+}
+
 /// With victims picked by use: whether a slot whose expert has `looks_a` lookups and was last used at `stamp_a` gives way
 /// before one with `looks_b` and `stamp_b`. Fewer lookups first; the one used longest ago among equals.
 inline bool yields_before(uint16_t looks_a, uint64_t stamp_a, uint16_t looks_b, uint64_t stamp_b) {
@@ -96,6 +101,92 @@ inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_lay
     if (n_layers <= 0 || total_layers <= n_layers) return whole_room;
     const uint64_t n = (uint64_t) n_layers, t = (uint64_t) total_layers;
     return (whole_room / t) * n + (whole_room % t) * n / t;
+}
+
+/// Demand of one split stage when dividing a shared host RAM pool across stages: `demand_bytes` is the bytes the stage
+/// needs for its off-GPU experts (0 when all experts fit on its GPU), and `one_each_ram` is one RAM place per layer.
+struct SplitRamStage {
+    uint64_t demand_bytes = 0;
+    uint64_t one_each_ram = 0;
+};
+
+/// Overflow-safe pure integer floor(total * part / whole), always <= total.
+inline uint64_t scale_share(uint64_t total, uint64_t part, uint64_t whole) {
+    if (total == 0 || part == 0 || whole == 0) return 0;
+    if (part >= whole) return total;
+    if (part <= UINT64_MAX / total) return (total * part) / whole;
+    const uint64_t a0 = total & 0xffffffffull, a1 = total >> 32;
+    const uint64_t b0 = part & 0xffffffffull, b1 = part >> 32;
+    const uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffull) + (p10 & 0xffffffffull);
+    uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    uint64_t lo = (p00 & 0xffffffffull) | (mid << 32);
+    uint64_t q = 0;
+    for (int i = 0; i < 64; ++i) {
+        const bool carry = (hi >> 63) != 0;
+        hi = (hi << 1) | (lo >> 63);
+        lo <<= 1;
+        q <<= 1;
+        if (carry || hi >= whole) {
+            hi -= whole;
+            q |= 1;
+        }
+    }
+    return q < total ? q : total;
+}
+
+/// Splits `total_ram_bytes` across split stages in proportion to each stage's `demand_bytes`, preserving a 1-slot LRU
+/// floor (`2 * one_each_ram`: 1 resident slot plus 1 swap spare) for every active stage whenever the floors fit.
+/// Guarantees `0 <= out[i] <= stages[i].demand_bytes`, exact `demand_bytes` when their sum fits, and
+/// `sum(out) == min(total_ram_bytes, sum(demand_bytes))`.
+inline std::vector<uint64_t> split_ram_budgets(const std::vector<SplitRamStage>& stages, uint64_t total_ram_bytes) {
+    const size_t n = stages.size();
+    std::vector<uint64_t> out(n, 0);
+    if (n == 0 || total_ram_bytes == 0) return out;
+    std::vector<uint64_t> floor_b(n, 0);
+    uint64_t floor_sum = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (stages[i].demand_bytes == 0 || stages[i].one_each_ram == 0) continue;
+        const uint64_t two = stages[i].one_each_ram <= UINT64_MAX / 2 ? 2 * stages[i].one_each_ram : UINT64_MAX;
+        floor_b[i] = std::min(stages[i].demand_bytes, two);
+        if (floor_b[i] > total_ram_bytes - floor_sum) {
+            std::fill(floor_b.begin(), floor_b.end(), 0);
+            floor_sum = 0;
+            break;
+        }
+        floor_sum += floor_b[i];
+    }
+    const uint64_t rem_budget = total_ram_bytes - floor_sum;
+    std::vector<uint64_t> rem_need(n, 0);
+    uint64_t total_rem_need = 0;
+    size_t last_active = n;
+    for (size_t i = 0; i < n; ++i) {
+        rem_need[i] = stages[i].demand_bytes - floor_b[i];
+        if (rem_need[i] > 0) {
+            last_active = i;
+            total_rem_need = rem_need[i] > UINT64_MAX - total_rem_need ? UINT64_MAX : total_rem_need + rem_need[i];
+        }
+    }
+    uint64_t left = rem_budget;
+    // When every stage fits, the per-stage cap below returns its exact demand.
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = floor_b[i];
+        if (rem_need[i] == 0) continue;
+        const uint64_t add = i == last_active
+                                 ? std::min(left, rem_need[i])
+                                 : std::min(scale_share(rem_budget, rem_need[i], total_rem_need),
+                                            std::min(left, rem_need[i]));
+        out[i] += add;
+        left -= add;
+    }
+    for (size_t i = 0; i < n && left > 0; ++i) {
+        const uint64_t room = stages[i].demand_bytes - out[i];
+        if (room == 0) continue;
+        const uint64_t extra = std::min(left, room);
+        out[i] += extra;
+        left -= extra;
+    }
+    return out;
 }
 
 /// `cap_places` for a v8 per-expert tier whose whole RAM footprint is `compact_ram_total` and whose `main_homes`
@@ -568,6 +659,21 @@ inline int adaptive_bus_count(int pinned, int file, float share) {
     return n < 0 ? 0 : n > pinned ? pinned : n;
 }
 
+struct BusSplit {
+    int copies;
+    bool observe;
+};
+
+/// The pool keeps the experts it warmed. Split the remaining cold reads, rounding to the nearest copy on a probe.
+/// If the admission rule prevents that split, an early bus finish does not say to increase the share.
+inline BusSplit cold_bus_split(int copyable, int cpu_only, float share, bool probe) {
+    const int n = copyable + cpu_only;
+    const int want = (int) (n * share + (probe || share > 0.55f ? 0.5f : 0.0f));
+    const bool observe = probe && want > 0 && want <= copyable && n >= 2;
+    const int copies = observe && want == n ? n - 1 : std::min(copyable, want);
+    return {copies, observe};
+}
+
 /// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
 /// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax]. The first kBusShareFastObs observations of
 /// a regime ramp by kBusShareFastStep so a short cold probe reaches the measured split quickly.
@@ -694,6 +800,18 @@ inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, 
         if (best < 0 || stamp[e] < stamp[best]) best = e;
     }
     return best;
+}
+
+/// Peer VRAM budget for prompt-share tuning: protects `peer_reserve` (plus `prefill_keep`) and `acc_keep` before
+/// growing above `base_peer`. Candidates that stay at or below `base_peer` strictly free VRAM and never spend reserve.
+inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, uint64_t peer_reserve,
+                                       uint64_t acc_keep, uint64_t prefill_keep) {
+    const uint64_t avail = free_bytes + base_peer;
+    const uint64_t base_keep = acc_keep + prefill_keep;
+    const uint64_t grow_keep = peer_reserve + base_keep;
+    const uint64_t acc_budget = avail > base_keep ? avail - base_keep : 0;
+    const uint64_t grow_budget = avail > grow_keep ? avail - grow_keep : 0;
+    return std::min(acc_budget, std::max(base_peer, grow_budget));
 }
 
 }  // namespace basalt::core::policy

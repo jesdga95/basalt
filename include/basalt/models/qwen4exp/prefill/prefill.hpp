@@ -66,6 +66,13 @@ struct TpPleShare {
     }
 };
 
+/// Options for `Prefill::set_peer` per-layer load balancing.
+struct PeerOptions {
+    double main_link_gbps = 0.0;   ///< measured main card H2D bandwidth in GB/s (0: derive from device_rates)
+    double peer_link_gbps = 0.0;   ///< measured peer card H2D bandwidth in GB/s (0: derive from device_rates)
+    bool measured_links = true;    ///< false under --reproducible: derive links from driver facts only
+};
+
 class Prefill {
 public:
     /// The draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
@@ -99,23 +106,26 @@ public:
     /// The next runs read their first chunk with at most `tokens` tokens (0: every chunk is `chunk()` long), so the
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
-    /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
-    /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
-    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+    /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the block input of layer
+    /// l + 1, or the mean of the streams (hc_mean), of its last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from
+    /// 0); on_chunk reads them.  Null: none.
+    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean = false) {
         df_taps_ring_.clear();
         df_tap_slot_ = 0;
         df_taps_ = taps;
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
+        df_hc_mean_ = hc_mean;
     }
     /// Layer split: a ring of mapped tap buffers rotated per chunk on the first stage and handed down to later stages.
-    void set_dflash2_taps_ring(std::vector<float*> ring, int64_t ld, int64_t rows, std::vector<int> layers) {
+    void set_dflash2_taps_ring(std::vector<float*> ring, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean) {
         df_taps_ring_ = std::move(ring);
         df_taps_ = df_taps_ring_.empty() ? nullptr : df_taps_ring_[0];
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
+        df_hc_mean_ = hc_mean;
         df_tap_slot_ = 0;
     }
     float* last_dflash2_taps() const { return df_taps_; }
@@ -168,6 +178,8 @@ public:
     /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.
     static constexpr int64_t kStreamAllMinCap = 16384;
     static void set_stream_all_min(int64_t tokens);
+    /// Some adapter changes routed experts: the layouts made from now on hold the buffers of their unfused path.
+    static void set_adapted_experts(bool on);
 
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
@@ -209,12 +221,13 @@ public:
     /// and the prompt tokens they cover into `tokens`, and stops counting.  False when counting was not started.
     bool route_hist_take(std::vector<uint32_t>& out, int64_t& tokens);
 
-    /// multi-GPU: the experts the peer GPU holds are computed THERE for every routed-only prompt chunk up to a fixed size,
-    /// with the rows crossing through host memory.  Allocates the peer's buffers for those chunks.
-    bool set_peer(core::PeerExperts* peer, std::string& err);
+    /// multi-GPU: the experts the peer GPU holds are computed THERE for routed-only prompt chunks, balanced per layer
+    /// between the peer and main cards from hardware throughput rates and host link bandwidths.  Allocates the peer's
+    /// buffers for routed-only chunks.
+    bool set_peer(core::PeerExperts* peer, std::string& err, PeerOptions opts = {});
     /// The bytes `set_peer` needs on both cards (including the host-memory mappings), and in pinned host memory.
     struct PeerMemory { uint64_t main = 0, peer = 0, host = 0; };
-    static PeerMemory peer_memory(const core::ModelGeometry& g, int64_t chunk, int peer_dev);
+    static PeerMemory peer_memory(const core::ModelGeometry& g, int64_t chunk);
     /// --peer-exclusive: experts only `peer` holds have no host copy; the prompt path copies them from its memory
     /// through host staging into the ring.  Independent of set_peer.
     void set_ring_peer(core::PeerExperts* peer);
@@ -225,8 +238,11 @@ public:
     /// Off: the peer card's share (set_peer) is skipped, every expert of a chunk stays on this card - while the peer
     /// card runs a stage of the same prompt.
     void set_peer_share(bool on);
-    /// The longest routed-only chunk whose rows of its experts the peer computes (0: no peer share).
-    int64_t peer_routed_rows_max() const;
+    /// The adapter the next runs' tokens are read with (an index into the geometry's bank), -1: the base model.
+    void set_adapter(int adapter) { adapter_ = adapter; }
+    bool adapted_experts() const;
+    /// The longest routed-only chunk for which prompt-split defers to CUDA0 + PeerShare (0: no peer share).
+    int64_t peer_split_defer_max() const;
 
     /// The CPU expert pool (idle while a prompt is read). A chunk below stream_all_min() tokens hands it the
     /// non-resident experts with a host copy that few of its tokens route to, instead of streaming them; their rows
@@ -296,15 +312,18 @@ private:
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
+    int adapter_ = -1;
     int64_t head_chunk_ = 0;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     std::vector<float*> df_taps_ring_;
     size_t df_tap_slot_ = 0;
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;
+    bool df_hc_mean_ = false;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    bool hand_in_bf16_ = false;         ///< ... in BF16, as they are inside a chunk (else FP32)
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
 

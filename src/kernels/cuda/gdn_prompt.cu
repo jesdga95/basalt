@@ -705,7 +705,8 @@ template <class In, int HK, int HV, int DV> void launch_chunk(float* state, cons
 }  // namespace
 
 bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps) {
-    return state == S && ((k_heads == 16 && (v_heads == 48 || v_heads == 32)) || (k_heads == 8 && v_heads == 16)) && conv_taps == 4;
+    return state == S && ((k_heads == 16 && (v_heads == 48 || v_heads == 32 || v_heads == 64)) || (k_heads == 8 && v_heads == 16)) &&
+           conv_taps == 4;
 }
 
 template <int HV> void gates_impl(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
@@ -715,6 +716,7 @@ template <int HV> void gates_impl(const float* ab, const float* dt, const float*
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream, int v_heads) {
     if (v_heads == 16) gates_impl<16>(ab, dt, ssm_a, gate, beta, T, stream);
     else if (v_heads == 32) gates_impl<32>(ab, dt, ssm_a, gate, beta, T, stream);
+    else if (v_heads == 64) gates_impl<64>(ab, dt, ssm_a, gate, beta, T, stream);
     else gates_impl<48>(ab, dt, ssm_a, gate, beta, T, stream);
 }
 
@@ -807,6 +809,9 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
                     gdn_out_norm_token_kernel<In, NormOut::Half, HV><<<(unsigned) slice_T, NT, 0, s>>>(
                         z + tok_off, gamma, eps, y_slice, nullptr, nullptr, nullptr, nullptr,
                         y16 ? y16 + tok_off : nullptr, yn ? yn + tok_off : nullptr, act);
+                if (yq && y16)   // the plane's rows in FP16 too, before the next slice reuses y
+                    gdn_out_norm_token_kernel<In, NormOut::Half, HV><<<(unsigned) slice_T, NT, 0, s>>>(
+                        z + tok_off, gamma, eps, y_slice, nullptr, nullptr, nullptr, nullptr, y16 + tok_off, nullptr, act);
             }
             t0 += slice_T;
         }
@@ -839,6 +844,9 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
     else if (v_heads == 32)
         recurrence_impl<float, 16, 32>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8,
                                        y8_scale, nullptr, nullptr, yq, yq_scale);
+    else if (v_heads == 64)
+        recurrence_impl<float, 16, 64>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8,
+                                       y8_scale, nullptr, nullptr, yq, yq_scale);
     else
         recurrence_impl<float, 16, 48>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8,
                                        y8_scale, nullptr, nullptr, yq, yq_scale);
@@ -854,6 +862,9 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
                                               nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
     else if (v_heads == 32)
         recurrence_impl<__nv_bfloat16, 16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
+                                               nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+    else if (v_heads == 64)
+        recurrence_impl<__nv_bfloat16, 16, 64>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
                                                nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
     else
         recurrence_impl<__nv_bfloat16, 16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
