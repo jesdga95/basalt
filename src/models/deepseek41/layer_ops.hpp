@@ -92,7 +92,7 @@ public:
         (void) positions; (void) err;
         return true;
     }
-    /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
+    /// The last ensure_positions failed because the pool or device lacked room; existing cells are unchanged.
     virtual bool kv_pool_short() const { return false; }
     /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it
     /// again as positions arrive).

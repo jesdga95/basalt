@@ -444,6 +444,15 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             else bounds_buf_.push_back((int32_t) tok_buf_.size());
         }
         cudaStreamWaitEvent(st, B.copied, 0);
+        // A short prompt keeps the card's slots. Retain copies already on the card before this stage is reused.
+        if (warm_routes_ && !ring_ && !lent_ && R < kRingRows && !tier_->frozen()) {
+            for (int q = 0; q < nb; ++q) {
+                if (!tier_->retain_staged(tl, used[b0 + (size_t) q], B.blobs + stride_ * (size_t) q, by_off_, st)) {
+                    err = "could not retain a staged prompt expert";
+                    return false;
+                }
+            }
+        }
         launch(B, B.blobs, nullptr, nullptr, nb, rows, max_rows, pinned_host ? tok_h : tok_buf_.data(),
                pinned_host ? bnd_h : bounds_buf_.data());
         if (pinned_host) bnd_off += (size_t) (nb + 1);
@@ -513,12 +522,11 @@ bool Session::await_ids(std::string& err) {
 
 void Session::read_ahead(int l, uint32_t word, cudaStream_t st) {
     if (ra_.empty()) {   // every layer's ranges, once
-        // Cap read-ahead to 7/12 of the card's L2 cache
-        // so the tail of the prefetch does not evict its own head or active KV/expert lines.
+        // Leave room for the active KV and expert traffic alongside the projections.
         int l2 = 0;
         uint64_t cap = kReadAheadBytes;
         if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, m_.card_device(card_)) == cudaSuccess && l2 > 0)
-            cap = std::min<uint64_t>(kReadAheadBytes, ((uint64_t) l2 * 7 / 12) & ~15ull);
+            cap = std::min<uint64_t>(kReadAheadBytes, ((uint64_t) l2 * 5 / 6) & ~15ull);
         ra_.resize((size_t) g_.n_layers);
         for (int k = 0; k < g_.n_layers; ++k) {
             L2Ranges& r = ra_[(size_t) k];
@@ -534,6 +542,7 @@ void Session::read_ahead(int l, uint32_t word, cudaStream_t st) {
             if (k + 1 < g_.n_layers) {
                 if (m_.card_of(k + 1) == m_.card_of(k)) {
                     add(T(k + 1, "attn_gate.weight"));
+                    add(T(k + 1, "attn_q_b.weight"));
                     add(T(k + 1, "attn_output.weight"));
                 }
             } else if (m_.card_of(k) == m_.head_card()) {
@@ -545,6 +554,30 @@ void Session::read_ahead(int l, uint32_t word, cudaStream_t st) {
     cudaEventRecord(ra_ev_, st);
     cudaStreamWaitEvent(ra_st_, ra_ev_, 0);
     l2_read_ahead(ra_[(size_t) l], ra_mark_, word, ra_st_);
+}
+
+// Only the read order is speculative. The tier and the weighted sum see the regular router's picks.
+bool Session::warm_experts(int tl, int rows, std::string& err) {
+    if (cudaEventSynchronize(hint_event(tl)) != cudaSuccess) {
+        err = "the expert read-ahead failed";
+        return false;
+    }
+    constexpr size_t count = 2;
+    warm_ids_.clear();
+    auto* pool = tier_->pool();
+    pool->warm_clear();
+    for (int j = 0; j < g_.n_used && warm_ids_.size() < count; ++j) {
+        for (int r = 0; r < rows && warm_ids_.size() < count; ++r) {
+            const int e = h_ids_[hint_offset(tl) + r * g_.n_used + j];
+            if (e < 0 || e >= g_.n_expert || std::find(warm_ids_.begin(), warm_ids_.end(), e) != warm_ids_.end()) continue;
+            if (const auto* p = tier_->locate(tl, e).pinned) {
+                pool->warm_expert(tier_->fmt(tl), p);
+                warm_ids_.push_back(e);
+            }
+        }
+    }
+    if (!warm_ids_.empty()) pool->warm_start();
+    return true;
 }
 
 // The routed experts of rows g0..g0+G of a layer, as DeepSeek's decode places them: the tier is asked once per distinct
@@ -563,6 +596,8 @@ template <class Put>
 bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, int g0, int G, std::string& err) {
     using Plan = decltype(Put::plan);
     const int K = g_.n_used, L = g_.n_latent;
+    const ExpertLayer& el = m_.pack().experts[(size_t) l];
+    const bool exl3 = layer_is_exl3(el);
     if (G * K > Plan::kEntries) {
         err = "a window of " + std::to_string(G) + " rows exceeds the expert plan";
         return false;
@@ -590,7 +625,11 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         if (!peer->arm(limited, h_x_, G, K, core::policy::peer_groups(G), err)) return false;
         pd.peer = peer;
     }
-    if (!await_ids(err)) return false;
+    const bool warm = warm_routes_ && graphs_ && bsegs_.empty() && tl > 0;
+    if (warm && !warm_experts(tl, G, err)) return false;
+    const bool ready = await_ids(err);
+    if (warm) tier_->pool()->warm_stop();
+    if (!ready) return false;
     // the window's distinct experts in the order they first appear, each with its entries in row order (start: their
     // ranges, CSR); -1 is an entry --route-tail-skip dropped (no rows)
     int32_t uniq[core::ExpertTier::kMaxK];
@@ -630,7 +669,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     }
     core::ExpertTier::Lookup& lk = pd.lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-    const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start) : tier_->fetch(tl, lk);
+    const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start) : tier_->fetch(tl, lk, nullptr, warm ? &warm_ids_ : nullptr);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land
     if (peer) {
         int32_t kind[kLookupK] = {};
@@ -647,9 +686,14 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     if (pd.cpu || pd.reading || on_peer) pd.word = ++sc_->join_seq;   // the weighted sum waits for the host's rows
     // a promotion only queues its copies (they go out at a later pump), so it is decided now and the copies start behind
     // this layer's sum; experts still being read from the file are decided once they landed
-    if (pd.cpu && !pd.reading) tier_->promote(tl, lk);
+    // On one card the bus fetches fill the cache during read-ahead. With a peer, repeat CPU misses
+    // can also replace idle peer homes, so keep considering them for promotion.
+    if (pd.cpu && !pd.reading && (!warm || peer)) tier_->promote(tl, lk);
     // then the CPU's share: it takes longest, and the pool's workers run it while the card's share launches
     if (pd.cpu) tier_->start_cpu_rows(tl, h_x_, lk, start, pd.tok, pd.row, h_rows_);
+    // an EXL3/STQ layer takes the rows' FP32 values directly (the grouped kernels quantise inside); the
+    // quantised arm is the plain experts' only activation
+    const void* act_buf = exl3 ? (const void*) (xlat_ + (size_t) g0 * L) : (const void*) ex_xq_;
     // the card's share: the experts its slots hold, then the fetched ones once their copies landed; the plans travel in
     // kernel parameters, in stream order
     const auto make_plan = [&](Plan& p, bool fetched, int& ne) {
@@ -673,30 +717,135 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     const auto launch = [&](void* dev, int ng, int ne) {
         Plan* dp = (Plan*) dev;
         kernels::native_expert_grouped_clamped(lay, g_.clamp_exp[(size_t) l], dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, ng, ne,
-                                               ex_xq_, ex_scr_, ex_rows_, st);
+                                               act_buf, ex_scr_, ex_rows_, st);
+    };
+    // a v8 EXL3/STQ layer: one compact plan of all its rates travels in one wide put_words launch, and the grouped
+    // kernel makes one exl3_in/mid/out pass across every rate, with the entries' rows at a word offset behind it
+    const auto dispatch_v8 = [&](bool fetched, void* dev_plan) -> bool {
+        uint32_t words[kMaxV8Words];
+        unsigned long long ptr[core::ExpertTier::kMaxK];
+        int32_t gstart[core::ExpertTier::kMaxK + 1];
+        uint32_t vec_off[core::ExpertTier::kMaxK], dn_off[core::ExpertTier::kMaxK];
+        int gu_t_of[core::ExpertTier::kMaxK], d_t_of[core::ExpertTier::kMaxK];
+        size_t up_off_of[core::ExpertTier::kMaxK];
+        const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(L, g_.n_ff_exp);
+        int ng = 0, ne = 0;
+        for (int i = 0; i < nu; ++i) {
+            if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+            const int gt = el.gu_type_of(uniq[i]), dt = el.d_type_of(uniq[i]);
+            const kernels::NativeExpertLayout lb = kernels::exl3_expert_layout(gt, dt, L, g_.n_ff_exp);
+            ptr[ng] = (unsigned long long) lk.dev[i];
+            gstart[ng] = ne;
+            vec_off[ng] = (uint32_t) (lb.bytes - vec_bytes);
+            dn_off[ng] = (uint32_t) lb.down_off;
+            gu_t_of[ng] = gt;
+            d_t_of[ng] = dt;
+            up_off_of[ng] = lb.up_off;
+            for (int j = start[i]; j < start[i + 1]; ++j) ++ne;
+            ++ng;
+        }
+        if (ng == 0) return true;
+        gstart[ng] = ne;
+        int32_t gu_idx[core::ExpertTier::kMaxK], d_idx[core::ExpertTier::kMaxK];
+        kernels::Exl3RateBucket gu_b[kStqMaxBuckets], d_b[kStqMaxBuckets];
+        int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+        bool gdone[core::ExpertTier::kMaxK] = {}, ddone[core::ExpertTier::kMaxK] = {};
+        for (int g0i = 0; g0i < ng; ++g0i) {
+            if (!gdone[g0i]) {
+                if (n_gu >= kStqMaxBuckets) {
+                    err = "hy4flash: too many distinct STQ gate/up rates in decode window";
+                    return false;
+                }
+                const int t = gu_t_of[g0i], off = gpos;
+                for (int g = g0i; g < ng; ++g)
+                    if (!gdone[g] && gu_t_of[g] == t) { gdone[g] = true; gu_idx[gpos++] = g; }
+                gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0i]};
+            }
+            if (!ddone[g0i]) {
+                if (n_d >= kStqMaxBuckets) {
+                    err = "hy4flash: too many distinct STQ down rates in decode window";
+                    return false;
+                }
+                const int t = d_t_of[g0i], off = dpos;
+                for (int g = g0i; g < ng; ++g)
+                    if (!ddone[g] && d_t_of[g] == t) { ddone[g] = true; d_idx[dpos++] = g; }
+                d_b[n_d++] = {t, off, dpos - off, 0};
+            }
+        }
+        // [ptr(2*ng) | start(ng+1) | ng(1) | dst(ne) | tok(ne) | vec(ng) | dn(ng) | gui(ng) | di(ng)] words
+        const int off_start = 2 * ng, off_ng = off_start + ng + 1, off_dst = off_ng + 1, off_tok = off_dst + ne;
+        const int off_vec = off_tok + ne, off_dn = off_vec + ng, off_gui = off_dn + ng, off_di = off_gui + ng;
+        const int total_words = off_di + ng;
+        if (total_words > kMaxV8Words) {
+            err = "hy4flash: STQ v8 decode plan exceeds staging capacity";
+            return false;
+        }
+        std::memcpy(words, ptr, (size_t) ng * 8);
+        std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
+        words[off_ng] = (uint32_t) ng;
+        {   // the entries in their groups' order, like the plan's starts
+            int32_t* dst = (int32_t*) (words + off_dst), *tok_i = (int32_t*) (words + off_tok);
+            int e = 0;
+            for (int i = 0; i < nu; ++i) {
+                if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+                for (int j = start[i]; j < start[i + 1]; ++j) {
+                    dst[e] = pd.row[j];
+                    tok_i[e] = pd.tok[j];
+                    ++e;
+                }
+            }
+        }
+        std::memcpy(words + off_vec, vec_off, (size_t) ng * 4);
+        std::memcpy(words + off_dn, dn_off, (size_t) ng * 4);
+        std::memcpy(words + off_gui, gu_idx, (size_t) ng * 4);
+        std::memcpy(words + off_di, d_idx, (size_t) ng * 4);
+        put_words(words, dev_plan, total_words, st);
+        auto* dp = (uint32_t*) dev_plan;
+        kernels::exl3_expert_grouped_v8(L, g_.n_ff_exp, (const unsigned long long*) dp, (const int32_t*) (dp + off_start),
+                                        (const int32_t*) (dp + off_ng), (const int32_t*) (dp + off_dst),
+                                        (const int32_t*) (dp + off_tok), dp + off_vec, dp + off_dn,
+                                        (const int32_t*) (dp + off_gui), gu_b, n_gu, (const int32_t*) (dp + off_di), d_b, n_d,
+                                        ne, (const float*) act_buf, ex_scr_, ex_rows_, st, g_.clamp_exp[(size_t) l]);
+        return true;
     };
     Put& put = *(Put*) put_host(sizeof(Put));
     int ne = 0;
-    const int nhits = make_plan(put.plan, false, ne);
     for (int r = 0; r < G * K; ++r)
         put.rows[r] = (unsigned long long) (lk.dev[uidx[r]]       ? ex_rows_ + (size_t) r * L
-                                            : lk.dropped[uidx[r]] ? tier_->zero_row()
-                                                                  : d_rows_ + (size_t) r * L);
-    put_words(&put, ex_plan_, (int) ((offsetof(Put, rows) + (size_t) G * K * 8) / 4), st);
-    if (nhits) launch(ex_plan_, nhits, ne);
+                                              : lk.dropped[uidx[r]] ? tier_->zero_row()
+                                                                    : d_rows_ + (size_t) r * L);
+    if (exl3) {
+        put_words(put.rows, rowptr_d_, G * K * 2, st);
+        if (!dispatch_v8(false, ex_plan_)) {
+            if (n_fetched) tier_->release_fetch(st);
+            return false;
+        }
+    } else {
+        const int nhits = make_plan(put.plan, false, ne);
+        put_words(&put, ex_plan_, (int) ((offsetof(Put, rows) + (size_t) G * K * 8) / 4), st);
+        if (nhits) launch(ex_plan_, nhits, ne);
+    }
     if (pd.word) read_ahead(l, pd.word, st);
     if (n_fetched) {
-        Plan& p2 = put.plan;   // put_words copied the first plan into its launch's parameters
-        const int ng = make_plan(p2, true, ne);
-        if (!tier_->await_fetch(st, err)) return false;
-        put_words(&p2, ex_plan2_, (int) (sizeof(Plan) / 4), st);
-        launch(ex_plan2_, ng, ne);
-        tier_->release_fetch(st);
+        if (exl3) {
+            if (!tier_->await_fetch(st, err)) return false;
+            const bool ok = dispatch_v8(true, ex_plan2_);
+            tier_->release_fetch(st);
+            if (!ok) return false;
+        } else {
+            Plan& p2 = put.plan;   // put_words copied the first plan into its launch's parameters
+            const int ng = make_plan(p2, true, ne);
+            if (!tier_->await_fetch(st, err)) return false;
+            put_words(&p2, ex_plan2_, (int) (sizeof(Plan) / 4), st);
+            launch(ex_plan2_, ng, ne);
+            tier_->release_fetch(st);
+        }
     }
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
     if (pd.word) wait_word_mark(d_words_ + 1, pd.word, ra_mark_, st);
-    const float* const* rows = (const float* const*) ((uint8_t*) ex_plan_ + offsetof(Put, rows));
+    const float* const* rows =
+        exl3 ? (const float* const*) rowptr_d_ : (const float* const*) ((uint8_t*) ex_plan_ + offsetof(Put, rows));
     weighted_sum_window(rows, rw_ + (size_t) g0 * K, G, K, L, lat_out_ + (size_t) g0 * L, st);
     if (!pd.reading) {
         tier_->mark_gap(st);   // the promotions' copies start behind the sum, using the next layer's attention/head gap

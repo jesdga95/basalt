@@ -332,6 +332,24 @@ int enable_peer_access(int n, int& tried) {
     return pairs;
 }
 
+namespace detail {
+void reject_peer_pair_for_test(int a, int b) {
+    if (a < 0 || b < 0 || a == b) return;
+    std::lock_guard<std::mutex> lk(g_p2p_mu);
+    auto disable_if_verified = [](int from, int to) {
+        const auto it = g_pair_state.find({from, to});
+        if (it != g_pair_state.end() && it->second == PairState::Verified) {
+            const OnDevice on_from(from);
+            (void) cudaDeviceDisablePeerAccess(to);
+            (void) cudaGetLastError();
+        }
+        g_pair_state[{from, to}] = PairState::Corrupt;
+    };
+    disable_if_verified(a, b);
+    disable_if_verified(b, a);
+}
+}  // namespace detail
+
 // A single timed burst can read a link that is still in a low-power state, or sharing DMA, far too low.  Such a disturbance
 // only ever slows a copy: nothing makes a correctly timed copy faster than the link carries.  So 1 GiB is copied as four
 // bursts of 256 MiB, timed one by one, and the fastest is the link's figure.  One round is not enough on a link that is
@@ -339,8 +357,8 @@ int enable_peer_access(int n, int& tried) {
 // and the low figure then sizes the whole session.  Rounds repeat while a round's
 // best moves by more than a tenth either way (rising: still stepping up; falling: a disturbed copy). A plateau counts
 // only after a second of rounds: a link resting at its low speed looks flat for the first rounds, and 16 rounds cap the cost.
-double probe_h2d_gbps(std::string* samples) {
-    constexpr size_t kBytes = 256ull << 20;
+double probe_h2d_gbps(std::string* samples, const std::function<void()>& quiet) {
+    constexpr size_t kBytes = kLinkProbeBytes;
     constexpr int kBursts = 4;
     constexpr int kMaxRounds = 16;
     void* h = nullptr;
@@ -361,7 +379,9 @@ double probe_h2d_gbps(std::string* samples) {
     double bw = -1.0;
     if (samples != nullptr) samples->clear();
     const auto probe_t0 = std::chrono::steady_clock::now();
+    bool last = false;
     for (int round = 0; round < kMaxRounds && ok; ++round) {
+        if (quiet && (last || round == kMaxRounds - 1)) quiet();
         if (round == 0) {
             // warmup: context up, copy engine primed
             if (cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice) == cudaSuccess) {
@@ -396,7 +416,11 @@ double probe_h2d_gbps(std::string* samples) {
         const double before = bw;
         bw = std::max(bw, round_best);
         const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - probe_t0).count();
-        if (before > 0.0 && round_best >= before * 0.90 && round_best <= before * 1.10 && elapsed_s >= 1.0) break;   // stable for a second of rounds: the link has stopped moving
+        if (last) break;
+        if (before > 0.0 && round_best >= before * 0.90 && round_best <= before * 1.10 && elapsed_s >= 1.0) {
+            if (!quiet) break;
+            last = true;
+        }
     }
     if (queued && !ok) (void) cudaStreamSynchronize(nullptr);
     for (int i = 0; i < n_ev; ++i) cudaEventDestroy(ev[i]);

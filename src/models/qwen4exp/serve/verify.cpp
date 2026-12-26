@@ -198,7 +198,10 @@ int Engine::init_verify() {
         }
         ver.set_tp_rank0(&tp.ver, &tp.dec_sync[0], tp.head_r0, tp.head_r1);
     }
-    if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
+    if (peer.valid()) {
+        const uint64_t growth = xcache.segmented() ? basalt::core::session_kv_grow_bytes(ss, ss.max_cells) : 0;
+        ver.set_peer(&peer, growth > 0 && growth > (uint64_t) room_above_reserve());
+    }
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
@@ -213,7 +216,7 @@ int Engine::init_verify() {
         (o.gpus.mode == GpuMode::One || o.gpus.mode == GpuMode::Peer) && o.kv_disk.empty() && !o.kv_resident)
         ver.enable_series();
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o),
-                  err, segment, single) ||
+                  err, segment, single, df_on ? &dflash2 : nullptr) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
         (df_on && !dflash2.bind(multi_gpu ? &mtp_head : &native_head, n_vocab, err)) ||
         (dm_on && !dmtp.bind(&native_head, n_vocab, err))) {
@@ -241,8 +244,9 @@ int Engine::init_verify() {
     if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
         if (!multi_gpu) {
             for (int st = 0; st < n_stages; ++st)
-                stage_ver(st).set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
-            sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+                stage_ver(st).set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets, dflash2.config().hc_mean);
+            sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets,
+                                dflash2.config().hc_mean);
         } else {
             auto alloc_mapped_taps = [&](size_t bytes, float*& dev_out) -> bool {
                 float* host = nullptr;
@@ -264,16 +268,18 @@ int Engine::init_verify() {
             if (pipe_batch_on && !alloc_mapped_taps(dec_bytes, df_tap_dev[1])) return 1;
             for (int st = 0; st < n_stages; ++st) {
                 const basalt::core::OnDevice on(st == 0 ? 0 : stages[(size_t) st - 1]->dev);
-                stage_ver(st).set_dflash2_taps(df_tap_dev[0], dflash2.tap_ld(), dflash2.config().targets);
+                stage_ver(st).set_dflash2_taps(df_tap_dev[0], dflash2.tap_ld(), dflash2.config().targets, dflash2.config().hc_mean);
             }
             const size_t pf_bytes = (size_t) basalt::core::Dflash2Drafter::kTapRows * (size_t) dflash2.tap_ld() * sizeof(float);
             df_pf_tap_dev.assign((size_t) n_stages, nullptr);
             for (int st = 0; st < n_stages; ++st)
                 if (!alloc_mapped_taps(pf_bytes, df_pf_tap_dev[(size_t) st])) return 1;
-            sp.set_dflash2_taps_ring(df_pf_tap_dev, dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+            sp.set_dflash2_taps_ring(df_pf_tap_dev, dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows,
+                                     dflash2.config().targets, dflash2.config().hc_mean);
             for (int st = 1; st < n_stages; ++st) {
                 const basalt::core::OnDevice on(stages[(size_t) st - 1]->dev);
-                stages[(size_t) st - 1]->sp.set_dflash2_taps(nullptr, dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+                stages[(size_t) st - 1]->sp.set_dflash2_taps(nullptr, dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows,
+                                                       dflash2.config().targets, dflash2.config().hc_mean);
             }
         }
     }
@@ -289,9 +295,9 @@ int Engine::init_verify() {
         return 1;
     }
     if (pipe_batch_on && df_on && multi_gpu) {
-        ver_b.set_dflash2_taps(df_tap_dev[1], dflash2.tap_ld(), dflash2.config().targets);
+        ver_b.set_dflash2_taps(df_tap_dev[1], dflash2.tap_ld(), dflash2.config().targets, dflash2.config().hc_mean);
         const basalt::core::OnDevice on(stages[0]->dev);
-        stage_verb(1).set_dflash2_taps(df_tap_dev[1], dflash2.tap_ld(), dflash2.config().targets);
+        stage_verb(1).set_dflash2_taps(df_tap_dev[1], dflash2.tap_ld(), dflash2.config().targets, dflash2.config().hc_mean);
     }
     // the window chains: chain A is ver with its stage partner; chain B is ver_b with stages[0]->ver_b (pipe_batch_on only)
     chains_[0] = Chain{&ver, n_stages > 1 ? &stage_ver(1) : nullptr};

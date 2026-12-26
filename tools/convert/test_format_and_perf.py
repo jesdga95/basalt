@@ -147,6 +147,79 @@ def _ref_q6_k(x: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def _ref_q5_k(x: np.ndarray) -> bytes:
+    """ggml's quantize_row_q5_K_ref, one value at a time in float32 (codes 0 where the stored scale is 0)."""
+    f, out = np.float32, bytearray()
+
+    def code(v):
+        return min(31, max(0, int(np.rint(v))))
+
+    def fit(g):
+        """(scale, -min) of one 32-value group."""
+        sq = f(0)
+        for v in g:
+            sq += v * v
+        w = [np.sqrt(sq / f(32)) + abs(v) for v in g]
+        low, high = min(f(0), g.min()), g.max()
+        if high == low:
+            return f(0), -low
+        sum_w = sum_x = f(0)
+        for wi, v in zip(w, g):
+            sum_w += wi
+            sum_x += wi * v
+
+        def error(codes, scale, m):
+            e = f(0)
+            for c, wi, v in zip(codes, w, g):
+                diff = scale * f(c) + m - v
+                e += wi * (diff * diff)
+            return e
+
+        inv = f(31) / (high - low)
+        scale = f(1) / inv
+        best = error([code(inv * (v - low)) for v in g], scale, low)
+        for step in range(16):
+            inv = (f(-0.5) + f(0.1) * f(step) + f(31)) / (high - low)
+            codes = [code(inv * (v - low)) for v in g]
+            sl = sl2 = sxl = f(0)
+            for c, wi, v in zip(codes, w, g):
+                sl += wi * f(c)
+                sl2 += wi * f(c) * f(c)
+                sxl += wi * f(c) * v
+            det = sum_w * sl2 - sl * sl
+            if det > 0:
+                s, m = (sum_w * sxl - sum_x * sl) / det, (sl2 * sum_x - sl * sxl) / det
+                if m > 0:
+                    s, m = sxl / sl2, f(0)
+                e = error(codes, s, m)
+                if e < best:
+                    best, scale, low = e, s, m
+        return scale, -low
+
+    for b in np.asarray(x, np.float32).reshape(-1, 256):
+        stored = []
+        for vals in zip(*(fit(g) for g in b.reshape(8, 32))):
+            top = max(f(0), *vals)
+            inv = f(63) / top if top > 0 else f(0)
+            stored.append((np.float16(top / f(63)), [min(63, int(np.rint(inv * v))) for v in vals]))
+        (d, ls), (dm, lm) = stored
+        scales, qh, ql = bytearray(12), bytearray(32), bytearray(128)
+        for j in range(8):
+            if j < 4:
+                scales[j], scales[j + 4] = ls[j], lm[j]
+            else:
+                scales[j + 4] = (ls[j] & 15) | ((lm[j] & 15) << 4)
+                scales[j - 4] |= (ls[j] >> 4) << 6
+                scales[j] |= (lm[j] >> 4) << 6
+            scale, m = f(d) * f(ls[j]), f(dm) * f(lm[j])
+            for i, v in enumerate(b[32 * j:32 * j + 32]):
+                q = code((v + m) / scale) if scale else 0
+                ql[32 * (j // 2) + i] |= (q & 15) << (4 * (j % 2))
+                qh[i] |= (q >> 4) << j
+        out += d.tobytes() + dm.tobytes() + scales + qh + ql
+    return bytes(out)
+
+
 def _ref_nvfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     rows, cols = codes.shape[0], codes.shape[1] * 2
     v = np.empty((rows, cols), np.uint8)
@@ -558,6 +631,21 @@ class BitExactPerfParityTest(unittest.TestCase):
         # Non-contiguous view
         self.assertEqual(S.q6_k(x[::3]), _ref_q6_k(x[::3]))
         self.assertEqual(S.q6_k(np.empty(0, dtype=np.float32)), b"")
+
+    def test_q5_k_matches_ggml_reference(self):
+        rng = np.random.default_rng(13)
+        x = (rng.standard_normal((9, 256)) * 0.02).astype(np.float32)
+        x[1], x[2], x[3] = 0, 1, -1
+        x[4], x[5] = np.abs(x[4]), -np.abs(x[5])
+        x[6, 32:64] *= np.float32(1e-4)        # a group whose stored scale is 0
+        x[7] = 0
+        x[7, 100] = -3
+        got = S.q5_k(x)
+        self.assertEqual(len(got), 9 * S.Q5K_BYTES)
+        self.assertEqual(got, _ref_q5_k(x))
+        self.assertEqual(S.q5_k(x, chunk=2), got)
+        self.assertEqual(S.q5_k(x[::2]), _ref_q5_k(x[::2]))
+        self.assertEqual(S.q5_k(np.empty(0, dtype=np.float32)), b"")
 
 
 if __name__ == "__main__":

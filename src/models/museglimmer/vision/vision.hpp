@@ -70,7 +70,7 @@ void composite_white(Rgb& img, const std::vector<uint8_t>& alpha);
 enum class Lanczos { Torchvision, Pillow };
 
 /// The LANCZOS resize of `src` to ow x oh; the same picture when the size is its own.
-Rgb resize_lanczos(const Rgb& src, int ow, int oh, Lanczos kind = Lanczos::Torchvision);
+Rgb resize_lanczos(Rgb src, int ow, int oh, Lanczos kind = Lanczos::Torchvision);
 
 /// The processor's patch rows of one frame pair (or a picture, `b` null: its frame in both slots): [gh * gw][1176], rows in
 /// raster order of 14-pixel patches, each (frame, channel, row, column), values (v - 127.5) / 127.5. For tests and the

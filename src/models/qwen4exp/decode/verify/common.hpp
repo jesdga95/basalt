@@ -30,10 +30,25 @@ struct Bump {
     }
 };
 
-inline bool mapped(size_t bytes, void** h, void** d) {
-    if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;   // multi-GPU: portable only with a peer - the peer card writes its rows into them
-    std::memset(*h, 0, bytes);
-    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+inline bool mapped(size_t bytes, void** h, void** d, const char* buffer = nullptr, std::string* err = nullptr,
+                   bool* pin_oom = nullptr) {
+    // The peer card writes its rows here, so only peer mappings need to be portable.
+    const unsigned flags = cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0);
+    cudaError_t status = cudaHostAlloc(h, bytes, flags);
+    if (pin_oom) *pin_oom = status == cudaErrorMemoryAllocation;
+    const char* api = "cudaHostAlloc";
+    if (status == cudaSuccess) {
+        std::memset(*h, 0, bytes);
+        api = "cudaHostGetDevicePointer";
+        status = cudaHostGetDevicePointer(d, *h, 0);
+    }
+    if (status == cudaSuccess) return true;
+    if (err && buffer) {
+        *err = std::string("verify: mapped staging allocation failed: ") + api + "(" + buffer + ", " +
+               std::to_string(bytes) + " bytes): " + cudaGetErrorName(status) + " (" + std::to_string((int) status) +
+               "): " + cudaGetErrorString(status);
+    }
+    return false;
 }
 
 inline basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g) {

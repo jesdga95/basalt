@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -100,7 +101,51 @@ void ExpertTier::drain_direct_pending() {
     direct_pending_.clear();
 }
 
+bool ExpertTier::keep_for_prompt(uint64_t bytes, uint64_t free_bytes) {
+    if (!can_keep_for_prompt()) return false;
+    if (free_bytes < free_floor_) return false;
+    const uint64_t room = free_bytes - free_floor_;
+    int64_t keep = ext_.mapped_bytes();
+    if (room < bytes) {
+        if (!ext_.segmented() || bytes - room >= (uint64_t) keep) return false;
+        // shrink rounds up. Stop at the last boundary which actually releases the deficit.
+        keep = ext_.seg_start_below(keep - (int64_t) (bytes - room) + 1);
+        if (keep <= 0) return false;
+    }
+    shrink_ext(keep);
+    return keeping_for_prompt();
+}
+
+bool ExpertTier::open_extension(const std::vector<int64_t>& sizes, std::string& err) {
+    if (keeping_for_prompt()) {
+        // Replanning a different layout always drops the retained slots via lend_all().
+        const int64_t mapped = ext_.mapped_bytes();
+        if (!ext_.segmented() || ext_.grow(INT64_MAX, err)) {
+            const int64_t added = ext_.mapped_bytes() - mapped;
+            if (!added) return true;
+            const cudaError_t zero = cudaMemsetAsync(ext_.device_slot(0) + mapped, 0, (size_t) added, copy_stream_);
+            const cudaError_t ready = zero == cudaSuccess ? cudaStreamSynchronize(copy_stream_) : zero;
+            if (ready == cudaSuccess) return true;
+            err = std::string("clearing remapped expert slots: ") + cudaGetErrorString(ready);
+            tier_failed_ = true;
+            shrink();
+            return false;
+        }
+        // A partial remap cannot serve decode. Retry the ordinary cold open.
+        shrink();
+    }
+    if (direct_vram_ssd_ && s_.keep_direct && s_.lend_segment && vmm::supported()) {
+        ext_.set_segment_bytes((int64_t) s_.lend_segment);
+        if (ext_.open_sized(sizes, n_layers_, n_expert_, err, copy_stream_)) return true;
+        ext_.set_segment_bytes(0);
+        (void) cudaGetLastError();
+    }
+    return ext_.open_sized(sizes, n_layers_, n_expert_, err, copy_stream_);
+}
+
 void ExpertTier::seed_direct_ext() {
+    std::vector<int32_t> kept;
+    kept.swap(kept_direct_);
     if (!direct_vram_ssd_ || ext_per_layer_ <= 0 || !reads_.is_open() || stage_buf_ == nullptr) return;
     drain_direct_pending();
     std::string rerr;
@@ -115,6 +160,7 @@ void ExpertTier::seed_direct_ext() {
         int expert;
         int32_t slot;
         uint64_t bytes;
+        bool reuse = false;
     };
     const int64_t nb = base_slots();
     std::vector<Item> items;
@@ -158,6 +204,26 @@ void ExpertTier::seed_direct_ext() {
         for (int r = 0; r < n_expert_ && free_slots > 0; ++r) place_one(ranked(l, r));
     }
     if (items.empty()) return;
+    // Keep the cold refill's logical slots and timestamps, including its tie breaks. Only
+    // permute physical addresses of equal capacity in the same layer, before any writes.
+    if (!kept.empty()) {
+        size_t reused = 0;
+        direct_phys_.resize((size_t) ext_.slots());
+        std::iota(direct_phys_.begin(), direct_phys_.end(), 0);
+        for (auto& it : items) {
+            const int32_t src = kept[(size_t) it.layer * n_expert_ + it.expert];
+            if (src < 0 || src / ext_per_layer_ != it.layer || slot_cap(it.layer, (int32_t) (nb + src)) != slot_cap(it.layer, it.slot))
+                continue;
+            auto first = direct_phys_.begin() + it.layer * ext_per_layer_;
+            auto last = first + ext_per_layer_;
+            auto at = std::find(first, last, src);
+            if (at == last) continue;
+            std::swap(*at, direct_phys_[(size_t) (it.slot - nb)]);
+            it.reuse = true;
+            ++reused;
+        }
+        basalt::log::info(s_.area.c_str(), "VRAM direct file tier reused %zu of %zu ext experts", reused, items.size());
+    }
     size_t seeded = 0;
     uint64_t total_bytes = 0;
     std::vector<FileReads::Blob> batch;
@@ -168,28 +234,33 @@ void ExpertTier::seed_direct_ext() {
         batch.clear();
         for (size_t j = 0; j < n; ++j) {
             const Item& it = items[i + j];
-            uint8_t* stage = stage_buf_ + j * stage_stride_;
+            if (it.reuse) continue;
+            const size_t k = batch.size();
+            uint8_t* stage = stage_buf_ + k * stage_stride_;
             batch.push_back({blob_off_at(it.layer, it.expert), it.bytes, stage});
-            spans[j] = {const_cast<uint8_t*>(slot_ptr(it.slot)), stage_dev_ + j * stage_stride_, it.bytes};
+            spans[k] = {const_cast<uint8_t*>(slot_ptr(it.slot)), stage_dev_ + k * stage_stride_, it.bytes};
         }
-        reads_.start(batch);
-        if (!reads_.wait(rerr)) {
-            basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed read failed: %s", rerr.c_str());
-            break;
+        if (!batch.empty()) {
+            reads_.start(batch);
+            if (!reads_.wait(rerr)) {
+                basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed read failed: %s", rerr.c_str());
+                break;
+            }
+            const cudaError_t ce = core::copy_spans_sm(spans, (int) batch.size(), copy_stream_);
+            if (ce != cudaSuccess || cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
+                (void) cudaGetLastError();
+                basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed copy failed");
+                break;
+            }
+            ext_zero_pending_ = false;
         }
-        const cudaError_t ce = core::copy_spans_sm(spans, (int) n, copy_stream_);
-        if (ce != cudaSuccess || cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
-            (void) cudaGetLastError();
-            basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed copy failed");
-            break;
-        }
-        ext_zero_pending_ = false;
         for (size_t j = 0; j < n; ++j) {
             const Item& it = items[i + j];
             const size_t idx = (size_t) it.layer * (size_t) n_expert_ + (size_t) it.expert;
             res_[idx] = it.slot;
             owner_[(size_t) it.slot] = it.expert;
             stamp_[idx] = ++tick_;
+            if (it.reuse) continue;
             total_bytes += it.bytes;
             ++seeded;
         }

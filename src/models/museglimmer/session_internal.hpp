@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -102,9 +103,25 @@ struct Shared {
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
     std::vector<void*> bufs;
-    // session.cpp; `head`: the head's rows (not on a split's later card)
+    enum class Role { Main, Side, Later };   // the main window, its side prefill or a split's later card
     ~Shared();
-    bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true);
+    bool init(const MuseGlimmerModel& m, int rows, Role role, std::string& err);
+};
+
+// The second KV head of each shared layer lives on the opposite card. The original cache
+// stays complete and is the only one saved or restored.
+struct PeerHeads {
+    struct Side {
+        int device = -1;
+        void* data = nullptr;
+        unsigned* packet = nullptr;
+        cudaEvent_t done[2] = {};
+        ~Side();
+    } side[2];
+    std::vector<SegKv> mirror;
+    void* host = nullptr;
+    ~PeerHeads();
+    bool init(const MuseGlimmerModel& m);
 };
 
 class Session final : public model::BatchSession {
@@ -159,6 +176,9 @@ public:
     // caches) while a request's pictures are read; images_done gives it back
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
+    model::Result encode_images(const std::vector<std::vector<uint8_t>>& files,
+                                const std::function<bool(size_t, model::ImageEncoding&&)>& done) override;
+    bool batches_images() const override { return true; }
     void images_done() override;
     model::Result encode_video(const std::string& path, double fps, int max_frames,
                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
@@ -179,21 +199,13 @@ public:
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
+    // A short series can displace a longer exact copy or a full block of neural drafts.
+    bool full_series_only() const override { return m_.cut().split(); }
     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
     bool skip_draft_for_series(int rows) const override {
         return (rows == 2 * kRows || rows == kLookupRows) && rows <= max_lookup_window();
     }
-    int window_limit(int64_t pos) const override {
-        if (max_lookup_window() <= kRows) return 0;
-        // The next neural window already needs its pages. Check the same budget before that
-        // reservation, when deciding whether a full lookup can replace the draft pass.
-        const auto& kv = pooled_[0];
-        const uint64_t wide = kv.growth(pos + kLookupRows);
-        if (!wide) return 0;
-        const uint64_t budget = kv.growth(pos + kRows);
-        if (wide <= budget) return 0;
-        return kv.growth(pos + 2 * kRows) <= budget ? 2 * kRows : kRows;
-    }
+    int window_limit(int64_t pos) const override { return max_lookup_window() > kRows ? lookup_limit(pooled_, pos) : 0; }
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
@@ -219,6 +231,13 @@ public:
     }
     size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
+    bool reuses_restored_cells() const override {
+        return alone() && !m_.cut().split() && m_.kv_type() == KvType::I8 &&
+               m_.kv_host_vmm() && !m_.flags().kv_host_vmm_auto;
+    }
+    size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override;
+    model::Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                     core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
@@ -226,10 +245,14 @@ public:
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
+    int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every); }
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return 1; }
+    bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
+    // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
+    int64_t beside_step_tokens() const override { return m_.pack().has_stq ? 256 : model::kStepTokens; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
+    bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
     int64_t checkpoint_lag_rows() const override { return kChunk; }
@@ -238,7 +261,11 @@ public:
 
 private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
+    model::Result encode_large_image_pair(const std::vector<uint8_t>& first_file, const std::vector<uint8_t>& second_file,
+                                          int first_patches, int second_patches,
+                                          model::ImageEncoding& first, model::ImageEncoding& second);
     void clear_graphs();
+    void evict_graphs(uint64_t keep_bucket);
     static model::Result stale() {
         return {model::Status::Error, "museglimmer: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
@@ -250,7 +277,7 @@ private:
     bool touched(int l, At at) const { return adapted_ && m_.adapters()->touches(place_of(l, at)); }
     /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
-                 bool tree = false);
+                 bool tree = false, int64_t remaining = 0);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
@@ -259,7 +286,8 @@ private:
     void body(int rows, int head, float* logits, bool tree = false, int64_t dma_prefix = 0);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
-    void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0);
+    void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0,
+                SplitGraph* share = nullptr);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
@@ -274,18 +302,41 @@ private:
     // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
     void draft_reset(int64_t pos);
+    // A lone session's drafter passes replay from CUDA graphs: no other session's stream runs on the scratch they keep. A split's
+    // passes are launched direct (its head's rows may lie in a plane of the prompt path).
+    bool graphs_drafts() const { return alone() && !m_.cut().split(); }
+    // drafter.cpp: a pass of `rows` rows (`n` through the head) on the scratch `d` from `gr`; `body` launches it, its position
+    // read on the card
+    void run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body);
+    void drop_draft_graphs();
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
     bool split_init(std::string& err);
-    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, int64_t dma_prefix = 0);
-    void split_card_body(int card, int rows, int64_t dma_prefix = 0);
-    void split_main_body(int rows, int64_t dma_prefix = 0);
+    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree = false,
+                      int64_t dma_prefix = 0, bool share = false);
+    void split_card_body(int card, int rows, bool tree, int64_t dma_prefix, SplitGraph* share);
+    void split_main_body(int rows, bool tree, int64_t dma_prefix, SplitGraph* share);
+    // split_heads.cpp
+    bool prepare_heads(int64_t pos);
+    void capture_heads(SplitGraph& graph, const Attn& a, int layer, int rows, cudaStream_t stream);
+    bool run_heads(const SplitGraph& graph, int card, std::string& err);
+    std::unique_ptr<PeerHeads> heads_;
+    bool tried_heads_ = false;
+    int64_t mirrored_ = 0;   ///< [0, mirrored_) agrees with the ordinary cache
     void split_head_body(int rows, int head, float* logits);
-    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
+    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only,
+                      bool staged = false, int next = 0, bool next_taps = false);
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
+    // batch_draft.cpp: a lone session's block of B rows, its tree left in ds_->tree; and the stages of any pass on the main
+    // scratch: the embedding and the layers, the head and the selector over normed rows, a single block's tree
+    void draft_solo(int32_t anchor, int64_t pos, int B);
+    void draft_layers(const int32_t* tok, const int32_t* bpos, const spec::dflash2::Seg* seg, int S, const int* r0, int R,
+                      cudaStream_t s);
+    void draft_head(const void* packed, int rows, cudaStream_t s);
+    void draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, cudaStream_t s);
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
     void batch_commit(const model::BatchView& v);
 
@@ -300,7 +351,8 @@ private:
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: tree, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
-    std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, including the optional head
+    std::set<uint64_t> nocapture_;                     // the shapes whose graph found no device memory: direct until the next request
+    std::map<uint64_t, std::vector<SplitGraph>> split_graphs_;   // [split] by window shape, including the optional head
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
@@ -309,6 +361,15 @@ private:
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
+    // The server can return the buffers just restored by this session. A write, trim or
+    // rewind invalidates everything from that position on, including speculative rows.
+    uintptr_t restored_image_ = 0;
+    int64_t restored_tokens_ = 0;
+    void keep_before(int64_t pos) { restored_tokens_ = std::clamp(pos, int64_t{0}, restored_tokens_); }
+    int64_t reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const;
+    model::Result save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
+                              core::ConversationKvReuse* reuse, size_t* reused_bytes);
+
     std::vector<int32_t> hist_;
     bool stale_ = false;
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
@@ -320,6 +381,8 @@ private:
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+    SoloGraph block_graph_;                  // draft_solo's
+    std::map<int, SoloGraph> commit_graphs_; // draft_commit's, by rows
 };
 
 }  // namespace basalt::models::museglimmer

@@ -6,6 +6,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/system.hpp"
 #include "session.hpp"
@@ -146,8 +147,12 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
-    if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e, r.n_tokens))) return {Status::Error, e};
-    if (r.pos > 0 && !privatize_slot(b, r.pos, e)) return {kv_short ? Status::Refused : Status::Error, e};
+    if (r.pos == 0) {
+        if (!commit_settle(e) || !ver.wait_commit(e)) return {Status::Error, e};
+        if (const Result zr = zero_slot(b, r.n_tokens); !zr.ok()) return zr;
+    }
+    if (r.pos > 0) { if (const Result pr = privatize_slot(b, r.pos); !pr.ok()) return pr; }
+    if (const Result br = ensure_slot_backed(b, r.pos + r.n_tokens); !br.ok()) return br;
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) {
         make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
         if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) make_tp_view(*tp_solo_bound_, b);
@@ -233,6 +238,8 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     // entries (kPromoteMargin), and a saved routing profile also counts every row.
     if (r.n_tokens == ver.series_rows() && !peer.valid() && heat.empty())
         drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
+    const bool prioritize = loan_return_.state.active() && shape_index() == kA3bShape;
+    if (prioritize) loan_return_.state.begin_window(drive.d.usage);
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
@@ -240,6 +247,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
     }
+    if (prioritize) loan_return_.state.end_window(drive.d.usage);
     if (loan_return_.state.active()) ++loan_return_.windows;
     if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
     solo_T_ = r.n_tokens;
@@ -282,6 +290,9 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     const int a = solo_kept_ - 1;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     solo_out[a] = anchor;
+    // the drafts' n-gram rows are asked for by the tokens before them: a prompt read leaves the drafter on the main session,
+    // whose last tokens are not this conversation's
+    mtp.set_ple_session(solo_bound_ ? solo_bound_ : &ss);
     mtp.set_cum_th(solo_cum_.th());
     mtp.set_host_th(solo_cum_.th());
     if (solo_rule_on_) {

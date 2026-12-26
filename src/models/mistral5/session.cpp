@@ -338,7 +338,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
             err = "cannot create an event";
             return false;
         }
-    if (cudaHostAlloc((void**) &b.io_h, (size_t) kStage * 3 * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc((void**) &b.io_h, batch_io_slot_offset(kStage, rows) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
         b.io_h = nullptr;
         err = "cannot pin the batch window's staging";
         return false;
@@ -372,11 +372,9 @@ bool Mistral5Model::shared_init(std::string& err) {
     if (tp2_) return shared_init_tp2(err);
     int prio_least = 0, prio_greatest = 0;
     cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
-    // On one card let the mixer's short kernels run between waves of the routed products.
-    // A peer tier keeps the side stream at high priority for its handoffs.
-    const bool peer = experts_->peer();
-    if (cudaStreamCreateWithPriority(&stream_[0], cudaStreamNonBlocking, peer ? 0 : prio_greatest) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&side_[0], cudaStreamNonBlocking, peer ? prio_greatest : 0) != cudaSuccess) {
+    // Let the mixer's short kernels run between waves of the routed products.
+    if (cudaStreamCreateWithPriority(&stream_[0], cudaStreamNonBlocking, prio_greatest) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&side_[0], cudaStreamNonBlocking, 0) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }
@@ -397,7 +395,8 @@ Session::~Session() {
         return;
     }
     if (stream_) cudaStreamSynchronize(stream_);
-    if (backed_ > 0) pk_.trim(0, m_.kv_pool());
+    m_.unregister_session(this);
+    if (backed_ > 0 || pk_.backed() > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -418,16 +417,49 @@ bool Session::init(std::string& err) {
             return false;
         }
     w_ = m_.batch().solo;
-    // the cells: every cache's of a position side by side in one range of the pool, backed as the conversation grows
+    // the cells: when kv_host_vmm is on, split the small indexer keys (full-context linear scan) into fast VRAM and keep
+    // each layer's K/V rows in its own contiguous host NUMA VMM array so prompt prefill can DMA a layer's whole K/V
+    // slice sequentially into VRAM instead of issuing tens of millions of scattered PCIe reads.
     const bool mtp = m_.mtp() != nullptr;
-    std::vector<void*> at;
-    cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err);
-    if (cs_ == 0) return false;
-    cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
-    caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-    for (size_t i = 0; i < caches_.size(); ++i)
-        caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
-    if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
+    if (m_.kv_host_vmm()) {
+        const int n_kv = g_.sdsa_layers() + (mtp ? 1 : 0);
+        std::vector<uint64_t> idx_per((size_t) n_kv, (uint64_t) kIdxRowBytes);
+        kv_layers_.clear();
+        kv_layer_cs_.clear();
+        kv_layers_.reserve((size_t) n_kv);
+        kv_layer_cs_.reserve((size_t) n_kv);
+        for (int i = 0; i < n_kv; ++i) {
+            const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? KvFmt::Bf16 : m_.kv_fmt();
+            const uint64_t row_b = (uint64_t) kv_row_bytes(fmt);
+            uint8_t* p = (uint8_t*) pk_.add(row_b, m_.context(), err, /*host_vmm=*/true);
+            if (!p) return false;
+            kv_layers_.push_back(p);
+            kv_layer_cs_.push_back((int64_t) row_b);
+        }
+        std::vector<void*> idx_at;
+        idx_cs_ = pk_.add_cells(idx_per, m_.context(), idx_at, err, /*host_vmm=*/false);
+        if (idx_cs_ == 0) return false;
+        cs_ = kv_layer_cs_[0];
+        cells_ = kv_layers_[0];
+        idx_cells_ = (uint8_t*) *std::min_element(idx_at.begin(), idx_at.end());
+        caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
+        for (size_t i = 0; i < caches_.size(); ++i)
+            caches_[i] = SdsaCache{kv_layers_[i], (uint8_t*) idx_at[i], m_.kv_fmt(), kv_layer_cs_[i], idx_cs_};
+        if (mtp)
+            mtp_cache_ = SdsaCache{kv_layers_[caches_.size()], (uint8_t*) idx_at[caches_.size()],
+                                   KvFmt::Bf16, kv_layer_cs_[caches_.size()], idx_cs_};
+    } else {
+        std::vector<void*> at;
+        cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err, false);
+        if (cs_ == 0) return false;
+        cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
+        idx_cs_ = 0;
+        idx_cells_ = nullptr;
+        caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
+        for (size_t i = 0; i < caches_.size(); ++i)
+            caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_, 0};
+        if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_, 0};
+    }
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);
     if (!fixed) return false;
@@ -468,6 +500,7 @@ bool Session::init(std::string& err) {
         err = "the session's setup failed";
         return false;
     }
+    m_.register_session(this);
     return true;
 }
 
@@ -532,7 +565,9 @@ bool Session::settle(int64_t pos, std::string& err) {
             // State i predicts token i+1. The previous state sits immediately before the window's taps.
             const size_t first = (size_t) (from + 1 - win_pos_);
             const float* h = h_last_ + first * g_.n_embd;
-            if (!mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) return false;
+            if (!history_queue(from, (int) (to - from), win_tok_.data() + first, h) &&
+                !mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err))
+                return false;
         }
         cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
         mtp_next_ = to;

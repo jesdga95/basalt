@@ -320,6 +320,10 @@ int main(int argc, char** argv) {
             "e 1 3 192 196 192 3072\n";
         std::vector<ExpertLayer> out;
         std::string err;
+        expect(parse_experts_layout("1 39 39 16 4096\n", g, 16400, out, err), "uniform layer fits exactly");
+        expect(!parse_experts_layout("1 39 39 16 4096\n", g, 16399, out, err), "uniform layer is one byte short");
+        expect(!parse_experts_layout("1 39 39 0 4611686018427387904\n", g, 16384, out, err),
+               "uniform layer size cannot wrap");
         expect(parse_experts_layout(v8_ok, g, 14336, out, err), "valid v8 STQ PAIR1 layout parses");
         expect(out[1].present && out[1].has_per_expert(), "v8 per-expert populated");
         expect(out[1].gu_type_of(1) == 192 && out[1].d_type_of(1) == 196, "v8 expert 1 types");

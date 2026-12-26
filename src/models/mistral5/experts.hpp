@@ -20,7 +20,8 @@ class Mistral5Model;
 /// out); when any pair's expert is off the card the layer rings a doorbell in mapped memory (moe_ring) and a host thread
 /// spinning on it has the CPU pool compute those pairs from the RAM tier into mapped rows, which the card's merge
 /// (moe_merge) takes once the ticket is done. A layer without such a pair neither rings nor waits; with every expert on the
-/// card (off_card() false) the windows hold no hand-off at all.
+/// card (off_card() false) the windows hold no hand-off at all. With ExpertTier::visit_reads(), that thread also has the
+/// experts only the file holds read into the RAM tier (visit), and the pool computes each as it lands.
 ///
 /// The tables follow the placement a window late: a window's choices go through the tier's lookups and promotions once
 /// the next window is launched (issue_copies, on the host while that window runs), the promotions' copies go out behind
@@ -31,9 +32,18 @@ class TierExperts {
 public:
     ~TierExperts();
     /// `rows`: mapped host rows [m.window_rows() * n_used][n_latent] the host's pairs land in.
-    static std::unique_ptr<TierExperts> make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, std::string& err);
+    static std::unique_ptr<TierExperts> make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, bool automatic, std::string& err);
 
-    /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
+    /// Decode-only copies. Their source tier still accounts for the permanent homes.
+    uint64_t copy_bytes() const;
+    void report_copies(int64_t& slots, uint64_t& bytes) const;
+    int64_t copy_hits() const;
+    void new_request();
+    void rearm_copies();
+    /// Release temporary decode copies, synchronize, and rebuild device tables without consuming pending window choices.
+    bool release_copies(cudaStream_t stream, std::string& err);
+
+    /// The current tables have at least one expert off the main card.
     bool off_card() const;
     /// Every expert of every layer in the current tables resides on the main card.
     bool all_on_card() const;
@@ -51,7 +61,7 @@ public:
     bool begin_window(cudaStream_t stream, std::string& err, bool draft = false);
     /// After begin_window, when a second card can be reached card to card: has its chain for a window of `rows` rows queued
     /// (by a thread of its own, the launches may wait on the card), so the window's second-card pairs skip the host. Rows
-    /// beyond kPeerRows, or no such card, leave the window on the doorbell.
+    /// beyond PeerDirect::rows(), or no such card, leave the window on the doorbell.
     bool launch_peers(int rows, std::string& err);
     /// After layer l's router and latent projection (before the card's own experts): the choices and `x` (the latent rows)
     /// to the second card that holds layer l's experts, when the window runs card to card.

@@ -17,7 +17,7 @@
 namespace K = basalt::kernels;
 
 namespace {
-constexpr int H = 2048, S = 4, KT = H * S, R = 256, TM = 8, CK = 3;
+constexpr int H = 2048, S = 4, KT = H * S, R = 256, TM = 17, CK = 3;
 
 template <class V>
 V* upload(const std::vector<V>& v) {

@@ -44,7 +44,8 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     const int H = g_.heads[(size_t) l];
     const bool swa = g_.swa[(size_t) l];
     const int E = g_.n_embd, rank = g_.kv_lora;
-    const MlaArgs a = mla_args(H, swa ? g_.rope_base_swa : g_.rope_base);
+    MlaArgs a = mla_args(H, swa ? g_.rope_base_swa : g_.rope_base);
+    a.row = m_.cache_format();
     bool gate_done = false;
     if (phases & kQuery) {
         quant_n(R);
@@ -52,6 +53,12 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         const DevTensor* wkv = T(l, "attn_kv_a_mqa.weight");
         const DevTensor* wgate = (phases & kOutput) ? T(l, "attn_gate.weight") : nullptr;
         if (win(R) && q8p_pair(wqa, wkv)) {
+            // The gate reads the same quantized input. Use its prefetched rows before
+            // the other attention projections can displace them from L2.
+            if (wgate) {
+                gemm_n(wgate, gate_, H * g_.v_dim, R);
+                gate_done = true;
+            }
             q8p_mmvq_pair(wqa, wkv, xq_n_, qa_, g_.q_lora, kvraw_, rank + g_.rope_dim, E, R);
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
             gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
@@ -120,7 +127,7 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         put_i32(meta_d_, meta, (size_t) 4 * arows_);
     }
     const int ring = swa ? swa_ring() : 0;
-    const bool f8 = !swa && fp8();
+    const bool packed = !swa && kv_packed(a.row);
     // a prompt step of a window layer: more rows than its ring has room for beside the window, so each kSwaStep rows are
     // written and attended before the next (a row's cells and their order are the same: the bits are)
     const bool swa_steps = swa && !win(R) && R > kSwaStep && (phases & kCells) && (phases & kOutput) && !(phases & kTail);
@@ -133,7 +140,7 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
             const int32_t* pos_d = meta_d_ + 3 * arows_ + sg.row0;
             const float *q = q_ + (size_t) sg.row0 * H * g_.qk_dim, *kv = kvraw_ + (size_t) sg.row0 * kRowWidth;
             float* qc = qcur_ + (size_t) sg.row0 * H * kRowWidth;
-            if (f8) mla_query(kb, q, kv, kvn, a, pos_d, sg.rows, ring, qc, cache, stream_);
+            if (packed) mla_query(kb, q, kv, kvn, a, pos_d, sg.rows, ring, qc, cache, stream_);
             else if (f32()) mla_query(kb, q, kv, kvn, a, pos_d, sg.rows, ring, qc, (float*) cache, stream_);
             else mla_query(kb, q, kv, kvn, a, pos_d, sg.rows, ring, qc, (uint16_t*) cache, stream_);
         });
@@ -141,7 +148,7 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         uint8_t* cache = cache_[(size_t) l];
         heads_product(T(l, "attn_k_b.weight"), q_, g_.qk_dim, H * g_.qk_dim, H, rank, a.nope, R, qabs_);
         if (swa_steps) {}   // the window layer's rows go into its ring a piece at a time, each attended at once (below)
-        else if (f8) mla_prepare(q_, qabs_, kvraw_, kvn, a, (int) pos0, R, ring, qcur_, cache, stream_);
+        else if (packed) mla_prepare(q_, qabs_, kvraw_, kvn, a, (int) pos0, R, ring, qcur_, cache, stream_);
         else if (f32()) mla_prepare(q_, qabs_, kvraw_, kvn, a, (int) pos0, R, ring, qcur_, (float*) cache, stream_);
         else mla_prepare(q_, qabs_, kvraw_, kvn, a, (int) pos0, R, ring, qcur_, (uint16_t*) cache, stream_);
     }
@@ -208,7 +215,7 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
             }
             const float* qc = qcur_ + (size_t) sg.row0 * H * kRowWidth;
             float* ol = olat_ + (size_t) sg.row0 * H * rank;
-            if (f8) mla_attend(qc, cache, rs, sg.rows, sinks, a, ring, max_cells(l), attw_, ol, stream_);
+            if (packed) mla_attend(qc, cache, rs, sg.rows, sinks, a, ring, max_cells(l), attw_, ol, stream_);
             else if (f32()) mla_attend(qc, (const float*) cache, rs, sg.rows, sinks, a, ring, max_cells(l), attw_, ol, stream_);
             else mla_attend(qc, (const uint16_t*) cache, rs, sg.rows, sinks, a, ring, max_cells(l), attw_, ol, stream_);
         });

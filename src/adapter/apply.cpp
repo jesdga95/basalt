@@ -45,4 +45,8 @@ uint64_t id_of(const Bank* bank, const std::string& name, bool& known) {
     return bank != nullptr ? bank->id(at) : 0;
 }
 
+bool decode_only_of(const Bank* bank, uint64_t id) {
+    return bank != nullptr && bank->decode_only_by_id(id);
+}
+
 }  // namespace basalt::adapter

@@ -110,6 +110,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--gpu-share") o.gpu_share = next("--gpu-share");
         else if (a == "--hardware") o.hardware = true;
         else if (a == "--submitter") o.submitter = next("--submitter");
+        else if (a == "--notes") o.notes = next("--notes");
         else if (a == "--community-dir") o.community_dir = next("--community-dir");
         else if (a == "--fixtures") o.fixtures = next("--fixtures");
         else if (a == "-o") o.format = next("-o");
@@ -208,6 +209,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         // an engine flag is refused first (in main, which asks the engine whether it is lossy): a run with one needs no submitter
         if (o.passthrough.empty() && o.sets.empty() && !community_submitter_error(o, err).empty()) return false;
     }
+    if (!o.notes.empty() && !o.community) { err = "--notes needs --community"; return false; }
     if (!o.community_dir.empty() && !o.community) { err = "--community-dir needs --community"; return false; }
     if (o.reps < 1) { err = "-r needs N >= 1"; return false; }
     if (o.format != "md" && o.format != "json") { err = "-o takes md or json"; return false; }

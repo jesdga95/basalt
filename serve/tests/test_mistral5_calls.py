@@ -265,6 +265,23 @@ class Replies(Base):
                 _, content, calls, finish = self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap})
                 self.assertEqual((content, calls, finish), ("", [], "length"))
 
+    def test_required_call_logprobs_keep_the_next_opener_with_its_call(self):
+        # The prompt supplies the first opener. Only the second is a generated token.
+        second = "[TOOL_CALLS]time[ARGS]{}"
+        for first in ("time[ARGS]{}", "time[ARGS]{bad}"):
+            with self.subTest(first=first):
+                self.serve(first + second)
+                run = self.engine.generate
+                self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, []))
+                                                        for t in run(*a, **k))
+                body = {"messages": self.MSG, "tools": TOOLS, "tool_choice": "required", "logprobs": True,
+                        "chat_template_kwargs": {"enable_thinking": False}}
+                choice = self.post(body)["choices"][0]
+                probs = choice["logprobs"]
+                content = "".join(e["token"] for e in probs["content"])
+                calls = ["".join(e["token"] for e in group["content"]) for group in probs["tool_calls"]]
+                self.assertEqual((content, calls), (first, [second]) if "bad" in first else ("", [first, second]))
+
     def test_a_dropped_call_leaves_no_logprobs(self):
         reply = '[THINK]ok[/THINK]Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
         for cap in (18, 30, 200):
@@ -321,10 +338,11 @@ class Replies(Base):
                 self.assertFalse(c["message"].get("content"))
                 self.assertTrue(self.prompt().endswith(ends), self.prompt()[-60:])
 
-    def test_tool_choice_none_offers_no_tools(self):
+    def test_tool_choice_none_keeps_declarations_and_disables_calls_at_the_end(self):
         self.serve(ANSWER)
         self.post({"messages": self.MSG, "tools": TOOLS, "tool_choice": "none"})
-        self.assertNotIn("[AVAILABLE_TOOLS]", self.prompt())
+        self.assertIn("[AVAILABLE_TOOLS]", self.prompt())
+        self.assertIn("Do not call tools", self.prompt().split("[/INST]")[-1])
 
     def test_a_call_with_no_tools_offered_is_text_where_it_is_written(self):
         call = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'

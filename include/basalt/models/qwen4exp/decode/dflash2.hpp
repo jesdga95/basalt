@@ -2,7 +2,8 @@
 // meta.dflash2; tools/convert/dflash2_attach.py).
 //
 // Its context is the target: for a few target layers (the taps), the next layer's block input (the hyper-connection
-// read's mixed rows, before attention), per position, projected (fc over the taps side by side), normed (hidden_norm)
+// read's mixed rows, before attention) or, for a drafter with mean_layers, the mean of the completed layer's hyper-connection
+// streams, per position, projected (fc over the taps side by side), normed (hidden_norm)
 // and, per drafter layer, keyed (k_proj, k_norm, RoPE) and valued (v_proj) into that layer's ring of `window`
 // positions.  A draft is one block of `block` rows at the positions pos .. pos + block - 1: the target's embedding of
 // the anchor (the token at pos), then of the mask token.  Each sliding-window layer wraps its attention and its SwiGLU
@@ -65,7 +66,8 @@ struct Dflash2Config {
     int rank = 0, top_k = 0;
     bool causal = false;
     float theta = 0.0f, eps = 1e-6f;
-    std::vector<int> targets;   ///< zero-based ids of the target layers it taps (each through the next layer's block input), in the fc's order
+    std::vector<int> targets;   ///< zero-based ids of the target layers it taps, in the fc's order
+    bool hc_mean = false;       ///< a tap is the mean of the layer's streams, not the next layer's block input
     /// meta.dflash2 of a pack, checked against the target's widths; false with `err` when it cannot run.
     static bool from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& out,
                           std::string& err);
@@ -116,6 +118,8 @@ public:
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
+    /// Before bind, return the optional selector pins if the verifier needs them.
+    bool release_selector_pins();
 
     /// The bytes `load` and `bind` place on the device for `sessions` sessions and windows of up to `window_rows` rows
     /// (weights, session 0's ring set, the lanes, the scratch of `sessions` batch slots, the head's top-k scratch for an
@@ -244,6 +248,7 @@ public:
     int64_t rounds = 0;
 
 private:
+    friend struct VerifierDiskTestAccess;
     /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its FP32 multiplier).
     struct Mat {
         const uint8_t* w = nullptr;
@@ -277,7 +282,7 @@ private:
     uint8_t* w_ = nullptr;   // the section's bytes on the device
     Mat fc_, sel_h_;
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
-    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables in mapped host memory)
+    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables)
     const int32_t* col_of_ = nullptr;
     const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned

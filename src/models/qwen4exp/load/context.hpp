@@ -72,6 +72,7 @@ struct Context {
     basalt::core::Doorbell* db = nullptr;
     basalt::kernels::PleTable* ple_table = nullptr;
     basalt::vision::CudaEncoder* vis_enc = nullptr;
+    basalt::vision::CudaEncoder* aux_vis_enc = nullptr;
     float ** d_parts = nullptr;
     std::vector<std::unique_ptr<GpuStage>>* stages = nullptr;
     GpuStage *const* last_st = nullptr;
@@ -93,6 +94,9 @@ struct Context {
     uint64_t window_arena_planned = 0;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     uint64_t pin_map_bytes = 0;          ///< per-card device page tables for portable pinned host memory
     basalt::core::DmtpDrafter* dmtp = nullptr;
+    const basalt::core::DmtpConfig* dmtp_config = nullptr;
+    std::function<bool(std::string&)> prepare_dmtp;
+    uint64_t dmtp_bytes = 0;
     const bool* dm_on = nullptr;
     const basalt::core::QsaState *const* mtp_kv = nullptr;
     const int64_t* n_vocab = nullptr;

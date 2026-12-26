@@ -211,7 +211,13 @@ void full_while_another_writes(const std::string& dir, uint64_t id) {
 int main() {
     const auto path = std::filesystem::temp_directory_path() /
                       ("basalt-store-test-" + std::to_string((long long) basalt::platform::process_id()));
-    const auto utf8_path = path.u8string();
+    std::error_code scratch_error;
+    // One exclusively owned root contains malformed lock paths that individual cases deliberately leave behind.
+    if (!std::filesystem::create_directory(path, scratch_error)) {
+        std::fprintf(stderr, "conversation_store_test: scratch directory exists or cannot be created\n");
+        return 1;
+    }
+    const auto utf8_path = (path / "case").u8string();
     const std::string dir(utf8_path.begin(), utf8_path.end());
     std::vector<int32_t> ids(10000);
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
@@ -534,6 +540,10 @@ int main() {
     the_writers_are_told_apart(dir + "-tellers", id);
     cleared_store(dir + "-cleared", id);
     failed_write_keeps_stored(dir + "-failed", id);
+    put_failure_keeps_stored(dir + "-put-failure", id);
+    dir_lock_fail_closed(dir + "-dirlock", id);
+    permanent_blockers_after_open(dir + "-blockers", id);
+    index_leaves_the_loads_buffers(dir + "-index-buffers", id);
     index_before_name(dir + "-index", id);
     failed_allocation_in_load(dir + "-allocload", id);
     failed_allocation_in_writer(dir + "-allocwrite", id);
@@ -872,6 +882,9 @@ int main() {
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);
     basalt::platform::remove_file(dir);
+    std::filesystem::remove_all(path, scratch_error);
+    CHECK(!scratch_error);
+    CHECK(!std::filesystem::exists(path, scratch_error) && !scratch_error);
     if (failures) {
         std::fprintf(stderr, "conversation_store_test: %d failures\n", failures);
         return 1;

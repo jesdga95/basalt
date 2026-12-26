@@ -392,11 +392,18 @@ private:
     void size_tp_vision();   ///< tensor mode: vis_max_tokens from the second card's free VRAM
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
+    bool aux_vis_attach(int64_t tokens, std::string& e);
+    void aux_vis_detach();
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
     int vis_max_tokens = 0;   ///< tensor mode: the merged tokens an image is scaled down to (0: the model's own limit)
     void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: on-demand arena on tp.dev, freed on vis_detach()
+    void* aux_vis_buf = nullptr;  // CUDA0's paired encoder arena, retained only across one ENC command
+    size_t aux_vis_bytes = 0;
+    int64_t aux_vis_attached_tokens = 0;
+    bool aux_vis_command = false;
+    bool aux_vis_failed = false;   // do not reuse or retry a pointer after an indeterminate CUDA release
     std::vector<basalt::model::ModelSession::ImageKvHold> vis_kv_holds;
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
     // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized in init_verify (kv_side() guards it)
@@ -751,16 +758,23 @@ private:
     basalt::core::SessionState& stage_state(size_t k, int b);   ///< slot b's state on stage k of a layer split (0: the main card)
     bool stage_regions(size_t k, int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
     bool cards_idle(const char* what, std::string& e);
-    bool privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail = false);
+    bool slot_kv_usable_all(int b, std::string& e);
+    int64_t slot_backed_cells(int b);
+    basalt::model::Result ensure_slot_backed(int b, int64_t end_pos);
+    basalt::model::Result privatize_slot(int b, int64_t pos, bool trim_tail = false);
     bool drop_shared_slot(int b, std::string& e);
-    bool zero_slot(int b, std::string& e, int64_t keep_cells = -1);
+    basalt::model::Result zero_slot(int b, int64_t keep_cells = -1);
+    basalt::model::Result slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     bool trims_due() const;
     void trims_due_apply();
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
+    PromptHead prompt_head(bool beside) const;
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
+    uint64_t slot_preempt_room_wanted(int b, int64_t positions, int64_t prompt_tokens,
+                                      const basalt::model::ModelSession* const* idle, int n_idle);
     std::optional<uint64_t> own_chunk_shortfall(int64_t chunk);   ///< no result if the prompt cannot use owned buffers
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
     std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);
@@ -771,16 +785,16 @@ private:
     int slot_kv_fits_after(int b, int64_t positions, int freed_b);
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);
-    bool slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e);
+    basalt::model::Result slot_running_restored(int b, int64_t pos, const uint8_t* head);
     size_t slot_cells_bytes(int b, int64_t positions, size_t* full_segments = nullptr, std::vector<size_t>* segments = nullptr);
     bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
                          basalt::core::ConversationSegmentPool* pool,
                          basalt::core::ConversationKvReuse* reuse = nullptr, size_t* reused_bytes = nullptr);
-    bool slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
-    bool slot_copy_cells(int from, int to, int64_t positions, std::string& e);
+    basalt::model::Result slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions);
+    basalt::model::Result slot_copy_cells(int from, int to, int64_t positions);
     bool slot_cells_source(int b, std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions, std::string& e);
-    bool slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
-                                 basalt::core::ConversationKvRead& kv, int64_t positions, std::string& e);
+    basalt::model::Result slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
+                                                  basalt::core::ConversationKvRead& kv, int64_t positions);
     void slot_set_history(int b, const int32_t* tokens, int64_t n);
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self = nullptr);

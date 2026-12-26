@@ -2,6 +2,8 @@
 #include "steps.hpp"
 
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/alloc_granule.hpp"
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -107,6 +109,7 @@ struct Sum {
     bool bias = false;
     Num type = Num::F32;
     uint64_t bytes = 0;
+    uint64_t slab = 0;
 };
 
 std::map<int, Sum> sums(const std::vector<Open>& files, const Places& places) {
@@ -121,11 +124,16 @@ std::map<int, Sum> sums(const std::vector<Open>& files, const Places& places) {
     for (auto& [at, m] : out) {
         const Place& p = places.list[(size_t) at];
         require(m.rank <= kMaxRank, "the files together have rank " + std::to_string(m.rank) + " at one place, at most " + std::to_string(kMaxRank));
-        // experts keep the file's 16-bit factors, whose table is large; one step only, as a sum has its scales folded in
+        // keep the file's 16-bit factors when one LoRA step supplies both sides in the same type (FP32 and Q8_0 stay FP32;
+        // a sum of steps folds each step's scale into B, so it widens to FP32)
         const Step& s = *m.steps[0].second;
-        if (p.experts > 0 && m.steps.size() == 1 && s.a.type == s.b.type) m.type = s.a.type;   // Q8_0 counts as F32
-        m.bytes = (uint64_t) std::max(p.experts, 1) * (uint64_t) m.rank * (uint64_t) ((int64_t) p.in + p.out) * size_of(m.type) +
-                  (m.bias ? (uint64_t) p.out * 4 : 0);
+        if (m.steps.size() == 1 && s.kind == Step::Kind::LowRank && s.a.type == s.b.type && !s.a.q8 && !s.b.q8) m.type = s.a.type;
+        const uint64_t e = (uint64_t) std::max(p.experts, 1), r = (uint64_t) m.rank, u = size_of(m.type);
+        const uint64_t a_bytes = e * r * (uint64_t) p.in * u;
+        const uint64_t b_bytes = e * r * (uint64_t) p.out * u;
+        const uint64_t bias_bytes = m.bias ? (uint64_t) p.out * 4 : 0;
+        m.bytes = a_bytes + b_bytes + bias_bytes;
+        m.slab = (r > 0 ? slab_aligned(a_bytes) + slab_aligned(b_bytes) : 0) + (m.bias ? slab_aligned(bias_bytes) : 0);
     }
     return out;
 }
@@ -166,12 +174,12 @@ constexpr double kMaxStrength = 8.0;
 
 /// A fused file tensor has the ranks of all its parts, and B is zero where a rank is another part's: those go.
 void drop_idle_ranks(Factors& f, const Place& p) {
-    const size_t in = (size_t) p.in * 4, out = (size_t) p.out * 4;
+    const size_t unit = (size_t) size_of(f.type), in = (size_t) p.in * unit, out = (size_t) p.out * unit;
     int kept = 0;
     for (int r = 0; r < f.rank; ++r) {
         const uint8_t* b = f.b.data() + (size_t) r * out;
         bool idle = true;
-        for (int j = 0; j < p.out && idle; ++j) idle = value(b, Num::F32, (uint64_t) j) == 0.0f;
+        for (int j = 0; j < p.out && idle; ++j) idle = value(b, f.type, (uint64_t) j) == 0.0f;
         if (idle) continue;
         if (kept != r) {
             std::memmove(f.b.data() + (size_t) kept * out, b, out);
@@ -248,7 +256,7 @@ void fill(Factors& out, const Sum& sum, const Place& p) {
         }
         r0 += (uint64_t) step->rank;
     }
-    if (p.experts == 0 && sum.type == Num::F32) drop_idle_ranks(out, p);
+    if (p.experts == 0) drop_idle_ranks(out, p);
 }
 
 uint64_t mix(uint64_t h, const void* data, size_t n) {
@@ -366,6 +374,7 @@ bool read(const std::vector<File>& files, const Places& places, uint64_t max_byt
 bool parse(const std::string& value, std::vector<Named>& out, std::string& err) {
     File f;
     std::string name;
+    bool decode_only = false;
     size_t end = value.size();
     std::set<std::string> seen;
     const auto number = [](const std::string& s, double& v) {
@@ -377,7 +386,9 @@ bool parse(const std::string& value, std::vector<Named>& out, std::string& err) 
         const std::string item = value.substr(comma + 1, end - comma - 1);
         const size_t eq = item.find('=');
         const std::string key = item.substr(0, eq), text = eq == std::string::npos ? "" : item.substr(eq + 1);
-        if (eq == std::string::npos || (key != "scale" && key != "layers" && key != "mode" && key != "name")) break;
+        if (eq == std::string::npos ||
+            (key != "scale" && key != "layers" && key != "mode" && key != "decode-only" && key != "name"))
+            break;
         if (!seen.insert(key).second) { err = key + " is given twice"; return false; }
         if (key == "scale") {
             double v = 0;
@@ -396,6 +407,10 @@ bool parse(const std::string& value, std::vector<Named>& out, std::string& err) 
         } else if (key == "mode") {
             if (text != "add" && text != "project") { err = "mode=" + text + ", expected add or project"; return false; }
             f.mode = text;
+        } else if (key == "decode-only") {
+            if (text == "1" || text == "true") decode_only = true;
+            else if (text == "0" || text == "false") decode_only = false;
+            else { err = "decode-only=" + text + ", expected 1, 0, true or false"; return false; }
         } else {
             if (text.empty() || text.find_first_of(" \t\r\n") != std::string::npos) { err = "a name is one word"; return false; }
             name = text;
@@ -405,20 +420,64 @@ bool parse(const std::string& value, std::vector<Named>& out, std::string& err) 
     f.path = value.substr(0, end);
     if (f.path.empty()) { err = "no file is named"; return false; }
     for (Named& n : out)
-        if (n.name == name) { n.files.push_back(f); return true; }
-    out.push_back({name, {f}});
+        if (n.name == name) {
+            if (n.decode_only != decode_only) {
+                err = "decode-only must match across every file of the same adapter";
+                return false;
+            }
+            n.files.push_back(f);
+            return true;
+        }
+    out.push_back({name, {f}, decode_only});
     return true;
+}
+
+bool validate_decode_only(const Adapter& adapter, const Places& places, const std::string& name, std::string& err) {
+    const std::string label = name.empty() ? std::string("adapter") : "adapter " + name;
+    if (adapter.at.empty()) {
+        err = label + ": decode-only adapter has no residual factors";
+        return false;
+    }
+    for (const Factors& f : adapter.at) {
+        if (f.place < 0 || (size_t) f.place >= places.list.size() ||
+            places.list[(size_t) f.place].kind != Place::Kind::Residual) {
+            err = label + ": decode-only applies only to control vectors (not weight or embedding LoRAs)";
+            return false;
+        }
+    }
+    return true;
+}
+
+uint64_t decode_only_id(uint64_t base_id) {
+    const uint8_t tag = 1;
+    uint64_t h = std::max<uint64_t>(detail::mix(base_id, &tag, sizeof tag), 1);
+    if (h == base_id) h = h == UINT64_MAX ? 1 : h + 1;
+    return h;
 }
 
 bool cost(const Places& places, const std::vector<Named>& named, Cost& out, std::string& err) {
     out = Cost{};
+    uint64_t dense_slab = 0, experts_slab = 0;
     for (const Named& n : named) {
-        Cost one;
-        if (!measure(n.files, places, one, err)) return false;
-        out.dense += one.dense;
-        out.experts += one.experts;
-        out.rank = std::max(out.rank, one.rank);
+        if (!detail::with_files(n.files, places, err, [&](const std::map<int, detail::Sum>& sums) {
+                if (n.decode_only) {
+                    detail::require(!sums.empty(), "decode-only adapter has no residual factors");
+                    for (const auto& [at, m] : sums)
+                        detail::require(places.list[(size_t) at].kind == Place::Kind::Residual,
+                                        "decode-only applies only to control vectors (not weight or embedding LoRAs)");
+                }
+                for (const auto& [at, m] : sums) {
+                    const bool experts = places.list[(size_t) at].experts > 0;
+                    (experts ? experts_slab : dense_slab) += m.slab;
+                    if (!experts) out.rank = std::max(out.rank, m.rank);
+                }
+            }))
+            return false;
     }
+    if (dense_slab > 0) out.dense = core::cuda_malloc_bytes(dense_slab);
+    if (!named.empty() && !places.list.empty())
+        out.dense += core::cuda_malloc_bytes((uint64_t) named.size() * (uint64_t) places.list.size() * sizeof(kernels::adapter::Factors));
+    if (experts_slab > 0) out.experts = core::cuda_malloc_bytes(experts_slab);
     return true;
 }
 

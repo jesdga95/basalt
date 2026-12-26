@@ -202,7 +202,8 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
         for (const ELine& x : elines)
             if (x.layer == l) { has_e = true; break; }
         if (!has_e) {
-            if (el.offset > section_bytes || el.blob_bytes * (uint64_t) g.n_expert > section_bytes - el.offset) {
+            if (g.n_expert <= 0 || el.offset > section_bytes ||
+                el.blob_bytes > (section_bytes - el.offset) / (uint64_t) g.n_expert) {
                 err = "experts.layout: layer " + std::to_string(l) + " exceeds experts section";
                 return false;
             }

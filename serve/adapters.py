@@ -16,7 +16,7 @@ OPTIONS = frozenset({
     "temperature", "top-p", "top-k", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n",
     "seed", "reasoning-effort", "reasoning-budget-tokens", "reasoning-wrap-up", "thinking-loop-tokens", "thinking-max-codeblocks",
     "answer-room", "fit-max-tokens"})
-KEYS = ("file", "scale", "layers", "mode")
+KEYS = ("file", "scale", "layers", "mode", "decode-only")
 MODES = ("add", "project")
 
 
@@ -43,12 +43,13 @@ def engine_name(alias: str) -> str:
 
 def read(where: str, value, here: Path, alias: str | None = None) -> tuple[list[str], list[str]]:
     """The `--adapter` words of an `adapter` setting, and its files: a file, {"file": ..., "scale": ..., "layers": [A, B],
-    "mode": ...}, or a list of these, which are summed. ValueError for anything else."""
+    "mode": ..., "decode-only": ...}, or a list of these, which are summed. ValueError for anything else."""
     words: list[str] = []
     files: list[str] = []
     items = value if isinstance(value, list) else [value]
     if not items:
         raise ValueError(f"{where}: an empty list names no file")
+    decode_only_seen: bool | None = None
     for item in items:
         spec = {"file": item} if isinstance(item, str) else item
         if not isinstance(spec, dict):
@@ -56,12 +57,12 @@ def read(where: str, value, here: Path, alias: str | None = None) -> tuple[list[
         unknown = [k for k in spec if k not in KEYS]
         if unknown:
             raise ValueError(f"{where}: {unknown[0]!r} is not a setting of an adapter ({', '.join(KEYS)})")
-        file, scale, layers, mode = (spec.get(k) for k in KEYS)
+        file, scale, layers, mode, decode_only = (spec.get(k) for k in KEYS)
         if not isinstance(file, str) or not file.strip() or any(c in file for c in "\0\r\n"):
             raise ValueError(f'{where}: "file" names the adapter\'s file or folder')
         path = str(here / os.path.expanduser(file))
-        if re.search(r",(name|scale|layers|mode)=", path):
-            raise ValueError(f"{where}: {path}: a path with ,name= ,scale= ,layers= or ,mode= in it cannot be given to the engine")
+        if re.search(r",(name|scale|layers|mode|decode-only)=", path):
+            raise ValueError(f"{where}: {path}: a path with ,name= ,scale= ,layers= ,mode= or ,decode-only= in it cannot be given to the engine")
         text = path
         if "scale" in spec:
             if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale == 0:
@@ -75,6 +76,17 @@ def read(where: str, value, here: Path, alias: str | None = None) -> tuple[list[
             if mode not in MODES:
                 raise ValueError(f"{where}: mode is {' or '.join(MODES)}, not {json.dumps(mode)}")
             text += f",mode={mode}"
+        item_decode_only = False
+        if "decode-only" in spec:
+            if not isinstance(decode_only, bool):
+                raise ValueError(f"{where}: decode-only is true or false, not {json.dumps(decode_only)}")
+            item_decode_only = decode_only
+        if decode_only_seen is None:
+            decode_only_seen = item_decode_only
+        elif decode_only_seen != item_decode_only:
+            raise ValueError(f"{where}: decode-only must match across every file of the same adapter")
+        if item_decode_only:
+            text += ",decode-only=1"
         if alias is not None:
             text += f",name={engine_name(alias)}"
         words += ["--adapter", text]

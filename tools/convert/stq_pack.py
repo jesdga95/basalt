@@ -13,6 +13,10 @@ routing profiles (`deepseek41-40x384.prof`) remain 100% compatible without re-in
 Hybrid modes (with `--stq-hi <2.7bpw_dir>`):
   none           all layers from `--stq`
   full-loop-coda L00..23 from `--stq`; L24..39 all from `--stq-hi`
+
+Layer metadata `window` may be `"16"` (W16), `"18"` (W18, rates 44..64), or `"16+18"` (W16 for n <= 46, W18 for
+n >= 48, chosen separately for the gate/up rate and the down rate); experts record the matching W16 type ids
+192..216 (192..212 for n24..64, 213..216 appended for n16..22) or W18 type ids 217..227.
 """
 from __future__ import annotations
 
@@ -40,6 +44,13 @@ PAIR1_EXT_TYPE_BASE = 213
 PAIR1_MAIN_N_MIN = 24
 PAIR1_N_MIN = 16
 PAIR1_N_MAX = 64
+PAIR1_WINDOW = 16
+PAIR1_W18_TYPE_BASE = 217
+PAIR1_W18_N_MIN = 44
+PAIR1_W18_N_MAX = 64
+PAIR1_W18_WINDOW = 18
+PAIR1_WINDOW_MIXED = "16+18"
+PAIR1_WINDOWS = ("16", "18", PAIR1_WINDOW_MIXED)
 PAIR1_HAD = 128
 
 # GGML tensor type ids used for DeepSeek router / bias tensors in --base
@@ -48,12 +59,33 @@ _GGML_F16 = 1
 _GGML_BF16 = 30
 
 
-def pair1_type_id(n: int) -> int:
-    if n < PAIR1_N_MIN or n > PAIR1_N_MAX or n % 2 != 0:
-        raise ValueError(f"unsupported PAIR1 rate n={n} (expected even in {PAIR1_N_MIN}..{PAIR1_N_MAX})")
-    if n >= PAIR1_MAIN_N_MIN:
-        return PAIR1_TYPE_BASE + (n - PAIR1_MAIN_N_MIN) // 2
-    return PAIR1_EXT_TYPE_BASE + (n - PAIR1_N_MIN) // 2
+def pair1_type_id(n: int, window: int = PAIR1_WINDOW) -> int:
+    if window == PAIR1_WINDOW:
+        if n < PAIR1_N_MIN or n > PAIR1_N_MAX or n % 2 != 0:
+            raise ValueError(f"unsupported PAIR1 rate n={n} (expected even in {PAIR1_N_MIN}..{PAIR1_N_MAX})")
+        if n >= PAIR1_MAIN_N_MIN:
+            return PAIR1_TYPE_BASE + (n - PAIR1_MAIN_N_MIN) // 2
+        return PAIR1_EXT_TYPE_BASE + (n - PAIR1_N_MIN) // 2
+    if window == PAIR1_W18_WINDOW:
+        if n < PAIR1_W18_N_MIN or n > PAIR1_W18_N_MAX or n % 2 != 0:
+            raise ValueError(
+                f"unsupported PAIR1 W18 rate n={n} (expected even in {PAIR1_W18_N_MIN}..{PAIR1_W18_N_MAX})"
+            )
+        return PAIR1_W18_TYPE_BASE + (n - PAIR1_W18_N_MIN) // 2
+    raise ValueError(f"unsupported PAIR1 window {window!r} (expected {PAIR1_WINDOW} or {PAIR1_W18_WINDOW})")
+
+
+def pair1_rate_window(n: int, window_spec: str) -> int:
+    """The codeword window width for rate n under an STQ layer's metadata window."""
+    if window_spec == "16":
+        return PAIR1_WINDOW
+    if window_spec == "18":
+        return PAIR1_W18_WINDOW
+    if window_spec == PAIR1_WINDOW_MIXED:
+        return PAIR1_W18_WINDOW if n >= 48 else PAIR1_WINDOW
+    raise ValueError(
+        f"unsupported STQ window {window_spec!r} (expected '16', '18' or '{PAIR1_WINDOW_MIXED}')"
+    )
 
 
 def pair1_matrix_bytes(n_in: int, n_out: int, n: int) -> int:
@@ -205,6 +237,8 @@ class GroupSpec:
     svh_u_off: int
     suh_d_off: int
     svh_d_off: int
+    gu_window: int = PAIR1_WINDOW
+    d_window: int = PAIR1_WINDOW
 
 
 @dataclass(frozen=True)
@@ -222,7 +256,10 @@ def parse_stq_layer(sf_path: Path, layer: int, n_expert: int, n_embd: int, n_ff:
     meta = hdr.get("__metadata__", {})
     if meta.get("format") != "stq" or meta.get("codebook") != "pair1":
         raise ValueError(f"{sf_path}: unexpected STQ metadata {meta}")
-    if str(meta.get("window", "16")) != "16" or meta.get("tile_order") != "pair_major":
+    window_spec = str(meta.get("window", "16"))
+    if window_spec not in PAIR1_WINDOWS:
+        raise ValueError(f"{sf_path}: unexpected STQ window {window_spec!r} (expected '16', '18' or '16+18')")
+    if meta.get("tile_order") != "pair_major":
         raise ValueError(f"{sf_path}: unexpected window/tile_order in {meta}")
 
     prefix = f"model.layers.{layer}.mlp.switch_mlp"
@@ -242,6 +279,10 @@ def parse_stq_layer(sf_path: Path, layer: int, n_expert: int, n_embd: int, n_ff:
         nd = di["shape"][-1]
         if ng != nu:
             raise ValueError(f"{sf_path} g{g_idx}: gate rate {ng} != up rate {nu}")
+        gu_window = pair1_rate_window(ng, window_spec)
+        d_window = pair1_rate_window(nd, window_spec)
+        pair1_type_id(ng, gu_window)   # validate the rate/window pair for the gate/up matrix
+        pair1_type_id(nd, d_window)    # and separately for the down matrix
         want_g_shape = [cnt, n_ff // 32, n_embd // 16, 2, ng]
         want_d_shape = [cnt, n_embd // 32, n_ff // 16, 2, nd]
         if gi["shape"] != want_g_shape or ui["shape"] != want_g_shape or di["shape"] != want_d_shape:
@@ -290,6 +331,8 @@ def parse_stq_layer(sf_path: Path, layer: int, n_expert: int, n_embd: int, n_ff:
                 svh_u_off=_check_vec(f"{up}.svh", n_ff),
                 suh_d_off=_check_vec(f"{dp}.suh", n_ff),
                 svh_d_off=_check_vec(f"{dp}.svh", n_embd),
+                gu_window=gu_window,
+                d_window=d_window,
             )
         )
         cursor += cnt
@@ -358,6 +401,7 @@ def plan_pack(
     global_min_cos = 1.0
     global_max_bias = 0.0
     rate_hist: collections.Counter[tuple[int, int]] = collections.Counter()
+    window_used: set[int] = set()
     hi_count = 0
     lo_count = 0
 
@@ -407,8 +451,10 @@ def plan_pack(
                 g, loc = find_group(groups_lo, int(perm_lo[e]))
                 tag = "lo"
 
-            gu_t = pair1_type_id(g.ng)
-            d_t = pair1_type_id(g.nd)
+            gu_t = pair1_type_id(g.ng, g.gu_window)
+            d_t = pair1_type_id(g.nd, g.d_window)
+            window_used.add(g.gu_window)
+            window_used.add(g.d_window)
             bb = pair1_blob_bytes(n_embd, n_ff, g.ng, g.nd)
             choices.append(ExpertChoice(g, loc, gu_t, d_t, bb, tag))
             rate_hist[(g.ng, g.nd)] += 1
@@ -437,6 +483,7 @@ def plan_pack(
     total_weights = n_layers * n_expert * 3 * n_embd * n_ff
     total_bits = sum(cnt * (2 * n_embd * n_ff * ng + n_ff * n_embd * nd) // 16 for (ng, nd), cnt in rate_hist.items())
     avg_bpw = total_bits / total_weights if total_weights else 0.0
+    window_out = "16+18" if 16 in window_used and 18 in window_used else ("18" if 18 in window_used else "16")
 
     stats = {
         "hybrid": hybrid,
@@ -452,6 +499,7 @@ def plan_pack(
         "experts_from_lo": lo_count,
         "router_min_cos": round(global_min_cos, 7),
         "router_max_bias_abs": global_max_bias,
+        "window": window_out,
         "rate_counts": {f"n{ng}_d{nd}": cnt for (ng, nd), cnt in sorted(rate_hist.items())},
     }
     return meta, layer_plans, layout_text, stats
@@ -527,10 +575,18 @@ def build_pack(
     new_meta = dict(base_meta)
     if name:
         new_meta["name"] = name
+    window_out = stats["window"]
+    codebook_out = {
+        "16": "pair1-w16-v1",
+        "18": "pair1-w18-v1",
+        "16+18": "pair1-w16+w18-v1",
+    }[window_out]
     new_meta["stq"] = {
         **stats,
         "format": "stq pair1 (v8 per-expert)",
-        "codebook": "pair1-w16-v1",
+        "codebook": codebook_out,
+        "codebook_digest": "c089b4eb",
+        "window": window_out,
         "tile_order": "pair_major",
         "router_order": "canonical base BF16 order (0..n_expert-1)",
     }
