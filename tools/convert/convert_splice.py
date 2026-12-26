@@ -345,10 +345,10 @@ def splice_experts_mxfp8(a) -> None:
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
-    layers = G4.parse_layers(a.experts_mxfp8)
-    if not layers:
-        die("--experts-mxfp8 names no layer")
     try:
+        layers = G4.parse_layers(a.experts_mxfp8)
+        if not layers:
+            die("--experts-mxfp8 names no layer")
         ck = C.Checkpoint(a.checkpoint)
         ex = C.ExpertsMxfp8(ck, layers, base_expert_layout(base.read("experts.layout").decode("utf-8")),
                             (str(src), base.section("experts")[0]))

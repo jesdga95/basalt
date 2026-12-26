@@ -377,10 +377,13 @@ bool GlmForward::mtp_rows(const int32_t* tokens, int T, int64_t pos, std::string
     if (!ck(cudaMemcpyAsync(mtp_prev_h_, s->hsum + (size_t) (T - n) * E, (size_t) n * E * sizeof(float),
                             cudaMemcpyDeviceToDevice, session_.stream()), "drafter hidden", err))
         return false;
-    if (!ck(cudaMemcpyAsync(mtp_prev_ids_, s->ids + (size_t) (T - n) * mtp_sel_stride_,
-                            (size_t) n * mtp_sel_stride_ * sizeof(int32_t), cudaMemcpyDeviceToDevice,
-                            session_.stream()),
-                    "drafter cells", err))
+    // The indexer writes packed rows; the kept rows reserve the largest possible selection.
+    if (!ck(cudaMemsetAsync(mtp_prev_ids_, 0, (size_t) kMtpKeep * mtp_sel_stride_ * sizeof(int32_t), session_.stream()),
+            "empty drafter cells", err) ||
+        !ck(cudaMemcpy2DAsync(mtp_prev_ids_, (size_t) mtp_sel_stride_ * sizeof(int32_t),
+                             s->ids + (size_t) (T - n) * last_n_sel_, (size_t) last_n_sel_ * sizeof(int32_t),
+                             (size_t) last_n_sel_ * sizeof(int32_t), n, cudaMemcpyDeviceToDevice, session_.stream()),
+            "drafter cells", err))
         return false;
     for (int i = 0; i < kMtpKeep; ++i) mtp_prev_n_sel_[i] = i < n ? last_n_sel_ : 0;
     mtp_keep_ = n;
@@ -395,7 +398,6 @@ bool GlmForward::draft(int32_t anchor, int64_t pos, int32_t& id, float& conf, st
         err = "glm5next forward: this pack carries no drafter this build can run";
         return false;
     }
-    if (!s_) { err = "glm5next forward: a draft needs a window before it"; return false; }
     if (pos < 1 || pos >= (int64_t) session_.caches().context()) {
         err = "glm5next forward: the draft anchor sits at position " + std::to_string(pos) + ", outside the cache";
         return false;
@@ -406,6 +408,7 @@ bool GlmForward::draft(int32_t anchor, int64_t pos, int32_t& id, float& conf, st
               ", and the last pass left its tail at position " + std::to_string(mtp_prev_pos_);
         return false;
     }
+    if (!s_ && !grow(1, err)) return false;
     Scratch* s = s_;
     const int E = geo_.n_embd;
     if (!embed(&anchor, 1, s->mtp_e, err)) return false;

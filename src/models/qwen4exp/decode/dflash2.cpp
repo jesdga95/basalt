@@ -42,11 +42,10 @@ bool draft_ok(cudaError_t rc, std::string& err) {
 
 }  // namespace
 
-
 void Dflash2Drafter::destroy_batch_graphs() {
-    for (BatchGraph& g : batch_graphs_)
+    for (auto& g : graph_cache_.batches)
         if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
-    batch_graphs_.clear();
+    graph_cache_.batches.clear();
     batch_warmed_ = false;
     for (cudaGraphExec_t g : parts_)
         if (g) cudaGraphExecDestroy(g);
@@ -120,12 +119,16 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     if (head->i8p() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
         // the int8 rows' 16 best per column, no logits: over the draft vocabulary's rows and the context rows when the pack
         // lists one, else over every row
-        if (!vocab_map_.init(vocab_, n_vocab, c_.top_k, "dflash2", err)) return false;
-        const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab;
-        topk_scr_ = dev(kernels::head_topk::scratch_bytes(scored, rows_max_), ok);
-        if (!ok) { err = "dflash2: out of device memory for the head's top-k scratch"; return false; }
         i8_planes_ = static_cast<const uint8_t*>(head->i8p());
         i8_scales_ = reinterpret_cast<const float*>(i8_planes_ + (((size_t) n_vocab * (size_t) n_embd_ + 15) & ~(size_t) 15));
+        if (!vocab_map_.init(vocab_, n_vocab, c_.top_k, "dflash2", err, i8_planes_, i8_scales_)) return false;
+        const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab;
+        const size_t scr = vocab_map_.screen() != nullptr
+                               ? std::max(kernels::head_topk::scratch_bytes(scored, rows_max_),
+                                          kernels::head_topk::screen_scratch_bytes(scored, rows_max_))
+                               : kernels::head_topk::scratch_bytes(scored, rows_max_);
+        topk_scr_ = dev(scr, ok);
+        if (!ok) { err = "dflash2: out of device memory for the head's top-k scratch"; return false; }
         return true;
     }
     if (head->weights() == nullptr) { err = "dflash2: the int8 head's top-k takes a 2048-wide model and top_k 16 or less"; return false; }
@@ -484,8 +487,14 @@ void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* dra
     const int64_t N = n_embd_;
     wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
     if (topk_scr_ != nullptr) {
-        kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_planes_, i8_scales_, vocab_map_.map(),
-                                vocab_map_.on() ? vocab_map_.rows() : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
+        const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab_;
+        if (vocab_map_.screen() != nullptr)
+            kernels::head_topk::run_screened(static_cast<const uint16_t*>(act_), D1, D1, D1, vocab_map_.screen(),
+                                             i8_planes_, i8_scales_, vocab_map_.map(), scored, lp_,
+                                             kernels::kLogprobStride, topk_scr_, s);
+        else
+            kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_planes_, i8_scales_,
+                                    vocab_map_.map(), scored, lp_, kernels::kLogprobStride, topk_scr_, s);
     } else {
         kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
         head_logits(hq_, D1, s);
@@ -573,8 +582,6 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
     if (vocab_map_.on() && !vocab_map_.send(&anchor, 1, s, "dflash2", err)) return false;
     if (!draft_ok(cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s), err)) return false;
-    // the first draft runs its kernels directly, so every kernel has run once before a capture
-    if (parts_.empty() && rounds > 0) parts_.assign((size_t) c_.layers + 1, nullptr);
     kernels::RopeSpec rope;
     rope.rot = c_.head_dim;
     rope.theta = c_.theta;
@@ -607,6 +614,8 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         !draft_ok(cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s), err)) return false;
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    // Only a completed solo draft warms the kernels used by the part graphs.
+    if (parts_.empty()) parts_.assign((size_t) c_.layers + 1, nullptr);
     ++rounds;
     return true;
 }
@@ -764,8 +773,14 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
         gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, s);
     }
     if (topk_scr_ != nullptr) {   // rows 1 .. B - 1 of each block
-        kernels::head_topk::run(static_cast<const uint16_t*>(act_), count * D1, B, D1, i8_planes_, i8_scales_, vocab_map_.map(),
-                                vocab_map_.on() ? vocab_map_.rows() : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
+        const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab_;
+        if (vocab_map_.screen() != nullptr)
+            kernels::head_topk::run_screened(static_cast<const uint16_t*>(act_), count * D1, B, D1, vocab_map_.screen(),
+                                             i8_planes_, i8_scales_, vocab_map_.map(), scored, lp_,
+                                             kernels::kLogprobStride, topk_scr_, s);
+        else
+            kernels::head_topk::run(static_cast<const uint16_t*>(act_), count * D1, B, D1, i8_planes_, i8_scales_,
+                                    vocab_map_.map(), scored, lp_, kernels::kLogprobStride, topk_scr_, s);
     } else {   // the head's logits a block at a time (its rows are one block's)
         for (int i = 0; i < count; ++i) {
             const size_t r1 = (size_t) i * B + 1;
@@ -776,6 +791,21 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
     }
     pdl.reset();
     return true;
+}
+
+bool Dflash2Drafter::graph_position_ok(int sess, int64_t pos, int block) {
+    // Graph attention uses a zero floor. A copied prefix can still need a clamped window.
+    std::lock_guard<std::mutex> guard(from_mu_);
+    return Dflash2GraphCache::position_ok(pos, block, c_.window, from_[(size_t) sess]);
+}
+
+bool Dflash2Drafter::solo_batch_ready(int sess, int64_t pos) {
+    // Keep shared lanes on their stream fences and the graph-off diagnostic on its eager path.
+    if (mapped_shared_ || !df_batch_graph_on_) return true;
+    if (sess < 0 || (size_t) sess >= rings_.size() || topk_scr_ == nullptr) return false;
+    const int block = batch_block(1);
+    if (!graph_position_ok(sess, pos, block)) return false;
+    return graph_cache_.solo_ready(sess, block);
 }
 
 // One pass of draft_batch: the blocks of slots out0 .. out0 + count - 1 of the call.  Each pass stages its tokens and
@@ -793,12 +823,8 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     int32_t* hp = ht + RB;
     bool pos_ok = true;
     for (int i = 0; i < count; ++i) {
-        if (pos[i] < 0 || pos[i] + B > INT_MAX) pos_ok = false;
-        // pos_ok gates the unclamped graph path (emit_draft_pass runs with min_pos=0 there), so this
-        // read must hold from_mu_ like every other from_ access: a concurrent skip_prompt_gap (read
-        // worker) or forget_before (slot checkpoint) can raise from_[sess] for the same session.
-        { std::lock_guard<std::mutex> guard(from_mu_);
-          if (from_[(size_t) sess[i]] > 0 && pos[i] - c_.window < from_[(size_t) sess[i]]) pos_ok = false; }
+        // The read thread may have raised the floor since the solo dispatch check.
+        if (!graph_position_ok(sess[i], pos[i], B)) pos_ok = false;
         for (int t = 0; t < B; ++t) {
             ht[i * B + t] = t == 0 ? anchor[i] : c_.mask_id;
             int32_t* p3 = hp + (size_t) (i * B + t) * 3;
@@ -807,18 +833,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     }
     bool launched_graph = false;
     if (df_batch_graph_on_ && pos_ok && topk_scr_ != nullptr) {
-        std::vector<int> key;
-        key.reserve((size_t) count + 1);
-        key.push_back(out0);
-        key.push_back(B);
-        for (int i = 0; i < count; ++i) key.push_back(sess[i]);
-        BatchGraph* bg = nullptr;
-        for (BatchGraph& g : batch_graphs_)
-            if (g.key == key) { bg = &g; break; }
-        if (bg == nullptr && batch_graphs_.size() < 16) {
-            batch_graphs_.push_back(BatchGraph{key, nullptr, false});
-            bg = &batch_graphs_.back();
-        }
+        auto* bg = graph_cache_.admit(out0, B, sess, count);
         if (bg != nullptr && bg->exec != nullptr) {
             if (cudaGraphLaunch(bg->exec, s) == cudaSuccess) {
                 launched_graph = true;

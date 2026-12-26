@@ -1,7 +1,7 @@
 // src/models/qwen4exp/serve/tier_profile.hpp - periodic-save timing and in-flight residency helpers (CPU only).
 #pragma once
 
-#include <chrono>
+#include "basalt/core/profile_learning.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -9,12 +9,7 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-inline bool profile_save_due(bool enabled, double interval_min,
-                             std::chrono::steady_clock::time_point saved_at,
-                             std::chrono::steady_clock::time_point now) {
-    if (!enabled || interval_min <= 0.0) return false;
-    return now - saved_at >= std::chrono::duration<double, std::ratio<60>>(interval_min);
-}
+using basalt::core::profile_save_due;
 
 template <class Swap>
 std::vector<uint8_t> profile_residency(int64_t n_expert, const std::vector<int32_t>& host_res,

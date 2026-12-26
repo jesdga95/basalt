@@ -17,7 +17,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.config import (  # noqa: E402
     CONFIG_VERSION,
-    ENGINE_VALUE_FORMS,
     ENTRY_OPTIONS,
     MODEL_OPTIONS,
     SAMPLING_KEYS,
@@ -61,6 +60,20 @@ def write(text: str, name: str | None = None) -> str:
 
 def conf(obj) -> str:
     return write(json.dumps(obj))
+
+
+def shell_words(command: str) -> list[str]:
+    """The words after `python3` as the system's own shell passes them on; on Windows cmd and PowerShell must agree."""
+    program, rest = command.split(" ", 1)
+    assert program == "python3", command
+    echo = f'"{sys.executable}" -c "import json,sys; print(json.dumps(sys.argv[1:]))" {rest}'
+    runs = [subprocess.run(echo, shell=True, capture_output=True, text=True, timeout=60)]
+    if os.name == "nt":
+        runs.append(subprocess.run(["powershell", "-NoProfile", "-Command", f"& {echo}"], capture_output=True, text=True,
+                                   timeout=60))
+    for run in runs:
+        assert run.returncode == 0 and run.stdout == runs[0].stdout, (command, runs)
+    return json.loads(runs[0].stdout)
 
 
 def v2(cfg: dict) -> dict:
@@ -131,14 +144,14 @@ class ConfigFile(unittest.TestCase):
     def test_bench_takes_only_engine_settings_and_gpu_selection(self):
         path = conf({"server": {"port": 9000, "open": True},
                      "engine": {"gpu": [0, 1], "gpu-mode": "split", "gpu-share": [3, 1], "kv": "int8",
-                                "resident-experts": True, "control-vector-layer-range": [3, 9]},
+                                "resident-experts": True, "peer-reserve-mib": [300, 900]},
                      "models": [{"model": "my pack.basalt", "alias": "demo", "seed": 7, "vision": "cpu",
                                  "max-running": 2, "kv-pool": "full", "resident-experts": False, "kv": "fp16"}]})
-        flags = {"--control-vector-layer-range", "--kv", "--max-running", "--kv-pool"}
+        flags = {"--peer-reserve-mib", "--kv", "--max-running", "--kv-pool"}
         with mock.patch("serve.config.engine_flags_of", return_value=flags):
             self.assertEqual(bench_args(path, "basalt"),
                              ["--model", str(Path(path).parent / "my pack.basalt"), "--gpu", "0,1", "--gpu-mode",
-                              "split", "--gpu-share", "3,1", "--control-vector-layer-range", "3", "9",
+                              "split", "--gpu-share", "3,1", "--peer-reserve-mib", "300,900",
                               "--kv", "fp16", "--max-running", "2", "--kv-pool", "full"])
 
     def test_bench_requires_a_working_flag_check(self):
@@ -315,15 +328,48 @@ class ConfigFile(unittest.TestCase):
         p = conf({"server": {"model": "m.basalt"}})
         with self.assertRaises(ValueError) as cm:
             load_config_file(p, ap)
-        words = str(cm.exception).split("upgrade: ", 1)[1].split()       # a command that runs as printed
-        self.assertEqual((words[0], words[2], words[3]), ("python3", str(Path(os.path.abspath(p))), "-o"))
-        self.assertTrue(Path(words[1]).is_file())
-        self.assertTrue(words[4].endswith(".v2.json"))
+        script, old, flag, new = shell_words(str(cm.exception).split("upgrade: ", 1)[1])       # a command that runs as printed
+        self.assertEqual((old, flag), (str(Path(os.path.abspath(p))), "-o"))
+        self.assertTrue(Path(script).is_file())
+        self.assertTrue(new.endswith(".v2.json"))
         with self.assertRaisesRegex(ValueError, "this is a v3 config; this Basalt reads v2"):
             load_config_file(conf({"version": 3, "models": entry}), ap)
         for bad in ("2", True, 2.5):
             with self.assertRaisesRegex(ValueError, "whole number"):
                 load_config_file(conf({"version": bad, "models": entry}), ap)
+
+    def upgrade_command(self, root: Path, config: Path, text: str | None = None) -> str:
+        with mock.patch("serve.config.ROOT", root), self.assertRaises(ValueError) as cm:
+            load_config_file(str(config), build_parser(), text=text)
+        return str(cm.exception).split("upgrade: ", 1)[1]
+
+    def test_upgrade_command_quotes_the_paths_that_need_it(self):
+        for root_name, configs_name in (("my basalt", "my configs"), ("R&D-basalt", "R&D-configs")):
+            with self.subTest(root=root_name), tempfile.TemporaryDirectory() as tmp:
+                root, configs = Path(tmp) / root_name, Path(tmp) / configs_name
+                script = root / "tools/migrations/config_v1_to_v2.py"
+                script.parent.mkdir(parents=True)
+                script.touch()
+                configs.mkdir()
+                old = configs / "basalt_config.json"
+                old.write_text("{}")
+                self.assertEqual(shell_words(self.upgrade_command(root, old)),
+                                 [str(script), str(old), "-o", str(configs / "basalt_config.v2.json")])
+
+    def test_upgrade_command_quotes_each_shell_character(self):
+        q = '"' if os.name == "nt" else "'"
+        for char in "|<>*?#~\u2018\u2019\u201a\u201b":
+            with self.subTest(char=char):
+                root = Path(os.path.abspath(f"/srv/a{char}b"))      # not created: Windows allows no file some of these names
+                script, old, new = root / "tools/migrations/config_v1_to_v2.py", root / "old.json", root / "old.v2.json"
+                command = self.upgrade_command(root, old, "{}")
+                self.assertEqual(command, f"python3 {q}{script}{q} {q}{old}{q} -o {q}{new}{q}")
+                self.assertEqual(shell_words(command), [str(script), str(old), "-o", str(new)])
+
+    def test_upgrade_command_leaves_plain_paths_bare(self):
+        root = Path(os.path.abspath("/srv/basalt"))
+        script, old, new = root / "tools/migrations/config_v1_to_v2.py", root / "old.json", root / "old.v2.json"
+        self.assertEqual(self.upgrade_command(root, old, "{}"), f"python3 {script} {old} -o {new}")
 
     def test_top_level_settings_a_model_lacks_are_left_out_for_it(self):
         p = conf({"engine": {"kv": "int8", "spec": 7, "pool-workers": 8},
@@ -382,14 +428,7 @@ class ConfigFile(unittest.TestCase):
                          ({"models": [entry], "engine": {"model": "x"}}, "in a model entry"),
                          ({"models": [entry], "engine": {"spec": None}}, "expected a string or number"),
                          ({"models": [entry], "engine": {"spec": ""}}, "expected a string or number"),
-                         ({"models": [entry], "engine": {"control-vector-layer-range": []}}, "must be a list \\[start, end\\], got \\[\\]"),
-                         ({"models": [entry], "engine": {"control-vector-layer-range": "4 44"}},
-                          'control-vector-layer-range must be a list \\[start, end\\], got "4 44"'),
-                         ({"models": [entry], "engine": {"control-vector-layer-range": [4]}}, "must be a list"),
                          ({"models": [entry], "engine": {"kv": ["int8", "x"]}}, 'kv takes one value, got \\["int8", "x"\\]'),
-                         ({"models": [entry, {"model": "b", "control-vector-layer-range": 4}]}, "must be a list"),
-                         ({"models": [entry], "engine": {"control-vector-layer-range": [4, [44]]}}, "expected a string or number"),
-                         ({"models": [entry], "engine": {"control-vector-layer-range": [4, True]}}, "expected a string or number"),
                          ({"models": [entry], "engine": {"kv": {"a": 1}}}, "expected a string or number"),
                          ({"models": [entry], "engine": []}, "must be an object")):
             with self.assertRaisesRegex(ValueError, msg, msg=str(obj)):
@@ -411,15 +450,14 @@ class ConfigFile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "command line: --kvv is not an engine flag"):
             check_engine_flags(["--kv", "int8", "--kvv", "1"], known, "command line")
         # a flag of a model the binary was built without (BASALT_MODELS) is named as such, not as unknown
-        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, which this engine "
+        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, mistral5, museglimmer, which this engine "
                                                 "build left out"):
             check_engine_flags(["--kv-resident", "40960"], known, "x")
 
-    def test_list_values_become_words(self):
+    def test_values_become_words(self):
         engine = load_config_file(conf({"models": [{"model": "m"}], "engine": {
-            "control-vector-layer-range": [4, 44], "kv": "int8", "resident_experts": True, "no-x": False, "rate": 0.5}}), build_parser()).models[0].shared_words
-        self.assertEqual(engine, ["--control-vector-layer-range", "4", "44", "--kv", "int8", "--resident-experts",
-                                  "--rate", "0.5"])
+            "kv": "int8", "resident_experts": True, "no-x": False, "rate": 0.5}}), build_parser()).models[0].shared_words
+        self.assertEqual(engine, ["--kv", "int8", "--resident-experts", "--rate", "0.5"])
 
 
 class Precedence(unittest.TestCase):
@@ -448,6 +486,19 @@ class Precedence(unittest.TestCase):
         self.assertEqual(file_words, ["--spec", "7", "--max-context", "32768", "--kv", "int8"])
         self.assertEqual(cli_words, ["--spec", "5", "--kv", "fp16", "--resident-experts"])
 
+    def test_late_edit_checkpoint_per_model(self):
+        path = conf({"engine": {"late-edit-checkpoint": True},
+                     "models": [{"model": "a.basalt"}, {"model": "b.basalt", "late-edit-checkpoint": False}]})
+        settings = model_settings(build_parser(), ["--config", path])
+        self.assertEqual([file_words for _, _, file_words, _ in settings], [["--late-edit-checkpoint"], []])
+
+    def test_late_edit_checkpoint_with_host_kv(self):
+        path = conf({"models": [{"model": "a.basalt", "kv-resident": "host", "late-edit-checkpoint": True},
+                                {"model": "b.basalt", "kv-resident": "host"}]})
+        settings = model_settings(build_parser(), ["--config", path])
+        self.assertEqual([file_words for _, _, file_words, _ in settings],
+                         [["--kv-resident", "host", "--late-edit-checkpoint"], ["--kv-resident", "host"]])
+
     def test_route_tail_skip_config_words(self):
         # the optional-value flag: a number is its value, true is the bare flag, false leaves it off
         for value, words in ((7, ["--route-tail-skip", "7"]), (True, ["--route-tail-skip"]), (False, [])):
@@ -471,14 +522,6 @@ class Precedence(unittest.TestCase):
         _, _, file_words, cli_words = parse(["--resident-experts"], {"engine": {"on": True, "off": False}})
         self.assertEqual(file_words, ["--on"])
         self.assertEqual(cli_words, ["--resident-experts"])
-
-    def test_cli_passes_a_two_value_flag_as_typed(self):
-        _, _, _, cli_words = parse(["--control-vector-layer-range", "4", "44", "--resident-experts"])
-        self.assertEqual(cli_words, ["--control-vector-layer-range", "4", "44", "--resident-experts"])
-        _, _, file_words, cli_words = parse(["--control-vector-layer-range", "1", "2"],
-                                            {"engine": {"control-vector-layer-range": [4, 44]}})
-        self.assertEqual(file_words + cli_words, ["--control-vector-layer-range", "4", "44",
-                                                  "--control-vector-layer-range", "1", "2"])
 
     def test_negative_value_words(self):
         _, _, _, cli_words = parse(["--vram-reserve-mib", "-1", "--x=-2"])
@@ -515,10 +558,10 @@ class Precedence(unittest.TestCase):
 
     def test_startup_items(self):
         self.assertEqual(start_items(["--max-context", "32768", "--resident-experts", "--kv", "int8",
-                                      "--control-vector-layer-range", "4", "44", "--pool-workers", "8",
+                                      "--pool-workers", "8",
                                       "--vram-reserve-mib", "500", "--conversation-cache-disk-mib", "32768"],
                                      ["--spec", "7", "--pool-workers", "12"]),
-                         ["ctx=32768", "resident-experts", "kv=int8", "control-vector-layer-range=4,44", "reserve=500MiB",
+                         ["ctx=32768", "resident-experts", "kv=int8", "reserve=500MiB",
                           "disk-cache=32768MiB", "spec=7", "pool=12"])
         self.assertEqual(start_items([], [], grammar=(False, "cli")), ["grammar=off"])
         self.assertEqual(start_items([], []), [])
@@ -803,7 +846,7 @@ class EveryOption(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=flag):
                     load_config_file(conf({"engine": {flag: 1}}), build_parser())
                 continue
-            if flag[2:] in ENGINE_VALUE_FORMS:             # the flags that take several values
+            if flag == "--adapter":   # a form of its own (test_adapters.py)
                 continue
             cli = [flag, "5"] if takes_value else [flag]
             cfgv = 5 if takes_value else True

@@ -17,14 +17,14 @@ TYPES = {
                "answer-room", "cost", "video-tokens"},
 }
 FLAG_KEYS = {
-    "engine": {"value", "form", "eq", "parts", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
+    "engine": {"value", "form", "eq", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
                "models", "except", "label", "short", "command", "by_hand"},
     "bench": {"value", "form", "eq", "type", "choices", "default", "error", "forward", "section"},
     "launcher": {"value", "eq", "type", "path", "forward"},
     "server": {"value", "type", "action", "const", "choices", "max", "default", "default_none", "scope", "path",
                "hidden", "forward", "by_hand"},
 }
-FORMS = {"optional", "two", "list"}
+FORMS = {"optional", "list"}
 SCOPES = {"server", "entry", "model-entry", "command-line"}
 ACTIONS = {"switch", "append", "on-off", "optional"}
 DOC_KEYS = {"where", "binary", "type", "default", "text"}
@@ -69,8 +69,6 @@ def problems(table: dict, models: list[str]) -> list[str]:
                 out.append(f"{where}: a count names its limit, i32 or mib")
             if "form" in flag and flag["form"] not in FORMS:
                 out.append(f"{where}: form is {' or '.join(sorted(FORMS))}")
-            if flag.get("form") == "two" and len(flag.get("parts", [])) != 2:
-                out.append(f"{where}: a flag of two values names its parts")
             for k in ("models", "except", "min_models"):
                 for m in flag.get(k, []):
                     if m not in models:

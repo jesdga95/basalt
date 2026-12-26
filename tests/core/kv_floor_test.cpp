@@ -134,12 +134,16 @@ int main() {
     }
     {   // Gemma 4's context refusal: the reserve inside the need is named, fp8 is suggested only to a run without it
         using namespace basalt::models::gemma4;
-        check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 2523 * kMiB, KvType::F8) ==
-                  "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 2523 MiB available; lower --max-context",
+        check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 3000 * kMiB, KvType::F8) ==
+                  "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 3000 MiB available after weights. Lower --max-context",
               "fp8: the reserve is named and fp8 is not suggested");
         check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 2523 * kMiB, KvType::F16) ==
-                  "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 2523 MiB available; lower --max-context or use --kv fp8",
-              "fp16: the reserve is named and fp8 is suggested");
+                  "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 2523 MiB available after weights. Free VRAM or use a smaller pack",
+              "a smaller context cannot recover the reserve");
+        check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 3000 * kMiB, KvType::F16).find("or use --kv fp8") != std::string::npos,
+              "fp16: fp8 is suggested when there is room");
+        check(basalt::models::context_room_refusal(128000, 3125 * kMiB, 0, 1).find("<1 MiB available after weights") != std::string::npos,
+              "a fraction of a MiB is not zero");
     }
     if (fails == 0) std::printf("kv_floor_test: ok\n");
     return fails == 0 ? 0 : 1;
