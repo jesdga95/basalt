@@ -118,7 +118,12 @@ int Session::max_window() const {
 }
 
 bool Session::skip_draft_for_series(int rows) const {
-    return rows > max_window() && rows == max_lookup_window();
+    return rows > max_window() && (rows == max_lookup_window() || rows == solo_copy_rows());
+}
+
+int Session::solo_copy_rows() const {
+    return e_.ver.wide_copies() && e_.solo_allowed() && e_.solo_bound_ && e_.solo_b_ == b_ && e_.adapter_of(b_) < 0
+               ? e_.ver.solo_max_t() : 0;
 }
 
 int Session::max_lookup_window() const {

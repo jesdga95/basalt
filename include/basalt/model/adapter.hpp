@@ -358,6 +358,8 @@ public:
     /// The rows of a neural draft window, including the anchor. One when drafting is off.
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
+    /// A fixed solo tile for an unbroken suffix copy, or zero for ordinary lookup widths.
+    virtual int solo_copy_rows() const { return 0; }
     virtual int max_lookup_window() const { return max_window(); }
     /// Let only a series that fills the proposed window take priority over the ordinary lookup policy.
     virtual bool full_series_only() const { return false; }

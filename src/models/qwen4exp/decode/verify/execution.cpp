@@ -6,6 +6,8 @@
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -244,7 +246,13 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
     last_batch_ = false;
-    if (T < 1 || (T > solo_max_t(*ss_) && (T != series_rows_ || ss_->adapter >= 0))) { err = "verify: window size out of range"; return false; }
+    const bool series_ok = T == series_rows_ && ss_->adapter < 0;
+    if (T < 1 || (!series_ok && (T > solo_max_t(*ss_) ||
+                                 (wide_copies_ && !solo_width(T)) ||
+                                 (T > kernels::kDecMaxT && (!wide_copies_ || T != kSoloGraphCap || ss_->adapter >= 0))))) {
+        err = "verify: window size out of range";
+        return false;
+    }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (ss_ != nullptr && ss_->kv_disk != nullptr && ss_->kv_disk->has_error()) {
         err = "verify: kv_disk failed (" + ss_->kv_disk->last_error() + "); the window is discarded; restart the engine";
@@ -292,7 +300,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     gm.mark(12);
-    const bool tail = tail_on() && T <= dm_rows_;   // the graph launched below runs the device-planned tail, for windows it holds
+    const bool tail = solo_tail(T);   // the graph launched below runs the device-planned tail, for windows it holds
     gs_split_ = tail && gs_mixl_ != nullptr;
     if (gs_split_ && !gs_live_ && !gs_move(true, err)) return false;
     if (!gs_split_ && gs_live_ && !gs_move(false, err)) return false;   // the state comes back to this card
@@ -310,7 +318,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     // device then knows the epoch); if that does not happen within moments, the window follows the commit on the device
     // A host-planned window has no lazy node. A small graph also cannot claim the remaining
     // work of a wider commit. In either case drain it on the commit stream before this window.
-    if (!tail || last_keep_ > std::max(solo_max_t(), T)) order_after_commit(false);
+    if (!tail || last_keep_ > (std::min)((std::max)(solo_max_t(), T), (int) kernels::kDecMaxT)) order_after_commit(false);
     else if (!finisher_on() || (commit_pending_ && !commit_begun()))
         order_after_commit(true);
     if (after != nullptr) cudaStreamWaitEvent(cs_, after, 0);   // behind another verifier's work on the same state
@@ -323,7 +331,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     std::atomic_thread_fence(std::memory_order_seq_cst);
     // Match the recorded head. A wide series scores the whole vocabulary here, so it must
     // neither launch the peer screen nor wait for a list from the ordinary split graph.
-    if (tp_sync_ == nullptr) set_head_keep(hs_two_ && T > solo_max_t() ? 0 : head_keep());
+    const bool exact_wide = head_ != nullptr &&
+                            (head_->i8p() != nullptr ? T > kernels::i8p_vhead_columns() : T > kernels::kGlueMaxT);
+    if (tp_sync_ == nullptr) set_head_keep((hs_two_ && T > solo_max_t()) || exact_wide ? 0 : head_keep());
     if (!hs_launch(T, err)) {
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
@@ -488,7 +498,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         set_plan_slot();
         const int n = T;
         progress_at("verify window: the CPU experts of layer", l);
-        if (tail_on() && T <= dm_rows_) {   // the ring's own rows and tiers: the pool computes the CPU's entries only, for windows the tail holds
+        if (solo_tail(T)) {   // the ring's own rows and tiers: the pool computes the CPU's entries only, for windows the tail holds
             const basalt::kernels::DmRing& R = dm_->h_ring[k];
             sink_.ext_kind = R.kind;
             if (pool != nullptr)
@@ -526,11 +536,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             ms_host += ms_since(tp);
         }
         *flag = want;
-        if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+        if (solo_tail(T) && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
             w.layer = (int) (l + 1);
-            w.n_tok = std::min(n, (int) kVerifyMaxT);
+            w.n_tok = (std::min)(n, (int) kVerifyHostMaxT);
             w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
             w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
             w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
@@ -543,7 +553,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         ms_pool += ms_since(b);
         ++fl_.k;
     }
-    if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr) warm_pool_->idle_stop();
+    if (solo_tail(T) && dm_->warm != nullptr) warm_pool_->idle_stop();
     return 1;
 }
 
@@ -633,7 +643,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
                               (long long) pos0, h_pprev_[0], h_pprev_[1], h_tok_[0], bad, nf, first, dv[first], h_ple_[first]);
     }
     constexpr int64_t wstat_every = 200;   // windows per report
-    if (tail_on() && T <= dm_rows_ && dm_->wstat != nullptr && (dm_->wstat_t += T, ++dm_->wstat_windows == wstat_every)) {
+    if (solo_tail(T) && dm_->wstat != nullptr && (dm_->wstat_t += T, ++dm_->wstat_windows == wstat_every)) {
         // --wait-stats: the last wstat_every windows' counters
         std::vector<unsigned long long> w((size_t) kDmStatWords);
         basalt::core::device_copy(w.data(), dm_->wstat, w.size() * 8, cudaMemcpyDeviceToHost);

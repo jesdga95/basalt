@@ -249,8 +249,8 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
 
 // ---- the elastic KV
 
-int64_t Engine::cells_needed(const basalt::core::SessionState& u, int64_t positions) {
-    return cells_for_positions(positions, u.max_cells, basalt::kernels::kVerifySegMaxT);   // a slot's window
+int64_t Engine::cells_needed(const basalt::core::SessionState& u, int64_t positions) const {
+    return cells_for_positions(positions, u.max_cells, ver.wide_copies() ? ver.solo_max_t() : basalt::kernels::kVerifySegMaxT);   // a slot's window
 }
 
 // The cells a slot backs for `positions`. A pool slot backs what it needs and as many again as it holds, at least a quarter

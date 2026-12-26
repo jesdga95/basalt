@@ -86,6 +86,11 @@ bool Verifier::head_exact_again() const {
     }
     const OnDevice on_device(device_);
     if (head_->i8p() != nullptr) {
+        // Wide windows (> i8p_vhead_columns) run i8p_head in record_head, so all logits are exact.
+        if (last_t_ > basalt::kernels::i8p_vhead_columns()) {
+            head_screened_ = false;
+            return true;
+        }
         // a replayed window leaves the plane's host record at the last capture's: round it again from the head input
         basalt::kernels::w8a8_quantize(head_mixed_, xq_, (int) g_->n_embd, last_t_, cs_);
         basalt::kernels::i8p_head(head_->i8p(), (int) g_->n_embd, (int) n_vocab_, xq_, last_t_, head_logits_, cs_);

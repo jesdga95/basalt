@@ -70,6 +70,8 @@ bool dec_gdn_rec_supported(int n_embd);
 /// The recurrence of tokens [0, n_tok) from the untouched state; a four-block cluster handles one or two
 /// value heads (of the head map's value heads when a.nk > 0).
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream);
+/// Verify two adjacent linear tiles, staging the intermediate recurrence and convolution state privately.
+void dec_gdn_linear64(const DecRecArgs& a, float* midpoint, void* stream);
 
 /// A window of several sequences ("segments"): each segment is n consecutive rows with its own GDN state.  The table
 /// has one entry per window row (a segment's rows all carry the segment's fields), uploaded to the device per window.
@@ -134,6 +136,10 @@ struct GdnCommitLayers {
     // conv history after its rows in place (mid_chain's one-row window), its items then passing; null: none did
     const int32_t* in_place = nullptr;
 };
+/// One accepted linear prefix of 1..64 rows across all layers. The count comes
+/// from the host. The state stays in registers across successive tiles.
+void gdn_commit_linear(const GdnCommitLayers& a, int rows, void* stream);
+
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32, int max_n = 8);
 

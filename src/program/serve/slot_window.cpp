@@ -93,16 +93,24 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const int extra = lone_round && greedy && !constrained
             ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
         const int rows = extra > series_rows && extra <= available ? extra : series_rows;
-        if ((size_t) std::max(rows, lookup) > sl.sbuf.size()) sl.sbuf.resize((size_t) std::max(rows, lookup));
-        const bool fields = lone_round && !w.confident && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty();
-        int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr, fields) : 0;
+        const bool plain = lone_round && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty();
+        const int tile = plain && greedy && !constrained ? s.solo_copy_rows() : 0;
+        const int width = tile > lookup && tile <= available ? tile : lookup;
+        // A full series can use the same tile as a suffix. series_window caps partial proposals at the ordinary width.
+        const int series_limit = width > lookup ? width : rows;
+        const size_t capacity = (size_t) std::max(series_limit, width);
+        if (capacity > sl.sbuf.size()) sl.sbuf.resize(capacity);
+        int series = series_limit > most
+            ? series_window(*sl.sfx, (size_t) sl.produced, series_limit, sl.sbuf.data(), sl.dr, sl.n_dr, plain && !w.confident)
+            : 0;
         // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
         if (rows > series_rows && series + 1 != rows) series = 0;
         if (series > 0) {
             w.T = series + 1;
             w.from_sfx = true;
         } else {
-            const int k = sl.sfx->propose(lookup - 1, sl.sbuf.data());
+            const int proposed = sl.sfx->propose(width - 1, sl.sbuf.data());
+            const int k = std::min(proposed, lookup - 1);
             w.match = sl.sfx->last_match();
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
             if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
@@ -110,7 +118,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
                     ? bpolicy->choose(w.T, k, w.match, sampled)
                     : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match, sampled);
                 if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
-                    w.T = std::min(pk.t, lookup);
+                    const bool full = width > lookup && proposed == width - 1 &&
+                                      w.match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER;
+                    w.T = full ? width : std::min(pk.t, lookup);
                     w.from_sfx = true;
                 }
             }

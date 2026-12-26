@@ -52,6 +52,7 @@ public:
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
     int max_lookup_window() const override;
+    int solo_copy_rows() const override;
     int solo_series_rows(const SeriesHistory& h) const override;
     int window_limit(int64_t pos) const override;
     bool skip_draft_for_series(int rows) const override;

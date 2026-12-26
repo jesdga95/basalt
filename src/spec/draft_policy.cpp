@@ -278,9 +278,9 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
 }
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms, bool sampled) {
-    if (lookup && !match && t > kMaxT) return;   // a longer series says nothing about the cost at kMaxT
-    t = std::clamp(t, 1, kMaxT);
-    observe_cost(t, round_ms);
+    // A wide copy still teaches suffix acceptance. Its time is not a sample for the largest ordinary width.
+    if (!lookup) t = std::clamp(t, 1, kMaxT);
+    if (t <= kMaxT) observe_cost(t, round_ms);
     if (lookup) {
         if (!match) return;   // a series has no suffix match to train
         LookupCount& n = lookups_[sampled ? 1 : 0];

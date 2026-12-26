@@ -134,7 +134,7 @@ void Engine::solo_leave(std::string& e) {
 
 Result Engine::solo_window(const Session& slot, const basalt::model::DecodeRequest& r) {
     const int b = slot.slot();
-    constexpr int MR = basalt::kernels::kVerifySegMaxT;
+    const int MR = ver.wide_copies() ? ver.solo_max_t() : basalt::kernels::kVerifySegMaxT;
     const int owner = solo_b_ >= 0 ? solo_b_ : b;
     const int drawn_n = std::exchange(solo_drawn_n_, 0);
     drive.d.row_adapter = nullptr;

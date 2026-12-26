@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
     float *d_pooled = dalloc<float>(pooled.size()), *d_dead = dalloc<float>(dead.size());
     up(d_pooled, pooled);
     up(d_dead, dead);
-    constexpr int solo_rows = k::kVerifySegMaxT;
+    constexpr int solo_rows = 2 * k::kVerifySegMaxT;
     const int64_t stride = 132096 / R + 1;
     float* d_q = dalloc<float>((size_t) solo_rows * IQ * ID);
     int32_t* d_steps = dalloc<int32_t>(solo_rows * k::kStepCount);
@@ -159,11 +159,13 @@ int main(int argc, char** argv) {
         {"8 rows at 131K", 8, {32761, 32762, 32763, 32764, 32765, 32766, 32767, 32768}, {131044, 131049, 131053, 131058, 131061, 131066, 131070, 131072}},
     };
     // Span the change from selecting every key to ranking blocks, including partial final blocks.
-    Case& wide = cases.emplace_back(Case{"wide, selection threshold", solo_rows, {}, {}});
-    for (int i = 0; i < solo_rows; ++i) {
-        const int cells = (int) S_.idx_top_k - solo_rows / 2 + i;
-        wide.nkv.push_back(cells);
-        wide.nbid.push_back(cells / R);
+    for (int rows : {int(k::kVerifySegMaxT), solo_rows}) {
+        Case& wide = cases.emplace_back(Case{"wide, selection threshold", rows, {}, {}});
+        for (int i = 0; i < rows; ++i) {
+            const int cells = (int) S_.idx_top_k - rows / 2 + i;
+            wide.nkv.push_back(cells);
+            wide.nbid.push_back(cells / R);
+        }
     }
     for (const Case& c : cases) {
         std::vector<float> q((size_t) c.nq * IQ * ID);
@@ -172,7 +174,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < c.nq; ++i) {
             steps[i * k::kStepCount + k::kStepNKv] = c.nkv[i];
             steps[i * k::kStepCount + k::kStepNBid] = c.nbid[i];
-            steps[i * k::kStepCount + k::kStepWidth] = c.nq == solo_rows ? (int) k::qsa_selection_width(c.nkv[i], S_) : 1;
+            steps[i * k::kStepCount + k::kStepWidth] = c.nq >= k::kVerifySegMaxT ? (int) k::qsa_selection_width(c.nkv[i], S_) : 1;
         }
         up(d_q, q);
         up(d_steps, steps);
@@ -702,7 +704,7 @@ int main(int argc, char** argv) {
         const size_t flush_n = 256u << 20;
         char* flush = dalloc<char>(flush_n);
         for (int64_t ctx : {4096, 66560, 132096, 228352})
-        for (int nq : {1, 2, 3, 4, 5, 6, 7, 8, 16, solo_rows}) {
+        for (int nq : {1, 2, 3, 4, 5, 6, 7, 8, 16, int(k::kVerifySegMaxT), solo_rows}) {
             std::vector<int32_t> steps((size_t) nq * k::kStepCount, 0);
             for (int i = 0; i < nq; ++i) {
                 const int64_t nkv = ctx - nq + i + 1;
