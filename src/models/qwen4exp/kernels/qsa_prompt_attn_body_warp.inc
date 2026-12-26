@@ -575,19 +575,21 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 pa[2] = pack_h2(pr[1][0], pr[1][1]);
                 pa[3] = pack_h2(pr[1][2], pr[1][3]);
             } else {
-                float vmax = 0.0f;
                 const __half2 pair = *reinterpret_cast<const __half2*>(vsc + 2 * lane);
-                vmax = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
-#pragma unroll
-                for (int x = 16; x > 0; x >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, x));
-                int shift = 0;
-                while (shift < 14 && ldexpf(vmax, -shift) > 256.0f) ++shift;
-                const float up = ldexpf(1.0f, shift);
+                const float vmax = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
+                // Magnitudes have the same order as unsigned bits. A pair of NaNs contributes no maximum.
+                const unsigned bits = __reduce_max_sync(0xffffffffu, __float_as_uint(fmaxf(vmax, 0.0f)));
+                // ceil(log2(vmax / 256)) for finite vmax > 256. Read the exponent of the preceding float
+                // so an exact power of two stays on the lower step. Finite half scales need at most 8 shifts.
+                // Infinity takes the original 14-shift cap.
+                const int shift = bits <= __float_as_uint(256.0f) ? 0 :
+                                  bits == __float_as_uint(INFINITY) ? 14 : (int) ((bits - 1) >> 23) - (127 + 7);
+                const float up = __int_as_float((127 + shift) << 23);
+                down = __float2half2_rn(__int_as_float((127 - shift) << 23));
                 pa[0] = pack_h2(pr[0][0] * up, pr[0][1] * up);
                 pa[1] = pack_h2(pr[0][2] * up, pr[0][3] * up);
                 pa[2] = pack_h2(pr[1][0] * up, pr[1][1] * up);
                 pa[3] = pack_h2(pr[1][2] * up, pr[1][3] * up);
-                down = __float2half2_rn(ldexpf(1.0f, -shift));
             }
             const int key = 2 * lid;
 #pragma unroll
