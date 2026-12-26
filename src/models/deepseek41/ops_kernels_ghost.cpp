@@ -48,7 +48,7 @@ bool KernelOps::launch_share(int il, const kernels::NativeExpertLayout& L, const
         const cudaError_t ce = cudaStreamEndCapture(st, &g);
         const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
         if (g) cudaGraphDestroy(g);
-        if (ci == cudaErrorMemoryAllocation) {   // lab: a full card has no room for one more graph: the same kernels one by one
+        if (ce == cudaSuccess && ci == cudaErrorMemoryAllocation) {   // lab: a full card has no room for one more graph: the same kernels one by one
             (void) cudaGetLastError();
             exec = nullptr;
             body();
