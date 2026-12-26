@@ -14,6 +14,7 @@
 112	basalt::kernels::(anonymous namespace)::route_prior(float const*, basalt::kernels::ResidentTabs, float, int*, float*, unsigned long long*)
 40	basalt::kernels::(anonymous namespace)::route_tail_skip_kernel(int*, float*, basalt::kernels::ResidentTabs, int, int, int, int, unsigned long long*)
 576	basalt::kernels::(anonymous namespace)::sampler_one_block_kernel(float const*, int, int const*, int, basalt::kernels::SamplerParams, int*, int const*, int, float*)
+576	basalt::kernels::(anonymous namespace)::sampler_sort64_kernel(float const*, int, int const*, int, basalt::kernels::SamplerParams, int, int, int2*, unsigned int*, int*, int const*, int, float*, basalt::kernels::SamplerParams const*)
 576	basalt::kernels::(anonymous namespace)::sampler_sort_kernel(float const*, int, int const*, int, basalt::kernels::SamplerParams, int, int, int2*, unsigned int*, int*, int const*, int, float*, basalt::kernels::SamplerParams const*)
 576	basalt::kernels::(anonymous namespace)::sampler_split_merge_kernel(int2 const*, int, int, basalt::kernels::SamplerParams, int, int*, int const*, int, float*)
 128	basalt::kernels::(anonymous namespace)::take_resident_pages(basalt::kernels::(anonymous namespace)::Runs, basalt::kernels::(anonymous namespace)::ResidentRuns, unsigned int*, int, int, int)
