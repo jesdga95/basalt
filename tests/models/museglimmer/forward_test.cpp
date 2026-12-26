@@ -3,6 +3,7 @@
 // two calls cut inside a chunk. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77
 // without either. Cases follow PierpaoloPernici's community port.
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/prompt.hpp"
@@ -84,8 +85,12 @@ int main(int argc, char** argv) {
         const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
         check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
               "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
-        check(att_off < att_on && (att_on - att_off) > (240ull << 20),
+        check(att_off < att_on && (att_on - att_off) > (220ull << 20),
               "attach_bytes skips drafter scratch and session buffers when drafting is off");
+        const uint64_t att_split = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true, wide, false, -1, false, true);
+        check(att_split - att_on == core::cuda_malloc_bytes(mg::attn_scratch_floats(mg::kRows, g.n_head, g.hd) * 4) +
+                                        core::cuda_malloc_bytes((uint64_t) mg::draft_attn_floats(g.draft, mg::kRows) * 4),
+              "on one card both attention scratches lie in the head's raw rows");
         check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
         g.draft.layers = 0;
         check(mg::PromptPath::bytes(g, false) == mg::PromptPath::bytes(g, true) &&
