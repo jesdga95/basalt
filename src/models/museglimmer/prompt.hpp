@@ -63,6 +63,7 @@ public:
     const int32_t* positions(int rows, int64_t pos0, cudaStream_t st);
     /// [vision] The overwriteable prefix of the idle prompt allocation. Only a larger picture needs park/unpark.
     std::span<uint8_t> vision_scratch() const;
+    uint64_t vision_lend_bytes() const { return base_ ? base_bytes_ : 0; }
     void park();
     bool unpark(std::string& err);
     /// The stream a chunk read beside decode windows runs on (the lowest priority: decode windows take the card first).

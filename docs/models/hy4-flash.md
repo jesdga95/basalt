@@ -96,7 +96,7 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
   A long prompt rereads them every chunk, so it reads slower than with every expert in RAM.
 - **STQ `v8` packs:** each expert keeps its own size in a compact slot — peer cards included, with no widest-blob padding —
   and a prompt whose layers are all STQ stays out of the uniform expert ring: its layers stage or fuse their experts per
-  chunk (file experts one blob at a time through two pinned slots), and the tier's copies are not copied into a ring.
+  chunk (file experts through the same two 16-blob pinned buffers, overlapped with the resident and RAM experts), and the tier's copies are not copied into a ring.
 - **Copies give way by use:** an expert that earns a main card slot takes the one whose expert was looked up least lately (every
   lookup counts, up to 15; the counts halve every 256 tokens and start again with each prompt), the one used longest ago among
   equals. An expert that recurs every few tokens keeps its copy through runs of experts that come once, and the experts of an
