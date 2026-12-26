@@ -219,7 +219,7 @@ int vision(Context& context) {
         std::string verr;
         basalt::vision::Mmproj mp;
         if (context.srcs->vision.empty()) verr = o.model + " has no vision/mmproj section";
-        if (!verr.empty() || !mp.open(context.srcs->vision, verr) || !vis_enc.stage(mp, true, verr) || !vis_enc.create(verr)) {
+        if (!verr.empty() || !mp.open(context.srcs->vision, verr) || !vis_enc.stage(mp, true, verr, tp_on) || !vis_enc.create(verr)) {
             basalt::log::error("basalt generate", "the image encoder: %s", verr.c_str());
             return 1;
         }

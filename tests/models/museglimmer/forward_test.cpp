@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
         model::LoadRequest one;
         one.sessions = 1, one.spec = mg::kRows, one.draft = true;
         const int wide = mg::verify_rows(synthetic, one, false);
-        check(wide == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows, "only a single card expands lookup");
+        check(wide == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows, "one card expands lookup, a split needs a device pair");
         check(mg::pool_fixed_bytes(g, true, wide) - mg::pool_fixed_bytes(g, true) ==
                   (uint64_t) (wide - mg::kRows) * g.n_vocab * sizeof(float), "extra lookup logits fit beside the same draft rings");
         one.sessions = 2;
@@ -63,7 +63,12 @@ int main(int argc, char** argv) {
         one.sessions = 1, one.spec = 8;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "a shorter draft keeps the block width");
         one.spec = mg::kRows, synthetic.has_stq = true;
-        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ keeps the block width");
+        check(mg::verify_rows(synthetic, one, false) == 2 * mg::kRows, "STQ checks two blocks of lookup");
+        check(mg::pool_fixed_bytes(g, true, 2 * mg::kRows) - mg::pool_fixed_bytes(g, true) ==
+                  (uint64_t) mg::kRows * g.n_vocab * sizeof(float), "STQ lookup reserves one more block of logits");
+        one.sessions = 2;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ batch slots keep the block width");
+        one.sessions = 1;
         synthetic.has_stq = false, synthetic.mx8 = true;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "an 8-bit pack keeps the block width");
         synthetic.mx8 = false;

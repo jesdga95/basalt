@@ -485,7 +485,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   const handlers = {}, hdr = { innerHTML: "", addEventListener(k, f) { handlers[k] = f; }, contains: () => false, querySelector: () => null, querySelectorAll: () => [] };
   const click = dataset => handlers.click({ target: { closest: () => ({ dataset, getAttribute: () => null, disabled: false }), }, });
   // the open model menu: each row's label (name, status word) and its icons as "action [on|check] go|off"
-  const rowsOf = h => h.split('<div class="mi md"').slice(1).map(r => ({
+  const rowsOf = h => h.split(/<div class="mi md\\b/).slice(1).map(r => ({
     label: (r.match(/aria-label="([^"]*)"/) || [])[1],
     icons: [...r.matchAll(/<button type="button" class="([^"]*)" data-k="[^"]*" data-act="([\\w-]+)" data-id="[^"]*"( aria-disabled="true")?/g)]
       .map(m => [m[2], m[1].split(" ").includes("on") ? "on" : "", m[3] ? "off" : "go"].filter(Boolean).join(" ")),
@@ -550,6 +550,16 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   out.idleAsleepRows = rowsOf(hdr.innerHTML);
   click({ act: "rwake", id: "A" });                            // asleep in its own process: wake names it
   out.posts = posts.slice();
+  BTBar.update({ live: idle, engine: { model: "A" }, models: [
+    { id: "A", status: { value: "loaded" }, asleep: false },
+    { id: "A pi", parent: "A", status: { value: "loaded" }, asleep: false },
+    { id: "B pi", parent: "B", status: { value: "unloaded" }, asleep: false },
+  ] });
+  click({ dd: "model" });
+  out.adapterRows = rowsOf(hdr.innerHTML);                     // an adapter row has an adapter label instead of power/sleep icons
+  out.adapterNames = hdr.innerHTML.split('<span class="nm"><span>').slice(1).map(s => s.split("</span>")[0]);
+  out.adapterBadges = hdr.innerHTML.split(/<div class="mi md\\b/).slice(1).map(s => (s.match(/<span class="ad[^"]*">adapter<\\/span>/) || [null])[0]);
+  out.adapterSub = hdr.innerHTML.split(/<div class="mi md/).slice(1).map(s => s.startsWith(' sub"'));
   globalThis.out = out;
   })();`, Object.assign(ctx, { posts, copied }));
 ctx.done.then(() => process.stdout.write(JSON.stringify(ctx.out)), e => { console.error(e); process.exit(1); });
@@ -569,6 +579,7 @@ ctx.done.then(() => process.stdout.write(JSON.stringify(ctx.out)), e => { consol
         self.assertEqual(o["copied"], ["B"])
         self.assertEqual(o["postsAfterCopy"], 0)
         self.assertIn('class="tx ok" data-k="rcopy:B"', o["copiedMarkup"])
+        self.assertIn('data-act="rcopy" data-id="B" title="B, Copy model name"', o["copiedMarkup"])
         self.assertIn('<span class="fx cp">Copied</span>', o["copiedMarkup"])
         self.assertEqual(o["postsAfterParkedClick"], [{"path": "v1/load", "body": {"model": "A"}}])
         self.assertTrue(o["pendingWhileAsleep"])
@@ -591,6 +602,14 @@ ctx.done.then(() => process.stdout.write(JSON.stringify(ctx.out)), e => { consol
         self.assertEqual(o["posts"], [{"path": "v1/load", "body": {"model": "A"}}, {"path": "v1/load", "body": {"model": "A"}},
                                       {"path": "sleep", "body": {"model": "B"}},
                                       {"path": "v1/unload", "body": {"model": "B"}}, {"path": "wake", "body": {"model": "A"}}])
+        self.assertEqual(o["adapterRows"], [
+            {"label": "A, Loaded", "icons": ["rcopy go", "unrow on go", "rsleep go"]},
+            {"label": "A pi (adapter), Loaded", "icons": ["rcopy go"]},
+            {"label": "B pi (adapter), Load", "icons": ["rcopy go"]},
+        ])
+        self.assertEqual(o["adapterNames"], ["A", "A pi", "B pi"])
+        self.assertEqual(o["adapterBadges"], [None, '<span class="ad on">adapter</span>', '<span class="ad">adapter</span>'])
+        self.assertEqual(o["adapterSub"], [False, True, True])
 
 
 class LogStreamAndLevels(unittest.TestCase):

@@ -97,11 +97,28 @@ class QwenHttpBoundaryTest(unittest.TestCase):
         self.assertEqual(status, 200, out)
         self.assertEqual(declared_tools(out["prompt"]), [{"type": "function", "function": WEATHER_FN}])
         self.assertIn("<function=get_weather>\n<parameter=city>\nParis\n</parameter>", out["prompt"])
-        self.assertIn("<tool_response>\n20C sunny\n</tool_response>", out["prompt"])
+        history = "<tool_response>\n20C sunny\n</tool_response>"
+        self.assertIn(history, out["prompt"])
 
         status, none_out = self.post("/apply-template", {**body, "tool_choice": "none"})
         self.assertEqual(status, 200, none_out)
-        self.assertNotIn("<tools>", none_out["prompt"])
+        self.assertEqual(declared_tools(none_out["prompt"]), declared_tools(out["prompt"]))
+        through_result = out["prompt"].index(history) + len(history)
+        self.assertTrue(none_out["prompt"].startswith(out["prompt"][:through_result]))
+        self.assertIn("Do not call tools", none_out["prompt"][through_result:])
+
+    def test_none_preserves_an_assistant_prefill_and_leaves_a_tool_free_prompt_alone(self):
+        body = {"messages": [{"role": "user", "content": "Weather?"},
+                             {"role": "assistant", "content": "Today it is"}],
+                "chat_template_kwargs": {"enable_thinking": False}}
+        for tools in ([], [{"type": "function", "function": WEATHER_FN}]):
+            with self.subTest(tools=tools):
+                status, out = self.post("/apply-template", {**body, "tools": tools, "tool_choice": "none"})
+                self.assertEqual(status, 200, out)
+                self.assertTrue(out["prompt"].endswith("Today it is"))
+                self.assertEqual("Do not call tools" in out["prompt"], bool(tools))
+                if not tools:
+                    self.assertEqual((status, out), self.post("/apply-template", body))
 
     def test_openai_anthropic_and_responses_render_wrapped_tools_and_keep_grammar(self):
         cases = (
@@ -145,6 +162,19 @@ class QwenHttpBoundaryTest(unittest.TestCase):
                 grammar = sampling["_grammar"]
                 self.assertEqual(grammar["kind"], "tools")
                 self.assertEqual(grammar["tools"][0]["function"]["name"], "get_weather")
+
+                choice = {"type": "none"} if path == "/v1/messages" else "none"
+                disabled = {**payload, "tool_choice": choice}
+                status, body = self.post(path, disabled)
+                self.assertEqual(status, 200, body)
+                final_ids, sampling = self.engine.requests[-1]
+                self.assertFalse(sampling.get("_grammar"))
+                prefix = self.tok.decode(ids).partition("Weather in Paris?")[0] + "Weather in Paris?"
+                self.assertTrue(self.tok.decode(final_ids).startswith(prefix))
+                if path == "/v1/messages":
+                    status, count = self.post(path + "/count_tokens", disabled)
+                    self.assertEqual(status, 200, count)
+                    self.assertEqual(count["input_tokens"], len(final_ids))
 
     def test_literal_control_tags_in_tool_description_stay_plain_text(self):
         class QwenSpecialTokenizer(ByteTokenizer):

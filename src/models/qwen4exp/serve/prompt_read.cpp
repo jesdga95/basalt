@@ -75,13 +75,9 @@ struct Engine::LoanEvents {
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
 bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
     const basalt::core::OnDevice on(p.dev);
-    for (const auto& [i, slot] : p.lent) {   // queued, one wait
-        const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
-            return false;
-        if (assign) rt_.host_res[(size_t) i] = slot;
-    }
+    if (!p.cache->refill_queued(*rt_.srcp, p.lent, e)) return false;
+    if (assign)
+        for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
     return true;
 }
 
@@ -154,15 +150,15 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
 
     auto entries = p.lent;
     order_loan_return(entries, hist, prof_rank);
-    std::vector<const uint8_t*> blobs;
-    blobs.reserve(entries.size());
+    // The order of unclaimed entries can change between batches. Keep each source keyed by expert.
+    std::vector<const uint8_t*> blobs(host_res.size());
     for (const auto& [expert, slot] : entries) {
         const int64_t layer = expert / g.n_expert, id = expert % g.n_expert;
         const uint8_t* blob = src.resident_blob(layer, id);
         if (blob == nullptr || !src.pinned(layer, id) || xcache.device_slot(slot) == nullptr ||
             host_res[(size_t) expert] != basalt::core::kNotResident)
             return false;   // pageable or file-backed copies keep the synchronous path
-        blobs.push_back(blob);
+        blobs[(size_t) expert] = blob;
     }
 
     const basalt::core::OnDevice on(0);
@@ -220,22 +216,19 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
         return (end != v && *end == '\0') ? parsed : -1L;
     }();
 #endif
+    auto fill = [&](int32_t expert, int32_t slot, const uint8_t* blob) {
+        return xcache.fill_slot(slot, blob, job.stream, job.copy_error,
+                                (int64_t) layout.blob_size(expert / g.n_expert, expert % g.n_expert));
+    };
     size_t batch = 0;
-    for (size_t first = 0; first < job.state.entries.size();) {
+    while (batch * kLoanReturnBatch < job.state.entries.size()) {
 #ifdef BASALT_TEST_INJECTION
         if (static_cast<long>(batch) == fail_batch) {
             job.copy_error = "injected loan copy failure (BASALT_TEST_LOAN_FAIL_BATCH)";
             break;
         }
 #endif
-        const size_t last = loan_return_batch_end(first, job.state.entries.size());
-        for (size_t i = first; i < last; ++i) {
-            const auto& [expert, slot] = job.state.entries[i];
-            if (!xcache.fill_slot(slot, blobs[i], job.stream, job.copy_error,
-                                  (int64_t) layout.blob_size(expert / g.n_expert, expert % g.n_expert)))
-                break;
-        }
-        if (!job.copy_error.empty()) break;
+        if (!job.state.copy_batch(blobs, fill)) break;
         const cudaEvent_t event = job.events[batch];
         if (const cudaError_t record = cudaEventRecord(event, job.stream); record != cudaSuccess) {
             job.copy_error = cudaGetErrorString(record);
@@ -247,7 +240,6 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
             job.copy_error = cudaGetErrorString(landed);
             return;
         }
-        first = last;
     }
     if (!job.copy_error.empty()) {
         // Fence the partial batch for draining, not for publication.

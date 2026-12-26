@@ -67,12 +67,14 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity = PoolAff
 
 /// The pool's worker count when the operator gave none: every physical core the affinity allows, except that a hybrid CPU
 /// (`Auto` or `P-cores`) takes its P-cores less the host thread and then (`Auto`) every E-core, and a cgroup CPU quota
-/// caps the workers and the host thread together.  A pure function of the machine's counts, so a model sizes its pool
-/// without the program layer.
-int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity);
+/// caps the workers and the host thread together.  `cpus`: the logical CPUs of all cores (0: not known); `Auto` leaves an
+/// eighth of them, at least two, free beside the host thread as long as half the E-cores stay (a CPU with SMT siblings has
+/// them free anyway).
+/// A pure function of the machine's counts, so a model sizes its pool without the program layer.
+int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity, int cpus);
 /// The smaller count the auto affinity's pool measures against auto_pool_workers on a hybrid CPU (ExpertPool's tuning):
 /// half the E-cores, under the same caps.  0 when the two are equal (not hybrid, or the caps bind both).
-int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota);
+int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, int cpus);
 /// A pool's start-up size: the threads it starts, and `low` (0: none), a smaller count it measures against them.
 struct PoolCount {
     int workers = 1;
@@ -80,7 +82,7 @@ struct PoolCount {
 };
 /// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_workers over this machine's topology
 /// and cgroup quota, with the auto affinity unless the operator gave p-cores or all.  With neither flag given, a hybrid
-/// CPU's pool measures the count with half the E-cores (`low`) against the one with all of them (ExpertPool's tuning).
+/// CPU's pool measures the count with half the E-cores (`low`) against auto_pool_workers' (ExpertPool's tuning).
 /// It holds whatever the quant and the cards, so no model decides it.
 PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
 
@@ -135,6 +137,11 @@ public:
     /// batch waits for finish.
     bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     void finish_split_multi_native();
+
+    /// Runs `fn(ctx, i)` for `i` in `[0, n_tasks)` across the pool's active workers and the calling thread.
+    /// Non-reentrant (holds the pool batch gate); `fn` must not throw or call back into the pool.
+    using ParallelFn = void (*)(void* ctx, int idx);
+    void parallel_for(int n_tasks, ParallelFn fn, void* ctx);
 
     /// Pins worker i to the logical processors of `groups[i % groups.size()]` (one L3 cache each, platform::cpu_l3_groups)
     /// and from then on cuts each native batch's rows into one contiguous range per group (group_rows): a worker takes the
@@ -254,6 +261,7 @@ private:
     void help_until_ready(int e, uint32_t epoch, const uint8_t* down, size_t down_bytes);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
     uint32_t begin_batch(int n);
+    void host_idle();
     /// The host's waits, bounded by `kStall`.
     void wait_parked(const char* what);
     void wait_done(int n);
@@ -313,7 +321,10 @@ private:
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
     int njobs_ = 0;
-    std::atomic<int> mode_{0};   // 7 idle work, 8 native, 9 grouped native
+    std::atomic<int> mode_{0};   // 7 idle work, 8 native, 9 grouped native, 10 parallel_for
+    int par_base_ = 0;
+    ParallelFn par_fn_ = nullptr;
+    void* par_ctx_ = nullptr;
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];

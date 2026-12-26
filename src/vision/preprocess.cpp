@@ -72,6 +72,15 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
     return true;
 }
 
+void over_white(Image& img, const std::vector<uint8_t>& alpha) {
+    for (size_t i = 0; i < alpha.size(); ++i)
+        for (int c = 0; c < 3; ++c) {
+            const int a = alpha[i], s = img.rgb[i * 3 + c];
+            const int t = 255 * (255 - a) + s * a + 128;
+            img.rgb[i * 3 + c] = (uint8_t) (((t >> 8) + t) >> 8);
+        }
+}
+
 Size fit_size(int w, int h, const Geometry& g) {
     if (w <= 0 || h <= 0 || g.patch <= 0 || g.merge <= 0 || g.max_tokens <= 0) return {0, 0};
     const int64_t f = (int64_t) g.patch * g.merge;
@@ -241,14 +250,14 @@ void resample_y_scalar(const uint8_t* src, uint8_t* dst, int iw, int oh, const T
 
 namespace {
 
-void resample_x(const uint8_t* src, uint8_t* dst, int iw, int ih, int ow, const detail::Taps& t) {
+void resample_x(const uint8_t* src, uint8_t* dst, int iw, int ih, int ow, const Taps& t) {
 #if defined(BASALT_ARCH_X86)
     if (use_avx2()) { detail::resample_x_avx2(src, dst, iw, ih, ow, t); return; }
 #endif
     detail::resample_x_scalar(src, dst, iw, ih, ow, t);
 }
 
-void resample_y(const uint8_t* src, uint8_t* dst, int iw, int oh, const detail::Taps& t) {
+void resample_y(const uint8_t* src, uint8_t* dst, int iw, int oh, const Taps& t) {
 #if defined(BASALT_ARCH_X86)
     if (use_avx2()) { detail::resample_y_avx2(src, dst, iw, oh, t); return; }
 #endif
@@ -266,7 +275,9 @@ void resample_y_row_ring(const uint8_t* ring, int ring_cap, int start_slot, int 
     detail::resample_y_row_ring_scalar(ring, ring_cap, start_slot, cnt, k, dst_row, row_bytes);
 }
 
-Image resize_bicubic(const Image& s, int ow, int oh) {
+}  // namespace
+
+Image resample(const Image& s, int ow, int oh, const std::function<Taps(int in, int out)>& taps) {
     Image d;
     d.w = ow;
     d.h = oh;
@@ -276,8 +287,7 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
         // the vertical pass first when the height shrinks by more than twice what the width does.
         // Stream 8-row horizontal batches through an L2-resident ring buffer instead of materialising the full ow x s.h
         // intermediate image, keeping the exact same uint8 intermediate values byte for byte.
-        const auto tx = detail::make_taps(s.w, ow);
-        const auto ty = detail::make_taps(s.h, oh);
+        const Taps tx = taps(s.w, ow), ty = taps(s.h, oh);
         d.rgb.resize((size_t) ow * oh * 3);
         if (s.w <= 0 || s.h <= 0 || ow <= 0 || oh <= 0) return d;
         const int ring_cap = std::min(s.h, (ty.max_count + 15) & ~7);
@@ -299,23 +309,19 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
         }
     } else if (hx) {
         d.rgb.resize((size_t) ow * s.h * 3);
-        resample_x(s.rgb.data(), d.rgb.data(), s.w, s.h, ow, detail::make_taps(s.w, ow));
+        resample_x(s.rgb.data(), d.rgb.data(), s.w, s.h, ow, taps(s.w, ow));
     } else if (hy) {
         d.rgb.resize((size_t) s.w * oh * 3);
-        resample_y(s.rgb.data(), d.rgb.data(), s.w, oh, detail::make_taps(s.h, oh));
+        resample_y(s.rgb.data(), d.rgb.data(), s.w, oh, taps(s.h, oh));
     } else {
         d.rgb = s.rgb;
     }
     return d;
 }
 
-}  // namespace
+Image resize_bicubic_to(const Image& src, int w, int h) { return resample(src, w, h, detail::make_taps); }
 
-Image resize_bicubic_to(const Image& src, int w, int h) { return resize_bicubic(src, w, h); }
-
-Image to_canvas(const Image& src, Size target) {
-    return resize_bicubic(src, target.w, target.h);
-}
+Image to_canvas(const Image& src, Size target) { return resize_bicubic_to(src, target.w, target.h); }
 
 void normalize_planar(const Image& c, std::vector<float>& out) {
     const size_t n = (size_t) c.w * c.h;

@@ -31,7 +31,10 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-int pair_type(int n) { return cpu::stq_pair_type_from_n(n); }
+int pair_type(int n, int window = 16) {
+    return window == cpu::kStqPairW18Window ? cpu::kStqPairW18TypeBase + (n - cpu::kStqPairW18MinN) / 2
+                                             : cpu::stq_pair_type_from_n(n);
+}
 
 void put_f16(uint8_t* p, float x) {
     uint32_t u;
@@ -55,6 +58,7 @@ struct CaseSpec {
     std::vector<int> counts;
     bool extreme_scales;
     bool check_v8_dev;
+    int window_mode;   // 0: all W16; 1: mixed W16 <=46 / W18 >=48; 2: all W18
 };
 
 int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
@@ -75,8 +79,10 @@ int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
     for (int g = 0; g < ng; ++g) {
         const int gn = cs.gu_rates[(size_t) g % cs.gu_rates.size()];
         const int dn = cs.d_rates[(size_t) g % cs.d_rates.size()];
-        gu_t[(size_t) g] = pair_type(gn);
-        d_t[(size_t) g] = pair_type(dn);
+        const int gw = cs.window_mode == 2 ? 18 : (cs.window_mode == 1 ? (gn >= 48 ? 18 : 16) : 16);
+        const int dw = cs.window_mode == 2 ? 18 : (cs.window_mode == 1 ? (dn >= 48 ? 18 : 16) : 16);
+        gu_t[(size_t) g] = pair_type(gn, gw);
+        d_t[(size_t) g] = pair_type(dn, dw);
         lays[(size_t) g] = k::exl3_expert_layout(gu_t[(size_t) g], d_t[(size_t) g], cs.h, cs.ff);
 
         std::vector<uint8_t> hb(lays[(size_t) g].bytes);
@@ -246,11 +252,12 @@ int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
 
 // Verifies 5120x2304 (NWARP=4 GU, NWARP=8 Down) against double-precision CPU reference AND bit-exact invariance
 // across window widths nc = 1, 2, 4, 5, 6, 8, 11 and token positions for both LOW_RATE (N<=42) and FULL (N<=64).
-int check_double_and_invariance(const char* name, int gu_n, int dn_n, uint32_t seed, cudaStream_t s) {
+int check_double_and_invariance(const char* name, int gu_n, int dn_n, uint32_t seed, cudaStream_t s,
+                                int gu_w = 16, int dn_w = 16) {
     constexpr int H = 5120, FF = 2304, kMaxT = 11, kGroups = 8;
     constexpr float kLim = 0.5f;
     std::mt19937 rng(seed);
-    const int gt = pair_type(gu_n), dt = pair_type(dn_n);
+    const int gt = pair_type(gu_n, gu_w), dt = pair_type(dn_n, dn_w);
     const k::NativeExpertLayout lay = k::exl3_expert_layout(gt, dt, H, FF);
     const size_t vec_b = cpu::exl3_vec_bytes(H, FF);
 
@@ -385,43 +392,52 @@ int main() {
 
     const std::vector<int> all_low = {16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42};
     const std::vector<int> all_low_rot = {32, 34, 36, 38, 40, 42, 16, 18, 20, 22, 24, 26, 28, 30};
-    std::vector<int> all_25, all_25_rot;
+    std::vector<int> all_25, all_25_rot, all_18, all_18_rot;
     for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) all_25.push_back(n);
     for (size_t i = 0; i < all_25.size(); ++i) all_25_rot.push_back(all_25[(i + 7) % all_25.size()]);
+    for (int n = cpu::kStqPairW18MinN; n <= cpu::kStqPairW18MaxN; n += 2) all_18.push_back(n);
+    for (size_t i = 0; i < all_18.size(); ++i) all_18_rot.push_back(all_18[(i + 5) % all_18.size()]);
 
     const std::vector<CaseSpec> cases = {
         // LOW_RATE (max_n <= 42) at 5120x2304 (nb = 40 -> NWARP=4, nb = 18 -> NWARP=8), NARROW + WIDE + multi-chunk + empty
         {"low-rate 5120x2304 all-14", 5120, 2304, all_low, all_low_rot,
-         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 2, 5, 8, 0}, false, true},
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 2, 5, 8, 0}, false, true, false},
         // Extreme activation scales (zero, 1e-35, 1e-28, 1e18, 1e24) on LOW_RATE NWARP=4/8
         {"low-rate extreme scales", 5120, 2304, {28, 30, 34, 36, 38, 40, 42}, {42, 38, 36, 34, 30, 28, 24},
-         {5, 6, 7, 8, 1, 4, 9}, true, false},
+         {5, 6, 7, 8, 1, 4, 9}, true, false, false},
         // FULL / mixed (all 25 rates up to N=64) at 5120x2304: split_mixed=true (14 KIND=1 + 11 KIND=2 -> both band-pair)
         {"mixed-25 split bp+bp 5120x2304", 5120, 2304, all_25, all_25_rot,
-         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 5, 6, 7, 8, 3, 4, 6, 8, 11, 2, 5, 7, 9}, false, false},
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 5, 6, 7, 8, 3, 4, 6, 8, 11, 2, 5, 7, 9}, false, false, false},
         // Mixed split_mixed=true with 1 high-rate expert (band-pair LOW_RATE + rows_v8 fallback) + empty group
         {"mixed split bp+rows 5120x2304", 5120, 2304,
          {32, 34, 36, 38, 40, 42, 36, 38, 48}, {34, 36, 38, 40, 42, 32, 36, 38, 56},
-         {0, 1, 4, 5, 6, 8, 11, 2, 7}, false, false},
+         {0, 1, 4, 5, 6, 8, 11, 2, 7}, false, false, false},
         // Mixed split_mixed=false (2 KIND=1 + 8 KIND=2 -> single fused FULL launch)
         {"mixed fused FULL 5120x2304", 5120, 2304,
          {36, 38, 44, 46, 48, 52, 54, 56, 60, 64}, {34, 40, 48, 52, 54, 56, 60, 64, 44, 46},
-         {2, 6, 1, 5, 8, 3, 7, 4, 9, 6}, false, false},
+         {2, 6, 1, 5, 8, 3, 7, 4, 9, 6}, false, false, false},
         // Small-grid rows fallback (< 512 blocks on both GU and Down) at 5120x2304 (exercises rows_v8<4> and <8>)
         {"rows-fallback 5120x2304 NWARP=4/8", 5120, 2304, {34, 38}, {36, 42},
-         {3, 7}, false, false},
+         {3, 7}, false, false, false},
         // LOW_RATE at 2560x640 (nb = 20 -> NWARP=4, nb = 5 -> NWARP=5)
         {"low-rate 2560x640 NWARP=4/5", 2560, 640, all_low, all_low_rot,
-         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 2, 6, 4, 8, 1, 5, 3, 7, 2, 6, 4, 8, 1, 5}, false, true},
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 2, 6, 4, 8, 1, 5, 3, 7, 2, 6, 4, 8, 1, 5}, false, true, false},
         // LOW_RATE at 1024x384 (nb = 8 -> NWARP=4, nb = 3 -> NWARP=8)
         {"low-rate 1024x384 NWARP=4/8", 1024, 384, all_low, all_low_rot,
-         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 6, 2, 7, 3, 8, 4, 5, 1, 2, 6, 8, 3, 5}, false, true},
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 6, 2, 7, 3, 8, 4, 5, 1, 2, 6, 8, 3, 5}, false, true, false},
+        // Optimized W18 band-pair: all 11 rates and mixed W16 (<=46) / W18 (>=48) batches, large grids (v8 + v8_dev).
+        {"all-W18 band-pair 5120x2304", 5120, 2304, all_18, all_18_rot,
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4, 6, 2, 5, 8}, false, true, 2},
+        {"mixed W16/W18 band-pair 5120x2304", 5120, 2304, all_25, all_25_rot,
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4, 6, 2, 5, 8, 3, 7, 2, 9, 4, 6, 1, 5, 8}, false, true, 1},
     };
 
     int failures = 0;
     for (size_t i = 0; i < cases.size(); ++i) failures += run_case(cases[i], 100u + (uint32_t) i, s);
     failures += check_double_and_invariance("low-rate n36/n38 5120x2304", 36, 38, 200u, s);
     failures += check_double_and_invariance("full n48/n56 5120x2304", 48, 56, 201u, s);
+    failures += check_double_and_invariance("W18 n48/n56 5120x2304", 48, 56, 202u, s, 18, 18);
+    failures += check_double_and_invariance("mixed n46/n48 5120x2304", 46, 48, 203u, s, 16, 18);
     CK(cudaStreamDestroy(s));
     std::printf("%s\n", failures ? "FAILED" : "PASS");
     return failures ? 1 : 0;

@@ -29,6 +29,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
+#include "basalt/models/qwen4exp/decode/slot_draws.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify_types.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -382,9 +383,7 @@ public:
         if (next_) next_->set_slot_adapter(slot, adapter);
     }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
-        if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
-        // a phased request runs one slot (the loop adapter does too): the last request's split is the active one
-        phase_.reset(sp.think_temperature, sp.think_close_id, sp.think_close_seq, sp.think_close_seq_n);
+        basalt::models::qwen4exp::set_slot_params(slot_sp_, slot, sp);
         if (next_) next_->set_slot_sampling(slot, sp);
     }
     /// The next batch window's penalty histories: one row of `len` int32 per window row (penalty_rows), on the last
@@ -432,12 +431,14 @@ public:
     /// overlap, such as the drafter's chain.
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
-    /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
-    /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
-    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
+    /// that read's mix of each window row, or the mean of its streams (hc_mean), goes to taps + r * ld + k * n_embd.  Set
+    /// before the windows are captured.  The last layer of `layers` (the model's last) reads the final norm's mix instead
+    /// (the head's read).
+    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool hc_mean = false) {
         df_taps_ = taps;
         df_ld_ = ld;
         df_layers_ = std::move(layers);
+        df_hc_mean_ = hc_mean;
         if (lb_ == 0 && next_ == nullptr && df_taps_ev_ == nullptr)
             (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
     }
@@ -543,6 +544,7 @@ private:
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
+    bool df_hc_mean_ = false;
     cudaEvent_t wait_ev_ = nullptr;
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit
     bool pdl_rec_ = false;   // record_window may use programmatic dependent launch

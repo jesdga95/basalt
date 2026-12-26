@@ -24,6 +24,8 @@ namespace basalt::models::qwen4exp::serve {
 using basalt::model::Result;
 using basalt::model::Status;
 
+constexpr size_t kTensorVisionSpare = (size_t) 128 << 20;
+
 // ---- the table's rows
 
 bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e) {
@@ -276,8 +278,7 @@ void Engine::size_tp_vision() {
                           cudaGetErrorString(status));
         return;
     }
-    constexpr size_t kSpare = (size_t) 128 << 20;   // left for what requests allocate on the card
-    const size_t room = free_b > kSpare ? free_b - kSpare : 0;
+    const size_t room = free_b > kTensorVisionSpare ? free_b - kTensorVisionSpare : 0;
     const auto geo = vision_geometry();
     const auto bytes = [&](int tokens) { return vis_enc.arena_bytes(tokens); };
     const int fit = tensor_image_tokens(room, geo.min_tokens, geo.max_tokens, bytes);
@@ -310,12 +311,27 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
             e = std::string("device: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
-        const size_t bytes = vis_enc.arena_bytes((int) tokens);
+        const size_t minimum = vis_enc.arena_bytes((int) tokens);
+        const size_t resident = vis_enc.resident_arena_bytes((int) tokens);
+        size_t bytes = minimum;
+        size_t free_b = 0, total_b = 0;
+        const cudaError_t memory = basalt::core::gpu_mem_info(&free_b, &total_b);
+        if (memory == cudaSuccess && free_b > kTensorVisionSpare && resident <= free_b - kTensorVisionSpare)
+            bytes = resident;
+        else if (memory != cudaSuccess)
+            (void) cudaGetLastError();
         void* buf = nullptr;
-        if (cudaMalloc(&buf, bytes) != cudaSuccess) {
+        cudaError_t allocated = cudaMalloc(&buf, bytes);
+        if (allocated == cudaErrorMemoryAllocation && bytes != minimum) {
+            (void) cudaGetLastError();
+            bytes = minimum;
+            allocated = cudaMalloc(&buf, bytes);
+        }
+        if (allocated != cudaSuccess) {
+            const std::string why = cudaGetErrorString(allocated);
             (void) cudaGetLastError();
             e = "TP=2 dynamic vision: could not allocate " + std::to_string(bytes >> 20) + " MiB on CUDA" +
-                std::to_string(tp.dev) + ". Lower --max-running or --max-context";
+                std::to_string(tp.dev) + " (" + why + "). Lower --max-running or --max-context";
             if (tokens > vision_geometry().min_tokens) e += " or use a smaller image";
             return false;
         }
@@ -439,19 +455,11 @@ void Engine::vis_detach() {
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
     std::string e;
-    for (const auto& [i, slot] : p.lent) {
-        const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
-        if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
-            basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-            return;
-        }
-        host_res[(size_t) i] = slot;
-    }
-    if (!p.lent.empty() && !p.cache->sync_queued(e)) {
+    if (!p.lent.empty() && !(p.cache->refill_queued(*srcp, p.lent, e) && p.cache->sync_queued(e))) {
         basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
         return;
     }
+    for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
     p.lent.clear();
     p.lent_chunk = 0;
     p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
@@ -475,8 +483,10 @@ bool Session::reads_patches() const { return e_.o.vision_in_engine; }
 Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
     if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     basalt::vision::Image img;
+    std::vector<uint8_t> alpha;
     std::string err;
-    if (!basalt::vision::decode_image(data, bytes, img, err)) return {Status::Error, err};
+    if (!basalt::vision::decode_image(data, bytes, img, err, basalt::vision::kMaxImagePixels, &alpha)) return {Status::Error, err};
+    basalt::vision::over_white(img, alpha);
     const basalt::vision::Geometry geo = image_geometry(vision_geometry(), e_.vis_max_tokens);
     const basalt::vision::Size sz = basalt::vision::fit_size(img.w, img.h, geo);
     std::vector<float> planar, patches;
