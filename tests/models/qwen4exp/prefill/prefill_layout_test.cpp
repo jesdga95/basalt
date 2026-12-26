@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (mode == "nvfp4") {
+        if (mode == "nvfp4" || mode == "nvfp4-a3b") {
             Prefill::set_ring_depth(384);
             Prefill::set_stream_all_min(1024);
             const uint64_t b1024 = Prefill::bytes_needed(g, ss, 18688);
@@ -129,7 +129,11 @@ int main(int argc, char** argv) {
         ss.qsa_states = nullptr;
     }
     if (mode == "nvfp4-a3b") {   // a card's half of every expert has other widths than the model's: the flat batch must take those
-        ++cases;
+        cases += 2;
+        if (!basalt::prefill::detail::fp4_fused_layout(16384, true)) {
+            ++fails;
+            std::printf("  FAIL whole experts: a long chunk does not take the flat layout\n");
+        }
         if (!cpu::expert_layout_halve_ff(err) || basalt::prefill::detail::fp4_fused_layout(16384, true) != basalt::prefill::fp4::batch_supported(2048, 256)) {
             ++fails;
             std::printf("  FAIL halved experts: the flat layout does not follow their widths %s\n", err.c_str());

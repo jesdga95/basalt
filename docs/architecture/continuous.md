@@ -155,7 +155,8 @@ A step holds two classes of rows, and each class keeps one arithmetic whatever t
 A kernel never picks its arithmetic by row count when that would change a row's bits: the dense stack's routed experts run
 grouped FP4 products for prompt rows and W4A16 tensor-core products for decode rows at any count. Gemma 4 reads a prompt in
 pieces of the grid in one call or one call a piece: a piece of a decode window's rows (16) runs decode windows, a longer one
-the prompt path.
+the prompt path. One exception: on sm_89 NVFP4 experts are FP16 products in a chunk below the streaming threshold and E4M3
+ones from it on ([activations](../precision/qwen4-35b-a3b.md#activations)).
 
 ## Reading beside decode windows
 
