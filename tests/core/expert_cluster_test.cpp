@@ -50,6 +50,20 @@ struct Runtime : core::ExpertWeightLoader,core::ExpertWorkerExecutor {
             while(group.entered.load()<2 && !cancel.load() && std::chrono::steady_clock::now()<limit) std::this_thread::yield();
             if(group.entered.load()<2) {err="hosts were serialized";return false;}
         }
+        if (!request.weights.empty()) {
+            result.width = request.width;
+            result.gpu_rows = (uint32_t) request.routes.size();
+            result.values.assign(request.activations.size(), 0.f);
+            for (uint32_t t = 0; t < request.tokens; ++t) result.rows.push_back(t);
+            for (size_t i = 0; i < request.routes.size(); ++i) {
+                const auto& route = request.routes[i];
+                if ((int)(route.expert % 2) != host) return false;
+                const size_t offset = (route.row / request.picks) * request.width;
+                for (uint32_t c = 0; c < request.width; ++c)
+                    result.values[offset+c] += request.weights[i] * (request.activations[offset+c] + route.expert * 8.f);
+            }
+            return true;
+        }
         result.width=request.width;result.cpu_rows=(uint32_t)request.routes.size();
         for(const auto& route:request.routes) {
             if((int)(route.expert%2)!=host) {err="wrong owner";return false;}
@@ -119,6 +133,23 @@ int main() {
                     auto only=request(1);only.routes[1].expert=2;
                     check(cluster->execute(only,rows,err),"host with no selected rows is skipped");
                     const auto stats=cluster->stats();check(stats.batches==6 && stats.cpu_rows==34 && stats.gpu_rows==0,"accounting");
+                    // Exercise the same two TCP workers across the prompt threshold and a full DeepSeek chunk.
+                    for (uint32_t count : {128u, 129u, core::kExpertPrefillTokens}) {
+                        auto prompt = request(count);
+                        for (const auto& route : prompt.routes)
+                            prompt.weights.push_back(route.row % 2 ? 0.75f : 0.25f);
+                        std::vector<float> expected(prompt.activations.size(), 0.f);
+                        for (uint32_t t = 0; t < count; ++t)
+                            for (uint32_t k = 0; k < prompt.picks; ++k) {
+                                const size_t i = t * prompt.picks + k;
+                                for (uint32_t c = 0; c < prompt.width; ++c) {
+                                    const size_t j = t * prompt.width + c;
+                                    expected[j] += prompt.weights[i] * (prompt.activations[j] + prompt.routes[i].expert * 8.f);
+                                }
+                            }
+                        check(cluster->execute(prompt, rows, err) && rows == expected,
+                              "batched prefill matches per-token weighted outputs across both workers");
+                    }
                 } else {
                     std::vector<float> rows;
                     check(!cluster->execute(request(1),rows,err),"failed cluster cannot replay");

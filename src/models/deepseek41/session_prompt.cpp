@@ -261,7 +261,7 @@ void Session::images_done() {
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks& callbacks) {
     if (m_.cluster_requested() && !m_.cluster_wide_prefill())
-        return {model::Status::Refused, "deepseek41: expert cluster image prefill requires --diag-rows 1024"};
+        return {model::Status::Refused, "deepseek41: expert cluster image prefill requires batched prefill and --spec 0"};
     if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
     sync_rewind(pos);
     settle_tier();

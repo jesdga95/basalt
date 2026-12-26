@@ -50,7 +50,7 @@ def main():
                 for host in range(2):
                     log = root / f"{mode}-{host}.log"
                     logs.append(log)
-                    child = subprocess.Popen([engine, "worker", "--listen", "127.0.0.1:0", "--model", str(pack),
+                    child = subprocess.Popen([engine, "worker", "--once", "--listen", "127.0.0.1:0", "--model", str(pack),
                                               "--resources", str(resource), "--host", str(host)],
                                              stdout=subprocess.PIPE, stderr=stack.enter_context(log.open("w")), text=True)
                     children.append(child)

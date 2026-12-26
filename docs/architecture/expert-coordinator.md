@@ -24,7 +24,8 @@ GPUs appear once in the cluster view. Paths are UTF-8; the resources path is rel
 }
 ```
 
-Start the existing `basalt worker` command on each host with the same model and resource snapshot.
+Start [basalt worker](expert-worker-control.md) on each host with the same build, model and resource snapshot.
+Remote listeners require `--allow-remote`. Only use trusted private links because the protocol has no authentication or encryption.
 Reserve memory for coordinator weights, KV and scratch before assigning expert capacity on that GPU. Workers check live capacity at admission.
 The coordinator retains packed token embeddings in host RAM after the workers load, with live checks
 that preserve its configured RAM reserve. Rows use the same host dequantization as the local file path.

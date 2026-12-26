@@ -152,7 +152,8 @@ describes the worker endpoints and resource snapshot. The coordinator runs atten
 caches and reads Engram from storage. The workers hold the routed experts, and the coordinator keeps token
 embeddings in RAM after worker admission.
 
-With batched prefill the coordinator distributes prompt rows across workers and can admit
+With speculation disabled, prompts of 128 or more tokens use batched prefill by default.
+`--diag-rows 8` selects the narrow reference path. The coordinator distributes prompt rows across workers and can admit
 two decode sessions. With a vision projector, image encoding runs
 on the coordinator GPU. Leave room for the encoder and image workspaces in the coordinator card's expert budget.
 Use `basalt plan-experts` to check the new placement before starting the workers.

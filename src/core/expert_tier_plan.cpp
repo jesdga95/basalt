@@ -996,6 +996,5 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     return closed + free_floor_ > free_bytes ? closed + free_floor_ - free_bytes : 0;
 }
 
-void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_floor_ : (uint64_t) mib << 20; }
 
 }  // namespace basalt::core

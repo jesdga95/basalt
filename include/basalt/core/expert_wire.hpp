@@ -9,7 +9,7 @@ namespace basalt::core::expert_wire {
 constexpr size_t kHeaderBytes = 40;
 constexpr uint32_t kMaxPayload = 2u << 20;
 constexpr uint32_t kMaxPrefillPayload = 24u << 20;
-constexpr uint32_t kIdentityBytes = 148;
+constexpr uint32_t kIdentityBytes = 180;
 constexpr uint64_t kMaxTicket = UINT64_MAX >> 3;
 using Session = std::array<uint8_t, 16>;
 enum class Kind : uint16_t { Hello=1, Welcome, Ping, Pong, Close, Closed, Error, Load, Loaded, Execute, Result, Telemetry, Prefill, Prefilled, PrefillQ8 };

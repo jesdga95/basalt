@@ -35,7 +35,7 @@ def main():
             "ram": {"available": 1 << 30, "reserved": 256 << 20},
             "gpus": [{"gpu": cards[0], "memory": {"available": 2 << 20, "reserved": 0}}]}]}))
         options = ["--model", str(pack), "--resources", str(resources), "--host", "0"]
-        child = subprocess.Popen([engine, "worker", "--listen", "127.0.0.1:0", *options],
+        child = subprocess.Popen([engine, "worker", "--once", "--listen", "127.0.0.1:0", *options],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             lines = queue.Queue()

@@ -81,16 +81,18 @@ private:
 }
 int worker_subcommand(int argc,char** argv,bool check) {
     std::map<std::string,std::string> args;
-    bool load=false,compute=false;
+    bool load=false,compute=false,allow_remote=false,once=false;
     for (int i=2;i<argc;++i) {
         const std::string arg=argv[i];
         if (arg=="--help" || arg=="-h") {
-            std::printf("basalt worker --listen IPv4:PORT --model PACK --resources JSON --host ID\n"
+            std::printf("basalt worker --listen IPv4:PORT --model PACK --resources JSON --host ID [--allow-remote] [--once]\n"
                         "basalt worker-check --connect IPv4:PORT --model PACK --resources JSON --host ID [--load|--execute]\n"
                         "--load checks assigned resident weights and releases them on close; no inference readiness.\n");
             std::printf("--execute also checks native expert rows at four window widths and all token positions.\n");
             return 0;
         }
+        if (!check && arg=="--allow-remote" && !allow_remote) { allow_remote=true; continue; }
+        if (!check && arg=="--once" && !once) { once=true; continue; }
         if(arg=="--load" && check && !load) { load=true; continue; }
         if(arg=="--execute" && check && !compute) {compute=true;continue;}
         if ((arg!="--model" && arg!="--resources" && arg!="--host" && arg!=(check?"--connect":"--listen")) ||
@@ -106,6 +108,8 @@ int worker_subcommand(int argc,char** argv,bool check) {
     std::string err;
     platform::TcpEndpoint endpoint;
     if (!platform::parse_tcp_endpoint(args[check?"--connect":"--listen"],endpoint,err)) return fail(err);
+    if (!check && !allow_remote && endpoint.address.rfind("127.",0) != 0)
+        return fail("listening beyond loopback requires --allow-remote on a trusted private network");
     std::vector<core::ExpertHostBudget> resources;
     if (!core::read_expert_resources(args["--resources"],resources,err)) return fail(err);
     core::ModelFile file;
@@ -161,12 +165,22 @@ int worker_subcommand(int argc,char** argv,bool check) {
                 report.sampled?core::expert_telemetry_json(report.telemetry).c_str():"null");
         } else {
             platform::TcpListener listener;
+            basalt::log::warn("worker", "no password, authentication or encryption. Use only a trusted private network");
             if (!listener.open(endpoint,err)) return fail(err);
             std::printf("{\"event\":\"listening\",\"port\":%u,\"host\":%u,\"runtime_ready\":false}\n",(unsigned)listener.port(),host);
-            ResidentWeights weights(args["--model"],*adapter,catalog,resources,placement,identity,file.file_bytes());
-            WorkerTelemetry metrics(host);
-            if (!listener.accept(stream,deadline,err) || !core::serve_expert_control(stream,identity,err,&weights,&weights,[&]{return metrics.sample();})) return fail(err);
-            std::printf("{\"event\":\"closed\",\"runtime_ready\":false}\n");
+            do {
+                err.clear();
+                if (!listener.accept(stream, once ? deadline : platform::TcpDeadline::max(), err)) return fail(err);
+                ResidentWeights weights(args["--model"],*adapter,catalog,resources,placement,identity,file.file_bytes());
+                WorkerTelemetry metrics(host);
+                const bool ok = core::serve_expert_control(stream,identity,err,&weights,&weights,[&]{return metrics.sample();});
+                stream.close();
+                if (!ok) {
+                    if (once) return fail(err);
+                    basalt::log::warn("worker", "coordinator disconnected: %s", err.c_str());
+                }
+                std::printf("{\"event\":\"closed\",\"runtime_ready\":false}\n");
+            } while (!once);
         }
     } catch (const std::exception& e) { return fail(std::string("worker control failed: ")+e.what()); }
     return 0;

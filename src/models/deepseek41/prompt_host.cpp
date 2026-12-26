@@ -20,6 +20,11 @@
 
 namespace basalt::models::deepseek41 {
 
+bool DsModel::open_prompt_host(std::string& err) const {
+    if (tiers_.vision && !vision_blas().open(err)) return false;
+    return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
+}
+
 uint64_t staged_stride(const ExpertLayer& e) {
     uint64_t unit = 1;
     auto take = [&](int t) {

@@ -66,10 +66,13 @@ def main():
         identity = pack_hash + hashlib.sha256(source.read("meta")).digest() + hashlib.sha256(catalog).digest()
         identity += hashlib.sha256(owners).digest() + struct.pack("<IQQ", 1, len(owned),
                     sum(sizes[(0, o["layer"], o["expert"])] for o in owned))
-        assert len(identity) == 148
+        version = subprocess.check_output([engine, "--version"], env=environment).strip()
+        identity += hashlib.sha256(version).digest()
+        assert len(identity) == 180
 
-        def start():
-            child = subprocess.Popen([engine, "worker", "--listen", "127.0.0.1:0", *options],
+        def start(persistent=False):
+            extra = [] if persistent else ["--once"]
+            child = subprocess.Popen([engine, "worker", *extra, "--listen", "127.0.0.1:0", *options],
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment)
             lines = queue.Queue()
             reader = threading.Thread(target=lambda: lines.put(child.stdout.readline()), daemon=True)
@@ -122,9 +125,29 @@ def main():
                 assert 48 <= size <= 16384 and schema == 1 and host == 1 and sequence > 0
             raise AssertionError("unbounded telemetry stream")
 
+        refused = subprocess.run([engine, "worker", "--listen", "0.0.0.0:0", *options],
+                                 capture_output=True, text=True, env=environment, timeout=5)
+        assert refused.returncode and "--allow-remote" in refused.stderr
+
         def hello(sock):
             send(sock, 1, identity)
             assert receive(sock) == (2, identity, SESSION, 0)
+
+        child, port = start(persistent=True)
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+                send(sock, 1, identity[:-1] + bytes([identity[-1] ^ 1]))
+                assert receive(sock)[0] == 7
+            for _ in range(2):
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+                    hello(sock)
+                    send(sock, 5, ticket=1)
+                    assert receive(sock)[0] == 6
+            assert child.poll() is None
+        finally:
+            child.kill()
+            _, warnings = child.communicate(timeout=5)
+        assert "no password" in warnings and "encryption" in warnings
 
         child, port = start()
         checked = subprocess.run([engine, "worker-check", "--connect", f"127.0.0.1:{port}", *options],
@@ -165,12 +188,12 @@ def main():
                 if mode == "oversize":
                     sock.sendall(HEADER.pack(b"BASALTX1", 2, 3, (2 << 20) + 1, SESSION, 1))
                 elif mode == "version":
-                    sock.sendall(HEADER.pack(b"BASALTX1", 99, 1, 148, SESSION, 0))
+                    sock.sendall(HEADER.pack(b"BASALTX1", 99, 1, len(identity), SESSION, 0))
                 elif mode == "partial-header":
                     sock.sendall(b"BASAL")
                     sock.shutdown(socket.SHUT_WR)
                 elif mode == "partial-body":
-                    sock.sendall(HEADER.pack(b"BASALTX1", 2, 1, 148, SESSION, 0) + identity[:5])
+                    sock.sendall(HEADER.pack(b"BASALTX1", 2, 1, len(identity), SESSION, 0) + identity[:5])
                     sock.shutdown(socket.SHUT_WR)
                 else:
                     if mode == "duplicate":

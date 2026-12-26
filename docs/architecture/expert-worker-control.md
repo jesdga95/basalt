@@ -1,6 +1,6 @@
 # Expert worker bootstrap control
 
-`basalt worker --listen IPv4:PORT --model PACK --resources JSON --host ID` accepts one coordinator connection.
+`basalt worker --listen IPv4:PORT --model PACK --resources JSON --host ID` accepts one coordinator at a time.
 `basalt worker-check --connect IPv4:PORT --model PACK --resources JSON --host ID` checks that connection and
 closes it. Endpoints are numeric IPv4; a listener can use port zero and reports the assigned port as JSON.
 The host ID selects the worker's intended share of the deterministic main-expert placement. The resource
@@ -8,9 +8,10 @@ snapshot is the same schema used by [expert placement](expert-placement.md).
 
 The default check loads no weights. Diagnostic `worker-check --load` asks the worker to load its assigned
 main experts, verify copies, report admission and release them on Close. Both emit `runtime_ready: false`;
-neither accepts inference requests. The worker exits after Close, EOF, an error or a
-deadline; it installs no persistent service. Run it on the intended private machine interconnect. Session
-identity correlates a connection; it is not peer authentication or encryption.
+neither accepts inference requests. After a disconnect or Close, the worker releases the session and its weights
+and waits for another coordinator. Use `--once` for a single connection with a 30-second accept timeout.
+The listener warns that traffic has no authentication or encryption. Use a trusted private network and pass
+`--allow-remote` to bind outside IPv4 loopback. Each coordinator and worker must use the same Basalt build.
 
 Every frame starts with 40 bytes. Integers are unsigned little-endian; no compiler struct is sent directly.
 
@@ -23,14 +24,15 @@ Every frame starts with 40 bytes. Integers are unsigned little-endian; no compil
 | 16 | 16 | Nonzero connection session identity |
 | 32 | 8 | Execution ticket, at most 2^61 − 1 |
 
-Hello and Welcome require ticket zero and a 148-byte identity payload. Ping/Pong require nonzero tickets;
+Hello and Welcome require ticket zero and a 180-byte identity payload. Ping/Pong require nonzero tickets;
 Close/Closed/Load require nonzero tickets and an empty payload. Error has a four-byte error code and can identify
 the handshake's zero ticket. Unknown kinds, versions, invalid lengths and zero sessions are rejected before
 payload allocation. A failed receive publishes no partial frame. Callers abandon the connection after any
 frame or I/O error; a partial stream is never resynchronized.
 
 The identity payload is four SHA-256 digests, a four-byte host ID, an eight-byte owned expert count and an
-eight-byte raw owned expert byte count:
+eight-byte raw owned expert byte count, followed by the SHA-256 digest of `basalt --version` without
+the trailing newline. The first four digests cover the following inputs.
 
 - The actual 64 KiB pack header.
 - The actual metadata section, including geometry and clamp metadata.

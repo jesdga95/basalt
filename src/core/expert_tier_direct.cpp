@@ -7,6 +7,7 @@
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <numeric>
@@ -14,6 +15,22 @@
 #include <vector>
 
 namespace basalt::core {
+
+bool ExpertTier::drain(std::string& err) {
+    drain_direct_pending();
+    finish_cpu();
+    std::string first;
+    if (!await_reads(first) && first.empty()) first = "tier drain: expert read failed";
+    wait_stage_all();
+    land_all();
+    for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
+             {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
+        if (st) if (const cudaError_t ce = cudaStreamSynchronize(st); ce != cudaSuccess && first.empty())
+            first = std::string("tier drain ") + name + " sync: " + cudaGetErrorString(ce);
+    }
+    if (!first.empty()) { err = first; return false; }
+    return true;
+}
 
 bool ExpertTier::open_direct_staging(uint64_t max_blob) {
     close_direct_staging();

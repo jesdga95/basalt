@@ -387,10 +387,6 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     return s;
 }
 
-bool DsModel::open_prompt_host(std::string& err) const {
-    if (tiers_.vision && !vision_blas().open(err)) return false;
-    return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
-}
 
 prefillp::Dims DsModel::prompt_dims() const {
     const Geometry& g = pack_.geo;
@@ -752,27 +748,8 @@ std::string DsModel::gpu_report(int card) const {
 model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                             std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "deepseek41: no model path"};
-    if (!req.expert_cluster.empty() &&
-        (req.gpus.cards.size() != 1 || req.gpus.mode != program::GpuMode::One ||
-         req.sessions < 1 || req.sessions > 2 || req.route.tail_skip || req.route.prior != 0 ||
-         req.ple_io == "ram"))
-        return {model::Status::Refused,
-                "deepseek41: expert cluster requires one coordinator GPU, one or two sessions, complete routing and direct Engram reads"};
-    if (!req.expert_cluster.empty() && req.sessions > 1 && req.spec != 0)
-        return {model::Status::Refused, "deepseek41: multiple expert cluster sessions require --spec 0"};
-    if (!req.expert_cluster.empty() && req.spec >= 2 &&
-        (!req.draft || req.spec > kDsparkBlock + 1 ||
-         (req.drafter_device >= 0 && req.drafter_device != req.gpus.cards.front().device)))
-        return {model::Status::Refused,
-                "deepseek41: expert cluster speculation requires DSpark on the coordinator GPU and a window of at most six"};
-    if (req.diag_rows && (req.expert_cluster.empty() ||
-        (req.diag_rows != 8 && req.diag_rows != 1024)))
-        return {model::Status::Refused, "deepseek41: --diag-rows expects 8 or 1024 with expert workers"};
-    cluster_wide_prefill_ = req.diag_rows == 1024;
-    if (!req.expert_cluster.empty() && req.vision && !cluster_wide_prefill_)
-        return {model::Status::Refused, "deepseek41: expert cluster vision requires --diag-rows 1024"};
-    if (cluster_wide_prefill_ && req.spec >= 2)
-        return {model::Status::Refused, "deepseek41: experimental wide cluster prefill requires speculation disabled"};
+    const auto cluster_status = configure_cluster(req);
+    if (!cluster_status.ok()) return cluster_status;
     if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "ram")
         return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct or ram"};
     if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX)

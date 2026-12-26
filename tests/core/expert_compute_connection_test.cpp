@@ -48,7 +48,7 @@ int main(){
         Pair p;if(!p.open()){check(false,"cancel connect");continue;}
         Runtime runtime;runtime.mode=4;bool served=false;std::string detail;
         std::thread worker([&]{served=core::serve_expert_control(p.b,identity(),detail,&runtime,&runtime);p.b.close();});
-        wire::Session session{};session[0]=7;wire::Frame f{{wire::Kind::Hello,148,session,0},core::encode_expert_identity(identity())},reply;
+        wire::Session session{};session[0]=7;wire::Frame f{{wire::Kind::Hello,wire::kIdentityBytes,session,0},core::encode_expert_identity(identity())},reply;
         check(wire::send(p.a,f,deadline(),p.err)&&wire::receive(p.a,reply,deadline(),p.err),"compute handshake");
         if(mode!=2) {f={{wire::Kind::Load,0,session,1},{}};check(wire::send(p.a,f,deadline(),p.err)&&wire::receive(p.a,reply,deadline(),p.err),"compute load");}
         f={{wire::Kind::Execute,0,session,2},core::encode_expert_compute(request())};f.header.bytes=(uint32_t)f.payload.size();

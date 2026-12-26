@@ -1,6 +1,8 @@
 #include "basalt/core/expert_identity.hpp"
 #include "basalt/core/expert_wire.hpp"
 #include <algorithm>
+#include "basalt_git.h"
+#include "basalt_version.h"
 
 namespace basalt::core {
 std::vector<uint8_t> encode_expert_identity(const ExpertWorkerIdentity& i) {
@@ -9,6 +11,11 @@ std::vector<uint8_t> encode_expert_identity(const ExpertWorkerIdentity& i) {
     expert_wire::append_u32(out,i.host);
     expert_wire::append_u64(out,i.expert_count);
     expert_wire::append_u64(out,i.expert_bytes);
+    std::string build = "v" BASALT_VERSION;
+    if (std::string(BASALT_BENCH_GIT) != "unknown")
+        build += std::string(" (") + BASALT_BENCH_GIT + (BASALT_BENCH_DIRTY ? "-dirty)" : ")");
+    const auto digest = sha256(reinterpret_cast<const uint8_t*>(build.data()), build.size());
+    out.insert(out.end(), digest.begin(), digest.end());
     return out;
 }
 bool expert_worker_identity(const ModelFile& file, const ExpertCatalog& catalog,
