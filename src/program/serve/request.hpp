@@ -66,6 +66,7 @@ protected:
     long long req_score{};
     int req_score_top{};
     int req_clip{};
+    int req_no_disk{};   // nodisk=1: keep this conversation in VRAM/RAM only, never write to disk store
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
     std::vector<float> req_bias{};
     std::string emb_path{};

@@ -7,7 +7,7 @@ import time
 
 from serve.engine.mock import Engine
 from serve.frontend import ChatTemplate
-from serve.prompt import CTX_SLACK
+from serve.prompt import CTX_SLACK, NO_DISK_KEY
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.util.lazy import Lazy
@@ -482,14 +482,18 @@ class ServiceCore:
     def with_defaults(self, sampling):
         """The request's sampling with the server's defaults in the fields it leaves out. A greedy request
         (temperature 0) takes no default penalty: its own penalties stay, a preset's would still move its argmax."""
+        no_disk = bool(getattr(self.request_ctx, "no_disk", False))
         if not self.sampling_defaults:
-            return sampling
+            return {**(sampling or {}), NO_DISK_KEY: True} if no_disk else sampling
         req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
         defaults = self.sampling_defaults
         temp = req_values.get("temperature")
         if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp == 0:
             defaults = {k: v for k, v in defaults.items() if k not in GREEDY_DROPS}
-        return {**defaults, **req_values}
+        out = {**defaults, **req_values}
+        if no_disk:
+            out[NO_DISK_KEY] = True
+        return out
 
     def answer_reserve(self, max_new: int) -> int:
         """The tokens of a thinking reply's cap `max_new` kept for its answer (0: none)."""
