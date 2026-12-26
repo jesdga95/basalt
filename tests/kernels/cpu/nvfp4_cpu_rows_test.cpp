@@ -304,6 +304,10 @@ int main() {
         bad += check(5120, 24, true, false, m, true);   // the DeepSeek geometry with its SwiGLU limit
         bad += check(2560, 72, true, false, m, false, true);   // the Inkling geometry with its softcapped SwiGLU
         bad += check(2304, 40, false, false, m);
+        if (m == Mode::Avx512) {
+            bad += check(1536, 1536, true, false, m, true);
+            bad += check(1536, 1536, false, false, m);
+        }
         // Qwen4-35B-A3B's gate/up is 512 rows of 2048 values; its down rows take 512 values.
         bad += check(2048, 512, true, false, m);
         bad += check(512, 130, false, false, m);
