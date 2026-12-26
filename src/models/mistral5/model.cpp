@@ -127,6 +127,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
         core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
         z.prompt_room = PromptPath::reserve_bytes(g, context);
+    z.fill_prompt_room = req.gpus.cards.size() <= 1;
     return z;
 }
 
@@ -137,8 +138,10 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
     res.homes = sizing.need + sizing.prompt_room;
     res.per_off = sizing.prompt_room ? 2 * sizing.slot : 0;
     // Elastic ext_ copy slots live inside the idle prompt workspace during decode and are shrunk on demand by
-    // PromptPath::begin(), so beside_homes reserves only the session/KV/scratch room (not the 8K prompt chunk).
-    res.beside_homes = res.copies > kModuleRoom ? res.copies - kModuleRoom : 0;
+    // PromptPath::begin(), so beside_homes reserves only the session/KV/scratch room (not the 8K prompt chunk). Beside a
+    // second card a prompt closes all of them, and loads them again before its first token: the prompt room stays free there.
+    const uint64_t room = sizing.fill_prompt_room ? res.copies : res.homes;
+    res.beside_homes = room > kModuleRoom ? room - kModuleRoom : 0;
     res.modules = kModuleRoom;
     return res;
 }
