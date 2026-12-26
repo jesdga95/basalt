@@ -651,6 +651,8 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
             sdsa_attend_rows(w.proj, bk_w.sdsa.qkv.rows, w.io, w.sel, 1, g.n_head, g.top_k, 0.0625f, sc, w.att, st);
             cudaStreamSynchronize(st);
             cudaFree(dummy_kv);
+        } else {
+            (void) cudaGetLastError();
         }
         break;
     }

@@ -271,7 +271,11 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
                     [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1, need_xln, sp); });
     if (st0 != cudaSuccess || st1 != cudaSuccess) {
         const cudaError_t ce = st0 != cudaSuccess ? st0 : st1;
-        if (ce == cudaErrorMemoryAllocation) return fallback();
+        if (ce == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();
+            worker.run([&] { (void) cudaGetLastError(); });
+            return fallback();
+        }
         free_both();
         err = std::string("cannot prepare tensor-mode prompt buffers: ") + cudaGetErrorString(ce);
         return false;
