@@ -82,7 +82,8 @@ engine setting in an adapter entry, a wrong value under `adapter`. The adapter f
 ```
 
 With an adapter entry configured, a request must name its model: a missing or unknown name is a 404, never an answer from the
-wrong one.
+wrong one. An adapter shares its base model's engine: sleep, wake, load and unload naming either act on the base model and every
+adapter on it, so the Console shows an `adapter` label on adapter rows in place of their power and sleep icons.
 
 ## Limits
 
