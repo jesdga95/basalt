@@ -192,17 +192,14 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
     @property
     def last(self):
         if self.batch:
-            tl = self._tl
-            if not hasattr(tl, "last"):
-                tl.last = {}
-            return tl.last
+            return self._batch_stats.last
         return self.__dict__.get("_last", {})
 
     @last.setter
     def last(self, value):
         self.__dict__["_last"] = value
         if self.batch:
-            self._tl.last = value
+            self._batch_stats.last = value
 
     # The batch windows of the engine run in progress on this thread: (windows, tokens in them), counted from its
     # `BT` lines. Only the live figure of the status page; a finished request's windows are the engine's own (`windows`
@@ -223,39 +220,39 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
     @property
     def read_ms(self) -> float:
         if self.batch:
-            return getattr(self._tl, "read_ms", 0.0)
+            return self._batch_stats.read_ms
         return self.__dict__.get("_read_ms", 0.0)
 
     @read_ms.setter
     def read_ms(self, value: float):
         self.__dict__["_read_ms"] = value
         if self.batch:
-            self._tl.read_ms = value
+            self._batch_stats.read_ms = value
 
     # `read_tokens`: prompt tokens actually read by the request in progress, summed over its engine runs.
     @property
     def read_tokens(self) -> int | None:
         if self.batch:
-            return getattr(self._tl, "read_tokens", None)
+            return self._batch_stats.read_tokens
         return self.__dict__.get("_read_tokens")
 
     @read_tokens.setter
     def read_tokens(self, value: int | None):
         self.__dict__["_read_tokens"] = value
         if self.batch:
-            self._tl.read_tokens = value
+            self._batch_stats.read_tokens = value
 
     # Net read milliseconds and tokens across the request's reporting runs. None means no run reported them.
     @property
     def net_read(self) -> tuple[float, int] | None:
         if self.batch:
-            return getattr(self._tl, "net_read", None)
+            return self._batch_stats.net_read
         return self.__dict__.get("_net_read")
 
     @net_read.setter
     def net_read(self, value: tuple[float, int] | None):
         if self.batch:
-            self._tl.net_read = value
+            self._batch_stats.net_read = value
         else:
             self.__dict__["_net_read"] = value
 
@@ -781,7 +778,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
         return request_lines(self._tl, REQUEST_LINES)
 
     def _echo_request(self, d: dict | None = None, *, prompt_read: int | None = None,
-                      prior_passes: list | None = None) -> None:
+                      prior_passes: list | None = None, batch_stats=None) -> None:
         if not REQUEST_LINES:
             return
         d = self.last if d is None else d
@@ -792,7 +789,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
             record["prompt_read"] = prompt_read
         if prior_passes is not None:             # the slot drain owns the final line
             print_request([*prior_passes, record])
-        elif (passes := getattr(self._tl, "request_passes", None)) is not None:
+        elif (passes := getattr(batch_stats or self._tl, "request_passes", None)) is not None:
             passes.append(record)
         else:                                    # a direct engine call is one request
             print_request([record])
