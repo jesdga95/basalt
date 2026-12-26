@@ -97,7 +97,8 @@ int64_t ExpertTier::fit_ext_slots(int64_t cap) const {
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return cap;
-    const uint64_t open = ext_per_layer_ > 0 ? (uint64_t) ext_.mapped_bytes() : 0;
+    // A prompt can retain mapped direct-file slots even while ext_per_layer_ is zero.
+    const uint64_t open = (uint64_t) ext_.mapped_bytes();
     const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
     return std::min(cap, any_per_expert()
         ? fit_tiered_ext_slots(free_b + open, room, free_floor_, cap)
