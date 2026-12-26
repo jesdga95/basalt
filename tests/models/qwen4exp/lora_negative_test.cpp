@@ -297,6 +297,13 @@ int main() {
         double a = 0;
         expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, "cannot open",
                       "an unreadable config beside usable header numbers");
+        expect_refuse(!li::read_file(d.string(), buf, err), err, "cannot open", "a directory given as the adapter");
+        fs::remove(d / "adapter_config.json");
+        std::error_code ec;
+        fs::create_symlink("adapter_config.json", d / "adapter_config.json", ec);   // a link to itself: no status to read
+        if (!ec)
+            expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, "cannot open",
+                          "a config without a readable status beside usable header numbers");
     }
 
     // ---- key naming and pairing. collect_pairs reads names only; each case hands it exactly the keys under test.

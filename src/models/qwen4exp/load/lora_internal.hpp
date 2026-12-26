@@ -42,7 +42,8 @@ struct Entry {
 
 inline bool read_file(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) {
+    std::error_code ec;
+    if (!f || !std::filesystem::is_regular_file(path, ec)) {   // some standard libraries open a directory
         err = "cannot open '" + path + "'";
         return false;
     }
@@ -206,12 +207,12 @@ inline bool read_adapter_config(const std::string& safetensors_path, AdapterConf
     const std::string dir = slash == std::string::npos ? std::string() : safetensors_path.substr(0, slash + 1);
     const std::string path = dir + "adapter_config.json";
     std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) {
+    std::error_code ec;
+    if (!f || !std::filesystem::is_regular_file(path, ec)) {
         // Absence is not an error: resolve's own message covers that case. But a config that EXISTS and cannot be
         // opened (permissions, I/O fault, a directory at the path) leaves the adapter's mode unknowable, so it must
         // read as unreadable rather than absent - otherwise rslora/DoRA/pattern checks would silently pass over it.
-        std::error_code ec;
-        if (std::filesystem::exists(path, ec)) err = "cannot open '" + path + "'";
+        if (std::filesystem::exists(path, ec) || ec) err = "cannot open '" + path + "'";
         return false;   // genuinely absent: the error stays empty
     }
     const std::streamoff sz = f.tellg();
