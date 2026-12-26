@@ -82,7 +82,8 @@ engine setting in an adapter entry, a wrong value under `adapter`. The adapter f
 ```
 
 With an adapter entry configured, a request must name its model: a missing or unknown name is a 404, never an answer from the
-wrong one.
+wrong one. An adapter shares its base model's engine: sleep, wake, load and unload naming either act on the base model and every
+adapter on it, so the Console shows an `adapter` label on adapter rows in place of their power and sleep icons.
 
 ## Limits
 
@@ -105,7 +106,7 @@ wrong one.
 - **Factors for routed experts** are refused for a model whose experts are in an EXL3 or STQ format.
 - **Speculative decoding stays on.** Drafts come from the plain model, so an adapter that changes the text a lot has fewer of them
   accepted. The output is the adapted model's either way.
-- **Muse Glimmer 1.5** takes them with its NVFP4 pack on one card: not with an 8-bit or STQ pack, and not with `gpu-mode` `split`.
+- **Muse Glimmer 1.5** takes them with its NVFP4 or STQ pack on one card: not with an 8-bit pack, and not with `gpu-mode` `split`.
 - **Mistral 5 Nano** takes them on one card and with `gpu-mode` `peer`, not with `tensor`.
 - **DeepSeek 4.1** does not take factors for routed experts yet: a file that has them stops the start. **Mistral 5 Nano** takes none either.
 - **Conversations are kept per adapter.** A chat that goes on under another name is read again from its start, except for `decode-only` control vectors, which share the base model's prompt caches and restore the neutral prompt state after each reply.

@@ -26,6 +26,7 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
@@ -112,7 +113,19 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
     return true;
 }
 
+void DsModel::clear_shared_prefill() const {
+    shared_prefill_.reset();
+    for (int c = 0; c < 2; ++c) {
+        if (shared_attn_batch_[(size_t) c]) {
+            core::OnDevice here(card_device(c));
+            shared_attn_batch_[(size_t) c].reset();
+        }
+        shared_attn_batch_cap_[(size_t) c] = 0;
+    }
+}
+
 DsModel::~DsModel() {
+    clear_shared_prefill();
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
@@ -284,6 +297,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.pool_affinity_given = tiers_.pool_affinity_given;
     // the profile ranks the 40 layers; a split card's tier holds a slice of them and takes its slice of the ranking
     s.expert_profile = tiers_.expert_profile;
+    s.learn_profile = !tiers_.expert_profile_save.empty();
     if (cards() > 1) {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;

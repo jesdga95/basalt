@@ -149,6 +149,19 @@ int main() {
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
+    {
+        Dims flash = d;
+        flash.n_expert = 384;
+        CHECK(stage_rows(6, 8192, 384) == 12288);
+        CHECK(stage_rows(6, 4096, 384) == kStageRows);
+        CHECK(stage_rows(6, 16384, 384) == kStageRows);
+        CHECK(stage_rows(6, 8192, 256) == kStageRows);
+        CHECK(fixed_bytes(flash, 8192) + (100ull << 20) < fixed_bytes(flash, 4096));
+        CHECK(workspace_bytes(flash, 4096) < workspace_bytes(flash, 8192));
+        const auto budget = workspace_bytes(flash, 8192) + kMargin;
+        CHECK(plan_chunk(flash, budget, kMargin, 32000).chunk == 8192);
+        CHECK(plan_chunk(flash, budget - 1, kMargin, 32000).chunk == 4096);
+    }
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
     // plenty of memory: the full chunk
     Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);
@@ -354,6 +367,31 @@ int main() {
         CHECK(stq_peer_footprint(bad, kStqPeerMinChunkRows) == 0);
         CHECK(stq_peer_reserve_bytes(bad) == 0);
         CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
+    }
+
+    // Shared short-prompt workspace reuse and AttnBatch cacheability boundaries.
+    {
+        CHECK(short_prefill_reusable(true, kShortChunk, 256));
+        CHECK(short_prefill_reusable(true, kShortChunk, kShortChunk));
+        // Prompts in (kShortChunk, kShortPrompt] chunk at kShortChunk and reuse the standing kShortChunk workspace.
+        CHECK(short_prefill_reusable(true, kShortChunk, 1536));
+        CHECK(short_prefill_reusable(true, kShortChunk, kShortPrompt));
+        // A shrunk cached workspace reuses for smaller prompts and reallocates when a larger short chunk arrives.
+        CHECK(short_prefill_reusable(true, 512, 256));
+        CHECK(short_prefill_reusable(true, 512, 512));
+        CHECK(!short_prefill_reusable(true, 512, 1024));
+        CHECK(!short_prefill_reusable(true, 512, kShortPrompt));
+        // Long prompts and empty/zero states never reuse.
+        CHECK(!short_prefill_reusable(false, kShortChunk, 512));
+        CHECK(!short_prefill_reusable(true, 0, 256));
+        CHECK(!short_prefill_reusable(true, kShortChunk, 0));
+
+        CHECK(!attn_batch_cacheable(0));
+        CHECK(!attn_batch_cacheable(-1));
+        CHECK(attn_batch_cacheable(256));
+        CHECK(attn_batch_cacheable(kShortChunk));
+        CHECK(!attn_batch_cacheable(kShortChunk + 1));
+        CHECK(!attn_batch_cacheable(kMaxChunk));
     }
 
     // One split card can still have a peer. A single STQ layer rules out the whole mixed pack.

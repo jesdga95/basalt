@@ -63,13 +63,13 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
+- **Prompt:** a read longer than 320 rows on one card or with off-card experts, or 32 rows on fully resident TP2 runs in chunks
   of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
-  A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
+  A final tail of up to 320 rows on one card or with off-card experts, or 32 rows on fully resident TP2 stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
   With more than one slot the chunks end at multiples of 16,384 positions wherever the read starts. While no slot decodes, the server
@@ -92,7 +92,11 @@ tier can give some experts a permanent home on the card.
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
 
-- **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
+- **Decode:** the card computes its resident experts from a table of their weights. When all experts are on the main
+  card, windows skip the host hand-off and the copy of routing choices to the CPU. If the tier gives up slots,
+  subsequent windows resume the hand-off as needed. Fully resident windows count one hit per selected
+  expert per verification row, including rejected rows. The host path counts each distinct expert once
+  per layer and window. Absolute lookup counts can therefore differ with drafting. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
   For sustained drafting on one discrete GPU with a single slot and automatic placement, spare VRAM can
@@ -178,11 +182,13 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
   call for the model; `none` leaves the tools out of the prompt. When the request offers no tools, a call stays in the
   thinking or answer as text. In a stream, each call is sent when the next call
-  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
-  to answer text. If all calls were rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
+  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers and a key
+  repeated in one object, fall back to answer text, as does a call naming no tool of the request. If all calls were
+  rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
   header, the server leaves the rejected calls out of the retry prompt, keeps the preceding reasoning and prose,
   and asks the model to try again once. Neither fragment runs. A valid call anywhere in the reply prevents the retry.
   The retry needs room for the note and at least 64 more tokens, with no forced call or stop strings.
+  If the retry stops or hits the token limit without an answer or a call, the original rejected text appears once.
   If the server already closed the thinking block, it keeps the text fallback. Quoting the same characters
   as ordinary text is fine.
   The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
@@ -255,8 +261,9 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
   three identify a unique next numeric token. For a table with several changing fields, three completed
   rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
-  agree with the start of any unfinished row. The model verifies every token and keeps only the matching
-  prefix. Sampling and grammars keep the ordinary window.
+  agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
+  copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
+  grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

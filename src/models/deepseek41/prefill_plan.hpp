@@ -33,6 +33,15 @@ constexpr int kCpuShareRows = 12288;               // pre-allocated pinned CPU o
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
+
+/// Whether a cached short-prompt workspace of capacity `cached_cap` satisfies a new short prompt of `tokens`
+/// without reallocating (short prompts cap their reusable chunk at `kShortChunk` even for prompts up to `kShortPrompt`).
+inline bool short_prefill_reusable(bool short_prompt, int cached_cap, int tokens) {
+    return short_prompt && cached_cap > 0 && tokens > 0 && cached_cap >= std::min(tokens, kShortChunk);
+}
+
+/// Whether an AttnBatch sized for `max_tokens` belongs in the model's reusable short-prompt cache.
+inline bool attn_batch_cacheable(int max_tokens) { return max_tokens > 0 && max_tokens <= kShortChunk; }
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
@@ -147,14 +156,18 @@ inline uint64_t per_token_bytes(const Dims& d) {
 }
 
 /// (token, slot) rows one expert launch of a chunk handles.
-inline int64_t stage_rows(int64_t n_used, int chunk) {
+inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
+    // Flash 1214: 32 experts average 4096 routed rows at 8K. Allow 3x skew,
+    // including a single expert receiving every token. Split larger groups
+    // at expert boundaries rather than halving the entire prompt chunk.
+    if (experts == 384 && n_used == 6 && chunk == kHomeChunk) return 3 * kHomeChunk / 2;
     const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kShortChunk * n_used;
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
 
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
-    const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk);
+    const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk, d.n_expert);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;

@@ -156,6 +156,13 @@ class Render(unittest.TestCase):
 
 
 class Parse(unittest.TestCase):
+    def test_gap_before_call_is_trimmed_only_when_a_call_follows(self):
+        block = CALLS + invoke("run", x="ok") + CALLS_END
+        calls = [("run", {"x": "ok"})]
+        self.all_splits("OK \n\n\n" + block, False, ("", "OK ", calls))
+        self.all_splits("plan \t\n\n\n" + block, True, ("plan", "", calls))
+        self.all_splits("plan \t\n</think>OK\n\n\n", True, ("plan \t\n", "OK\n\n\n", []))
+
     def all_splits(self, text, thinking, want):
         """The same result for one piece, every single cut, one character at a time and random cuts."""
         n = len(text)
@@ -322,11 +329,11 @@ class Parse(unittest.TestCase):
         p.feed("hmm</think>")
         self.assertEqual(p.state, "content")
 
-    def test_cut_off_call_is_closed_without_a_tool_call(self):
+    def test_cut_off_call_stays_open_without_a_tool_call(self):
         reasoning, content, calls, streamed = parse(CALLS + '<｜DSML｜ invoke name="f">\n'
                                                     '<｜DSML｜ parameter name="s" string="true">abc', False)
         self.assertEqual((reasoning, content, calls), ("", "", []))
-        self.assertEqual(streamed, ['{"s":"abc"}'])
+        self.assertEqual(streamed, ['{"s":"abc'])
 
     def test_unfinished_block_header_is_text(self):
         _, content, calls, _ = parse("hello <｜DSML｜ ca", False)
