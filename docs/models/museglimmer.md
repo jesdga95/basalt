@@ -155,6 +155,7 @@ single card and on a two-card split when both cards have room for the wider wind
 An STQ pack on one card checks up to 32 rows of either.
 These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
 leaves the choice between a repeated passage and the neural drafts to the usual policy.
+Where a repeated passage and the neural drafts differ, the drafts keep a window while their last one was accepted to its end.
 When a whole series window matches and the series fills
 another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
 grammars keep the regular window.

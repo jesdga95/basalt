@@ -265,6 +265,12 @@ private:
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
     bool open_segmented(uint64_t want, std::string& err);
     void release_segmented();
+    /// On an integrated GPU a pageable `host_blob` is copied into a page-locked buffer and points there on return.
+    bool bounce(const uint8_t*& host_blob, size_t n, std::string& err);
+    static constexpr int kBounce = 8;   // blobs copied between two waits
+    uint8_t* bounce_ = nullptr;
+    int bounce_used_ = 0;
+    bool bounce_failed_ = false;
     uint8_t* base_ = nullptr;
     int64_t live_slots_ = 0;   // slots() - all of them unless shrunk
     int64_t seg_req_ = 0;   // the segment size asked for (0: one cudaMalloc)
