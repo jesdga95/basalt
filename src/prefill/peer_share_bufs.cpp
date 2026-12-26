@@ -30,7 +30,7 @@ int PeerShare::Impl::ensure_nonreduce_out() {
             continue;
         }
         size_t free_b = 0, total_b = 0;
-        if (d.peer_reserve_bytes > 0 && (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need + keep))
+        if (d.peer_reserve_bytes > 0 && (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < sat_add(need, keep)))
             break;
         void* p = nullptr;
         if (cudaMalloc(&p, bytes) != cudaSuccess) {
@@ -87,9 +87,12 @@ int64_t PeerShare::Impl::fit_launch_rows(int n_tokens, bool want_reduce) const {
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return want;
     const size_t cur_lb = launch_scratch_bytes(d, active_launch_rows);
-    const size_t pool =
-        free_b + malloc_bytes_or_zero(d_acc_bytes) + malloc_bytes_or_zero(d_act_bytes) + cur_lb + extra_stage_bytes();
-    return pick_launch_rows(d, n_tokens, want_reduce, acc_need, act_need, pool,
+    // The launch buffers are allocated before ensure_act_dev and ensure_reduce. Neither cached allocation
+    // is available to pay for scratch, even when this launch skips reduction.
+    const size_t pool = sat_add(free_b, cur_lb);
+    const size_t acc_held = malloc_bytes_or_zero(d_acc_bytes), act_held = malloc_bytes_or_zero(d_act_bytes);
+    return pick_launch_rows(d, n_tokens, want_reduce, acc_need > acc_held ? acc_need - acc_held : 0,
+                            act_need > act_held ? act_need - act_held : 0, pool,
                             [&](int64_t rows) { return launch_scratch_bytes(d, rows); });
 }
 
@@ -180,7 +183,7 @@ bool PeerShare::Impl::ensure_reduce(size_t need) {
     size_t free_b = 0, total_b = 0;
     const size_t need_gran = malloc_bytes_or_zero(need);
     const size_t keep = reduce_keep_bytes(d);
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need_gran + keep) return false;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < sat_add(need_gran, keep)) return false;
     void* p = nullptr;
     if (cudaMalloc(&p, need) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -208,11 +211,12 @@ void PeerShare::Impl::ensure_extra_stage(int prepared_n) {
     const size_t extra_keep = extra_stage_keep_bytes(d);
     const core::OnDevice od(peer);
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < one_need + extra_keep) return;
+    const size_t required = sat_add(one_need, extra_keep);
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < required) return;
     drain();
     const int old_sb = stage_count;
     while (stage_count < want_max && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-           free_b >= one_need + extra_keep) {
+           free_b >= required) {
         void *sp = nullptr, *wp = nullptr;
         cudaEvent_t es = nullptr, ef = nullptr;
         const bool ok = cudaMalloc(&sp, d.group_bytes) == cudaSuccess && cudaMalloc(&wp, wp_bytes) == cudaSuccess &&
@@ -364,7 +368,7 @@ bool PeerShare::can_reduce(int n_tokens) const {
         const size_t sub = act_need + want_lb;
         pool = pool + add > sub ? pool + add - sub : 0;
     }
-    return pool >= malloc_bytes_or_zero(need) + reduce_keep_bytes(m_->d);
+    return pool >= sat_add(malloc_bytes_or_zero(need), reduce_keep_bytes(m_->d));
 }
 
 int PeerShare::stage_capacity(int n_tokens) const {
@@ -383,7 +387,7 @@ int PeerShare::stage_capacity(int n_tokens) const {
     const size_t cur_lb = launch_scratch_bytes(m_->d, m_->active_launch_rows);
     const size_t want_lb = launch_scratch_bytes(m_->d, target_launch_rows(m_->d, n_tokens));
     const size_t eff_pool = pool + cur_lb > want_lb ? pool + cur_lb - want_lb : 0;
-    const size_t keep = acc_need + act_need + extra_stage_keep_bytes(m_->d);
+    const size_t keep = sat_add(sat_add(acc_need, act_need), extra_stage_keep_bytes(m_->d));
     const size_t wp_bytes = (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*);
     const size_t one_need =
         (size_t) core::cuda_malloc_bytes(m_->d.group_bytes) + (size_t) core::cuda_malloc_bytes(wp_bytes);
