@@ -178,6 +178,7 @@ int run_case(int layers) {
     Mmproj mp;
     if (!mp.open(basalt::core::FileRange(fixture.path.string()), err)) return 2;
     CpuEncoder cpu;
+    DeviceBuffer a, b, c;
     CudaEncoder resident, streamed, fallback;
     fallback.set_fail_pinned_weights(true);
     if (!cpu.init(mp, 4, true, false, err) || !resident.stage(mp, true, err) ||
@@ -197,7 +198,6 @@ int run_case(int layers) {
     const size_t fallback_bytes = fallback.arena_bytes(max_tokens);
     failures += !(minimum_bytes < full_bytes && streamed_full_bytes == full_bytes);
     failures += fallback.weights_pinned() || fallback_bytes != full_bytes;
-    DeviceBuffer a, b, c;
     if (!a.allocate(full_bytes) || !b.allocate(full_bytes) || !c.allocate(fallback_bytes)) return 2;
     if (streamed.attach(b.p, minimum_bytes - 1, max_tokens, err)) ++failures;
     err.clear();
