@@ -347,7 +347,7 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
                         if (j < NC * nb) {
                             const float gi = gv[t];
                             const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), uv[t]);
-                            const float amax = warp_max(fabsf(xi));
+                            const float amax = q8_1_amax(xi);
                             const float sum = warp_sum(xi);
                             const float d = q8_1_finite(amax / 127.0f);
                             i8row_xs[j].qs[lane] = q8_1_quant(xi, d, amax);

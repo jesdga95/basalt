@@ -38,6 +38,21 @@ __device__ __forceinline__ q8_group q8_group_quant(const float amax) {
     return {sbits, sf, qcap};
 }
 
+/// Maximum magnitude of 32 activations. Magnitudes have the same order as
+/// positive signed integers. Use -1 for a NaN so a numeric lane always wins,
+/// preserving fmaxf's behaviour on mixed blocks and a NaN for an all-NaN block.
+__device__ __forceinline__ float q8_1_amax(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int m = __reduce_max_sync(0xffffffffu, __float_as_int(fmaxf(-1.0f, fabsf(x))));
+    return __int_as_float(m < 0 ? 0x7fffffff : m);
+#else
+    float m = fabsf(x);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    return m;
+#endif
+}
+
 /// The block's quantized value of `xi` for the (finite) scale `d`; `amax` = 0 is an all-zero block.
 __device__ __forceinline__ int8_t q8_1_quant(const float xi, const float d, const float amax) {
     if (amax == 0.0f) return 0;

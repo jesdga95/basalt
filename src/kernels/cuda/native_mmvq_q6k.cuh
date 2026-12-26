@@ -147,7 +147,7 @@ __global__ void native_q6_k_mmvq_rows_kernel(const Q6KBlock* __restrict__ w, con
 // sigmoid_scale_rows_kernel).
 // One warp quantizes 32 values of x into q8_1 block ib: native_quantize_q8_1_kernel's arithmetic.
 __device__ __forceinline__ void q8_1_block_store(float xi, Q81Block* __restrict__ y, int ib, int lane) {
-    const float amax = warp_max(fabsf(xi));
+    const float amax = q8_1_amax(xi);
     const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);
     y[ib].qs[lane] = q8_1_quant(xi, d, amax);
