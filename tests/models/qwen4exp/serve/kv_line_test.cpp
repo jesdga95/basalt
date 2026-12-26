@@ -30,10 +30,10 @@ int main() {
               "elastic KV: slot 1 backs 4096 cells, the expert cache 16 of 32 slots, CUDA0 8 of 16, CUDA1 4 of 12",
           "two stages: two parts appended in order");
     using basalt::models::qwen4exp::serve::usage_counts_wanted;
-    check(!usage_counts_wanted(1, 1, true, false, 64), "one card, all experts resident, elastic KV: no usage counts");
-    check(usage_counts_wanted(1, 1, true, true, 64), "split, all experts resident, elastic KV: usage counted");
-    check(!usage_counts_wanted(1, 1, true, true, 0), "split, all experts resident, no elastic KV: no usage counts");
-    check(usage_counts_wanted(1, 1, false, false, 0), "one card, experts not all resident: usage counted (upstream)");
-    check(!usage_counts_wanted(1, 0, true, true, 64), "split with elastic KV, no adaptive swaps: no usage counts");
+    check(usage_counts_wanted(1, 1, true, 64), "one card, all experts resident, elastic KV: usage counted (the shrink's retention guard reads it)");
+    check(!usage_counts_wanted(1, 1, true, 0), "one card, all experts resident, no elastic KV: no usage counts");
+    check(usage_counts_wanted(1, 1, false, 0), "one card, experts not all resident: usage counted (upstream)");
+    check(!usage_counts_wanted(1, 0, true, 64), "elastic KV, no adaptive swaps: no usage counts");
+    check(!usage_counts_wanted(0, 1, false, 64), "no adaptation rounds: no usage counts");
     return failures ? 1 : 0;
 }

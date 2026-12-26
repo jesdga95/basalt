@@ -76,7 +76,10 @@ bool Engine::round_begin(int running, std::string& e) {
         bt_run = bt_commit = bt_draft = bt_gap = bt_up = 0;
     }
     slots_running_ = running;
-    kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
+    // a fit while slots decode keeps their routed experts; a counted table keeps them on a single session's fits
+    // too - the guard trades hot experts below the shrink boundary before the tail is unmapped (and no-ops on an
+    // empty table, a missing complement or a per-expert-sized layer, so the flag alone changes nothing elsewhere)
+    kv_keep_routed = running > 1 || !drive.d.usage.empty();
     chains_[1].unkept = false;   // nothing is in flight here: a stage 0 that failed after its reserve must not hold the flag
     if (give_back_due_) {
         give_back_due_ = false;
