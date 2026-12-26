@@ -924,7 +924,9 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                                            : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
                                                                   : (!protect_lru || earns_slot(i))));
         if (far > 0 && pc->scratch_fits(e_bytes)) {
-            if (admit) {
+            // A read-ahead miss can use peer scratch on its first visit. Only pay for a second transfer
+            // to the main card after the expert has earned a slot.
+            if (admit && (!warm || earns_slot(i))) {
                 const int32_t slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, false, false, /*later=*/true);
                 if (slot < 0 && !use_scratch) continue;
             }
