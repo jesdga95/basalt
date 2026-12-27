@@ -1,6 +1,7 @@
 // The segmented expert cache (--vram-elastic).  A shrink gives the last segments' VRAM back to the driver and
 // keeps every slot left exactly as it was (same address, same bytes); a grow maps them again at the same addresses.
-// A slot at or past the live count rejects (null) until a grow maps it again.  Uniform and sized slots.
+// A slot at or past the live count rejects (null) until a grow maps it again.  Uniform and sized slots; a sized one
+// stays only with the bytes the kernels read past it.
 // Needs a CUDA device with virtual memory management (exits 77 without one).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -87,10 +88,14 @@ int main() {
         for (int64_t e = 0; e < 40; ++e)
             if (c.admit(0, e) != (int32_t) e) return fail("admit before the shrink");
         const size_t before = free_vram();
-        // keep 30 MiB: rounded up to whole 8 MiB segments = 32 MiB = 32 slots
-        if (!c.shrink(30ll << 20, err)) return fail("shrink", err);
-        if (c.slots() != 32 || c.mapped_bytes() != 32ll << 20 || c.bytes() != 32ll << 20)
+        // keep 30 MiB: rounded up to whole 8 MiB segments = 32 MiB = 32 slots, the last one without its read-past bytes
+        const int64_t kept = sized ? 31 : 32, past = sized ? (int64_t) basalt::core::ExpertCache::kReadPast : 0;
+        if (c.slots_after_shrink(30ll << 20) != kept || !c.shrink(30ll << 20, err)) return fail("shrink", err);
+        if (c.slots() != kept || c.mapped_bytes() != 32ll << 20 || c.bytes() != kept * kBlob)
             return fail("shrunk sizes");
+        std::vector<uint8_t> tail((size_t) past);
+        if (cudaMemcpy(tail.data(), c.device_slot((int32_t) kept - 1) + kBlob, tail.size(), cudaMemcpyDeviceToHost) != cudaSuccess)
+            return fail("the bytes read past the last slot are not mapped");
         if (c.full_slots() != kSlots || c.full_bytes() != kSlots * kBlob) return fail("full sizes");
         const bool shared_commit = basalt::core::current_device_unified_memory() && basalt::platform::available_commit().has_value();
         const size_t tol = shared_commit ? (24u << 20) : (8u << 20);
@@ -99,24 +104,31 @@ int main() {
             std::fprintf(stderr, "freed %zu bytes\n", freed);
             return fail("VRAM not given back");
         }
-        if (c.device_slot(0) != first || !check(c, 32, kBlob)) return fail("slots kept after the shrink");
+        if (c.device_slot(0) != first || !check(c, kept, kBlob)) return fail("slots kept after the shrink");
         // the live bound: the shrunk tail's slots reject instead of handing an unmapped address to the caller
-        if (c.device_slot(31) == nullptr || c.device_slot(32) != nullptr || c.device_slot(95) != nullptr)
+        if (c.device_slot((int32_t) kept - 1) == nullptr || c.device_slot((int32_t) kept) != nullptr || c.device_slot(95) != nullptr)
             return fail("live bound after the shrink");
         // the residency table follows it: a tail slot is a miss, and no new expert is admitted there
-        if (c.slot_of(0, 31) != 31 || c.slot_of(0, 32) != basalt::core::kNotResident ||
+        if (c.slot_of(0, kept - 1) != kept - 1 || c.slot_of(0, kept) != basalt::core::kNotResident ||
             c.slot_of(0, 39) != basalt::core::kNotResident)
             return fail("residency after the shrink");
         if (c.admit(0, 40) != basalt::core::kNotResident) return fail("admission into the shrunk tail");
         // grow to 70 MiB: whole segments only, 64 MiB = 64 slots
-        if (!c.grow(70ll << 20, err) || c.slots() != 64) return fail("grow part", err);
+        if (!c.grow(70ll << 20, err) || c.slots() != kept + 32) return fail("grow part", err);
         if (!c.grow(1ll << 40, err) || c.slots() != kSlots || c.mapped_bytes() < kSlots * kBlob)
             return fail("grow all", err);
-        if (c.device_slot(0) != first || !check(c, 32, kBlob)) return fail("slots kept after the grow");
-        if (!fill(c, 32, kSlots, kBlob) || !check(c, kSlots, kBlob)) return fail("the grown slots");
+        if (c.device_slot(0) != first || !check(c, kept, kBlob)) return fail("slots kept after the grow");
+        if (!fill(c, kept, kSlots, kBlob) || !check(c, kSlots, kBlob)) return fail("the grown slots");
         if (c.device_slot(95) == nullptr) return fail("live bound after the grow");
-        if (c.slots_within(0) != 0 || c.slots_within(kBlob * 3 + 5) != 3 || c.bytes_of(5) != 5 * kBlob)
+        if (c.slots_within(0) != 0 || c.slots_within(kBlob * 3 + past) != 3 || c.slots_within(kBlob * 3 + past - 1) != 2 ||
+            c.bytes_of(5) != 5 * kBlob)
             return fail("slots_within / bytes_of");
+        // the arena without its last granule still holds every sized slot's bytes, but not the ones read past the last
+        if (sized && (!c.shrink(c.full_bytes(), err) || c.mapped_bytes() != c.full_bytes() || c.slots() != kSlots - 1 ||
+                      c.mapped_bytes() >= c.full_mapped_bytes()))
+            return fail("shrink of the read-past bytes", err);
+        if (!c.grow(c.full_mapped_bytes(), err) || c.slots() != kSlots || c.mapped_bytes() != c.full_mapped_bytes())
+            return fail("grow of the read-past bytes", err);
         c.close();
         if (c.valid() || c.slots() != 0) return fail("close");
     }

@@ -10,6 +10,7 @@ void SessionRequest::decode_state_begin() {
     draws_ = (uint64_t) reply_drawn();
     forced_ = 0;
     n_draft_ = 0;
+    n_draft_neural_ = 0;
     hybrid_drafts_ = false;
     drafter_before_ = drafter_after_ = false;
     // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
@@ -36,7 +37,9 @@ void SessionRequest::decode_stats_begin() {
 int SessionRequest::draft_window() {
     if (n_draft_ > 0 && conf_[0] > 1.5f)
         return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
-    const int T = rt_.policy->window(conf_.data(), n_draft_);
+    const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);
+    const int T = sampled_req ? rt_.policy->window_with_tail(conf_.data(), n_draft_neural_, n_draft_)
+                              : rt_.policy->window(conf_.data(), n_draft_);
     return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
 }
 
@@ -67,9 +70,12 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     };
     const int most = rows(copy_cap), series_rows = rows(series_cap);
     if (most < 2) return;
+    const bool greedy = req_sp.greedy || req_temperature <= 0.0f;
+    const bool sampled_req = !greedy;
     if (series_rows > neural) {
         const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
-        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, series_rows, sbuf_.data(), drafts_.data(), n_draft_, fields);
+        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, series_rows, sbuf_.data(),
+                                                  sampled_req ? nullptr : drafts_.data(), sampled_req ? 0 : n_draft_, fields);
         if (series > 0) {
             T = series + 1;
             from_sfx = true;
@@ -80,11 +86,13 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     sfx_match = rt_.sfx->last_match();
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
-    if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
+    if (k <= 0 || !basalt::spec::SuffixDrafter::lookup_adopt_allowed(
+                      n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, sampled_req)) return;
     const bool sampled = sampled_copies();
-    const bool parts = is_tree && !std::equal(sbuf_.begin(), sbuf_.begin() + std::min(k, n_draft_), drafts_.begin());
+    const bool parts = !sampled_req && is_tree && !std::equal(sbuf_.begin(), sbuf_.begin() + std::min(k, n_draft_), drafts_.begin());
+    const int neural_n = sampled_req ? std::min(n_draft_neural_, n_draft_) : n_draft_;
     const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match, sampled, parts)
-                                                    : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match, sampled);
+                                                       : rt_.policy->choose_window(conf_.data(), neural_n, k, sfx_match, sampled, sampled_req);
     if (pk.lookup) {
         T = std::min(pk.t, most);
         from_sfx = true;
@@ -287,6 +295,7 @@ Flow SessionRequest::set_sampling() {
 void SessionRequest::slot_init(BSlot& sl) {
     if (!batch_first && n_draft_ > 0) {
         sl.n_dr = std::min(n_draft_, (int) std::size(sl.dr));
+        sl.n_dr_neural = std::min(n_draft_neural_, sl.n_dr);
         std::copy_n(drafts_.data(), sl.n_dr, sl.dr);
         std::copy_n(conf_.data(), sl.n_dr, sl.dprob);
     }
