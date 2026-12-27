@@ -13,8 +13,17 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
+
+#include "iq_kernels_mma_common.cuh"
+#include "iq2xs_mma.cuh"
+#include "iq2s_mma.cuh"
+#include "q4k_mma.cuh"
+#include "q5k_mma.cuh"
+#include "q6k_mma.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -48,6 +57,146 @@ __global__ void __launch_bounds__(128) embed_rows_kernel(int ty, const uint8_t* 
 }
 
 }  // namespace
+
+// The current device's SM count if it runs int8 tensor cores and this build has device code for them, else 0; per device.
+int mmvq_mma_sms() {
+    static std::atomic<int> known[64];   // 0 unknown, -1 no, else the SM count
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int major = 0, sms = 0;
+        cudaFuncAttributes f{};
+        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                       cudaFuncGetAttributes(&f, mmvq_q4k_mma_kernel<2, true>) == cudaSuccess;
+        if (!q) (void) cudaGetLastError();
+        v = q && major >= 8 && f.ptxVersion >= 80 && sms > 0 ? sms : -1;
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0 ? v : 0;
+}
+
+bool iq_mmvq_mma_available() { return mmvq_mma_sms() > 0; }
+
+bool iq2xs_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                        void* stream) {
+    if (ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 || ld < N || ld > INT32_MAX ||
+        (((uintptr_t) weights | (uintptr_t) x) & 15) || iq_old_kernels() || !mmvq_mma_sms())
+        return false;
+    const size_t rb = iq_row_bytes(17, K);
+    for (int col = 0; col < ncols; ) {
+        // Keep the last two columns together when a full tile would leave one.
+        const int left = ncols - col;
+        const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
+        const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
+        launch_pdl(mmvq_iq2xs_mma_kernel<2, true>, dim3((unsigned) (N / 32)), dim3(256), 0, (cudaStream_t) stream,
+                   (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        col += n;
+    }
+    check("iq2xs_mmvq_aligned");
+    return true;
+}
+
+bool iq2s_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                       void* stream) {
+    if (ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 || ld < N || ld > INT32_MAX ||
+        (((uintptr_t) weights | (uintptr_t) x) & 15) || iq_old_kernels() || !mmvq_mma_sms())
+        return false;
+    const size_t rb = iq_row_bytes(22, K);
+    for (int col = 0; col < ncols; ) {
+        // Keep the last two columns together when a full tile would leave one.
+        const int left = ncols - col;
+        const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
+        const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
+        launch_pdl(mmvq_iq2s_mma_kernel<2, true>, dim3((unsigned) (N / 32)), dim3(256), 0, (cudaStream_t) stream,
+                   (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        col += n;
+    }
+    check("iq2s_mmvq_aligned");
+    return true;
+}
+
+bool q5k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                      void* stream) {
+    if (ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 || ld < N || ld > INT32_MAX ||
+        (((uintptr_t) weights | (uintptr_t) x) & 15) || iq_old_kernels() || !mmvq_mma_sms())
+        return false;
+    const size_t rb = iq_row_bytes(13, K);
+    // Small N leaves too few row tiles to fill the card, so split K across CTAs instead;
+    // each CTA then owns a chunk range and the partial sums atomicAdd into a zeroed y.
+    const int nch = K / 512;
+    const int split_k = std::min(nch, std::max(1, 128 / (N / 32)));
+    const int nc = (nch + split_k - 1) / split_k;
+    for (int col = 0; col < ncols; ) {
+        // Keep the last two columns together when a full tile would leave one.
+        const int left = ncols - col;
+        const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
+        const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
+        if (split_k > 1) cudaMemsetAsync(y + col * ld, 0, (size_t) n * ld * sizeof(float), (cudaStream_t) stream);
+        launch_pdl(mmvq_q5k_mma_kernel<2, true>, dim3((unsigned) (N / 32), (unsigned) split_k), dim3(256), 0,
+                   (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld, nc,
+                   split_k > 1);
+        col += n;
+    }
+    check("q5k_mmvq_aligned");
+    return true;
+}
+
+bool q6k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                      void* stream) {
+    if (ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 || ld < N || ld > INT32_MAX ||
+        (((uintptr_t) weights | (uintptr_t) x) & 15) || iq_old_kernels() || !mmvq_mma_sms())
+        return false;
+    const size_t rb = iq_row_bytes(14, K);
+    // Small N leaves too few row tiles to fill the card, so split K across CTAs instead;
+    // each CTA then owns a chunk range and the partial sums atomicAdd into a zeroed y.
+    const int nch = K / 512;
+    const int split_k = std::min(nch, std::max(1, 128 / (N / 32)));
+    const int nc = (nch + split_k - 1) / split_k;
+    for (int col = 0; col < ncols; ) {
+        // Keep the last two columns together when a full tile would leave one.
+        const int left = ncols - col;
+        const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
+        const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
+        if (split_k > 1) cudaMemsetAsync(y + col * ld, 0, (size_t) n * ld * sizeof(float), (cudaStream_t) stream);
+        launch_pdl(mmvq_q6k_mma_kernel<2, false>, dim3((unsigned) (N / 32), (unsigned) split_k), dim3(256), 0,
+                   (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld, nc,
+                   split_k > 1);
+        col += n;
+    }
+    check("q6k_mmvq_aligned");
+    return true;
+}
+
+bool q4k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                      void* stream) {
+    if (ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 || ld < N || ld > INT32_MAX ||
+        (((uintptr_t) weights | (uintptr_t) x) & 15) || iq_old_kernels() || !mmvq_mma_sms())
+        return false;
+    const size_t rb = iq_row_bytes(12, K);
+    // Small N leaves too few row tiles to fill the card, so split K across CTAs instead;
+    // each CTA then owns a chunk range and the partial sums atomicAdd into a zeroed y.
+    const int nch = K / 512;
+    const int split_k = std::min(nch, std::max(1, 128 / (N / 32)));
+    const int nc = (nch + split_k - 1) / split_k;
+    for (int col = 0; col < ncols; ) {
+        // Keep the last two columns together when a full tile would leave one.
+        const int left = ncols - col;
+        const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
+        const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
+        if (split_k > 1) cudaMemsetAsync(y + col * ld, 0, (size_t) n * ld * sizeof(float), (cudaStream_t) stream);
+        launch_pdl(mmvq_q4k_mma_kernel<2, true>, dim3((unsigned) (N / 32), (unsigned) split_k), dim3(256), 0,
+                   (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld, nc,
+                   split_k > 1);
+        col += n;
+    }
+    check("q4k_mmvq_aligned");
+    return true;
+}
 
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     iq_files::load_modules();

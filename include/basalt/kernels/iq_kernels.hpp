@@ -35,6 +35,25 @@ void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, voi
 /// y[c][r] = W[r] . x[c] for `ncols` columns of q8_1 activations (x stride n_in/32 blocks per column).
 void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
+/// IQ2_XS on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
+bool iq2xs_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                        void* stream);
+/// IQ2_S on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
+bool iq2s_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                       void* stream);
+/// Q4_K on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
+bool q4k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                      void* stream);
+/// Q5_K on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
+bool q5k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                      void* stream);
+/// Q6_K on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
+bool q6k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                      void* stream);
+
+/// True if this device runs the int8 tensor-core mmvq kernels (the aligned entry points above).
+bool iq_mmvq_mma_available();
+
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32.  `scale` (device, NVFP4 only): the
 /// matrix's FP32 scale, applied in fp32 before the fp16 rounding.
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream,
