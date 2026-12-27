@@ -524,6 +524,23 @@ int main() {
                 for (size_t i = 0; i < H; ++i) ok &= std::fabs(got[j * H + i] + d[j] * d[i] / 2.0 + across[H + j] * across[H + i] / std::sqrt(l2)) < 1e-6;
         }
         check(ok, "project: two directions, each by its own length");
+        {
+            auto wide = places;
+            wide.list[kResidual] = {ad::Place::Kind::Residual, 2, 257, 257, 0, {}, {}};
+            const auto path = dir() / "directions.gguf";
+            const auto projection = files(path.string(), 1.0f, -1, -1, "project");
+            for (int count : {256, 257}) {
+                Mat axes(257 * count, 0.0);
+                for (int i = 0; i < count; ++i) axes[i * 258] = 1.0;
+                write(path, gguf({{"direction.2", {257, (uint64_t) count}, axes}}, {{"general.architecture", "controlvector"}}));
+                const bool read = ad::read(projection, wide, 4 << 20, p, err);
+                if (count == 256) {
+                    check(read && p.at.size() == 1 && p.at[0].rank == 256, "project: 256 directions");
+                    check(!ad::read(joined({projection, projection}), wide, 4 << 20, p, err) &&
+                          err.find("at most 256") != std::string::npos, "project: cap stacked directions at 256");
+                } else check(!read && err.find("257 directions") != std::string::npos, "project: refuse 257 directions");
+            }
+        }
         refused("two directions to add", files((dir() / "two.gguf").string(), 1.0f, -1, -1, "add"), "take mode=project");
         write(dir() / "skew.gguf", gguf({{"direction.2", {H, 4}, random(4, H)}}, {{"general.architecture", "controlvector"}}));
         refused("directions that lean on each other", files((dir() / "skew.gguf").string(), 0.1f, -1, -1, "project"), "not at right angles");

@@ -105,8 +105,8 @@ std::vector<Step> vector_steps(const Header& h, const File& file, const Places& 
         require(dims[0] == (uint64_t) width, shown(t.name) + ": made for another model (" + std::to_string(dims[0]) + " wide; this model's is " +
                                                  std::to_string(width) + ")");
         const uint64_t several = dims.size() == 2 ? dims[1] : 1;
-        require(several == 1 || (mode == "project" && several <= (uint64_t) kMaxRank),
-                shown(t.name) + ": " + std::to_string(several) + " directions, which take mode=project and are at most " + std::to_string(kMaxRank));
+        require(several == 1 || (mode == "project" && several <= (uint64_t) kMaxProjectDirections),
+                shown(t.name) + ": " + std::to_string(several) + " directions, which take mode=project and are at most " + std::to_string(kMaxProjectDirections));
         Step s;
         s.place = at->second;
         s.kind = mode == "add" ? Step::Kind::Add : Step::Kind::Project;

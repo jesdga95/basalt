@@ -61,7 +61,7 @@ Without a config file, `--adapter FILE[,scale=S][,layers=A-B][,mode=add|project]
 | DeepSeek 4.1 | The attention's latent, query and output projections, the shared expert, the Engram projection |
 
 A control vector changes the residual stream, on every one of them. One with several directions a layer takes `mode` `project`,
-and they must stand at right angles to each other.
+and they must stand at right angles to each other. A layer takes at most 256 directions across stacked files.
 
 An edit published as `abliteration-edit.npz` or a `.safetensors` file of directions and strengths changes what a projection writes, not
 its weights. For Mistral 5 Nano and DeepSeek 4.1, `python3 tools/edit_to_gguf.py EDIT PACK.basalt OUT.gguf` makes an adapter of it.

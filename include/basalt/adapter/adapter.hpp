@@ -67,6 +67,7 @@ struct Factors {
     std::vector<float> bias;       ///< [out], scaled; empty: none
 };
 
+inline constexpr int kMaxProjectDirections = 256;
 inline constexpr int kMaxRank = 512;   ///< at one place, stacked files together
 
 struct Adapter {
