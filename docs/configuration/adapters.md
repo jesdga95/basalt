@@ -41,7 +41,7 @@ A file name, an object, or a list of these. A list is added up into one adapter.
 
 | Key | Meaning |
 |---|---|
-| `file` | The adapter, relative to the config file: a PEFT folder or its `.safetensors` file (with `adapter_config.json` beside it), or a GGUF |
+| `file` | The adapter, relative to the config file. For PEFT, give the folder or its `adapter_model.safetensors` file with `adapter_config.json` beside it. GGUF adapters and control vectors take the file path. |
 | `scale` | How strongly it applies. `1` by default; not `0` |
 | `layers` | `[first, last]`: only these layers. All by default |
 | `mode` | For a control vector, and required unless its file names one: `add` adds it to the residual stream, `project` removes its direction from it. A LoRA takes none |
@@ -50,6 +50,15 @@ A file name, an object, or a list of these. A list is added up into one adapter.
 Two strengths of one adapter are two entries.
 
 Without a config file, `--adapter FILE[,scale=S][,layers=A-B][,mode=add|project][,decode-only=1|0]` on the `basalt serve` command line is always on.
+
+### Using a LoRA with another quantization
+
+For Muse Glimmer 1.5, a LoRA trained on a GGUF base can run on an STQ pack of the same checkpoint on one card.
+Keep the adapter separate when you export it. Pass the PEFT folder or a standalone GGUF LoRA to `--adapter`.
+A full GGUF with the changes merged into its weights has no separate factors for Basalt to apply.
+
+Check that the [target modules](#what-a-file-may-change) and tensor dimensions match the pack. A successful load
+doesn't tell you how well the LoRA transfers. Compare answers on held-out prompts with and without the adapter.
 
 ## What a file may change
 
@@ -108,7 +117,9 @@ all replicas, not just requests for that adapter.
 - **Factors for routed experts** are refused for a model whose experts are in an EXL3 or STQ format.
 - **Speculative decoding stays on.** Drafts come from the plain model, so an adapter that changes the text a lot has fewer of them
   accepted. The output is the adapted model's either way.
-- **Muse Glimmer 1.5** takes them with its NVFP4 or STQ pack on one card: not with an 8-bit pack, and not with `gpu-mode` `split` or `tensor`.
+- **Muse Glimmer 1.5** takes adapters on one card with an NVFP4 or STQ pack. The gate, up and down projections
+  within a single MLP cannot mix STQ and NVFP4. An 8-bit pack cannot use adapters, nor can `gpu-mode`
+  `split` or `tensor`.
 - **Mistral 5 Nano** takes them on one card and with `gpu-mode` `peer`, not with `tensor`.
 - **DeepSeek 4.1** does not take factors for routed experts yet: a file that has them stops the start. **Mistral 5 Nano** takes none either.
 - **Conversations are kept per adapter.** A chat that goes on under another name is read again from its start, except for `decode-only` control vectors, which share the base model's prompt caches and restore the neutral prompt state after each reply.
