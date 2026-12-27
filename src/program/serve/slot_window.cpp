@@ -143,7 +143,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
         const auto gr = sl.guard->refine_drafts(w.win.data() + 1, n_in, cap, s.copy_drafts(), allow_extend, false, max_extend_kept);
         if (gr.pruned || gr.added) {
-            T = w.T = gr.n + 1;
+            const bool sampled_neural = !(sp.greedy || sp.temperature <= 0.0f) && !w.from_sfx;
+            T = w.T = basalt::program::grammar::Guard::window_drafts(gr, most - 1, sampled_neural) + 1;
             w.from_grammar = true;
             grammar_added = gr.added;
             if (!w.from_sfx) w.n_neural = gr.kept;

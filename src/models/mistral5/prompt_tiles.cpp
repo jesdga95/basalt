@@ -115,23 +115,6 @@ bool PromptPath::alloc_pass(int pass, int tail_rows, std::string& err) {
     return true;
 }
 
-int PromptPath::pass_limit() const { return kPassChunks; }
-
-int PromptPath::pass_rows() const { return m_.experts()->all_on_card() ? kMaxChunk : room_rows_; }
-
-void PromptPath::use(int s) {
-    const bool tail = s >= pass_cap();   // the short last chunk's
-    w_->streams = tail ? tail_streams_ : pass_streams_[(size_t) s];
-    w_->io = tail ? tail_io_ : pass_io_[(size_t) s];
-    if (tile_) {
-        current_ = s;
-        const auto& group = groups_[s];
-        w_->rw = group.rw;
-        w_->ex_rows = group.out;
-        eb_ = group.products;
-    }
-}
-
 void PromptPath::tiled_mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
     const int batch = (int) std::min<size_t>(kProjectionRows, input_capacity() / latent_q8_bytes(1, m.K));
     if (!batch) throw std::logic_error("no prompt projection scratch");

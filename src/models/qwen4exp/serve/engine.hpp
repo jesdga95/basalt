@@ -459,6 +459,7 @@ private:
         int32_t out[basalt::kernels::kVerifyMaxT] = {};
         int rows{};
         int segs{};
+        uint64_t ticket{};   ///< the GDN fold's ticket of the last window (Verifier::fold_ticket)
         bool commit_open{};
         bool unkept{};   ///< a staged window of this chain is not kept yet (decode_kept): its verifiers and picks are still read
     };
@@ -706,6 +707,7 @@ private:
         return !solo_off_ && !solo() && stages.empty() && (turns || (slots_running_ <= 1 && !read_others_));
     }
     bool solo_enter(int b, int64_t pos);
+    std::string solo_err_{};   ///< why solo_enter refused with an error (a settle failed) rather than a routing decision
     void solo_leave(std::string& e);
     basalt::core::SessionState* solo_bound_ = nullptr;
     basalt::core::SessionState* tp_solo_bound_ = nullptr;
@@ -765,6 +767,11 @@ private:
     bool drop_shared_slot(int b, std::string& e);
     basalt::model::Result zero_slot(int b, int64_t keep_cells = -1);
     basalt::model::Result slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells);
+    /// The slot's GDN state current before another path reads (`writes` false) or writes it (the GDN fold): its pending
+    /// rows replayed; refused while the state is indeterminate or being restored.
+    bool gdn_current(int b, const char* why, bool writes, std::string& e);
+    bool slot_restore_begin(int b, std::string& e);
+    int fold_selftest(const std::vector<Session*>& ss);   ///< slot check build (fold_selftest.cpp)
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     bool trims_due() const;
