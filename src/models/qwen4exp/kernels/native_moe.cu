@@ -26,12 +26,12 @@
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/throw.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <stdexcept>
 
 namespace basalt::kernels {
 namespace {
@@ -65,7 +65,7 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream) {
     if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15)
-        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..15 experts");
+        basalt::throw_invalid("native MoE combine requires a stream, positive width and 1..15 experts");
     const size_t row_bytes = size_t(n_embd) * sizeof(float);
     const size_t part_bytes = row_bytes * size_t(k), weight_bytes = size_t(k) * sizeof(float);
     if (!valid_span(parts, part_bytes) || !valid_span(weights, weight_bytes) || !valid_span(output, row_bytes)
@@ -73,20 +73,20 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
             || overlap(output, row_bytes, parts, part_bytes)
             || overlap(output, row_bytes, weights, weight_bytes)
             || (shared && overlap(output, row_bytes, shared, row_bytes)))
-        throw std::invalid_argument("native MoE combine requires aligned spans and disjoint output");
+        basalt::throw_invalid("native MoE combine requires aligned spans and disjoint output");
     combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         parts, weights, shared, output, n_embd, int(k));
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
-        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
+        basalt::throw_invalid("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
     launch_pdl(combine, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0,
                static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k));
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 
 // DEC_MOE: combine's sum with each entry's row read from its tier (dec_moe.hpp), after the tiers this layer
@@ -270,7 +270,7 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
                      unsigned* cpu_seen, const float* shared_gate) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 ||
         (cpu_done != nullptr && (dep || tag_done == nullptr || cpu_seen == nullptr)))
-        throw std::invalid_argument("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
+        basalt::throw_invalid("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
     if (dm_combine4_on() && peer_done_m == nullptr && n_embd % 4 == 0 && k <= 10) {
         cudaLaunchAttribute at[1];
         at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -298,7 +298,7 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false>, parts, peer_rows_m, cpu_rows_m, plan, weights,
                                       shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate, abort);
         const auto error = cudaGetLastError();
-        if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+        if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
         return;
     }
     dm_combine_kernel<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
@@ -306,6 +306,6 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
                                                              output, n_embd, int(k), peer_done_m, host_flag_m, ring,
                                                              shared_gate, wait_abort_device_word());
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 }

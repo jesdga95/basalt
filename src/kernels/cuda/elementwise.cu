@@ -12,8 +12,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <stdexcept>
 #include "basalt/log.hpp"
+#include "basalt/throw.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -505,7 +505,7 @@ __global__ void copy_i32_segs_from_mapped_kernel(MappedSegs s) {
 }
 
 void copy_i32_segs_from_mapped(const MappedSegs& s, void* stream) {
-    if (s.count < 1 || s.count > kMappedSegs) throw std::invalid_argument("copy_i32_segs_from_mapped: 1 to 6 segments");
+    if (s.count < 1 || s.count > kMappedSegs) basalt::throw_invalid("copy_i32_segs_from_mapped: 1 to 6 segments");
     int64_t n = 0;
     for (int k = 0; k < s.count; ++k) n += s.n[k];
     if (n <= 0) return;

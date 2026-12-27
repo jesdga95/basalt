@@ -67,7 +67,7 @@ add_library(platform STATIC
   ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
-  ${BASALT_CMAKE_ROOT}/src/platform/shared_memory.cpp)
+  ${BASALT_CMAKE_ROOT}/src/platform/shared_memory.cpp ${BASALT_CMAKE_ROOT}/src/platform/log.cpp ${BASALT_CMAKE_ROOT}/src/platform/throw.cpp)
 target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
 # dlopen (DynLib) lives in libdl before glibc 2.34
 target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
@@ -77,11 +77,16 @@ if(WIN32)
   # battery usage window
 endif()
 
+# The GGUF reader and a split model's shards (host-only like `platform`).
+add_library(artifact STATIC ${BASALT_CMAKE_ROOT}/src/artifact/gguf_file.cpp ${BASALT_CMAKE_ROOT}/src/artifact/gguf_split.cpp)
+target_include_directories(artifact PUBLIC ${BASALT_CMAKE_ROOT}/include)
+target_link_libraries(artifact PUBLIC platform warnings)
+
 # The .basalt reader (host-only like `platform`): the engine's `core` and the vision programs, which open a section in
 # place, link the one copy.
 add_library(model_file STATIC ${BASALT_CMAKE_ROOT}/src/core/model_file.cpp)
 target_include_directories(model_file PUBLIC ${BASALT_CMAKE_ROOT}/include)
-target_link_libraries(model_file PUBLIC platform warnings)
+target_link_libraries(model_file PUBLIC artifact platform warnings)
 
 # The executables a release ships go to <source>/bin for every generator. A plain RUNTIME_OUTPUT_DIRECTORY gets a
 # per-configuration subdirectory (bin/Release) from the multi-config generators (Visual Studio, Ninja Multi-Config),

@@ -182,6 +182,29 @@ int main() {
     areads.start({});
     CHECK(areads.wait(err));
 
+    // More destinations than the submission queue can hold. Reuse them with different
+    // file offsets and check every guard byte, including the final partial refill.
+    {
+        constexpr int count = 211;
+        FileReads::ReadState states[count]{};
+        std::vector<std::vector<uint8_t>> dst(count);
+        for (int pass = 0; pass < 2; ++pass) {
+            std::vector<FileReads::Blob> requests;
+            for (int i = 0; i < count; ++i) {
+                const size_t size = i % 11 == 0 ? (1u << 20) + 13 : 8191;
+                const size_t off = (i * 17011u + pass * 4097u) % (kABytes - size);
+                dst[i].assign(size + 2, 0x5a);
+                requests.push_back({off, size, dst[i].data() + 1, &states[i]});
+            }
+            areads.start(requests);
+            for (int i = 0; i < count; ++i) {
+                CHECK(areads.wait_one(states[i], err));
+                CHECK(std::memcmp(requests[i].dst, adata.data() + requests[i].off, requests[i].bytes) == 0);
+                CHECK(dst[i].front() == 0x5a && dst[i].back() == 0x5a);
+            }
+            CHECK(areads.wait(err));
+        }
+    }
     basalt::platform::close_fd(afd);
     std::remove(apath.c_str());
     basalt::platform::close_fd(fd);

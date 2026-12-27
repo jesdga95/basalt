@@ -101,7 +101,8 @@ inline uint64_t stq_pair_blob_bytes(int64_t rows, int64_t K, int n) {
     return (uint64_t) rows * (uint64_t) K * (uint64_t) n / 128 + 2 * ((uint64_t) K + (uint64_t) rows);
 }
 
-constexpr int kTypeMxfp8 = 46;
+/// The numbers of the tensor types a pack stores.
+constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4Planes = 45, kTypeMxfp8 = 46;
 /// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
 inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 

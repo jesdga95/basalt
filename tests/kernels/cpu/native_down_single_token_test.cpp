@@ -3,10 +3,10 @@
 
 #include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>

@@ -9,6 +9,7 @@
 #include "stq_prompt_internal.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -20,8 +21,6 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels::stq_detail {
 namespace {
@@ -41,7 +40,7 @@ static_assert(kMxSmemBytes >= 128 * 128 * 4 + 2 * 128 * 4, "epilogue Hadamard st
 
 void check_cuda_mx(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
@@ -490,8 +489,8 @@ void ensure_mxfp8_smem() {
     if (dev >= 0 && dev < 64 && (g_mxfp8_smem_mask.load(std::memory_order_acquire) & (1ULL << dev))) return;
     const cudaError_t e = cudaFuncSetAttribute(stq_mxfp8_gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmemBytes);
     const cudaError_t e2 = cudaFuncSetAttribute(stq_mxfp8_tma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kTmSmem);
-    if (e2 != cudaSuccess) throw std::runtime_error(std::string("stq_mxfp8 tma smem attr: ") + cudaGetErrorString(e2));
-    if (e != cudaSuccess) throw std::runtime_error(std::string("stq_mxfp8 smem attr: ") + cudaGetErrorString(e));
+    if (e2 != cudaSuccess) basalt::throw_runtime("stq_mxfp8 tma smem attr: %s", cudaGetErrorString(e2));
+    if (e != cudaSuccess) basalt::throw_runtime("stq_mxfp8 smem attr: %s", cudaGetErrorString(e));
     if (dev >= 0 && dev < 64) g_mxfp8_smem_mask.fetch_or(1ULL << dev, std::memory_order_release);
 }
 
@@ -569,7 +568,7 @@ void code_map(TmaDesc* out, const uint8_t* base, int64_t rows, int64_t K, int bo
     if (!encode || encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(base), dim, stride, box, es,
                           CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-        throw std::runtime_error("stq_mxfp8: cannot encode a tensor map");
+        basalt::throw_runtime("stq_mxfp8: cannot encode a tensor map");
     std::memcpy(out, &map, sizeof map);
 }
 
@@ -622,7 +621,7 @@ int pick_strip_rows(size_t free_bytes, int K, int total, int M) {
 void run_single_mxfp8_strips(const StqDenseMat& m, const uint8_t* a_codes, const uint8_t* a_scales,
                              uint8_t* w_pool, size_t w_pool_bytes, float* y, int64_t ld_y, int M, cudaStream_t st) {
     const int strip_max = pick_strip_rows(w_pool_bytes, (int) m.K, (int) m.rows, M);
-    if (strip_max < 128) throw std::runtime_error("stq_prompt_mxfp8: weight strip pool too small");
+    if (strip_max < 128) basalt::throw_runtime("stq_prompt_mxfp8: weight strip pool too small");
     const int total = (int) m.rows;
     // One strip's exact bytes: its codes, then its per-32-K scales, each region 256-byte aligned.
     // Reusing one slot keeps the dequantized MXFP8 strip L2-resident across rounds on the single stream.
@@ -660,7 +659,7 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
         n_mat = 1;
         strip_max = max_strip_rows_for(w_pool_bytes, K, 1, StqPromptScratch::kStripRows);
     }
-    if (strip_max < 128) throw std::runtime_error("stq_prompt_mxfp8: gate/up weight strip pool too small");
+    if (strip_max < 128) basalt::throw_runtime("stq_prompt_mxfp8: gate/up weight strip pool too small");
     const bool fused = gate.rate_n == up.rate_n;
     const int F = (int) gate.rows;
     const size_t codes_max = align256((size_t) n_mat * (size_t) strip_max * (size_t) K);
@@ -702,7 +701,7 @@ void stq_prompt_mxfp8_gemm(const StqDenseMat& m, const void* x, bool x_bf16, flo
     const size_t pool_bytes = (m.K > sc.max_e) ? sc.mlp_pool_bytes : sc.attn_pool_bytes;
     const size_t a_codes_b = align256((size_t) M * (size_t) m.K);
     const size_t a_scales_b = align256((size_t) M * (size_t) (m.K >> 5));
-    if (a_codes_b + a_scales_b >= pool_bytes) throw std::runtime_error("stq_prompt_mxfp8_gemm: scratch pool too small");
+    if (a_codes_b + a_scales_b >= pool_bytes) basalt::throw_runtime("stq_prompt_mxfp8_gemm: scratch pool too small");
     uint8_t* a_codes = pool;
     uint8_t* a_scales = pool + a_codes_b;
     uint8_t* w_pool = a_scales + a_scales_b;
@@ -720,7 +719,7 @@ void stq_prompt_mxfp8_swiglu(const StqDenseMat& gate, const StqDenseMat& up, con
     const size_t pool_bytes = sc.mlp_pool_bytes;
     const size_t a_codes_b = align256(2u * (size_t) M * (size_t) gate.K);
     const size_t a_scales_b = align256(2u * (size_t) M * (size_t) (gate.K >> 5));
-    if (a_codes_b + a_scales_b >= pool_bytes) throw std::runtime_error("stq_prompt_mxfp8_swiglu: scratch pool too small");
+    if (a_codes_b + a_scales_b >= pool_bytes) basalt::throw_runtime("stq_prompt_mxfp8_swiglu: scratch pool too small");
     uint8_t* a_codes = pool;
     uint8_t* a_scales = pool + a_codes_b;
     uint8_t* w_pool = a_scales + a_scales_b;
@@ -739,7 +738,7 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
     const size_t a_dn_c = align256((size_t) M * (size_t) down.K);
     const size_t a_dn_s = align256((size_t) M * (size_t) (down.K >> 5));
     const size_t act_total = a_in_c + a_in_s + a_dn_c + a_dn_s;
-    if (act_total >= pool_bytes) throw std::runtime_error("stq_prompt_mxfp8_mlp: scratch pool too small");
+    if (act_total >= pool_bytes) basalt::throw_runtime("stq_prompt_mxfp8_mlp: scratch pool too small");
     uint8_t* a_dn_codes = pool;
     uint8_t* a_dn_scales = a_dn_codes + a_dn_c;
     uint8_t* a_in_codes = a_dn_scales + a_dn_s;

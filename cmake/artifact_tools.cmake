@@ -46,12 +46,12 @@ if(BUILD_TESTING)
   # several sessions' windows as one window of segments, and the composition graphs' eviction (header-only, CPU)
   add_executable(batch_window_test tests/model/batch_window_test.cpp)
   target_include_directories(batch_window_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-  target_link_libraries(batch_window_test PRIVATE warnings)
+  target_link_libraries(batch_window_test PRIVATE model warnings)
   basalt_cpu_test(NAME batch_window_test COMMAND batch_window_test)
   # a composition's graph that finds no device memory: the batch goes on without it (GPU)
   add_executable(batch_graph_memory_test tests/model/batch_graph_memory_test.cu)
   target_include_directories(batch_graph_memory_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(batch_graph_memory_test PRIVATE core ${_gpu_runtime_target})
+  target_link_libraries(batch_graph_memory_test PRIVATE model core ${_gpu_runtime_target})
   basalt_gpu_test(NAME batch_graph_memory_test COMMAND batch_graph_memory_test)
   set_tests_properties(batch_graph_memory_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_executable(session_copy_parity tests/model/session_copy_parity.cpp)
@@ -131,6 +131,7 @@ if(BUILD_TESTING)
       add_test(NAME pdl_order COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
                --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump
                $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile> $<TARGET_OBJECTS:model_qwen4exp_kernels>
+               $<TARGET_OBJECTS:model_qwen4exp_peer> $<TARGET_OBJECTS:model_qwen4exp_peer_tiles>
                COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order APPEND PROPERTY LABELS cpu)
     endif()

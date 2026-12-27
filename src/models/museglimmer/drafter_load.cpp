@@ -11,10 +11,6 @@
 #include <cstring>
 
 namespace basalt::models::museglimmer {
-namespace {
-constexpr int kTypeBF16 = 30;
-}  // namespace
-
 float* MuseGlimmerModel::load_factors(const std::string& name, int64_t n, std::string& err) {
     const TensorRef* t = pack_.find(name);
     if (pack_.geo.native) {

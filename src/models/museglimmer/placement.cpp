@@ -12,10 +12,6 @@
 namespace basalt::models::museglimmer {
 namespace {
 
-constexpr uint64_t kMiB = 1ull << 20;
-constexpr int kTypeBF16 = 30;
-constexpr int kTypeNvfp4Planes = 45;
-
 uint64_t align4k(uint64_t n) { return (n + 4095ull) & ~4095ull; }
 
 int parse_blk_layer(const std::string& name) {

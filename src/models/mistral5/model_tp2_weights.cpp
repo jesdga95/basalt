@@ -23,10 +23,7 @@
 #include <cstring>
 #include <iterator>
 
-#include "tp_weight_layout.hpp"
-
 namespace basalt::models::mistral5 {
-using namespace tp_weights;
 
 namespace {
 void add_dev_read(core::LoadPlan& reads, int file, uint64_t off, uint64_t bytes, void* dev, int device) {

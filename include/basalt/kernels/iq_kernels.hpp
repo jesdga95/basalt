@@ -120,6 +120,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
+/// The second half of a grouped call whose gate and up rows ([cap_entries][n_ff] each, entry e in row e) the caller's own
+/// launch writes: the SwiGLU with the q8_1 blocks into `hq`, then the down rows, each a programmatic dependent of the
+/// launch before it on `stream`.  A group a block row up to a fixed count, striding past it.
+void native_expert_act_down(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                            const int32_t* n_groups, const int32_t* ent_dst, int64_t cap_entries, const float* gate,
+                            const float* up, void* hq, float* out, void* stream);
+/// Loads the grouped experts' kernels on the current device: a first use loads their whole module, which waits for the
+/// work the device has in flight.
+void native_expert_load();
 /// native_expert_grouped with the SwiGLU limited: gate capped above at `swiglu_limit`, up clamped to
 /// [-swiglu_limit, swiglu_limit] before the product.  Everything else is the same launches.
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,
@@ -133,16 +142,13 @@ size_t gated_mlp_scratch_bytes(int64_t cap_tok, int64_t n_ff);
 void gated_mlp_clamped(const NativeExpertLayout& L, float swiglu_limit, const void* blob, int n_tok, int64_t cap_tok,
                        const void* x_q8_1, void* scratch, float* out, void* stream);
 /// true: `native_expert_grouped`'s launches before the group stride (GROUPED_V1=1 at startup) - a block row
-/// per possible group, SwiGLU and the q8_1 quantization as two kernels over all cap_entries, and gate/up on the dp4a
-/// kernels even with GU_MMA=1.  Bitwise the same results (native_grouped_parity checks it); kept for A/B
+/// per possible group, SwiGLU and the q8_1 quantization as two kernels over all cap_entries.  Bitwise the same results (native_grouped_parity checks it); kept for A/B
 /// timing.  Set before graph capture; captured graphs keep theirs.
 void native_grouped_set_v1(bool v1);
 /// What those switches say now, for kernels built on this file's device code elsewhere.
 int native_grouped_gu2();
 bool native_grouped_v1();
 int native_expert_phase();
-/// GU_MMA=2: this thread's next grouped calls take the tensor-core gate/up (where it applies) when on
-void native_grouped_set_mma_hint(bool on);
 /// DEC_GU2: 1 the grid formats' gate/up rows on native_gu2_kernel, 2 also the SwiGLU pass inside the down
 /// kernel (bitwise the same; not with v1).  Set before graph capture.
 void native_grouped_set_gu2(int mode);
@@ -166,14 +172,5 @@ void native_expert_set_mode(int mode, int phase);
 /// bitwise the same results.  Set before graph capture; captured graphs keep the kernels they captured.
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
-/// MMVQ_MMA=1 (read at startup; the setter overrides it, for tests): `iq_mmvq`'s IQ3_S calls of 2..8 columns
-/// with n_in % 512 == 0 run on int8 tensor cores where the device has them (int8 MMA), never with the old kernels;
-/// bitwise the same results.  Set before graph capture; captured graphs keep the kernels they captured.
-void iq_set_mmvq_mma(bool on);
-bool iq_mmvq_mma();
-/// Whether the current device runs the tensor-core kernel.
-bool iq_mmvq_mma_available();
-/// Tensor-core launches so far in this process (tests: proof that the path ran).
-long iq_mmvq_mma_launches();
 
 }  // namespace basalt::kernels

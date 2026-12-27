@@ -20,6 +20,8 @@
 // (d) the GPU dequantizers of the prompt path and the embedding against `to_float` (Q8_0: bit for bit).
 #include "native_expert_parity.hpp"
 
+#include "basalt/artifact/gguf_split.hpp"
+
 using namespace native_expert_parity_test;
 
 int main(int argc, char** argv) {
