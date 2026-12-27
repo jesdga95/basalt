@@ -1,0 +1,47 @@
+{
+  "submitter": "parano666",
+  "date": "2026-12-27",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.8,
+      "sm_mhz": 2970,
+      "mem_mhz": 14001
+    },
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "3.0 x4",
+      "h2d_gbps": 3.3,
+      "sm_mhz": 2887,
+      "mem_mhz": 14001
+    }
+  ],
+  "ram_gib": 128,
+  "cpu": "AMD Ryzen 7 5800X, 8 cores",
+  "ram_gbps": 33.7,
+  "os": "Windows",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2954.1,
+  "prefill_64k_tps": 6201.0,
+  "decode_tps": 93.2,
+  "decode_conv_tps": 53.8,
+  "decode_struct_tps": 112.4,
+  "decode_prose_tps": 70.4,
+  "accept_conv_pct": 56.2,
+  "accept_struct_pct": 98.7,
+  "accept_prose_pct": 47.9,
+  "draft_len_conv": 1.4,
+  "draft_len_struct": 10.7,
+  "draft_len_prose": 1.2,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 59375 --kv int8"
+}
