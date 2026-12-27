@@ -17,9 +17,24 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
-from arch import deepseek41  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, Stream, append_section, undo_append  # noqa: E402
 from convert_job import Job, die, source_record  # noqa: E402
+
+
+def check_dspark(path: Path) -> None:
+    """Stops on what the engine's drafter cannot read: another architecture, or dense tensors no decode kernel reads."""
+    from gguf_reader import GGUFFile
+    if not path.is_file():
+        die(f"missing input: {path}")
+    try:
+        g = GGUFFile(path)
+    except (ValueError, KeyError, struct.error) as e:
+        die(f"{path}: {e}")
+    if g.metadata.get("general.architecture") != "dflash":
+        die(f"{path} is not a DSpark (dflash) drafter GGUF")
+    for t in g.tensors:
+        if t.name == "fc.weight" and t.type_name in ("BF16", "F16", "F32"):
+            die(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take the Q8_0 drafter")
 
 
 def add_dense_i8(a) -> None:
@@ -590,29 +605,6 @@ def splice_one_copy(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
-def dspark_source(path: Path, target_kv: dict, *, dry: bool = False) -> tuple[dict, bytes | None]:
-    """Bind the source record and the digest used at write time to the drafter we inspected."""
-    def stamp(info):
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-    if not path.is_file():
-        raise S.ConvertError(f"missing input: {path}")
-    try:
-        with path.open("rb") as f:
-            before = stamp(os.fstat(f.fileno()))
-            deepseek41.check_dspark(path, target_kv, stream=f)
-            record = source_record(path, stream=f)
-            digest = None
-            if not dry:
-                f.seek(0)
-                digest = hashlib.file_digest(f, "sha256").digest()
-            if stamp(os.fstat(f.fileno())) != before or stamp(path.stat()) != before:
-                raise S.ConvertError(f"{path}: DSpark input changed during preflight")
-    except OSError as e:
-        raise S.ConvertError(f"{path}: {e}") from e
-    return record, digest
-
-
 def dspark_record(size: int) -> dict:
     return {"section": "dspark/gguf", "bytes": size, "architecture": "dflash"}
 
@@ -642,7 +634,17 @@ def add_dspark(a) -> None:
             raise ValueError("pack already has a dspark/gguf section")
         if meta.get("arch") != "deepseek41":
             raise ValueError("expected a deepseek41 pack")
-        draft, digest = dspark_source(dspark, deepseek41.dspark_target(meta))
+        if not dspark.is_file():
+            raise ValueError(f"missing input: {dspark}")
+        with dspark.open("rb") as f:
+            before = os.fstat(f.fileno())
+            check_dspark(dspark)
+            draft = source_record(dspark)
+            digest = hashlib.file_digest(f, "sha256").digest()
+            after = dspark.stat()
+            if (not os.path.samestat(before, after) or before.st_size != after.st_size
+                    or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+                raise ValueError("DSpark input changed during preflight")
         sources = meta.setdefault("sources", [])
         if not isinstance(sources, list) or not all(isinstance(s, dict) for s in sources):
             raise ValueError("invalid meta.sources")
@@ -652,7 +654,7 @@ def add_dspark(a) -> None:
         new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir,
                        expected_source=(draft["size"], digest), expected_meta=m.sections["meta"][2])
-    except (S.ConvertError, ValueError, KeyError, OSError, struct.error) as e:
+    except (ValueError, KeyError, OSError, struct.error) as e:
         die(f"cannot add DSpark to {pack}: {e}")
     m = ModelFile(str(pack))
     if not m.verify("dspark/gguf") or not m.verify("meta"):

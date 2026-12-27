@@ -13,7 +13,9 @@
 python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.basalt --undo-dir DIR
 ```
 
-`--roll-back --into PACK.basalt --undo-dir DIR` reverts it.
+The converter checks the pack metadata before reading the drafter. It verifies the size and SHA-256 of the bytes
+it appends before publishing the new section table. Keep the undo directory to restore the previous pack with
+`--roll-back --into PACK.basalt --undo-dir DIR`.
 
 ## Separate Engram GGUF input
 

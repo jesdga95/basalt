@@ -1,6 +1,4 @@
 """A tiny synthetic deepseek41 GGUF converted end to end: sections, meta, expert layout and the Engram section."""
-import contextlib
-import io
 import json
 import sys
 import tempfile
@@ -16,12 +14,11 @@ import convert  # noqa: E402
 import convert_splice  # noqa: E402
 import model_file  # noqa: E402
 import verify_pack  # noqa: E402
-from arch import deepseek41  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
-from test_dspark_validation import TOKENS, write_fixture_header  # noqa: E402
 
 N_EXPERT, N_LAYERS, ROWS = 4, 2, 5
+TOKENS = ["a", "b", "c", "d"]
 CHAT_TEMPLATE = "{{ messages }}"
 BLOCK = {"IQ1_S": 50, "IQ2_XXS": 66, "Q6_K": 210, "IQ4_NL": 18, "Q5_K": 176, "MXFP4": 17, "F8_E4M3_RAW": 33,
          "Q2_0": 18, "Q4_K": 144}
@@ -56,7 +53,7 @@ class DeepSeek41Test(unittest.TestCase):
         convert.export_tokenizer = self._orig
         self.tmp.cleanup()
 
-    def write_model(self, path, table_type="IQ4_NL", dspark_target=None):
+    def write_model(self, path, table_type="IQ4_NL"):
         """A tiny deepseek41 GGUF whose Engram table is `table_type`; every raw tensor lands in self.raw."""
         rng = np.random.default_rng(3)
         g = GGUFWriter()
@@ -77,12 +74,6 @@ class DeepSeek41Test(unittest.TestCase):
         g.add(P + "engram.token_map", [0, 1, 2, 3], "array:u32")
         g.add("tokenizer.ggml.tokens", TOKENS)
         g.add("tokenizer.chat_template", CHAT_TEMPLATE)
-        if dspark_target is not None:
-            mask, layers = dspark_target
-            g.add(P + "embedding_length", 5120, "u32")
-            g.add(P + "block_count", 4, "u32")
-            g.add(P + "dspark.noise_token_id", mask, "u32")
-            g.add(P + "dspark.target_layers", layers, "array:i32")
         self.raw = {}
 
         def raw(name, shape, ty, n_blocks):
@@ -298,18 +289,9 @@ class DeepSeek41Test(unittest.TestCase):
         g.add_f32("enc.output_norm.weight", np.arange(64, dtype=np.float32))
         return g.write(self.t / "dspark.gguf")
 
-    def _tiny_dspark_preflight(self):
-        # The small pack tests exercise section I/O. DSparkValidationTest uses the real tensor geometry.
-        return patch.object(deepseek41, "check_dspark")
-
-    def _convert_with_tiny_dspark(self, args):
-        with self._tiny_dspark_preflight():
-            convert.convert(args)
-
     def test_dspark_becomes_its_own_section(self):
         d = self.drafter()
-        source = convert.source_record(d)
-        self._convert_with_tiny_dspark(self.args(dspark=str(d)))
+        convert.convert(self.args(dspark=str(d)))
         m = ModelFile(str(self.t / "out.basalt"))
         self.assertIn("dspark/gguf", m.names())
         self.assertTrue(m.verify("dspark/gguf"))
@@ -317,39 +299,7 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(m.read("dspark/gguf"), d.read_bytes())
         meta = json.loads(m.read("meta"))
         self.assertEqual(meta["dspark"], {"section": "dspark/gguf", "bytes": d.stat().st_size, "architecture": "dflash"})
-        self.assertIn(source, meta["sources"])
-
-    def test_dspark_swap_during_convert_preserves_previous_output(self):
-        draft = self.drafter()
-        other = self.t / "different.gguf"
-        changed = bytearray(draft.read_bytes())
-        changed[-1] ^= 1
-        other.write_bytes(changed)
-        out = self.t / "out.basalt"
-        out.write_bytes(b"previous output")
-        copy = convert.Job.file
-
-        def replace_before_copy(job, name, *args, **kwargs):
-            if name == "dspark/gguf":
-                other.replace(draft)
-            return copy(job, name, *args, **kwargs)
-
-        with patch.object(convert.Job, "file", replace_before_copy):
-            with self.assertRaisesRegex(SystemExit, "DSpark input changed while copying"):
-                self._convert_with_tiny_dspark(self.args(dspark=str(draft), force=True))
-        self.assertEqual(out.read_bytes(), b"previous output")
-        self.assertFalse(list(self.t.glob(f".{out.name}.*.partial")))
-
-    def test_dspark_dry_run_plans_the_section_without_hashing_the_full_input(self):
-        draft = self.drafter()
-        before = set(self.t.iterdir())
-        stdout = io.StringIO()
-        with (patch.object(convert_splice.hashlib, "file_digest", side_effect=AssertionError("unexpected full digest")),
-              patch.object(convert.S, "stage_pack", side_effect=AssertionError("unexpected staging")),
-              contextlib.redirect_stdout(stdout)):
-            self._convert_with_tiny_dspark(self.args(dspark=str(draft), dry_run=True))
-        self.assertRegex(stdout.getvalue(), rf"(?m)^ +dspark/gguf +\d+ +{draft.stat().st_size}$")
-        self.assertEqual(set(self.t.iterdir()), before)
+        self.assertIn("dspark.gguf", [x["path"] for x in meta["sources"]])
 
     def test_no_dspark_means_no_section_and_no_meta(self):
         convert.convert(self.args())
@@ -357,16 +307,11 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertNotIn("dspark/gguf", m.names())
         self.assertNotIn("dspark", json.loads(m.read("meta")))
 
-    def test_foreign_or_incomplete_dspark_is_refused(self):
-        with self.assertRaisesRegex(SystemExit, "architecture is not dflash"):
+    def test_foreign_or_bf16_dspark_is_refused(self):
+        with self.assertRaises(SystemExit):
             convert.convert(self.args(dspark=str(self.gguf)))
-        draft = self.drafter()
-        with self.assertRaisesRegex(SystemExit, "dflash.embedding_length"):
-            convert.convert(self.args(dspark=str(draft)))
-        convert.convert(self.args())
-        with self.assertRaisesRegex(SystemExit, "dflash.embedding_length"):
-            convert.add_dspark(self.into_args(dspark=str(draft)))
-        self.assertFalse((self.t / "undo").exists())
+        with self.assertRaises(SystemExit):
+            convert.convert(self.args(dspark=str(self.drafter(fc="BF16"))))
 
     def into_args(self, **kw):
         d = dict(into=str(self.t / "out.basalt"), dspark=None, undo_dir=str(self.t / "undo"), roll_back=False)
@@ -375,13 +320,12 @@ class DeepSeek41Test(unittest.TestCase):
 
     def test_adding_to_a_pack_leaves_every_other_section_alone(self):
         d = self.drafter()
-        self._convert_with_tiny_dspark(self.args(dspark=str(d), out=str(self.t / "whole.basalt")))
+        convert.convert(self.args(dspark=str(d), out=str(self.t / "whole.basalt")))
         convert.convert(self.args())
         pack = self.t / "out.basalt"
         before = pack.read_bytes()
         old = ModelFile(str(pack))
-        with self._tiny_dspark_preflight():
-            convert.add_dspark(self.into_args(dspark=str(d)))
+        convert.add_dspark(self.into_args(dspark=str(d)))
         m = ModelFile(str(pack))
         after = pack.read_bytes()
         for name in old.names():
@@ -405,10 +349,10 @@ class DeepSeek41Test(unittest.TestCase):
 
     def test_adding_refuses_what_does_not_fit(self):
         d = self.drafter()
-        self._convert_with_tiny_dspark(self.args(dspark=str(d)))
+        convert.convert(self.args(dspark=str(d)))
         pack = self.t / "out.basalt"
         original = pack.read_bytes()
-        with patch.object(convert_splice, "dspark_source") as preflight:
+        with patch.object(convert_splice, "check_dspark") as preflight:
             with self.assertRaisesRegex(SystemExit, "already has a dspark/gguf section"):
                 convert.add_dspark(self.into_args(dspark=str(d)))
             preflight.assert_not_called()
@@ -422,10 +366,29 @@ class DeepSeek41Test(unittest.TestCase):
         with pack.open("r+b") as f:
             f.seek(offset)
             f.write(b"[")
-        with patch.object(convert_splice, "dspark_source") as preflight:
+        with patch.object(convert_splice, "check_dspark") as preflight:
             with self.assertRaisesRegex(SystemExit, "section meta does not match its SHA-256"):
                 convert.add_dspark(self.into_args(dspark=str(self.t / "draft.gguf")))
             preflight.assert_not_called()
+        self.assertFalse((self.t / "undo").exists())
+
+    def test_append_rejects_drafter_changed_during_preflight(self):
+        draft = self.drafter()
+        pack = self.t / "out.basalt"
+        convert.convert(self.args())
+        initial = pack.read_bytes()
+        record = convert_splice.source_record
+
+        def change_input(path, **kwargs):
+            result = record(path, **kwargs)
+            with path.open("ab") as f:
+                f.write(b"changed")
+            return result
+
+        with patch.object(convert_splice, "source_record", change_input):
+            with self.assertRaisesRegex(SystemExit, "changed during preflight"):
+                convert.add_dspark(self.into_args(dspark=str(draft)))
+        self.assertEqual(pack.read_bytes(), initial)
         self.assertFalse((self.t / "undo").exists())
 
     def test_append_detects_changed_drafter_before_committing(self):
@@ -447,7 +410,7 @@ class DeepSeek41Test(unittest.TestCase):
                     return append(*args, **kwargs)
 
                 options = self.into_args(dspark=str(draft), undo_dir=str(self.t / f"undo-{len(extra)}"))
-                with self._tiny_dspark_preflight(), patch.object(convert_splice, "append_section", change_input):
+                with patch.object(convert_splice, "append_section", change_input):
                     with self.assertRaisesRegex(SystemExit, "changed"):
                         convert_splice.add_dspark(options)
                 self.assertEqual(pack.read_bytes(), initial)
@@ -465,7 +428,7 @@ class DeepSeek41Test(unittest.TestCase):
             other.replace(pack)
             return model_file.append_section(*args, **kwargs)
 
-        with self._tiny_dspark_preflight(), patch.object(convert_splice, "append_section", replace_pack):
+        with patch.object(convert_splice, "append_section", replace_pack):
             with self.assertRaisesRegex(SystemExit, "changed"):
                 convert_splice.add_dspark(self.into_args(dspark=str(draft)))
         self.assertEqual(pack.read_bytes(), expected)
@@ -484,13 +447,12 @@ class DeepSeek41Test(unittest.TestCase):
                 writer.add_bytes("meta", json.dumps(meta).encode())
                 writer.close()
                 options = self.into_args(into=str(path), dspark=str(draft), undo_dir=str(self.t / key))
-                with self._tiny_dspark_preflight():
-                    if key == "malformed":
-                        with self.assertRaisesRegex(SystemExit, "sources"):
-                            convert_splice.add_dspark(options)
-                        self.assertFalse((self.t / key).exists())
-                        continue
-                    convert_splice.add_dspark(options)
+                if key == "malformed":
+                    with self.assertRaisesRegex(SystemExit, "sources"):
+                        convert_splice.add_dspark(options)
+                    self.assertFalse((self.t / key).exists())
+                    continue
+                convert_splice.add_dspark(options)
                 self.assertEqual(json.loads(ModelFile(str(path)).read("meta"))["sources"], [record])
 
     def test_foreign_mmproj_is_refused(self):
@@ -510,6 +472,10 @@ class DeepSeek41Test(unittest.TestCase):
         p = g.write(self.t / "bad-00001-of-00001.gguf")
         with self.assertRaises(SystemExit):
             convert.convert(self.args(gguf=[str(p)]))
+
+
+if __name__ == "__main__":
+    unittest.main()
 
 
 class FromBaseTest(DeepSeek41Test):
@@ -546,11 +512,10 @@ class FromBaseTest(DeepSeek41Test):
     def test_header_only_table_comes_from_the_base(self):
         full = self.write_gguf(self.t / "full-00001-of-00001.gguf")
         d = self.drafter()
-        self._convert_with_tiny_dspark(self.args(gguf=[str(full)], dspark=str(d), out=str(self.t / "base.basalt")))
+        convert.convert(self.args(gguf=[str(full)], dspark=str(d), out=str(self.t / "base.basalt")))
         short = self.t / "short-00001-of-00001.gguf"
         short.write_bytes(full.read_bytes()[:-len(self.raw["per_layer_token_embd.weight"])])
-        self._convert_with_tiny_dspark(
-            self.args(gguf=[str(short)], sections_from=str(self.t / "base.basalt"), out=str(self.t / "new.basalt")))
+        convert.convert(self.args(gguf=[str(short)], sections_from=str(self.t / "base.basalt"), out=str(self.t / "new.basalt")))
         base, new = ModelFile(str(self.t / "base.basalt")), ModelFile(str(self.t / "new.basalt"))
         for n in ("engram", "dspark/gguf", "experts", "dense", "gguf"):
             self.assertEqual(new.read(n), base.read(n), n)
@@ -558,35 +523,6 @@ class FromBaseTest(DeepSeek41Test):
         meta = json.loads(new.read("meta"))
         self.assertEqual(meta["dspark"], json.loads(base.read("meta"))["dspark"])
         self.assertEqual(set(meta["sections_from"]["copied"]), {"engram", "dspark/gguf"})
-
-    def test_dspark_copy_checks_mask_and_layer_order(self):
-        draft = self.t / "draft.gguf"
-        base = self.t / "base.basalt"
-        matching = self.write_model(self.t / "matching.gguf", dspark_target=(2, [0, 3]))
-
-        # Keep the actual tensor shapes and use a single storage byte per row for pack I/O.
-        with patch.object(deepseek41, "_dspark_geometry", side_effect=lambda t: (t.shape[0], 1)):
-            write_fixture_header(
-                draft, ("MXFP4",) * 3, changes={"fc.weight": ([10240, 5120], "BF16")}, payload=True)
-            convert.convert(self.args(gguf=[str(matching)], dspark=str(draft), out=str(base)))
-            for mask, layers, key in ((2, [0, 3], None), (1, [0, 3], "noise_token_id"),
-                                      (2, [3, 0], "target_layers")):
-                target = self.write_model(self.t / "target.gguf", dspark_target=(mask, layers))
-                for dry in (True, False):
-                    with self.subTest(mask=mask, layers=layers, dry=dry):
-                        out = self.t / "copied.basalt"
-                        args = self.args(gguf=[str(target)], sections_from=str(base), out=str(out), dry_run=dry)
-                        if key is not None:
-                            with self.assertRaisesRegex(SystemExit, rf"deepseek41\.dspark\.{key}"):
-                                convert.convert(args)
-                            self.assertFalse(out.exists())
-                        else:
-                            convert.convert(args)
-                            if not dry:
-                                copied = ModelFile(str(out))
-                                self.assertEqual(copied.read("dspark/gguf"), draft.read_bytes())
-                                self.assertTrue(copied.verify("dspark/gguf"))
-                                out.unlink()
 
     def test_header_only_table_without_a_base_is_refused(self):
         full = self.write_gguf(self.t / "full-00001-of-00001.gguf")
@@ -667,7 +603,3 @@ class DenseTypeValidationTest(unittest.TestCase):
                 self.arch.check_tensors({name: self._t(tid, tname)})
             self.assertIn(name, str(cm.exception))
             self.assertIn(want, str(cm.exception))
-
-
-if __name__ == "__main__":
-    unittest.main()

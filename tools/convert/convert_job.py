@@ -7,7 +7,6 @@ import struct
 import sys
 import time
 from pathlib import Path
-from typing import BinaryIO
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -26,30 +25,20 @@ def die(msg: str):
 
 
 # ------------------------------------------------------------------ helpers
-def _fingerprint(stream: BinaryIO, size: int) -> str:
+def fingerprint(path: Path) -> str:
+    """sha256 over the first and last 64 MiB and the size: fast, and enough to tell two files apart."""
+    size = path.stat().st_size
     h = hashlib.sha256()
-    stream.seek(0)
-    h.update(stream.read(FINGERPRINT_BYTES))
-    stream.seek(max(0, size - FINGERPRINT_BYTES))
-    h.update(stream.read(FINGERPRINT_BYTES))
+    with path.open("rb") as f:
+        h.update(f.read(FINGERPRINT_BYTES))
+        f.seek(max(0, size - FINGERPRINT_BYTES))
+        h.update(f.read(FINGERPRINT_BYTES))
     h.update(struct.pack("<Q", size))
     return h.hexdigest()
 
 
-def fingerprint(path: Path) -> str:
-    """sha256 over the first and last 64 MiB and the size: fast, and enough to tell two files apart."""
-    size = path.stat().st_size
-    with path.open("rb") as f:
-        return _fingerprint(f, size)
-
-
-def source_record(path: Path, *, stream: BinaryIO | None = None) -> dict:
-    if stream is None:
-        size, digest = path.stat().st_size, fingerprint(path)
-    else:
-        size = os.fstat(stream.fileno()).st_size
-        digest = _fingerprint(stream, size)
-    return {"path": path.name, "size": size, "fingerprint_sha256_first_last_64mib_and_size": digest}
+def source_record(path: Path) -> dict:
+    return {"path": path.name, "size": path.stat().st_size, "fingerprint_sha256_first_last_64mib_and_size": fingerprint(path)}
 
 
 # ------------------------------------------------------------------ the conversion
