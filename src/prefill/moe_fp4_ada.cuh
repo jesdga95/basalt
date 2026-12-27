@@ -644,6 +644,11 @@ AdaI8Scratch& ada_i8_scratch(int dev, size_t w_need, size_t s_need) {
     return sc;
 }
 
+template <bool SWIGLU>
+__device__ __forceinline__ int ada_b_tile_row(int warp_n, int r) {
+    return SWIGLU ? (r < 2 ? warp_n * 16 + r * 8 : 64 + warp_n * 16 + (r - 2) * 8) : warp_n * 32 + r * 8;
+}
+
 #include "moe_fp8_ada.cuh"
 
 }  // namespace
