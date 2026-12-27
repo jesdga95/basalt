@@ -114,6 +114,8 @@ struct NativeTiming {
     NativeTiming() : on(std::getenv("BASALT_NATIVE_TIMING") && std::string(std::getenv("BASALT_NATIVE_TIMING")) != "0") {}
     void begin(cudaStream_t st, int type, int rows, bool quant) {
         if (!on) return;
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return;  // capture-safe: no events inside a graph
         if (ring.empty()) { ring.resize(256); for (auto& p : ring) { cudaEventCreate(&p.a); cudaEventCreate(&p.b); } }
         Pair& p = ring[next]; p.type = type; p.rows = rows; p.quant = quant; p.pending = false;
         cudaEventRecord(p.a, st);
@@ -121,6 +123,8 @@ struct NativeTiming {
     }
     void end(cudaStream_t st) {
         if (!on) return;
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return;
         Pair& p = ring[(next + ring.size() - 1) % ring.size()];
         cudaEventRecord(p.b, st);
         p.pending = true;
