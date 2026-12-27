@@ -169,9 +169,11 @@ inline ShareRates main_kernel_rates(ShareRates r, double macs) {
 /// second card's own experts. `blob`: an expert's bytes; `in_row`, `out_row`: the bytes of one row crossing to the second
 /// card and back (the second card's link carries both, the main card's the way back); `lead`: the main card's head start.
 /// `peer_blob`: the bytes of one expert the second card pays itself; negative means `blob`.
-/// `act_bytes`: when non-negative, the layer's activations cross to the second card once (`min(act_bytes, p_rows * in_row)`),
-/// overlapping full-duplex with the return rows (`max(rx, tx)`). Negative keeps per-row half-duplex accounting.
-/// `out_cap_bytes`: when non-negative, peer-side reduction caps return bytes at `min(out_cap_bytes, p_rows * out_row)`.
+/// `act_bytes`: when non-negative, the layer's activations cross to the second card once (`min(act_bytes, p_rows * in_row)`)
+/// before its products. Those overlap its other transfers, the blobs and then the returning rows, which its link carries one
+/// after the other. Negative keeps per-row half-duplex accounting.
+/// `out_cap_bytes`: when non-negative, peer-side reduction caps return bytes at `min(out_cap_bytes, p_rows * out_row)`; the
+/// reduced rows return after the products.
 /// `peer_lead`: seconds of the second card's link spent pre-staging experts before routing (capped by its staging ring).
 struct SharePlan {
     int take = 0;               ///< the winning `k` (rows taken from the front of `ram_rows`)
@@ -206,13 +208,11 @@ inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_
                 const double in_b = std::min(act_bytes, (double) p_rows * in_row);
                 const double t_in = in_b / r.link0 + in_b / r.link1;
                 const double p_link = std::max(0.0, (double) k * p_blob / r.link1 - p_lead);
-                if (out_cap_bytes >= 0.0) {
-                    const double t_ret = ret_bytes / std::min(r.link0, r.link1);
-                    t_peer = t_in + std::max(p_link, (double) p_rows / r.rows1) + t_ret;
-                } else {
-                    const double p_bytes = std::max(p_link * r.link1, ret_bytes);
-                    t_peer = t_in + std::max(p_bytes / r.link1, (double) p_rows / r.rows1);
-                }
+                const double t_prod = (double) p_rows / r.rows1;
+                if (out_cap_bytes >= 0.0 && (double) p_rows * out_row > out_cap_bytes)
+                    t_peer = t_in + std::max(p_link, t_prod) + ret_bytes / std::min(r.link0, r.link1);
+                else
+                    t_peer = t_in + std::max({t_prod, p_link + ret_bytes / r.link1, ret_bytes / r.link0});
             }
         } else {
             const double p_bytes = std::max(0.0, (double) k * p_blob - p_lead * r.link1) + (double) p_rows * in_row + ret_bytes;
