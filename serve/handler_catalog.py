@@ -40,7 +40,7 @@ def catalog_routes(router, shared):
             """The models page's catalog: every model the docs list, the packs found for it, and — for a pack the
             config names — whether the server has it loaded. The config's alias is the model's runtime name."""
             from serve.model_catalog import catalog
-            out = catalog(getattr(shared, "config_entries", None) or [],
+            out = catalog(self._named_entries(getattr(shared, "config_entries", None) or []),
                           getattr(shared, "config_dir", "") or None,
                           model_dir=getattr(shared, "model_dir", None))
             rows = {row.get("id"): row for row in router.models() if isinstance(row, dict)}

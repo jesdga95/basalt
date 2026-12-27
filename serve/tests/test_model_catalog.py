@@ -307,6 +307,48 @@ class Api(unittest.TestCase):
             else:
                 shared.model_dir = old_dir
 
+    def test_the_pack_routes_refuse_a_later_part_of_a_pack(self):
+        first = Path(self.tmp.name) / "Parts-Refuse-01.basalt"
+        second = Path(self.tmp.name) / "Parts-Refuse-02.basalt"
+        keep = Path(self.tmp.name) / "Keep-Refuse.basalt"
+        first.write_bytes(b"1" * 10)
+        second.write_bytes(b"2" * 10)
+        keep.write_bytes(b"k" * 10)
+        config, shared, old = self._with_config([{"model": str(keep), "alias": "keep-refuse"}])
+        try:
+            with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
+                listed = json.loads(r.read())
+            files = [p["file"] for m in listed["models"] for p in m["packs"]] + [p["file"] for p in listed["local"]]
+            self.assertIn(first.name, files)
+            self.assertNotIn(second.name, files, "a later part is no row of its own")
+            for path in ("/api/model-catalog/config", "/api/model-catalog/delete"):
+                status, body = self._post(path, {"path": str(second)})
+                self.assertEqual(status, 404, body)
+            self.assertTrue(first.exists() and second.exists(), "a later part is out of reach")
+        finally:
+            self._restore_config(shared, old)
+
+    def test_the_catalog_reads_the_config_file_the_console_edits(self):
+        keep, extra = Path(self.tmp.name) / "Zz-Keep.basalt", Path(self.tmp.name) / "Zz-Extra.basalt"
+        keep.write_bytes(b"k" * 10)
+        extra.write_bytes(b"e" * 10)
+        config, shared, old = self._with_config([{"model": str(keep), "alias": "zz-keep"}])
+        try:
+            def local_rows():
+                with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
+                    return {p["file"]: p for p in json.loads(r.read())["local"]}
+            rows = local_rows()
+            self.assertTrue(rows[keep.name]["registered"])
+            self.assertFalse(rows[extra.name]["registered"])
+            config.write_text(json.dumps({"version": 2, "models": [{"model": str(extra), "alias": "zz-extra"}]}) + "\n",
+                              encoding="utf-8")   # a console edit the startup snapshot never saw
+            self.assertEqual(shared.config_entries, [{"model": str(keep), "alias": "zz-keep"}], "the snapshot stays")
+            rows = local_rows()
+            self.assertFalse(rows[keep.name]["registered"], "a removed entry is no longer configured")
+            self.assertTrue(rows[extra.name]["registered"], "an added entry shows configured at once")
+        finally:
+            self._restore_config(shared, old)
+
     def test_a_pack_in_two_folders_is_deleted_from_its_own_folder(self):
         shared = self.httpd.router.shared
         elsewhere = Path(self.tmp.name) / "other-folder"

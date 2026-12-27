@@ -121,11 +121,13 @@ def _packs(entries, base, model_dir=None) -> list[dict]:
 
 
 def pack_file(entries, base, model_dir, value) -> Path | None:
-    """The pack file the catalog row's `path` names, when it is one the catalog scans: a .basalt file directly in one
-    of the folders it looks in. None for any other path — a pack of the same name in another folder, a file the page
-    was not given."""
+    """The pack file the catalog row's `path` names, when it is one the catalog scans: a pack root — a single
+    NAME.basalt or the first part NAME-01.basalt of a pack in parts — directly in one of the folders it looks in. None
+    for any other path — a pack of the same name in another folder, a file the page was not given, or a later part of
+    a pack in parts, which the catalog never lists as a row."""
     path = Path(str(value or ""))
-    if not path.is_absolute() or not path.name.endswith(".basalt") or not path.is_file():
+    if (not path.is_absolute() or not path.name.endswith(".basalt") or PART_TAIL.search(path.name)
+            or not path.is_file()):
         return None
     want = os.path.abspath(str(path))
     for directory in scan_dirs(entries, base, model_dir):
