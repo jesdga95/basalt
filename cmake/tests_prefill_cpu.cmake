@@ -451,6 +451,7 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME iq_avx2_test COMMAND iq_avx2_test)
   # single-token gate/up dispatch at the DeepSeek geometry, including clamped IQ layers and scalar guards
   add_executable(iq_single_token_gu_test tests/kernels/cpu/iq_single_token_gu_test.cpp)
+  target_include_directories(iq_single_token_gu_test PRIVATE src)   # it compiles native_expert.cpp with its calls counted
   target_link_libraries(iq_single_token_gu_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME iq_single_token_gu_test COMMAND iq_single_token_gu_test)
   set_tests_properties(iq_single_token_gu_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
