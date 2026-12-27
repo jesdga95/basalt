@@ -32,3 +32,13 @@ Measurably improve Hy4.1 NVFP4 inference on the single RTX PRO 6000 at 450 W. Ke
 - Native baseline: `/var/lib/basalt/bench-20261227/native.json` in guest.
 - BetterBench: `/srv/llm-cache/hy41-betterbench/20261227-p16-vfio-c1c12*` on HP.
 - Profiling: `profile/` inside this repo.
+
+## TASK-QUESTION
+
+Use this section for questions handed to browser/review agents. Keep each item evidence-linked and remove it only after recording the answer in `optimization_progress.md`.
+
+- `TASK-QUESTION-001` — Is upstream issue `#4966` materially applicable to the active NVFP4/MXFP4 grouped resident path, rather than only STQ v8? Evidence needed: exact patch concept, target functions (`layer_replayed`, `moe_rows`, `ensure_dev_moe` equivalents), and a low-risk experiment. Source files: `src/models/hy4flash/session_moe.cpp`, `session_moe_prompt.cpp`. Browser/reviewer should compare the issue and current upstream source, not generic descriptions.
+- `TASK-QUESTION-002` — Is there an installable Nsight Systems/Compute package matching this CUDA 13.5 toolkit and CachyOS/Ubuntu 26.04 guest without changing runtime/driver? Return exact package name, version, checksums/source, and whether `nv-nsight-sys` can profile the local service without root.
+- `TASK-QUESTION-003` — Does FlashInfer `#6504` support the exact active NVFP4 grouped dimensions/layout and SM120 `compute_120a`/`compute_120f`; which candidate has no slow fallback on RTX PRO 6000? Do not recommend integration without a kernel-level C1/C4 parity benchmark.
+
+Current blocker for browser research: none. Implementation/profiling continues independently.
