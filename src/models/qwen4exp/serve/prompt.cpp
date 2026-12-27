@@ -9,11 +9,6 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-namespace {
-// The ring depth of a read laid out for an idle card: deeper than any chunk needs, so the layout takes its own.
-constexpr int kFullRing = 1 << 20;
-}  // namespace
-
 int64_t Engine::part_slots(const PfPart& p, int64_t c) {
     return serve_loans::cache_slots_for(*p.cache, basalt::prefill::Prefill::bytes_needed(g, *p.ses, c));
 }

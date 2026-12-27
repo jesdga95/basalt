@@ -9,7 +9,7 @@ add_library(ernie55_kernels STATIC
     src/models/ernie55/kernels/q8x.cu
 )
 target_include_directories(ernie55_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(ernie55_kernels PUBLIC ${_gpu_runtime_target})
+target_link_libraries(ernie55_kernels PUBLIC $<LINK_ONLY:kernels> ${_gpu_runtime_target})
 
 add_library(model_ernie55 STATIC
     src/models/ernie55/adapter.cpp

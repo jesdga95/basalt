@@ -4,6 +4,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -13,7 +14,6 @@
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <string>
 #include <thread>

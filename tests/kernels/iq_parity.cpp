@@ -93,8 +93,7 @@ int main(int argc, char** argv) {
                 basalt::kernels::native_mmvq(type, dw, xq, dy, cols, rows, nc, s);
                 cudaStreamSynchronize(s);
                 cudaMemcpy(yn.data(), dy, yn.size() * 4, cudaMemcpyDeviceToHost);
-                if (basalt::kernels::native_mmvq_multi_exact() &&
-                    std::memcmp(yn.data(), y.data(), (size_t) nc * rows * 4) != 0) {
+                if (std::memcmp(yn.data(), y.data(), (size_t) nc * rows * 4) != 0) {
                     std::printf("%-8s mmvq ncols %d: not bitwise equal to the one-column calls\n", nm, nc);
                     ++multi_bad;
                 }

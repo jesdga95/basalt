@@ -164,7 +164,7 @@ void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows,
                         int64_t ld_ab, const float* a_log, const float* dt_bias, const GdpSeg* segs, int nseg, const GdpOff& off,
                         void* stream, const uint8_t* seg_of) {
     if (rows <= 0 || nseg <= 0) return;
-    if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_prep: 2 to 9 taps");
+    if (s.conv < 2 || s.conv > 9) basalt::throw_runtime("mistral5 gdp_conv_prep: 2 to 9 taps");
     const int cols = s.conv_cols();
     const int nvec = cols / kGdpK;
     const bool aligned = (s.conv == 4) && (cols % kGdpK == 0) && ((ld & 3) == 0) &&

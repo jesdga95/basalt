@@ -87,6 +87,15 @@ compile takes up to about 1 GB); give the number, as in `cmake --build build -j 
 
 The generator is fixed when a build folder is first configured: to change it, configure into a new folder or delete the old one.
 
+## Building often
+
+[ccache](https://ccache.dev) keeps compiled objects across build folders and worktrees; name it for all three languages:
+`-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache`. Without a
+launcher, GCC builds load the standard library from one precompiled header (`cmake/precompiled_header.cmake`); ccache cannot
+see through it, so a launcher turns it off. Without one, files that belong together are also compiled as one
+(`cmake/batches.cmake`), so a name that a file keeps to itself must not appear in its neighbours; `tools/check_batches.py
+build` says which ones do.
+
 ## Optional host optimizations
 
 These three settings are disabled by default and work independently on Linux with GCC for C, C++ and the nvcc host passes.

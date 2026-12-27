@@ -3,11 +3,11 @@
 #pragma once
 
 #include "basalt/core/decode_host_timing.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>

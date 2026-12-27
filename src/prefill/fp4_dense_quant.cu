@@ -3,6 +3,7 @@
 #include "fp4_dense_quant.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -10,8 +11,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::prefill::fp4_dense {
 namespace {
@@ -24,7 +23,7 @@ int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "fp4 dense: %s: %s", what, cudaGetErrorString(e));
-        throw std::runtime_error(std::string("fp4 dense: ") + what + ": " + cudaGetErrorString(e));
+        throw_runtime("fp4 dense: %s: %s", what, cudaGetErrorString(e));
     }
 }
 
@@ -299,7 +298,7 @@ void validate_add_norm_args(const float* x, const float* y, const float* w_next,
     if (cols <= 0 || cols % 256 || cols > kAddNormMaxCols || !al16(x) || !al16(y) ||
         (w_next && (!act || !gs || !al16(w_next) || !al16(act)))) {
         basalt::log::error("basalt", "fp4 dense: %s invalid shape or alignment (cols=%lld)", what, (long long) cols);
-        throw std::invalid_argument(std::string("fp4 dense: ") + what + " invalid shape or alignment");
+        throw_invalid("fp4 dense: %s invalid shape or alignment", what);
     }
 }
 
@@ -323,7 +322,7 @@ void add_norm_rms_quantize_static(float* x, const float* y, const float* w_post,
     if (rows <= 0) return;
     if (!w_next || !input_scale) {
         basalt::log::error("basalt", "fp4 dense: add_norm_rms_quantize_static requires w_next and input_scale");
-        throw std::invalid_argument("fp4 dense: add_norm_rms_quantize_static requires w_next and input_scale");
+        throw_invalid("fp4 dense: add_norm_rms_quantize_static requires w_next and input_scale");
     }
     validate_add_norm_args(x, y, w_next, act, gs, cols, "add_norm_rms_quantize_static");
     uint8_t* codes = (uint8_t*) act;

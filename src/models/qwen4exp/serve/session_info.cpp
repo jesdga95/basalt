@@ -2,7 +2,12 @@
 #include "session.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace basalt::models::qwen4exp::serve {
 using basalt::model::Result;
