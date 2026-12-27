@@ -1,5 +1,5 @@
-"""`timings_per_token`: the chunks of a stream carry the answer's live `timings` — tokens and ms so far, in
-llama.cpp's field — so a client shows the speed while the tokens arrive.  The finish chunk keeps the engine's exact
+"""`timings_per_token`: the chunks of a stream carry the answer's live `timings` - tokens and ms so far, in
+llama.cpp's field - so a client shows the speed while the tokens arrive.  The finish chunk keeps the engine's exact
 figures.  Without the flag, only the finish chunk carries timings, as before."""
 from pathlib import Path
 import threading
@@ -48,6 +48,26 @@ class TimingsPerToken(unittest.TestCase):
         with self.assertRaises(ValueError):
             checked_timings_per_token({"timings_per_token": "yes", "stream": True})
         self.assertFalse(checked_timings_per_token({"timings_per_token": True}))       # not a stream: no chunks
+
+    def test_the_cache_split_stays_the_same_across_the_stream(self):
+        # The engine reports the reused prefix through prompt_progress; the live chunks must carry the same split
+        # the finish figures report, not the whole prompt under prompt_n.  The mock reports no reuse of its own,
+        # so the split is stubbed through prompt_progress, the source the live chunks read.
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, SCRIPT), tok, TEMPLATE, model_name="m")
+        live = LiveRequest("r1", None, None)
+        ids = tok.encode("Hi there")
+        total = len(ids)
+        svc.prompt_progress = lambda n: {"total": total, "cache": total - 1, "processed": total, "time_ms": 1}
+        chunks = list(openai_chunks(svc, {"stream": True, "timings_per_token": True}, ids, False, None,
+                                     len(SCRIPT) + 2, threading.Event(), live=live))
+        live_chunks = [c["timings"] for c in chunks
+                       if "timings" in c and c["choices"][0]["finish_reason"] is None]
+        self.assertTrue(live_chunks)
+        for t in live_chunks:
+            self.assertEqual(t["prompt_n"], 1)
+            self.assertEqual(t["cache_n"], total - 1)
+            self.assertEqual(t["prompt_n"] + t["cache_n"], total)
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ def checked_return_progress(req: dict) -> bool:
 
 
 def checked_timings_per_token(req: dict) -> bool:
-    """llama.cpp's `timings_per_token`: true attaches a live `timings` — the answer's tokens and milliseconds so far —
+    """llama.cpp's `timings_per_token`: true attaches a live `timings` - the answer's tokens and milliseconds so far -
     to the chunks of a stream, so a client shows the speed while they arrive; the finish chunk keeps the engine's
     exact figures. ValueError (a 400 before streaming) for anything but a boolean."""
     value = req.get("timings_per_token")
@@ -98,12 +98,18 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
 
     def live_timings():
         """The `timings` shape with the answer's progress so far, from the request's live state; None before the
-        first token, so the reading chunks keep carrying only their `prompt_progress`."""
+        first token, so the reading chunks keep carrying only their `prompt_progress`.  `prompt_n` and `cache_n`
+        carry the split the engine's finish figures report: the tokens it read for this request and the ones it
+        reused, from the same prompt progress the `return_progress` chunks carry, so `prompt_n` keeps one meaning
+        across the stream."""
         if live is None or live.t_decode is None:
             return None
         ms = (time.monotonic() - live.t_decode) * 1000
         decoded = live.decoded
-        return {"prompt_n": len(ids) if ids is not None else 0, "predicted_n": decoded,
+        total = len(ids) if ids is not None else 0
+        p = svc.prompt_progress(total) if ids is not None else None
+        cache_n = int((p or {}).get("cache") or 0)
+        return {"prompt_n": max(0, total - cache_n), "cache_n": cache_n, "predicted_n": decoded,
                 "predicted_ms": round(ms, 1),
                 "predicted_per_second": round(decoded / (ms / 1000), 1) if decoded and ms > 0 else None}
 
