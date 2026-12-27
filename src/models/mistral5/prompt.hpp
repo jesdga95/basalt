@@ -127,10 +127,10 @@ public:
     /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
-    bool end(cudaStream_t st, std::string& err);
+    bool end(cudaStream_t st, std::string& err, bool defer_peer = false);
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
     /// A nested loan restores only the arena mapped when that specific operation began.
-    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
+    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1, bool defer_peer = false);
     bool began() const { return began_; }
     const PromptLayers* retained_layers() const { return retained_.get(); }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.

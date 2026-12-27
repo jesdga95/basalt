@@ -324,10 +324,10 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
                 last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
-                    const bool drained = release_gpu_waits(5000);
+                    const cudaError_t release_status = release_gpu_waits(5000);
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
-                          released_note(drained) + peer_released();
+                          released_note(release_status) + peer_released();
                     return false;
                 }
             }

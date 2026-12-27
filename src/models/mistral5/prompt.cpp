@@ -3,6 +3,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
 
+#include "basalt/core/deferred_restore.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -233,12 +234,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const bool save_layers = text && save_draft && rows <= kHomeChunk && g.n_moe == 28 && g.n_expert == 512 &&
                              !tier->frozen() && tier->peers().empty() && !tier->spill().experts;
     PromptLayers* lead = save_layers ? &kept : nullptr;
-    if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err, save_draft, lead) ||
+    if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err, save_draft, lead, /*drain_restore=*/false) ||
         cudaStreamSynchronize(st) != cudaSuccess) {
         if (err.empty()) err = "the session stream failed";
         return false;
     }
-    tier->settle();
+    tier->settle(/*drain_restore=*/false);
     bool shrunk = false;
     bool ext_lent = false;
     struct ExtLoanGuard {
@@ -384,7 +385,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 ext_guard.active = false;
             }
             tier->shrink();
-            tier->settle();
+            tier->settle(/*drain_restore=*/false);
             most = most_off();
             round = -1;
             continue;
@@ -400,7 +401,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (!lent && !shrunk && !skip_shrink && boundary_ < 0 && tier->partial_lend() && tier->mapped_ext() > 0) {
             shrunk = true;
             tier->shrink();
-            tier->settle();
+            tier->settle(/*drain_restore=*/false);
             most = most_off();
             round = -1;
             continue;
@@ -437,7 +438,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                               (unsigned long long) (short_b >> 20), round, most);
             return fallback();
         }
-        tier->settle();
+        tier->settle(/*drain_restore=*/false);
         most = most_off();
     }
     // The optional short stream and the full streams share the room left above the tier's floor.
@@ -457,7 +458,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (m_.slots() == 1 && rows_ * 4 == kMaxChunk && pass > 4 && pass < 8) pass = 4;
     }
     // Lends and shrinks can move an expert even if its slot number did not change.
-    if (!m_.experts()->prompt_begin(st, err, save_draft) || cudaStreamSynchronize(st) != cudaSuccess) return false;
+    if (!m_.experts()->prompt_begin(st, err, save_draft, nullptr, /*drain_restore=*/false) ||
+        cudaStreamSynchronize(st) != cudaSuccess) return false;
     stage_n_ = stage_of(most);
     if (ext_lent) {
         // Take the contiguous staging buffer first. The draft bank can outlive the loan,
@@ -609,8 +611,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     return true;
 }
 
-bool PromptPath::end(cudaStream_t st, std::string& err) {
-    if (!began_) return true;
+bool PromptPath::end(cudaStream_t st, std::string& err, bool defer_peer) {
+    if (!began_) {
+        const bool has_def = m_.tier() && m_.tier()->has_deferred_restore();
+        return core::drain_deferred_on_end(began_, defer_peer, has_def,
+                                           [&] { return restore_tier(st, err, /*boundary=*/-1, /*defer_peer=*/false); });
+    }
     began_ = aged_ = false;
     tier_epoch_ = 0;
     const auto on_model = cudaStreamSynchronize(st);
@@ -624,7 +630,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
         return false;
     }
     if (kept && m_.tier()->closed_wanted(0)) kept.reset();
-    if (!restore_tier(st, err, boundary_)) return false;
+    if (!restore_tier(st, err, boundary_, defer_peer)) return false;
     return !kept || m_.experts()->prepare_copies(st, err, kept.get());
 }
 
@@ -634,15 +640,16 @@ uint64_t PromptPath::held_bytes() const {
     return work_bytes(rows_) + gdp_tc_bytes_ + (staging_ ? banks_ * (uint64_t) stage_n_ * m_.stage_slot() + pad : 0);
 }
 
-bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary) {
+bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary, bool defer_peer) {
     if (!m_.experts()->release_copies(st, err)) return false;
     core::ExpertTier* tier = m_.tier();
     if (boundary >= 0) {
         if (!tier->reclaim_to(boundary, err)) return false;
+        defer_peer = false;
     } else {
         // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
         bool no_room = false;
-        if (!tier->reclaim(err, true, &no_room)) {
+        if (!tier->reclaim(err, true, &no_room, defer_peer)) {
             if (!no_room) return false;
             basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
             err.clear();
@@ -652,7 +659,7 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundar
             return false;
         }
     }
-    if (!m_.experts()->prompt_begin(st, err, boundary < 0)) return false;
+    if (!m_.experts()->prompt_begin(st, err, boundary < 0, nullptr, /*drain_restore=*/!defer_peer)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;
     err = "cannot restore the expert tables after the prompt";
     return false;

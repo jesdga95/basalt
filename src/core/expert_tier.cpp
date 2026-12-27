@@ -50,6 +50,7 @@ ExpertTier::~ExpertTier() {
     std::string read_err;
     finish_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
     wait_stage_all();
+    finish_deferred_restore(/*cancel_queued=*/true);
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
     if (copy_stream_) issue(-1, kAllPieces);
@@ -429,6 +430,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // and an attacher allocates no expert payload (charging it the private tier would misstate planned RAM).
     uint64_t est_ram_bytes =
         shared_held_ ? (shared_owner_ ? core::ram_padded(shared_region_bytes_) : 0)
+        : homes.ram == 0 ? 0
         : use_compact_est ? ((homes.main + homes.peer) > 0 ? cold_ram_bytes(homes.main + homes.peer) : p.compact_ram_total)
                           : ((uint64_t) homes.ram + ram_extra) * p.one_each_ram;
     homes_ = homes;

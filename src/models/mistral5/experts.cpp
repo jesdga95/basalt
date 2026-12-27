@@ -428,7 +428,7 @@ struct TierExperts::Impl {
     }
 
     enum class Refresh { Window, Draft, Prompt };
-    bool ready(cudaStream_t stream, std::string& err, Refresh kind) {
+    bool ready(cudaStream_t stream, std::string& err, Refresh kind, bool drain_restore = true) {
         if (tier->reads_open() && !tier->await_reads(err)) {
             fail(err);
             return false;
@@ -438,7 +438,7 @@ struct TierExperts::Impl {
         // A replicated draft row never takes promotions. Its published addresses
         // remain valid even while target transfers are in flight.
         if (incremental && extra && tables && !(draft_only ? dirty & (1u << learn_layers) : dirty)) return true;
-        tier->settle();
+        tier->settle(kind == Refresh::Prompt && drain_restore);
         // A prompt must refresh addresses even when slot numbers did not change.
         if (kind == Refresh::Window && !extra && tables && !tier->tier_failed() && same_backing() && tier->residency_table() == seen_res) return true;
         return place(stream, err, draft_only);
@@ -940,7 +940,7 @@ void TierExperts::settle_rows(int row0, int kept) {
     for (int r = row0; r < row0 + kept && r < p.log_rows; ++r) p.row_kept[(size_t) r] = 1;
 }
 
-bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err, bool save_draft, PromptLayers* keep) {
+bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err, bool save_draft, PromptLayers* keep, bool drain_restore) {
     Impl& p = *impl_;
     if (failed(err)) return false;
     if (p.batch.active()) {
@@ -961,12 +961,12 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err, bool save_
     if ((!save_draft || !p.incremental || p.tier->closed_wanted(0)) && !p.drop_saved(err)) return false;
     p.tried = false;
     const bool refill = p.tier->reads_open();
-    if (!refill && !p.ready(stream, err, Impl::Refresh::Prompt)) return false;
+    if (!refill && !p.ready(stream, err, Impl::Refresh::Prompt, drain_restore)) return false;
     if (!p.learn(err, /*wait_merge=*/false, keep)) {
         p.fail(err);
         return false;
     }
-    return !refill || p.ready(stream, err, Impl::Refresh::Prompt);
+    return !refill || p.ready(stream, err, Impl::Refresh::Prompt, drain_restore);
 }
 
 void TierExperts::set_parked(bool parked) {

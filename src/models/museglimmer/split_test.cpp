@@ -6,9 +6,11 @@
 #include "models/museglimmer/split_run.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "models/museglimmer/prompt.hpp"
+#include "models/museglimmer/session_internal.hpp"
 
 #include <cuda_runtime.h>
 
@@ -29,6 +31,8 @@ void check(bool ok, const char* what) {
     fail += !ok;
 }
 }  // namespace
+
+void check_split_pipeline(void (*check)(bool, const char*));
 
 int main() {
     constexpr uint64_t kMiB = 1ull << 20;
@@ -647,6 +651,8 @@ int main() {
               "stq_decode_scratch_bytes scales with batch window rows");
     }
 
+    check_split_pipeline(check);
+
     // An MXFP8 pack without a drafter needs no window GEMM occupancy query for its workspace.
     {
         Pack p8;
@@ -687,6 +693,10 @@ int main() {
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
         const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
         check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
+        Geometry g_wide_ff = p8.geo;
+        g_wide_ff.n_ff *= 2;
+        check(split_pipe_bytes(p8.geo, 4, false, true) == split_pipe_bytes(g_wide_ff, 4, false, true),
+              "MXFP8 head_mx_q sizes for E rather than n_ff");
 
         constexpr int64_t ctx = 8192;
         constexpr KvType kv = KvType::I8;
