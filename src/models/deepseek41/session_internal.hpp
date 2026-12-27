@@ -311,7 +311,8 @@ private:
             const bool ok = body();
             cudaGraph_t g = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
-            const cudaError_t ci = ok && ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority) : ce;
+            // no node priorities: with them, identical runs gave different logits on Ada (upstream #4044)
+            const cudaError_t ci = ok && ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
             if (g) cudaGraphDestroy(g);
             if (!ok) return false;
             if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
