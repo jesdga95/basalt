@@ -360,6 +360,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (!vis_loan_return(e)) return false;
     PfPart& p = pf_parts[0];
     for (const PfPart& q : pf_parts)
         if (!q.lent.empty()) { e = "a prompt's loan is still out (transient; the next read returns it)"; return false; }
@@ -440,7 +441,9 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     return true;
 }
 
-// the lent slots get their experts back from RAM or the mapped file, in the same slots, then the table goes up again
+// the encoder leaves the lent slots and their experts go back. A refill that fails leaves the slots lent and their experts
+// off the card: what next needs every loan home (an image, a KV move, VRAM) tries it again, and a prompt read may take
+// the slots over.
 void Engine::vis_detach() {
     if (tp.active) {
         const basalt::core::OnDevice on_vis(tp.dev);
@@ -453,21 +456,33 @@ void Engine::vis_detach() {
         return;
     }
     if (pf_parts.empty()) return;
-    // the refill targets the main card's cache: its own device must be current while the copies are queued
     const basalt::core::OnDevice on_main(0);
     PfPart& p = pf_parts[0];
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
-    std::string e;
-    if (!p.lent.empty() && !(p.cache->refill_queued(*srcp, p.lent, e) && p.cache->sync_queued(e))) {
-        basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-        return;
-    }
-    for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
-    p.lent.clear();
     p.lent_chunk = 0;
-    p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
+    p.first_now = -1;   // the encoder wrote over the prompt path's buffers: its next loan lays them out again
+    std::string e;
+    if (!vis_loan_return(e)) basalt::log::error("basalt serve", "%s", e.c_str());
+}
+
+// the slots an encode left lent get their experts back from RAM or the mapped file, in the same slots, then the table
+// goes up again. True when nothing is owed; a prompt read's loan is left alone.
+bool Engine::vis_loan_return(std::string& e) {
+    if (tp.active || pf_parts.empty()) return true;
+    PfPart& p = pf_parts[0];
+    if (!basalt::program::image_loan_owed(vis_attached_tokens > 0, p.lent.size(), p.lent_chunk)) return true;
+    // the refill targets the main card's cache: its own device must be current while the copies are queued
+    const basalt::core::OnDevice on_main(0);
+    std::string why;
+    if (!basalt::program::return_image_loan(p.lent, host_res, [&] {
+            return p.cache->refill_queued(*srcp, p.lent, why) && p.cache->sync_queued(why);
+        })) {
+        e = "image encoder: refilling the expert cache failed: " + why;
+        return false;
+    }
     res_upload();
+    return true;
 }
 
 bool Engine::aux_vis_attach(int64_t tokens, std::string& e) {

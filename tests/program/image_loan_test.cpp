@@ -211,6 +211,28 @@ int main() {
         CHECK(basalt::core::kv_room_word("cuda0", 99840ULL * 1000, 32768 + 99840) == "kv_room=cuda0:99840000:132608");
         CHECK(basalt::core::kv_floor_word("cuda1", 4ULL << 30) == "kv_floor=cuda1:4294967296");
     }
+    {   // an encode's slots: a refill that fails leaves everything as it was, however often, and a later one brings them home
+        using basalt::program::image_loan_owed;
+        using basalt::program::return_image_loan;
+        const std::vector<std::pair<int32_t, int32_t>> out = {{1, 6}, {3, 7}};
+        std::vector<std::pair<int32_t, int32_t>> lent = out;
+        std::vector<int32_t> slot_of = {0, -1, 2, -1};
+        const std::vector<int32_t> off = slot_of;
+        int asked = 0;
+        for (int k = 0; k < 3; ++k) {
+            CHECK(image_loan_owed(false, lent.size(), 0));
+            CHECK(!return_image_loan(lent, slot_of, [&] { ++asked; return false; }));
+            CHECK(lent == out && slot_of == off);   // no table entry names a slot whose expert is not back
+        }
+        // the slots named at the refill are the ones the encode took
+        CHECK(return_image_loan(lent, slot_of, [&] { ++asked; return lent == out && slot_of == off; }));
+        CHECK(lent.empty() && slot_of == std::vector<int32_t>({0, 6, 2, 7}));
+        CHECK(!image_loan_owed(false, lent.size(), 0));
+        CHECK(return_image_loan(lent, slot_of, [&] { ++asked; return false; }));   // nothing lent: nothing is copied
+        CHECK(asked == 4);
+        CHECK(!image_loan_owed(true, 2, 0));       // an encode is using them
+        CHECK(!image_loan_owed(false, 2, 1024));   // a prompt read took them over: its buffers lie there
+    }
     if (g_fail == 0) std::printf("image_loan_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
 }
