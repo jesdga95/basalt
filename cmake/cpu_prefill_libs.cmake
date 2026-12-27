@@ -55,9 +55,7 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME kernels_header_tests COMMAND kernels_header_tests)
 endif()
 
-add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/pool_groups.cpp
-            src/kernels/cpu/pool_native.cpp src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp
-            src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/q2_avx2_vnni.cpp)
+# the kernels of the expert tier on the CPU; the library is declared in long_compiles.cmake
 target_include_directories(kernels_cpu PUBLIC include)
 # only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
