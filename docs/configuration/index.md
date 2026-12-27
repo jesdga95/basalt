@@ -56,7 +56,8 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 
 On WSL2, a guest can expose all CPUs as one class with one thread per core. When at least 12 workers
 fit and the CPU quota does not reduce the count, the automatic pool also measures two thirds of that
-count rounded down. Setting either pool option skips this comparison.
+count rounded down. Setting either pool option skips this comparison. Inkling 2 Mini keeps the
+initial count on these guests because its pool does not measure decode batches.
 
 On a hybrid CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on the first decode
 windows: P-cores minus one plus half the E-cores, and P-cores minus one plus every E-core. Beside the host thread the
