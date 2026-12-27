@@ -1,5 +1,6 @@
 // src/models/mistral5/prompt.cpp - the prompt path's buffers, its borrowing from the tier, its products and the staging
 // of the experts off the card (prompt.hpp).
+#include "models/mistral5/kv_stage_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
 
@@ -285,7 +286,8 @@ void PromptPath::free_all() {
     staging_ = nullptr;
     stage_n_ = 0;
     if (kv_stage_) {
-        cudaFree(kv_stage_);
+        if (!kv_stage_loan_) cudaFree(kv_stage_);
+        kv_stage_loan_ = false;
         kv_stage_ = nullptr;
     }
     kv_stage_cap_ = 0;
@@ -629,6 +631,27 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
+    // A direct host KV read can stall an entire pass. Give one layer priority over the optional
+    // scan buffers, before lent_copy assigns the remaining prefix to displaced experts.
+    if (m_.kv_host_vmm() && !protect && boundary_ < 0 && bufs_.base && bufs_.left && m_.context() > 0) {
+        size_t free_b = 0, total_b = 0;
+        const cudaError_t mem = core::gpu_mem_info(&free_b, &total_b);
+        if (mem != cudaSuccess && mem != cudaErrorMemoryAllocation) {
+            free_all();
+            err = std::string("cannot query free memory for host KV staging: ") + cudaGetErrorString(mem);
+            return false;
+        }
+        if (mem != cudaSuccess) (void) cudaGetLastError();
+        const uint64_t keep = tier->free_floor() + kKvStageMargin;
+        const uint64_t spare = mem == cudaSuccess && free_b > keep ? free_b - keep : 0;
+        const uint64_t bytes = kv_stage_loan_bytes((uint64_t) m_.context(), kv_row_bytes(m_.kv_fmt()), bufs_.left, spare);
+        if (bytes) {
+            bufs_.left -= bytes;
+            kv_stage_ = bufs_.base + bufs_.left;
+            kv_stage_cap_ = bytes;
+            kv_stage_loan_ = true;
+        }
+    }
     uint64_t untouched = 0;
     if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
     if (!alloc_gdp_tc_buf(protect, untouched, kMargin, untouched, err)) return false;
