@@ -227,8 +227,6 @@ __device__ __forceinline__ void tp_allreduce_fp8_stage(
     const float4* in_v = reinterpret_cast<const float4*>(in_local);
     uint4* res_v = reinterpret_cast<uint4*>(resid);
 
-    float4 reg[4][4];
-    int r_idx = 0;
     for (int lg = hwarp; lg < my_ng; lg += kHWarps) {
         const int g = g0 + lg;
         const int idx16 = g * 16 + hlane;
@@ -236,7 +234,6 @@ __device__ __forceinline__ void tp_allreduce_fp8_stage(
         const float4 a1 = in_v[4 * idx16 + 1];
         const float4 a2 = in_v[4 * idx16 + 2];
         const float4 a3 = in_v[4 * idx16 + 3];
-        if (r_idx < 4) { reg[r_idx][0] = a0; reg[r_idx][1] = a1; reg[r_idx][2] = a2; reg[r_idx][3] = a3; ++r_idx; }
         float amax = fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a0.z), fabsf(a0.w)));
         amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a1.x), fabsf(a1.y)), fmaxf(fabsf(a1.z), fabsf(a1.w))));
         amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a2.x), fabsf(a2.y)), fmaxf(fabsf(a2.z), fabsf(a2.w))));
@@ -285,15 +282,13 @@ __device__ __forceinline__ void tp_allreduce_fp8_stage(
     }
     __syncthreads();
 
-    r_idx = 0;
     for (int lg = hwarp; lg < my_ng; lg += kHWarps) {
         const int g = g0 + lg;
         const int idx16 = g * 16 + hlane;
-        const float4 a0 = (r_idx < 4) ? reg[r_idx][0] : in_v[4 * idx16 + 0];
-        const float4 a1 = (r_idx < 4) ? reg[r_idx][1] : in_v[4 * idx16 + 1];
-        const float4 a2 = (r_idx < 4) ? reg[r_idx][2] : in_v[4 * idx16 + 2];
-        const float4 a3 = (r_idx < 4) ? reg[r_idx][3] : in_v[4 * idx16 + 3];
-        if (r_idx < 4) ++r_idx;
+        const float4 a0 = in_v[4 * idx16 + 0];
+        const float4 a1 = in_v[4 * idx16 + 1];
+        const float4 a2 = in_v[4 * idx16 + 2];
+        const float4 a3 = in_v[4 * idx16 + 3];
         const float p_scale = s_scales[lg];
         const uint4 pq = ld_cg_v4_u32(my_codes + idx16);
         const float4 b0 = unpack_fp8x4_f32(pq.x, p_scale);
