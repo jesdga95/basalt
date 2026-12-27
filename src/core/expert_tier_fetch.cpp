@@ -14,7 +14,7 @@
 namespace basalt::core {
 
 int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes, uint64_t recent_span,
-                               const int32_t* logical) const {
+                               const int32_t* logical, const uint8_t* prompt_hits) const {
     int32_t slot = -1;
     best = ~0ull;
     uint16_t best_looks = 0;
@@ -47,6 +47,8 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
                 else if (empty != best_empty) take = empty;
                 else if (empty) take = cap < best_cap;
                 else if (lk != best_looks) take = lk < best_looks;
+                else if (lk == 0 && prompt_hits && prompt_hits[o] != prompt_hits[owner_[(size_t) slot]])
+                    take = !prompt_hits[o];
                 else if (lk == 0 && cap != best_cap) take = cap < best_cap;
                 else if (lk == 0 && disposable_ties && ((s >= nb) != (slot >= nb))) take = (s >= nb);
                 else if (st != best) take = st < best;

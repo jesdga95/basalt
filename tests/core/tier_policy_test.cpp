@@ -353,6 +353,13 @@ int main() {
         CHECK(look_score(4, 1, 10, 8) == 4);
         CHECK(look_score(4, 2, 10, 8) == 6);
         CHECK(look_score(kLookCap, 9, 10, 8) == kLookCap + 2);
+        uint8_t hits[4] = {};
+        CHECK(mark_prompt_hits({2, 0, 1, 3}, 2, 17, hits) == 20);
+        CHECK(hits[0] && !hits[1] && hits[2] && hits[3]);
+        CHECK(mark_prompt_hits({0, 1, 0, 1}, 2, 20, hits) == 21);
+        CHECK(!hits[0] && hits[1] && !hits[2] && hits[3]);
+        CHECK(mark_prompt_hits({0, 0, 0, 0}, 2, 22, hits) == 22);
+        CHECK(!hits[0] && !hits[1] && !hits[2] && !hits[3]);
         int halvings = 0;
         for (uint64_t t = 0; t < 10 * 256; t += 3) halvings += crosses(t, 3, 256);
         CHECK(halvings == 10);

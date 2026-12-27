@@ -559,6 +559,28 @@ int main() {
                 }
                 CHECK(fills > 0);
                 fixed->settle();
+                // Two fresh layers: one large home absent from the prompt. Prefer it over a
+                // smaller prompt hit through the last eligible row, then use ordinary best fit.
+                for (int layer : {1, 2}) {
+                    fixed->forget_use();
+                    std::vector<int> rows(kExperts, 1);
+                    rows[0] = 0;
+                    rows[1] = 2;
+                    fixed->retain_prompt(layer, rows, nullptr, 0, 16);
+                    CHECK(fixed->finish_retained(st, true));
+                    CHECK(fixed->locate(layer, 0).dev);
+                    const int32_t id = kExperts - 1;
+                    core::ExpertTier::Lookup request;
+                    fixed->begin_token(kExperts / sv.top_k + layer - 1);
+                    CHECK(fixed->lookup(layer, &id, 1, request, err));
+                    CHECK(fixed->fetch(layer, request) == 1);
+                    CHECK(fixed->await_fetch(st, err));
+                    CHECK(!request.dev[0] && request.reading[0] && request.host[0]);
+                    CHECK(fixed->locate(layer, id).dev == request.host[0]);
+                    CHECK((fixed->locate(layer, 0).dev != nullptr) == (layer == 2));
+                    fixed->release_fetch(st);
+                    fixed->settle();
+                }
                 std::vector<int> counts(kExperts, 0);
                 int cold = -1;
                 for (int q = kExperts - 1; q >= 0; --q) {
