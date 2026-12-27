@@ -110,6 +110,18 @@ E4M3 scale block each), and the prompt split hands cells back in that layout. On
 `tools/gpu_identity.py` matched all 943 tokens against one card in each of `peer` and `split` with NVFP4 KV
 and `--spec 16` (300 each for conversation, struct and prose and 43 after the long prompt).
 
+`--gpu-mode tensor` (opt-in, two cards, `--kv int8` or `--kv fp16`) shards each layer's heads and MLP width across both
+cards. Decode windows exchange partial sums in E4M3 FP8 over mapped host memory while keeping the local half in FP32;
+prompt chunks exchange partial sums in NVFP4 E2M1 over pinned host buffers. On 100 wikitext chunks (25,500 scored rows,
+`--kv int8`, T=3 teacher-forced windows against `qwen38-27b-bf16-base.kld`), measured on the same pair of cards:
+
+| Mode | PPL | KLD mean | KLD median | KLD p99 | Top-1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `--gpu-mode split` | 6.8394 +/- 0.1046 | 0.02655 | 0.01198 | 0.2709 | 92.87% |
+| `--gpu-mode tensor` | 6.8309 +/- 0.1042 | 0.02789 | 0.01262 | 0.2849 | 92.70% |
+
+The measured cost of tensor-mode cross-card transport is +0.00134 mean KLD and -0.17 percentage points top-1 agreement.
+
 ## Context past 262,144
 
 `--rope-scaling yarn --rope-scale F` rotates every query and key by YaRN, as transformers' Qwen3.5 rotary and llama.cpp's
