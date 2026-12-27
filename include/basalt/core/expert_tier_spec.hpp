@@ -124,6 +124,8 @@ struct ExpertTierSpec {
     uint64_t lend_segment = 0;
     /// A prompt can read direct-file experts still mapped beside its workspace.
     bool keep_direct = false;
+    bool shared_direct = false;
+    int prompt_admit_margin = -1;
     /// Per-tier device scratch blob slots reserved for non-evicting fetch() transfers of cold RAM misses (0: off,
     /// fetch() claims permanent LRU slots as before). When > 0, all pinned RAM misses are eligible for PCIe fetch:
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch

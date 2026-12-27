@@ -755,7 +755,7 @@ uint64_t ExpertTier::tiered_base_bytes(int64_t per_layer, bool allow_weighted) c
     uint64_t total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         plan_layer_classes(l, counts[(size_t) l], cls);
-        for (const SlotClass& sc : cls) total += (uint64_t) sc.count * sc.cap;
+        for (const SlotClass& sc : cls) total += (uint64_t) sc.count * (shared_base() ? direct_capacity(sc.cap) : sc.cap);
     }
     return total;
 }

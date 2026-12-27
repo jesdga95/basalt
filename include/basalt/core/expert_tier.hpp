@@ -152,8 +152,8 @@ public:
     /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
     bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
     static bool lab_refill();   ///< lab: LAB_REFILL=1: a prompt's end fills the slots it gave back at once
-    /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
-    bool partial_lend() const { return !live_.empty(); }
+    /// Whether lend() can give up part of the base or extension arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
+    bool partial_lend() const { return !live_.empty() || ext_partial_lend(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
@@ -175,7 +175,7 @@ public:
     uint8_t* lent_data() { return ext_lent_bytes_ ? ext_.device_slot(0) + (ext_.bytes() - ext_lent_bytes_) : lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr; }
     /// During an external loan, even the free VRAM can already be promised. Borrow scratch entirely from the
     /// remaining copies and restore only up to the saved segmented arena boundary when the scratch is released.
-    int64_t mapped_base() const { return cache_.mapped_bytes(); }
+    int64_t mapped_base() const { return cache_.mapped_bytes() + (ext_partial_lend() ? ext_.mapped_bytes() : 0); }
     /// Behind a window's launch: queues at most `n` copies, with the promotions already queued, of displaced experts into free
     /// slots. They land with the next settle().
     void refill(int n);
@@ -208,56 +208,7 @@ public:
     /// among them start reading into the RAM tier (`reading`), unless visit_reads(). An id of -1 (route_tail_skip dropped
     /// it) is `dropped`: no source, no stamp, and fetch, promote and the CPU's share pass it by.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
-    /// lab: LAB_LEARN=N: the experts the routing wanted and a lossy flag left out are read behind the decode, up to N at once, so that the next word finds them in RAM. Called after the layer's own reads; `wants` [n]: experts of `layer` or -1, the weightiest first; `ids` [k]: the experts of the layer's lookup, whose places stay. LAB_LEARN_BESIDE=N: the same beside the look ahead, N more at once, behind every read a layer waits for or will soon
-    static int learn_beside();
-    /// lab: LAB_LOOK: from which part of its token's weight on a missing expert is waited for (as LAB_WAIT), from now on: `slow` for the window's rows whose bit is set in `rows`, `fast` for the others.
-    void set_care(uint32_t rows, float fast, float slow) { care_rows_ = rows, care_fast_ = fast, care_slow_ = slow; }
-    /// LAB_ROW_WAIT=1: the limit of each of the window's first 8 rows, times this (null: 1)
-    void set_row_waits(const float* f) { for (int i = 0; i < 8; ++i) row_waits_[i] = f != nullptr ? f[i] : 1.0f; }
-    static bool by_row(); static bool see_learns();   ///< lab: LAB_SEE_LEARN=rate: the learned maps (LAB_FORESEE) go on learning from what each window's tokens really chose
-    bool careful() const { return care_fast_ >= 0.0f && care_rows_ != 0; }   ///< does a row of this window wait longer?
-    static int plan_care();   ///< lab: LAB_PLAN_CARE
-    uint32_t in_time() const { return plan_care() == 2 && careful() ? care_rows_ : 0u; }   ///< lab: rows of a planned window none of whose experts comes a layer late
-    bool learning() const { return !later_.empty() && (!looks_ahead() || learn_beside() > 0); }
-    /// lab: LAB_EARLY=D: a layer's router input is also shown to the router of the layer D further on; the experts it names there and that only the file holds are read in the drive's idle time. `early` starts one such read into a RAM place, never one of `busy` (experts of `layer`); it counts as used now, or the next such read would take its place before the layer comes. False when it is at hand or on its way, or nothing is free.
-    static int lab_early();
-    /// lab: LAB_GHOST=1: while a layer waits for the file, the cards go on without the missing experts, only to learn what the next layers will ask for (`peek`: where the experts are, nothing stamped or read); those are read by `early`.
-    static bool lab_ghost(); static bool looks_ahead() { return lab_early() > 0 || lab_ghost(); }
-    void peek(int layer, const int32_t* ids, int k, Lookup& lk);
-    /// Whether every read of the last lookup has landed; reads ahead go on from then.
-    bool reads_landed() const;
-    bool early(int layer, int expert, const int32_t* busy = nullptr, int n_busy = 0, int patient = 0);
-    /// lab: LAB_FORESEE: the same for a layer further on (`patient` 1; 2: for the layers that run first): the read makes way for every read a layer waits for.
-    bool at_hand_or_coming(int layer, int e) const; void note_wait(double ms);    ///< lab: a layer has waited so long for what the last read_misses asked for
-    int guests_moving() const;    ///< lab: LAB_SEE_GUESTS: copies to guest places on their way
-    int64_t guests_in() const { return guests_in_; }
-    bool in_ram_only(int layer, int e) const { return res_[(size_t) layer * n_expert_ + e] < 0 && pinned(layer, e); }
-    void land_reads() { later_land(false); }   ///< what was read ahead and has landed counts from now on
-    /// ... and one that is at hand and will likely be asked for in this window: nothing takes its place before that. `ahead`: this store's part of the window has not begun (begin_token), its lookups are still to come.
-    void keep_for_now(int layer, int e, bool ahead, int windows = 1) { uint64_t& s = stamp_[(size_t) layer * n_expert_ + e]; s = std::max(s, tick_ + (ahead ? (uint64_t) (n_layers_ * windows) : 0)); }
-    /// lab: LAB_GUESTS=N: N places of the card beside its slots, for experts that RAM holds and a look ahead has named: they are copied there while a layer waits for the file, and the card computes them instead of the processor when their layer comes. An expert is the same bytes wherever it stands, so nothing else changes.
-    static int lab_guests(); void invite(int layer, int expert); void invite_landed();   ///< the experts read ahead that have landed in RAM meanwhile
-    /// lab: the experts a look ahead found at hand stay until the layer comes.
-    void touch(int layer, const int32_t* ids, int k);
-    /// lab: LAB_WARM=N (with LAB_EARLY=1 and LAB_CPU_GROUPS=1): up to N experts of the next layer that only RAM holds and that its router names one layer early are read into the processor's cache between two batches. `warm` puts one on the list, `warm_start` begins once the layer's own batch is done; the next batch ends it. A wrong guess costs nothing but the read.
-    static int lab_warm() { static const int n = [] { const char* v = std::getenv("LAB_WARM"); return v != nullptr ? std::atoi(v) : 0; }(); return n; }
-    bool warm(int layer, int expert, int list = 0); bool cpu_batch_active() const { return cpu_batch_active_; }   ///< a batch of this store is at work: started, not finished
-    void warm_start(int list = 0) { if (lab_warm() > 0 && pool_ && pool_->groups() > 1) pool_->warm_start(list); }   ///< `list`: the card's: the halves of a token on both cards each have their own (LAB_PIPE)
-    bool at_hand(int layer, int expert) const { return res_[(size_t) layer * n_expert_ + expert] >= 0 || pinned(layer, expert); }
-    void learn(int layer, const int32_t* wants, int n, const int32_t* ids, int k);
-    /// lab: LAB_PROMPT_HEAT=H: a prompt's own choices of experts count (half forgotten after H of its tokens), and the RAM tier takes the experts that have the most of it while the prompt reads them from the file anyway, so that the reply finds them. 0: off.
-    static double prompt_heat(); int64_t lab_at_hand(int* hottest = nullptr) const;   ///< lab: how many different experts the card and RAM hold; `hottest`: how many % of them the prompts' heat would choose
-    void heat_add(int layer, const int32_t* ids, int n_tokens, int k, const uint8_t* marks = nullptr);   ///< `marks` [token]: a chat's mark
-    static bool heat_all(); void heat_age(int layer); float heat_of(int layer, int e) const { return heat_.empty() ? 0.0f : heat_[(size_t) layer * n_expert_ + e]; }
-    /// The exchange that is worth it: `in` are file experts, `out` as many RAM experts with less heat that make room (one a card holds as well first), the hottest and the coldest first.
-    void heat_plan(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const;
-    uint8_t* heat_take(int layer, int in, int out);   ///< `in` takes the place of `out`: the caller fills the returned bytes before anything reads them.
-    /// The same for the card's slots: `in` are experts that are not on the card, in RAM or not; heat_take_card gives the slot's device address.
-    void heat_plan_card(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const; uint8_t* heat_take_card(int layer, int in, int out);
-    /// lab (LAB_COLDEST): the expert that leaves memory for a new one: the coldest of card and RAM together, among those `free` allows. One that both hold leaves RAM first (twice).
-    struct Coldest { int expert = -1; bool on_card = false, twice = false; float heat = 0.0f; }; Coldest heat_coldest(int layer, const std::vector<uint8_t>& free, bool card_only) const;
-    bool heat_swap(int layer, int in, int out, uint8_t*& slot, uint8_t*& place);   ///< lab: `in` (in RAM) and `out` (on the card) change places: out's bytes go from `slot` to `place`, then in's into `slot`. False: not possible.
-    void heat_stamp(int layer);   ///< The held experts' recency follows the heat, so the coldest leave first when the reply starts.
+#include "basalt/core/expert_tier_lab.inc"   // the lab switches' public members
     /// The recency of `n` experts of a layer, for stamp_rows to give back.
     void stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const;
     /// After the layer's lookup of the window's experts `seen` (their recency before it: `before`): an expert's recency is
@@ -383,6 +334,10 @@ public:
     /// (or -1), and whether the tier failed. A model that keeps its own view of the places compares them with the copy
     /// it took when it last rebuilt that view.
     const std::vector<int32_t>& residency_table() const { return res_; }
+    /// Borrow the prompt ring for overflow only after the prompt finishes. The caller
+    /// must settle the tier before reusing it for the next prompt.
+    std::vector<uint8_t*> retain_prompt(int layer, const std::vector<int>& rows, uint8_t* ring, size_t bytes, int max_group);
+    bool finish_retained(cudaStream_t stream, bool success);
     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
     uint64_t backing_epoch() const { return backing_epoch_; }
     bool tier_failed() const { return tier_failed_; }
@@ -410,6 +365,8 @@ public:
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + ext_live_slots(); }
+    int64_t ext_per_layer() const { return ext_per_layer_; }
+    int64_t ext_live_slots() const;
     /// The experts the GPUs hold now: the main card's (the caller's device) and each second card's slots and the VRAM their
     /// slots take; and the slots' sum, what the engine reports as its expert slots.
     struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
@@ -631,7 +588,8 @@ private:
     /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify, and
     /// beside exact-size RAM places only homes of `need_bytes`: each swap then frees a place of the size it took.
     /// A nonzero recent_span protects slots used within that many layer lookups.
-    int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0) const;
+    int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0,
+                        const int32_t* logical = nullptr) const;
     /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
     uint64_t slot_cap(int layer, int32_t slot) const;
     /// Computes per-layer base slot counts (weighted by layer_weights when copies-only + weighted, else uniform per_layer).
@@ -707,7 +665,9 @@ private:
     int64_t ext_lo(int layer) const;
     int64_t ext_slots() const;
     int64_t ext_live_n(int layer) const;
-    int64_t ext_live_slots() const;
+    bool ext_partial_lend() const { return ext_per_layer_ > 0 && ext_.segmented() && !ext_live_.empty(); }
+    void count_ext_live();
+    void keep_hottest_ext(const std::vector<int64_t>& keep_ext);
     bool refill_ = false;                   ///< recall_ holds experts that refill() brings back,
     int refill_at_ = 0;                     ///< from this layer on
     std::vector<int32_t> ext_phys_;         ///< [ext logical slot] physical slot in ext_ (empty when identity)
@@ -941,6 +901,25 @@ private:
     struct DirectPending { int layer = 0, expert = 0; int32_t vram_slot = -1; int stage_slot = 0; uint64_t bytes = 0; };
     static constexpr int kStageSlots = 16;
     bool direct_vram_ssd_ = false;
+    std::vector<uint32_t> slot_prefix_;
+    bool shared_base() const;
+    uint64_t direct_capacity(uint64_t bytes) const;
+    bool open_direct_base(std::vector<int64_t>& sizes, bool segmented, std::string& err);
+    struct RetainedSlot { int layer, expert, slot; };
+    struct DispatchChange { int base, expert, old, slot; };
+    std::vector<RetainedSlot> retained_;
+    std::vector<DispatchChange> dispatch_changes_;
+    std::vector<int32_t> logical_owner_, logical_res_;
+    std::vector<int> mapped_reads_;
+    uint8_t* overflow_host_ = nullptr;
+    const uint8_t* overflow_dev_ = nullptr;
+    int overflow_slots_ = 0;
+    cudaEvent_t overflow_ev_ = nullptr;
+    bool overflow_used_ = false, overflow_busy_ = false;
+    void direct_dispatch(int layer, const Lookup& lk, const Use* use, const int* start, bool* gpu);
+    void finish_dispatch(bool success);
+    bool wait_overflow();
+    uint64_t retained_count_ = 0, shared_fills_ = 0, overflow_reads_ = 0;
     uint8_t* stage_buf_ = nullptr;
     const uint8_t* stage_dev_ = nullptr;
     uint64_t stage_mapped_ = 0;             ///< > 0 when backed by vmm::alloc_host; 0 when cudaHostAllocMapped

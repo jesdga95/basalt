@@ -15,7 +15,8 @@
 
 namespace basalt::core {
 
-int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes, uint64_t recent_span) const {
+int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes, uint64_t recent_span,
+                               const int32_t* logical) const {
     int32_t slot = -1;
     best = ~0ull;
     uint16_t best_looks = 0;
@@ -34,7 +35,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             if (busy_[(size_t) s]) continue;
             const uint64_t cap = slot_cap(layer, (int32_t) s);
             if (need_bytes > 0 && cap < need_bytes) continue;
-            const int32_t o = owner_[(size_t) s];
+            const int32_t o = logical ? logical[s] : owner_[(size_t) s];
             if (same_size && (o < 0 || blob_bytes_at(layer, o) != need_bytes)) continue;
             const bool empty = o < 0;
             const uint64_t st = empty ? 0 : stamp_[base + o];
@@ -522,6 +523,16 @@ bool ExpertTier::await_fetch(cudaStream_t main, std::string& err) {
 }
 
 void ExpertTier::release_fetch(cudaStream_t main) {
+    if (overflow_used_) {
+        if (cudaEventRecord(overflow_ev_, main) == cudaSuccess) overflow_busy_ = true;
+        else if (cudaStreamSynchronize(main) != cudaSuccess) tier_failed_ = true;
+        overflow_used_ = false;
+    }
+    for (int slot : mapped_reads_) {
+        if (cudaEventRecord(stage_ev_[slot], main) == cudaSuccess) stage_in_flight_[slot] = true;
+        else if (cudaStreamSynchronize(main) != cudaSuccess) tier_failed_ = true;
+    }
+    mapped_reads_.clear();
     if (!fetch_scratch_used_ || fetch_scratch_banks_ <= 0) return;
     const int bank = fetch_scratch_bank_;
     fetch_scratch_used_ = false;

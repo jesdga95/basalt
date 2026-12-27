@@ -31,7 +31,11 @@ const uint8_t* ExpertTier::blob_of(int layer, int e) const {
 
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
     const int64_t nb = base_slots();
-    if (slot < nb) return cache_.device_slot(phys_.empty() ? slot : phys_[(size_t) slot]);
+    if (slot < nb) {
+        const auto place = phys_.empty() ? slot : phys_[(size_t) slot];
+        auto* p = cache_.device_slot(place);
+        return p && !slot_prefix_.empty() ? p + slot_prefix_[place] : p;
+    }
     const int32_t es = (int32_t) (slot - nb);
     const auto& ep = !ext_phys_.empty() ? ext_phys_ : direct_phys_;
     return ext_.device_slot(ep.empty() ? es : ep[(size_t) es]);
@@ -210,6 +214,10 @@ void ExpertTier::forget_use() {
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
     drain_direct_pending();
+    if (k < 0 || k > kMaxK || (!logical_res_.empty() && k > kStageSlots + overflow_slots_)) {
+        err = s_.name + ": lookup exceeds the reserved routing window";
+        return false;
+    }
     land(layer);
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
@@ -471,6 +479,7 @@ bool ExpertTier::finish_reads(std::string& err) {
     }
     n_early_ = 0;
     const bool all = reads_.wait(err) && early_ok;
+    if (direct_vram_ssd_ && direct_pending_.empty()) finish_dispatch(all);
     if (!later_.empty()) core::LabQueueReads::blocking().store(0, std::memory_order_relaxed), core::LabQueueReads::needed().store(0, std::memory_order_relaxed);
     if (all) return true;
     if (direct_vram_ssd_) return false;   // staging slots have no RAM-tier mapping to invalidate
