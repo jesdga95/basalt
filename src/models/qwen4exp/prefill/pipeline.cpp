@@ -4,10 +4,40 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/host_plan.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 #include <string>
 
 namespace basalt::prefill {
 using namespace detail;
+
+bool alloc_hand_off_buffer(float*& ptr, bool& pinned, size_t bytes, int index, bool fail_pin) {
+    ptr = nullptr;
+    pinned = false;
+    if (bytes == 0) return false;
+    if (!fail_pin && core::host_alloc((void**) &ptr, bytes, cudaHostAllocPortable) == cudaSuccess) {
+        pinned = true;
+        return true;
+    }
+    if (!fail_pin) (void) cudaGetLastError();
+    ptr = static_cast<float*>(platform::alloc_aligned(bytes, 4096));
+    if (ptr == nullptr) return false;
+    basalt::log::warn("basalt prefill",
+                      "cannot pin %.0f MiB for layer-split hand-off buffer %d, falling back to pageable memory",
+                      (double) bytes / 1048576.0, index);
+    return true;
+}
+
+void free_hand_off_buffer(float*& ptr, bool& pinned) {
+    if (ptr == nullptr) {
+        pinned = false;
+        return;
+    }
+    if (pinned) (void) cudaFreeHost(ptr);
+    else platform::free_aligned(ptr);
+    ptr = nullptr;
+    pinned = false;
+}
 
 float* Prefill::hand_buffer(int b) const { return b == 0 || b == 1 ? impl_->hand[b] : nullptr; }
 
@@ -15,18 +45,21 @@ int64_t Prefill::hand_rows() const { return impl_->hand[0] != nullptr && impl_->
 
 bool Prefill::reserve_hand_off(int64_t rows, std::string& err) {
     Impl& m = *impl_;
-    if (m.hand[0] != nullptr && m.hand[1] != nullptr && m.hand_rows >= rows && m.hand_row_bytes >= (size_t) D * 4) return true;
-    for (int b = 0; b < 2; ++b) {
-        if (m.hand[b] != nullptr) cudaFreeHost(m.hand[b]);
-        m.hand[b] = nullptr;
+    if (rows <= 0) {
+        err = "prefill: the layer split's hand-off buffers";
+        return false;
     }
+    if (m.hand[0] != nullptr && m.hand[1] != nullptr && m.hand_rows >= rows && m.hand_row_bytes >= (size_t) D * 4) return true;
+    for (int b = 0; b < 2; ++b) free_hand_off_buffer(m.hand[b], m.hand_pinned[b]);
     m.hand_rows = 0;
-    for (int b = 0; b < 2; ++b)
-        if (core::host_alloc((void**) &m.hand[b], (size_t) rows * D * 4, cudaHostAllocPortable) != cudaSuccess) {
-            (void) cudaGetLastError();
+    m.hand_row_bytes = 0;
+    for (int b = 0; b < 2; ++b) {
+        if (!alloc_hand_off_buffer(m.hand[b], m.hand_pinned[b], (size_t) rows * D * 4, b)) {
+            for (int j = 0; j < b; ++j) free_hand_off_buffer(m.hand[j], m.hand_pinned[j]);
             err = "prefill: the layer split's hand-off buffers";
             return false;
         }
+    }
     m.hand_rows = rows;
     m.hand_row_bytes = (size_t) D * 4;
     return true;

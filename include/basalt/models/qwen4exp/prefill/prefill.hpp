@@ -345,4 +345,9 @@ private:
     PrefillStats stats_;
 };
 
+/// Allocates a layer-split hand-off buffer: tries portable page-locked host memory first and falls back to 4 KiB
+/// aligned pageable memory when pinning fails (e.g. WDDM/WSL2 pin ceiling). Paired with `free_hand_off_buffer`.
+bool alloc_hand_off_buffer(float*& ptr, bool& pinned, size_t bytes, int index, bool fail_pin = false);
+void free_hand_off_buffer(float*& ptr, bool& pinned);
+
 }  // namespace basalt::prefill
