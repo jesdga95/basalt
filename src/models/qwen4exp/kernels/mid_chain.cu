@@ -94,7 +94,8 @@ __device__ __forceinline__ void m_tile(const MP& p, const MPerm& L, int tile, co
     if (tile < P_NTQ) { src = L.lwq + (size_t) tile * L.geo.tbq; bytes = L.geo.tbq; type = L.geo.tq; y = p.qkv; n_out = P_NQ; row0 = tile * 16; }
     else { const int t = tile - P_NTQ; src = L.lwz + (size_t) t * L.geo.tbz; bytes = L.geo.tbz; type = L.geo.tz; y = p.z; n_out = P_NZ; row0 = t * 16; }
 }
-// tile k of this CTA (k < ns: issued at the start) into slot k % ns
+// tile k of this CTA (k < ns: issued at the start) into slot k % ns. I8R: the instance of the int8-row form
+template <bool I8R>
 __device__ __forceinline__ void m_fill(const MP& p, MPerm& P, const PSplit& ps, int k, char* sm) {
     const int tile = ps.tile(k);
     const uint8_t* s; int by, ty, no, r0; float* y;
@@ -102,7 +103,7 @@ __device__ __forceinline__ void m_fill(const MP& p, MPerm& P, const PSplit& ps, 
     const int sl = k % P.geo.ns;
     char* dst = sm + (size_t) sl * P.geo.slotb;
     mbar_expect_tx(&P.slot[sl], by);
-    if (ty == kNativeI8Row) {
+    if constexpr (I8R) {
         const unsigned rb = (unsigned) (by / 16);
         const int prs = tile < P_NTQ ? P.geo.prsq : P.geo.prsz;
 #ifdef MK_NOEF
@@ -169,6 +170,10 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     const int T = TM;
 #define STP(cond, pt) do { if constexpr (ST) { if (cond) stamp_at(p, b, pt); } } while (0)
     extern __shared__ __align__(128) char sm_dyn[];
+    // the int8-row form comes as all three types or not at all (types_ok) and has instances of its own, so no other
+    // instance, the generic one included, holds its loads and scales
+    constexpr bool I8R = FQ == kNativeI8Row;
+    static_assert(I8R == (FZ == kNativeI8Row) && I8R == (FO == kNativeI8Row), "int8 rows: all three types");
     char* sm = sm_dyn;
     MPerm& P = *reinterpret_cast<MPerm*>(sm + OFF_PERM);
     RecS& RS_ = *reinterpret_cast<RecS*>(sm + OFF_REC);
@@ -215,7 +220,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     const bool out_role = n_out > 0;
     // the weights do not depend on the first read: the CTA's first pair tiles and the rec head's state and conv history
     // are requested before the grid dependency wait
-    if (tid == 0) { pfence(); for (int k = 0; k < P.geo.ns && k < mine; ++k) m_fill(p, P, ps, k, sm); }
+    if (tid == 0) { pfence(); for (int k = 0; k < P.geo.ns && k < mine; ++k) m_fill<I8R>(p, P, ps, k, sm); }
     if (rec_role && tid == 96) {
         const int head = b - rec0, qh = head % R_HK, qk = S * R_HK;
         const float* st0 = p.rec.state;
@@ -225,16 +230,14 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         pf_l2(hist + (size_t) (qk + qh * S) * 3, (size_t) S * 3 * 4);
         pf_l2(hist + (size_t) (2 * qk + head * S) * 3, (size_t) S * 3 * 4);
     }
-    if (tid == 64 && (P.geo.tq == kNativeI8Row || P.geo.tz == kNativeI8Row || P.geo.to == kNativeI8Row)) {
+    if (I8R && tid == 64) {
         // the int8-row scales of this CTA's pair and out tiles to L2 (64 bytes a tile)
         const int rb = (P_NIN / 256) * sb_bytes(kNativeI8Row);
         for (int k = 0; k < mine; ++k) {
             const int tl = ps.tile(k);
-            if (tl < P_NTQ ? P.geo.tq == kNativeI8Row : P.geo.tz == kNativeI8Row)
-                pf_l2(tl < P_NTQ ? i8row_scale(P.lwq, P_NQ, rb, tl * 16) : i8row_scale(P.lwz, P_NZ, rb, (tl - P_NTQ) * 16), 64);
+            pf_l2(tl < P_NTQ ? i8row_scale(P.lwq, P_NQ, rb, tl * 16) : i8row_scale(P.lwz, P_NZ, rb, (tl - P_NTQ) * 16), 64);
         }
-        if (P.geo.to == kNativeI8Row)
-            for (int oj = 0; oj < n_out; ++oj) pf_l2(i8row_scale(P.lwo, O_NOUT, P.geo.orow, (b + oj * G) * 16), 64);
+        for (int oj = 0; oj < n_out; ++oj) pf_l2(i8row_scale(P.lwo, O_NOUT, P.geo.orow, (b + oj * G) * 16), 64);
     }
     // the out tile `ot` (16 rows) into the tile region; the next one is prefetched to L2
     auto out_req = [&](int ot) {
@@ -245,7 +248,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         if constexpr (FO == 8) for (int r = 0; r < 16; ++r) pf_l2(P.lwo + (size_t) (ot * 16 + r) * P.geo.orow + P.geo.orb, P.geo.orow - P.geo.orb);   // the row tails
         if (ot + G < O_TILES) pf_l2(P.lwo + (size_t) ((ot + G) * 16) * P.geo.orow, (size_t) 16 * P.geo.orow);
         // the tile's int8-row scales into its smem row (this thread waits for them before the tile's reduction)
-        if (P.geo.to == kNativeI8Row)
+        if constexpr (I8R)
             for (int r = 0; r < 16; ++r) ldgsts4(&P.isc[2 + (((ot - b) / G) & 1)][r], i8row_scale(P.lwo, O_NOUT, P.geo.orow, ot * 16 + r));
         STP(true, ST_OUT_REQ1);
     };
@@ -283,7 +286,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             m_tile(p, P, ps.tile(k), s, by, ty, y, no, row0);
             const int row_bytes = (P_NIN / 256) * sb_bytes(ty);
             // the tile's int8-row scales into the group's smem row, waited for before the group's reduction barrier
-            if (ty == kNativeI8Row && ltid < 16) ldgsts4(&P.isc[gi][ltid], i8row_scale(ps.tile(k) < P_NTQ ? P.lwq : P.lwz, no, row_bytes, row0 + ltid));
+            if (I8R && ltid < 16) ldgsts4(&P.isc[gi][ltid], i8row_scale(ps.tile(k) < P_NTQ ? P.lwq : P.lwz, no, row_bytes, row0 + ltid));
             mwait(&P.slot[slot], ((PH >> (PB_SLOT + slot)) ^ (unsigned) (k / ns)) & 1u);   // slot uses before tile k: k / ns
             const uint8_t* sl = reinterpret_cast<const uint8_t*>(sm) + (size_t) slot * P.geo.slotb;
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
@@ -298,18 +301,18 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             rw[g * kMaxCols + 2 * t + 1] = acc[1];
             rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
             rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
-            if (ty == kNativeI8Row && ltid < 16) ldgsts_wait();
+            if (I8R && ltid < 16) ldgsts_wait();
             barn(2 + gi, 256);
             STP(ltid == 0 && k < ST_PAIR_REL - ST_TILE0, ST_TILE0 + k);   // the first tiles only: the record has room for seven
             const bool qrel = ps.tile(k) < P_NTQ && (k + 2 >= mine || ps.tile(k + 2) >= P_NTQ);   // this group's last qkv tile
-            if (ltid == 0 && k + ns < mine && !qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // the slot's next tile
+            if (ltid == 0 && k + ns < mine && !qrel) { pfence(); m_fill<I8R>(p, P, ps, k + ns, sm); }   // the slot's next tile
             if (ltid < 16 * kMaxCols) {
                 const int row = ltid / kMaxCols, col = ltid % kMaxCols;
                 if (col < T) {
                     const float* rr2 = gred + row * kMaxCols + col;
                     constexpr int WS = 16 * kMaxCols;
                     const float v = ((rr2[0] + rr2[4 * WS]) + (rr2[WS] + rr2[5 * WS])) + ((rr2[2 * WS] + rr2[6 * WS]) + (rr2[3 * WS] + rr2[7 * WS]));
-                    if (ty == kNativeI8Row)   // times the row's scale, past the matrix's codes
+                    if (I8R)   // times the row's scale, past the matrix's codes
                         y[(size_t) col * no + row0 + row] = __fmul_rn(v, P.isc[gi][row]);
                     else
                         y[(size_t) col * no + row0 + row] = v;
@@ -319,7 +322,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (gi == 1 && (full ? (b >= Q3_0 && b < Q3_0 + 40 && k == 1) : qrel)) ab_jobs();
             if (ltid == 0 && qrel) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
             if (p.rflag != 0 && ltid == 0 && ps.tile(k) < P_NTQ) redrel(&flg[ps.tile(k)]);
-            if (ltid == 0 && k + ns < mine && qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // after the release
+            if (ltid == 0 && k + ns < mine && qrel) { pfence(); m_fill<I8R>(p, P, ps, k + ns, sm); }   // after the release
         }
         if (ltid == 0) { STP(true, ST_PZ_REL + gi); redrel(&c[C_PZ]); }
         // every slot's uses by both groups
@@ -659,7 +662,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 if (wp < 8) break;
             }
         }
-        if (P.geo.to == kNativeI8Row && tid == 32) ldgsts_wait();   // this tile's scales (out_req's)
+        if (I8R && tid == 32) ldgsts_wait();   // this tile's scales (out_req's)
         cbar();
         if (oj + 1 < n_out && tid == 32) out_req(ot + G);   // the tile region is free
         if (tid < 16 * RC) {
@@ -681,7 +684,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                     }
                     bov = (h[0] + h[1]) + (h[2] + h[3]);
                 }
-                if (P.geo.to == kNativeI8Row) bov = __fmul_rn(bov, P.isc[2 + (oj & 1)][row]);   // i8row_out's product
+                if (I8R) bov = __fmul_rn(bov, P.isc[2 + (oj & 1)][row]);   // i8row_out's product
                 P.lbo[(size_t) col * O_NOUT + ot * 16 + row] = bov;
             }
         }

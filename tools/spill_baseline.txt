@@ -479,6 +479,7 @@
 32	void basalt::prefill::prefill_moe::(anonymous namespace)::rope_kernel<true>(float*, long, long, long, long, float, float, float, float, float, float, int const*, basalt::kernels::RopeTab)
 8	void mkmid::k_mid<1, 14, 14, 14, true>(mkmid::MP)
 8	void mkmid::k_mid<1, 8, 8, 8, false>(mkmid::MP)
+16	void mkmid::k_mid<2, 0, 0, 0, false>(mkmid::MP)
 16	void mkmid::k_mid<2, 14, 14, 14, false>(mkmid::MP)
 16	void mkmid::k_mid<2, 14, 14, 14, true>(mkmid::MP)
 8	void mkmid::k_mid<2, 8, 8, 8, false>(mkmid::MP)
