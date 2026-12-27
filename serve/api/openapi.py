@@ -43,7 +43,9 @@ def _schemas() -> dict:
                                                            "detail": {"type": "string"}}, "required": ["url"]}]}
     image_region = {"type": "array", "minItems": 4, "maxItems": 4,
                     "items": {"type": "integer", "minimum": 0},
-                    "description": "Upright pixel edges [left, top, right, bottom]. Right and bottom are exclusive. "
+                    "description": "Pixel edges [left, top, right, bottom] in the decoded image. JPEG uses oriented "
+                                   "pixels and PNG uses stored rows. Right and bottom are exclusive. "
+                                   "Crops of 16-bit RGB PNGs with a transparent colour key are unsupported. "
                                    "The UUID retains the whole image."}
     image_types = ["image_url", "input_image", "image"]
     uuid_images = [_ref(name) for name in ("ImageUploadPart", "ImageReferencePart",

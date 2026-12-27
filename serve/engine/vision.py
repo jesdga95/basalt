@@ -406,8 +406,10 @@ class Vision:
             if crop is not None:
                 crop.reserve(width * height)
             im.load()
-            from PIL import ImageOps
-            im = ImageOps.exif_transpose(im)             # the camera's orientation tag, applied
+            # The native PNG decoder reads stored rows, ignoring EXIF. A region must use the same axes.
+            if im.format != "PNG":
+                from PIL import ImageOps
+                im = ImageOps.exif_transpose(im)
         except ValueError:
             raise                                        # the pixel budget's own message
         except Image.DecompressionBombError:
@@ -416,15 +418,24 @@ class Vision:
             raise ValueError("the image could not be read: not a format this server decodes") from None
         except Exception as e:
             raise ValueError(f"the image could not be read ({e})") from None
-        if im.mode in ("RGBA", "LA", "P") and "transparency" in im.info or im.mode in ("RGBA", "LA"):
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
             im = im.convert("RGBA")
             bg = Image.new("RGB", im.size, (255, 255, 255))   # transparency becomes white
             bg.paste(im, mask=im.split()[-1])
             im = bg
-        elif im.mode != "RGB":
+        elif im.mode != "RGB" and not (im.format == "PNG" and im.mode in ("1", "L", "I;16")):
             im = im.convert("RGB")
         if crop is not None:
+            key = im.info.get("transparency") if im.format == "PNG" else None
             im = crop.extract(im)
+            if key is not None:
+                depth = data[24]                         # bit depth in the decoded PNG's IHDR
+                if im.mode == "RGB" and depth == 16:
+                    # Pillow dropped the low bytes, so distinct pixels may now match the key.
+                    raise ValueError("uuid_crop cannot preserve a transparent colour in a 16-bit RGB PNG")
+                if im.mode == "L" and depth in (2, 4):
+                    key *= 255 // ((1 << depth) - 1)     # Pillow expands the samples but leaves the key packed
+                im.info["transparency"] = int(bool(key)) if im.mode == "1" else key
         out = io.BytesIO()
         im.save(out, format="PNG", compress_level=1)
         return out.getvalue()

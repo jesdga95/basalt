@@ -2,7 +2,9 @@
 import base64
 import io
 import json
+import struct
 import urllib.error
+import zlib
 from unittest.mock import patch
 
 import pytest
@@ -76,6 +78,71 @@ def test_box_in_the_upright_pixel_space():
     with Image.open(io.BytesIO(raw)) as src:
         expected = ImageOps.exif_transpose(src).crop((0, 8, 8, 12))
     assert Image.open(io.BytesIO(actual)).tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("orientation", [2, 6])
+def test_png_crop_uses_the_same_axes_as_the_native_decoder(orientation):
+    # PNG goes straight to the decoder, which reads the stored rows even when the file has EXIF.
+    raw = picture(orientation=orientation)
+    reader, ids = Reader(raw), ImageIds()
+    box = [8, 3, 12, 7]
+    crop = resolve(ids, reader, box, "https://example.com/a")
+    with Image.open(io.BytesIO(crop)) as result, Image.open(io.BytesIO(raw)) as source:
+        assert result.convert("RGB").tobytes() == source.crop(box).convert("RGB").tobytes()
+        assert not result.getexif()
+    assert resolve(ids, reader, None) == raw
+
+
+@pytest.mark.parametrize("mode,key,foreground", [
+    ("1", 0, 255), ("L", 42, 91), ("RGB", (2, 7, 11), (63, 91, 15)), ("I;16", 257, 0xA0FF),
+])
+def test_png_crop_preserves_transparent_samples_and_gray_depth(mode, key, foreground):
+    image = Image.new(mode, (5, 3), key)
+    image.putpixel((3, 1), foreground)
+    buf = io.BytesIO()
+    image.save(buf, format="PNG", transparency=key)
+    crop = resolve(ImageIds(), Reader(buf.getvalue()), [2, 1, 4, 2], "https://example.com/a")
+    with Image.open(io.BytesIO(crop)) as result:
+        assert result.info["transparency"] == key
+        assert result.getpixel((0, 0)) == key
+        assert result.getpixel((1, 0)) == foreground
+        if mode != "I;16":
+            rgba = result.convert("RGBA")
+            white = Image.new("RGB", result.size, "white")
+            white.paste(rgba, mask=rgba.getchannel("A"))
+            assert white.getpixel((0, 0)) == (255, 255, 255)
+            assert white.getpixel((1, 0)) == image.convert("RGB").getpixel((3, 1))
+
+
+def keyed_png(bits, colour, key, row):
+    # Pillow cannot write packed greyscale or 16-bit RGB. Build a single unfiltered row.
+    def chunk(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+    header = struct.pack(">IIBBBBB", 2, 1, bits, colour, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"tRNS", key)
+            + chunk(b"IDAT", zlib.compress(b"\0" + row)) + chunk(b"IEND", b""))
+
+
+@pytest.mark.parametrize("bits,scale", [(2, 85), (4, 17)])
+def test_packed_greyscale_transparency_scales_with_the_pixels(bits, scale):
+    row = bytes([(1 << (8 - bits)) | (2 << (8 - 2 * bits))])
+    raw = keyed_png(bits, 0, b"\0\1", row)
+    crop = resolve(ImageIds(), Reader(raw), [0, 0, 2, 1], "https://example.com/a")
+    with Image.open(io.BytesIO(crop)) as result:
+        assert result.info["transparency"] == scale
+        assert result.getpixel((0, 0)) == scale
+        assert result.getpixel((1, 0)) == 2 * scale
+
+
+def test_rgb16_key_is_not_guessed_from_truncated_pixels():
+    # These colours have the same high bytes. Only the first one should be transparent.
+    key = struct.pack(">3H", 257, 514, 771)
+    raw = keyed_png(16, 2, key, key + struct.pack(">3H", 258, 515, 772))
+    reader, ids = Reader(raw), ImageIds()
+    with pytest.raises(ValueError, match="16-bit RGB"):
+        resolve(ids, reader, [0, 0, 2, 1], "https://example.com/a")
+    assert resolve(ids, reader, None) == raw
 
 
 @pytest.mark.parametrize("box", [[], [0, 0, 1], [0, 0, 0, 1], [1, 2, 0, 3], [0, -1, 1, 2],

@@ -79,9 +79,12 @@ check that both pages still render.
   is not provided.` Resend the image data in that case. Image file and URL access checks apply on upload.
 - To inspect part of a retained image, add `"uuid_crop": [left, top, right, bottom]` to the image part.
   For example, `{"type":"image_url","image_url":null,"uuid":"frame-1","uuid_crop":[80,40,300,120]}`
-  sends the model a 220 by 80 pixel region. Use integer edges measured from the top left after orientation.
-  Right and bottom are exclusive. An empty or out-of-bounds region fails the request. An upload **retains the
-  entire image** under its UUID even when cropped. Crop locally before uploading to withhold pixels.
+  sends the model a 220 by 80 pixel region. Measure integer edges from the top left of the full image as
+  decoded by the server. JPEG orientation is applied first. PNG uses its stored rows even with an EXIF tag.
+  Right and bottom are exclusive. An empty or out-of-bounds region fails the request. A 16-bit RGB PNG with
+  a transparent colour key cannot be cropped without losing that key. Send the full image or crop it locally.
+  An upload **retains the entire image** under its UUID even when cropped. Crop locally before uploading
+  to withhold pixels.
   Each crop counts its source pixels toward a combined 64 megapixel budget (64 × 1024 × 1024).
   Both source and result count toward the UUID byte budget.
 - Basalt's fields beyond OpenAI's (the reasoning effort tiers, `thinking`, `repetition_penalty`,
