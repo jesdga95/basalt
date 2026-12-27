@@ -42,6 +42,7 @@
 
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/program/options.hpp"
@@ -70,6 +71,8 @@ constexpr int kDflyMaxLayers = 8;
 struct DflyDims {
     int layers = 0, E = 0, q_lora = 0, heads = 0, ffn = 0, hc_ffn = 0;
     int vocab = 0, mask_id = 0;
+    bool gguf_q8 = false;   ///< native Q8_0 projections with separate K and V per head
+    int gate_mlp_type() const { return gguf_q8 ? GGML_TYPE_Q8_0 : 2; }   ///< GGUF Q8_0 or Q4_0 from BF16
     int lc_rank = 0;   ///< zero for DFly2 hidden correction
     int max_drafts() const { return lc_rank ? kDflyMaxDrafts : kDflyDrafts; }
     int draft_count(int requested, int64_t pos, int64_t ctx) const {
@@ -89,7 +92,8 @@ struct DflyDims {
 
 struct DflyTensor {
     uint64_t offset = 0, bytes = 0;   ///< absolute in the file
-    std::vector<uint64_t> shape;      ///< safetensors order, outermost first
+    std::vector<uint64_t> shape;      ///< outermost first
+    bool q8 = false;                 ///< Q8_0 in the GGUF section, F32 otherwise
 };
 
 struct DflyPack {
@@ -100,16 +104,17 @@ struct DflyPack {
 
 /// Reads meta.dfly2 (null or absent: present stays false) of a pack whose `dfly` section starts at `section_offset`;
 /// offsets in the record are relative to it. False with `err` when the record is malformed.
-bool parse_dfly_meta(const core::Json& dfly2, uint64_t section_offset, DflyPack& out, std::string& err);
+bool parse_dfly_meta(const core::Json& dfly2, uint64_t section_offset, uint64_t section_bytes, DflyPack& out, std::string& err);
 
-/// One tensor the engine reads: its name, shape and whether it is held as FP32 (the norms, the sink, the gate, the
-/// confidence head) or as the checkpoint's BF16.
+/// One device tensor. The GGUF section already has the device representation.
 struct DflySpec {
     std::string name;
     std::vector<uint64_t> shape;
-    bool f32 = false;   ///< a vector widened to FP32
-    bool q8 = false;    ///< a projection, rounded to Q8_0 as it loads
+    bool f32 = false;   ///< an FP32 vector
+    bool q8 = false;    ///< a Q8_0 projection
     bool q4 = false;    ///< a projection rounded to Q4_0 as it loads: the attention's gate and output and the MLP
+    bool whole_rows() const { return !(q8 || q4) || (shape.size() >= 2 && shape.back() % 32 == 0); }
+    core::Conv conversion(bool gguf_q8) const;
     uint64_t elems() const;
     uint64_t bytes() const { return q4 ? elems() / 32 * 18 : q8 ? elems() / 32 * 34 : elems() * (f32 ? 4 : 2); }   ///< on the card
 };
@@ -120,14 +125,13 @@ bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDim
 
 struct DflyLayer {
     const void *q_a, *q_b, *kv_a;                        // Q8_0
-    const void *gate, *o, *mlp_gate, *mlp_up, *mlp_down;  // Q4_0
-    const uint16_t* kv_b;                                                    // BF16: the per-head kernels read it
+    const void *gate, *o, *mlp_gate, *mlp_up, *mlp_down;  // Q4_0 from BF16 or native Q8_0
+    const void *k_b, *v_b;                               // split Q8_0 in GGUF
+    const uint16_t* kv_b;                                // combined BF16 in safetensors
     const float *in_ln, *q_a_ln, *kv_a_ln, *post_proj_ln, *post_attn_ln, *sink;
 };
 
-/// The drafter's weights on the main card: its projections rounded as they load (so the expert tier is sized after the
-/// smaller drafter), the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0, kv_b in BF16 as stored and
-/// FP32 vectors. Only DFly2 allocates the 2-bit copy of the target's head that screens its drafts.
+/// Device weights on the head card. Only DFly2 screens drafts with a 2-bit copy of the head.
 class DflyWeights {
 public:
     ~DflyWeights();
@@ -135,7 +139,7 @@ public:
     bool allocate(const DflyDims& dims, std::string& err);
     void* slot(const std::string& name) const;   ///< null for an unknown name
     uint64_t bytes() const { return bytes_; }
-    /// Packs the head's copy from head_q8 (once its bytes are on the card).
+    /// Packs the screening copy once the target head is on the card.
     bool pack_screen(void* stream, std::string& err);
 
     DflyDims dims;
@@ -145,7 +149,8 @@ public:
     const float *slot_scale = nullptr, *gate1 = nullptr, *gate2 = nullptr;
     const float *enorm = nullptr, *hnorm = nullptr, *fuse_gate = nullptr, *hc_hidden_norm = nullptr, *hc_embed_norm = nullptr,
                 *final_norm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
-    const void* head_q8 = nullptr;   ///< the target's Q8_0 head (the model's tensor): the drafts read it as the target does
+    const void* head = nullptr;      ///< the shared target head, in its actual on-device format
+    int head_type = GGML_TYPE_Q8_0;  ///< DFly2.1 can also share an IQ4_XS head
     void* head_screen = nullptr;     ///< its 2-bit copy (kernels/q80_screen.hpp)
 
 private:

@@ -69,10 +69,10 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             continue;
         }
         if (name == "per_layer_token_embd.weight") continue;
-        const uint64_t bytes = tensor_dev_bytes(name, t);
-        const int type = name == "output.weight" ? 8 : bytes != t.bytes ? 30 : t.type;
-        const uint64_t past = !t.shape.empty() && prefill::mmq::supported(type) ? prefill::mmq::read_past_bytes(type, (int64_t) t.shape[0]) : 0;
-        c.weights += core::cuda_malloc_bytes(bytes + past);
+        const TensorLoad load = tensor_load(t);
+        const uint64_t past = !t.shape.empty() && prefill::mmq::supported(load.type)
+                                  ? prefill::mmq::read_past_bytes(load.type, (int64_t) t.shape[0]) : 0;
+        c.weights += core::cuda_malloc_bytes(load.bytes + past);
     }
     if (req.draft) {
         uint64_t dfly = 0;

@@ -1,5 +1,6 @@
 // src/models/hy4flash/pack_test.cpp - the experts.layout parser (v6, v7 and v8's per-expert lines) and the CPU experts'
 // PAIR1 format, with hand-computed blob sizes, and the STQ prompt's peer split and launch order. No GPU.
+#include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "models/hy4flash/pack.hpp"
 #include "models/hy4flash/stq_launches.hpp"
@@ -55,6 +56,24 @@ int main(int argc, char** argv) {
     const uint64_t section = 1ull << 30;
     std::vector<ExpertLayer> out;
     std::string err;
+
+    {
+        Geometry target = g;
+        target.n_vocab = 120832;
+        TensorRef head{"output.weight", GGML_TYPE_IQ4_XS, {3072, 120832}, 0, 197197824};
+        check(head.valid_head(target), "IQ4_XS head has whole blocks and one row per token");
+        --head.bytes;
+        check(!head.valid_head(target), "reject a truncated IQ4_XS head");
+        head.type = kTypeBF16;
+        head.bytes = 742391808;
+        check(head.valid_head(target), "BF16 head keeps its checkpoint shape");
+        std::swap(head.shape[0], head.shape[1]);
+        check(!head.valid_head(target), "reject a transposed head with the right byte count");
+        head.type = GGML_TYPE_IQ4_XS;
+        target.n_embd = 3040;
+        head.shape = {3040, 120832};
+        check(!head.valid_head(target), "reject partial IQ4_XS blocks");
+    }
 
     // v6: one line per expert layer, `<l> <gu> <d> <off> <bytes>` (the layer's own types).
     if (parse_experts_layout("4 8 8 0 1320960\n5 8 8 1320960 1320960\n", g, section, out, err)) {

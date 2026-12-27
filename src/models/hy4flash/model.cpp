@@ -37,7 +37,6 @@ namespace {
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
-constexpr int kTypeBF16 = 30;   // ggml's BF16
 constexpr std::string_view kRouterSuffix = "ffn_gate_inp.weight";
 // CPU uses of a missed expert that earn it a slot on the card
 constexpr int kAdmitUses = 2;
@@ -256,12 +255,15 @@ private:
 
 }  // namespace
 
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
-    if (name == "output.weight" && t.shape.size() == 2) return t.shape[0] * t.shape[1] / 32 * 34;   // a broken pack: the tensor loop says so
-    if (name.size() > kRouterSuffix.size() && name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0 &&
-        t.type == kTypeF32)
-        return t.bytes / 2;
-    return t.bytes;
+TensorLoad tensor_load(const TensorRef& t) {
+    // BF16 heads are rounded once. Quantized heads already have their kernel format.
+    if (t.name == "output.weight" && t.type == kTypeBF16)
+        return {kTypeQ8_0, core::conv_out_bytes(core::Conv::Bf16ToQ8_0, t.bytes), core::Conv::Bf16ToQ8_0};
+    // Router weights come from BF16 with zero low bits in the pack's F32 rows.
+    if (t.type == kTypeF32 && t.name.size() > kRouterSuffix.size() &&
+        t.name.compare(t.name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0)
+        return {kTypeBF16, t.bytes / 2, core::Conv::Bf16High};
+    return {t.type, t.bytes, core::Conv::Copy};
 }
 
 model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
@@ -273,7 +275,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
+            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_load(t).bytes;
         if (g.swa[(size_t) l])
             bytes += (uint64_t) (g.window + kSplitSwaStep) * ctxp::kRowWidth * (cache_f32() ? 4 : 2);   // the window layer's ring
         else
@@ -285,7 +287,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     uint64_t head_side = 0;
     for (const auto& [name, t] : pack_.tensors)
         if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
-            head_side += tensor_dev_bytes(name, t);
+            head_side += tensor_load(t).bytes;
     if (req_ && req_->draft) {   // the drafter rides with the head: count it before dfly_plan allocates it
         uint64_t dfly_b = 0;
         std::string derr;
@@ -542,26 +544,11 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             continue;
         }
         if (name == "per_layer_token_embd.weight") continue;
+        const TensorLoad load = tensor_load(t);
         DevTensor d;
-        d.type = t.type;
-        d.bytes = t.bytes;
+        d.type = load.type;
+        d.bytes = load.bytes;
         d.shape = t.shape;
-        // the output head: the pack's BF16 rows rounded to Q8_0 as they load, read by the target and the drafts alike
-        const bool head_q8 = name == "output.weight";
-        if (head_q8) {
-            if (t.type != kTypeBF16 || t.shape.size() != 2 || t.shape[0] % 32 != 0)
-                return {model::Status::Error, "hy4flash: output.weight is not BF16 rows of whole Q8_0 blocks"};
-            d.type = kTypeQ8_0;
-            d.bytes = t.shape[0] * t.shape[1] / 32 * 34;
-        }
-        // The router's weights are BF16 in the checkpoint and F32 in the pack (low 16 bits are zero): load as BF16
-        // (exact bit-for-bit logits, 123 MiB VRAM saved -> ~32 more expert slots on GPU 0, half router traffic).
-        const bool router_bf16 = t.type == kTypeF32 && name.size() > kRouterSuffix.size() &&
-                                 name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0;
-        if (router_bf16) {
-            d.type = kTypeBF16;
-            d.bytes = t.bytes / 2;
-        }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
@@ -580,8 +567,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         it.bytes = t.bytes;
         it.dev = d.ptr;
         it.device = d.device;
-        if (head_q8) it.conv = core::Conv::Bf16ToQ8_0;
-        if (router_bf16) it.conv = core::Conv::Bf16High;
+        it.conv = load.conv;
         reads.add(it);
         dense += d.bytes;
         dev_.emplace(name, std::move(d));
@@ -593,7 +579,10 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (dfly_) {
         const DevTensor* out_w = tensor("output.weight");
         if (!out_w || !out_w->ptr) return {model::Status::Error, "hy4flash: pack has no output.weight tensor"};
-        dfly_->head_q8 = out_w->ptr;   // the drafts read the target's own Q8_0 head
+        if (out_w->type != kTypeQ8_0 && !dfly_->dims.lc_rank)
+            return {model::Status::Error, "hy4flash: an IQ4_XS head requires DFly2.1 for drafting"};
+        dfly_->head = out_w->ptr;
+        dfly_->head_type = out_w->type;
     }
     // [vision] the image encoder staged before the context and the tier are sized: it holds no VRAM afterwards
     if (req.vision) {

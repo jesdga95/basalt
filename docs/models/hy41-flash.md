@@ -172,12 +172,26 @@ Three gates mix the same projection into the first three rows. At each step a ra
 scaled for that slot, changes the vocabulary scores before greedy selection. Confidence uses both the hidden
 row and the scaled correction. Once the first slot passes the confidence check, DFly2.1 scores the full
 vocabulary for all requested rows together. It applies corrections in order because each one uses the
-previous token. A later early stop skips the remaining corrections. The shared target head stays Q8_0.
+previous token. A later early stop skips the remaining corrections. The drafter uses the target's own head.
 
-As with DFly2, the attention's gate and output and the MLP matrices are rounded to Q4_0 on load and the other projections
-to Q8_0. The KV expansion stays BF16. The drafter then takes 0.56 GiB of GPU memory instead of 1.59 GiB in BF16, which
+For BF16 packs the loader rounds the head to Q8_0. It rounds the drafter's attention gate, attention output and MLP
+matrices to Q4_0 and other projections to Q8_0. The KV expansion stays BF16. The drafter then takes 0.56 GiB of GPU memory instead of 1.59 GiB in BF16, which
 made decoding about 7% faster with no measurable loss in acceptance.
 The target checks every draft, so the drafter's rounding affects speed only. Packs converted earlier need no rebuild.
+
+### Packs with a Q8_0 GGUF drafter
+
+A Hy4.1 `.basalt` pack can also carry a native IQ4_XS output head and a complete Q8_0 DFly2.1 GGUF in its
+`dfly` section. Run it with the same options. The loader reads the format from the pack, including when
+different layers use different IQ expert types. The [BF16 conversion](#convert-from-bf16) still takes a
+safetensors drafter. The engine expects a packed model file.
+
+For pack writers, set `meta.dfly2.format` to `gguf-q8_0`. Keep the DFly2.1 layer and token fields and index
+each tensor by its DFly name, with `dtype`, outermost-first `shape`, `bytes` and a 32-byte-aligned `offset`
+from the start of the GGUF, including its header. Each layer has separate `self_attn.k_b_proj.weight`
+and `self_attn.v_b_proj.weight` tensors of shape `[32, 512, 192]` and `[32, 256, 512]` in place of
+`self_attn.kv_b_proj.weight`. All 55 projections are Q8_0. The other 41 tensors, including the confidence
+head, are F32. See [precision](../precision/hy41-flash.md#native-iq4_xs-head-and-q8_0-drafter).
 
 ## Speed
 

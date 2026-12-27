@@ -12,6 +12,13 @@ namespace basalt::models::hy4flash {
 using core::Json;
 using namespace basalt::model::pack_json;
 
+bool TensorRef::valid_head(const Geometry& g) const {
+    if (shape.size() != 2 || shape[0] != (uint64_t) g.n_embd || shape[1] != (uint64_t) g.n_vocab) return false;
+    if (type == kTypeBF16) return shape[0] % 32 == 0 && bytes == shape[0] * shape[1] * 2;
+    if (type != GGML_TYPE_IQ4_XS || g.n_embd % ggml_blck_size(GGML_TYPE_IQ4_XS)) return false;
+    return bytes == ggml_row_size(GGML_TYPE_IQ4_XS, g.n_embd) * shape[1];
+}
+
 // Each MMQ batch reads one layer. Its gate/up and down steps must both be whole blocks.
 // Plain v8 experts have the layer's types. EXL3 and STQ stage byte blobs without MMQ.
 size_t ExpertLayer::stage_stride() const {
@@ -249,6 +256,14 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         const Json* off = t.get("offset");
         if (!off || !off->is_number() || off->neg) {
             err = path + ": tensor " + name + " has no offset";
+            return false;
+        }
+        if (off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
+            err = path + ": tensor " + name + " exceeds section " + section;
+            return false;
+        }
+        if (name == "output.weight" && !r.valid_head(g)) {
+            err = path + ": expected a BF16 or IQ4_XS output.weight with one embedding-width row per token";
             return false;
         }
         r.offset = sec->offset + off->u64();

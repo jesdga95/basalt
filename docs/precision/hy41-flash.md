@@ -3,6 +3,13 @@
 How Hy4.1-flash compares with its BF16 reference. Guide: [Hy4.1-flash](../models/hy41-flash.md). Rounding by stage and the
 cache row layouts are shared with [Hy4-flash](hy4-flash.md). The figures use [wikitext KLD](quality.md#wikitext-kld).
 
+## Native IQ4_XS head and Q8_0 drafter
+
+For [packs with a GGUF drafter](../models/hy41-flash.md#packs-with-a-q8_0-gguf-drafter), both the target and DFly2.1
+read the IQ4_XS head directly. The loader keeps the drafter's Q8_0 projections, including the separate key and value
+matrices, and its F32 vectors. It performs no second quantization. The target head affects the model's logits,
+so agreement measured on packs with a BF16 source head does not establish agreement for an IQ4_XS head.
+
 ## Against the BF16 reference
 
 Use the [Hy4.1 BF16 reference](https://huggingface.co/datasets/jabbatheduck/basalt-kld/tree/a9683535040db0329dc217f9b307b1bec4125136)

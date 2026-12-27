@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
         cudaMalloc(&head, q.size());
         basalt::core::device_copy(head, q.data(), q.size(), cudaMemcpyHostToDevice);
     }
-    w.head_q8 = head;
+    w.head = head;
     if (!w.pack_screen(nullptr, err)) { std::printf("%s\n", err.c_str()); return 1; }
     const DflyTensor& ew = embed.t.at("model.embed_tokens.weight");
     const int E = d.E;

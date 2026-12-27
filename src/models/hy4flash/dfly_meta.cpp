@@ -7,12 +7,21 @@
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/pack_json.hpp"
+#include "basalt/models/hy4flash/dfly_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 
 namespace basalt::models::hy4flash {
+
+core::Conv DflySpec::conversion(bool gguf_q8) const {
+    if (gguf_q8) return core::Conv::Copy;
+    if (f32) return core::Conv::Bf16ToF32;
+    if (q4) return core::Conv::Bf16ToQ4_0;
+    if (q8) return core::Conv::Bf16ToQ8_0;
+    return core::Conv::Copy;
+}
 
 uint64_t DflySpec::elems() const {
     uint64_t n = 1;
@@ -27,7 +36,7 @@ using namespace basalt::model::pack_json;
 
 }  // namespace
 
-bool parse_dfly_meta(const Json& d, uint64_t section_offset, DflyPack& out, std::string& err) {
+bool parse_dfly_meta(const Json& d, uint64_t section_offset, uint64_t section_bytes, DflyPack& out, std::string& err) {
     out = DflyPack{};
     if (!d.is_object()) return true;
     auto num = [&](const char* k, double dflt) {
@@ -43,6 +52,16 @@ bool parse_dfly_meta(const Json& d, uint64_t section_offset, DflyPack& out, std:
         }
         m.lc_rank = 128;
         m.vocab = 120832;
+    }
+    const Json* fmt = d.get("format");
+    m.gguf_q8 = fmt && fmt->s == "gguf-q8_0";
+    if (fmt && !m.gguf_q8 && fmt->s != "safetensors") {
+        err = "meta.dfly2: unknown drafter format";
+        return false;
+    }
+    if (m.gguf_q8 && !m.lc_rank) {
+        err = "GGUF Q8_0 drafting requires DFly2.1";
+        return false;
     }
     m.mask_id = (int) num("mask_token_id", -1);
     m.topk = (int) num("target_index_topk", 2048);
@@ -64,19 +83,31 @@ bool parse_dfly_meta(const Json& d, uint64_t section_offset, DflyPack& out, std:
     }
     for (const auto& [name, t] : tj->members) {
         const Json* dt = t.get("dtype");
-        if (!dt || dt->s != "BF16") {
-            err = "meta.dfly2: " + name + " is not BF16";
+        if (!dt || (m.gguf_q8 ? (dt->s != "Q8_0" && dt->s != "F32") : dt->s != "BF16")) {
+            err = "meta.dfly2: " + name + (m.gguf_q8 ? " is not Q8_0 or F32" : " is not BF16");
             return false;
         }
         DflyTensor r;
         const Json *off = t.get("offset"), *by = t.get("bytes"), *sh = t.get("shape");
-        if (!off || !by || !sh || !sh->is_array()) {
-            err = "meta.dfly2: " + name + " has no offset, bytes or shape";
+        if (!off || off->type != Json::Type::Int || off->neg || !by || by->type != Json::Type::Int || by->neg ||
+            !sh || !sh->is_array()) {
+            err = "meta.dfly2: " + name + " has no valid offset, bytes or shape";
             return false;
         }
+        if (off->u64() > section_bytes || by->u64() > section_bytes - off->u64() || (m.gguf_q8 && off->u64() % 32)) {
+            err = "meta.dfly2: " + name + " has an invalid section range or alignment";
+            return false;
+        }
+        r.q8 = dt->s == "Q8_0";
         r.offset = section_offset + off->u64();
         r.bytes = by->u64();
-        for (const Json& x : sh->items) r.shape.push_back(x.u64());
+        for (const Json& x : sh->items) {
+            if (x.type != Json::Type::Int || x.neg) {
+                err = "meta.dfly2: " + name + " has an invalid dimension";
+                return false;
+            }
+            r.shape.push_back(x.u64());
+        }
         out.tensors.emplace(name, std::move(r));
     }
     out.present = true;
@@ -88,22 +119,29 @@ std::vector<DflySpec> dfly_specs(const DflyDims& d) {
     std::vector<DflySpec> v;
     auto add = [&](std::string n, std::vector<uint64_t> s, bool f32 = false) { v.push_back({std::move(n), std::move(s), f32, false}); };
     auto q8 = [&](std::string n, std::vector<uint64_t> s) { v.push_back({std::move(n), std::move(s), false, true}); };
-    auto q4 = [&](std::string n, std::vector<uint64_t> s) { v.push_back({std::move(n), std::move(s), false, false, true}); };
+    auto compact = [&](std::string n, std::vector<uint64_t> s) {
+        v.push_back({std::move(n), std::move(s), false, d.gguf_q8, !d.gguf_q8});
+    };
     for (int i = 0; i < d.layers; ++i) {
         const std::string p = std::to_string(i) + ".";
         add(p + "input_layernorm.weight", {E}, true);
         add(p + "post_attention_layernorm.weight", {E}, true);
-        q4(p + "mlp.gate_proj.weight", {F, E});
-        q4(p + "mlp.up_proj.weight", {F, E});
-        q4(p + "mlp.down_proj.weight", {E, F});
+        compact(p + "mlp.gate_proj.weight", {F, E});
+        compact(p + "mlp.up_proj.weight", {F, E});
+        compact(p + "mlp.down_proj.weight", {E, F});
         q8(p + "self_attn.q_a_proj.weight", {Q, E});
         add(p + "self_attn.q_a_layernorm.weight", {Q}, true);
         q8(p + "self_attn.q_b_proj.weight", {H * 256, Q});
         q8(p + "self_attn.kv_a_proj_with_mqa.weight", {576, E});
         add(p + "self_attn.kv_a_layernorm.weight", {512}, true);
-        add(p + "self_attn.kv_b_proj.weight", {H * 448, 512});
-        q4(p + "self_attn.linear_gate.weight", {H * 256, E});
-        q4(p + "self_attn.o_proj.weight", {E, H * 256});
+        if (d.gguf_q8) {
+            q8(p + "self_attn.k_b_proj.weight", {H, kDflyRank, kDflyNope});
+            q8(p + "self_attn.v_b_proj.weight", {H, kDflyV, kDflyRank});
+        } else {
+            add(p + "self_attn.kv_b_proj.weight", {H * kDflyKvbHead, kDflyRank});
+        }
+        compact(p + "self_attn.linear_gate.weight", {H * 256, E});
+        compact(p + "self_attn.o_proj.weight", {E, H * 256});
         add(p + "self_attn.post_proj_norm.weight", {E}, true);
         add(p + "self_attn.learnable_sink_param", {H}, true);
     }
@@ -154,14 +192,21 @@ bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDim
         err = "dfly: unexpected Hy4.1 drafter geometry";
         return false;
     }
-    for (const DflySpec& s : dfly_specs(d)) {
+    const auto specs = dfly_specs(d);
+    if (d.gguf_q8 && tensors.size() != specs.size()) {
+        err = "dfly: unexpected GGUF tensor count";
+        return false;
+    }
+    for (const DflySpec& s : specs) {
         auto it = tensors.find(s.name);
         if (it == tensors.end()) {
             err = "dfly: no tensor " + s.name;
             return false;
         }
-        if (it->second.shape != s.shape || it->second.bytes != s.elems() * 2) {
-            err = "dfly: tensor " + s.name + " has another shape than the drafter's";
+        const DflyTensor& t = it->second;
+        if ((d.gguf_q8 && t.q8 != s.q8) || t.shape != s.shape || !s.whole_rows() ||
+            t.bytes != (d.gguf_q8 ? s.bytes() : s.elems() * 2)) {
+            err = "dfly: wrong type, shape or byte count for " + s.name;
             return false;
         }
     }

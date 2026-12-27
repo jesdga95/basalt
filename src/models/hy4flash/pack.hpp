@@ -30,12 +30,16 @@ struct Geometry {
     int head_dim() const { return qk_dim; }
 };
 
+constexpr int kTypeBF16 = 30;
+
 struct TensorRef {
     std::string name;
     int type = 0;
     std::vector<uint64_t> shape;   ///< GGUF order, innermost first
     uint64_t offset = 0;           ///< absolute file offset
     uint64_t bytes = 0;
+
+    bool valid_head(const Geometry& g) const;
 };
 
 struct ExpertLayer {

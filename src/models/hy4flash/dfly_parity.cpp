@@ -613,7 +613,7 @@ void test_block(bool lc) {
     head.q8.resize((size_t) d.vocab * E / 32 * 34);   // the drafts' head, as the loader rounds it (core::Conv::Bf16ToQ8_0)
     basalt::core::quantize_bf16_q8_0(head.bits.data(), head.bits.size(), head.q8.data());
     void* dhead_q8 = upload(head.q8);
-    w.head_q8 = dhead_q8;
+    w.head = dhead_q8;
     CHECK(w.pack_screen(nullptr, err));
     const Mat proxy = lc ? Mat{} : screen_head(head, w.head_screen);
     std::vector<float> embed((size_t) d.vocab * E);
