@@ -19,6 +19,7 @@
 #include <cstdlib>
 
 #include "iq_kernels_mma_common.cuh"
+#include "iq3_mma.cuh"
 #include "iq2xs_mma.cuh"
 #include "iq2s_mma.cuh"
 #include "q4k_mma.cuh"
@@ -81,6 +82,27 @@ int mmvq_mma_sms() {
 }
 
 bool iq_mmvq_mma_available() { return mmvq_mma_sms() > 0; }
+
+bool iq3_mmvq_aligned(int type, const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                      void* stream) {
+    if ((type != 21 && type != 18) || ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 ||
+        ld < N || ld > INT32_MAX || (((uintptr_t) weights | (uintptr_t) x) & 15) || iq_old_kernels() ||
+        !mmvq_mma_sms())
+        return false;
+    auto kernel = type == 21 ? mmvq_iq3_mma_kernel<2, true, 21> : mmvq_iq3_mma_kernel<2, true, 18>;
+    const size_t rb = iq_row_bytes(type, K);
+    for (int col = 0; col < ncols; ) {
+        // Keep the last two columns together when a full tile would leave one.
+        const int left = ncols - col;
+        const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
+        const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
+        launch_pdl(kernel, dim3((unsigned) (N / 32)), dim3(256), 0, (cudaStream_t) stream,
+                   (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        col += n;
+    }
+    check("iq3_mmvq_aligned");
+    return true;
+}
 
 bool iq2xs_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
                         void* stream) {

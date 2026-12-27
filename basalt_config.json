@@ -1,0 +1,15 @@
+{
+  "server": {
+    "model": "/home/pseudobacon/ai/models/Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt",
+    "gpu": "0",
+    "port": 8000,
+    "reasoning-budget-tokens": 32768
+  },
+  "engine": {
+    "expert-cache": "auto",
+    "prefill": "auto",
+    "kv": "int8",
+    "resident-experts": true,
+    "max-context": 262144
+  }
+}

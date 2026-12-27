@@ -54,6 +54,10 @@ bool q6k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N
 /// True if this device runs the int8 tensor-core mmvq kernels (the aligned entry points above).
 bool iq_mmvq_mma_available();
 
+/// IQ3_S and IQ3_XXS on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
+bool iq3_mmvq_aligned(int type, const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                      void* stream);
+
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32.  `scale` (device, NVFP4 only): the
 /// matrix's FP32 scale, applied in fp32 before the fp16 rounding.
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream,

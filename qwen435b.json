@@ -1,0 +1,25 @@
+{
+  "engine": {
+    "spec": 16,
+    "vram-reserve-mib": 300
+  },
+  "models": [
+    {
+      "alias": "jesdga/Qwen4-35B-A3B-NVFP4.basalt",
+      "model": "~/ai/models/Qwen4-35B-A3B-NVFP4.basalt",
+      "gpu": "0",
+      "kv": "nvfp4",
+      "max-context": 262144,
+      "ple-io": "ram",
+      "vision": "dynamic"
+    }
+  ],
+  "server": {
+    "host": "0.0.0.0",
+    "request-lines": true
+  },
+  "version": 2
+}
+
+
+

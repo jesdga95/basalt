@@ -1,0 +1,18 @@
+{
+  "server": {
+    "model": "~/ai/models/Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt",
+    "alias": "qwen3.8-qfn",
+    "host": "0.0.0.0",
+    "request-lines": true
+  },
+  "engine": {
+    "max-context": 155000,
+    "kv": "k8v4",
+    "expert-profile-save": "/cache/coding-experts.prof",
+    "prompt-cache": 12,
+    "prompt-cache-every": 8192,
+    "conversation-cache-min-tokens": 4096,
+    "conversation-cache-disk-mib": 16384,
+    "conversation-cache-dir": "/cache/coding-conversations"
+  }
+}

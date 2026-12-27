@@ -1,0 +1,23 @@
+{
+  "engine": {
+    "conversation-cache-dir": "/cache/coding-conversations",
+    "conversation-cache-disk-mib": 16384,
+    "conversation-cache-min-tokens": 4096,
+    "expert-profile-save": "/cache/coding-experts.prof",
+    "prompt-cache": 12,
+    "prompt-cache-every": 8192
+  },
+  "models": [
+    {
+      "alias": "qwen3.8-qfn",
+      "kv": "k8v4",
+      "max-context": 155000,
+      "model": "~/ai/models/Qwen3.8-FN-UD-IQ3_XXS.basalt"
+    }
+  ],
+  "server": {
+    "host": "0.0.0.0",
+    "request-lines": true
+  },
+  "version": 2
+}

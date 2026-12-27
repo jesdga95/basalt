@@ -1,0 +1,21 @@
+{
+  "engine": {
+    "spec": 16,
+    "vram-reserve-mib": 300
+  },
+  "models": [
+    {
+      "alias": "jesdga/Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50",
+      "model": "~/ai/models/Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt",
+      "gpu": "0",
+      "kv": "nvfp4",
+      "max-context": 229376,
+      "vision": "off"
+    }
+  ],
+  "server": {
+    "host": "0.0.0.0",
+    "request-lines": true
+  },
+  "version": 2
+}

@@ -1,0 +1,20 @@
+{
+  "engine": {
+    "spec": 4
+  },
+  "models": [
+    {
+      "alias": "jesdga/Mistral-5-Nano-Preview-MXFP4.basalt",
+      "model": "~/ai/models/Mistral-5-Nano-Preview-MXFP4.basalt",
+      "max-context": 262144,,
+      "vision": "off"
+    }
+  ],
+  "server": {
+    "host": "0.0.0.0"
+  },
+  "version": 2
+}
+
+
+
