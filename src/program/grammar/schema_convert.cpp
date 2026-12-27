@@ -2,6 +2,8 @@
 #include "schema_convert_internal.hpp"
 #include "basalt/log.hpp"
 
+#include <atomic>
+
 namespace basalt::program::grammar {
 
 std::string SchemaConverter::Impl::class_hex_escape(uint32_t cp) {
@@ -221,8 +223,10 @@ void SchemaConverter::check_errors() {
     if (!impl_->errors.empty()) {
         throw std::invalid_argument("JSON schema conversion failed:\n" + join(impl_->errors, "\n"));
     }
-    // Warn once for the whole grammar without logging request text.
-    if (impl_->skipped_pattern) {
+    // The fallback is conservative: this converter matches JSON source spellings, not decoded string
+    // values. Warn once per process, not once per request, and never log request text.
+    static std::atomic<bool> warned{false};
+    if (impl_->skipped_pattern && !warned.exchange(true, std::memory_order_relaxed)) {
         basalt::log::warn("basalt grammar", "unsupported JSON Schema pattern, accepting any string for affected fields");
     }
 }
