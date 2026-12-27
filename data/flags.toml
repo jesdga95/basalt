@@ -306,7 +306,7 @@ mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qw
 mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"
 mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next only. Caps the MTP's own windows."}
 lptune.flag = {models = ["qwen4exp", "qwen35"]}
-lptune.help = "serve Qwen4-35B or Qwen3.8-27B with LPTune, prompt caching, one edit per response"
+lptune.help = "serve supported recurrent-state models with LPTune, prompt caching, one edit per response"
 lptune.doc = {type = "switch", default = "off", text = "Qwen4-35B or Qwen3.8-27B on one GPU. Applies one live recurrent edit per response and reuses only matching prefill checkpoints."}
 lptune-file.flag = {by_hand = true, value = "FILE", type = "string", models = ["qwen4exp", "qwen35"]}
 lptune-file.help = "verified LPTune safetensors file (default lptune.safetensors beside the pack)"
