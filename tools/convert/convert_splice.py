@@ -21,19 +21,19 @@ from model_file import TENSOR_ALIGN, ModelFile, Stream, append_section, undo_app
 from convert_job import Job, die, source_record  # noqa: E402
 
 
-def check_dspark(path: Path) -> None:
+def check_dspark(path: Path, *, stream=None) -> None:
     """Stops on what the engine's drafter cannot read: another architecture, or dense tensors no decode kernel reads."""
     from gguf_reader import GGUFFile
     if not path.is_file():
         die(f"missing input: {path}")
     try:
-        g = GGUFFile(path)
+        g = GGUFFile(path, stream=stream)
     except (ValueError, KeyError, struct.error) as e:
         die(f"{path}: {e}")
     if g.metadata.get("general.architecture") != "dflash":
         die(f"{path} is not a DSpark (dflash) drafter GGUF")
     for t in g.tensors:
-        if t.name == "fc.weight" and t.type_name in ("BF16", "F16", "F32"):
+        if t.name == "fc.weight" and t.type_name in ("F16", "F32"):
             die(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take the Q8_0 drafter")
 
 
@@ -638,8 +638,9 @@ def add_dspark(a) -> None:
             raise ValueError(f"missing input: {dspark}")
         with dspark.open("rb") as f:
             before = os.fstat(f.fileno())
-            check_dspark(dspark)
-            draft = source_record(dspark)
+            check_dspark(dspark, stream=f)
+            draft = source_record(dspark, stream=f)
+            f.seek(0)
             digest = hashlib.file_digest(f, "sha256").digest()
             after = dspark.stat()
             if (not os.path.samestat(before, after) or before.st_size != after.st_size
@@ -653,7 +654,7 @@ def add_dspark(a) -> None:
         meta["dspark"] = dspark_record(draft["size"])
         new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir,
-                       expected_source=(draft["size"], digest), expected_meta=m.sections["meta"][2])
+                       expected_source=(draft["size"], digest), expected_header=m.header)
     except (ValueError, KeyError, OSError, struct.error) as e:
         die(f"cannot add DSpark to {pack}: {e}")
     m = ModelFile(str(pack))

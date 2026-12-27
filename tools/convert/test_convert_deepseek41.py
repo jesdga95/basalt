@@ -307,11 +307,11 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertNotIn("dspark/gguf", m.names())
         self.assertNotIn("dspark", json.loads(m.read("meta")))
 
-    def test_foreign_or_bf16_dspark_is_refused(self):
+    def test_foreign_or_f16_dspark_is_refused(self):
         with self.assertRaises(SystemExit):
             convert.convert(self.args(dspark=str(self.gguf)))
         with self.assertRaises(SystemExit):
-            convert.convert(self.args(dspark=str(self.drafter(fc="BF16"))))
+            convert.convert(self.args(dspark=str(self.drafter(fc="F16"))))
 
     def into_args(self, **kw):
         d = dict(into=str(self.t / "out.basalt"), dspark=None, undo_dir=str(self.t / "undo"), roll_back=False)
@@ -397,11 +397,52 @@ class DeepSeek41Test(unittest.TestCase):
                     replacement.replace(draft)
                     return append(*args, **kwargs)
 
-                options = self.into_args(dspark=str(draft), undo_dir=str(self.t / f"undo-{len(extra)}"))
+                options = self.into_args(dspark=str(draft))
                 with patch.object(convert_splice, "append_section", change_input):
                     with self.assertRaisesRegex(SystemExit, "changed"):
                         convert_splice.add_dspark(options)
                 self.assertEqual(pack.read_bytes(), initial)
+                self.assertFalse(Path(options.undo_dir).exists())
+        draft.write_bytes(original)
+        convert_splice.add_dspark(options)
+        self.assertEqual(ModelFile(str(pack)).read("dspark/gguf"), original)
+
+    def test_append_refuses_changed_section_table_with_unchanged_meta(self):
+        draft = self.drafter()
+        pack, other = self.t / "out.basalt", self.t / "other.basalt"
+        for path, data in ((pack, b"one"), (other, b"two")):
+            writer = model_file.ModelWriter(str(path))
+            writer.add_bytes("other", data)
+            writer.add_bytes("meta", b'{"arch":"deepseek41","sources":[]}')
+            writer.close()
+        expected = other.read_bytes()
+
+        def replace_pack(*args, **kwargs):
+            other.replace(pack)
+            return model_file.append_section(*args, **kwargs)
+
+        with patch.object(convert_splice, "append_section", replace_pack):
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                convert_splice.add_dspark(self.into_args(dspark=str(draft)))
+        self.assertEqual(pack.read_bytes(), expected)
+        self.assertTrue(ModelFile(str(pack)).verify("other"))
+        self.assertFalse((self.t / "undo").exists())
+
+    def test_append_checks_and_hashes_one_open_drafter(self):
+        draft = self.drafter(fc="BF16")
+        convert.convert(self.args())
+        original_open = Path.open
+        opens = []
+
+        def count_opens(path, *args, **kwargs):
+            if path == draft:
+                opens.append(path)
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", count_opens):
+            convert_splice.add_dspark(self.into_args(dspark=str(draft)))
+        self.assertEqual(opens, [draft])
+        self.assertTrue(ModelFile(str(self.t / "out.basalt")).verify("dspark/gguf"))
 
     def test_append_refuses_a_different_base_after_preflight(self):
         draft = self.drafter()
