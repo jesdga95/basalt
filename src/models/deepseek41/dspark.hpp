@@ -1,5 +1,5 @@
 // src/models/deepseek41/dspark.hpp - the DSpark drafter: three DeepSeek-V4.1 stages (window-only attention, 128 routed
-// MXFP4 experts with top-3 and a shared expert, single-pass hyper-connections), a block-parallel pass over
+// MXFP4 or IQ2_XXS experts with top-3 and a shared expert, single-pass hyper-connections), a block-parallel pass over
 // [anchor, mask x4], and the Markov and confidence heads. It shares the main model's token embedding and output matrix.
 //
 // The main model hands it, for every committed position, the mean over the four hyper-connection streams of the inputs

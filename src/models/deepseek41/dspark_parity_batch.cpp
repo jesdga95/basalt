@@ -2,6 +2,7 @@
 #include "dspark_parity_util.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
@@ -24,6 +25,62 @@ using dstest::check;
 using dstest::Dev;
 
 namespace dspark_parity_detail {
+
+void dspark_iq2_replay(const basalt::kernels::NativeExpertLayout& layout, const Dev<uint8_t>& dw,
+                      const Dev<uint8_t>& dxq, const Dev<uint8_t>& dgroup, const Dev<uint8_t>& scratch,
+                      const Dev<float>& out, Dev<int32_t>& droutes, const std::vector<int32_t>& ids,
+                      const std::vector<int32_t>& live, const std::vector<float>& got, cudaStream_t stream) {
+    const int batch_tokens = (int) live.size() * kT;
+    const auto check_replay = [&](int tokens, int live_stride, int route_offset, const uint8_t* input,
+                                  const std::vector<int32_t>& partial, const float* expected, const char* label) {
+        const int pairs = tokens * kK;
+        const size_t count = (size_t) pairs * kOut;
+        const std::vector<float> zeros(count);
+        Dev<int32_t> mask(partial);
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t replay = nullptr;
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "IQ2 capture begin");
+        dspark_moe_group(droutes.p + route_offset, tokens, kK, mask.p, live_stride, dgroup.p, stream);
+        dspark_moe_native_grouped(layout, dw.p, input, dgroup.p, pairs, true, scratch.p, out.p, stream);
+        check(cudaStreamEndCapture(stream, &graph), "IQ2 capture end");
+        check(cudaGraphInstantiate(&replay, graph, 0), "IQ2 graph instantiate");
+
+        const auto launch = [&] {
+            check(cudaMemsetAsync(out.p, 0x55, count * sizeof(float), stream), "IQ2 masked output poison");
+            check(cudaGraphLaunch(replay, stream), "IQ2 replay");
+            check(cudaStreamSynchronize(stream), "IQ2 graph sync");
+            return out.down();
+        };
+        const auto mixed = launch();
+        mask.up(std::vector<int32_t>(partial.size(), 0));
+        const auto inactive = launch();
+        mask.up(partial);
+        auto alternate = ids;
+        for (int p = route_offset; p < route_offset + pairs; p += kK)
+            std::rotate(alternate.begin() + p, alternate.begin() + p + 1, alternate.begin() + p + kK);
+        droutes.up(alternate);
+        const auto changed = launch();
+        bool routes_updated = true;
+        for (int p = 0; p < pairs; ++p) {
+            const int shifted = p / kK * kK + (p % kK + 1) % kK;
+            routes_updated = std::memcmp(changed.data() + (size_t) p * kOut, expected + (size_t) shifted * kOut,
+                                        (size_t) kOut * sizeof(float)) == 0 && routes_updated;
+        }
+        droutes.up(ids);
+        const auto restored = launch();
+        const bool ok = routes_updated && std::memcmp(mixed.data(), expected, count * sizeof(float)) == 0 &&
+                        std::memcmp(inactive.data(), zeros.data(), count * sizeof(float)) == 0 &&
+                        std::memcmp(restored.data(), expected, count * sizeof(float)) == 0;
+        std::printf("%-22s %s\n", label, ok ? "bitwise" : "FAIL");
+        if (!ok) ++failures;
+        check(cudaGraphExecDestroy(replay), "IQ2 graph execution destroy");
+        check(cudaGraphDestroy(graph), "IQ2 graph destroy");
+    };
+    check_replay(batch_tokens, kT, 0, dxq.p, live, got.data(), "IQ2 block mask replay");
+    constexpr int kSlot = 3;
+    check_replay(kT, 0, kSlot * kT * kK, dxq.p + (size_t) kSlot * basalt::kernels::native_q8_1_bytes(kIn, kT),
+                 {live[kSlot]}, got.data() + (size_t) kSlot * kT * kK * kOut, "IQ2 warp mask replay");
+}
 
 void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd, cudaEvent_t e0, cudaEvent_t e1, const dstest::Dev<uint8_t>& dg, const dstest::Dev<uint8_t>& du, const dstest::Dev<uint8_t>& dd, cudaStream_t qs, int kV, const dstest::Dev<uint16_t>& dw2, const dstest::Dev<float>& dcw) {
     constexpr int kS = kDsparkMaxBatchSlots;
@@ -65,7 +122,7 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         const auto got_pos = dpos_b.down(), got_sel = dsel_b.down(), got_live = dlive_b.down(),
                    got_tok = dtok_b.down();
         const auto got_x = dx_b.down(), ref_x = dx_ref.down(), got_cur = dcur_b.down(), ref_cur = dcur_ref.down();
-        bool ok = got_meta == ref_meta && got_x == ref_x && got_cur == ref_cur;
+        bool ok = got_meta == ref_meta && same_bits(got_x, ref_x) && same_bits(got_cur, ref_cur);
         for (int s = 0; s < kS && ok; ++s) {
             const int32_t* m = hmeta.data() + (size_t) s * kMetaStride;
             for (int t = 0; t < kT; ++t) ok = ok && got_pos[(size_t) s * kT + t] == m[t];
@@ -117,7 +174,7 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         }
         check(cudaStreamSynchronize(qs), "batch moe live");
         const auto bo = bdout.down(), so = sdout.down();
-        bool mok = bo == so;
+        bool mok = same_bits(bo, so);
         // Also verify grouped cp.async MoE with per-slot live_stride (S=4, pairs=60 -> block grouping path)
         Dev<uint8_t> bgws(dspark_moe_group_workspace_bytes()), gdhq(bdhq.n);
         Dev<float> gdout(bdout.n);
@@ -126,7 +183,7 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dbxq.p, bgws.p, kMS * kT * kK, 10.f, gdhq.p, qs);
         dspark_moe_down_grouped(dd.p, kFF, kOut, gdhq.p, bgws.p, kMS * kT * kK, true, gdout.p, qs);
         check(cudaStreamSynchronize(qs), "batch grouped moe live");
-        mok = mok && gdout.down() == so;
+        mok = mok && same_bits(gdout.down(), so);
         std::printf("%-22s %s\n", "batch moe live_stride", mok ? "bitwise" : "FAIL");
         if (!mok) ++failures;
     }
