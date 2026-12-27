@@ -347,18 +347,6 @@ class DeepSeek41Test(unittest.TestCase):
         convert.add_dspark(self.into_args(roll_back=True))
         self.assertEqual(pack.read_bytes(), before)
 
-    def test_adding_refuses_what_does_not_fit(self):
-        d = self.drafter()
-        convert.convert(self.args(dspark=str(d)))
-        pack = self.t / "out.basalt"
-        original = pack.read_bytes()
-        with patch.object(convert_splice, "check_dspark") as preflight:
-            with self.assertRaisesRegex(SystemExit, "already has a dspark/gguf section"):
-                convert.add_dspark(self.into_args(dspark=str(d)))
-            preflight.assert_not_called()
-        self.assertEqual(pack.read_bytes(), original)
-        self.assertFalse((self.t / "undo").exists())
-
     def test_adding_refuses_corrupt_target_metadata_before_draft_preflight(self):
         convert.convert(self.args())
         pack = self.t / "out.basalt"
@@ -454,6 +442,18 @@ class DeepSeek41Test(unittest.TestCase):
                     continue
                 convert_splice.add_dspark(options)
                 self.assertEqual(json.loads(ModelFile(str(path)).read("meta"))["sources"], [record])
+
+    def test_adding_refuses_what_does_not_fit(self):
+        d = self.drafter()
+        convert.convert(self.args(dspark=str(d)))
+        pack = self.t / "out.basalt"
+        original = pack.read_bytes()
+        with patch.object(convert_splice, "check_dspark") as preflight:
+            with self.assertRaisesRegex(SystemExit, "already has a dspark/gguf section"):
+                convert.add_dspark(self.into_args(dspark=str(d)))
+            preflight.assert_not_called()
+        self.assertEqual(pack.read_bytes(), original)
+        self.assertFalse((self.t / "undo").exists())
 
     def test_foreign_mmproj_is_refused(self):
         with self.assertRaises(SystemExit):
