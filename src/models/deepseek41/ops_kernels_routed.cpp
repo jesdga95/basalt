@@ -811,13 +811,14 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
 }
 
 bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err) {
-    auto W = [&](const char* s) { return m_.tensor(il, s); };
+    auto W = [&](const char* s) { return m_.tensor_r(card_, il, s); };
     const DevTensor *gt = W("ffn_gate_shexp.weight"), *up = W("ffn_up_shexp.weight"), *dn = W("ffn_down_shexp.weight");
     if (!gt || !up || !dn) {
         err = "deepseek41: layer " + std::to_string(il) + " lacks shared expert tensors";
         return false;
     }
-    const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
+    // gpu-mode tensor: the rank's half of the shared expert's hidden rows (its partial of the output)
+    const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1) / (m_.tensor_mode() ? 2 : 1);
     kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
     if (gt->type == 46 && up->type == 46) {
         kernels::native_mxfp8_mmvq_pair(gt->ptr, up->ptr, sh_q1_, sh_g_, sh_u_, kAttnEmbd, nf, T, stream);

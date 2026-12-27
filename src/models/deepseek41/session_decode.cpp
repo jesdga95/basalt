@@ -324,7 +324,7 @@ bool Session::fail(const std::string& s) {
 }
 
 const float* Session::wf(int layer, const char* suffix) {
-    const DevTensor* t = m_.tensor(layer, suffix);
+    const DevTensor* t = m_.tensor_r(tp_ ? card_ : 0, layer, suffix);   // a split's cards read the one tensor
     return t ? (const float*) t->ptr : nullptr;
 }
 

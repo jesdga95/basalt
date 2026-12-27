@@ -56,7 +56,7 @@ bool Session::engram_rows_of(size_t k, int T, std::string& err) {
 // Their projection by layer il's Engram matrix into `ekv`: the mapped rows `erow` and its scratch `q8`, all on the
 // card current (in a batch, resolved from the session that owns this layer's rows).
 bool Session::engram_project_of(int il, int T, void* s, float* erow, void* q8, float* ekv) {
-    const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
+    const DevTensor* kvw = m_.tensor_r(tp_ ? card_ : 0, il, "engram_kv.weight");
     if (!kvw) return false;
     const int n_cols = m_.pack().engram.hash.n_cols();
     dense_f32(*kvw, erow, q8, ekv, n_cols * 256, (int) (5 * g_.n_embd), T, s);
@@ -110,14 +110,14 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         const std::vector<int>& el = m_.pack().engram.layers;
         for (size_t k = 0; k < el.size(); ++k) {
             if (el[k] != il) continue;
-            const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
+            const DevTensor* gw = m_.tensor_r(tp_ ? card_ : 0, il, "engram_gate.weight");
             if (!gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
             EngramArgs ea;
             ea.n_embd = (int) n;
             engram_apply(ekv_[k], (const float*) gw->ptr, nullptr, T, ea, x_, st);
         }
     }
-    if (drafter_) {
+    if (drafter_ && !(tp_ && card_ == 1)) {   // tensor mode: rank 0's rows are the drafter's
         const int slot = drafter_->feature_slot(il);
         if (slot >= 0) dspark_hc_mean(x_, T, (int) n, dfeat_ + (size_t) slot * n, drafter_->feature_floats(), st);
     }
@@ -140,7 +140,9 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
 
     // each sublayer's mixes run beside its collapse: only its expansion reads them (captured after the collapse, so a
     // graph launch starts the collapse's branch first)
-    const kernels::PdlScope pdl_layer(true, true);
+    // tensor mode launches plain: an all-reduce that starts its dependents early would leave them waiting on the card
+    // while the other rank, or the peer's expert share there, still runs
+    const kernels::PdlScope pdl_layer(!tp_, true);
     DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
     if (pre_prev) {
         hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps,
@@ -163,6 +165,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     if (T == 1 ? !ops_->attention(il, pos, token, normed_, attn_out_, st, err_)
                : !ops_->attention_window(il, T, normed_, attn_out_, st, err_))
         return false;
+    // tensor mode: each rank's half of the heads' projection, summed on both (the same bits on each)
+    if (tp_) kernels::tp_allreduce_f32(attn_out_, attn_out_, T * (int) n, tp_sync_[card_], st);
     dump("attn_out", il, pos, attn_out_, n * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
     hc_post(attn_out_, x_, coef_a_, kHcCoef, T, (int) n, x2_, st);
@@ -181,6 +185,10 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps,
                     dump_dir_.empty() ? nullptr : cur_, normed_, st);
     dump("hc_ffn_pre", il, pos, cur_, n * sizeof(float));
+    if (tp_ && card_ == 1) {   // tensor mode: rank 1 adds its half of the shared expert; the routing is rank 0's
+        DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+        return T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_) : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_);
+    }
     // the routed experts' rows go out beside the router; the ids follow both
     {
         const kernels::PdlScope pdl_off(false);
@@ -218,6 +226,8 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
         dump("ffn_shexp", il, pos, sh_out_, n * sizeof(float));
         add(moe_out_, sh_out_, ffn_sum_, (int) n, st);
     }
+    // tensor mode: rank 0's routed sum with its shared half, rank 1's shared half
+    if (tp_) kernels::tp_allreduce_f32(card_ == 0 ? ffn_sum_ : sh_out_, ffn_sum_, T * (int) n, tp_sync_[card_], st);
     hc_post(ffn_sum_, x2_, coef_f_[il & 1], kHcCoef, T, (int) n, x_, st);
     ops_->adapt_window(il, At::Stream, x_, x_, T, st);
     dump("l_out", il, pos, x_, 4 * n * sizeof(float));
@@ -251,13 +261,16 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
 bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
     err_.clear();
     kv_valid_ = std::min(kv_valid_, pos);
-    bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
+    bool ok = flush_features(pos, err_) &&
+              (tp_ ? step_tp(tokens, T, pos, want_out, next, logits_out) : step_impl(tokens, T, pos, want_out, next, logits_out));
     if (ok) kv_valid_ = (int64_t) hist_.size();
     if (ok && drafter_) {
         feat_pos0_ = pos;
         feat_n_ = T;
     }
     if (!ok) {
+        // tensor mode: the pair's waits are released first, so neither rank's drain below waits on the other
+        if (tp_ && !tp_failed() && err_.empty()) err_ = "deepseek41: the tensor-mode ranks no longer agree";
         // Early reads and their deferred projection or deferred peer share may still be in flight.
         for (int c = 0; c < nc_; ++c) {
             ToCard there(*this, c);
@@ -288,6 +301,11 @@ void Session::sync_rewind(int64_t pos) {
         if (!op_[(size_t) c]) continue;
         op_[(size_t) c]->commit_window(pos, stream_);
         if (pos == 0) op_[(size_t) c]->trim_positions();
+    }
+    if (tp_) {   // rank 1's compressor state follows rank 0's
+        ToCard there(*this, 1);
+        op_[1]->commit_window(pos, stream_);
+        if (pos == 0) op_[1]->trim_positions();
     }
     if (pos == 0 && drafter_) drafter_->reset(dwin_);
     if (pos > 0 && (int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
@@ -500,9 +518,17 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         return true;
     }
 
-    // head: collapse with the last FFN's pre-mix, norm, output matrix
+    return emit_head(T, pos, want_out, next, logits_out);
+}
+
+bool Session::emit_head(int T, int64_t pos, bool want_out, int32_t* next, float* logits_out) {
+    const size_t n = (size_t) g_.n_embd;
+    void* st = stream_;
+    (void) want_out;
+    // head: collapse with the last FFN's pre-mix, norm, output matrix (tensor mode: tp_head runs rank 1's half beside
+    // this one, its launches plain: they wait on the other card)
     {
-        const kernels::PdlScope pdl_head(true, true);
+        const kernels::PdlScope pdl_head(!tp_, true);
         hc_pre_rms_norm(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef,
                         (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps,
                         dump_dir_.empty() ? nullptr : cur_, normed_, st);
@@ -510,7 +536,9 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         dump("result_norm", -1, pos, normed_, n * sizeof(float));
         const DevTensor* head = m_.tensor("output.weight");
         if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
-        if (can_use_vhead(T, logits_out != nullptr)) {
+        if (tp_) {
+            if (!tp_head(T)) return false;
+        } else if (can_use_vhead(T, logits_out != nullptr)) {
             kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, T, st);
             kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(),
                                st);

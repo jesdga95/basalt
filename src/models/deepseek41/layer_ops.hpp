@@ -114,6 +114,16 @@ public:
     virtual bool copy_prefix(const LayerOps&, int64_t, void*, void*, std::string& err) { (void) err; return false; }
     virtual bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) positions; (void) kv; (void) err; return true; }
     virtual bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) kv; (void) err; return true; }
+    /// gpu-mode tensor: this rank's caches and rolling state become `src`'s (the other rank's) for positions from..
+    /// positions (the compressed rows from the group `from` falls in, the rolling state whole), once
+    /// `src`'s stream has written them. Both live in memory mapped for their own card only, so each piece goes through
+    /// `bounce` (plain memory on `src`'s card, `bounce_bytes` long): out on `src_stream`, in over the link on `stream`.
+    virtual bool mirror_from(const LayerOps& src, int64_t from, int64_t positions, void* src_stream, void* stream, void* bounce,
+                             size_t bounce_bytes, std::string& err) {
+        (void) src; (void) from; (void) positions; (void) src_stream; (void) stream; (void) bounce; (void) bounce_bytes;
+        err = "deepseek41: this layer ops implementation cannot mirror another rank";
+        return false;
+    }
     /// The rolling attention state (window rings, compressor partial groups): its bytes and where it lives.
     virtual size_t turn_bytes() const { return 0; }
     virtual void turn_regions(std::vector<core::DeviceRegion>& out) const { (void) out; }

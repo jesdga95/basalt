@@ -115,6 +115,8 @@ struct CardScratch {
     int32_t *ids = nullptr, *idn = nullptr, *cand = nullptr, *cand_n = nullptr, *wpos = nullptr;
     float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
     void *sh_q1 = nullptr, *sh_q2 = nullptr;
+    float* tp_q = nullptr;     // gpu-mode tensor: a window's rows of the rank's query heads
+    void* tp_xo = nullptr;     // and the Q8_1 rows of its output groups
     int32_t* ad_rows = nullptr;                      // with adapters: each window row's,
     float* ad_z[3] = {nullptr, nullptr, nullptr};    // and their steps' scratch: the window's stream, the latent's branch, the Engram's stream
     // the experts' staging, made with the card's tier
@@ -212,6 +214,8 @@ public:
     }
     size_t cache_bytes(int64_t positions) const override;
     bool copy_prefix(const LayerOps& from, int64_t positions, void* src_stream, void* dst_stream, std::string& err) override;
+    bool mirror_from(const LayerOps& src, int64_t from, int64_t positions, void* src_stream, void* stream, void* bounce,
+                     size_t bounce_bytes, std::string& err) override;
     bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) override;
     bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) override;
     size_t turn_bytes() const override;
@@ -280,7 +284,15 @@ public:
     bool ensure_staging(std::string& err) override;
     bool ensure_tier(std::string& err);
 
-    core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
+    // gpu-mode tensor: rank 1 runs no expert tier of its own (its card is rank 0's tier's peer)
+    bool tp_rank1() const { return m_.tensor_mode() && card_ == 1; }
+    core::ExpertTier* expert_tier(std::string& err) override {
+        if (tp_rank1()) return nullptr;
+        return ensure_tier(err) ? tier_.get() : nullptr;
+    }
+    /// gpu-mode tensor: the rank's half of the output projections over the MQA result's Q8_1 rows `attn_q8` [R][64 heads]
+    /// (its groups 4r..4r+3 and wo_b's columns of them); `out` is the rank's partial of the attention output.
+    bool attn_out_tp(int il, const void* attn_q8, int R, float* out, void* stream);
     bool stage_rows(int T, const float* x, void* stream, std::string& err) override;
     void set_staged_act(const float* x) override { staged_x_ = x; }
 
@@ -374,7 +386,8 @@ private:
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
-    float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr;
+    float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr, *tp_q_ = nullptr;
+    void* tp_xo_ = nullptr;
     void *sh_q1_ = nullptr, *sh_q2_ = nullptr;
     static constexpr int kPosStride = 4 * kMaxT;   // per layer: pos, window start, window rows, visible compressed rows
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit

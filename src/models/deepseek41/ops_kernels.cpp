@@ -52,7 +52,7 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     st_sc_.assign((size_t) nl, nullptr);
     cws_l_.assign((size_t) nl, nullptr);
     for (int il = 0; il < nl; ++il) {
-        if (m_.card_of(il) != card_) continue;   // a card allocates only the layers it runs (and its streams above)
+        if (!m_.owns(card_, il)) continue;   // a card allocates only the layers it runs (and its streams above)
         // the ring and the compressor's state live with the conversation (fixed regions of the pool)
         ring_[il] = carve((uint64_t) kWindowSlots * win_row_bytes(fmt_));
         if (g_.compress_ratio[(size_t) il] && kv_source(il) == il) {
@@ -107,6 +107,11 @@ bool KernelOps::shared_scratch() {
             !c->alloc((void**) &c->sh_h, (size_t) nf * R * 4) || !c->alloc(&c->sh_q1, kernels::native_q8_1_bytes(kAttnEmbd, R)) ||
             !c->alloc(&c->sh_q2, kernels::native_q8_1_bytes(nf, R)))
             return false;
+        // gpu-mode tensor: the other rank's query heads stay zero in `q` (alloc zeroes it), the attention's sum over
+        // them goes unread
+        if (m_.tensor_mode() && (!c->alloc((void**) &c->tp_q, (size_t) R * kAttnHeads / 2 * kAttnHeadDim * 4) ||
+                                 !c->alloc(&c->tp_xo, kernels::native_q8_1_bytes(kAttnGroupIn, R * kAttnGroups / 2))))
+            return false;
         if (const int rank = g_.adapter_rank; rank > 0) {
             namespace ka = kernels::adapter;
             if (!c->alloc((void**) &c->ad_rows, (size_t) R * 4) || !c->alloc((void**) &c->ad_z[0], ka::scratch_floats(2, R * kHcMult, rank) * 4) ||
@@ -135,6 +140,8 @@ bool KernelOps::shared_scratch() {
     sh_h_ = sc_->sh_h;
     sh_q1_ = sc_->sh_q1;
     sh_q2_ = sc_->sh_q2;
+    tp_q_ = sc_->tp_q;
+    tp_xo_ = sc_->tp_xo;
     return true;
 }
 
@@ -327,6 +334,65 @@ bool KernelOps::restore_cache(void* stream, const std::vector<core::Conversation
     return true;
 }
 
+// gpu-mode tensor: a prompt read on rank 0 leaves rank 1 its compressed rows and its rolling state, copied card to card.
+bool KernelOps::mirror_from(const LayerOps& other, int64_t from, int64_t positions, void* src_stream, void* stream, void* bounce,
+                            size_t bounce_bytes, std::string& err) {
+    const auto* src = dynamic_cast<const KernelOps*>(&other);
+    if (!src || src == this || &src->m_ != &m_ || pk_.size() != src->pk_.size() || positions > src->backed_positions_ ||
+        positions > backed_positions_) {
+        err = "deepseek41: gpu-mode tensor: the ranks' caches do not match";
+        return false;
+    }
+    const auto st = (cudaStream_t) stream, ss = (cudaStream_t) src_stream;
+    const auto copy = [&](void* to, const void* at, size_t bytes) {
+        for (size_t off = 0; off < bytes; off += bounce_bytes) {
+            const size_t n = std::min(bounce_bytes, bytes - off);
+            cudaError_t e;
+            {
+                core::OnDevice there(src->dev_);
+                e = cudaMemcpyAsync(bounce, (const uint8_t*) at + off, n, cudaMemcpyDeviceToDevice, ss);
+                if (e == cudaSuccess) e = cudaStreamSynchronize(ss);
+            }
+            if (e == cudaSuccess) {
+                core::OnDevice here(dev_);
+                e = cudaMemcpyAsync((uint8_t*) to + off, bounce, n, cudaMemcpyDefault, st);
+                if (e == cudaSuccess) e = cudaStreamSynchronize(st);
+            }
+            if (e != cudaSuccess) {
+                err = std::string("deepseek41: gpu-mode tensor: mirror: ") + cudaGetErrorString(e);
+                (void) cudaGetLastError();
+                return false;
+            }
+        }
+        return true;
+    };
+    for (size_t il = 0; il < pk_.size(); ++il) {
+        if (pk_[il].empty() != src->pk_[il].empty()) {
+            err = "deepseek41: gpu-mode tensor: the ranks hold different layers";
+            return false;
+        }
+        if (pk_[il].empty()) continue;
+        // the rows the read wrote: from the compressed group `from` falls in (a group it may have completed) on
+        const uint64_t rows = (uint64_t) rows_of((int) il, positions);
+        const uint64_t g0 = (uint64_t) std::max<int64_t>(0, from) / (uint64_t) g_.compress_ratio[il];
+        const uint64_t r0 = std::min<uint64_t>(rows, g0 > 0 ? g0 - 1 : 0);   // one group before: an overlapping window's row
+        if (!copy(comp_kv_[il] + r0 * lat_b_, src->comp_kv_[il] + r0 * lat_b_, (rows - r0) * lat_b_) ||
+            !copy(comp_ik_[il] + r0 * idx_b_, src->comp_ik_[il] + r0 * idx_b_, (rows - r0) * idx_b_))
+            return false;
+    }
+    std::vector<core::DeviceRegion> mine, theirs;
+    turn_regions(mine);
+    src->turn_regions(theirs);
+    if (mine.size() != theirs.size()) {
+        err = "deepseek41: gpu-mode tensor: the ranks' rolling states differ";
+        return false;
+    }
+    for (size_t i = 0; i < mine.size(); ++i)
+        if (mine[i].bytes != theirs[i].bytes || !copy(mine[i].dev, theirs[i].dev, mine[i].bytes)) return false;
+    win_n_ = 0;
+    return true;
+}
+
 size_t KernelOps::turn_bytes() const {
     const size_t ring_b = (size_t) kWindowSlots * win_row_bytes(fmt_);
     size_t total = 0;
@@ -449,7 +515,7 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
         if (!tier_->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         tier_->grow();
     }
-    if (!ensure_tier(err)) return false;
+    if (!tp_rank1() && !ensure_tier(err)) return false;   // tensor mode: rank 1 is the tier's peer, with no tier of its own
     commit_window(pos, stream);
     if (T > 1) {
         win_pos0_ = pos;
@@ -463,7 +529,7 @@ void KernelOps::commit_window(int64_t next_pos, void* stream) {
     const int q = (int) std::clamp<int64_t>(next_pos - win_pos0_, 0, win_n_);
     win_n_ = 0;
     for (int il = 0; il < g_.n_layers; ++il)
-        if (m_.card_of(il) == card_ && g_.compress_ratio[(size_t) il] && kv_source(il) == il)
+        if (m_.owns(card_, il) && g_.compress_ratio[(size_t) il] && kv_source(il) == il)
             compress_window_commit(compress_args(il), dpos_ + il * kPosStride, q, cws_l_[il], stream);
 }
 
@@ -564,7 +630,7 @@ uint64_t KernelOps::fixed_bytes(const DsModel& m, int card, uint64_t extra_fixed
     const auto aligned = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
     uint64_t b = aligned((uint64_t) g.n_layers * kPosStride * 4) + aligned(extra_fixed);
     for (int il = 0; il < g.n_layers; ++il) {
-        if (m.card_of(il) != card) continue;
+        if (!m.owns(card, il)) continue;
         b += aligned((uint64_t) kWindowSlots * win_row_bytes(m.cache_format()));
         if (g.compress_ratio[(size_t) il] && kv_source(il) == il)
             b += 2 * aligned((uint64_t) g.compress_ratio[(size_t) il] * kLatent * 4) + aligned(compress_workspace_bytes());
@@ -579,7 +645,7 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
     const uint64_t lat_b = ctxp::latent_row_bytes(cache_format()), idx_b = ctxp::index_row_bytes(cache_format());
     std::vector<int> ratios;   // the card's kv-source layers: their caches' rows over the whole context
     for (int il = 0; il < g.n_layers; ++il)
-        if (card_of(il) == card && g.compress_ratio[(size_t) il] && kv_source(il) == il) ratios.push_back(g.compress_ratio[(size_t) il]);
+        if (owns(card, il) && g.compress_ratio[(size_t) il] && kv_source(il) == il) ratios.push_back(g.compress_ratio[(size_t) il]);
     const int64_t ctx = context();
     core::KvFloorShape s;
     s.label = cards() > 1 ? "CUDA" + std::to_string(card_device(card)) : std::string();
@@ -664,7 +730,11 @@ std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err
 
 uint64_t DsModel::session_bytes() const { return staged_bytes(expert_staging(*this)); }
 
-uint64_t DsModel::slot_buffer_bytes(int) const { return 2 * core::cuda_malloc_bytes(sizeof(float) * kRopePairs); }   // KernelOps::init's freq_
+// KernelOps::init's freq_; in tensor mode also the session's all-reduce pair and head halves (session_tp2.cpp's tp_init)
+uint64_t DsModel::slot_buffer_bytes(int) const {
+    return 2 * core::cuda_malloc_bytes(sizeof(float) * kRopePairs) +
+           (tp_ ? core::cuda_malloc_bytes((uint64_t) kMaxT * (uint64_t) (geo().n_vocab / 2) * sizeof(float)) + (4ull << 20) : 0);
+}
 
 core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     const prefillp::Dims d = prompt_dims();

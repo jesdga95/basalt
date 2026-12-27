@@ -5,7 +5,9 @@
 namespace basalt::models::deepseek41 {
 
 Session::~Session() {
-    for (int c = 0; c < nc_; ++c) {
+    if (tp_ && tp_sync_[0].valid()) kernels::tp_sync_abort(tp_sync_[0]);
+    if (tp_head_ev_) cudaEventDestroy(tp_head_ev_);
+    for (int c = 0; c < states(); ++c) {
         set_card(c);
         if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);
         if (stream_) cudaStreamSynchronize(stream_);
@@ -24,11 +26,13 @@ Session::~Session() {
         prefill_.reset();
     }
     if (was_holder) m_.clear_shared_prefill();
-    for (int c = 0; c < nc_; ++c) {
+    for (int c = 0; c < states(); ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         op_[(size_t) c].reset();
     }
-    for (int c = 0; c < nc_; ++c) free_card(c);
+    for (int c = 0; c < states(); ++c) free_card(c);
+    set_card(0);
+    if (tp_sync_[0].valid()) kernels::tp_sync_free(tp_sync_);
     if (head_q8_) {
         core::OnDevice here(cs_[(size_t) head_].dev);
         cudaFree(head_q8_);
@@ -71,6 +75,7 @@ void Session::free_card(int c) {
 bool Session::init(std::string& err) {
     nc_ = m_.cards() > 1 ? 2 : 1;
     split_ = nc_ > 1;
+    tp_ = m_.tensor_mode();
     xcut_ = m_.split_at();
     head_ = m_.head_card();
     draws_.init((int) g_.n_vocab, [this](size_t bytes) -> void* {
@@ -81,7 +86,7 @@ bool Session::init(std::string& err) {
     });
     drafter_card_ = split_ ? m_.drafter_card() : 0;   // init_drafter lets an explicit --drafter-device override it
     cs_[(size_t) 0].dev = m_.card_device(0);
-    if (split_) {
+    if (split_ || tp_) {
         cs_[(size_t) 1].dev = m_.card_device(1);
         peer_ = core::can_access_peer(cs_[(size_t) 0].dev, cs_[(size_t) 1].dev) &&
                 core::can_access_peer(cs_[(size_t) 1].dev, cs_[(size_t) 0].dev);
@@ -116,6 +121,7 @@ bool Session::init(std::string& err) {
         if (!init_card(c, err)) return false;
     }
     set_card(0);
+    if (tp_ && !tp_init(err)) return false;
     if (drafter_) {
         for (int c = 0; c < nc_; ++c) {
             set_card(c);
@@ -158,7 +164,10 @@ bool Session::init_card(int card, std::string& err) {
     // up on the compressor's layers (graph nodes keep their stream's priority)
     int least = 0, greatest = 0;
     if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&stream_, cudaStreamDefault, greatest < least ? greatest + 1 : greatest) != cudaSuccess ||
+        // tensor mode: rank 1's stream does not wait for (nor hold up) the legacy stream's synchronous copies on its
+        // card, where an all-reduce of its may spin for rank 0 through the experts' host phase
+        cudaStreamCreateWithPriority(&stream_, tp_ && card == 1 ? cudaStreamNonBlocking : cudaStreamDefault,
+                                     greatest < least ? greatest + 1 : greatest) != cudaSuccess ||
         cudaStreamCreateWithPriority(&mix_st_, cudaStreamNonBlocking, least) != cudaSuccess) {
         err = "cannot create a CUDA stream";
         return false;
@@ -303,7 +312,7 @@ bool Session::init_drafter(std::string& err) {
 }
 
 void Session::set_card(int to) {
-    if (!split_) return;
+    if (!split_ && !tp_) return;
     if (to == card_) { cudaSetDevice(cs_[(size_t) to].dev); return; }
     CardState& k = cs_[(size_t) card_];
     CardState& g = cs_[(size_t) to];
@@ -469,6 +478,7 @@ std::unique_ptr<model::ModelSession> make_session_impl(DsModel& model, std::stri
 }
 
 uint64_t DsModel::session_rows_bytes(int card, bool logits_only) const {
+    if (tp_ && card == 1) return 0;   // tensor mode: the head and the drafter's rows stand with rank 0
     const uint64_t logits = card == head_card() ? ((uint64_t) geo().n_vocab * kMaxWindow * sizeof(float) + 255) & ~(uint64_t) 255 : 0;
     return logits + (logits_only || !tiers().draft ? 0 : dspark_feature_bytes(pack()));
 }

@@ -113,11 +113,16 @@ void DsModel::clear_shared_prefill() const {
 }
 
 DsModel::~DsModel() {
+    tp_batch_store_.reset();   // the batch windows' pair and bounce, while the cards are still there
     clear_shared_prefill();
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
         if (vhead_ws_) cudaFree(vhead_ws_);
+    }
+    for (auto& [p, dev] : tp_owned_) {
+        core::OnDevice here(dev);
+        cudaFree(p);
     }
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
@@ -165,6 +170,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
+    if (tp_ && !tp_load(plan, dense_file, err)) return false;
 
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
@@ -204,7 +210,7 @@ uint64_t DsModel::context_bytes(int card) const {
     const Geometry& g = pack_.geo;
     std::vector<int> ratios;
     for (int il = 0; il < g.n_layers; ++il)
-        if (card_of(il) == card && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
+        if (owns(card, il) && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
     return ctxp::context_bytes(context(), ratios, cache_format_);
 }
 
@@ -216,7 +222,7 @@ int64_t DsModel::keep_positions(int64_t backed, int card) const {
     const Geometry& g = pack_.geo;
     std::vector<int> ratios;
     for (int il = 0; il < g.n_layers; ++il)
-        if (card_of(il) == card && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
+        if (owns(card, il) && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
     return prefillp::keep_positions(backed, ratios, cache_format_);
 }
 
@@ -254,6 +260,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.range = pack_.experts_range;
     if (cards() == 1) {
         s.gpus = gpus_;
+        if (tp_) s.gpus.mode = program::GpuMode::Peer;   // tensor mode: rank 1's card is the tier's peer
     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
         s.gpus.mode = program::GpuMode::One;
         s.gpus.cards.push_back({});
@@ -676,6 +683,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
+    if (!tp_open(req, err)) return {model::Status::Error, "deepseek41: " + err};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
     for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
         core::OnDevice here(card_device(c));
@@ -692,6 +700,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         }
     }
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
+    if (tp_) tp_reserve_peer(req);
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
     // made once the tier is placed: the start's placement is the one-slot placement, and their own buffers come out of
@@ -714,7 +723,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         r = {model::Status::Error, "deepseek41: cannot query the free device memory: " + why};
         return false;
     };
-    for (int c = 0; r.ok() && c < cards(); ++c) {
+    for (int c = 0; r.ok() && c < ranks(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
         const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
@@ -723,7 +732,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
     // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
-    for (int c = 0; r.ok() && c < cards() && req.kv_floor != 0; ++c) {
+    for (int c = 0; r.ok() && c < ranks() && req.kv_floor != 0; ++c) {
         core::OnDevice here(card_device(c));
         std::string e;
         if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, kv_floor_shape(c), kv_pool_[(size_t) c].pool.budget(), e, true))
@@ -731,9 +740,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     }
     const auto check_floors = [&] {
         std::vector<core::KvFloorCheck> floors;
-        for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
+        for (int c = 0; c < ranks(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
         if (std::string e; !core::check_kv_floors(floors, e)) r = {model::Status::Error, e};
-        for (int c = 0; r.ok() && req.kv_floor == 0 && c < cards(); ++c) {
+        for (int c = 0; r.ok() && req.kv_floor == 0 && c < ranks(); ++c) {
             core::OnDevice here(card_device(c));
             const auto why = ctxp::pool_refusal(kv_pool_[(size_t) c].pool.budget(),
                                                 kv_floor_shape(c).plan.conv(1), card_device(c));
@@ -748,7 +757,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         if (!s) r = {model::Status::Error, err};
         else sessions.push_back(std::move(s));
     }
-    for (int c = 0; r.ok() && c < cards() && sessions.size() > 1; ++c) {   // the slots' buffers out of the pool's budget
+    for (int c = 0; r.ok() && c < ranks() && sessions.size() > 1; ++c) {   // the slots' buffers out of the pool's budget
         core::KvPool& p = kv_pool_[(size_t) c].pool;
         const uint64_t took = (uint64_t) (sessions.size() - 1) * slot_buffer_bytes(c);
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
@@ -761,6 +770,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
 
 model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
+    if (!tp_finish(err)) return {model::Status::Error, "deepseek41: " + err};
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));
