@@ -4,6 +4,7 @@
 #include "basalt/core/cuda_error.hpp"
 #include "basalt/core/host_plan.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 
 #include <algorithm>
 
@@ -22,6 +23,7 @@ bool drain_stream(int dev, cudaStream_t stream) {
     const OnDevice on(dev);
     const bool ok = on.ok() && cudaStreamSynchronize(stream) == cudaSuccess;
     (void) cudaGetLastError();
+    if (!ok) gpu_left_running().store(true);
     return ok;
 }
 
@@ -342,11 +344,23 @@ bool StagedCopy::wait(std::string& err) {
         return false;
     }
     const OnDevice on(dst_dev_);
-    if (!on.ok() || cudaStreamSynchronize(dst_stream_) != cudaSuccess) {
-        err = "a staged copy between two cards: " + cuda_error_text(cudaGetLastError());
+    const cudaError_t ce = on.ok() ? cudaStreamSynchronize(dst_stream_) : cudaGetLastError();
+    if (!on.ok() || ce != cudaSuccess) {
+        // The caller can abandon the request here. Drain before allowing a later one to use the copy.
+        (void) cudaGetLastError();
+        if (!drain_stream(dst_dev_, dst_stream_)) ready_ = false;
+        err = "a staged copy between two cards: " +
+              (ce != cudaSuccess ? cuda_error_text(ce) : std::string("cannot select destination device"));
         return false;
     }
     return true;
+}
+
+void StagedCopy::wait_and_update(bool& ok, std::string& err) {
+    // A stage must not return its buffers to the session while a transfer may still be using them.
+    const GpuLeftRunningExit left_running;
+    std::string ignored;
+    if (!wait(ok ? err : ignored)) ok = false;
 }
 
 }  // namespace basalt::core

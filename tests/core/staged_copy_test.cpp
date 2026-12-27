@@ -1,17 +1,34 @@
 #include "basalt/core/staged_copy.hpp"
 
 #include "basalt/core/cuda_error.hpp"
+#include "basalt/core/progress.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
 using basalt::core::StagedCopy;
+
+#if defined(BASALT_TEST_STAGED_WAIT_FAILURE)
+// Fail before the real synchronization without causing a sticky device error.
+static bool retire_test = false;
+static thread_local int fail_sync = 0, sync_calls = 0;
+extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t stream);
+extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
+    ++sync_calls;
+    if (fail_sync > 0) {
+        --fail_sync;
+        return cudaErrorUnknown;
+    }
+    return __real_cudaStreamSynchronize(stream);
+}
+#endif
 
 namespace {
 
@@ -102,6 +119,66 @@ void check_transfer_works(StagedCopy& copy, int src_dev, int dst_dev, int caller
         CHECK(cudaSetDevice(caller) == cudaSuccess);
 
         err.clear();
+#if defined(BASALT_TEST_STAGED_WAIT_FAILURE)
+        // A single failed wait reports the original error, even if the cleanup drain succeeds.
+        CHECK(copy.copy(d_dst, d_src, kBytes, err));
+        sync_calls = 0;
+        fail_sync = 1;
+        CHECK(!copy.wait(err));
+        CHECK(sync_calls == 2 && fail_sync == 0 && copy.ready());
+        CHECK(err.find(basalt::core::cuda_error_text(cudaErrorUnknown)) != std::string::npos);
+        check_caller_device(caller);
+
+        // A failed stage must not skip the wait on a different stream.
+        StagedCopy other;
+        CHECK(other.init(src_dev, dst_dev, kPiece, err));
+        CHECK(copy.copy(d_dst, d_src, kPiece, err));
+        CHECK(other.copy(static_cast<uint8_t*>(d_dst) + kPiece, d_src, kPiece, err));
+        bool ok = true;
+        err.clear();
+        sync_calls = 0;
+        fail_sync = 1;
+        copy.wait_and_update(ok, err);
+        other.wait_and_update(ok, err);
+        CHECK(!ok && sync_calls == 3 && fail_sync == 0);
+        CHECK(err.find(basalt::core::cuda_error_text(cudaErrorUnknown)) != std::string::npos);
+        CHECK(copy.ready() && other.ready());
+        CHECK(!basalt::core::gpu_left_running().load());
+        check_caller_device(caller);
+
+        // An earlier queue error is still the one reported if waiting fails too.
+        CHECK(other.copy(d_dst, d_src, kPiece, err));
+        ok = false;
+        err = "queue error";
+        sync_calls = 0;
+        fail_sync = 1;
+        other.wait_and_update(ok, err);
+        CHECK(!ok && sync_calls == 2 && fail_sync == 0 && err == "queue error");
+        CHECK(other.ready());
+        check_caller_device(caller);
+
+        // If both the wait and the cleanup drain fail, reject subsequent work until reinitialized.
+        CHECK(copy.copy(d_dst, d_src, kBytes, err));
+        sync_calls = 0;
+        fail_sync = 2;
+        if (retire_test) {
+            // The group wait must end this process before control returns to the owner of either buffer.
+            copy.wait_and_update(ok, err);
+            std::fprintf(stderr, "FAIL: returned buffers with an unconfirmed drain\n");
+            std::exit(2);
+        }
+        CHECK(!copy.wait(err));
+        CHECK(sync_calls == 2 && fail_sync == 0 && !copy.ready());
+        CHECK(basalt::core::gpu_left_running().load());
+        fail_sync = 0;
+        check_caller_device(caller);
+        check_unready_calls_fail(copy);
+        CHECK(copy.init(src_dev, dst_dev, kPiece, err));
+        // Only the test clears the flag, after reinitialization synchronized the real stream.
+        CHECK(basalt::core::gpu_left_running().exchange(false));
+        check_caller_device(caller);
+        err.clear();
+#endif
         CHECK(copy.copy(d_dst, d_src, kBytes, err));
         CHECK(copy.wait(err));
         check_caller_device(caller);
@@ -267,7 +344,11 @@ void check_transfer_works(StagedCopy& copy, int src_dev, int dst_dev, int caller
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool run_gpu = argc > 1 && std::strcmp(argv[1], "--gpu") == 0;
+    bool run_gpu = argc > 1 && std::strcmp(argv[1], "--gpu") == 0;
+#if defined(BASALT_TEST_STAGED_WAIT_FAILURE)
+    retire_test = argc > 1 && std::strcmp(argv[1], "--gpu-retire") == 0;
+    run_gpu = run_gpu || retire_test;
+#endif
 
     if (!run_gpu) {
         int n = 0;
