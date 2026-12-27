@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <climits>
+#include <algorithm>
 #include <cmath>
 
 namespace basalt::models::museglimmer {

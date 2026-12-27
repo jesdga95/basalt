@@ -15,6 +15,7 @@
 #include "basalt/ggml/ggml_common.h"
 
 #include <cstdint>
+#include <cstring>
 
 namespace basalt::kernels {
 namespace {

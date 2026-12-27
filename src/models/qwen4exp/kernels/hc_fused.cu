@@ -17,6 +17,7 @@
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <unordered_map>
 #include <cuda_runtime.h>
 
 #include <algorithm>

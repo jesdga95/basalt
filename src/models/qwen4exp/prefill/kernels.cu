@@ -9,6 +9,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <type_traits>
 
 #include <cfloat>
 #include <cmath>

@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdlib>
+#include <algorithm>
 
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
