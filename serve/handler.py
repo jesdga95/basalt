@@ -96,8 +96,6 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 HTTP_BODY_S = 60.0
 # A static answer (a page, a web file, a font) keeps its connection for the next request, which may come this long later.
 KEEP_ALIVE_S = 5.0
-# What a request leaves on its connection's handler: it is cleared when the next request on that connection starts.
-REQUEST_ATTRS = ("_body_read", "_image_session", "cancel", "live", "sse_open", "svc", "turn", "watch_done")
 # A refusal's drain holds the connection this long for a body that stops arriving, as _control_body does.
 DRAIN_BODY_S = 2.0
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
@@ -233,14 +231,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def _new_request(self) -> None:
             """A connection's next request starts as a first one: HTTP/1.0 that closes, unless a static answer keeps
-            it open; the handler's own timeout per read (the class attribute, 60 s by default); none of the last
-            request's state. Its request line is read before this runs, under the deadline that _static set (or
-            setup's, for a first request)."""
+            it open; the handler's own timeout per read (the class attribute, 60 s by default); no image session
+            of the last request. Its request line is read before this runs, under the deadline that _static set
+            (or setup's, for a first request)."""
             self.protocol_version = "HTTP/1.0"
             self.close_connection = True
             self.connection.settimeout(self.timeout)
-            for name in REQUEST_ATTRS:
-                self.__dict__.pop(name, None)
             self._image_session = None
 
         def _static(self, asset, ctype: str, cache: str, headers=None) -> None:
@@ -251,7 +247,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             gz = asset.gz is not None and web_files.accepts_gzip(self.headers.get("Accept-Encoding", ""))
             etag = f'"{asset.hash}-gz"' if gz else f'"{asset.hash}"'
             wants = [t.strip().lower() for t in (self.headers.get("Connection") or "").split(",")]
-            keep = (self.request_version == "HTTP/1.1" and "close" not in wants
+            # header text the parser left over (a stray CR, a colon-less line) may hold a length it did not read
+            keep = (self.request_version == "HTTP/1.1" and "close" not in wants and not self.headers.defects
+                    and not self.headers.get_payload()
                     and self.headers.get("Content-Length") is None and self.headers.get("Transfer-Encoding") is None)
             if keep:
                 self.protocol_version = "HTTP/1.1"
@@ -271,7 +269,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.send_header("Content-Length", str(len(body)))
             if keep:
                 self.send_header("Connection", "keep-alive")
-                self.send_header("Keep-Alive", f"timeout={KEEP_ALIVE_S:g}")
+                self.send_header("Keep-Alive", f"timeout={KEEP_ALIVE_S - 1:g}")  # a second under the real idle wait
             self.end_headers()
             if not not_mod:
                 self.wfile.write(body)

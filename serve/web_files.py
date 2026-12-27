@@ -42,7 +42,7 @@ def load(path: Path) -> Asset | None:
     """The file at `path`, or None when there is no such file. Thread-safe."""
     try:
         st = path.stat()
-    except OSError:
+    except (OSError, ValueError):               # ValueError: a NUL byte in the name
         return None
     if not stat.S_ISREG(st.st_mode):
         return None

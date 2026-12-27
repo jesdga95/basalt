@@ -187,7 +187,8 @@ class WebFiles(unittest.TestCase):
 
     def test_404s(self):
         for path in ("/web/../secret.js", "/web/fonts/f.woff2", "/web/index.html", "/web/missing.js",
-                     "/web/app.exe", "/fonts/missing.woff2", "/fonts/fonts", "/fonts/f.ttf", "/fonts/../app.js"):
+                     "/web/app.exe", "/fonts/missing.woff2", "/fonts/fonts", "/fonts/f.ttf", "/fonts/../app.js",
+                     "/web/\x00app.js", "/fonts/\x00f.woff2"):
             with self.subTest(path=path):
                 self.assertIn("404", self.get(path)[0])
 
@@ -199,7 +200,7 @@ class WebFiles(unittest.TestCase):
             status, h, body = read_response(f)
             self.assertEqual(status, "HTTP/1.1 200 OK")
             self.assertEqual(h["connection"], "keep-alive")
-            self.assertEqual(h["keep-alive"], "timeout=5")
+            self.assertEqual(h["keep-alive"], "timeout=4")
             self.assertEqual(int(h["content-length"]), len(body))
         payload = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": "hi"}],
                               "max_tokens": 3}).encode()
@@ -276,6 +277,56 @@ class WebFiles(unittest.TestCase):
         status, h, _ = read_response(f)
         self.assertIn("404", status)
         self.assertEqual(f.read(), b"")
+
+    def test_post_after_static_gets_the_normal_timeout(self):
+        s = self.sock()
+        f = s.makefile("rb")
+        s.sendall(b"GET /web/app.css HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        self.assertEqual(read_response(f)[0], "HTTP/1.1 200 OK")
+        payload = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": "hi"}],
+                              "max_tokens": 3}).encode()
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                  + f"Content-Length: {len(payload)}\r\n\r\n".encode())
+        time.sleep(6)                                   # past the 5 s static idle wait, before the body
+        s.sendall(payload)
+        status, h, body = read_response(f)
+        self.assertEqual(status, "HTTP/1.0 200 OK")
+        self.assertEqual(json.loads(body)["model"], "basalt")
+
+    def test_stray_cr_header_block_on_reused_connection_closes(self):
+        second = b"GET /web/app.css HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        for head in (b"X-Foo: a\r\r\nContent-Length: %d\r\n" % len(second),
+                     b"X-Foo: a\r\r\nTransfer-Encoding: chunked\r\n"):
+            with self.subTest(head=head):
+                s = self.sock()
+                f = s.makefile("rb")
+                s.sendall(b"GET /web/app.css HTTP/1.1\r\nHost: 127.0.0.1\r\n" + head + b"\r\n" + second)
+                status, h, first = read_response(f)
+                self.assertEqual(status, "HTTP/1.0 200 OK")
+                self.assertNotIn("keep-alive", h)
+                try:
+                    rest = f.read()
+                except ConnectionResetError:
+                    rest = b""
+                self.assertNotIn(b"HTTP/", rest)
+
+    def test_malformed_header_block_on_reused_connection_closes(self):
+        body = b"GET /web/app.css HTTP/1.1\r\n\r\n\r\n"          # 31 bytes: a request the server must not read
+        self.assertEqual(len(body), 31)
+        for head in (b"Content-Length : 31\r\n", b"X-Foo\r\nContent-Length: 31\r\n"):
+            with self.subTest(head=head):
+                s = self.sock()
+                f = s.makefile("rb")
+                s.sendall(b"GET /web/app.css HTTP/1.1\r\nHost: 127.0.0.1\r\n" + head + b"\r\n" + body)
+                status, h, first = read_response(f)
+                self.assertEqual(status, "HTTP/1.0 200 OK")
+                self.assertNotIn("keep-alive", h)
+                self.assertEqual(first, CSS)
+                try:
+                    rest = f.read()
+                except ConnectionResetError:                # closed with the body unread
+                    rest = b""
+                self.assertNotIn(b"HTTP/", rest)
 
 
 class GzipHeader(unittest.TestCase):
