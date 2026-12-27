@@ -87,7 +87,7 @@
       "reasoning-effort": {"type": ["string", "number"], "description": "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."},
       "reasoning-budget-tokens": {"type": ["string", "number"], "description": "Thinking budget for requests that name none. A request's own value wins."},
       "reasoning-wrap-up": {"enum": ["model", "bare"], "description": "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."},
-      "thinking-loop-tokens": {"type": ["string", "number"], "description": "End thinking when one token repeats this many times in a row; `0` turns it off."},
+      "thinking-loop-tokens": {"type": ["string", "number"], "description": "End thinking when one token repeats this many times in a row, or a passage of up to 64 tokens repeats word for word over this many tokens, at least 8 times; `0` turns it off."},
       "thinking-max-codeblocks": {"type": ["string", "number"], "description": "End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`)."},
       "answer-room": {"type": ["string", "integer"], "description": "Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking)."}
      },
@@ -136,7 +136,7 @@
     "terse": {"type": "boolean", "description": "Append the Qwen Sharp terse block to the prompt of a request that sets no `chat_template_kwargs.terse`; a request's own value wins. Qwen4 only. See [sampling](sampling.md)."},
     "reasoning-budget-tokens": {"type": ["string", "number"], "description": "Thinking budget for requests that name none. A request's own value wins."},
     "reasoning-wrap-up": {"enum": ["model", "bare"], "description": "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."},
-    "thinking-loop-tokens": {"type": ["string", "number"], "description": "End thinking when one token repeats this many times in a row; `0` turns it off."},
+    "thinking-loop-tokens": {"type": ["string", "number"], "description": "End thinking when one token repeats this many times in a row, or a passage of up to 64 tokens repeats word for word over this many tokens, at least 8 times; `0` turns it off."},
     "thinking-max-codeblocks": {"type": ["string", "number"], "description": "End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`)."},
     "video-max-tokens": {"type": ["string", "number"], "description": "The most image tokens one video takes over all its frames. Video needs `vision` and FFmpeg 6, 7, 8 or 9 on the machine. [running](../running.md#video)"},
     "answer-room": {"type": ["string", "integer"], "description": "Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking)."}

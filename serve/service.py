@@ -437,8 +437,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                         continue
                                     if not (live is not None and live.answer_now.is_set()):
                                         think_stagnated = watch.stagnated(piece, True, self.thinking_max_codeblocks)
-                                        if not ((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens)
-                                                or think_stagnated):
+                                        if not (watch.looping(self.thinking_loop_tokens) or think_stagnated):
                                             pending_pieces.append(piece)
                                             continue
                                 raw_piece = piece
@@ -500,10 +499,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                 if think_stagnated is None:
                                     think_stagnated = watch.stagnated(raw_piece, parser.state == "reasoning",
                                                                       self.thinking_max_codeblocks)
-                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
-                                        and can_close_thinking(parser, detok)):
+                                think_looped = watch.looping(self.thinking_loop_tokens) or think_stagnated
+                                if think_looped and can_close_thinking(parser, detok):
                                     wrap = looped = True
-                                    loop_reason = think_stagnated or f"repeated one token {watch.run_n} times"
+                                    loop_reason = think_looped
                                     watch.reset_fences()
                                     break
                                 if reopen_force:

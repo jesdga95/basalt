@@ -675,8 +675,8 @@ reasoning-wrap-up.flag = {choices = ["model", "bare"], default = "model", scope 
 reasoning-wrap-up.help = "how a thinking budget closes: model uses the model's wrap-up (default), bare writes only its close"
 reasoning-wrap-up.doc = {type = "`model` or `bare`", default = "`model`", text = "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."}
 thinking-loop-tokens.flag = {value = "N", type = "budget", default = 256, scope = "entry"}
-thinking-loop-tokens.help = "end the thinking and let the model answer when it repeats one token this many times in a row inside the thinking (0 = never)"
-thinking-loop-tokens.doc = {type = "integer", default = "`256`", text = "End thinking when one token repeats this many times in a row; `0` turns it off."}
+thinking-loop-tokens.help = "end the thinking and let the model answer when it repeats one token this many times in a row inside the thinking, or a passage of up to 64 tokens word for word over this many tokens and at least 8 times (0 = never)"
+thinking-loop-tokens.doc = {type = "integer", default = "`256`", text = "End thinking when one token repeats this many times in a row, or a passage of up to 64 tokens repeats word for word over this many tokens, at least 8 times; `0` turns it off."}
 thinking-max-codeblocks.flag = {value = "N", type = "budget", default = 0, scope = "entry"}
 thinking-max-codeblocks.help = "end the thinking and let the model answer once it completes N fenced code blocks inside the thinking (0 = off; e.g. 6-8 stops runaway draft-rewrite loops)"
 thinking-max-codeblocks.doc = {type = "integer", default = "`0`", text = "End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`)."}

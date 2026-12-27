@@ -82,6 +82,7 @@ class BudgetWrap(unittest.TestCase):
         tok = ByteTokenizer()
         self.engine = engine(tok)
         self.svc = Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.svc.thinking_loop_tokens = 0        # the made-up thinking repeats itself
         self.httpd = serve(self.svc, port=0)
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
