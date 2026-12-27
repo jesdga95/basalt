@@ -18,7 +18,7 @@ namespace program = basalt::program;
 namespace {
 
 int fail = 0;
-void check(bool ok, const std::string& what) {
+[[maybe_unused]] void check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "ok" : "FAIL", what.c_str());
     if (!ok) ++fail;
 }
@@ -27,7 +27,7 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kBlockBytes = 64 * kMiB;
 
-Geometry base_geometry() {
+[[maybe_unused]] Geometry base_geometry() {
     Geometry g;
     g.n_embd = 2048;
     g.n_ff = 2048;
@@ -51,7 +51,7 @@ Geometry base_geometry() {
     return g;
 }
 
-void add_block(Geometry& g, Kind kind, bool moe) {
+[[maybe_unused]] void add_block(Geometry& g, Kind kind, bool moe) {
     Block b;
     b.layer = (int) g.blocks.size();
     b.kind = kind;
@@ -59,21 +59,21 @@ void add_block(Geometry& g, Kind kind, bool moe) {
     g.blocks.push_back(b);
 }
 
-void add_tensor(Pack& p, const std::string& name, uint64_t bytes) {
+[[maybe_unused]] void add_tensor(Pack& p, const std::string& name, uint64_t bytes) {
     TensorRef t;
     t.name = name;
     t.bytes = bytes;
     p.tensors[name] = t;
 }
 
-Pack make_pack(const Geometry& g, uint64_t block_bytes) {
+[[maybe_unused]] Pack make_pack(const Geometry& g, uint64_t block_bytes) {
     Pack p;
     p.geo = g;
     for (const Block& b : g.blocks) add_tensor(p, "blk." + std::to_string(b.layer) + ".ffn_up", block_bytes);
     return p;
 }
 
-void complete_dry_run_pack(Pack& p, const Geometry& g, uint64_t block_bytes) {
+[[maybe_unused]] void complete_dry_run_pack(Pack& p, const Geometry& g, uint64_t block_bytes) {
     const auto add = [&](const std::string& name, uint64_t bytes) {
         if (!p.find(name)) add_tensor(p, name, bytes);
     };
@@ -91,7 +91,7 @@ void complete_dry_run_pack(Pack& p, const Geometry& g, uint64_t block_bytes) {
     }
 }
 
-std::vector<model::GpuCards::Card> make_cards(int n, uint64_t free_b) {
+[[maybe_unused]] std::vector<model::GpuCards::Card> make_cards(int n, uint64_t free_b) {
     std::vector<model::GpuCards::Card> cards((size_t) n);
     for (int i = 0; i < n; ++i) {
         cards[(size_t) i].device = i;
@@ -104,16 +104,16 @@ std::vector<model::GpuCards::Card> make_cards(int n, uint64_t free_b) {
     return cards;
 }
 
-model::LoadRequest equal_request(int n) {
+[[maybe_unused]] model::LoadRequest equal_request(int n) {
     model::LoadRequest req;
     req.gpus.mode = program::GpuMode::Split;
     req.gpus.given.assign((size_t) n, 1.0 / (double) n);
     return req;
 }
 
-std::vector<uint64_t> equal_free(int n, uint64_t free_b) { return std::vector<uint64_t>((size_t) n, free_b); }
+[[maybe_unused]] std::vector<uint64_t> equal_free(int n, uint64_t free_b) { return std::vector<uint64_t>((size_t) n, free_b); }
 
-bool ranges_cover(const SplitPlan& p, int blocks, int cards) {
+[[maybe_unused]] bool ranges_cover(const SplitPlan& p, int blocks, int cards) {
     if ((int) p.block_begin.size() != cards || (int) p.block_end.size() != cards) return false;
     int at = 0;
     for (int c = 0; c < cards; ++c) {
@@ -123,7 +123,7 @@ bool ranges_cover(const SplitPlan& p, int blocks, int cards) {
     return at == blocks;
 }
 
-SplitPlan plan_for(const Pack& pack, const Geometry& g, const model::LoadRequest& req, KvFmt kv, int64_t ctx, int slots,
+[[maybe_unused]] SplitPlan plan_for(const Pack& pack, const Geometry& g, const model::LoadRequest& req, KvFmt kv, int64_t ctx, int slots,
                    int batch_rows, bool mtp, uint64_t free_b, const std::vector<model::GpuCards::Card>& cards,
                    bool diag_same, int reserve_mib) {
     return split_spec_of(pack, g, req, kv, ctx, slots, batch_rows, mtp, equal_free((int) cards.size(), free_b), cards,
