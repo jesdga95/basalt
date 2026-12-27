@@ -7,7 +7,6 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/platform/memory.hpp"
-#include "basalt/prefill/moe_mmq.hpp"
 #include "models/hy4flash/context_policy.hpp"
 #include "models/hy4flash/dfly.hpp"
 #include "models/hy4flash/session_bufs.hpp"
@@ -69,10 +68,7 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             continue;
         }
         if (name == "per_layer_token_embd.weight") continue;
-        const TensorLoad load = tensor_load(t);
-        const uint64_t past = !t.shape.empty() && prefill::mmq::supported(load.type)
-                                  ? prefill::mmq::read_past_bytes(load.type, (int64_t) t.shape[0]) : 0;
-        c.weights += core::cuda_malloc_bytes(load.bytes + past);
+        c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(t));
     }
     if (req.draft) {
         uint64_t dfly = 0;

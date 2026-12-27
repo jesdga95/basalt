@@ -8,7 +8,6 @@
 
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/core/expert_tier.hpp"
-#include "basalt/core/loader.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
 #include "basalt/model/adapter.hpp"
@@ -56,13 +55,8 @@ constexpr int kMaxChunk = 32768;   // rows a prompt chunk may carry (the residua
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
 
-/// The split, memory estimate and loader use the same device representation.
-struct TensorLoad {
-    int type;
-    uint64_t bytes;
-    core::Conv conv;
-};
-TensorLoad tensor_load(const TensorRef& t);
+/// One dense tensor's device allocation, including the tail its prompt products can read.
+uint64_t tensor_dev_bytes(const TensorRef& t);
 
 class Hy4Model final : public model::LoadedModel, private model::SplitHooks {
 public:

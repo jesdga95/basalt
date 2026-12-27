@@ -252,18 +252,34 @@ private:
     bool got_ = false;
 };
 
-}  // namespace
+struct TensorLoad {
+    int type;
+    core::Conv conv;
+    uint64_t bytes, tail;
+    uint64_t allocation() const { return bytes + tail; }
+};
 
 TensorLoad tensor_load(const TensorRef& t) {
-    // BF16 heads are rounded once. Quantized heads already have their kernel format.
-    if (t.name == "output.weight" && t.type == kTypeBF16)
-        return {GGML_TYPE_Q8_0, core::conv_out_bytes(core::Conv::Bf16ToQ8_0, t.bytes), core::Conv::Bf16ToQ8_0};
-    // Router weights come from BF16 with zero low bits in the pack's F32 rows.
-    if (t.type == kTypeF32 && t.name.size() > kRouterSuffix.size() &&
-        t.name.compare(t.name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0)
-        return {kTypeBF16, t.bytes / 2, core::Conv::Bf16High};
-    return {t.type, t.bytes, core::Conv::Copy};
+    int type = t.type;
+    core::Conv conv = core::Conv::Copy;
+    if (t.name == "output.weight" && type == kTypeBF16) {
+        // Only a BF16 head needs rounding. An IQ4_XS head is ready to use.
+        type = GGML_TYPE_Q8_0;
+        conv = core::Conv::Bf16ToQ8_0;
+    } else if (type == kTypeF32 && t.name.size() > kRouterSuffix.size() && t.name.ends_with(kRouterSuffix)) {
+        // Router weights come from BF16 with zero low bits in the pack's F32 rows.
+        type = kTypeBF16;
+        conv = core::Conv::Bf16High;
+    }
+    // The last MMQ row can read through the next multiple of 256 values.
+    const uint64_t tail = !t.shape.empty() && prefill::mmq::supported(type)
+                              ? prefill::mmq::read_past_bytes(type, (int64_t) t.shape[0]) : 0;
+    return {type, conv, core::conv_out_bytes(conv, t.bytes), tail};
 }
+
+}  // namespace
+
+uint64_t tensor_dev_bytes(const TensorRef& t) { return tensor_load(t).allocation(); }
 
 model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
@@ -552,11 +568,9 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         OnDevice here(d.device);
-        // the prompt products (MMQ) read the last row of a matrix whose rows are not a multiple of 256 values on to the next
-        // multiple: zeros past the end, so the read stays inside the allocation wherever it lies
-        const uint64_t past = !t.shape.empty() && prefill::mmq::supported(d.type) ? prefill::mmq::read_past_bytes(d.type, (int64_t) t.shape[0]) : 0;
-        if (cudaMalloc(&d.ptr, d.bytes + past) != cudaSuccess) return {model::Status::Error, "hy4flash: out of device memory loading " + name};
-        if (past > 0 && cudaMemset((uint8_t*) d.ptr + d.bytes, 0, past) != cudaSuccess) {
+        if (cudaMalloc(&d.ptr, load.allocation()) != cudaSuccess)
+            return {model::Status::Error, "hy4flash: out of device memory loading " + name};
+        if (load.tail && cudaMemset((uint8_t*) d.ptr + d.bytes, 0, load.tail) != cudaSuccess) {
             cudaFree(d.ptr);
             return {model::Status::Error, "hy4flash: cannot clear the tail of " + name};
         }
