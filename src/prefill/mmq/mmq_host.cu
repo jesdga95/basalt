@@ -110,8 +110,8 @@ struct CachingPool : ggml_cuda_pool {
 };
 }  // namespace
 
-std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(int device) {
-    return std::unique_ptr<ggml_cuda_pool>(new CachingPool(device));
-}
+ggml_cuda_pool * ggml_backend_cuda_context::new_pool_for_device(int device) { return new CachingPool(device); }
 
-ggml_backend_cuda_context::~ggml_backend_cuda_context() {}
+ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    for (ggml_cuda_pool * pool : pools) delete pool;
+}

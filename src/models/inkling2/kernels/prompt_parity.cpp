@@ -16,6 +16,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -26,7 +27,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

@@ -3,6 +3,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
@@ -18,7 +19,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -456,7 +456,9 @@ bool FileExpertSource::plan_cache_complement(
             if (!huge)
                 basalt::log::info("basalt", "FileExpertSource: the complement reaches into the CMA pageblocks: base "
                                             "pages, so its pin moves no huge page");
-            if (allocation.allocate(bytes, true, huge, complement_all_devices_)) arena = allocation.data();
+            // The cache already fills the card: the limit on host VMM counts its slots as free.
+            const uint64_t card_slots = (uint64_t) cache.mapped_bytes();
+            if (allocation.allocate(bytes, true, huge, complement_all_devices_, nullptr, card_slots)) arena = allocation.data();
             if (arena != nullptr) {
                 register_arena = true;
             } else {

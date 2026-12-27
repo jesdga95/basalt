@@ -8,12 +8,12 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "mapped_wait.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <string>
 #include <utility>
 #include <vector>

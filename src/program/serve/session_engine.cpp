@@ -1,6 +1,17 @@
 // src/program/serve/session_engine.cpp - the session server's start: its model and slots, the info lines, the memory
 // commands, and run_session.
 #include "session_runtime.hpp"
+#include "basalt/platform/clock.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace basalt::program::serve {
 
@@ -28,6 +39,10 @@ int SessionRuntime::init_before_input() {
     }
     conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                           o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
+    conversations->on_drop([](const basalt::core::SavedConversation& gone, basalt::core::ConversationDrop cause) {
+        basalt::log::info("basalt serve", "conversation cache: dropped a parked conversation of %zu tokens (%.0f MiB): %s",
+                          gone.live.ids.size(), (double) gone.bytes() / 1048576.0, basalt::core::conversation_drop_text(cause));
+    });
     if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
         basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
     // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
@@ -163,6 +178,12 @@ bool SessionRuntime::prompt_window_ready() {
 bool SessionRuntime::read_window_ready() {
     if (halted() || !batch_on()) return false;
     answer_left();
+    std::lock_guard<std::mutex> lk(in_mu);
+    return prompt_read_queue(in_lines, bs);
+}
+
+bool SessionRuntime::beside_window_ready() {
+    if ((halted() && !(stop_req.load() && !stdin_lost.load() && !ram_stopped())) || !batch_on()) return false;
     std::lock_guard<std::mutex> lk(in_mu);
     return prompt_read_queue(in_lines, bs);
 }

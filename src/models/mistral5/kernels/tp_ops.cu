@@ -8,6 +8,7 @@
 // 4-slot ring at `slot = ep & 3`, a system-scope release of the epoch into the peer's signal, an acquire spin on our
 // own, then `rank 0 + rank 1` in that order on both ranks (IEEE addition commutes, so both ranks hold the same bits).
 // Every kernel launched through launch_pdl calls pdl_wait() before its first global load (tools/check_pdl_order.py).
+#include "basalt/throw.hpp"
 #include "tp_exchange.cuh"
 
 namespace basalt::models::mistral5 {
@@ -73,7 +74,7 @@ __device__ __forceinline__ bool doorbell_spin_tp(const uint32_t* flag, uint32_t 
             until_abort = abort_every;
         }
         if (bk::doorbell_load_relaxed(flag) == want) {
-            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+            bk::fence_acquire_system();
             return true;
         }
         spin_pause();
@@ -454,7 +455,7 @@ unsigned elems_grid(int64_t n, int threads) {
 
 void need_sync(const TpSync& sync, const char* what) {
     if (!sync.valid() || sync.my_recv_f32 == nullptr || sync.peer_recv_f32 == nullptr || sync.max_f32_elems < 4)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": the pair has no FP32 inbox");
+        basalt::throw_runtime("mistral5 %s: the pair has no FP32 inbox", what);
 }
 
 void tp_mtp_sdsa_piece(const float* x_in, const float* sdsa_partial, float* res_out, int n, const TpSync& sync,
@@ -517,7 +518,7 @@ void gather_rows_tp2(const uint8_t* h0, const uint8_t* h1, int64_t r0, int64_t r
 void latent_masked_sum(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask, int rows, int k,
                        int width, float* out, void* stream) {
     if (rows <= 0 || width <= 0) return;
-    if (k < 0 || k > kSlotsMax) throw std::runtime_error("mistral5 latent_masked_sum: more than 16 slots a row");
+    if (k < 0 || k > kSlotsMax) basalt::throw_runtime("mistral5 latent_masked_sum: more than 16 slots a row");
     bk::launch_pdl(latent_masked_sum_kernel, dim3(rows), dim3(kRowThreads), 0, (cudaStream_t) stream, e, w, ids, own_mask,
                    k, width, out);
     check("latent_masked_sum");
@@ -528,11 +529,11 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
                                     const unsigned long long* ring_tab, const float* host_rows, MoeBell* bell,
                                     const uint32_t* seq, const basalt::kernels::TpSync& sync, void* stream) {
     if (rows <= 0 || width <= 0) return;
-    if (k < 0 || k > kSlotsMax) throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: more than 16 slots a row");
+    if (k < 0 || k > kSlotsMax) basalt::throw_runtime("mistral5 tp_latent_merge_allreduce_norm: more than 16 slots a row");
     need_sync(sync, "tp_latent_merge_allreduce_norm");
     cudaStream_t cs = (cudaStream_t) stream;
     if (!norm || !aligned16(e) || !aligned16(out) || !aligned16(norm) || (bell != nullptr && !aligned16(host_rows)))
-        throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: non-null norm and 16-byte alignment required");
+        basalt::throw_runtime("mistral5 tp_latent_merge_allreduce_norm: non-null norm and 16-byte alignment required");
     const bool fast = k >= 1 && (width & 3) == 0 && width <= 4096 && rows <= kBatchCap &&
                       (int64_t) rows * width <= sync.max_f32_elems;
     if (!fast) {
@@ -563,7 +564,7 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
 
 void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* stream, int n) {
     need_sync(sync, "tp_broadcast_i32");
-    if (n < 1 || n > 128 || n > sync.max_f32_elems) throw std::runtime_error("mistral5 tp_broadcast_i32: 1 to 128 values");
+    if (n < 1 || n > 128 || n > sync.max_f32_elems) basalt::throw_runtime("mistral5 tp_broadcast_i32: 1 to 128 values");
     bk::launch_pdl(tp_broadcast_i32_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, val, n, sync_args(sync));
     check("tp_broadcast_i32");
 }
@@ -571,7 +572,7 @@ void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* s
 void tp_accept_row(const int32_t* pick, const int32_t* tok, int rows, const float* h, int width, float* out,
                    int32_t* a_out, void* stream) {
     if (rows < 1 || (width & 3) != 0 || !aligned16(h) || !aligned16(out))
-        throw std::runtime_error("mistral5 tp_accept_row: rows >= 1, width % 4 and 16-byte rows required");
+        basalt::throw_runtime("mistral5 tp_accept_row: rows >= 1, width %% 4 and 16-byte rows required");
     bk::launch_pdl(tp_accept_row_kernel, dim3(1), dim3(256), 0, (cudaStream_t) stream, pick, tok, rows, h, width, out, a_out);
     check("tp_accept_row");
 }
@@ -579,7 +580,7 @@ void tp_accept_row(const int32_t* pick, const int32_t* tok, int rows, const floa
 void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* out_prob,
                             const basalt::kernels::TpSync& sync, void* stream) {
     need_sync(sync, "tp_draft_screen_reduce");
-    if (!aligned16(local_partial)) throw std::runtime_error("mistral5 tp_draft_screen_reduce: 16-byte partial required");
+    if (!aligned16(local_partial)) basalt::throw_runtime("mistral5 tp_draft_screen_reduce: 16-byte partial required");
     bk::launch_pdl(tp_draft_screen_reduce_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream,
                    (const float4*) local_partial, out_id, out_prob, sync_args(sync));
     check("tp_draft_screen_reduce");
@@ -607,7 +608,7 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
                        int width, const basalt::kernels::TpSync& sync, void* stream) {
     if (rows <= 0 || width <= 0) return;
     if (n_reads < 0 || n_reads > 2 || !write || !retain || !update)
-        throw std::runtime_error("mistral5 tp_ar_stream_step: bad arguments");
+        basalt::throw_runtime("mistral5 tp_ar_stream_step: bad arguments");
     need_sync(sync, "tp_ar_stream_step");
     cudaStream_t cs = (cudaStream_t) stream;
     bool al = aligned16(streams) && aligned16(update) && (!update2 || aligned16(update2));
@@ -616,7 +617,7 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
         al = al && aligned16(reads[j].out) && aligned16(reads[j].norm);
         bf16 = bf16 || reads[j].out_bf16 != nullptr || reads[j].out_mx != nullptr || reads[j].out == nullptr;
     }
-    if (!al) throw std::runtime_error("mistral5 tp_ar_stream_step: 16-byte alignment required");
+    if (!al) basalt::throw_runtime("mistral5 tp_ar_stream_step: 16-byte alignment required");
     const bool fast = !bf16 && (width % 128) == 0 && width <= 4096 && rows <= kBatchCap &&
                       (int64_t) rows * width <= sync.max_f32_elems;
     if (!fast) {
@@ -626,7 +627,7 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
         return;
     }
     const bool p2p = sync.link == TpLink::P2P;
-    if (p2p && sync.my_words == nullptr) throw std::runtime_error("mistral5 tp_ar_stream_step: the pair has no word inbox");
+    if (p2p && sync.my_words == nullptr) basalt::throw_runtime("mistral5 tp_ar_stream_step: the pair has no word inbox");
     TpStepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
     launch_ar_step(a, sync_args(sync), rows, p2p, cs);
@@ -645,7 +646,7 @@ void gdp_scan_layers(const float* rec_conv, int64_t conv_layer_stride, const flo
     case 2: bk::launch_pdl(gdp_scan_layers_kernel<2>, grid, dim3(kLayerScanWarps * 32), 0, st, rec_conv, conv_layer_stride, rec_ab, ab_layer_stride, ld_ab, state, state_layer_stride, rows, s.heads); break;
     case 3: bk::launch_pdl(gdp_scan_layers_kernel<3>, grid, dim3(kLayerScanWarps * 32), 0, st, rec_conv, conv_layer_stride, rec_ab, ab_layer_stride, ld_ab, state, state_layer_stride, rows, s.heads); break;
     case 4: bk::launch_pdl(gdp_scan_layers_kernel<4>, grid, dim3(kLayerScanWarps * 32), 0, st, rec_conv, conv_layer_stride, rec_ab, ab_layer_stride, ld_ab, state, state_layer_stride, rows, s.heads); break;
-    default: throw std::runtime_error("mistral5 gdp_scan_layers: 1 to 4 Householder steps");
+    default: basalt::throw_runtime("mistral5 gdp_scan_layers: 1 to 4 Householder steps");
     }
     check("gdp_scan_layers");
 }
@@ -654,7 +655,7 @@ void tp_add_allreduce_f32(const float* a, const float* b, float* out, int n_elem
                           void* stream) {
     if (n_elems <= 0) return;
     if ((n_elems & 3) != 0 || !aligned16(a) || !aligned16(b) || !aligned16(out))
-        throw std::runtime_error("mistral5 tp_add_allreduce_f32: n_elems % 4 and 16-byte alignment required");
+        basalt::throw_runtime("mistral5 tp_add_allreduce_f32: n_elems %% 4 and 16-byte alignment required");
     need_sync(sync, "tp_add_allreduce_f32");
     cudaStream_t cs = (cudaStream_t) stream;
     const int cap = sync.max_f32_elems & ~3;
@@ -682,12 +683,12 @@ void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res
                         const float* lat_norm, float eps, float* lat_out, const basalt::kernels::TpSync& sync,
                         void* stream, int rows) {
     if ((width_e & 3) != 0 || (width_l & 3) != 0 || width_e < 0 || width_l < 0 || k < 0 || k > kSlotsMax || rows < 1)
-        throw std::runtime_error("mistral5 tp_mtp_sdsa_moe_ar: widths % 4, at most 16 slots and a row required");
+        basalt::throw_runtime("mistral5 tp_mtp_sdsa_moe_ar: widths %% 4, at most 16 slots and a row required");
     need_sync(sync, "tp_mtp_sdsa_moe_ar");
     cudaStream_t cs = (cudaStream_t) stream;
     if (!aligned16(x_in) || !aligned16(sdsa_partial) || !aligned16(res_out) ||
         (width_l > 0 && (!aligned16(ex_rows) || !aligned16(lat_out) || !aligned16(lat_norm))))
-        throw std::runtime_error("mistral5 tp_mtp_sdsa_moe_ar: 16-byte alignment required");
+        basalt::throw_runtime("mistral5 tp_mtp_sdsa_moe_ar: 16-byte alignment required");
     const bool fast = width_l > 0 && width_e + width_l <= 4096 && width_e + width_l <= sync.max_f32_elems;
     if (fast && rows == 1) {
         bk::launch_pdl(tp_mtp_ar_kernel<false, true>, dim3(1), dim3(kOneThreads), 0, cs, x_in, sdsa_partial, res_out,
@@ -703,7 +704,7 @@ void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res
         check("tp_mtp_sdsa_moe_ar");
         return;
     }
-    if (rows > 1) throw std::runtime_error("mistral5 tp_mtp_sdsa_moe_ar: rows past the inbox");
+    if (rows > 1) basalt::throw_runtime("mistral5 tp_mtp_sdsa_moe_ar: rows past the inbox");
     // too large for one exchange: the sdsa sum in inbox-sized pieces (each still x_in + (r0 + r1)), then the latent
     const int cap = std::min(sync.max_f32_elems, 4096) & ~3;
     for (int off = 0; off < width_e; off += cap)
@@ -717,7 +718,7 @@ void tp_mtp_ffn_ar_norm(const float* a, const float* b, const float* res, const 
                         int width, float* out, void* out_q, const basalt::kernels::TpSync& sync, void* stream) {
     if (rows <= 0 || width <= 0) return;
     if ((width & 3) != 0 || !aligned16(a) || !aligned16(b) || !aligned16(res) || !aligned16(norm) || !aligned16(out))
-        throw std::runtime_error("mistral5 tp_mtp_ffn_ar_norm: width % 4 and 16-byte alignment required");
+        basalt::throw_runtime("mistral5 tp_mtp_ffn_ar_norm: width %% 4 and 16-byte alignment required");
     need_sync(sync, "tp_mtp_ffn_ar_norm");
     cudaStream_t cs = (cudaStream_t) stream;
     const bool fast = (width % 128) == 0 && width <= 4096 && rows <= kBatchCap &&
@@ -759,7 +760,7 @@ void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const f
                                  int rank, float eps, uint16_t* out_bf16, void* stream) {
     if (rows <= 0 || width <= 0) return;
     if ((width & 7) != 0 || !aligned16(norm))
-        throw std::runtime_error("mistral5 rms_norm_bf16_halves_kshard: width % 8 and 16-byte norm required");
+        basalt::throw_runtime("mistral5 rms_norm_bf16_halves_kshard: width %% 8 and 16-byte norm required");
     bk::launch_pdl(rms_norm_bf16_halves_kshard_kernel, dim3(rows), dim3(kRowThreads), 0, (cudaStream_t) stream, lo, hi,
                    norm, width, rank, eps, out_bf16);
     check("rms_norm_bf16_halves_kshard");
@@ -781,7 +782,7 @@ void split_peer_ids(const int32_t* ids, const uint8_t* on_peer, int32_t* ids_mai
 void latent_peer_sum(const float* e, const float* w, const int32_t* ids_peer, int rows, int k, int width, float* out,
                      void* stream) {
     if (rows <= 0) return;
-    if (k > kSlotsMax) throw std::runtime_error("mistral5 latent_peer_sum: more than 16 slots a row");
+    if (k > kSlotsMax) basalt::throw_runtime("mistral5 latent_peer_sum: more than 16 slots a row");
     latent_peer_sum_kernel<<<rows, kRowThreads, 0, (cudaStream_t) stream>>>(e, w, ids_peer, k, width, out);
     check("latent_peer_sum");
 }

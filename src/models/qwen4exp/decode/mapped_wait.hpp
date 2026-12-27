@@ -3,12 +3,12 @@
 #pragma once
 
 #include "basalt/kernels/wait_abort.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 
 #include <cuda_runtime.h>
 
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 
 namespace basalt::core {

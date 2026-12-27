@@ -112,10 +112,6 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             }
             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
             adapt_experts(l, 0, L, P->start, P->counts, P->dst, v_.hit_scratch_, parts_out);
-        } else if (v_.dm_->vram >= 0 && !touched(l, basalt::models::qwen4exp::Proj::ExpertDown) && f.gu_act != basalt::kernels::cpu::kNativeActF32) {   // the persistent kernel reads q8_1 rows
-            v_.landed_glue_ = false;
-            dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
-                         (int) cap);
         } else {
             v_.landed_glue_ = false;
             if (v8_layer_descs != nullptr) {

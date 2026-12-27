@@ -26,6 +26,8 @@
 
 namespace basalt::models::museglimmer {
 
+constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
+
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 4096;
@@ -200,7 +202,7 @@ struct PackRead {
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
 /// Room for allocations after auto placement, when attach can no longer spill. A lone device session is covered by
-/// shared_bytes' 256 MiB. With several slots the measured cost can exceed that estimate (134 MiB over on a 5090).
+/// shared_bytes' uncounted slack. With several slots the measured cost can exceed that estimate (134 MiB over on a 5090).
 /// The spilling path keeps this allowance for its KV floor check as well.
 inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 

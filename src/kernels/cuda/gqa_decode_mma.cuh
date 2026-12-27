@@ -619,13 +619,13 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     };
     if constexpr (HD == 128 || HD == 256) {
         if (ntl == 2) {
-            if (f4) run(decode_mma_kernel<HD, true, true, 2, DecSegs>);
+            if (HD == 256 && f4) run(decode_mma_kernel<256, true, true, 2, DecSegs>);   // a drafter's cache is not NVFP4
             else if (i8) run(decode_mma_kernel<HD, true, false, 2, DecSegs>);
             else run(decode_mma_kernel<HD, false, false, 2, DecSegs>);
         }
     }
     if (ntl == 1) {
-        if (f4) run(decode_mma_kernel<HD, true, true, 1, DecSegs>);
+        if (HD == 256 && f4) run(decode_mma_kernel<256, true, true, 1, DecSegs>);
         else if (i8) run(decode_mma_kernel<HD, true, false, 1, DecSegs>);
         else run(decode_mma_kernel<HD, false, false, 1, DecSegs>);
     }

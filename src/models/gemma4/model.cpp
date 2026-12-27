@@ -37,7 +37,6 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4 = 40;
-constexpr int kTypeMxfp8 = 46;
 constexpr int kTypeF8 = 44;
 constexpr int kTypeNvfp4Planes = 45;
 // what each session needs beside its caches (its graphs and staging), and what the card keeps free for the kernels'
