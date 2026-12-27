@@ -1,6 +1,7 @@
 // src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/ram_classes.hpp"
 #include "basalt/core/profile_learning.hpp"
 #include "basalt/platform/clock.hpp"
 
