@@ -51,7 +51,9 @@ namespace prefill_ffn_detail {
 
 using prefillp::kStageExperts;
 constexpr int kReadThreads = 8;     // concurrent blob reads
-constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
+constexpr int kSharedRows = 1024;   // tokens per sub-chunk of dense_rows
+constexpr int kSharedRowsMax = 8192;   // ... and of an MXFP8 shared expert: fuller waves of blocks
+constexpr int kMxfp8 = 46;          // ggml's MXFP8
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
 constexpr int kStqCpuRows = 24;     // ... of a trellis-coded pack, in jobs of up to MAXT rows
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail

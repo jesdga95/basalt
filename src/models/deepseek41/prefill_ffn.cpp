@@ -531,11 +531,16 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         err = "deepseek41: the prompt MMQ path does not cover a shared expert format of this pack";
         return false;
     }
+    // gu_, xq1_ and xq2_ hold max_rows_ rows of one expert's width
+    const int most = (int) (max_rows_ / std::max(g_.n_shared, 1)) / kSharedRows * kSharedRows;
+    // MXFP8 only: MMQ's larger launches would move its split points, and with them bits of the output
+    const bool wide = gt->type == kMxfp8 && up->type == kMxfp8 && dn->type == kMxfp8;
+    const int sub = wide ? std::max(kSharedRows, std::min(kSharedRowsMax, most)) : kSharedRows;
     float* sg = gu_;
-    float* su = gu_ + (size_t) kSharedRows * nf;
-    // the three dense products over sub-chunks of kSharedRows tokens
-    for (int t0 = 0; t0 < T; t0 += kSharedRows) {
-        const int nc = std::min(kSharedRows, T - t0);
+    float* su = gu_ + (size_t) sub * nf;
+    // the three dense products over sub-chunks of `sub` tokens
+    for (int t0 = 0; t0 < T; t0 += sub) {
+        const int nc = std::min(sub, T - t0);
         const int32_t b[2] = {0, nc};
         put_words(b, sbnd_, 2, stream);
         mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);

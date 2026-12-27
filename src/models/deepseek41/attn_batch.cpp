@@ -15,6 +15,7 @@
 #include "models/deepseek41/attn_dense.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/ops.hpp"
 
 #include <cuda_runtime.h>
 
@@ -32,27 +33,33 @@ int kv_source(int il) {
 }
 IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? IndexMode::Level2 : IndexMode::Full; }
 
-constexpr int kSub = 1024;   // tokens per dense sub-chunk
+constexpr int kSub = prefillp::kAttnSub;   // tokens per dense sub-chunk
+// MXFP8 products launch one block per 128 rows of weights and of tokens, so sub-chunk pieces of the small matrices leave
+// SMs idle. These run over several sub-chunks at once: wkv and wq_a ahead of them, wo_b behind them.
+constexpr int kMxfp8 = 46;   // ggml type
 constexpr int kMqaT = kSub;  // single fused sparse-attention launch per sub-chunk (zero workspace)
 constexpr int kStageSlots = kSub + kWindow;   // staged window ring: a sub-chunk plus the rows before it
 constexpr size_t kIndexBudget = 160u << 20;   // bytes of indexer workspace
 
 // Device bytes of the buffers that do not grow with the chunk, in the order init allocates them.
 struct Sizes {
-    size_t xq, kvraw, qr, q, attn, oa, ident, stage, mws, cws, iws, fixed;
+    size_t xq, kvraw, qr, q, attn, oa, ident, wbnd, stage, mws, cws, iws, fixed;
 };
-Sizes sizes(CacheFormat f) {
+Sizes sizes(CacheFormat f, prefillp::AttnPieces piece = {}) {
     namespace mmq = basalt::prefill::mmq;
     const size_t S = kSub;
+    const size_t In = (size_t) piece.in, Out = (size_t) piece.out;
     Sizes z;
+    // wo_a's input is the largest, wide pieces included
     z.xq = std::max({mmq::q8_bytes((int64_t) S, kAttnEmbd), mmq::q8_bytes((int64_t) S, kAttnQRank),
                      mmq::q8_bytes((int64_t) S * kAttnGroups, kAttnGroupIn),
                      mmq::q8_bytes((int64_t) S, kAttnGroups * kAttnOutRank), (size_t) 1 << 16});
-    z.kvraw = S * kLatent * 4;
-    z.qr = S * kAttnQRank * 4;
+    z.kvraw = In * kLatent * 4;
+    z.qr = In * kAttnQRank * 4;
     z.q = z.attn = S * kAttnHeads * kAttnHeadDim * 4;
-    z.oa = S * kAttnGroups * kAttnOutRank * 4;
-    z.ident = S * 4;
+    z.oa = Out * kAttnGroups * kAttnOutRank * 4;
+    z.ident = std::max(In, Out) * 4;
+    z.wbnd = 2 * 4;
     z.stage = (size_t) kStageSlots * win_row_bytes(f);
     z.mws = 256;
     z.cws = compress_batch_workspace_bytes(kSub);
@@ -85,7 +92,7 @@ public:
         for (int il = 0; il < g_.n_layers; ++il) {
             const auto fits = [&](const char* name, int rows) {
                 const DevTensor* w = m_.tensor(il, name);
-                if (!w || mmq::fits(w->type, rows)) return true;  // missing weights are reported by dense_in/out
+                if (!w || mmq::fits(w->type, rows)) return true;  // missing weights are reported by run
                 err = "deepseek41: batched attention cannot use blk." + std::to_string(il) + "." + name +
                       " (ggml type " + std::to_string(w->type) + ", " + std::to_string(rows) + " MMQ rows)";
                 return false;
@@ -94,10 +101,13 @@ public:
                 !fits("attn_q_b.weight", kAttnHeads * kAttnHeadDim) || !fits("attn_output_a.weight", kAttnOutRank) ||
                 !fits("attn_output_b.weight", kAttnEmbd)) return false;
         }
-        const size_t C = (size_t) cap_, S = kSub;
-        const Sizes z = sizes(c_.format);
+        const size_t C = (size_t) cap_;
+        uint64_t in_bytes = 0, out_bytes = 0;
+        attn_batch_wide_bytes(m_.pack(), in_bytes, out_bytes);
+        const Sizes z = sizes(c_.format, prefillp::attn_pieces(in_bytes != 0, out_bytes != 0, cap_));
         bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
-                  alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
+                  alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) &&
+                  alloc(&wbnd_, z.wbnd) && alloc(&stage_, z.stage) &&
                   alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
                   alloc(&d_pos_buf_, 7 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
                   alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
@@ -116,7 +126,7 @@ public:
             ok = ok && alloc(&f.dev, z.fixed) && cudaMallocHost((void**) &f.host, z.fixed) == cudaSuccess;
         }
         if (ok) {
-            mmq::iota(ident_, (int64_t) S, nullptr);
+            mmq::iota(ident_, (int64_t) (z.ident / 4), nullptr);
             cudaDeviceSynchronize();
         }
         if (!ok) err = "out of device memory for the batched attention";
@@ -130,13 +140,27 @@ public:
             return false;
         }
         if (il == 0 || chunk_pos0_ != pos0 || chunk_n_ != T) upload_positions(pos0, T, st);
-        for (int s0 = 0; s0 < T; s0 += kSub) {
-            const int S = std::min(kSub, T - s0);
-            const float* xs = x + (size_t) s0 * kAttnEmbd;
-            select_fixed(S, stream);
-            if (!dense_in(il, s0, S, xs, stream, err)) return false;
-            if (!sub(il, pos0, s0, S, xs, stream, err)) return false;
-            if (!dense_out(il, S, out + (size_t) s0 * kAttnEmbd, stream, err)) return false;
+        // MMQ (every other type) splits its tiles over all SMs by itself (stream-k)
+        const auto wide = [&](const char* n) {
+            const DevTensor* w = m_.tensor(il, n);
+            return w && w->type == kMxfp8;
+        };
+        const int in = wide("attn_kv.weight") && wide("attn_q_a.weight") ? prefillp::kAttnWideIn : kSub;
+        const int behind = wide("attn_output_b.weight") ? prefillp::kAttnWideOut : kSub;
+        for (int w0 = 0; w0 < T; w0 += in) {
+            const int W = std::min(in, T - w0);
+            if (!dense_kq(il, W, x + (size_t) w0 * kAttnEmbd, stream, err)) return false;
+            for (int s0 = w0; s0 < w0 + W; s0 += kSub) {
+                const int S = std::min(kSub, T - s0), at = s0 - w0, held = s0 % behind;
+                const float* xs = x + (size_t) s0 * kAttnEmbd;
+                float* qr = qr_ + (size_t) at * kAttnQRank;
+                select_fixed(S, stream);
+                if (!dense_q(il, s0, S, qr, stream, err)) return false;
+                if (!sub(il, pos0, s0, S, xs, kvraw_ + (size_t) at * kLatent, qr, stream, err)) return false;
+                if (!dense_group(il, S, oa_ + (size_t) held * kAttnGroups * kAttnOutRank, stream, err)) return false;
+                if ((held + S == behind || s0 + S == T) &&
+                    !dense_out(il, held + S, out + (size_t) (s0 - held) * kAttnEmbd, stream, err)) return false;
+            }
         }
         return true;
     }
@@ -213,6 +237,17 @@ private:
         bounds_ = f.dev + (size_t) kAttnGroups * S;
     }
 
+    // the device bounds {0, n} of a one-matrix product over n tokens
+    const int32_t* row_bounds(int n, void* stream) {
+        if (n <= kSub) {
+            select_fixed(n, stream);
+            return bounds_;
+        }
+        const int32_t b[2] = {0, n};
+        put_words(b, wbnd_, 2, stream);
+        return wbnd_;
+    }
+
     // y[S][rows] = x . W^T for one dense matrix (x already quantized for its type)
     void gemm(const DevTensor* w, int rows, int cols, const void* xq, int S, float* dst, void* stream) {
         namespace mmq = basalt::prefill::mmq;
@@ -224,7 +259,7 @@ private:
         p.expert_bytes = mmq::matrix_bytes(w->type, rows, cols);
         p.n = 1;
         p.xq = xq;
-        p.bounds = bounds_;
+        p.bounds = row_bounds(S, stream);
         p.ids = ident_;
         p.total_rows = S;
         p.max_rows = S;
@@ -233,12 +268,12 @@ private:
         ctx_.run(p, stream);
     }
 
-    bool dense_in(int il, int s0, int S, const float* x, void* stream, std::string& err) {
+    // wkv and wq_a over the S tokens at x, into kvraw_ and qr_
+    bool dense_kq(int il, int S, const float* x, void* stream, std::string& err) {
         namespace mmq = basalt::prefill::mmq;
         auto Tn = [&](const char* n) { return m_.tensor(il, n); };
-        const DevTensor *wkv = Tn("attn_kv.weight"), *qa = Tn("attn_q_a.weight"), *qan = Tn("attn_q_a_norm.weight"),
-                        *qb = Tn("attn_q_b.weight");
-        if (!wkv || !qa || !qan || !qb) {
+        const DevTensor *wkv = Tn("attn_kv.weight"), *qa = Tn("attn_q_a.weight");
+        if (!wkv || !qa) {
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
@@ -246,18 +281,30 @@ private:
         gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
         if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
         gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
-        rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
-        mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
+        return true;
+    }
+
+    // the rest of the query path for the S tokens at token s0: norm (in place, qr), wq_b, RoPE
+    bool dense_q(int il, int s0, int S, float* qr, void* stream, std::string& err) {
+        namespace mmq = basalt::prefill::mmq;
+        const DevTensor *qan = m_.tensor(il, "attn_q_a_norm.weight"), *qb = m_.tensor(il, "attn_q_b.weight");
+        if (!qan || !qb) {
+            err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
+            return false;
+        }
+        rms_norm_rows(qr, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
+        mmq::quantize(qr, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
         gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
                   false, stream);
         return true;
     }
 
-    bool dense_out(int il, int S, float* out, void* stream, std::string& err) {
+    // wo_a of the S tokens in attn_, into dst
+    bool dense_group(int il, int S, float* dst, void* stream, std::string& err) {
         namespace mmq = basalt::prefill::mmq;
-        const DevTensor *oa = m_.tensor(il, "attn_output_a.weight"), *ob = m_.tensor(il, "attn_output_b.weight");
-        if (!oa || !ob) {
+        const DevTensor* oa = m_.tensor(il, "attn_output_a.weight");
+        if (!oa) {
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
@@ -275,9 +322,20 @@ private:
         p.ids = wo_ids_;
         p.total_rows = (int64_t) kAttnGroups * S;
         p.max_rows = S;
-        p.dst = oa_;
+        p.dst = dst;
         p.ld_dst = kAttnOutRank;
         ctx_.run(p, stream);
+        return true;
+    }
+
+    // wo_b over the S tokens held in oa_
+    bool dense_out(int il, int S, float* out, void* stream, std::string& err) {
+        namespace mmq = basalt::prefill::mmq;
+        const DevTensor* ob = m_.tensor(il, "attn_output_b.weight");
+        if (!ob) {
+            err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
+            return false;
+        }
         mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
         gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
         return true;
@@ -314,7 +372,8 @@ private:
     }
 
     // One sub-chunk of S tokens starting at token s0 of the chunk: window, compressor, indexer, sparse attention.
-    bool sub(int il, int64_t pos0, int s0, int S, const float* x, void* stream, std::string& err) {
+    bool sub(int il, int64_t pos0, int s0, int S, const float* x, const float* kvraw, const float* qr, void* stream,
+             std::string& err) {
         const int ratio = g_.compress_ratio[(size_t) il];
         const int kind = ratio ? 1 : 0;
         auto Tn = [&](const char* s) { return m_.tensor(il, s); };
@@ -332,7 +391,7 @@ private:
 
         const int64_t lo = std::max<int64_t>({0, p0 - (kWindow - 1), clip && p0 >= floor_ ? floor_ : 0});
         window_stage_copy(ring, (uint8_t*) stage_, kStageSlots, lo, (int) (p0 - lo), c_.format, stream);
-        kv_window_stage(kvraw_, (const float*) kvn->ptr, d_pos, S, g_.rms_eps, c_.freq[kind], (uint8_t*) stage_, kStageSlots, ring,
+        kv_window_stage(kvraw, (const float*) kvn->ptr, d_pos, S, g_.rms_eps, c_.freq[kind], (uint8_t*) stage_, kStageSlots, ring,
                         std::max(0, S - kWindowSlots), c_.format, stream);
 
         int sel = 0;
@@ -367,7 +426,7 @@ private:
                     ia.cand_n = cand_n_ + s0 + g0;
                     ia.out_ids = ids_ + (size_t) (s0 + g0) * kTopK;
                     ia.out_n = idn_ + s0 + g0;
-                    indexer_select_batch(ia, qr_ + (size_t) g0 * kAttnQRank, x + (size_t) g0 * kAttnEmbd, d_pos + g0, n, iws_,
+                    indexer_select_batch(ia, qr + (size_t) g0 * kAttnQRank, x + (size_t) g0 * kAttnEmbd, d_pos + g0, n, iws_,
                                          stream);
                 }
             }
@@ -427,7 +486,8 @@ private:
     cudaEvent_t pos_copied_ = nullptr;
     bool pos_live_ = false;
     int32_t *d_pos_ = nullptr, *d_start_ = nullptr, *d_n_ = nullptr, *d_lim_[2] = {nullptr, nullptr}, *ids_ = nullptr,
-            *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr, *ident_ = nullptr, *wo_ids_ = nullptr, *bounds_ = nullptr;
+            *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr, *ident_ = nullptr, *wbnd_ = nullptr,
+            *wo_ids_ = nullptr, *bounds_ = nullptr;
     basalt::prefill::mmq::Context ctx_;
 };
 
@@ -435,10 +495,22 @@ private:
 
 uint64_t attn_batch_fixed_bytes(CacheFormat format) {
     const Sizes z = sizes(format);
-    return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed;
+    return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.wbnd + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed;
 }
 
 uint64_t attn_batch_token_bytes() { return kTokenBytes; }
+
+void attn_batch_wide_bytes(const Pack& pack, uint64_t& in, uint64_t& out) {
+    in = out = 0;
+    for (int il = 0; il < pack.geo.n_layers; ++il) {
+        const auto mxfp8 = [&](const char* n) {
+            const auto* w = pack.find(il, n);
+            return w && w->type == kMxfp8;
+        };
+        if (mxfp8("attn_kv.weight") && mxfp8("attn_q_a.weight")) in = (uint64_t) (kLatent + kAttnQRank) * 4;
+        if (mxfp8("attn_output_b.weight")) out = (uint64_t) (kAttnGroups * kAttnOutRank) * 4;
+    }
+}
 
 std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCaches& caches, int max_tokens, int max_positions,
                                            std::string& err) {

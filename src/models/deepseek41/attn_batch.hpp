@@ -12,6 +12,7 @@
 namespace basalt::models::deepseek41 {
 
 class DsModel;
+struct Pack;
 
 /// The per-layer caches the decode path and the batch path share (owned by the decode ops).
 struct AttnCaches {
@@ -43,5 +44,7 @@ std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCache
                                            std::string& err);
 uint64_t attn_batch_fixed_bytes(CacheFormat format);
 uint64_t attn_batch_token_bytes();
+/// Bytes per token of a wide piece (prefill_plan.hpp) ahead of and behind the sub-chunks; 0 without MXFP8 weights there.
+void attn_batch_wide_bytes(const Pack& pack, uint64_t& in, uint64_t& out);
 
 }  // namespace basalt::models::deepseek41

@@ -389,6 +389,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();
+    attn_batch_wide_bytes(pack_, d.attn_in_bytes, d.attn_out_bytes);
     return d;
 }
 
