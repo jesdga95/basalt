@@ -39,7 +39,10 @@ class DeviceCodeTest(unittest.TestCase):
         self.assertEqual(len(cd.over_limits({"a.cu.o": {"k": (cd.KERNEL_KB + 1) * kb}})), 1)
         self.assertEqual(cd.over_limits({"p.cu.o": {"x_dm_peer_kernel_y": cd.WINDOW_KERNELS["dm_peer_kernel"] * kb}}), [])
         many = {f"k{i}": 500 * kb for i in range(cd.OBJECT_KB // 500 + 1)}
-        self.assertEqual(len(cd.over_limits({"a.cu.o": many})), 1)
+        said = cd.over_limits({"CMakeFiles/kernels.dir/src/kernels/cuda/a.cu.o": many})
+        self.assertEqual(len(said), 1)
+        self.assertIn("src/kernels/cuda/a.cu: the file has grown to", said[0])
+        self.assertIn(f"the limit for a file is {cd.OBJECT_KB} KB", said[0])
         objects = {f"{i}.cu.o": {"k": cd.KERNEL_KB * kb} for i in range(cd.TOTAL_MB * 1024 // cd.KERNEL_KB + 1)}
         self.assertEqual(len(cd.over_limits(objects)), 1)
 

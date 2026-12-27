@@ -25,10 +25,10 @@ import sys
 import tempfile
 
 KERNEL_KB = 700
-OBJECT_KB = 6000
-TOTAL_MB = 138
+OBJECT_KB = 5500
+TOTAL_MB = 130
 # Kernels that hold every expert format on purpose: they stay on the card for a whole decode window (KB).
-WINDOW_KERNELS = {"dm_peer_kernel": 4000}
+WINDOW_KERNELS = {"dm_peer_kernel": 3300}
 
 
 def text_sections(path):
@@ -63,20 +63,25 @@ def device_code(cuobjdump, obj):
         return by_kernel
 
 
+def source(obj):
+    """The source file of an object, as the tree names it."""
+    return re.sub(r"^.*\.dir/|\.(o|obj)$", "", obj)
+
+
 def over_limits(code):
     """What is over a limit in {object: {kernel: bytes}}, one line each."""
     bad = []
     for o, kernels in code.items():
         total = sum(kernels.values()) / 1024
         if total > OBJECT_KB:
-            bad.append(f"{o}: {total:.0f} KB of device code, more than {OBJECT_KB}")
+            bad.append(f"  {source(o)}: the file has grown to {total:.0f} KB of device code; the limit for a file is {OBJECT_KB} KB")
         for k, n in kernels.items():
             limit = next((kb for name, kb in WINDOW_KERNELS.items() if name in k), KERNEL_KB)
             if n / 1024 > limit:
-                bad.append(f"{o}: kernel {k} is {n / 1024:.0f} KB, more than {limit}")
+                bad.append(f"  {source(o)}: a kernel has grown to {n / 1024:.0f} KB of device code; its limit is {limit} KB: {k}")
     total = sum(sum(k.values()) for k in code.values()) / 1024 / 1024
     if total > TOTAL_MB:
-        bad.append(f"{total:.0f} MB of device code in all, more than {TOTAL_MB}")
+        bad.append(f"  all files: {total:.1f} MB of device code; the limit for the build is {TOTAL_MB} MB")
     return bad
 
 
@@ -96,10 +101,11 @@ def main():
     if show:
         for o, k in sorted(code.items(), key=lambda i: -sum(i[1].values()))[:show]:
             print(f"{sum(k.values()) / 1024:8.0f} KB {len(k):4d} kernels, largest {max(k.values(), default=0) / 1024:5.0f} KB  {o}")
-    print(f"{len(objs)} CUDA objects, {sum(sum(k.values()) for k in code.values()) / 1024 / 1024:.0f} MB of device code")
+    print(f"{len(objs)} CUDA objects, {sum(sum(k.values()) for k in code.values()) / 1024 / 1024:.1f} MB of device code")
     bad = over_limits(code)
     if bad:
-        sys.exit("\n".join(["Kernels that make every clean build slower (tools/check_device_code.py says what to do):", *bad]))
+        sys.exit("\n".join(["Device code over its limit. A clean build of the engine takes longer with every kilobyte of it:", *bad,
+                          "What to do: the first lines of tools/check_device_code.py."]))
 
 
 if __name__ == "__main__":
