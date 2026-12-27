@@ -149,7 +149,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
     // qkv and z in one dense_tc_pair launch for every window width, then the
     // one-launch recurrence with the gated norm
-    if (gdnf && !pair_ok)
+    if (gdnf && !pair_ok && !stq_any)
         note_fallback("GDN qkv + z without dense_tc_pair", wqkv->native_type,
                       wg->native_type);
     if (gdnf && pair_ok) {

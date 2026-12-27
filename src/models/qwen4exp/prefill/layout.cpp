@@ -47,8 +47,7 @@ bool g_adapted_experts = false;
 
 // see layout.hpp: the dense STQ-Trellis tensors of this card's weight table, in this stage's layer range (a tensor
 // outside every layer at lb == 0, the card CUDA0 holds).  The gate/up rows (the fused prompt MLP's down input
-// width) come from the names holding "_gate" and ending in "weight" - attn_gate matches too, a harmless over-
-// approximation of max_ff.
+// width) come from the FFN gate projections (ffn_gate*.weight).
 StqBounds stq_scan(const core::WeightTable& wt, int64_t lb, int64_t le) {
     StqBounds b;
     for (const auto& [name, r] : wt.all()) {
@@ -64,7 +63,7 @@ StqBounds stq_scan(const core::WeightTable& wt, int64_t lb, int64_t le) {
         b.any = true;
         b.max_in = std::max(b.max_in, r.ne0);
         b.max_out = std::max(b.max_out, r.ne1);
-        if (name.find("_gate") != std::string::npos && name.size() >= 6 && name.ends_with("weight"))
+        if (name.find("ffn_gate") != std::string::npos && name.size() >= 6 && name.ends_with("weight"))
             b.max_ff = std::max(b.max_ff, r.ne1);
     }
     b.max_ff = std::max<int64_t>(b.max_ff, kStqPromptChunk);
