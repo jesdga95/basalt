@@ -319,7 +319,7 @@ void ExpertTier::shrink_ext(int64_t keep_bytes) {
     if (keep_bytes > 0 && !tier_failed_) {
         std::string err;
         if (keep_bytes >= ext_.mapped_bytes()) kept = ext_.slots();
-        else if (ext_.shrink(keep_bytes, err)) kept = ext_.slots_within(ext_.mapped_bytes() - ExpertCache::kReadPast);
+        else if (ext_.shrink(keep_bytes, err)) kept = ext_.slots();
         if (kept) kept_direct_.assign(res_.size(), -1);
     }
     for (int64_t s = nb; s < (int64_t) owner_.size(); ++s) {
@@ -747,14 +747,14 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     const bool v8_tier = any_per_expert();
     const uint64_t mod_room = (v8_tier && token_ > 0) ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
     const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (mod_room > 0 ? std::min(reserve_, mod_room) : reserve_);
-    if (partial_lend() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_bytes()) {   // a bounded lend: map the tail again
+    if (partial_lend() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_mapped_bytes()) {   // a bounded lend: map the tail again
         uint64_t free_b = 0, total_b = 0;
         std::string why;
         if (!core::device_memory(-1, free_b, total_b, why)) {
             err = s_.name + ": cannot query the free device memory: " + why;
             return false;
         }
-        const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
+        const int64_t mapped = cache_.mapped_bytes(), lent = std::max<int64_t>(0, cache_.full_bytes() - mapped);
         const bool all = free_b >= free_floor_ + (uint64_t) lent;
         const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
         const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;

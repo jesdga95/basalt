@@ -4,6 +4,7 @@
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
 
+#include <array>
 #include <iterator>
 #include <optional>
 #include <utility>
@@ -457,11 +458,39 @@ Flow SessionRequest::read_to(int64_t to) {
             }
             if (!runtime_.halted()) at = end;
         } else if (image) {
-            const Block& b = blocks_[next_block_++];
-            mark_first_phase(FirstTokenTiming::Other);
-            r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid, pr);
-            mark_first_phase(FirstTokenTiming::Read);
-            at += b.n_rows;
+            bool consumed = false;
+            if (rt_.session().prefill_image_groups()) {
+                std::array<basalt::model::PrefillImageSpan, 3> group;
+                int grouped = 0;
+                size_t after = next_block_;
+                int64_t group_end = at;
+                while (after < blocks_.size() && grouped < (int) group.size()) {
+                    const Block& b = blocks_[after];
+                    if (b.at != group_end || b.n_rows < 1 || b.n_rows > to - group_end || !b.rows) break;
+                    const basalt::model::PrefillImageSpan span{b.at, b.rows->data(), b.n_rows, b.grid};
+                    if (grouped && !group[0].same_shape(span)) break;
+                    group[(size_t) grouped++] = span;
+                    group_end += b.n_rows;
+                    ++after;
+                }
+                if (grouped >= 2) {
+                    mark_first_phase(FirstTokenTiming::Other);
+                    r = rt_.session().prefill_image_group(group.data(), grouped, pr);
+                    mark_first_phase(FirstTokenTiming::Read);
+                    consumed = r.status != basalt::model::Status::NotImplemented;
+                    if (consumed && r.ok() && !runtime_.halted()) {
+                        next_block_ = after;
+                        at = group_end;
+                    }
+                }
+            }
+            if (!consumed) {
+                const Block& b = blocks_[next_block_++];
+                mark_first_phase(FirstTokenTiming::Other);
+                r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid, pr);
+                mark_first_phase(FirstTokenTiming::Read);
+                at += b.n_rows;
+            }
         } else {
             const int64_t text_end = !as_text && next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
             // a batch admission of a model that reads beside the windows reads one chunk of the canonical grid at a time (it
