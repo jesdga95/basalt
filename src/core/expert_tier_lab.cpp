@@ -769,7 +769,7 @@ void ExpertTier::refill_enqueue() {
     for (int l = 0; l < n_layers_; ++l) {
         if (!cuda_pinned(l)) continue;
         const size_t base = (size_t) l * n_expert_;
-        const int64_t lo = base_lo_[(size_t) l], xlo = base_slots() + (int64_t) l * ext_per_layer_;
+        const int64_t lo = base_lo_[(size_t) l], xlo = base_slots() + ext_lo(l);
         std::fill(taken.begin(), taken.end(), 0);
         int64_t empty = 0;
         const auto look = [&](int64_t s) {
@@ -777,7 +777,7 @@ void ExpertTier::refill_enqueue() {
             else ++empty;
         };
         for (int64_t s = lo; s < lo + live_n(l); ++s) look(s);
-        for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s) look(s);
+        for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_live_n(l); ++s) look(s);
         if (empty == 0) continue;
         from.clear();
         for (int e = 0; e < n_expert_; ++e)

@@ -106,18 +106,6 @@ uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reser
     return reserve.copies + vram_floor + (uint64_t) std::max(spec.top_k, 1) * one_each;
 }
 
-int64_t ExpertTier::fit_ext_slots(int64_t cap) const {
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return cap;
-    // A prompt can retain mapped direct-file slots even while ext_per_layer_ is zero.
-    const uint64_t open = (uint64_t) ext_.mapped_bytes();
-    const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
-    return std::min(cap, any_per_expert()
-        ? fit_tiered_ext_slots(free_b + open, room, free_floor_, cap)
-        : core::policy::grow_slots(free_b + open, room, free_floor_, one_each_, per_layer_, n_expert_, per_layer_ + cap));
-}
-
 int ExpertTier::peer_compact_count(OpenProbe& p, const std::vector<int>& rank_offset) const {
     if (!p.any_per_expert || peers_.empty()) return 0;
     if (p.ranked_bytes.empty()) {
@@ -927,7 +915,9 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
 std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
     int dev = device_;
     if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-    std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes()) - lent_bytes_}};
+    const uint64_t mapped = (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes());
+    const uint64_t lent = lent_bytes_ + ext_lent_bytes_;
+    std::vector<CardSlots> out{{dev, slots(), mapped > lent ? mapped - lent : 0}};
     for (const auto& p : peers_)
         if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
     return out;

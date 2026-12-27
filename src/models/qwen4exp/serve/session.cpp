@@ -743,7 +743,9 @@ bool Session::shares_prompt_prefixes() const {
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     clear_drawn();
     std::string err;
-    if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};   // reads run between rounds
+    if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};
+    if (r.beside) return prefill_beside(r);
+    if (std::string why; r.between && !beside_ok(why)) e_.note_beside(why);
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
@@ -770,6 +772,8 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
 }
 
 void Session::end_prompt() {
+    read_from_ = INT64_MAX;
+    read_pictures_ = false;
     prior_rounds_ = e_.ba_rounds;
     if (!reading_) return;
     reading_ = false;
