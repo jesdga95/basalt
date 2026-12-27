@@ -29,7 +29,13 @@ for (const code of codes) {
   assert.equal(files[code].src, `web/i18n-${code}.js`, `${code}: src`);
   assert.ok(indexSrc.includes(`src: "web/i18n-${code}.js"`), `${code}: the src is written as a double-quoted string`);
 }
-assert.ok(!/<script src="web\/i18n-/.test(indexSrc), "the dictionaries are not loaded by script tags any more");
+assert.ok(!/<script src="web\/i18n-/.test(indexSrc), "dictionaries load from BASALT_LOCALE_FILES, not from script tags");
+// each name is in the page's list and in its dictionary: the two must agree
+for (const code of codes) {
+  const ctx = { window: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(webDir, `i18n-${code}.js`), "utf8"), ctx);
+  assert.equal(files[code].name, ctx.window.BASALT_LOCALES[code].name, `${code}: name differs from its i18n-${code}.js`);
+}
 
 const locales = {};
 for (const code of codes) {
