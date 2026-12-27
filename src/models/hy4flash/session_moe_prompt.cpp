@@ -12,8 +12,10 @@ struct Nvfp4PlanTiming {
 };
 
 inline bool profile_nvfp4_plan() {
-    const char* value = std::getenv("BASALT_PROFILE_NVFP4_PLAN");
-    static const bool enabled = value && value[0] == '1' && value[1] == '\0';
+    static const bool enabled = [] {
+        const char* value = std::getenv("BASALT_PROFILE_NVFP4_PLAN");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
     return enabled;
 }
 inline double us_since(std::chrono::steady_clock::time_point t) {
