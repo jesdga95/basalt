@@ -46,6 +46,7 @@ struct DenseRowsArgs {
     uint32_t mult1, mask0_1, mask1_1;
     // Each matrix's codeword mask (0xFFFF for W16, 0x3FFFF for W18): a dual's two matrices may differ in window.
     uint32_t cw_mask, cw_mask1;
+    int exl3_k2;   // 0 = STQ PAIR1, > 0 = EXL3 mul1 (2 * bpw, n == 8 * exl3_k2)
 };
 
 /// Launches the T = 9..64 weight-stationary dense STQ decode kernels (implemented in stq_dense_ws.cu).

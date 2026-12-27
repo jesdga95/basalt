@@ -30,7 +30,9 @@ int parse_blk_layer(const std::string& name) {
 }
 
 bool is_layer_proj_weight(const std::string& name) {
-    return name.ends_with(".attn_qgkv.weight") || name.ends_with(".attn_output.weight") ||
+    return name.ends_with(".attn_qgkv.weight") || name.ends_with(".attn_q.weight") ||
+           name.ends_with(".attn_gate.weight") || name.ends_with(".attn_k.weight") ||
+           name.ends_with(".attn_v.weight") || name.ends_with(".attn_output.weight") ||
            name.ends_with(".ffn_gate.weight") || name.ends_with(".ffn_up.weight") ||
            name.ends_with(".ffn_down.weight");
 }
@@ -45,10 +47,10 @@ bool layer_proj_slab_bytes(const Pack& pack, const std::string& name, int64_t ro
         bytes = need;
         return true;
     }
-    int rate_n = 0;
-    if (stq_pair_type(t->type, rate_n)) {
+    int rate_n = 0, k2 = 0;
+    if (stq_pair_type(t->type, rate_n) || exl3_dense_type(t->type, k2)) {
         if (t->section != "stq") return false;
-        const uint64_t need = stq_pair_blob_bytes(rows, K, rate_n);
+        const uint64_t need = stq_pair_blob_bytes(rows, K, k2 > 0 ? 8 * k2 : rate_n);
         if (t->bytes != need) return false;
         bytes = need;
         return true;
@@ -70,15 +72,31 @@ bool make_layer_slab(const Pack& pack, int l, LayerSlab& out) {
     const Geometry& g = pack.geo;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
     const std::string b = "blk." + std::to_string(l) + ".";
-    uint64_t b_qgkv = 0, b_o = 0, b_gate = 0, b_up = 0, b_down = 0;
-    if (!layer_proj_slab_bytes(pack, b + "attn_qgkv.weight", 2 * qd + 2 * kd, E, b_qgkv) ||
-        !layer_proj_slab_bytes(pack, b + "attn_output.weight", E, qd, b_o) ||
+    uint64_t b_o = 0, b_gate = 0, b_up = 0, b_down = 0;
+    if (!layer_proj_slab_bytes(pack, b + "attn_output.weight", E, qd, b_o) ||
         !layer_proj_slab_bytes(pack, b + "ffn_gate.weight", g.n_ff, E, b_gate) ||
         !layer_proj_slab_bytes(pack, b + "ffn_up.weight", g.n_ff, E, b_up) ||
         !layer_proj_slab_bytes(pack, b + "ffn_down.weight", E, g.n_ff, b_down))
         return false;
-    out.off_qgkv   = 0;
-    out.off_o      = align4k(out.off_qgkv + b_qgkv);
+    uint64_t b_qgkv = 0;
+    if (layer_proj_slab_bytes(pack, b + "attn_qgkv.weight", 2 * qd + 2 * kd, E, b_qgkv)) {
+        out.split_qgkv = false;
+        out.off_qgkv   = 0;
+        out.off_o      = align4k(out.off_qgkv + b_qgkv);
+    } else {
+        uint64_t b_q = 0, b_ag = 0, b_k = 0, b_v = 0;
+        if (!layer_proj_slab_bytes(pack, b + "attn_q.weight", qd, E, b_q) ||
+            !layer_proj_slab_bytes(pack, b + "attn_gate.weight", qd, E, b_ag) ||
+            !layer_proj_slab_bytes(pack, b + "attn_k.weight", kd, E, b_k) ||
+            !layer_proj_slab_bytes(pack, b + "attn_v.weight", kd, E, b_v))
+            return false;
+        out.split_qgkv = true;
+        out.off_q      = 0;
+        out.off_agate  = align4k(out.off_q + b_q);
+        out.off_k      = align4k(out.off_agate + b_ag);
+        out.off_v      = align4k(out.off_k + b_k);
+        out.off_o      = align4k(out.off_v + b_v);
+    }
     out.off_gate   = align4k(out.off_o + b_o);
     out.off_up     = align4k(out.off_gate + b_gate);
     out.off_down   = align4k(out.off_up + b_up);
@@ -88,10 +106,10 @@ bool make_layer_slab(const Pack& pack, int l, LayerSlab& out) {
 
 bool mlp_formats_mixed(const Pack& pack) {
     for (int l = 0; l < pack.geo.n_layers; ++l) {
-        int stq = 0, rate_n = 0;
+        int stq = 0, rate_n = 0, k2 = 0;
         for (const char* s : {".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"}) {
             const TensorRef* t = pack.find("blk." + std::to_string(l) + s);
-            if (t && stq_pair_type(t->type, rate_n)) ++stq;
+            if (t && (stq_pair_type(t->type, rate_n) || exl3_dense_type(t->type, k2))) ++stq;
         }
         if (stq != 0 && stq != 3) return true;
     }
@@ -113,8 +131,9 @@ std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack) {
         const int l = parse_blk_layer(name);
         if (l < 0 || l >= g.n_layers) continue;
         if (name.ends_with(".ffn_up.input_scale")) continue;   // prompt path reads gate's for both
-        int rate_n = 0;
-        if (packed[(size_t) l] && (t.type == kTypeNvfp4Planes || stq_pair_type(t.type, rate_n)) &&
+        int rate_n = 0, k2 = 0;
+        if (packed[(size_t) l] &&
+            (t.type == kTypeNvfp4Planes || stq_pair_type(t.type, rate_n) || exl3_dense_type(t.type, k2)) &&
             is_layer_proj_weight(name))
             continue;
         per_layer[(size_t) l] += core::cuda_malloc_bytes(t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);

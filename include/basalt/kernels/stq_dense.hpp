@@ -8,9 +8,10 @@
 
 namespace basalt::kernels {
 
-/// A dense STQ-Trellis (PAIR1) matrix in device memory: pair-major trellis [rows/32][K/16][2][rate_n] u16,
-/// followed by suh[K] fp16 and svh[rows] fp16. Both rows and K are multiples of 128; rate_n is even in 24..64.
-/// `window` is the codeword width: 16 (any rate) or 18 (W18, rates 44..64); the same PAIR1 codebook serves both.
+/// A dense STQ-Trellis (PAIR1) or EXL3 (mul1) matrix in device memory: pair-major trellis [rows/32][K/16][2][rate_n] u16,
+/// followed by suh[K] fp16 and svh[rows] fp16. Both rows and K are multiples of 128.
+/// When `exl3_k2 == 0`: STQ PAIR1 with even `rate_n` in 24..64 and `window` 16 (any rate) or 18 (W18, rates 44..64).
+/// When `exl3_k2 > 0`: EXL3 mul1 with `exl3_k2` in {2,3,4,5,6,7,8,10,12,14,16} (2*bpw) and `rate_n == 8 * exl3_k2`.
 struct StqDenseMat {
     const uint8_t* trellis = nullptr;
     const uint16_t* suh = nullptr;
@@ -18,6 +19,7 @@ struct StqDenseMat {
     int64_t rows = 0, K = 0;
     int rate_n = 0;
     int window = 16;
+    int exl3_k2 = 0;
 };
 
 /// Carved device scratch for dense STQ decode calls of up to R rows.

@@ -275,11 +275,14 @@ bool MuseGlimmerModel::mx8_mat(const std::string& name, int64_t rows, int64_t K,
 bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                 Mat& nv, StqMat& stq, std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
-    int rate_n = 0;
-    if (t && stq_pair_type(t->type, rate_n)) {
+    int rate_n = 0, k2 = 0;
+    const bool is_pair = t && stq_pair_type(t->type, rate_n);
+    const bool is_exl3 = t && !is_pair && exl3_dense_type(t->type, k2);
+    if (is_pair || is_exl3) {
+        const int rn = is_exl3 ? 8 * k2 : rate_n;
         if (t->section != "stq" || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
-            t->bytes != stq_pair_blob_bytes(rows, K, rate_n)) {
-            err = name + ".weight: malformed STQ_PAIR1 tensor";
+            t->bytes != stq_pair_blob_bytes(rows, K, rn)) {
+            err = name + ".weight: malformed " + std::string(is_exl3 ? "EXL3_MUL1" : "STQ_PAIR1") + " tensor";
             return false;
         }
         void* p = device_buf(t->bytes);
@@ -328,19 +331,23 @@ bool MuseGlimmerModel::mat_into_dev(const std::string& name, int64_t rows, int64
 bool MuseGlimmerModel::proj_mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                          void* dev_dst, uint64_t dst_cap, Mat& nv, StqMat& stq, std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
-    int rate_n = 0;
-    if (t && stq_pair_type(t->type, rate_n)) {
+    int rate_n = 0, k2 = 0;
+    const bool is_pair = t && stq_pair_type(t->type, rate_n);
+    const bool is_exl3 = t && !is_pair && exl3_dense_type(t->type, k2);
+    if (is_pair || is_exl3) {
+        const int rn = is_exl3 ? 8 * k2 : rate_n;
         if (t->section != "stq" || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
-            t->bytes != stq_pair_blob_bytes(rows, K, rate_n) || t->bytes > dst_cap) {
-            err = name + ".weight: malformed STQ_PAIR1 tensor";
+            t->bytes != stq_pair_blob_bytes(rows, K, rn) || t->bytes > dst_cap) {
+            err = name + ".weight: malformed " + std::string(is_exl3 ? "EXL3_MUL1" : "STQ_PAIR1") + " tensor";
             return false;
         }
         core::LoadItem it;
         it.file = file, it.off = t->offset, it.bytes = t->bytes, it.dev = dev_dst, it.device = load_dev_;
         reads.add(it);
         stq.blob = static_cast<const uint8_t*>(dev_dst);
-        stq.rows = rows, stq.K = K, stq.rate_n = rate_n;
-        stq.window = basalt::kernels::cpu::stq_pair_window(t->type), stq.bytes = t->bytes;
+        stq.rows = rows, stq.K = K, stq.rate_n = rn;
+        stq.window = is_exl3 ? 16 : basalt::kernels::cpu::stq_pair_window(t->type);
+        stq.exl3_k2 = k2, stq.bytes = t->bytes;
         weight_bytes_ += t->bytes;
         return true;
     }
@@ -426,7 +433,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     };
     const auto load_embd = [&] { return load_vocab("token_embd", reads, file, embd_, placement.map_embd_host); };
     if (!defer_embd && !load_embd()) return fail(err);
-    if (!load_vocab("output", head_reads, head_file, head_, false)) return fail(err);
+    if (pack_.mx8 ? !mx8_mat("output", Vr, E, head_reads, head_file, head_, err, false)
+                  : !proj_mat("output", Vr, E, head_reads, head_file, head_, stq_head_, err))
+        return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
@@ -532,18 +541,33 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 auto into = [&](const char* k, int64_t r, int64_t c, uint64_t off, uint64_t end, Mat& m, StqMat& s) {
                     return proj_mat_into_dev(b + k, r, c, layer_reads, layer_file, dbase + off, end - off, m, s, err);
                 };
-                if (!into("attn_qgkv", 2 * qd + 2 * kd, E, slab.off_qgkv, slab.off_o, w.qgkv, w.stq_qgkv) ||
+                const bool qgkv_ok = slab.split_qgkv
+                    ? (into("attn_q", qd, E, slab.off_q, slab.off_agate, w.qgkv, w.stq_q) &&
+                       into("attn_gate", qd, E, slab.off_agate, slab.off_k, w.qgkv, w.stq_agate) &&
+                       into("attn_k", kd, E, slab.off_k, slab.off_v, w.qgkv, w.stq_k) &&
+                       into("attn_v", kd, E, slab.off_v, slab.off_o, w.qgkv, w.stq_v))
+                    : into("attn_qgkv", 2 * qd + 2 * kd, E, slab.off_qgkv, slab.off_o, w.qgkv, w.stq_qgkv);
+                if (!qgkv_ok ||
                     !into("attn_output", E, qd, slab.off_o, slab.off_gate, w.o, w.stq_o) ||
                     !into("ffn_gate", g.n_ff, E, slab.off_gate, slab.off_up, w.gate, w.stq_gate) ||
                     !into("ffn_up", g.n_ff, E, slab.off_up, slab.off_down, w.up, w.stq_up) ||
                     !into("ffn_down", E, g.n_ff, slab.off_down, slab.slab_bytes, w.down, w.stq_down))
                     return false;
-            } else if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, w.stq_qgkv, err) ||
-                !proj_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, w.stq_o, err) ||
-                !proj_mat(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, w.gate, w.stq_gate, err) ||
-                !proj_mat(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, w.up, w.stq_up, err) ||
-                !proj_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.down, w.stq_down, err))
-                return false;
+            } else {
+                const bool split_qkv = !pack_.find(b + "attn_qgkv.weight") && pack_.find(b + "attn_q.weight");
+                const bool qgkv_ok = split_qkv
+                    ? (proj_mat(b + "attn_q", qd, E, layer_reads, layer_file, w.qgkv, w.stq_q, err) &&
+                       proj_mat(b + "attn_gate", qd, E, layer_reads, layer_file, w.qgkv, w.stq_agate, err) &&
+                       proj_mat(b + "attn_k", kd, E, layer_reads, layer_file, w.qgkv, w.stq_k, err) &&
+                       proj_mat(b + "attn_v", kd, E, layer_reads, layer_file, w.qgkv, w.stq_v, err))
+                    : proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, w.stq_qgkv, err);
+                if (!qgkv_ok ||
+                    !proj_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, w.stq_o, err) ||
+                    !proj_mat(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, w.gate, w.stq_gate, err) ||
+                    !proj_mat(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, w.up, w.stq_up, err) ||
+                    !proj_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.down, w.stq_down, err))
+                    return false;
+            }
             const bool g_stq = w.stq_gate.blob != nullptr, u_stq = w.stq_up.blob != nullptr, d_stq = w.stq_down.blob != nullptr;
             if (g_stq != u_stq || g_stq != d_stq) {
                 err = b + "ffn: mixed STQ_PAIR1 and NVFP4 within one layer's MLP is not supported";
@@ -684,7 +708,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                            least_spare(asked, req.vision, vision_extra), req.kv_floor, kv_host_vmm_, req.kv_host_vmm_auto,
                            host_vmm_layer_, floor_shape_, floor_shapes_, floor_extras_[0], mix_err);
     if (!mix_err.empty()) return {model::Status::Error, mix_err};
-    const char* fmt = pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4";
+    const char* fmt = pack_.has_exl3 ? "EXL3_MUL1 + NVFP4" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4";
     const int globals = global_layers(g), spilled = host_vmm_layers();
     if (kv_auto && !kv_host_vmm_)
         basalt::log::info("basalt museglimmer", "host-VMM auto: the whole KV fits, all %d global layers in VRAM", globals);
