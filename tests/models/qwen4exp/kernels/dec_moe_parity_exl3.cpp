@@ -441,15 +441,25 @@ void exl3_peer_checks(bool bench) {
             check_cpu_ref(H, FF, L, blobs, x.data(), ring, rows, "EXL3 k2=12 2048x512 group of 32");
         }
     }
-    // Flash-Next geometry (2560 x 640): the NWARP=5 paths of the row products
+    // experts wider than 512, whose down rows run one band an item: Flash-Next's geometry (2560 x 640: five warps a row) at every
+    // rate, and rows of 8 and 9 input blocks (four warps and two bands for PAIR1, eight warps)
     {
-        const int H = 2560, FF = 640;
         Spec s;
         s.T = 3; s.K = 8;
         s.groups = {{0, {0, 1, 2}}, {1, {0, 1}}, {2, {0}}};
-        one_case(dev, "EXL3 k2=12 2560x640", H, FF, exl3_type(12), exl3_type(12), 3, 8, s, 4, rng);
-        one_case(dev, "PAIR1 W16 n=40 2560x640", H, FF, pair_type(40), pair_type(40), 3, 8, s, 4, rng);
-        one_case(dev, "PAIR1 W18 n=64 2560x640", H, FF, pair_w18_type(64), pair_w18_type(64), 3, 8, s, 4, rng);
+        const auto wide = [&](const char* family, int rate, int type, int H, int FF) {
+            char lab[64];
+            std::snprintf(lab, sizeof lab, "%s %d %dx%d", family, rate, H, FF);
+            one_case(dev, lab, H, FF, type, type, 3, 8, s, 4, rng);
+        };
+        for (int k2 : {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}) wide("EXL3 k2", k2, exl3_type(k2), 2560, 640);
+        for (int n = 16; n <= 64; n += 2) wide("PAIR1 W16 n", n, pair_type(n), 2560, 640);
+        for (int n = 44; n <= 64; n += 2) wide("PAIR1 W18 n", n, pair_w18_type(n), 2560, 640);
+        for (int FF : {1024, 1152}) {
+            wide("EXL3 k2", 12, exl3_type(12), 2048, FF);
+            wide("PAIR1 W16 n", 40, pair_type(40), 2048, FF);
+            wide("PAIR1 W18 n", 64, pair_w18_type(64), 2048, FF);
+        }
     }
     // a wide group at 2560 x 640 as well (the NWARP=5 wide path)
     {

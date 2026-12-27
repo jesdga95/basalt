@@ -58,24 +58,27 @@ __device__ __forceinline__ void dm_exl3_band_mul1(const uint32_t* __restrict__ t
     band_rows<K2, 0, NARROW>(tiles, b0, b1, x, row0, nc, n_in, part, nullptr, lane, false);
 }
 
-// The input blocks [b0, b1) of one band for nc entries, into the calling warp's partials.
+// The input blocks [b0, b1) of one band for nc entries, into the calling warp's partials.  MUL1: built with the EXL3 rates.
+template<bool MUL1>
 __device__ __forceinline__ void dm_peer_band_part(const uint32_t* __restrict__ tiles, bool pair, int rate, int window, int b0, int b1,
                                                    const ActRef& x, size_t row0, int nc, int n_in, float (*part)[16],
                                                    uint32_t (*wsmem)[4][32], int lane) {
     const bool narrow = nc <= 4;
-    if (!pair) {
-        switch (rate) {
+    if constexpr (MUL1) {
+        if (!pair) {
+            switch (rate) {
 #define DM_EXL3_RATE(K2)                                                                                       \
-            case K2:                                                                                           \
-                if (narrow) dm_exl3_band_mul1<K2, true>(tiles, b0, b1, x, row0, nc, n_in, part, lane);         \
-                else dm_exl3_band_mul1<K2, false>(tiles, b0, b1, x, row0, nc, n_in, part, lane);               \
-                break;
-            DM_EXL3_RATE(2) DM_EXL3_RATE(3) DM_EXL3_RATE(4) DM_EXL3_RATE(5) DM_EXL3_RATE(6) DM_EXL3_RATE(7)
-            DM_EXL3_RATE(8) DM_EXL3_RATE(10) DM_EXL3_RATE(12) DM_EXL3_RATE(14) DM_EXL3_RATE(16)
+                case K2:                                                                                           \
+                    if (narrow) dm_exl3_band_mul1<K2, true>(tiles, b0, b1, x, row0, nc, n_in, part, lane);         \
+                    else dm_exl3_band_mul1<K2, false>(tiles, b0, b1, x, row0, nc, n_in, part, lane);               \
+                    break;
+                DM_EXL3_RATE(2) DM_EXL3_RATE(3) DM_EXL3_RATE(4) DM_EXL3_RATE(5) DM_EXL3_RATE(6) DM_EXL3_RATE(7)
+                DM_EXL3_RATE(8) DM_EXL3_RATE(10) DM_EXL3_RATE(12) DM_EXL3_RATE(14) DM_EXL3_RATE(16)
 #undef DM_EXL3_RATE
-            default: break;
+                default: break;
+            }
+            return;
         }
-        return;
     }
     const PairRow p = pair_row_dyn(rate);
     const uint32_t m1 = pair_mask1_rot3(p);
@@ -94,7 +97,7 @@ __device__ __forceinline__ void dm_peer_band_part(const uint32_t* __restrict__ t
 // One item's bands of a group for nc entries.  One band: the warps 0 .. nwarp-1 take runs of the input blocks and their
 // partials are summed in warp order.  TWO bands (nwarp <= 4): the low four warps run one over part[0..3] and the high four
 // the other over part[4..7], so both keep the per-band warp order of the grouped kernels while eight warps stay busy.
-template<bool TWO>
+template<bool TWO, bool MUL1>
 __device__ __forceinline__ void dm_peer_band_entries(const uint32_t* __restrict__ tiles0, const uint32_t* __restrict__ tiles1,
                                                      bool pair, int rate, int window, const ActRef& x, size_t row0, int nc,
                                                      int n_in, float* __restrict__ out, int n_out, int band,
@@ -102,8 +105,8 @@ __device__ __forceinline__ void dm_peer_band_entries(const uint32_t* __restrict_
     const int tid = (int) threadIdx.x, lane = tid & 31, half = TWO ? tid >> 7 : 0, wn = TWO ? (tid >> 5) & 3 : tid >> 5;
     const int first = half * 4, nb = n_in / kHad;
     if (wn < nwarp)
-        dm_peer_band_part(half ? tiles1 : tiles0, pair, rate, window, wn * nb / nwarp, (wn + 1) * nb / nwarp, x, row0, nc, n_in,
-                          part[first + wn], wsmem[first + wn], lane);
+        dm_peer_band_part<MUL1>(half ? tiles1 : tiles0, pair, rate, window, wn * nb / nwarp, (wn + 1) * nb / nwarp, x, row0, nc,
+                                n_in, part[first + wn], wsmem[first + wn], lane);
     __syncthreads();
     const int t = TWO ? tid & 127 : tid;
     if (t < 16 * nc) {
@@ -117,7 +120,9 @@ __device__ __forceinline__ void dm_peer_band_entries(const uint32_t* __restrict_
 
 // A stage's product, the gate/up rows (mats 2) or the down rows (1): one item a (group, matrix, band of 16 outputs or two
 // of them), its entries in chunks of 8.  Each stage and band layout has the rates' bodies to itself: sharing them made a
-// ring 7 % longer.
+// ring 7 % longer, calling them as functions 58 %.  MUL1_TWO: EXL3 rates in the two-band layout, which takes an input of at most 4 blocks (the down rows of
+// 512 inputs; a gate/up row has the model's width, and a stage built without it runs one band at a time).
+template<bool MUL1_TWO>
 __device__ __forceinline__ void dm_peer_exl3_rows(const DmShared& sm, int mats, size_t mat_off, size_t mat_step, bool pair,
                                                   int rate, int window, const ActRef& xa, int n_in, float* __restrict__ rows,
                                                   int n_out, float (*part)[8][16], uint32_t (*wsmem)[2][4][32]) {
@@ -127,7 +132,7 @@ __device__ __forceinline__ void dm_peer_exl3_rows(const DmShared& sm, int mats, 
     // so a warp a block keeps the same partials and their sum order
     if (nwarp == 8 && nb_in < 8) nwarp = nb_in;
     const int kt = n_in / 16, bands = n_out / 16;
-    const bool two = nwarp <= 4 && bands % 2 == 0;
+    const bool two = nwarp <= 4 && bands % 2 == 0 && (MUL1_TWO || pair);
     const int nbnd = two ? bands / 2 : bands;
     const int items = sm.ng * mats * nbnd;
     for (int it = (int) blockIdx.x; it < items; it += (int) gridDim.x) {
@@ -142,13 +147,13 @@ __device__ __forceinline__ void dm_peer_exl3_rows(const DmShared& sm, int mats, 
             const uint32_t* t0 = mat + dm_exl3_band_words(pair, rate, 2 * bi, kt);
             const uint32_t* t1 = mat + dm_exl3_band_words(pair, rate, 2 * bi + 1, kt);
             for (int e = e0; e < e1; e += 8)
-                dm_peer_band_entries<true>(t0, t1, pair, rate, window, x, (size_t) e, min(8, e1 - e), n_in,
-                                           out + (size_t) e * n_out, n_out, 2 * bi, part, wsmem, nwarp);
+                dm_peer_band_entries<true, MUL1_TWO>(t0, t1, pair, rate, window, x, (size_t) e, min(8, e1 - e), n_in,
+                                                     out + (size_t) e * n_out, n_out, 2 * bi, part, wsmem, nwarp);
         } else {
             const uint32_t* t0 = mat + dm_exl3_band_words(pair, rate, bi, kt);
             for (int e = e0; e < e1; e += 8)
-                dm_peer_band_entries<false>(t0, t0, pair, rate, window, x, (size_t) e, min(8, e1 - e), n_in,
-                                            out + (size_t) e * n_out, n_out, bi, part, wsmem, nwarp);
+                dm_peer_band_entries<false, true>(t0, t0, pair, rate, window, x, (size_t) e, min(8, e1 - e), n_in,
+                                                  out + (size_t) e * n_out, n_out, bi, part, wsmem, nwarp);
         }
     }
 }
@@ -234,7 +239,7 @@ __device__ __forceinline__ bool dm_peer_exl3_ring(DmShared& sm, const NativeExpe
     if (!dm_peer_exl3_sync(w, bar, bars, nb, s_ok)) return false;
     st(2);
 
-    dm_peer_exl3_rows(sm, 2, 0, L.up_off, pair, gu_rate, gu_window, xa, nE, gu, nF, part, wsmem);
+    dm_peer_exl3_rows<false>(sm, 2, 0, L.up_off, pair, gu_rate, gu_window, xa, nE, gu, nF, part, wsmem);
     if (!dm_peer_exl3_sync(w, bar, bars, nb, s_ok)) return false;
     st(3);
 
@@ -258,7 +263,7 @@ __device__ __forceinline__ bool dm_peer_exl3_ring(DmShared& sm, const NativeExpe
     if (!dm_peer_exl3_sync(w, bar, bars, nb, s_ok)) return false;
     st(4);
 
-    dm_peer_exl3_rows(sm, 1, L.down_off, 0, pair, d_rate, d_window, ha, nF, dn, nE, part, wsmem);
+    dm_peer_exl3_rows<true>(sm, 1, L.down_off, 0, pair, d_rate, d_window, ha, nF, dn, nE, part, wsmem);
     if (!dm_peer_exl3_sync(w, bar, bars, nb, s_ok)) return false;
     st(5);
 
