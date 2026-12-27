@@ -183,6 +183,11 @@ public:
     bool can_lend_ext() const;
     int most_off_without_ext(int main_layers) const;
     bool lend_ext(uint64_t base_need, int main_layers, uint64_t slot_bytes, int stage_cap = 0);
+    /// Extends a mapped scratch loan downward (fixed high endpoint) after settling in-flight copies to fund
+    /// `need_for_off(most_off)` bytes. On success sets `out_most_off` to the post-cut max off-card experts across
+    /// `[0, main_layers)`; when no cut fits, returns false without mutating live residency, loans, or deferred restores.
+    bool grow_scratch_loan(int main_layers, const std::function<uint64_t(int)>& need_for_off,
+                           int& out_most_off, uint64_t preserve = 0, int staged_layers = 0);
     uint64_t lent_bytes() const { return lent_bytes_ + ext_lent_bytes_; }
     uint64_t ext_lent_bytes() const { return ext_lent_bytes_; }
     uint8_t* lent_data() { return ext_lent_bytes_ ? ext_.device_slot(0) + (ext_.bytes() - ext_lent_bytes_) : lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr; }
@@ -680,6 +685,10 @@ private:
     int64_t ext_slots() const;
     int64_t ext_live_n(int layer) const;
     bool ext_partial_lend() const { return ext_per_layer_ > 0 && ext_.segmented() && !ext_live_.empty(); }
+    bool can_lend_ext_base(bool growing) const;
+    bool lend_ext_impl(bool growing, uint64_t base_need, int main_layers, uint64_t slot_bytes, int stage_cap,
+                       const std::function<uint64_t(int)>* need_for_off, int* out_most_off);
+    void commit_base_scratch(std::vector<int64_t>&& keep, int64_t delta_bytes);
     void count_ext_live();
     void keep_hottest_ext(const std::vector<int64_t>& keep_ext);
     bool refill_ = false;                   ///< recall_ holds experts that refill() brings back,

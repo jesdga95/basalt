@@ -412,7 +412,8 @@ int main() {
             CHECK(same);
             CHECK(bytes_right());
             run(200);   // and the restored tier keeps working
-            CHECK(bytes_right() && check_retry_lend(tier, spec.lend_segment));
+            CHECK(bytes_right() && check_grow_scratch_loan(tier, blob, kLayers, kExperts, spec.lend_segment, err) &&
+                  bytes_right() && check_retry_lend(tier, spec.lend_segment));
         }
         cudaFreeHost(h_rows);
     }

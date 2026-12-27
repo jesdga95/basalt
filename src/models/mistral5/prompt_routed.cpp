@@ -223,13 +223,20 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 
 // Open buffers wide enough for the read serve it both ways, but for a staging opened for a routed read alone; a pass when it was asked for as
 // many chunks (it may hold fewer, for want of room), or inside an external loan, where every pass is one chunk. False: begin() opens anew.
-bool PromptPath::take_open(cudaStream_t st, int rows) {
+bool PromptPath::take_open(cudaStream_t st, int rows, int step_rows, int pass_chunks, int64_t kv_end) {
     const bool pass = !staging_ || (!small_ && (boundary_ >= 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_)));
     const bool routed = staging_ && chunk_by_chunk(rows, rows_, pass_slots(), pass) && routed_pays(std::min(rows, rows_));
     if (!routed && !pass) return false;
+    if (m_.kv_host_vmm() && boundary_ < 0 && kv_end > 0) {
+        const int chunk_from = prompt_chunk_from(false, m_.prompt_peer_windows(), kRows);
+        const int64_t need = std::min(
+            m_.context(), kv_pass_need(kv_end, step_rows, rows_, pass_cap(), tail_stream_rows(), kRows, chunk_from, routed, pass_chunks > 1));
+        if (!kv_stage_serves(need, kv_stage_rows_, kv_stage_miss_)) return false;
+    }
     // the layers of a routed read before wrote their own entries: a pass reads its tables again
     if (routed_ && !routed && !write_tables(st)) return false;
     routed_ = routed;
+    kv_pass_layer_ = -1, kv_pass_staged_ = 0;
     return true;
 }
 
@@ -283,7 +290,6 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     const int NE = g.n_expert, LT = g.n_latent, n = rows * g.n_used;
     const uint64_t bytes = m_.pack().experts[(size_t) l].blob_bytes;
     core::ExpertTier* tier = m_.tier();
-    const uint64_t slot = m_.stage_slot();
     const uint8_t* const* host = off_host_.data() + (size_t) l * NE;
     const auto t0 = std::chrono::steady_clock::now();
     queue_copy(ids_h_, ids, (size_t) n * 4, cudaMemcpyDeviceToHost, st, "a layer's choices");
@@ -317,7 +323,7 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     const size_t down_off = (size_t) ((const uint8_t*) dn_h_[(size_t) l * NE] - (const uint8_t*) up_h_[(size_t) l * NE]);
     for (int k = 0; k < copies; ++k) {
         const int e = order_[(size_t) k];
-        uint8_t* to = staging_ + (size_t) k * slot;
+        uint8_t* to = stage_at(k / stage_n_, k % stage_n_);
         if (locked) {
             batch_dst_.push_back(to);
             batch_src_.push_back(host[e]);

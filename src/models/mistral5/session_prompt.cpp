@@ -36,11 +36,12 @@ void CUDART_CB report_live(void* arg) {
 // next token is known, the conversation at pos0 + rows.
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
                            const model::PrefillCallbacks& callbacks, int base,
-                           const model::PrefillImageSpan* images, int n_images, const model::PrefillTextSpan* text) {
+                           const model::PrefillImageSpan* images, int n_images, const model::PrefillTextSpan* text,
+                           int64_t kv_end, int64_t kv_want) {
     const int E = g_.n_embd;
     const bool grouped = images && n_images > 0;
     const bool tail = !grouped && rows <= chunk_from();
-    if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
+    if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err, 0, kv_end, kv_want)) return false;
     if (windows || tail) {
         prompt_->windows_ran();
         if (prompt_->began() && m_.tier()->ext_lent_bytes() > 0 && !prompt_end(err)) return false;
@@ -270,6 +271,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     const int last = (int) (whole % PromptPath::kMaxChunk);
     const int rides = whole > last && last > chunk_from() && last <= PromptPath::kTailRides ? last : 0;
     const int64_t in_chunks = last <= chunk_from() ? whole - last : whole;   // a shorter last piece runs in windows
+    const int64_t plan_span = r.others ? (int64_t) r.n_tokens
+                                       : std::max<int64_t>(r.total_tokens, (int64_t) r.n_tokens + (gridded ? r.next_n : 0));
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         prompt_->ride(t0 < lead ? 0 : rides);   // the lead's buffers are its own: as wide as when it comes in a call of its own
@@ -288,8 +291,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int chunks = (bulk - ride + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
+        const int64_t read_kv_want = std::min<int64_t>(m_.context(), r.pos + plan_span);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0, nullptr, 0, nullptr, at + n, read_kv_want))
+            return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
@@ -500,10 +505,12 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     prompt_->judge_routed();
     prompt_->ride(0);   // a picture's rows are chunks of their own
     prompt_->expect(0);
+    const int64_t read_kv_want = std::min<int64_t>(m_.context(), pos + n_rows + PromptPath::kMaxChunk);
     for (int t0 = 0; t0 < n_rows;) {
         int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err, callbacks, t0))
+        if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err, callbacks, t0, nullptr, 0, nullptr,
+                          pos + t0 + n, read_kv_want))
             return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), (size_t) n, g_.img_token);
         t0 += n;
@@ -518,59 +525,6 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     stale_ = false;
     cells_valid_ = pos + n_rows;
     return {};
-}
-
-uint8_t* PromptPath::stage_kv_begin(int layer, const uint8_t* src, int64_t chunk_rows, int64_t pass_rows, size_t row_bytes,
-                                    cudaStream_t st) {
-    kv_copy_pending_ = false;
-    if (!src || chunk_rows <= 0 || row_bytes == 0 || !kv_copy_ || !kv_src_ready_ || !kv_copied_) return nullptr;
-    const size_t need_bytes = (size_t) std::max(chunk_rows, pass_rows) * row_bytes;
-    if (need_bytes > kv_stage_cap_) {
-        if (kv_stage_) {
-            if (cudaStreamSynchronize(st) != cudaSuccess || cudaStreamSynchronize(kv_copy_) != cudaSuccess) return nullptr;
-            cudaFree(kv_stage_);
-            kv_stage_ = nullptr;
-            kv_stage_cap_ = 0;
-            kv_pass_layer_ = -1;
-            kv_pass_staged_ = 0;
-        }
-        size_t free_b = 0, total_b = 0;
-        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return nullptr;
-        const uint64_t keep = m_.tier()->free_floor() + (64ull << 20);
-        if (free_b <= keep || need_bytes > free_b - keep) return nullptr;
-        if (cudaMalloc(&kv_stage_, need_bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return nullptr;
-        }
-        kv_stage_cap_ = need_bytes;
-    }
-    if (layer < 0 || layer != kv_pass_layer_) kv_pass_staged_ = 0;
-    const int64_t from = std::min(kv_pass_staged_, chunk_rows);
-    if (chunk_rows > from) {
-        const size_t off = (size_t) from * row_bytes;
-        const size_t len = (size_t) (chunk_rows - from) * row_bytes;
-        // Wait for `st` (previous layer's sdsa_attend_rows and this layer's sdsa_keys) before overwriting kv_stage_,
-        // then copy asynchronously on kv_copy_ behind idx_scores/idx_topk on `st`.
-        if (cudaEventRecord(kv_src_ready_, st) != cudaSuccess ||
-            cudaStreamWaitEvent(kv_copy_, kv_src_ready_, 0) != cudaSuccess ||
-            cudaMemcpyAsync(kv_stage_ + off, src + off, len, cudaMemcpyDefault, kv_copy_) != cudaSuccess ||
-            cudaEventRecord(kv_copied_, kv_copy_) != cudaSuccess) {
-            (void) cudaGetLastError();
-            kv_pass_layer_ = -1;
-            kv_pass_staged_ = 0;
-            return nullptr;
-        }
-        kv_pass_layer_ = layer;
-        kv_pass_staged_ = chunk_rows;
-        kv_copy_pending_ = true;
-    }
-    return kv_stage_;
-}
-
-void PromptPath::stage_kv_wait(cudaStream_t st) {
-    if (!kv_copy_pending_) return;
-    (void) cudaStreamWaitEvent(st, kv_copied_, 0);
-    kv_copy_pending_ = false;
 }
 
 }  // namespace basalt::models::mistral5

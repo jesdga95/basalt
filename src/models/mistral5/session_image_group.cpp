@@ -42,7 +42,7 @@ model::Result Session::read_image_group(const model::PrefillImageSpan* images, i
     prompt_->ride(0);
     prompt_->expect(0);
     bool windows = false;
-    if (!prompt_->begin(stream_, plan.rows_each, windows, err, plan.streams))
+    if (!prompt_->begin(stream_, plan.rows_each, windows, err, plan.streams, end, end + PromptPath::kMaxChunk))
         return {model::Status::Error, "mistral5: " + err};
     if (windows || prompt_->routed() || prompt_->chunk_rows() < plan.rows_each || prompt_->pass_cap() < plan.streams) {
         if (text) {

@@ -427,5 +427,56 @@
                     tier.shrink();
                     CHECK(tier.slots() == homes && tier.grow(/*live_fit=*/true) && tier.slots() == full);
                     refilled();
+
+                    // 9g. Transactional grow_scratch_loan on ext_ (declined no-op, growing an existing ext_ loan with
+                    // fixed high endpoint, incremental staging funding, intact mandatory bytes, zero guard, and reclaim).
+                    {
+                        const uint64_t half2 = (live > tier.free_floor() ? live - tier.free_floor() : 0) + (uint64_t) tier.mapped_ext() / 3;
+                        CHECK(half2 > staging && tier.lend_ext(half2 - staging, kLayers, slot_b, kExperts));
+                        uint8_t* const base0 = tier.lent_data();
+                        const uint64_t len0 = tier.ext_lent_bytes(), ep0 = tier.backing_epoch();
+                        const int64_t slots0 = tier.slots();
+                        const uint8_t* const hi0 = base0 + len0;
+                        int old_stage = 0;
+                        for (int l = 0; l < kLayers; ++l) old_stage = std::max(old_stage, kExperts - count_layer(tier, l));
+                        const size_t canary_n = (size_t) std::min<uint64_t>(len0, 65536);
+                        CHECK(cudaMemset(base0, 0x5A, canary_n) == cudaSuccess);
+                        const auto need_ext = [&](uint64_t req) {
+                            return [&, req](int most_off) -> uint64_t {
+                                const uint64_t add = most_off > old_stage
+                                    ? ((2ull * (uint64_t) (most_off - old_stage) * slot_b + core::ExpertCache::kReadPast + 255ull) & ~255ull)
+                                    : 0;
+                                return req + add;
+                            };
+                        };
+                        int new_stage = old_stage;
+                        CHECK(!tier.grow_scratch_loan(kLayers, need_ext((uint64_t) tier.mapped_ext() + 1), new_stage));
+                        CHECK(tier.lent_data() == base0 && tier.ext_lent_bytes() == len0 && tier.backing_epoch() == ep0 && tier.slots() == slots0 && new_stage == old_stage);
+                        // Request enough ext_ tail to force min-layer residency below its current count (leaving <= 4 slots).
+                        const uint64_t ext_rem = (uint64_t) tier.mapped_ext();
+                        const uint64_t grow_ask = ext_rem > 7 * slot_b ? ext_rem - 7 * slot_b : slot_b;
+                        CHECK(tier.grow_scratch_loan(kLayers, need_ext(grow_ask), new_stage));
+                        new_stage = std::max(old_stage, new_stage);
+                        int actual_off = 0;
+                        for (int l = 0; l < kLayers; ++l) actual_off = std::max(actual_off, kExperts - count_layer(tier, l));
+                        const uint64_t extra_stg = new_stage > old_stage ? ((2ull * (uint64_t) (new_stage - old_stage) * slot_b + core::ExpertCache::kReadPast + 255ull) & ~255ull) : 0;
+                        CHECK(new_stage > old_stage && new_stage >= actual_off && tier.ext_lent_bytes() >= len0 + grow_ask + extra_stg &&
+                              tier.lent_data() + tier.ext_lent_bytes() == hi0 && tier.backing_epoch() > ep0);
+                        std::vector<uint8_t> buf(canary_n, 0);
+                        CHECK(cudaMemcpy(buf.data(), base0, canary_n, cudaMemcpyDeviceToHost) == cudaSuccess);
+                        bool intact = true;
+                        for (uint8_t b : buf) if (b != 0x5A) { intact = false; break; }
+                        CHECK(intact);
+                        CHECK(tier.slots() > homes);
+                        if (tier.slots() > homes) {
+                            std::vector<uint8_t> guard(core::ExpertCache::kReadPast, 0xAA);
+                            CHECK(cudaMemcpy(guard.data(), tier.lent_data() - core::ExpertCache::kReadPast, guard.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+                            bool zero = true;
+                            for (uint8_t b : guard) if (b != 0) { zero = false; break; }
+                            CHECK(zero);
+                        }
+                        CHECK(tier.reclaim(err, /*restore=*/true) && tier.slots() == full);
+                        refilled();
+                    }
                 }
             }

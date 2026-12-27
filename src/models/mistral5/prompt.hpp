@@ -24,6 +24,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/routed_split.hpp"
 
 namespace basalt::kernels {
@@ -86,8 +87,10 @@ public:
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
     /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
+    /// For host-VMM KV, `kv_end` is the required end of this read (<= 0: none) and `kv_want` optional larger headroom.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0);
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0,
+               int64_t kv_end = 0, int64_t kv_want = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -192,12 +195,11 @@ public:
     int64_t kv_pass_end() const { return kv_pass_end_; }
     int64_t kv_chunk_end() const { return kv_chunk_end_; }
 
-    /// Begin staging `[0, chunk_rows)` of a contiguous host-VMM KV layer asynchronously on `kv_copy_` after `st`
-    /// finishes writing new rows; across chunks of one layer's pass, extends `[kv_pass_staged_, chunk_rows)` into a
-    /// `pass_rows`-sized buffer. Returns null if VRAM cannot spare `pass_rows` above `free_floor()`.
+    /// Begin staging `[0, chunk_rows)` of a host-VMM KV layer on `kv_copy_` into the prompt-owned `kv_stage_` buffer;
+    /// returns null when optional staging is unavailable or smaller than `pass_rows`, throws on CUDA failure.
     uint8_t* stage_kv_begin(int layer, const uint8_t* src, int64_t chunk_rows, int64_t pass_rows, size_t row_bytes,
                             cudaStream_t st);
-    /// Wait on `st` for any copy launched by the matching `stage_kv_begin()` call before reading staged KV.
+    /// Wait on `st` for any copy launched by `stage_kv_begin()`; throws on CUDA failure.
     void stage_kv_wait(cudaStream_t st);
     /// Scratch buffer for the chunk-16 tensor-core GDP prompt scan, or null when unavailable.
     void* gdp_tc_scratch() const { return gdp_tc_scr_; }
@@ -215,9 +217,18 @@ private:
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     bool issue(int l, int rows, std::string& err);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
+    size_t staging_span(int n) const { return n > 0 ? banks_ * (size_t) n * m_.stage_slot() + 4096 : 0; }
+    uint8_t* stage_at(int bank, int k) const {
+        const StageSlot s = stage_slot_pos(bank, k, stage_base_n_, stage_ext_n_, m_.stage_slot());
+        return (s.ext ? staging_ext_ : staging_) + s.offset;
+    }
+    cudaError_t drain_and_free(cudaStream_t st);
+    [[noreturn]] void fail_kv_stage(cudaError_t ce, const char* what);
+    bool alloc_kv_stage_buf(cudaStream_t st, int step_rows, int pass_chunks, int64_t kv_end, int64_t kv_want,
+                            int staged_layers, uint64_t sav, uint64_t& loan, uint64_t& untouched, std::string& err);
     cudaError_t alloc_all();
     bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
-    void free_all();
+    cudaError_t free_all();
     uint64_t work_bytes(int R) const;
     uint64_t layout_savings(int rows) const;
 
@@ -244,11 +255,13 @@ private:
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
-    int stage_n_ = 0;
+    uint8_t* staging_ext_ = nullptr;
+    int stage_n_ = 0, stage_base_n_ = 0, stage_ext_n_ = 0;
     cudaStream_t kv_copy_ = nullptr;
     cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
     uint8_t* kv_stage_ = nullptr;
     size_t kv_stage_cap_ = 0;
+    int64_t kv_stage_rows_ = 0, kv_stage_miss_ = 0;
     int64_t kv_pass_end_ = 0, kv_chunk_end_ = 0, kv_pass_staged_ = 0;
     int kv_pass_layer_ = -1;
     bool kv_copy_pending_ = false;
@@ -313,7 +326,7 @@ private:
     bool routed_open();
     void routed_close();
     void routed_end();
-    bool take_open(cudaStream_t st, int rows);
+    bool take_open(cudaStream_t st, int rows, int step_rows, int pass_chunks, int64_t kv_end);
     bool write_tables(cudaStream_t st);
     void experts_routed(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     int stage_of(int off) const;

@@ -9,6 +9,9 @@
 namespace {
 using basalt::models::mistral5::chunk_by_chunk;
 using basalt::models::mistral5::grid_lead;
+using basalt::models::mistral5::kv_pass_need;
+using basalt::models::mistral5::kv_stage_bytes;
+using basalt::models::mistral5::kv_stage_serves;
 using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::pass_serves;
 using basalt::models::mistral5::prompt_chunk_from;
@@ -19,6 +22,9 @@ using basalt::models::mistral5::protect_loan;
 using basalt::models::mistral5::room_after;
 using basalt::models::mistral5::room_chunks;
 using basalt::models::mistral5::rows_to_come;
+using basalt::models::mistral5::stage_assign_slot;
+using basalt::models::mistral5::stage_slot_pos;
+using basalt::models::mistral5::StageSlot;
 using basalt::models::mistral5::staging_need;
 using basalt::models::mistral5::whole_rest;
 
@@ -285,6 +291,87 @@ int main() {
                                 ++failures;
                             }
                         }
+    // Host-KV prompt staging: absolute sizing (528 B/row FP8/INT8), anti-thrash coverage, split staging indexing,
+    // and direct-peer slot placement.
+    constexpr size_t kRowB = 528;
+    constexpr int64_t kCtx = 1048576;
+    expect_mib(kv_stage_bytes(0, kCtx, kRowB), 0, "nonpositive extent requests zero bytes");
+    expect_mib(kv_stage_bytes(-16, kCtx, kRowB), 0, "negative extent requests zero bytes");
+    expect_mib(kv_stage_bytes(250000, kCtx, kRowB), 132000000ull, "250K absolute staging bytes");
+    expect_mib(kv_stage_bytes(500000 + 512, kCtx, kRowB), 264270336ull, "500K + 512 tiny append");
+    expect_mib(kv_stage_bytes(1000000 + 2048, kCtx, kRowB), 529081344ull, "1M + 2048 tiny append");
+    expect_mib(kv_stage_bytes(kCtx + 8192, kCtx, kRowB), 553648128ull, "clamps to context");
+    expect_mib(kv_stage_bytes(kCtx, kCtx, SIZE_MAX / 4), 0, "overflow returns zero");
+    // Coverage, executable-pass sizing, and anti-thrash rules (including text-before-image and narrow passes).
+    expect_mib((uint64_t) kv_pass_need(196608 + 1024, 1024, 1024, 1, 0, 64, 320, false, false), 197632,
+               "text span before image preserves exact pass end");
+    expect_mib((uint64_t) kv_pass_need(16384 + 49152, 49152, 16384, 1, 0, 64, 320, false, false), 32768,
+               "3-chunk request narrowed to 1-chunk pass trims need to 1 chunk");
+    expect_mib((uint64_t) kv_pass_need(16384 + 49152, 49152, 16384, 3, 0, 64, 320, true, false), 32768,
+               "routed pass trims need to single chunk");
+    expect_mib((uint64_t) kv_pass_need(212992 + 20480, 20480, 16384, 1, 4096, 64, 320, false, false), 233472,
+               "riding tail stays included in pass need");
+    expect_mib((uint64_t) kv_pass_need(50000, 1000, 1024, 2, 0, 64, 320, false, true), 50000,
+               "grouped image call keeps exact group end");
+    expect_bool(kv_stage_serves(197632, 212992, 0), true, "existing image-headroom stage covers following text span");
+    expect_bool(kv_stage_serves(197632, 197632, 1000000), true, "fallback pass stage covers current span");
+    expect_bool(kv_stage_serves(214016, 197632, 1000000), false, "next pass below failed whole-read target retries");
+    expect_bool(kv_stage_serves(250000, 250000, 0), true, "covered extent served");
+    expect_bool(kv_stage_serves(250001, 250000, 0), false, "uncovered extent reopens when no prior miss");
+    expect_bool(kv_stage_serves(17384, 17384, 0), true, "image + text within headroom served without reopen");
+    expect_bool(kv_stage_serves(520000, 250000, 520000), true, "equal prior miss suppresses thrash");
+    expect_bool(kv_stage_serves(600000, 250000, 520000), true, "larger than prior miss suppresses thrash");
+    expect_bool(kv_stage_serves(300000, 250000, 520000), false, "smaller uncovered request retries");
+    expect_bool(kv_stage_serves(100000, 0, 200000), false, "smaller than failed min retries");
+    expect_bool(kv_stage_serves(200000, 0, 200000), true, "equal to failed min suppresses thrash");
+    // stage_slot_pos: base and extension buffers stay strictly disjoint and in-bounds across both banks.
+    constexpr size_t kSlotB = 1024;
+    for (int base_n : {10, 0}) {
+        const int ext_n = base_n > 0 ? 4 : 6;
+        const int total_n = base_n + ext_n;
+        std::vector<int> seen_base(2 * (size_t) std::max(base_n, 1), 0), seen_ext(2 * (size_t) ext_n, 0);
+        for (int b = 0; b < 2; ++b) {
+            for (int k = 0; k < total_n; ++k) {
+                const StageSlot s = stage_slot_pos(b, k, base_n, ext_n, kSlotB);
+                expect_bool(s.ext, k >= base_n, "base vs ext buffer selection");
+                const size_t idx = s.offset / kSlotB;
+                expect_bool(s.offset % kSlotB == 0, true, "slot aligned to slot_bytes");
+                if (!s.ext) {
+                    expect_bool(idx < (size_t) (2 * base_n) && seen_base[idx] == 0, true, "unique in-bounds base slot");
+                    seen_base[idx] = 1;
+                } else {
+                    expect_bool(idx < (size_t) (2 * ext_n) && seen_ext[idx] == 0, true, "unique in-bounds ext slot");
+                    seen_ext[idx] = 1;
+                }
+            }
+        }
+    }
+    // stage_assign_slot: direct peer staging keeps every peer expert in base (< base_n) while overflowing host experts
+    // into ext first; later-bank displaced saves pack from the back without colliding with front slots.
+    {
+        const int base_n = 8, ext_n = 5, total_n = base_n + ext_n;
+        // Mix of 6 peer experts (host=false) and 7 host experts (host=true) in interleaved order.
+        int front = 0, back = total_n;
+        std::vector<int> used((size_t) total_n, 0);
+        for (int i = 0; i < total_n; ++i) {
+            const bool is_host = (i % 2 == 0);   // 7 host, 6 peer
+            const int slot = stage_assign_slot(false, false, true, is_host, base_n, front, back);
+            expect_bool(slot >= 0 && slot < total_n && used[(size_t) slot] == 0, true, "direct-peer slot unique");
+            used[(size_t) slot] = 1;
+            if (!is_host) expect_bool(slot < base_n, true, "peer expert stays in cudaMalloc base staging");
+        }
+        expect_bool(front == back, true, "direct-peer assignment fills exact slot count");
+        // Displaced saves on layer >= banks go to the back, normal experts to the front, no collisions.
+        front = 0, back = total_n;
+        std::fill(used.begin(), used.end(), 0);
+        for (int i = 0; i < total_n; ++i) {
+            const bool save = (i % 3 == 0);
+            const int slot = stage_assign_slot(save, true, false, true, base_n, front, back);
+            expect_bool(slot >= 0 && slot < total_n && used[(size_t) slot] == 0, true, "saved-back slot unique");
+            used[(size_t) slot] = 1;
+        }
+        expect_bool(front == back, true, "saved-back assignment fills exact slot count");
+    }
     if (failures == 0) std::printf("mistral5_pass_plan_test: all passed\n");
     return failures == 0 ? 0 : 1;
 }

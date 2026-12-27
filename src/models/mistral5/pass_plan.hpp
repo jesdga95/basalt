@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::models::mistral5 {
@@ -90,6 +91,47 @@ inline int room_after(int room, int held, int asked, int chunk, int most) {
 inline int whole_rest(int rows, int chunk, int chunks, int tail_rows) {
     const int rest = rows - chunks * chunk;
     return chunks > 1 && rest > 0 && rest <= tail_rows ? chunks - 1 : chunks;
+}
+
+/// Contiguous device bytes needed to stage one host-VMM KV layer through `kv_end` absolute positions (clamped to `context`).
+inline uint64_t kv_stage_bytes(int64_t kv_end, int64_t context, size_t row_bytes) {
+    if (kv_end <= 0 || context <= 0 || row_bytes == 0) return 0;
+    const uint64_t rows = (uint64_t) std::min(kv_end, context);
+    return rows > UINT64_MAX / (uint64_t) row_bytes ? 0 : rows * (uint64_t) row_bytes;
+}
+
+/// Whether open buffers covering `stage_rows` serve `kv_end` without reopening (covered, or equal/smaller already missed).
+inline bool kv_stage_serves(int64_t kv_end, int64_t stage_rows, int64_t failed_at) {
+    return kv_end <= stage_rows || (failed_at > 0 && kv_end >= failed_at);
+}
+
+/// Minimum absolute KV position required by the executable pass: `kv_end` for grouped multi-stream calls, otherwise
+/// `kv_end` trimmed from `step_rows` to the rows actually executed under the active chunk width, pass slots, and routing.
+inline int64_t kv_pass_need(int64_t kv_end, int step_rows, int chunk, int cap, int tail_rows, int window_rows,
+                            int chunk_from, bool routed, bool grouped) {
+    if (kv_end <= 0 || grouped || step_rows <= 0 || chunk <= 0) return kv_end;
+    const int r0 = routed ? std::min(step_rows, chunk) : step_rows;
+    const int s = whole_rest(r0, chunk, pass_chunks(r0, chunk, std::max(1, cap), tail_rows, window_rows), chunk_from);
+    const int exec = std::min(r0, s * chunk);
+    return kv_end - (int64_t) (step_rows - exec);
+}
+
+/// Location of expert staging slot `k` in bank `bank` across the base (`base_n`) and extension (`ext_n`) buffers.
+struct StageSlot {
+    bool ext = false;
+    size_t offset = 0;
+};
+inline StageSlot stage_slot_pos(int bank, int k, int base_n, int ext_n, size_t slot_bytes) {
+    return k < base_n ? StageSlot{false, ((size_t) bank * (size_t) base_n + (size_t) k) * slot_bytes}
+                      : StageSlot{true, ((size_t) bank * (size_t) ext_n + (size_t) (k - base_n)) * slot_bytes};
+}
+
+/// Staging slot index for one off-card expert: displaced saves for layers >= banks go to the back; with direct peer
+/// staging and an extension buffer in the loan, host experts take extension slots first so peer DMA stays in base.
+inline int stage_assign_slot(bool save, bool later_bank, bool direct_ext, bool host, int base_n, int& front, int& back) {
+    if (save && later_bank) return --back;
+    if (direct_ext && host && back > base_n) return --back;
+    return front++;
 }
 
 /// The bytes above the floor to ask of the tier for a prompt that needs `need`, `avail` of them there now (`loan` of those the

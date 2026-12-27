@@ -601,6 +601,97 @@ inline bool check_ext_partial_lend(basalt::core::ExpertTier& tier, int n_layers,
         if (!core::device_memory(-1, free_b, total_b, why)) return false;
         const uint64_t too_much = (free_b > tier.free_floor() ? free_b - tier.free_floor() : 0) + (64ull << 20);
         if (tier.lend(too_much) || tier.slots() != full_slots || tier.ext_live_slots() != full_ext) return false;
+        int ns = 0;
+        if (tier.grow_scratch_loan(n_layers, [&](int) { return gran; }, ns) || tier.slots() != full_slots) return false;
     }
     return true;
+}
+
+// Transactional grow_scratch_loan on a copies-only cache_: declined no-op, fresh downward growth with
+// incremental staging funding, extending an active scratch loan with fixed high endpoint and intact
+// mandatory bytes, and mixed partially-mapped growth + ordinary scratch retry + full restore.
+inline bool check_grow_scratch_loan(basalt::core::ExpertTier& tier, uint64_t blob, int layers, int experts,
+                                    uint64_t segment, std::string& err) {
+    const auto max_off = [&] {
+        int m = 0;
+        for (int l = 0; l < layers; ++l) {
+            int held = 0;
+            for (int e = 0; e < experts; ++e) held += tier.locate(l, e).dev != nullptr;
+            m = std::max(m, experts - held);
+        }
+        return m;
+    };
+    const auto extra_stg = [&](int a, int b, uint64_t sb) -> uint64_t {
+        return b > a ? ((2ull * (uint64_t) (b - a) * sb + basalt::core::ExpertCache::kReadPast + 255ull) & ~255ull) : 0;
+    };
+    const int64_t full = tier.slots();
+    const uint64_t slot_b = (blob + 255) & ~255ull, ep0 = tier.backing_epoch(), ask = 64ull << 10;
+    const auto need_fn = [&](uint64_t req, int cur) {
+        return [&, req, cur](int most_off) -> uint64_t { return req + extra_stg(cur, most_off, slot_b); };
+    };
+    const uint64_t max_lend = (uint64_t) std::max<int64_t>(0, tier.mapped_base() - (int64_t) segment);
+    const int old_stage = max_off();
+    int stage1 = old_stage;
+    // 1-byte-past-limit rejection mutates zero state.
+    if (tier.grow_scratch_loan(layers, need_fn(max_lend + 1, old_stage), stage1)) return false;
+    if (tier.lent_bytes() != 0 || tier.slots() != full || tier.backing_epoch() != ep0 || stage1 != old_stage) return false;
+    if (!tier.grow_scratch_loan(layers, need_fn(ask, old_stage), stage1)) return false;
+    stage1 = std::max(old_stage, stage1);
+    uint8_t* const base0 = tier.lent_data();
+    const uint64_t len0 = tier.lent_bytes(), ep1 = tier.backing_epoch();
+    const int64_t slots1 = tier.slots();
+    if (!base0 || stage1 < old_stage || stage1 < max_off() || len0 < ask + extra_stg(old_stage, stage1, slot_b) ||
+        slots1 >= full || ep1 <= ep0)
+        return false;
+    const uint8_t* const hi0 = base0 + len0;
+    const size_t canary_n = (size_t) std::min<uint64_t>(len0, 65536);
+    if (cudaMemset(base0, 0xA5, canary_n) != cudaSuccess) return false;
+    // Deep cut forces min-layer residency down (stage2 > stage1) and funds two-bank staging + guard.
+    int stage2 = stage1;
+    const uint64_t ask2 = segment + (64ull << 10);
+    if (!tier.grow_scratch_loan(layers, need_fn(ask2, stage1), stage2)) return false;
+    stage2 = std::max(stage1, stage2);
+    const uint64_t ex2 = extra_stg(stage1, stage2, slot_b);
+    if (stage2 <= stage1 || stage2 < max_off() || tier.lent_bytes() < len0 + ask2 + ex2 ||
+        tier.lent_data() + tier.lent_bytes() != hi0 || tier.slots() >= slots1 || tier.backing_epoch() <= ep1)
+        return false;
+    std::vector<uint8_t> buf(canary_n, 0);
+    if (cudaMemcpy(buf.data(), base0, canary_n, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    for (uint8_t b : buf)
+        if (b != 0xA5) return false;
+    if (!tier.reclaim(err, /*restore=*/true) || tier.lent_bytes() != 0 || tier.slots() != full) return false;
+    // Exact boundary check on that deep cut: net capacity succeeds, net capacity + 1 declines with zero mutation.
+    int sb1 = old_stage;
+    if (!tier.grow_scratch_loan(layers, need_fn(ask, old_stage), sb1) || tier.lent_bytes() != len0) return false;
+    sb1 = std::max(old_stage, sb1);
+    const uint64_t rem_b = (uint64_t) std::max<int64_t>(0, tier.mapped_base() - (int64_t) len0 - (int64_t) segment);
+    const uint64_t exact_net = rem_b > ex2 ? rem_b - ex2 : 0;
+    const uint64_t ep_b = tier.backing_epoch();
+    const int64_t slots_b = tier.slots();
+    int sb2 = sb1;
+    if (exact_net == 0 || tier.grow_scratch_loan(layers, need_fn(exact_net + 1, sb1), sb2)) return false;
+    if (tier.lent_bytes() != len0 || tier.slots() != slots_b || tier.backing_epoch() != ep_b || sb2 != sb1) return false;
+    if (!tier.grow_scratch_loan(layers, need_fn(exact_net, sb1), sb2) || std::max(sb1, sb2) != stage2) return false;
+    if (!tier.reclaim(err, /*restore=*/true) || tier.lent_bytes() != 0 || tier.slots() != full) return false;
+    // Partially-mapped cache_ -> grow_scratch_loan -> ordinary scratch retry -> full reclaim restores both.
+    if (!tier.lend_bytes(segment)) return false;
+    const int64_t part_slots = tier.slots(), part_base = tier.mapped_base();
+    const uint64_t part_ep = tier.backing_epoch();
+    int stage_p = max_off();
+    if (!tier.grow_scratch_loan(layers, need_fn(ask, stage_p), stage_p)) return false;
+    uint8_t* const pbase = tier.lent_data();
+    const uint64_t plen = tier.lent_bytes();
+    if (!pbase || plen < ask || tier.slots() >= part_slots || tier.mapped_base() != part_base || tier.backing_epoch() <= part_ep)
+        return false;
+    const uint8_t* const phi = pbase + plen;
+    const size_t pcan = (size_t) std::min<uint64_t>(plen, 65536);
+    if (cudaMemset(pbase, 0x3C, pcan) != cudaSuccess) return false;
+    if (!tier.lend_bytes(segment / 2, /*scratch=*/true)) return false;
+    if (tier.mapped_base() != part_base || tier.lent_bytes() <= plen || tier.lent_data() + tier.lent_bytes() != phi)
+        return false;
+    std::vector<uint8_t> pbuf(pcan, 0);
+    if (cudaMemcpy(pbuf.data(), pbase, pcan, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    for (uint8_t b : pbuf)
+        if (b != 0x3C) return false;
+    return tier.reclaim(err, /*restore=*/true) && tier.lent_bytes() == 0 && tier.slots() == full;
 }

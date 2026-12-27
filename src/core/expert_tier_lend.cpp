@@ -205,11 +205,20 @@ const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) 
     return p >= base && p + blob_bytes_at(layer, expert) <= base + untouched ? p : nullptr;
 }
 
-bool ExpertTier::can_lend_ext() const {
-    return !tier_failed_ && s_.weight_home_copies && ext_per_layer_ > 0 && ext_lent_bytes_ == 0 && lent_bytes_ == 0 &&
-           !ext_phys_.empty() && homes_.main > 0 && homes_.file == 0 && peers_.empty() && !direct_vram_ssd_ &&
-           !s_.shared_pool && !s_.diag_tier_frozen && s_.diag_tier_ram < 0 && s_.diag_tier_vram < 0 &&
-           cap_per_layer_ < 0 && exact_per_layer_ <= 0 && !any_per_expert() && ext_.valid();
+bool ExpertTier::can_lend_ext_base(bool growing) const {
+    return !tier_failed_ && s_.weight_home_copies && ext_per_layer_ > 0 && !ext_.segmented() &&
+           (growing || ext_lent_bytes_ == 0) && lent_bytes_ == 0 && !ext_phys_.empty() && homes_.main > 0 &&
+           homes_.file == 0 && peers_.empty() && !direct_vram_ssd_ && !s_.shared_pool && !s_.diag_tier_frozen &&
+           s_.diag_tier_ram < 0 && s_.diag_tier_vram < 0 && cap_per_layer_ < 0 && exact_per_layer_ <= 0 &&
+           !any_per_expert() && ext_.valid();
+}
+
+bool ExpertTier::can_lend_ext() const { return can_lend_ext_base(/*growing=*/false); }
+
+void ExpertTier::commit_base_scratch(std::vector<int64_t>&& keep, int64_t delta_bytes) {
+    ++backing_epoch_;
+    live_ = std::move(keep);
+    lent_bytes_ += (uint64_t) delta_bytes;
 }
 
 int ExpertTier::most_off_without_ext(int main_layers) const {
@@ -225,11 +234,13 @@ int ExpertTier::most_off_without_ext(int main_layers) const {
     return most;
 }
 
-bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_bytes, int stage_cap) {
-    if (!can_lend_ext() || slot_bytes == 0) return false;
+bool ExpertTier::lend_ext_impl(bool growing, uint64_t base_need, int main_layers, uint64_t slot_bytes, int stage_cap,
+                               const std::function<uint64_t(int)>* need_for_off, int* out_most_off) {
+    if (!can_lend_ext_base(growing) || (!growing && slot_bytes == 0) || (growing && (!need_for_off || !*need_for_off)))
+        return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return false;
+    if (!growing && !core::device_memory(-1, free_b, total_b, why)) return false;
     settle();
     if (tier_failed_) return false;
 
@@ -240,12 +251,14 @@ bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_byt
 
     std::vector<int> phys_layer((size_t) ne, 0);
     std::vector<int64_t> keep((size_t) n_layers_, 0), occ((size_t) n_layers_, 0), res_base((size_t) ml, 0);
+    int64_t cur_K = 0;
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t xl = ext_lo(l), xn = ext_n(l);
-        keep[(size_t) l] = xn;
+        keep[(size_t) l] = ext_live_n(l);
+        cur_K += keep[(size_t) l];
         for (int64_t k = 0; k < xn; ++k) {
             phys_layer[(size_t) ext_phys_[(size_t) (xl + k)]] = l;
-            if (owner_[(size_t) (nb + xl + k)] >= 0) ++occ[(size_t) l];
+            if (k < keep[(size_t) l] && owner_[(size_t) (nb + xl + k)] >= 0) ++occ[(size_t) l];
         }
         if (l < ml) {
             const int64_t blo = base_lo_[(size_t) l], bn = live_n(l);
@@ -254,14 +267,15 @@ bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_byt
         }
     }
 
-    // Dry-run decreasing physical cut K from ne-1 down to 0 so the deepest depth-interleaved slots
+    // Dry-run decreasing physical cut K from cur_K-1 down to 0 so the deepest depth-interleaved slots
     // (starting with extra weighted tail slots) shed first and no D2D/state mutation runs unless a cut fits.
     constexpr uint64_t kStageRoom = 32ull << 20;
     const uint64_t ext_payload = (uint64_t) ext_.bytes();
     int64_t best_K = -1;
     uint64_t best_loan = 0, best_guard_off = 0;
+    int best_most = 0;
     std::vector<int64_t> best_keep;
-    for (int64_t K = ne - 1; K >= 0; --K) {
+    for (int64_t K = cur_K - 1; K >= 0; --K) {
         const int pl = phys_layer[(size_t) K];
         --keep[(size_t) pl];
         if (owner_[(size_t) (nb + ext_lo(pl) + keep[(size_t) pl])] >= 0) --occ[(size_t) pl];
@@ -275,18 +289,27 @@ bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_byt
             const int64_t off = std::max<int64_t>(0, (int64_t) n_expert_ - res_base[(size_t) l] - occ[(size_t) l]);
             most_K = std::max(most_K, off);
         }
-        const int64_t stage_K = stage_cap > 0 ? std::min<int64_t>(most_K, stage_cap) : most_K;
-        const uint64_t staging_K = 2ull * (uint64_t) stage_K * slot_bytes;
-        const uint64_t total_need_K = base_need + staging_K;
-        const uint64_t min_contig_K = stage_K > 0 ? staging_K + kStageRoom : 0;
-        const uint64_t avail = free_b + loan > free_floor_ ? free_b + loan - free_floor_ : 0;
-        const uint64_t beside = avail > loan ? avail - loan : 0;
-        const uint64_t need_K =
-            beside + free_floor_ >= min_contig_K ? total_need_K : std::max(total_need_K, beside + min_contig_K);
-        if (avail >= need_K) {
+        bool ok = false;
+        if (growing) {
+            const uint64_t more_a = loan > ext_lent_bytes_ ? ((loan - ext_lent_bytes_) & ~255ull) : 0;
+            const uint64_t need_K = (*need_for_off)((int) most_K);
+            ok = need_K > 0 && more_a >= need_K;
+        } else {
+            const int64_t stage_K = stage_cap > 0 ? std::min<int64_t>(most_K, stage_cap) : most_K;
+            const uint64_t staging_K = 2ull * (uint64_t) stage_K * slot_bytes;
+            const uint64_t total_need_K = base_need + staging_K;
+            const uint64_t min_contig_K = stage_K > 0 ? staging_K + kStageRoom : 0;
+            const uint64_t avail = free_b + loan > free_floor_ ? free_b + loan - free_floor_ : 0;
+            const uint64_t beside = avail > loan ? avail - loan : 0;
+            const uint64_t need_K =
+                beside + free_floor_ >= min_contig_K ? total_need_K : std::max(total_need_K, beside + min_contig_K);
+            ok = avail >= need_K;
+        }
+        if (ok) {
             best_K = K;
             best_loan = loan;
             best_guard_off = guard_off;
+            best_most = (int) most_K;
             best_keep = keep;
             break;
         }
@@ -336,8 +359,66 @@ bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_byt
     ext_live_ = std::move(best_keep);
     ext_lent_bytes_ = best_loan;
     ++backing_epoch_;
+    if (out_most_off) *out_most_off = best_most;
     basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB of copies: %lld of %lld copy slots stay",
                       (double) best_loan / 1073741824.0, (long long) best_K, (long long) ne);
+    return true;
+}
+
+bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_bytes, int stage_cap) {
+    return lend_ext_impl(/*growing=*/false, base_need, main_layers, slot_bytes, stage_cap, nullptr, nullptr);
+}
+
+bool ExpertTier::grow_scratch_loan(int main_layers, const std::function<uint64_t(int)>& need_for_off,
+                                   int& out_most_off, uint64_t preserve, int staged_layers) {
+    if (tier_failed_ || s_.diag_tier_frozen || lent_per_layer_ > 0 || !need_for_off) return false;
+    if (homes_.main > 0 && ext_per_layer_ > 0)
+        return lend_ext_impl(/*growing=*/true, 0, main_layers, 0, 0, &need_for_off, &out_most_off);
+    if (live_.empty() || ext_lent_bytes_ > 0 || !cache_.valid() || !cache_.device_slot(0) || ext_.mapped_bytes() > 0 ||
+        !base_cap_.empty())
+        return false;
+    settle(/*drain_restore=*/false);
+    if (tier_failed_) return false;
+    const int ml = std::clamp(main_layers, 1, n_layers_);
+    const int64_t mapped = cache_.mapped_bytes() - (int64_t) lent_bytes_, seg = cache_.segment_bytes();
+    if (seg <= 0 || mapped <= seg) return false;
+    std::vector<int64_t> cur_occ((size_t) ml, 0), best_keep, cand((size_t) n_layers_, 0);
+    for (int l = 0; l < ml; ++l)
+        for (int64_t s = base_lo_[(size_t) l], e = s + live_n(l); s < e; ++s)
+            if (const int32_t o = owner_[(size_t) s]; o >= 0 && res_[(size_t) l * n_expert_ + o] == (int32_t) s)
+                ++cur_occ[(size_t) l];
+    int64_t best_keep_b = -1;
+    int best_most = 0;
+    for (int64_t keep_b = ((mapped - 1) / seg) * seg; keep_b >= seg; keep_b -= seg) {
+        const uint64_t more_a = (uint64_t) (mapped - keep_b) & ~255ull;
+        const int64_t kept_slots = cache_.slots_within(keep_b);
+        int64_t most_c = 0;
+        for (int l = 0; l < n_layers_; ++l) {
+            int64_t k = 0;
+            while (k < live_n(l) && phys_[(size_t) (base_lo_[(size_t) l] + k)] < kept_slots) ++k;
+            cand[(size_t) l] = k;
+            if (l < ml)
+                most_c = std::max(most_c, std::max<int64_t>(0, (int64_t) n_expert_ - std::min(cur_occ[(size_t) l], k)));
+        }
+        const uint64_t need_c = need_for_off((int) most_c);
+        if (need_c > 0 && more_a >= need_c) {
+            best_keep_b = keep_b;
+            best_most = (int) most_c;
+            best_keep = cand;
+            break;
+        }
+    }
+    if (best_keep_b < 0) return false;
+    if (has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/true)) return false;
+    const int64_t had = slots();
+    const uint8_t* save_end =
+        cache_.device_slot(0) + best_keep_b + std::min<uint64_t>(preserve, (uint64_t) (mapped - best_keep_b));
+    keep_hottest(best_keep, save_end, staged_layers);
+    if (tier_failed_) return false;
+    commit_base_scratch(std::move(best_keep), mapped - best_keep_b);
+    out_most_off = best_most;
+    basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (their most recent experts)",
+                      (double) (mapped - best_keep_b) / 1073741824.0, (long long) slots(), (long long) had);
     return true;
 }
 
@@ -409,7 +490,7 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
     }
     settle();
     const int64_t had = slots();
-    const bool reuse = scratch && keep_b < mapped && cache_.mapped_bytes() >= cache_.full_mapped_bytes();
+    const bool reuse = scratch && keep_b < mapped && (lent_bytes_ > 0 || cache_.mapped_bytes() >= cache_.full_mapped_bytes());
     const uint8_t* save_end = reuse ? cache_.device_slot(0) + keep_b + std::min<uint64_t>(preserve, mapped - keep_b) : nullptr;
     keep_hottest(keep, save_end, staged_layers);
     if (tier_failed_) return false;
@@ -430,9 +511,7 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
     if (reuse) {
         // The caller can write the very same pages. keep_hottest has removed the owners in the
         // tail and synchronized their copies. The shorter live prefixes exclude it from placement.
-        ++backing_epoch_;
-        live_ = std::move(keep);
-        lent_bytes_ += (uint64_t) (mapped - keep_b);
+        commit_base_scratch(std::move(keep), mapped - keep_b);
     } else if (keep_b < mapped) {
         std::string e;
         ++backing_epoch_;
@@ -523,8 +602,11 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
         ++backing_epoch_;
         lent_bytes_ = 0;
         count_live();
-        if (restore_lent && !restore(false, defer_peer)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
-        return true;
+        const bool ext_missing = ext_partial_lend() && ext_.mapped_bytes() < ext_.full_mapped_bytes();
+        if (cache_.mapped_bytes() >= cache_.full_mapped_bytes() && !ext_missing) {
+            if (restore_lent && !restore(false, defer_peer)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+            return true;
+        }
     }
     if (ext_lent_bytes_) {
         settle();
@@ -625,7 +707,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
                                   (double) (now_mapped - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                                   ok ? "" : ": ", e.c_str());
         }
-        if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        if (restore_lent && !restore(true, defer_peer)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         if (ext_tail_zeroed && cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
             err = s_.name + ": cannot sync reclaimed ext tail zeroing";
             return false;
