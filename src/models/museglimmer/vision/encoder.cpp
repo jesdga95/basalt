@@ -65,9 +65,10 @@ struct ImageEncoder::Impl {
     Slices ls{};
     // the globals' offsets
     uint64_t g_patch = 0, g_pos = 0, g_pre_w = 0, g_pre_b = 0, g_post_w = 0, g_post_b = 0, g_fc1 = 0, g_fc2 = 0, g_proj = 0,
-             g_bytes = 0;
+             g_bytes = 0;              // the ones a picture needs before its last layer; the adapter's follow them
+    uint64_t g_tail = 0;           // the adapter's bytes (g_fc1, g_fc2 and g_proj count from their start)
     std::vector<float> up_scale;   // each layer's fc1 tensor scale
-    uint8_t* host = nullptr;       // page-locked: globals, then every layer
+    uint8_t* host = nullptr;       // page-locked: globals, the adapter, then every layer
     uint64_t host_bytes = 0;
     bool owns_host = true;
     int device = -1;
@@ -86,14 +87,15 @@ struct ImageEncoder::Impl {
 
     struct Region {
         uint8_t *globals, *layer[2];
+        uint8_t* tail;           // the adapter's weights, over the layers' buffers once the last layer is done
         uint16_t* fc1w;          // [F][W] bf16
         float* x;                // [n][W]
         uint8_t* big1;           // q, k, v fp16 [3][n][W]; the patch rows; the shuffled rows; the projection
         uint8_t* big2;           // the attention's rows fp32 [n][W]; the raster embedding; the adapter's products
         float* cbuf;             // [kChunk][max(3W, F)]
         uint8_t* act;            // MXFP8 planes [kChunk][max(W, F)]
-        uint16_t* hb;            // [kChunk][max(W, F)] bf16
-        uint8_t* rgb;            // two frames
+        uint16_t* hb;            // [kChunk][W] bf16
+        uint8_t* rgb;            // two frames, over fc1w: read before the first layer
         int32_t* order;          // [n] the window order's raster patches
         int32_t* at;             // [n] each raster patch's place in it
         AttnBlock* blocks;       // window blocks, then frame blocks
@@ -115,20 +117,22 @@ struct ImageEncoder::Impl {
         };
         const int W = g.width, F = g.ff, P = g.proj_hidden, E = g.text_width, m = n / 4;
         r.globals = take(g_bytes);
-        r.layer[0] = take(ls.bytes);
+        const int wide = std::max(3 * W, F);
+        const uint64_t rgb = (uint64_t) 2 * n * 14 * 14 * 3, layers_at = o;
+        r.tail = r.layer[0] = take(ls.bytes);
         r.layer[1] = take(ls.bytes);
-        r.fc1w = (uint16_t*) take((uint64_t) F * W * 2);
+        r.fc1w = (uint16_t*) take(std::max((uint64_t) F * W * 2, rgb));
+        r.rgb = (uint8_t*) r.fc1w;
+        r.cbuf = (float*) take((uint64_t) kChunk * wide * 4);
+        r.act = take(mx::act_bytes(kChunk, std::max(W, F)));
+        r.hb = (uint16_t*) take((uint64_t) kChunk * W * 2);
+        o = std::max(o, layers_at + align(g_tail));
         r.x = (float*) take((uint64_t) n * W * 4);
         r.big1_bytes = std::max({(uint64_t) 3 * n * W * 2, (uint64_t) n * kPatchRow * 4, (uint64_t) m * E * 4,
                                  (uint64_t) m * 4 * W * 2});
         r.big1 = take(r.big1_bytes);
         r.big2_bytes = std::max({(uint64_t) n * W * 4, (uint64_t) m * P * 4});
         r.big2 = take(r.big2_bytes);
-        const int wide = std::max(3 * W, F);
-        r.cbuf = (float*) take((uint64_t) kChunk * wide * 4);
-        r.act = take(mx::act_bytes(kChunk, std::max(W, F)));
-        r.hb = (uint16_t*) take((uint64_t) kChunk * std::max(W, F) * 2);
-        r.rgb = take((uint64_t) 2 * n * 14 * 14 * 3);
         r.order = (int32_t*) take((uint64_t) n * 4);
         r.at = (int32_t*) take((uint64_t) n * 4);
         r.blocks = (AttnBlock*) take((uint64_t) 2 * max_blocks(n) * sizeof(AttnBlock));
@@ -287,7 +291,7 @@ struct Want {
 }  // namespace
 
 // The globals' offsets in the staged image (the patch embedding, the position table and the norms widened to fp32: the
-// pixels and the stream are fp32; the adapter and projection BF16 as stored) and a layer's slices.
+// pixels and the stream are fp32), the adapter and projection after them (BF16 as stored), and a layer's slices.
 static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
     const Geometry& g = m.g;
     const int W = g.width, F = g.ff, P = g.proj_hidden, E = g.text_width, G = g.grid;
@@ -303,14 +307,14 @@ static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
         {"v.adapter_fc2", kTypeBF16, (uint64_t) P * P * 2, &I::g_fc2, false},
         {"v.projection", kTypeBF16, (uint64_t) E * P * 2, &I::g_proj, false},
     };
-    uint64_t o = 0;
+    m.g_bytes = m.g_tail = 0;
     for (Want& w : globals) {
-        m.*w.at = o;
-        o += align(w.widen ? w.bytes * 2 : w.bytes);
+        uint64_t& part = w.widen ? m.g_bytes : m.g_tail;
+        m.*w.at = part;
+        part += align(w.widen ? w.bytes * 2 : w.bytes);
     }
-    m.g_bytes = o;
     Slices& ls = m.ls;
-    o = 0;
+    uint64_t o = 0;
     auto slice = [&](uint64_t b) {
         const uint64_t at = o;
         o += align(b);
@@ -368,10 +372,10 @@ static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
         return true;
     };
     for (const Want& w : globals)
-        if (!read(w.name, w.type, w.bytes, m->host + (*m).*w.at, w.widen)) return false;
+        if (!read(w.name, w.type, w.bytes, m->host + (w.widen ? 0 : m->g_bytes) + (*m).*w.at, w.widen)) return false;
     m->up_scale.resize((size_t) g.layers);
     for (int l = 0; l < g.layers; ++l) {
-        uint8_t* b = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
+        uint8_t* b = m->host + m->g_bytes + m->g_tail + (uint64_t) l * ls.bytes;
         const std::string p = "v.blk." + std::to_string(l) + ".";
         float s2 = 0.f;
         if (!read(p + "ln1.weight", kTypeBF16, (uint64_t) W * 2, b + ls.ln1w, true) ||
@@ -402,7 +406,7 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
     m->g = g;
     const std::vector<Want> globals = lay_out(*m);
     const Slices& ls = m->ls;
-    m->host_bytes = m->g_bytes + (uint64_t) g.layers * ls.bytes;
+    m->host_bytes = m->g_bytes + m->g_tail + (uint64_t) g.layers * ls.bytes;
     if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
         return false;
     // Only the caller touches CUDA. The CPU reader owns the pinned payload and scales
@@ -450,6 +454,7 @@ ImageEncoder::ResourceResult ImageEncoder::stage_shared(const ImageEncoder& sour
     m->g_fc2 = source.impl_->g_fc2;
     m->g_proj = source.impl_->g_proj;
     m->g_bytes = source.impl_->g_bytes;
+    m->g_tail = source.impl_->g_tail;
     m->up_scale = source.impl_->up_scale;
     m->host = source.impl_->host;
     m->host_bytes = source.impl_->host_bytes;
@@ -755,7 +760,7 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         mx::run(p, s);
     };
 
-    const uint8_t* host_layers = m.host + m.g_bytes;
+    const uint8_t* host_layers = m.host + m.g_bytes + m.g_tail;
     auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done
         const int bi = l & 1;
         if (l >= 2) cudaStreamWaitEvent(m.cs, m.freed[bi], 0);
@@ -829,6 +834,8 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         cudaEventRecord(m.freed[bi], s);
         if (ok && l + 2 < g.layers) fetch(l + 2);
     }
+    // The last layer has consumed both staging buffers on s. Reuse them for one adapter upload per batch.
+    ok = ok && cuda_ok(cudaMemcpyAsync(r.tail, m.host + m.g_bytes, m.g_tail, cudaMemcpyHostToDevice, s), "the adapter's weights", err);
     // ln_post, the pool x pool average and the 2 x 2 shuffle (raster order again), then gelu(fc2(gelu(fc1 x))), the projection,
     // its RMS norm: a picture at a time, each in its own part of the buffers
     out.resize(pics.size());
@@ -852,12 +859,12 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         }
         float* a1 = (float*) r.big2 + (size_t) p.at * W;
         uint16_t* h1 = (uint16_t*) x;
-        linear(sh, G0 + m.g_fc1, a1, nm, 4 * W, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        linear(sh, r.tail + m.g_fc1, a1, nm, 4 * W, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
-        linear(h1, G0 + m.g_fc2, a1, nm, P, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        linear(h1, r.tail + m.g_fc2, a1, nm, P, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
         float* y = (float*) big1;
-        linear(h1, G0 + m.g_proj, y, nm, P, E, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        linear(h1, r.tail + m.g_proj, y, nm, P, E, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_rms(y, nm, E, g.text_eps, s);
         out[i].resize((size_t) nm * E);
         ok = ok && cuda_ok(cudaMemcpyAsync(out[i].data(), y, out[i].size() * 4, cudaMemcpyDeviceToHost, s), "the rows", err);

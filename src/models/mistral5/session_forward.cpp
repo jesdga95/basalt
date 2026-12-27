@@ -230,7 +230,6 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                               s.history_floats(rows) <= (int64_t) rows * cc;
         if (in_place) {
             gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
         } else {
             gdp_prepare_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         }
@@ -273,9 +272,16 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                 cudaStreamWaitEvent(side_, fork_ev_, 0) != cudaSuccess)
                 throw std::runtime_error("mistral5: preparing the prompt scan");
         }
-        if (in_place) {
+        // An interior checkpoint needs the FP32 state at each cut. Whole chunks can use the
+        // tensor-core scan. While experts reuse proj, the prepared convolution stays in conv.
+        void* scratch = !split && prompt_ ? prompt_->gdp_tc_scratch() : nullptr;
+        const bool tc = scratch && gdp_scan_tc_prompt(in_place ? w.proj : w.conv, in_place ? P : cc,
+                                                       ab, lab, st, st, rows, s, w.go, stream_, scratch, prompt_->gdp_tc_bytes());
+        if (prompt_) prompt_->note_gdp_tc(tc);
+        if (!tc && in_place) {
+            gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
             gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
-        } else {
+        } else if (!tc) {
             int done = 0;
             float* src = st;
             const auto advance = [&](int end, float* dst) {

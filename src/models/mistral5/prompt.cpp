@@ -181,6 +181,7 @@ void PromptPath::free_all() {
     pass_streams_.clear();
     pass_io_.clear();
     tail_streams_ = nullptr, tail_io_ = nullptr, tail_rows_ = 0;   // (the buffers are in bufs_)
+    log_gdp_tc_summary(); gdp_tc_scr_ = nullptr, gdp_tc_bytes_ = 0;
     hold_ = false;
     small_ = false;
 }
@@ -448,6 +449,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
+    if (!alloc_gdp_tc_buf(err)) return false;
     int reused = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
@@ -528,7 +530,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 uint64_t PromptPath::held_bytes() const {
     if (!began_) return 0;
     const auto pad = (1 + (draft_stage_ != nullptr)) * core::ExpertCache::kReadPast;
-    return work_bytes(rows_) + (staging_ ? banks_ * (uint64_t) stage_n_ * m_.stage_slot() + pad : 0);
+    return work_bytes(rows_) + gdp_tc_bytes_ + (staging_ ? banks_ * (uint64_t) stage_n_ * m_.stage_slot() + pad : 0);
 }
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary) {
