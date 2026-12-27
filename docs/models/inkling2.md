@@ -223,7 +223,7 @@ On when the pack has the DSpark drafter. One block pass drafts up to seven token
 mask rows, reading keys and values made from the target's visits 5, 23 and 41 and its final state, then a recurrent Markov
 head over the target's head (screened through 2-bit copies of its rows). The draft policy picks each window by expected
 tokens per millisecond (`include/basalt/spec/draft_policy.hpp`). `--spec N` caps the window (default 16; 8, the last accepted
-token plus the block, with `--suffix-draft 0`); `--spec 1` turns it off. The target checks every draft: output is plain decoding's.
+token plus the block, with `--suffix-draft 0`). The target checks every draft. Turning drafting off with `--spec 1` frees VRAM and can [change expert placement and greedy output](../precision/inkling2.md#drafting).
 A window also takes a draft copied from an earlier repeat of at least `--suffix-draft` tokens (default 3) of the context when
 the policy expects more from it than from the block: a 2,405-token copy prompt decodes 13 % faster.
 
