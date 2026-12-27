@@ -247,3 +247,17 @@ Because `hy41flash-bf16-base.kld` uses 512-token chunks (257-token prompts, whic
 
 Uncertainties are one standard error from 2,000 paired bootstrap draws of whole chunks (seed 0; 95% CIs: top-1 `[-0.50, +0.13]` pp, mean KLD `[-0.00618, +0.01112]`, PPL ratio `[-0.01756, +0.01439]`). Mean KLD (`+0.47 SE`) and PPL ratio (`−0.15 SE`) stay within one paired SE and all 95% CIs include zero.
 
+### Spill-mode RAM-hit staging (`fetch_spill_hits`)
+
+When an STQ pack spills experts to disk (`file > 0`), staging ready RAM hits over the bus into non-evicting fetch scratch moves those routed experts from CPU execution to GPU execution (`0.0% -> 16.1%` bus copy, CPU share `27.4% -> 11.6%`), which changes floating-point accumulation order.
+
+Paired check on `Hy4.1-Flash-STQ-3.500bpw-exp.basalt` (`e493fa3a`) against the same BF16 WikiText-2 reference (`hy41flash-bf16-base.kld`, revision `a9683535040db0329dc217f9b307b1bec4125136`, SHA-256 `39cf1147c0f7f54b4ce370c27a9974af1681c9c24d01cabb1598cc8495c0c2bf`, base PPL `31.7396`, 100 chunks / 25,500 predictions, `T=1`, `--kv fp8`, `--expert-cache 5330`, `--resident-budget-gib 32`, `--vram-reserve-mib 1536`, `--gpu 0`, active SSD spill `2.8%` file lookups on both runs):
+
+| Build | Bus copy | Matches | Top-1 | Mean KLD | Median | p99 | PPL / BF16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline (`ad2b9db880`, CPU only during spill) | 0.0% | 21,981 | 86.20% ± 0.42% | 0.23879 ± 0.01483 | 0.02753 | 4.0941 | 1.03613 ± 0.01134 |
+| Candidate (`b83bb0d9ad`, `fetch_spill_hits`) | 16.1% | 21,968 | 86.15% ± 0.41% | 0.24236 ± 0.01526 | 0.02749 | 4.2303 | 1.03683 ± 0.01168 |
+| Candidate minus baseline ± paired SE | +16.1 pp | −13 | −0.05 ± 0.18 pp | +0.00357 ± 0.00364 | −0.00004 | +0.1362 | +0.00070 ± 0.00401 |
+
+Uncertainties are one standard error from 2,000 paired bootstrap draws of whole chunks (seed 0; 95% CIs: top-1 `[-0.42, +0.29]` pp, mean KLD `[-0.00379, +0.01032]`, PPL ratio `[-0.00673, +0.00884]`). Top-1 agreement, mean KLD, and PPL ratio all stay within one paired standard error of baseline.
+
