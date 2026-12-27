@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
             g.n = std::min(fp4::kMaxExperts, E - e0);
             for (int j = 0; j < g.n; ++j) g.blob[j] = d_blob + (size_t) (e0 + j) * BLOB;
             g.bounds_host = bounds.data() + e0; g.bounds_dev = d_b + e0; g.ids = d_ids; g.a4x = a4x; g.gsx = gsx; g.tokens = T;
-            g.down_off = DOWN; g.tail_off = TAIL; g.dm = dm; g.a4h = a4h; g.gsh = gsh; g.rel = d_rel; g.toh = d_rel + fp4::kMaxExperts + 1; g.n_embd = N; g.ff = FF;
+            g.down_off = DOWN; g.tail_off = TAIL; g.h = reinterpret_cast<float*>(h); g.dm = dm; g.a4h = a4h; g.gsh = gsh; g.rel = d_rel; g.toh = d_rel + fp4::kMaxExperts + 1; g.n_embd = N; g.ff = FF;
             fp4::run_group(g, R, nullptr);
         }
     };
