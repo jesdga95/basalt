@@ -1,6 +1,7 @@
 // src/vision/encoder_cuda.cu - see basalt/vision/encoder_cuda.hpp.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 
@@ -482,6 +483,7 @@ struct CudaEncoder::Impl {
             for (int l = 0; l < std::min(layers, 2); ++l)
                 if (!issue(l)) return false;
         for (int l = 0; l < layers; ++l) {
+            basalt::core::progress_beat();
             if (layerwise) CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
             const Layer& y = L[layerwise ? (l & 1) : l];
             launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
@@ -562,6 +564,7 @@ struct CudaEncoder::Impl {
         launch_rope_axial(rope, T, gx, stream);
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
         for (int l = 0; l < layers; ++l) {
+            basalt::core::progress_beat();
             const Layer& y = L[l];
             for (int r0 = 0; r0 < T; r0 += kChunkRows) {   // q, k and v of every row before any row's attention
                 const int c = std::min(kChunkRows, T - r0);
@@ -642,6 +645,7 @@ struct CudaEncoder::Impl {
         for (int l = 0; l < std::min(layers, 2); ++l)
             if (!issue(l)) return false;
         for (int l = 0; l < layers; ++l) {
+            basalt::core::progress_beat();
             const Layer& y = L[l & 1];
             CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
             launch_rmsnorm(x, y.ln1w, act, n, eps, stream);
