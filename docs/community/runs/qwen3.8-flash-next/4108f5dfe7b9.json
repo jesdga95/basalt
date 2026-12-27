@@ -22,5 +22,5 @@
   "prefill_16k_tps": 4713.1,
   "prefill_64k_tps": 4798.5,
   "decode_tps": 151.5,
-  "notes": "headless desktop, 60 GiB RAM; the larger IQ4_XS pack OOMs at the 64k prefill on this box, so no IQ4_XS row"
+  "notes": "Previous IQ4_XS 64K attempt ended after the 60-second no-progress watchdog while swapping to HDD; no kernel OOM kill found. Exact historical exit cause unconfirmed."
 }

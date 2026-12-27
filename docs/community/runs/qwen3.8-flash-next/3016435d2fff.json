@@ -1,0 +1,39 @@
+{
+  "submitter": "roger",
+  "date": "2026-12-27",
+  "commit": "8891576936",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 55.9,
+      "sm_mhz": 2910,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen 7 7700, 8 cores",
+  "ram_gbps": 63.3,
+  "os": "Linux",
+  "quant": "IQ4_XS",
+  "kv": "int8",
+  "prefill_16k_tps": 3224.9,
+  "prefill_64k_tps": 1014.5,
+  "decode_tps": 121.8,
+  "decode_conv_tps": 96.2,
+  "decode_struct_tps": 133.7,
+  "decode_prose_tps": 95.6,
+  "accept_conv_pct": 74.2,
+  "accept_struct_pct": 93.1,
+  "accept_prose_pct": 64.1,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "vm.swappiness=1; 64K: 749/3651 lendable expert slots held in RAM, others read from file; SSD tier 0.0 GiB (prior run logged 18.8 GB reads)."
+}
