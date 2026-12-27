@@ -168,6 +168,7 @@ void native_product_impl(const Mat& m, const void* bf16, float* y, int64_t ld, i
         bk::quantize_q8_1_rows(b.x, rows, K, b.q8, st);
     }
     if (m.type == 12 && bk::q4k_mmvq_aligned(m.w, b.q8, y, K, N, rows, ld, st)) return;
+    if (m.type == 13 && bk::q5k_mmvq_aligned(m.w, b.q8, y, K, N, rows, ld, st)) return;
     if (!native_iq(m.type) && N == ld) return bk::native_mmvq(m.type, m.w, b.q8, y, K, N, rows, st);
     if (bk::iq3_mmvq_aligned(m.type, m.w, b.q8, y, K, N, rows, ld, st)) return;
     if (m.type == 17 && bk::iq2xs_mmvq_aligned(m.w, b.q8, y, K, N, rows, ld, st)) return;
