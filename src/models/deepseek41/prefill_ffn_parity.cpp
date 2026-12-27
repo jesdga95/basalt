@@ -382,7 +382,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
             const std::vector<float> got = peer_out.down();
             const dstest::Err er = dstest::compare(got, ref_out.down());
             std::printf("stq peer prefill pass %d: max abs %.2e max rel %.2e\n", pass, er.max_abs, er.max_rel);
-            v.expect(er.max_abs < 1e-4, "peer rows match the single-card reference");
+            v.expect(er.max_abs < dstest::peer_tol(ref_out.down()), "peer rows match the single-card reference");
             v.expect(std::all_of(got.begin(), got.end(), [](float f) { return std::isfinite(f); }),
                      "peer outputs finite");
         }
@@ -395,7 +395,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                 check(cudaStreamSynchronize(st2), "peer mixed x_f16 sync");
                 const dstest::Err er = dstest::compare(peer_out.down(), ref_out.down());
                 std::printf("stq peer prefill mixed+x_f16 fallback: max abs %.2e max rel %.2e\n", er.max_abs, er.max_rel);
-                v.expect(er.max_abs < 1e-4, "mixed+x_f16 fallback matches reference");
+                v.expect(er.max_abs < dstest::peer_tol(ref_out.down()), "mixed+x_f16 fallback matches reference");
             }
         }
         // (2) All-large subset takes the half-size FP16 P2P transfer + gather_f16 path and matches bitwise.
@@ -421,7 +421,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                     }
                 }
                 std::printf("stq peer prefill all-large FP16 x: max abs %.2e\n", max_abs);
-                v.expect(max_abs < 1e-4, "all-large FP16 x matches single-card reference");
+                v.expect(max_abs < dstest::peer_tol(ref_l), "all-large FP16 x matches single-card reference");
             }
         }
         // (3) Peer-side weighted-sum reduction + on_main VRAM P2P blob staging + weighted_sum_tokens(..., peer_acc)
@@ -484,7 +484,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                 check(cudaStreamSynchronize(st2), "peer reduce sync");
                 const dstest::Err er = dstest::compare(d_peer_acc.down(), ref_acc);
                 std::printf("stq peer prefill reduce+on_main pass %d: max abs %.2e max rel %.2e\n", pass, er.max_abs, er.max_rel);
-                v.expect(er.max_abs < 1e-4, "peer reduced accumulator matches reference");
+                v.expect(er.max_abs < dstest::peer_tol(ref_acc), "peer reduced accumulator matches reference");
             }
             // Combine peer_acc with weighted_sum_tokens (slot 0 from main ref_out, slot 1 masked -1 for peer)
             std::vector<int32_t> h_map((size_t) T2 * 2, -1);
@@ -504,7 +504,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
             check(cudaStreamSynchronize(st2), "wsum peer_acc sync");
             const dstest::Err er_c = dstest::compare(d_comb.down(), ref_comb);
             std::printf("weighted_sum_tokens+peer_acc: max abs %.2e max rel %.2e\n", er_c.max_abs, er_c.max_rel);
-            v.expect(er_c.max_abs < 1e-4, "weighted_sum_tokens with peer_acc matches reference");
+            v.expect(er_c.max_abs < dstest::peer_tol(ref_comb), "weighted_sum_tokens with peer_acc matches reference");
             check(cudaFree(main_blob5), "on_main blob free");
         }
         sp.close();
@@ -565,7 +565,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                                         got_f[(size_t) (xe.out_off + r) * H + c] -
                                         ref_f[(size_t) (xe.out_off + r) * H + c]));
                     std::printf("stq peer prefill fp16_x_only (tight VRAM): large max abs %.2e\n", large_max);
-                    v.expect(large_max < 1e-4, "fp16_x_only large experts match single-card reference");
+                    v.expect(large_max < dstest::peer_tol(ref_f), "fp16_x_only large experts match single-card reference");
                     v.expect(std::all_of(got_f.begin(), got_f.end(), [](float f) { return std::isfinite(f); }),
                              "fp16_x_only outputs finite");
                 }

@@ -129,7 +129,9 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
             o.layer_begin = l;
             o.layer_end = layer_end;   // 0: through the last layer
         } else {
-            o.max_context = kChunk;   // its decode scratch is never used: the stage reads prompt chunks only
+            // NVFP4 prompt attention converts all earlier cells into the model's INT8 buffer.
+            // Other formats need only one chunk of scratch on a prompt-only stage.
+            if (!o.kv_fp4) o.max_context = kChunk;
             o.sessions = 1;
             o.spec = 0;
         }
@@ -147,7 +149,8 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
         model->home = main.home;   // products plan as the card that holds layer 0, not as this stage's parent
         model->w.dflash.window = bd.window;
         model->w.dflash.target_layers = bd.target_layers.empty() ? targets : bd.target_layers;
-        if (!model->ensure_chunk(err)) return false;
+        // Only the parent owns the split. The receiving model also runs full kChunk hand-offs.
+        if (!model->ensure_chunk(err, true)) return false;
         if (split) {   // the landing residuals
             if (!arena.reserve(kSlots * T * H * 2 + 4096)) {
                 err = "out of device memory for its landing buffers";

@@ -362,7 +362,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     if (!xc.segmented()) return true;
     // a full-size cache may still owe slots their experts: an earlier refill whose copies failed left its entries listed
     const bool owed = regrow_refill_due(*sd.evicted, xc.slots());
-    if (xc.mapped_bytes() >= xc.full_bytes() && !owed) return true;
+    if (xc.mapped_bytes() >= xc.full_mapped_bytes() && !owed) return true;
     std::optional<basalt::core::OnDevice> dev_on;   // the side's own card (side 0 is CUDA0, sd.dev < 0)
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
     // Wait briefly if session_kv_map just ran on a paged driver so free-VRAM telemetry includes those new KV mappings.
@@ -371,7 +371,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
-    const int64_t room = xc.mapped_bytes() >= xc.full_bytes() ? 0 :
+    const int64_t room = xc.mapped_bytes() >= xc.full_mapped_bytes() ? 0 :
         read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
     if (room <= 0 && !owed) return true;
     if (!pipe_land(e)) return false;

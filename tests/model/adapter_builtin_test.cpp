@@ -261,7 +261,7 @@ int main(int argc, char** argv) {
         {"hy4flash", {"fp16", "fp8", "int8", "nvfp4", "f32"}, {"int8", "nvfp4"}},
         {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
         {"ernie55", {"fp8", "fp16"}, {}},
-        {"gemma4", {"fp16", "fp8"}, {}},
+        {"gemma4", {"fp16", "fp8", "nvfp4"}, {}},
         {"glm5next", {}, {}},
         {"mistral5", {"fp8", "int8"}, {}},
         {"museglimmer", {"fp16", "fp8", "int8", "nvfp4"}, {}},

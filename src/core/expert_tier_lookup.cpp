@@ -285,19 +285,6 @@ const uint8_t* ExpertTier::peer_blob(int layer, int e) const {
     return c < 0 ? nullptr : peers_[(size_t) c]->slot_ptr(layer, e);
 }
 
-const uint8_t* ExpertTier::host_blob(int layer, int e) const {
-    if (pinned(layer, e) || homes_.file > 0) return blob_of(layer, e);
-    return nullptr;
-}
-
-const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
-    return pinned(layer, e) && cuda_pinned(layer) ? blob_of(layer, e) : nullptr;
-}
-
-const uint8_t* ExpertTier::ram_blob(int layer, int e) const {
-    return pinned(layer, e) ? blob_of(layer, e) : nullptr;
-}
-
 bool ExpertTier::all_on_main() const {
     if (tier_failed_ || n_layers_ <= 0 || n_expert_ <= 0 || !pending_.empty() || !queue_.empty() || !bulk_pending_.empty() ||
         ext_zero_pending_)
@@ -462,6 +449,13 @@ void ExpertTier::finish_cpu() {
 }
 
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+    // Shared canonical RAM backing every expert (homes file == 0, so reads_ never opens): a victim picked here
+    // would overwrite another expert's canonical slot in the shared region. Unreachable while that holds; refuse
+    // the eviction refill rather than corrupt the region if the invariant ever breaks.
+    if (shared_held_) {
+        err = s_.name + ": shared RAM expert tier invariant broken (file refill reached with complete RAM backing)";
+        return false;
+    }
     if (!finish_reads(err)) return false;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;

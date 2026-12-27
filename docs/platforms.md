@@ -98,8 +98,8 @@ docker run -d --name basalt --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=0 \
 ```
 
 The key is in `secrets/api_key`, readable by uid 1000. The folder is mounted rather than the file, since a runtime may not
-create a file's mount point in a read-only root. `--pids-limit` counts threads, and the CPU expert pool runs one per physical
-core: raise it on a machine with very many cores.
+create a file's mount point in a read-only root. `--pids-limit` counts threads, and the CPU expert pool scales with core/thread
+count: raise it on a machine with very many cores.
 
 Benchmark and quality numbers describe native runs, not the container.
 
