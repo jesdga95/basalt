@@ -389,7 +389,7 @@ private:
                       const model::PrefillCallbacks& callbacks, int base,
                       const model::PrefillImageSpan* images = nullptr, int n_images = 0,
                       const model::PrefillTextSpan* text = nullptr);
-    bool prompt_end(std::string& err);
+    bool prompt_end(std::string& err, bool defer_peer = false);
     bool can_resize() const;
     bool sync_experts(std::string& err);
     void window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq = false);
