@@ -25,6 +25,51 @@ def _monitor():
 
 
 class MonitorTest(unittest.TestCase):
+    def test_disabled_skips_capture_before_serializing_the_request(self):
+        from unittest.mock import Mock, patch
+
+        mon = _monitor()
+        mon.svc.monitor = mon
+        mon.enabled = False
+        mon.svc.live_reqs[1] = object()
+        chunks = [{"choices": [{"delta": {"content": "private reply"}}]}]
+        with patch("serve.monitor.json.dumps") as dumps:
+            self.assertIsNone(mon.begin("/v1/chat/completions", {"messages": [{"content": "private prompt"}]}))
+            self.assertIsNone(getattr(mon.trace, "record", None))
+            turn = Mock()
+            mon.watch_tool(turn, lambda limit: self.fail("read an unfinished tool call"))
+            turn.callback.assert_not_called()
+            mon.note_timings({"generated": 1})
+            self.assertEqual(list(mon.capture(iter(chunks), "openai")), chunks)
+            mon.json(400, {"error": {"message": "private error"}})
+            mon.finish()
+            dumps.assert_not_called()
+        self.assertEqual(mon.snapshot()["requests"], [])
+        self.assertEqual(gather([mon.svc]), {"enabled": False, "requests": [], "capacity": 0, "in_flight": 1})
+        self.assertIsNone(gather([mon.svc], "unknown"))
+
+    def test_request_monitor_controls_live_text_and_tool_names(self):
+        from serve.config import build_parser, parse_settings
+        from serve.server import build_model
+        from serve.tool_calls import Event, ToolCall
+
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                flags = ["--mock-engine"] + ([] if enabled else ["--no-request-monitor"])
+                args = parse_settings(build_parser(), flags)[0]
+                svc = build_model(args, {}, None, False, set())
+                self.assertIs(svc.monitor.enabled, enabled)
+                svc._note(3, [Event("reasoning", "thinking"), Event("content", "answer"),
+                              Event("tool_start", call=ToolCall("private_tool", {}))])
+                self.assertEqual(svc.status["generated"], 3)
+                self.assertEqual(svc.status.get("tail"), "thinkinganswer" if enabled else None)
+                self.assertEqual(svc.status.get("tool"), "private_tool" if enabled else None)
+                self.assertEqual(svc.status["phase"], "writing a tool call: private_tool" if enabled else "writing a tool call")
+                raw = {}
+                svc._note_text(1, "raw reply", raw, [], False)
+                self.assertEqual(raw.get("tail"), "raw reply" if enabled else None)
+                self.assertEqual(raw["generated"], 1)
+
     def test_without_a_request_it_is_transparent(self):
         mon = _monitor()                                # no begin() on this thread: nothing to record into
         self.assertEqual(list(mon.capture(iter([{"choices": [{"delta": {"content": "hi"}}]}]), "openai")),

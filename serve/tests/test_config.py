@@ -476,6 +476,13 @@ class Precedence(unittest.TestCase):
         self.assertFalse(parse([], {"server": {"lazy": False}})[0].lazy)
         self.assertTrue(parse(["--lazy"], {"server": {"lazy": False}})[0].lazy)
 
+    def test_request_monitor(self):
+        cfg = {"server": {"request-monitor": False}}
+        self.assertTrue(parse([])[0].request_monitor)
+        self.assertFalse(parse([], cfg)[0].request_monitor)
+        self.assertTrue(parse(["--request-monitor"], cfg)[0].request_monitor)
+        self.assertFalse(parse(["--no-request-monitor"], {"server": {"request-monitor": True}})[0].request_monitor)
+
     def test_engine_flags(self):
         _, _, file_words, cli_words = parse(["--spec", "5", "--kv", "fp16", "--resident-experts"],
                                             {"engine": {"spec": 7, "max-context": 32768, "kv": "int8"}})
@@ -594,12 +601,14 @@ class EveryOption(unittest.TestCase):
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()
         for name, act in server_options(ap).items():
-            # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting)
-            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool"):
+            # kv-pool takes a value and has its own test (test_kv_pool_setting).
+            if name in ("api-key", "api-key-file", "engine-bin", "kv-pool"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
             if isinstance(act, argparse._AppendAction):
                 cli, cfgv = ["--" + name, str(v)], [v]
+            elif isinstance(act, argparse.BooleanOptionalAction) and act.default:
+                cli, cfgv = ["--no-" + name], False
             elif v is True:
                 cli, cfgv = ["--" + name], True
             else:

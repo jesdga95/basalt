@@ -1,8 +1,7 @@
 """API request monitor: the recent calls' input, output, reasoning and raw response.
 
-Always on, within RECORDS per model. Self-contained on purpose: the hooks in `serve/handler.py` and `serve/service.py`
-are one call each, so a server update touches at most those few lines. The page lives at /api-monitor, data at
-/api/monitor, assets at serve/web/monitor.{html,js}; the page uses the app's stylesheet.
+On by default, within RECORDS per model. With --no-request-monitor, begin skips capture and the reply hooks
+pass through. The page lives at /api-monitor and reads /api/monitor.
 """
 from __future__ import annotations
 
@@ -126,12 +125,15 @@ class Monitor:
 
     def __init__(self, svc):
         self.svc = svc
+        self.enabled = True
         self.records = deque(maxlen=RECORDS)
         self.trace = threading.local()                  # .record: this request's record (thread per connection)
         self.lock = svc.status_lock
 
     # ------------------------------------------------------------------ lifecycle
     def begin(self, path: str, req: dict):
+        if not self.enabled:                         # no record for the reply hooks to write to
+            return
         try:
             raw = json.dumps(req, ensure_ascii=False, indent=2)
         except (TypeError, ValueError):
@@ -469,6 +471,10 @@ def clear(services) -> dict:
 
 def gather(services, request_id: str | None = None):
     """The monitor's answer over every configured model: one list, newest first, each record naming its model."""
+    if services and not services[0].monitor.enabled:  # one server setting for all models
+        if request_id:
+            return None
+        return {"enabled": False, "requests": [], "capacity": 0, "in_flight": sum(len(s.live_reqs) for s in services)}
     if request_id:
         for svc in services:
             found = svc.monitor.snapshot(request_id)

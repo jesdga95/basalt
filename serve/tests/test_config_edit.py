@@ -166,7 +166,7 @@ class Allowed(unittest.TestCase):
             self.refused("by hand on the command line only$", {"engine-bin": "x"}, block)
         # who gets in, programs and diagnostics, by name: a mark that goes missing shows here
         self.assertLessEqual({"api-key", "api-key-file", "host", "web-host", "listen-fd", "allowed-host", "cors-origin", "image-url-host", "image-dir",
-                              "image-remote-only", "vision-exe", "engine-bin", "debug", "trace-dir", "draft-log", "exp", "totals-file",
+                              "image-remote-only", "vision-exe", "engine-bin", "request-monitor", "debug", "trace-dir", "draft-log", "exp", "totals-file",
                               *(k for k in table["engine"] if k.startswith(("diag-", "dump-", "trace-")))}, BY_HAND)
         self.assertFalse({"port", "conversation-cache-disk-mib", "conversation-cache-dir", "idle-unload", "kv", "alias", "model",
                           "max-context", "gpu", "spec", "max-queue", "request-lines"} & BY_HAND)

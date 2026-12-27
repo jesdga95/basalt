@@ -103,9 +103,11 @@ class ServiceRaw:
                         self.ensure_loaded()
                     with self.status_lock:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
-                                  started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
+                                  started=time.time(), first_token=None, max_tokens=max_new,
                                   slot=None, reused=None, thread=threading.get_ident(), api="completions",
                                   model=self.model)
+                        if self.monitor.enabled:
+                            st.update(tool=None, tail="")
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
@@ -267,7 +269,9 @@ class ServiceRaw:
         """The raw path's per-piece status note (run() notes parsed events; there are none here)."""
         now = time.time()
         with self.status_lock:
-            st.update(generated=n, phase="answering", tail=(st.get("tail", "") + piece)[-40:])
+            st.update(generated=n, phase="answering")
+            if self.monitor.enabled:
+                st["tail"] = (st.get("tail", "") + piece)[-40:]
             if st.get("first_token") is None:
                 st["first_token"] = now
             if par:

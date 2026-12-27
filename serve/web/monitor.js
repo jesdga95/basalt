@@ -7,6 +7,7 @@ const VIEWS = () => [["read", BTI18N.t('monitor.read')], ["tools", BTI18N.t('mon
 const FOLD = 900;                      // turns longer than this many characters start folded
 const apiKey = () => BTLock.key();
 let active = false;                    // shown: the only time the poll runs
+let disabled = false;
 let picked = false;                    // the newest request opens once, on a wide screen
 let records = [], capacity = 0, inFlight = 0, selected = null, detail = null, view = "read", filter = "all";
 const unfolded = new Set();            // "id:turn" of folded turns the reader opened
@@ -68,7 +69,8 @@ function drawList() {
   $("#n-error").textContent = records.filter(r => r.state === "error").length || "";
   const rows = $("#rows"), list = shown();
   if (!list.length) {
-    set(rows, `<p class="mon-none">${records.length ? esc(BTI18N.t('monitor.index.noRequestMatches')) : esc(BTI18N.t('monitor.index.noRequestsYet'))}</p>`);
+    const message = disabled ? 'monitor.index.disabled' : records.length ? 'monitor.index.noRequestMatches' : 'monitor.index.noRequestsYet';
+    set(rows, `<p class="mon-none">${esc(BTI18N.t(message))}</p>`);
     return;
   }
   set(rows, list.map(r => {
@@ -251,6 +253,13 @@ async function refresh() {
   try {
     const m = await get("api/monitor");
     if (!active || mine !== round) return;
+    if (m.enabled === false && !disabled) {     // the server may have restarted with capture off
+      ++pullSeq; unfolded.clear();
+      $("#read").classList.remove("open");
+      for (const id of ["#d-kick", "#d-body", "#d-colo", "#d-side"]) set($(id), "");
+    }
+    disabled = m.enabled === false;
+    $("#clear").disabled = $("#search").disabled = disabled;
     records = m.requests; capacity = m.capacity; inFlight = m.in_flight;
     if (selected && !records.some(r => r.id === selected)) { selected = null; detail = null; }
     if (!picked && records.length) { picked = true; if (!phone()) selected = records[0].id; }

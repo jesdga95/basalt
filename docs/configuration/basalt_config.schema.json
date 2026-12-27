@@ -31,6 +31,7 @@
     "cors-origin": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": ["string", "number"]}}], "description": "Let web pages from this origin call `/v1/*`."},
     "session-headers": {"type": ["string", "number"], "description": "HTTP headers read first for a request's session id, before the built-in list (`x-opencode-session-id`, `x-session-id`, `x-claude-code-session-id` and others); the request body's `session_id` comes last. The id picks the slot that keeps the conversation."},
     "max-payload-mib": {"type": ["string", "number"], "description": "Largest request body the server reads; a bigger one gets a 413."},
+    "request-monitor": {"type": "boolean", "description": "Keep recent requests and replies in memory for the [Requests page](../console.md#the-requests-page). Turn off to skip capture and omit live text and tool names from `/status`."},
     "debug": {"type": "boolean", "description": "One log line per request, and the raw model text."},
     "request-lines": {"type": "boolean", "description": "Echo the per-request summary on stdout."},
     "log-colors": {"enum": ["auto", "on", "off"], "description": "ANSI colors in the server console log: `auto` colors a terminal unless `TERM=dumb` or `NO_COLOR` is set, `on` always colors, and `off` turns colors off. Overrides `BASALT_LOG_COLORS`."},

@@ -184,6 +184,7 @@ window.BASALT_LOCALES.ru = {
   "monitor.response": "Ответ",
   "monitor.serverNeedsApiKey": "Этому серверу нужен API-ключ",
   "monitor.index.noRequestMatches": "Ни один запрос не подходит под фильтр.",
+  "monitor.index.disabled": "Мониторинг запросов отключён.",
   "monitor.index.noRequestsYet": "Запросов пока нет. Вызовы API появятся здесь по мере поступления.",
   "monitor.read.toolCall": "Вызов инструмента",
   "monitor.read.toolResult": "Результат инструмента",

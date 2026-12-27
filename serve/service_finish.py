@@ -19,12 +19,14 @@ class ServiceFinish:
             self.status["queued"] -= 1
             self.waiting.pop(id(wait_key), None)
             st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
-                      generated=0, started=time.time(), first_token=None, tool=None, tail="",
+                      generated=0, started=time.time(), first_token=None,
                       path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
                       window_tokens=None, pass_counts={},
                       max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
                       api="anthropic" if path == "/v1/messages" else "openai",
                       model=getattr(self.request_ctx, "model", None) or self.model)
+            if self.monitor.enabled:
+                st.update(tool=None, tail="")
             if par:
                 self.live_reqs[id(st)] = (st, rate)
                 self.status.update(st)

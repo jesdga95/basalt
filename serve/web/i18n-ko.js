@@ -184,6 +184,7 @@ window.BASALT_LOCALES.ko = {
   "monitor.response": "응답",
   "monitor.serverNeedsApiKey": "이 서버에는 API 키가 필요합니다",
   "monitor.index.noRequestMatches": "일치하는 요청이 없습니다.",
+  "monitor.index.disabled": "요청 모니터링이 꺼져 있습니다.",
   "monitor.index.noRequestsYet": "아직 요청이 없습니다. API 호출이 실시간으로 여기에 표시됩니다.",
   "monitor.read.toolCall": "도구 호출",
   "monitor.read.toolResult": "도구 결과",

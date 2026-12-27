@@ -569,6 +569,9 @@ session-headers.doc = {type = "comma-separated header names", default = "none", 
 max-payload-mib.flag = {value = "MIB", type = "int", default = 256}
 max-payload-mib.help = "the largest request body the server reads, in MiB; a bigger one gets a 413 (default 256)"
 max-payload-mib.doc = {type = "MiB", default = "`256`", text = "Largest request body the server reads; a bigger one gets a 413."}
+request-monitor.flag = {action = "on-off", default = true, by_hand = true}
+request-monitor.help = "keep recent requests and replies in memory for the Requests page (on by default). --no-request-monitor also omits live text and tool names from /status"
+request-monitor.doc = {type = "switch (`--no-request-monitor`)", default = "on", text = "Keep recent requests and replies in memory for the [Requests page](../console.md#the-requests-page). Turn off to skip capture and omit live text and tool names from `/status`."}
 debug.flag = {action = "switch", by_hand = true}
 debug.help = "log one line per request and the raw model text after each reply, and the engine's decode-gap warnings (--gap-warnings)"
 debug.doc = {type = "switch", default = "off", text = "One log line per request, and the raw model text."}

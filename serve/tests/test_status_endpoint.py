@@ -27,6 +27,22 @@ class Status(Slots):
         self.assertGreater(s["generated"], 0)
         t[0].join(20)
 
+    def test_monitor_off_keeps_live_counts_without_the_text(self):
+        answer = "private reply " * 6
+        self.start({"private prompt": answer})
+        self.svc.answer_room = 0                        # play the scripted reply in one pass
+        self.svc.monitor.enabled = False
+        threads, replies = self.run_all([lambda: self.chat("private prompt")])
+        self.wait_for(lambda: self.status().get("phase") == "answering", "the reply to start")
+        live = self.status()
+        self.assertGreater(live["generated"], 0)
+        self.assertNotIn("tail", live)
+        self.assertNotIn("tool", live)
+        self.assertEqual(self.get("/api/monitor"), {"enabled": False, "requests": [], "capacity": 0, "in_flight": 1})
+        threads[0].join(20)
+        self.assertEqual(replies[0].strip(), answer.strip())
+        self.assertEqual(self.get("/api/monitor")["requests"], [])
+
     def test_cleared_after_a_request_ends(self):
         self.start({"go": "Done."})
         self.chat("go")

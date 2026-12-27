@@ -261,6 +261,24 @@ const reqRecord = (id, extra = {}) => ({
 });
 
 (async () => {
+  {
+    let disabled = false;
+    const m = bootMonitor({ fetchImpl: async url => {
+      if (disabled) return okJson({ enabled: false, requests: [], capacity: 0, in_flight: 1 });
+      return okJson(url === "api/monitor" ? { requests: [reqRecord("r1")], capacity: 100, in_flight: 0 } : reqRecord("r1"));
+    } });
+    m.view.start();
+    await flush();
+    assert.ok(m.getEl("#d-body").innerHTML.includes("answer r1"));
+    disabled = true;
+    m.view.unlocked();
+    await flush();
+    assert.ok(m.getEl("#rows").innerHTML.includes("Request monitoring is off"));
+    assert.equal(m.getEl("#clear").disabled, true);
+    assert.equal(m.getEl("#d-body").innerHTML, "");
+    assert.equal(m.getEl("#sel").hidden, true);
+    m.view.stop();
+  }
   /* ---- 1. Bug 2: onKey guards inputs, textareas, selects, contenteditable, topbar, chat drawer, dialogs ---- */
   {
     const listData = { requests: [reqRecord("r1"), reqRecord("r2")], capacity: 50, in_flight: 0 };

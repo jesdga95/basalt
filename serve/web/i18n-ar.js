@@ -184,6 +184,7 @@ window.BASALT_LOCALES.ar = {
   "monitor.response": "الرد",
   "monitor.serverNeedsApiKey": "يطلب هذا الخادم مفتاح API",
   "monitor.index.noRequestMatches": "لا يوجد طلب مطابق.",
+  "monitor.index.disabled": "مراقبة الطلبات متوقفة.",
   "monitor.index.noRequestsYet": "لا توجد طلبات بعد. ستظهر هنا استدعاءات API فور وصولها.",
   "monitor.read.toolCall": "استدعاء أداة",
   "monitor.read.toolResult": "نتيجة الأداة",

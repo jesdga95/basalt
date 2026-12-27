@@ -184,6 +184,7 @@ window.BASALT_LOCALES.zh = {
   "monitor.response": "响应",
   "monitor.serverNeedsApiKey": "此服务器需要 API 密钥",
   "monitor.index.noRequestMatches": "没有匹配的请求。",
+  "monitor.index.disabled": "请求监控已关闭。",
   "monitor.index.noRequestsYet": "暂无请求。API 调用会实时显示在这里。",
   "monitor.read.toolCall": "工具调用",
   "monitor.read.toolResult": "工具结果",
