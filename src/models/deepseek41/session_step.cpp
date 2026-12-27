@@ -189,7 +189,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         const kernels::PdlScope pdl_off(false);
         DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
-        ops_->stage_rows(T, normed_, row_st_);
+        if (!ops_->stage_rows(T, normed_, row_st_, err_)) return false;
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
         if (far_) {   // lab: the shared expert's rows go to the other card; joined at the head's end
             ops_->far_send(il, T, normed_, row_st_);
@@ -626,7 +626,9 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     const auto engram_rows = [&](size_t k) { return engram_rows_of(k, T, err); };
     const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(il, T, s, erow_d_[k], eq8_[k], ekv_[k]); };
 
-    const bool ghost = core::ExpertTier::lab_ghost() && T <= kMaxT && graphs;
+    // not with STQ experts: they read their rows from normed_, which the layers of the look ahead write
+    const bool stq = std::any_of(m_.pack().experts.begin(), m_.pack().experts.end(), [](const ExpertLayer& e) { return layer_is_exl3(e); });
+    const bool ghost = core::ExpertTier::lab_ghost() && T <= kMaxT && graphs && !stq;
     ghost_pos_ = pos, ghost_token_ = token, ghost_T_ = T;
     const auto hand_ghost = [&] {
         LayerOps::Ghost& g = ghost_[card_];
@@ -810,6 +812,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
                 ops_->set_behind(row_ev_[1]);
             }
+            ops_->set_staged_act(normed_);
             const bool routed_ok = T == 1 && !one_row_half(T) ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
                                           : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
             ops_->set_routed_overlap(nullptr, nullptr);
