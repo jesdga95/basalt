@@ -1,4 +1,5 @@
 // src/kernels/cuda/elementwise.cu - the glue kernels.  See the header for why each exists.
+#include "basalt/kernels/host_wait.cuh"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/doorbell.cuh"
@@ -11,8 +12,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <stdexcept>
 #include "basalt/log.hpp"
+#include "basalt/throw.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -215,13 +216,14 @@ void wait_word(const uint32_t* word, uint32_t value, void* stream) {
     check_launch("wait_word");
 }
 
-__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
-    while (*flag < value) spin_pause();
+__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value, unsigned long long* abort) {
+    if (abort != nullptr) host_wait([&] { return *flag >= value; }, abort, 1u);
+    else while (*flag < value) spin_pause();
     __threadfence_system();
 }
 
-void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
-    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, unsigned long long* abort) {
+    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, abort);
     check_launch("wait_flag_ge");
 }
 
@@ -503,7 +505,7 @@ __global__ void copy_i32_segs_from_mapped_kernel(MappedSegs s) {
 }
 
 void copy_i32_segs_from_mapped(const MappedSegs& s, void* stream) {
-    if (s.count < 1 || s.count > kMappedSegs) throw std::invalid_argument("copy_i32_segs_from_mapped: 1 to 6 segments");
+    if (s.count < 1 || s.count > kMappedSegs) basalt::throw_invalid("copy_i32_segs_from_mapped: 1 to 6 segments");
     int64_t n = 0;
     for (int k = 0; k < s.count; ++k) n += s.n[k];
     if (n <= 0) return;

@@ -1,5 +1,6 @@
 // src/program/engine_session.cpp - see engine_session.hpp.
-#include "basalt/log.hpp"
+#include "basalt/log_text.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/engine_session.hpp"
 
 #include <filesystem>
@@ -17,7 +18,6 @@
 #include <cmath>
 #include <cctype>
 #include <charconv>
-#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>

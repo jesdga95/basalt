@@ -2,7 +2,8 @@
 // or before the conversation went idle, not before its limit, and from the limit on.
 #include "idle_expiry.hpp"
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
+
 #include <cstdio>
 
 static int g_fail = 0;

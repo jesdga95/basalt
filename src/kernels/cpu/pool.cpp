@@ -10,11 +10,11 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/pool_balance.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/platform/clock.hpp"
 #include "pool_bufs.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <chrono>
 #include <new>
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
@@ -66,17 +66,29 @@ int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybri
     return low < auto_pool_workers(worker_cores, p_cores, e_cores, hybrid, cpu_quota, PoolAffinity::Auto, cpus) ? low : 0;
 }
 
-PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity) {
-    if (given > 0) return {given};
-    const CpuTopology topo = detect_cpu_topology(true);
+PoolCount auto_pool_count(int worker_cores, int p_cores, int p_threads, int e_cores, bool hybrid, double cpu_quota,
+                          bool affinity_given, PoolAffinity affinity, int cpus, bool guest_topology) {
     const PoolAffinity pick = !affinity_given || affinity == PoolAffinity::Auto ? PoolAffinity::Auto
                               : affinity == PoolAffinity::PCores               ? PoolAffinity::PCores
                                                                                : PoolAffinity::All;
-    const int cores = (int) topo.worker_cores.size();
-    const double quota = cgroup_cpu_quota();
-    const int n = auto_pool_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, pick, topo.cpus);
-    if (affinity_given) return {n};
-    return {n, auto_pool_low_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, topo.cpus)};
+    const int base = auto_pool_workers(worker_cores, p_cores, e_cores, hybrid, cpu_quota, pick, cpus);
+    if (affinity_given) return {base};
+    if (hybrid) return {base, auto_pool_low_workers(worker_cores, p_cores, e_cores, true, cpu_quota, cpus)};
+    // A single-class guest can hide hybrid cores. Only try fewer workers when neither SMT nor a quota limits the pool.
+    if (guest_topology && p_threads <= p_cores && cpus == worker_cores + 1 && base == worker_cores && base >= 12)
+        return {base, 2 * base / 3};
+    if (p_cores <= 0 || p_threads <= p_cores) return {base};
+    // Leave at least two logical processors beside the host thread on SMT hosts so OS/driver threads stay responsive.
+    int high = std::min(base + (p_threads - p_cores) / 2, std::max(base, p_threads - 3));
+    if (cpu_quota > 0) high = std::min(high, std::max(1, (int) cpu_quota - 1));
+    return high > base ? PoolCount{high, base} : PoolCount{base};
+}
+
+PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity, bool tune_guest) {
+    if (given > 0) return {given};
+    const CpuTopology topo = detect_cpu_topology(true);
+    return auto_pool_count((int) topo.worker_cores.size(), topo.p_cores, topo.p_threads, topo.e_cores, topo.is_hybrid,
+                           cgroup_cpu_quota(), affinity_given, affinity, topo.cpus, tune_guest && topo.guest_topology);
 }
 
 namespace {
@@ -136,7 +148,7 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
 }
 
-ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
+ExpertPool::ExpertPool(int n_workers, int low_workers, PoolAffinity affinity)
     : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
     n_ = n_workers;
     if (n_ < 1) n_ = 1;
@@ -166,20 +178,21 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
         std::vector<int> allowed = topo_.worker_cores;
         if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
         const int hcpu = basalt::platform::current_cpu();
-        const auto plan = plan_l3_worker_groups(n_, hcpu >= 0 ? hcpu : topo_.host_core,
-                                                basalt::platform::cpu_l3_groups(), allowed);
-        for (size_t i = 0; i < plan.size(); ++i)
+        const auto plan = plan_l3_smt_worker_groups(n_, low_workers, hcpu >= 0 ? hcpu : topo_.host_core,
+                                                    basalt::platform::cpu_l3_groups(/*respect_affinity=*/true), allowed);
+        for (size_t i = 0; i < plan.size() && i < threads_.size(); ++i)
             (void) basalt::platform::pin_thread_to_cpus(threads_[i], plan[i]);
     }
-}
-
-ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity) : ExpertPool(n.workers, affinity) {
-    if (n.low >= 1 && n.low < n_) {
-        tune_low_ = n.low;
+    if (low_workers >= 1 && low_workers < n_) {
+        tune_low_ = low_workers;
         basalt::log::info("basalt", "expert pool: comparing %d and %d workers over %d warm-up and %d measured "
                           "CPU decode batches", tune_low_, n_, kTuneRuns, kTuneRuns * kTuneBlocks);
     }
 }
+
+ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity) : ExpertPool(n_workers, 0, affinity) {}
+
+ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity) : ExpertPool(n.workers, n.low, affinity) {}
 
 ExpertPool::~ExpertPool() {
     const ExpertPool* self = this;
@@ -399,7 +412,7 @@ void ExpertPool::drain_groups(int id, uint32_t epoch) {
 void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
     const int n = fused_n_, pg = group_gu_parts_, pd = group_d_parts_, G = n_groups_;
     if (i < n * pg) {
-        const int e = i / pg, part = i % pg;
+        const int e = i % n, part = i / n;
         int lo = 0, hi = 0;
         group_rows(g, G, (int) nfmt_->n_ff, lo, hi);
         native_gu_range(e, lo + part_row_tail(part, pg, hi - lo, group_tail_),
@@ -411,7 +424,7 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
         }
         return;
     }
-    const int k = i - n * pg, e = k / pd, part = k % pd;
+    const int k = i - n * pg, e = k % n, part = k / n;
     int lo = 0, hi = 0;
     group_rows(g, G, (int) nfmt_->n_embd, lo, hi);
     const int gran = nfmt_->down_sectors ? fused_d_gran_ : 1;

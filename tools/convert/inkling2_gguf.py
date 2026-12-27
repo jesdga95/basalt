@@ -402,6 +402,12 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     for sh in shards:
         pstr = str(sh.path)
         for ti in sh.tensors:
+            # GGUF writers can pad every tensor to four axes. Keep the expert axis
+            # even for a single expert, before checking scales and packing matrices.
+            if len(ti.shape) == 4:
+                rank = 3 if EXPERT_RE.match(ti.name) else 2 if ti.name.endswith(".ffn_gate_inp.weight") else 1
+                while len(ti.shape) > rank and ti.shape[-1] == 1:
+                    ti.shape.pop()
             foff = sh.data_start + ti.offset
             sm = EXPERT_SCALE_RE.match(ti.name)
             if sm:

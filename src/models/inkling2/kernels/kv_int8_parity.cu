@@ -6,11 +6,11 @@
 #include "basalt/core/device_copy.hpp"
 #include "prep.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

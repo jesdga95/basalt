@@ -1,8 +1,8 @@
 #include "serving_session_fixture.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
-#include <chrono>
 #include <filesystem>
 
 using namespace serving_session_test;
@@ -10,6 +10,27 @@ using namespace serving_session_test;
 void serving_session_edges() {
     const std::vector<int32_t> prompt(8193, 17);
     const std::vector<int32_t> prefix(prompt.begin(), prompt.end() - 1);
+    {
+        Fixture fixture(true);
+        auto& rt = *fixture.runtime;
+        const auto handle = fixture.hold(prompt);
+        rt.in_lines.push_back("BGEN 0 4 #" + std::to_string(handle));
+        rt.stop_request();
+        check(rt.dispatch() == Flow::next, "an early STOP reaches the request parser");
+        check(!rt.bs[0].active && !rt.stop_req.load(), "the stopped admission retires without a running slot");
+        fixture.admit(1, handle);
+        check(rt.bs[1].active, "a new admission does not inherit the stop");
+        fixture.finish();
+    }
+    {
+        Fixture fixture(true);
+        auto& rt = *fixture.runtime;
+        // A one-token prompt, like a fully reused prefix, skips every prefill chunk.
+        rt.in_lines.push_back("SGEN 0 4 17");
+        rt.stop_request();
+        check(rt.dispatch() == Flow::next, "a stopped one-token prompt returns to dispatch");
+        check(fixture.sessions[0]->cells.empty(), "STOP before the first window prevents decoding");
+    }
     for (const bool slots : {false, true}) {
         Fixture fixture(false);
         auto saved = fixture.image(prefix);
@@ -206,6 +227,45 @@ void serving_session_edges() {
                                "streamed cells agree with the saved running state");
             reader.reset();
         }
+    }
+    {
+        // Concurrent read_beside pacing: a fresh admission reads chunks beside an active decoding slot,
+        // runs decode rounds across both chunks, and leaves shared pacing atomics cleanly reset.
+        Fixture fixture(false, 0, 2);
+        for (auto* s : fixture.sessions) {
+            s->window_rows_ = 2048;
+            s->step_tokens_ = 256;
+        }
+        const std::vector<int32_t> short_prompt(64, 5);
+        const std::vector<int32_t> long_prompt(4097, 9);
+        check(fixture.admit(0, fixture.hold(short_prompt), false, 32) == 0, "slot 0 starts decoding before slot 1 arrives");
+        const int64_t before_produced = fixture.runtime->bs[0].produced;
+        check(fixture.admit(1, fixture.hold(long_prompt), false, 4) == 0, "slot 1 reads a multi-chunk prompt beside slot 0");
+        check(fixture.sessions[1]->beside_calls.load() == 2, "both 2048-token chunks run through read_beside");
+        check(fixture.runtime->bs[0].produced > before_produced, "slot 0 decodes rounds during slot 1's read_beside");
+        check(basalt::model::beside_credit().load() == 0 && basalt::model::beside_need().load() == 0 &&
+                  !basalt::model::beside_unpaced().load() && !basalt::model::batch_capture_held().load(),
+              "read_beside leaves all shared pacing atomics cleanly reset");
+        fixture.finish();
+    }
+    {
+        // Unpaced drain when the only decoding slot finishes mid-chunk during read_beside.
+        Fixture fixture(false, 0, 2);
+        for (auto* s : fixture.sessions) {
+            s->window_rows_ = 2048;
+            s->step_tokens_ = 256;
+        }
+        const std::vector<int32_t> short_prompt(64, 6);
+        const std::vector<int32_t> long_prompt(4097, 10);
+        check(fixture.admit(0, fixture.hold(short_prompt), false, 4) == 0, "short-lived slot 0 starts decoding");
+        check(fixture.admit(1, fixture.hold(long_prompt), false, 4) == 0,
+              "slot 1 drains unpaced once slot 0 finishes mid-chunk");
+        check(fixture.sessions[1]->beside_calls.load() == 1 && !fixture.runtime->bs[0].active,
+              "chunk 0 ran beside slot 0 until slot 0 finished and chunk 1 completed unpaced");
+        check(basalt::model::beside_credit().load() == 0 && basalt::model::beside_need().load() == 0 &&
+                  !basalt::model::beside_unpaced().load() && !basalt::model::batch_capture_held().load(),
+              "mid-chunk drain leaves all shared pacing atomics cleanly reset");
+        fixture.finish();
     }
     std::error_code error;
     check(std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(dir.c_str())), error) > 0 && !error,

@@ -2,8 +2,9 @@
 // stage 1, the stage-1 thread itself never waits, and a wait past its limit breaks the gate for good (CPU only).
 #include "pipe_gate.hpp"
 
+#include "basalt/platform/clock.hpp"
+
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <thread>

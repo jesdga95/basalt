@@ -8,10 +8,10 @@
 #pragma once
 
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/process.hpp"
 
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -99,7 +99,9 @@ constexpr int kStallExit = 70;
 [[noreturn]] inline void end_engine(int code) {
     last_look(code == kStallExit ? "stall" : "error");
     release_gpu_waits(basalt::log::stream());
-    std::fflush(stdout);
+    // A stalled writer may hold stdout's lock indefinitely. The server discards the
+    // interrupted reply on a watchdog exit, so only flush the diagnostic stream then.
+    if (code != kStallExit) std::fflush(stdout);
     std::fflush(basalt::log::stream());
     basalt::platform::hard_exit(code);
 }

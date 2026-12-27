@@ -2,7 +2,9 @@
 #pragma once
 
 #include "program/serve/session_runtime.hpp"
+#include "basalt/model/beside.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -29,6 +31,9 @@ struct Session final : basalt::model::ModelSession {
     bool copying, eligible = true, sharing_prefixes = true;
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
+    int window_rows_ = 0;
+    int64_t step_tokens_ = basalt::model::kStepTokens;
+    std::atomic<int> beside_calls{0};
     int64_t max_restore_positions = -1;
     std::function<void()> on_restore, on_read, on_save;
     std::vector<int32_t> cells;
@@ -47,9 +52,17 @@ struct Session final : basalt::model::ModelSession {
         }
         return {};
     }
+    int prefill_window_rows() const override { return window_rows_; }
+    int64_t beside_step_tokens() const override { return step_tokens_; }
     Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
         counts.full_reads += r.pos == 0;
         counts.read_tokens += r.n_tokens;
+        if (r.beside) {
+            beside_calls.fetch_add(1, std::memory_order_relaxed);
+            for (int l = 0; l < 8; l += 2) {
+                basalt::model::beside_take(basalt::model::beside_slice_cost(r.n_tokens, 2, 8, r.pos));
+            }
+        }
         auto result = feed(r.tokens, r.n_tokens, r.pos);
         if (result.ok() && r.progress) r.progress(r.n_tokens);
         if (on_read) on_read();

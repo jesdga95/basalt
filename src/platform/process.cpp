@@ -2,13 +2,13 @@
 #include "basalt/platform/process.hpp"
 
 #include "basalt/core/progress.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <climits>
 #include <csignal>
 #include <cstdlib>
@@ -56,6 +56,12 @@ namespace {
 #if defined(_WIN32)
 // Ctrl+C reaches the replacement too. Keep the launcher and its job alive while the child shuts down.
 BOOL WINAPI replacement_interrupt(DWORD event) { return event == CTRL_C_EVENT; }
+
+std::atomic<void (*)()> console_end_fn{nullptr};
+BOOL WINAPI console_end(DWORD) {
+    if (auto fn = console_end_fn.exchange(nullptr)) fn();
+    return FALSE;   // the default follows: the process ends
+}
 
 /// The command line CreateProcessW wants: UTF-16, in a buffer it is allowed to write into.
 std::vector<wchar_t> command_line(const std::vector<std::string>& argv) {
@@ -698,6 +704,15 @@ int spawn_and_wait(const std::vector<std::string>& argv) {
     Child c;
     c.id = (int64_t) pid;
     return child_wait(c, -1);
+#endif
+}
+
+void on_console_end(void (*fn)()) {
+#if defined(_WIN32)
+    console_end_fn.store(fn);
+    (void) SetConsoleCtrlHandler(console_end, TRUE);
+#else
+    (void) fn;
 #endif
 }
 

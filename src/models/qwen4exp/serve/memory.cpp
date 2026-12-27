@@ -156,7 +156,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
     std::string note;
     if ((int64_t) free_b < want_free) {
-        const int64_t floor_b = xcache.bytes_of(floor_slots);
+        const int64_t floor_b = xcache.bytes_of(floor_slots) + (int64_t) basalt::core::ExpertCache::kReadPast;
         int64_t keep = mapped - (want_free - (int64_t) free_b);
         if (keep < floor_b) {
             keep = floor_b;
@@ -173,7 +173,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             }
         res_upload();
         if (!shrunk) { release_quota_homes(); return false; }
-    } else if (mapped < xcache.full_bytes() || !vram_evicted.empty()) {
+    } else if (mapped < xcache.full_mapped_bytes() || !vram_evicted.empty()) {
         std::string gerr;
         if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();

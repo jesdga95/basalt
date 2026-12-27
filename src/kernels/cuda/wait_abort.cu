@@ -1,5 +1,6 @@
 // src/kernels/cuda/wait_abort.cu - see include/basalt/kernels/wait_abort.hpp.
 #include "basalt/kernels/wait_abort.hpp"
+#include "basalt/kernels/wait_abort_text.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
@@ -122,7 +123,8 @@ std::string wait_abort_text(unsigned long long code) {
     char buf[128];
     std::snprintf(buf, sizeof buf, "%s: kind %u, line %u, block %u",
                   who == kWaitMidChain ? "mid chain" : who == kWaitCommitFinisher ? "commit finisher"
-                  : who == kWaitHostRelease ? "released by the host" : "device wait",
+                  : who == kWaitHostRelease ? "released by the host"
+                  : who == kWaitHostAnswer ? "the host's answer" : "device wait",
                   (unsigned) (code >> 48) & 0xffu, (unsigned) (code >> 32) & 0xffffu, (unsigned) code);
     return buf;
 }

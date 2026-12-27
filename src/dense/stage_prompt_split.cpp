@@ -20,12 +20,6 @@ namespace basalt::dense {
 
 namespace {
 
-// a layer's cells, K and V: fp16 rows, or int8 codes with an fp16 scale per 64 values
-size_t cell_bytes(const Geometry& g, bool int8) {
-    const size_t row = (size_t) g.n_kv * g.head_dim;
-    return int8 ? 2 * (row + row / 64 * 2) : 2 * row * 2;
-}
-
 // the attention layers and GDN layers before layer l
 int count_kind(const Geometry& g, int l, Mixer k) { return (int) std::count(g.kinds.begin(), g.kinds.begin() + l, k); }
 
@@ -106,7 +100,7 @@ StagePtr make_prompt_split(Model& main, int dev, int l_min, const Weights& w, st
         s.gdn_floats = (size_t) g.gdn_state * HV * g.gdn_state + C * 3;
         const int ai0 = count_kind(g, l_min, Mixer::Attention);
         const size_t need = (size_t) g.gdn_layers() * s.gdn_floats * 4 +
-                            (size_t) (g.attn_layers() - ai0) * (size_t) L.max_context * cell_bytes(g, main.o.kv_int8) +
+                            (size_t) (g.attn_layers() - ai0) * (size_t) L.max_context * kv_cell_bytes(g, main.o.kv_format()) +
                             Stage::kSlots * T * H * 2 + (size_t) g.attn_layers() * 4 * 256 + 4096;
         if (!L.arena.reserve(need)) return fail(std::to_string((unsigned long long) (need >> 20)) + " MiB of cells do not fit");
         s.gdn = s.gdn_first = L.arena.take<float>((size_t) g.gdn_layers() * s.gdn_floats);
@@ -126,7 +120,7 @@ StagePtr make_prompt_split(Model& main, int dev, int l_min, const Weights& w, st
         ok = ok && cudaEventCreateWithFlags(&L.back, cudaEventDisableTiming) == cudaSuccess;
         if (!ok) return fail("cannot create its streams and events");
     }
-    L.kv_bytes = (size_t) (g.attn_layers() - count_kind(g, l_min, Mixer::Attention)) * T * cell_bytes(g, main.o.kv_int8);
+    L.kv_bytes = (size_t) (g.attn_layers() - count_kind(g, l_min, Mixer::Attention)) * T * kv_cell_bytes(g, main.o.kv_format());
     L.state_bytes = (size_t) (g.gdn_layers() - count_kind(g, l_min, Mixer::Gdn)) * L.st.gdn_floats * 4;
     bool ok = pin(L.state, L.state_bytes);
     for (int k = 0; k < Stage::kSlots; ++k) ok = ok && pin(L.kv[k], L.kv_bytes);
