@@ -83,7 +83,7 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         }
         cudaEventRecord(join_ev, side);
 
-        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, 1, pos, keys, w.upd, false);
+        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, 1, pos, keys, w.upd, false, &sync);
         cudaStreamWaitEvent(st, join_ev, 0);
 
         // Single-CTA fused all-reduce for sdsa.out (3072) and moe_latent (768).
@@ -147,7 +147,7 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     }
     cudaEventRecord(join_ev, side);
     bk::rms_norm_rows(x, mt.attn_norm, rows, E, eps, w.xa, st);
-    sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, keys, w.upd, false);
+    sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, keys, w.upd, false, &sync);
     cudaStreamWaitEvent(st, join_ev, 0);
     tp_mtp_sdsa_moe_ar(x, w.upd, res, w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), k, E, LT,
                        mt.moe.lat_norm, eps, w.latn, sync, st, rows);

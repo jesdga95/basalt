@@ -758,12 +758,112 @@ void test_pf_turbo_and_moe_sort() {
 
 #include "prefill_tp2_ops_test_sp.inc"
 
+void test_tp_barrier() {
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) {
+        std::printf("SKIP tp_barrier (need 2 GPUs)\n");
+        return;
+    }
+    int can01 = 0, can10 = 0;
+    CK(cudaDeviceCanAccessPeer(&can01, 0, 1));
+    CK(cudaDeviceCanAccessPeer(&can10, 1, 0));
+    if (can01 && can10) {
+        CK(cudaSetDevice(0));
+        if (cudaDeviceEnablePeerAccess(1, 0) != cudaSuccess) (void) cudaGetLastError();
+        CK(cudaSetDevice(1));
+        if (cudaDeviceEnablePeerAccess(0, 0) != cudaSuccess) (void) cudaGetLastError();
+    }
+    const size_t row_b = m5::kv_row_bytes(m5::KvFmt::Fp8);
+    uint8_t* h_kv = nullptr;
+    uint8_t* d_kv[2] = {};
+    CK(cudaHostAlloc((void**) &h_kv, row_b * 4, cudaHostAllocMapped | cudaHostAllocPortable));
+    std::memset(h_kv, 0, row_b * 4);
+    CK(cudaSetDevice(0));
+    CK(cudaHostGetDevicePointer((void**) &d_kv[0], h_kv, 0));
+    CK(cudaSetDevice(1));
+    CK(cudaHostGetDevicePointer((void**) &d_kv[1], h_kv, 0));
+    std::vector<float> hk0(2 * m5::kSdsaHeadDim, 1.5f), hk1(2 * m5::kSdsaHeadDim, -3.0f);
+    std::vector<int32_t> hpos = {0};
+    DBuf<float> d_in0(0, hk0.size()), d_in1(1, hk1.size());
+    DBuf<int32_t> d_pos0(0, 1), d_pos1(1, 1);
+    d_in0.up(hk0); d_in1.up(hk1); d_pos0.up(hpos); d_pos1.up(hpos);
+    // Verify kv_store(write_kv=false) leaves Rank 0's row intact, and tp_barrier orders Rank 0 write -> Rank 1 read.
+    auto run_link = [&](bk::TpLink link, const char* name) {
+        bk::TpSync sync[2];
+        std::string err;
+        if (!bk::tp_sync_alloc(sync, 0, 1, 0, 0, link, err)) {
+            expect(false, "tp_barrier %s sync_alloc: %s", name, err.c_str());
+            return;
+        }
+        cudaStream_t st[2] = {};
+        CK(cudaSetDevice(0)); CK(cudaStreamCreateWithFlags(&st[0], cudaStreamNonBlocking));
+        CK(cudaSetDevice(1)); CK(cudaStreamCreateWithFlags(&st[1], cudaStreamNonBlocking));
+        uint8_t* dst1 = nullptr;
+        CK(cudaMalloc(&dst1, row_b));
+        bool ok = true;
+        for (int it = 0; it < 32 && ok; ++it) {
+            std::vector<float> fill(2 * m5::kSdsaHeadDim, (float) (it + 1));
+            d_in0.up(fill);
+            std::vector<uint8_t> expected(row_b), got(row_b);
+            std::thread t0([&] {
+                CK(cudaSetDevice(0));
+                const m5::SdsaCache sc{d_kv[0], nullptr, m5::KvFmt::Fp8, (int64_t) row_b};
+                m5::kv_store(d_in0.p, d_in0.p + m5::kSdsaHeadDim, m5::kSdsaHeadDim, d_pos0.p, 1, sc, st[0], true);
+                m5::tp_barrier(sync[0], st[0]);
+                CK(cudaStreamSynchronize(st[0]));
+            });
+            std::thread t1([&] {
+                CK(cudaSetDevice(1));
+                const m5::SdsaCache sc{d_kv[1], nullptr, m5::KvFmt::Fp8, (int64_t) row_b};
+                m5::kv_store(d_in1.p, d_in1.p + m5::kSdsaHeadDim, m5::kSdsaHeadDim, d_pos1.p, 1, sc, st[1], false);
+                m5::tp_barrier(sync[1], st[1]);
+                CK(cudaMemcpyAsync(dst1, d_kv[1], row_b, cudaMemcpyDefault, st[1]));
+                CK(cudaStreamSynchronize(st[1]));
+            });
+            t0.join(); t1.join();
+            std::memcpy(expected.data(), h_kv, row_b);
+            CK(cudaSetDevice(1));
+            CK(cudaMemcpy(got.data(), dst1, row_b, cudaMemcpyDeviceToHost));
+            ok = std::memcmp(expected.data(), got.data(), row_b) == 0 && !bk::tp_sync_timed_out(sync[0]) &&
+                 !bk::tp_sync_timed_out(sync[1]);
+        }
+        expect(ok, "tp_barrier + kv_store(write_kv=false) %s ordering (32 iters)", name);
+        constexpr int kIters = 200;
+        cudaEvent_t e0, e1;
+        CK(cudaSetDevice(0));
+        CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        for (int i = 0; i < 16; ++i) {
+            std::thread t0([&] { CK(cudaSetDevice(0)); m5::tp_barrier(sync[0], st[0]); });
+            std::thread t1([&] { CK(cudaSetDevice(1)); m5::tp_barrier(sync[1], st[1]); });
+            t0.join(); t1.join();
+        }
+        CK(cudaSetDevice(0)); CK(cudaStreamSynchronize(st[0]));
+        CK(cudaSetDevice(1)); CK(cudaStreamSynchronize(st[1]));
+        CK(cudaSetDevice(0)); CK(cudaEventRecord(e0, st[0]));
+        std::thread b0([&] { CK(cudaSetDevice(0)); for (int i = 0; i < kIters; ++i) m5::tp_barrier(sync[0], st[0]); });
+        std::thread b1([&] { CK(cudaSetDevice(1)); for (int i = 0; i < kIters; ++i) m5::tp_barrier(sync[1], st[1]); });
+        b0.join(); b1.join();
+        CK(cudaSetDevice(0)); CK(cudaEventRecord(e1, st[0])); CK(cudaEventSynchronize(e1));
+        float ms = 0.f;
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        std::printf("BENCH tp_barrier (%s): %.2f us/call\n", name, ms * 1000.f / (float) kIters);
+        CK(cudaSetDevice(0)); CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+        CK(cudaSetDevice(1)); CK(cudaFree(dst1));
+        CK(cudaSetDevice(0)); CK(cudaStreamDestroy(st[0]));
+        CK(cudaSetDevice(1)); CK(cudaStreamDestroy(st[1]));
+        bk::tp_sync_free(sync);
+    };
+    run_link(bk::TpLink::Host, "host");
+    if (can01 && can10) run_link(bk::TpLink::P2P, "p2p");
+    CK(cudaFreeHost(h_kv));
+}
+
 int main() {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) { std::printf("SKIP mistral5_prefill_tp2_ops_test: no CUDA device\n"); return 77; }
     test_gdp_scan_prompt_tp2(); test_tp_sliced_fp8_halves(); test_gdp_conv_prep_gram_prompt();
     test_gdp_gate_norm_mxfp8(); test_gdp_scan_tc_tp2(); test_pf_turbo_and_moe_sort(); test_stream_step_sp_pf(); test_sp_exchange();
-    test_sp_multipass(); test_idx_prepare_pack_unpack(); test_sp_deferred();
+    test_sp_multipass(); test_idx_prepare_pack_unpack(); test_sp_deferred(); test_tp_barrier();
     std::printf("mistral5_prefill_tp2_ops_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : (ndev < 2 ? 77 : 0);
 }

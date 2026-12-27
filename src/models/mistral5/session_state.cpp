@@ -567,12 +567,12 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
     }
     cells_valid_ = 0;
-    auto load_one = [&](size_t idx, uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
+    auto load_one = [&](size_t idx, uint8_t* ptr, uint8_t* ptr1, int64_t stride, const char* what) -> model::Result {
         if (!kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
                 if (core::device_copy(ptr + at, p, n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
-                if (!m_.tp2() || ptr != cells_) return true;
+                if (!ptr1) return true;
                 bool ok1 = false;
-                m_.tp_worker().run([&] { ok1 = core::device_copy(r1_.cells + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
+                m_.tp_worker().run([&] { ok1 = core::device_copy(ptr1 + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
                 return ok1;
             }))
             return {model::Status::Error, std::string("mistral5: writing the ") + what + " back failed"};
@@ -580,13 +580,20 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     };
     if (!kv_layers_.empty()) {
         for (size_t i = 0; i < kv_layers_.size(); ++i)
-            if (model::Result r = load_one(i, kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
+            if (model::Result r = load_one(i, kv_layers_[i],
+                                           (m_.tp2() && r1_.kv_layers[i] != kv_layers_[i]) ? r1_.kv_layers[i] : nullptr,
+                                           kv_layer_cs_[i], "cells");
+                !r.ok())
+                return r;
         if (idx_cells_)
-            if (model::Result r = load_one(kv_layers_.size(), idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
+            if (model::Result r = load_one(kv_layers_.size(), idx_cells_, m_.tp2() ? r1_.idx_cells : nullptr,
+                                           idx_cs_, "indexer cells");
+                !r.ok())
+                return r;
         cells_valid_ = positions;
         return {};
     }
-    if (model::Result r = load_one(0, cells_, cs_, "cells"); !r.ok()) return r;
+    if (model::Result r = load_one(0, cells_, m_.tp2() ? r1_.cells : nullptr, cs_, "cells"); !r.ok()) return r;
     cells_valid_ = positions;
     return {};
 }
