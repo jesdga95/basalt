@@ -101,9 +101,11 @@ void set_stdio_binary();
 bool stderr_is_terminal();
 
 /// Where the OS keeps its memory accounting as text files, for the readers that parse them: the system's
-/// `meminfo`, this process's cgroup membership and the cgroup mount. Empty where there is no such file, and the OS
-/// call (`available_memory`) is the reading.
+/// `meminfo`, the ZFS cache's counters (the file is there only while the ZFS module is loaded), this process's cgroup
+/// membership and the cgroup mount. Empty where there is no such file, and the OS call (`available_memory`) is the
+/// reading.
 std::string meminfo_path();
+std::string arcstats_path();
 std::string self_cgroup_path();
 std::string cgroup_root();
 

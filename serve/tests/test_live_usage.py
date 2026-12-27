@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import sys
@@ -420,10 +421,12 @@ class WebApp(unittest.TestCase):
         code, ctype, body = self.get("/")
         self.assertEqual(code, 200)
         self.assertIn("text/html", ctype)
-        self.assertIn(b"\"web/app.js\"", body)   # relative (works behind a path-prefixed proxy)
-        for icon in (b'"web/favicon.svg"', b'"web/favicon-32.png"', b'"web/apple-touch-icon.png"'):
-            self.assertIn(icon, body)
-        self.assertLess(body.index(b'"web/app.css"'), body.index(b'"web/rtl.css"'))
+        web = ROOT / "serve" / "web"
+        for name in ("app.js", "favicon.svg", "favicon-32.png", "apple-touch-icon.png", "app.css", "rtl.css"):
+            with self.subTest(name=name):   # relative (works behind a path-prefixed proxy), versioned by content hash
+                v = hashlib.sha256((web / name).read_bytes()).hexdigest()[:10]
+                self.assertIn(b'"web/' + name.encode() + b'?v=' + v.encode() + b'"', body)
+        self.assertLess(body.index(b'"web/app.css?v='), body.index(b'"web/rtl.css?v='))
         for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/rtl.css", "text/css"),
                            ("/web/mark.svg", "image/svg+xml"),
                            ("/web/favicon.svg", "image/svg+xml"), ("/web/favicon-32.png", "image/png"),

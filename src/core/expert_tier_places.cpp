@@ -15,6 +15,19 @@ uint8_t* ExpertTier::place_ptr(int layer, int place) const {
     return ram_[(size_t) layer] + (size_t) off;
 }
 
+const uint8_t* ExpertTier::host_blob(int layer, int e) const {
+    if (pinned(layer, e) || homes_.file > 0) return blob_of(layer, e);
+    return nullptr;
+}
+
+const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
+    return pinned(layer, e) && cuda_pinned(layer) ? blob_of(layer, e) : nullptr;
+}
+
+const uint8_t* ExpertTier::ram_blob(int layer, int e) const {
+    return pinned(layer, e) ? blob_of(layer, e) : nullptr;
+}
+
 uint64_t ExpertTier::held_bytes(int layer) const {
     if (!exact_places(layer)) return s_.layers[(size_t) layer].blob_bytes * (uint64_t) cover_;
     uint64_t n = 0;
@@ -71,6 +84,47 @@ uint64_t ExpertTier::plan_home_swaps(bool any_per_expert, uint64_t base_ram_byte
                           (double) swap_ram_bytes / 1073741824.0,
                           (unsigned long long) ((swap_ram_bytes - swap_ram_room + 1048575) / 1048576));
     return home_swaps_ ? swap_ram_bytes : base_ram_bytes;
+}
+
+bool ExpertTier::has_per_expert(int layer) const {
+    if (s_.layers[(size_t) layer].has_per_expert()) return true;
+    const auto& lay = kernels::cpu::expert_layout();
+    return !lay.expert_bytes.empty() && lay.n_layers == n_layers_ && lay.has_per_expert(layer);
+}
+
+uint64_t ExpertTier::layer_bytes(int layer) const {
+    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
+    if (el.has_per_expert()) {
+        uint64_t n = 0;
+        for (uint64_t b : el.expert_bytes) n += b;
+        return n;
+    }
+    const auto& lay = kernels::cpu::expert_layout();
+    if (!lay.expert_bytes.empty() && lay.n_layers == n_layers_ && lay.has_per_expert(layer))
+        return lay.layer_total_bytes(layer);
+    return el.blob_bytes * (uint64_t) n_expert_;
+}
+
+uint64_t ExpertTier::blob_bytes_at(int layer, int e) const {
+    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
+    if (el.has_per_expert()) return el.expert_bytes[(size_t) e];
+    const auto& lay = kernels::cpu::expert_layout();
+    if (!lay.expert_bytes.empty() && lay.n_layers == n_layers_ && lay.has_per_expert(layer))
+        return lay.blob_size(layer, e);
+    return el.blob_bytes;
+}
+
+uint64_t ExpertTier::blob_rel_off_at(int layer, int e) const {
+    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
+    if (el.has_per_expert()) return el.expert_offset[(size_t) e];
+    const auto& lay = kernels::cpu::expert_layout();
+    if (!lay.expert_bytes.empty() && lay.n_layers == n_layers_ && lay.has_per_expert(layer))
+        return lay.expert_off[(size_t) layer][(size_t) e];
+    return (uint64_t) e * el.blob_bytes;
+}
+
+uint64_t ExpertTier::blob_off_at(int layer, int e) const {
+    return s_.range.offset + s_.layers[(size_t) layer].offset + blob_rel_off_at(layer, e);
 }
 
 }  // namespace basalt::core

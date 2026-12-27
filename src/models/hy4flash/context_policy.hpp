@@ -1,6 +1,7 @@
 // src/models/hy4flash/context_policy.hpp - how long a context the latent caches can hold, free of CUDA so a CPU test can drive
 // it. The sparse layers keep a latent row of every position and a pooled key per 4 positions; the window layers a ring. This sizes
-// the address range they may grow into and refuses a context whose first positions the card cannot back.
+// the address range they may grow into and refuses a context whose first positions the card cannot back. Also which prompt
+// chunks the card's free memory holds.
 #pragma once
 
 #include "basalt/core/elastic_kv.hpp"
@@ -60,5 +61,15 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
     p.context = requested;
     return p;
 }
+
+/// Whether a prompt may ask the driver for a chunk of `need` device bytes. A driver that fails an allocation past the end of
+/// the card answers that itself. One that pages device memory (`paging`: WDDM) grants it and runs the chunk from system RAM
+/// over the bus, so there the chunk must fit `avail`, unless no narrower one is left to try (`last_resort`).
+inline bool chunk_fits(bool paging, uint64_t need, uint64_t avail, bool last_resort) {
+    return !paging || last_resort || need <= avail;
+}
+/// Whether no chunk narrower than `rows` is left: a prompt halves down to `min_rows`. A split's second card takes the first's
+/// rows (`forced`) or refuses them, and the pair opens again at half, so there only `min_rows` itself is the last.
+inline bool last_chunk(int rows, int min_rows, bool forced) { return forced ? rows <= min_rows : rows / 2 < min_rows; }
 
 }  // namespace basalt::models::hy4flash::ctxp

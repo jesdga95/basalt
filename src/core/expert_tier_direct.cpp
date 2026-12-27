@@ -165,13 +165,13 @@ void ExpertTier::seed_direct_ext() {
     };
     const int64_t nb = base_slots();
     std::vector<Item> items;
-    items.reserve((size_t) n_layers_ * (size_t) ext_per_layer_);
+    items.reserve((size_t) ext_slots());
     for (int l = 0; l < n_layers_; ++l) {
         const size_t base = (size_t) l * (size_t) n_expert_;
-        const int64_t xlo = nb + (int64_t) l * ext_per_layer_;
-        std::vector<uint8_t> claimed((size_t) ext_per_layer_, 0);
+        const int64_t xlo = nb + ext_lo(l), xn = ext_live_n(l);
+        std::vector<uint8_t> claimed((size_t) xn, 0);
         int64_t free_slots = 0;
-        for (int64_t s = 0; s < ext_per_layer_; ++s) {
+        for (int64_t s = 0; s < xn; ++s) {
             if (owner_[(size_t) (xlo + s)] >= 0) claimed[(size_t) s] = 1;
             else ++free_slots;
         }
@@ -185,7 +185,7 @@ void ExpertTier::seed_direct_ext() {
             // Tightest-fit empty ext_ slot matching capacity (respects multi-class ext_cap_ on v8 packs).
             int64_t best_s = -1;
             uint64_t best_cap = ~0ull;
-            for (int64_t s = 0; s < ext_per_layer_; ++s) {
+            for (int64_t s = 0; s < xn; ++s) {
                 if (claimed[(size_t) s]) continue;
                 const uint64_t cap = slot_cap(l, (int32_t) (xlo + s));
                 if (cap >= bytes && cap < best_cap) {
@@ -199,8 +199,14 @@ void ExpertTier::seed_direct_ext() {
             items.push_back({l, e, (int32_t) (xlo + best_s), bytes});
         };
         if (l < (int) recall_.size()) {
-            for (int32_t e : recall_[(size_t) l]) place_one(e);
-            recall_[(size_t) l].clear();
+            std::vector<int32_t> left;
+            for (int32_t e : recall_[(size_t) l]) {
+                const size_t before = items.size();
+                place_one(e);
+                if (items.size() == before && e >= 0 && e < n_expert_ && res_[base + (size_t) e] < 0)
+                    left.push_back(e);
+            }
+            recall_[(size_t) l] = std::move(left);
         }
         for (int r = 0; r < n_expert_ && free_slots > 0; ++r) place_one(ranked(l, r));
     }
@@ -413,8 +419,8 @@ bool ExpertTier::lend_ext_only(uint64_t beside) {
 
 bool ExpertTier::eligible_for_async_grow() const {
     return homes_.main > 0 && !reads_.is_open() && !direct_vram_ssd_ && !keeping_for_prompt() && peers_.empty() &&
-           !tier_failed_ && !base_zero_pending_ && !ext_grow_async_ && ext_per_layer_ == 0 && ext_n_ >= 1 &&
-           per_layer_ < n_expert_ && cache_.valid();
+           !tier_failed_ && !base_zero_pending_ && !ext_loan_zero_pending_ && !ext_grow_async_ &&
+           ext_per_layer_ == 0 && ext_n_ >= 1 && per_layer_ < n_expert_ && cache_.valid();
 }
 
 bool ExpertTier::can_grow_async() const {
@@ -424,14 +430,14 @@ bool ExpertTier::can_grow_async() const {
 void ExpertTier::grow_async() {
     if (!can_grow_async()) { grow(); return; }
     grow_start();
-    if (!bulk_pending_.empty() || !d2d_pending_.empty() || ext_zero_pending_) {
+    if (!bulk_pending_.empty() || !d2d_pending_.empty() || ext_zero_pending_ || ext_loan_zero_pending_) {
         ext_grow_async_ = true;
         (void) cudaStreamQuery(copy_stream_);   // nudge the driver to begin DMA right away
     }
 }
 
 bool ExpertTier::poll_bulk() {
-    if (bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_) {
+    if (bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_ && !ext_loan_zero_pending_) {
         ext_grow_async_ = false;
         return true;
     }

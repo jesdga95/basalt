@@ -348,7 +348,15 @@ int Engine::serve() {
     }
     if (o.diag_batch_check) {   // the diag drives batch windows over a post-window commit: it never wedges, and it
         warm_dflash2_commit();  // keeps its own memory layout - only the commit kernels' warm runs ahead of it
-        return batch_check(started);
+        const int result = batch_check(started);
+#ifdef BASALT_MTP_SLOT_CHECKS
+        if (result == 0 && ver.fold_on()) {
+            std::vector<Session*> fs;
+            for (const auto& s : started.sessions) fs.push_back(static_cast<Session*>(s.get()));
+            return fold_selftest(fs);
+        }
+#endif
+        return result;
     }
     warm_solo_graphs();
     warm_batch_graphs();
@@ -396,7 +404,18 @@ int Engine::batch_check(basalt::model::Started& started) {
         return 1;
     }
     std::printf("%s", copy.summary().c_str());
-    return 0;
+    // a prompt read beside decode windows: neither changes the other's bits
+    if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;
+    basalt::model::BatchCheck mc;
+    r = basalt::model::check_mixed(ss.data(), (int) ss.size(), prompt, n_vocab, mc);
+    if (std::string ce; r.ok() && !commit_settle(ce)) r = {basalt::model::Status::Error, ce};
+    std::printf("%s", mc.report.c_str());
+    if (!r.ok()) {
+        basalt::log::error("basalt batch", "%s", r.message.c_str());
+        return 1;
+    }
+    std::printf("mixed-step check: %d windows compared, %d differ: %s\n", mc.compared, mc.differ, mc.differ ? "FAILED" : "PASSED");
+    return mc.differ ? 1 : 0;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

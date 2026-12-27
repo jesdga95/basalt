@@ -21,4 +21,9 @@ inline void emit_err(const char* fmt, ...) {
     basalt::protocol::emit_text("ERR " + text + "\n");
 }
 
+/// Only for a request that ends the engine. The server must retire this child before a caller can retry.
+inline void emit_engine_exit(const std::string& message) {
+    emit_err("engine_exit: %s", message.c_str());
+}
+
 }  // namespace basalt::program::serve

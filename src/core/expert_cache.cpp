@@ -272,6 +272,7 @@ int64_t ExpertCache::mapped_bytes() const {
 }
 
 int64_t ExpertCache::slots_within(int64_t bytes) const {
+    if (!segs_.empty() && !off_.empty()) return sized_slots_within(off_, bytes);
     if (bytes >= full_bytes()) return slots_;
     if (bytes <= 0) return 0;
     if (off_.empty()) return blob_ > 0 ? bytes / blob_ : 0;
