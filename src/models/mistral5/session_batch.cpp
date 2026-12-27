@@ -43,6 +43,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 // On the leader: the experts' tables follow the last window's choices, the segments and their keys' bounds (the graph's
 // launches depend on them), every row's token and position to the card.
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
+    m_.bump_batch_round_gen();
     for (const int32_t t : v.w.tokens)
         if (t < 0 || t >= g_.n_vocab) {
             err = "token " + std::to_string(t) + " is out of the vocabulary";
@@ -136,11 +137,12 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const int h = v.head[i];
     head_rows_ = h;
     head_exact_ = true;
+    batch_logits_ = nullptr;
     if (h == 0) return;
     const size_t V = (size_t) g_.n_vocab;
-    cudaMemcpyAsync(logits_, m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,
-                    cudaMemcpyDeviceToDevice, v.stream);
-    if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, V * 4, cudaMemcpyDeviceToHost, v.stream);
+    batch_logits_ = m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V;
+    batch_logits_gen_ = m_.batch_round_gen();
+    if (r.logits) cudaMemcpyAsync(r.logits, batch_logits_ + (size_t) (h - 1) * V, V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
 const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
