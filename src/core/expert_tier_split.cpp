@@ -226,6 +226,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
         const uint64_t cold_ram_total = (p.any_per_expert && dev_homes > 0) ? t->cold_ram_bytes(dev_homes) : 0;
         if (p.any_per_expert && budget_b >= p.compact_ram_total) return t->n_expert_;
         if (p.any_per_expert && dev_homes > 0 && budget_b >= cold_ram_total) return t->n_expert_ - dev_homes;
+        if (!t->ram_class_caps_.empty()) return t->tiered_ram_places(budget_b, dev_homes);
         const uint64_t places = budget_b / p.one_each_ram;
         const uint64_t slots = places > 0 ? places - 1 : 0;
         return (int) std::min<uint64_t>(slots, (uint64_t) t->n_expert_);
@@ -338,6 +339,8 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
         est_ram[c] = h.ram == 0 ? 0
                      : use_compact_est
                            ? ((h.main + h.peer) > 0 ? t->cold_ram_bytes(h.main + h.peer) : p.compact_ram_total)
+                     : h.file > 0 && !t->ram_class_caps_.empty()
+                           ? t->tiered_ram_bytes_for(h, t->base_counts_for(h.main > 0 ? h.main : p.copies, h.main == 0))
                            : ((uint64_t) h.ram + ram_extra) * p.one_each_ram;
         total_est_ram += est_ram[c];
     }

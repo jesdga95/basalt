@@ -99,6 +99,11 @@ between the windows). One request runs at a time unless `--max-running N` asks f
 | 12B | 16 GB | 11.5 GiB | about 73,700 | about 192,500 |
 
 The 31B's weights do not fit a 16 GB card.
++
++If a pack with an assistant is short of VRAM, compare the [GPU plan](../configuration/gpus.md#what-fits-the-plans-memory-section)
++with your usual settings and with `--spec 0`. Check `memory.cards[0].weights` as well as the KV cache. Any window of
++two tokens or more loads the assistant's weights, so shortening the window from 32 to 2 does not free them. `--spec 0`
++leaves them out and turns off drafting. Shortening `--max-context` does not unload the assistant.
 
 With `--vision dynamic` the image encoder keeps no card memory beside the caches: its kernels' few MiB come out of the
 card's spare, and vision on or off give the same context.

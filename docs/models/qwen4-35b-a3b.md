@@ -232,10 +232,12 @@ much faster than the MTP on structured output (nearly every draft kept, over 7 t
 
 With DFlash 2 on one GPU, one slot and the KV cache in VRAM, `--spec 32` allows wider greedy, unconstrained
 lookups. The default is 8. Automatic sizing keeps all experts on the card when they fit. If experts already spill
-to RAM, ordinary windows stay at eight rows. The engine reserves space for one additional width in multiples
-of eight, using at most 1/16 of the available expert cache. It captures that graph on first use, after sustained
-high draft acceptance and a complete series proposal. Repetitive output can benefit, but the wider buffers can
-still slow conversation by leaving fewer experts on the card.
+to RAM, the engine can reserve up to 1/16 of the available expert cache at startup for one additional width
+in multiples of eight. It captures the graph on first use after sustained high draft acceptance and a full proposal.
+
+Repeated output such as a JSON array can take fewer verification passes. Ordinary chat stays at eight rows
+but can still slow down because the reservation leaves fewer experts on the GPU. Moving experts between the
+GPU and CPU can also change rounding and the generated reply. Leave `--spec` at its default to avoid this cost.
 
 A DMTP drafter joins the same way, as the `dmtp` section (`convert.py --dmtp DIR --into PACK --undo-dir UNDO`), and is then
 the default on one card and beside a peer: the MTP drafts the first token and the DMTP block the rest behind it. `--drafter dflash2` or
