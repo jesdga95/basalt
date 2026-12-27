@@ -26,6 +26,7 @@ target_link_libraries(model_mistral5 PUBLIC adapter_bank model tokenizer spec en
 
 if(BUILD_TESTING)
   add_executable(mistral5_prompt_tiles_test tests/models/mistral5/prompt_tiles_test.cpp)
+  target_link_libraries(mistral5_prompt_tiles_test PRIVATE core)
   target_include_directories(mistral5_prompt_tiles_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME mistral5_prompt_tiles_test COMMAND mistral5_prompt_tiles_test)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
