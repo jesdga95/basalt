@@ -437,6 +437,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
     d.attn_token_bytes = attn_batch_token_bytes();
+    attn_batch_wide_bytes(pack_, d.attn_in_bytes, d.attn_out_bytes);
     return d;
 }
 

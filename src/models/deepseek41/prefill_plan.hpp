@@ -165,6 +165,19 @@ struct EarlyExperts {
     }
 };
 
+// The batched attention's dense products: sub-chunks of kAttnSub tokens; with MXFP8 weights, wkv and wq_a run over
+// kAttnWideIn tokens at once and wo_b over kAttnWideOut.
+constexpr int kAttnSub = 1024, kAttnWideIn = 4 * kAttnSub, kAttnWideOut = 2 * kAttnSub;
+
+/// The tokens those products cover in a workspace of `cap` tokens.
+struct AttnPieces {
+    int in = kAttnSub, out = kAttnSub;
+};
+inline AttnPieces attn_pieces(bool wide_in, bool wide_out, int cap) {
+    const int most = std::max(cap, kAttnSub);
+    return {wide_in ? std::min(kAttnWideIn, most) : kAttnSub, wide_out ? std::min(kAttnWideOut, most) : kAttnSub};
+}
+
 /// The model sizes the prompt workspaces depend on.
 struct Dims {
     int64_t n_embd = 0, n_used = 0, n_expert = 0, n_ff_exp = 0;
@@ -172,6 +185,7 @@ struct Dims {
     uint64_t expert_blob_bytes = 0;   // the largest expert
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
+    uint64_t attn_in_bytes = 0, attn_out_bytes = 0;   // ... more per token of a wide piece (0: no MXFP8 weights)
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
     bool native_experts = true;       // some layer's experts run the MMQ products; false: every layer's are STQ/EXL3
 };
@@ -205,8 +219,11 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     // An all-STQ/EXL3 pack stages one expert per ring slot, MMQ products kStageExperts.
     const uint64_t stage_exp = d.native_experts ? (uint64_t) kStageExperts : 1ull;
     const uint64_t stages = d.native_experts ? 2ull : (uint64_t) kStqStages;
+    const AttnPieces a = attn_pieces(d.attn_in_bytes != 0, d.attn_out_bytes != 0, chunk);
+    const uint64_t wide = d.attn_in_bytes * (uint64_t) (a.in - kAttnSub) + d.attn_out_bytes * (uint64_t) (a.out - kAttnSub) +
+                          4 * (uint64_t) (std::max(a.in, a.out) - kAttnSub);   // the row map
     const int extra = engram_scratch_rows(chunk) - chunk;
-    return (uint64_t) extra * d.n_embd * sizeof(float) + q8 + R * (uint64_t) d.n_ff_exp * 8 + stages * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+    return (uint64_t) extra * d.n_embd * sizeof(float) + q8 + R * (uint64_t) d.n_ff_exp * 8 + stages * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes + wide +
            d.stq_dq_bytes;
 }
 
