@@ -5,6 +5,7 @@
 #include "prompt_window.hpp"
 
 #include <array>
+#include <exception>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -731,19 +732,33 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     need.store(0, std::memory_order_release);
     unpaced.store(!ready0, std::memory_order_release);
     basalt::model::batch_capture_held().store(true, std::memory_order_release);
+    std::exception_ptr worker_error;
     struct BesideScope {
+        basalt::model::ModelSession& session;
+        std::atomic<bool>& finished;
         std::thread worker;
         ~BesideScope() {
             basalt::model::beside_unpaced().store(true, std::memory_order_release);
-            if (worker.joinable()) worker.join();
+            if (worker.joinable()) {
+                // If a window throws, the worker may still need the serving thread to return its loan.
+                while (!finished.load(std::memory_order_acquire)) {
+                    session.beside_service();
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+                worker.join();
+            }
             basalt::model::beside_unpaced().store(false, std::memory_order_release);
             basalt::model::beside_need().store(0, std::memory_order_release);
             basalt::model::beside_credit().store(0, std::memory_order_release);
             basalt::model::batch_capture_held().store(false, std::memory_order_release);
         }
-    } scope;
+    } scope{ses, done, {}};
     scope.worker = std::thread([&] {   // (a session makes its own card current for a prompt read, on any thread)
-        res = ses.prefill_chunk(req);
+        try {
+            res = ses.prefill_chunk(req);
+        } catch (...) {
+            worker_error = std::current_exception();
+        }
         done.store(true, std::memory_order_release);
     });
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
@@ -784,6 +799,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
         }
     }
     scope.worker.join();
+    if (worker_error) std::rethrow_exception(worker_error);
     if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);
     return res;
 }

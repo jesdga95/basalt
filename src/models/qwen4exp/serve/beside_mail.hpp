@@ -6,9 +6,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -38,6 +40,7 @@ public:
         job_ = &fn;
         done_ = false;
         cv_.wait(lk, [&] { return done_; });
+        if (failure_) std::rethrow_exception(std::exchange(failure_, nullptr));
     }
     /// The serving thread: runs the posted work, if any.
     void service() {
@@ -47,7 +50,12 @@ public:
             job = done_ ? nullptr : job_;
         }
         if (job == nullptr) return;
-        (*job)();
+        // Finish the handoff even on allocation failure. The worker owns the call and unwinds it.
+        try {
+            (*job)();
+        } catch (...) {
+            failure_ = std::current_exception();
+        }
         {
             std::lock_guard<std::mutex> g(mu_);
             job_ = nullptr;
@@ -71,6 +79,7 @@ private:
     std::thread::id worker_{};
     const std::function<void()>* job_ = nullptr;
     bool done_ = true;
+    std::exception_ptr failure_;
 };
 
 }  // namespace basalt::models::qwen4exp::serve
