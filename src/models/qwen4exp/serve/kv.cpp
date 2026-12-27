@@ -362,7 +362,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     if (!xc.segmented()) return true;
     // a full-size cache may still owe slots their experts: an earlier refill whose copies failed left its entries listed
     const bool owed = regrow_refill_due(*sd.evicted, xc.slots());
-    if (xc.mapped_bytes() >= xc.full_bytes() && !owed) return true;
+    if (xc.mapped_bytes() >= xc.full_mapped_bytes() && !owed) return true;
     std::optional<basalt::core::OnDevice> dev_on;   // the side's own card (side 0 is CUDA0, sd.dev < 0)
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
     // Wait briefly if session_kv_map just ran on a paged driver so free-VRAM telemetry includes those new KV mappings.
@@ -371,7 +371,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
-    const int64_t room = xc.mapped_bytes() >= xc.full_bytes() ? 0 :
+    const int64_t room = xc.mapped_bytes() >= xc.full_mapped_bytes() ? 0 :
         read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
     if (room <= 0 && !owed) return true;
     if (!pipe_land(e)) return false;
@@ -919,6 +919,7 @@ bool Engine::kv_release_side(const KvSide& sd, basalt::core::SessionState& s, in
     // a slot past the first gives everything back, its state too, when its conversation leaves; a pool slot keeps what it
     // holds, the solo session at least its base
     cells = to_zero ? 0 : std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);
+    // A failed grow can leave pages mapped in one arena while another still reports zero cells.
     const uint64_t release_b = basalt::core::session_kv_unmap_bytes(s, cells);
     if (release_b == 0 && (!regrow || basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
                                           basalt::core::session_kv_bytes_for(s, cells)))

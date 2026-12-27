@@ -192,7 +192,7 @@ on both cards, and gives each card its half of every layer's KV cache. Every sha
 boundaries: `n_embd`, the local query width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be
 multiples of 256 for the prompt products; other shapes are refused. Decode windows capture one graph per card (a tree draft's
 verification over both halves) and exchange partial sums as BF16; prompt chunks run two at a time over sharded W4A4
-projections and exchange partial sums as int8 rows with a BF16 scale per 32 values. With CUDA peer access both ways each
+projections and exchange partial sums as 12-bit rows with a BF16 scale per 32 values. With CUDA peer access both ways each
 card writes into the other card's VRAM; otherwise both inboxes are in mapped page-locked memory. At the start it copies test
 data over each pair's direct link first; a pair that returns wrong data is named in a warning and uses host memory. The
 embedding, head, final norm and drafter stay on the main card; the image encoder runs there. Its output is not bitwise against
@@ -206,7 +206,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | --- | --- | --- | --- |
 | Qwen3.8-Flash-Next | 4 cards: experts dealt one by one, and prompt stages | 8 cards | refused |
 | DeepSeek-V4.1-Flash | 5 cards: experts by layer block | 2 cards | refused |
-| Hy4-flash | 4 cards: experts by layer block | 2 cards | refused |
+| Hy4-flash and Hy4.1-flash | 4 cards: experts by layer block | 2 cards | refused |
 | Qwen4-35B-A3B | 4 cards: experts and prompt layers | 8 cards | 2 cards: every layer and expert sharded in half |
 | ERNIE-5.5-Flash | 6 cards: experts by layer block | 2 cards | refused |
 | Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
@@ -223,7 +223,13 @@ and Inkling's `InklingModel` derive both hooks.
 Model-specific peer behaviour worth knowing when extending:
 
 - **Flash-Next** takes its prompt stage cuts over layers 2..n and splits a part into stages only while no other slot decodes; a
-  peer takes a prompt chunk's routed-only rows up to `kPeerSlowRows`. `--diag-main-card-bits` makes a stage on another card compute
+  peer computes a per-layer balanced share of a routed-only prompt chunk's experts (up to `kStreamAllMinPeer - 1` tokens, with
+  prompt-split deferral kept at `kPeerSplitDeferMax`), using hardware-derived throughput rates and measured host links (driver-only
+  link rates under `--reproducible`). The peer prompt share preallocates an FP32 reduction buffer (`PeerShare::Dims::reduce_tokens`)
+  counted in the peer's prompt budget; per layer, the balancer keeps its baseline raw-return expert prefix unchanged and enables
+  peer-side weighted FP32 reduction (`PeerShare::Reduce`) only when it strictly lowers modeled layer time at that fixed assignment
+  (ties stay raw).
+  `--diag-main-card-bits` makes a stage on another card compute
   the main card's bits (its cuBLAS algorithms and the main card's SM count in kernel planning) so a peer or split is comparable
   bitwise against one card.
 - **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
@@ -236,8 +242,9 @@ Model-specific peer behaviour worth knowing when extending:
   each card's prompt path in turn. Window products plan by the main card's SM count and later prompt products run the
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
-  later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
+  later card's layer comes back with the window's rows (or, in a prompt chunk a draft can reach, to the main card's prompt path) and runs
   there after the main card's own taps, in their order, so the drafts are those of one card.
+  A lone request's window verifies the drafter's tree, each card on its own layers' cells.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.

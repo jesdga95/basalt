@@ -702,13 +702,13 @@ int main(int argc, char** argv) {
             check_cuda(cudaSetDevice(r), "dev");
             for (uint8_t*& b : d_box[r]) check_cuda(cudaMalloc(&b, (size_t) kMaxRows * rb), "malloc packed");
         }
-        // a partial as tp_pack_rows codes it: per 32 values a BF16 scale (the largest magnitude / 127, rounded up), int8 codes
+        // a partial as tp_pack_rows codes it: per 32 values a BF16 scale (the largest magnitude / 2047, rounded up), 12-bit signed codes
         const auto coded = [](const std::vector<float>& y, size_t n) {
             std::vector<float> back(n);
             for (size_t g = 0; g < n; g += 32) {
                 float m = 0.f;
                 for (size_t i = 0; i < 32; ++i) m = std::max(m, std::fabs(y[g + i]));
-                const float want = m * (1.0f / 127.0f);
+                const float want = m * (1.0f / 2047.0f);
                 uint32_t b;
                 std::memcpy(&b, &want, 4);
                 if (b & 0xffffu) b = (b & 0xffff0000u) + 0x10000u;

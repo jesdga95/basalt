@@ -18,7 +18,7 @@ void kq256_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_
 void kq256_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                 float* const* out, int r0, int r1);
 
-/// Explicit ISA rungs (`_base`: AVX-2; `_vnni`: AVX-VNNI; `_vnni_int8`: AVX-VNNI-INT8 for Q5_0/Q8_0).
+/// Explicit ISA rungs (`_base`: AVX-2; `_vnni`: AVX-VNNI; `_vnni_int8`: AVX-VNNI-INT8 for Q5_0/Q6_K/Q8_0).
 void kq256_gu_rows_base(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                         int nt, float* const* ff, int r0, int r1);
 void kq256_gu_rows_vnni(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include "fixed_prefix.hpp"
 #include "basalt/core/head_draws.hpp"
 #include <limits>
 
@@ -35,6 +36,11 @@ public:
         return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
     }
     int64_t prompt_checkpoint_rows() const override;
+    std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const override {
+        if (!e_.tp.active || !e_.pf_parts.empty() || e_.o.prompt_cache_every != 0) return std::nullopt;
+        return fixed_prefix_cut(from, before, e_.sp.chunk(), e_.tp.sp.chunk(), e_.o.short_read,
+                                prefill_mixed_images());
+    }
     bool shares_prompt_prefixes() const override;
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
@@ -87,12 +93,17 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
+    uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                   const ModelSession* const* idle = nullptr, int n_idle = 0) override {
+        return e_.slot_preempt_room_wanted(b_, positions, prompt_tokens, idle, n_idle);
+    }
     void kv_room_take() override;
     int64_t kv_ceiling() override;
     std::string take_vram_line() override;
     size_t running_bytes() const override;
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
+    basalt::model::Result running_restore_begin(int64_t pos) override;
     size_t cells_bytes(int64_t positions) const override;
     bool reuses_restored_cells() const override { return true; }
     size_t cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const override;
@@ -118,9 +129,15 @@ public:
 
     // pictures
     bool reads_patches() const override;
-    void images_begin(const std::vector<ImageKvHold>& holds) override { e_.vis_kv_holds = holds; }
+    void images_begin(const std::vector<ImageKvHold>& holds) override;
     basalt::model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                        basalt::model::ImageGrid& grid) override;
+    basalt::model::Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
+                                            size_t second_bytes, basalt::model::ImageEncoding& first,
+                                            basalt::model::ImageEncoding& second) override;
+    bool pairs_images() const override {
+        return e_.o.vision_in_engine && e_.tp.active && e_.aux_vis_enc != nullptr && e_.aux_vis_command;
+    }
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     void images_done() override;
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
@@ -163,6 +180,10 @@ private:
     friend class Engine;
     Engine& e_;
     const int b_;
+    // the GDN fold's generation of the slot's state when this session took it (a zero at position 0 or a restore): a keep
+    // names it, and the verifier refuses one whose slot changed hands since
+    uint32_t gen_ = 0;
+    void bind_gen();
     basalt::core::HeadDraws draws_;
     void* bias_buffer_ = nullptr;   // draws_ takes this slot's buffer on the head card at its first biased request
     basalt::kernels::SamplerParams sampling(const basalt::model::DecodeRequest& r) const {

@@ -4,6 +4,8 @@
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/idle_kv_recycle.hpp"
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -15,6 +17,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
@@ -24,6 +27,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/model/flag_defaults.hpp"
+#include "basalt/models/context_room.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -50,9 +54,27 @@ constexpr int kTypeMxfp8 = 46;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
+bool automatic_placement(const model::LoadRequest& req) {
+    return req.expert_cache <= 0 && !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 &&
+           req.diag_tier_ram < 0;
+}
+
 bool automatic_copies(const model::LoadRequest& req) {
-    return req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 && !req.resident_budget &&
-           !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0;
+    return req.gpus.mode == program::GpuMode::One && automatic_placement(req);
+}
+
+// The lendable tail is only usable when the KV array can back lazily (VMM); an eagerly backed
+// array would have to fit the whole context beside the copies at startup. Any failure (no cards,
+// no device, unsupported VMM, device restore) means no grant: the full reserve is the safe sizing.
+bool vmm_lazy_ok(const model::LoadRequest& req) {
+    if (req.gpus.cards.empty()) return false;
+    int cur = 0;
+    if (cudaGetDevice(&cur) != cudaSuccess) return false;
+    const int dev = req.gpus.cards[0].device;
+    if (dev == cur) return core::vmm::supported();
+    if (cudaSetDevice(dev) != cudaSuccess) return false;
+    const bool ok = core::vmm::supported();
+    return cudaSetDevice(cur) == cudaSuccess && ok;
 }
 
 }  // namespace
@@ -72,14 +94,29 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.slots = std::max(1, req.sessions);
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
     z.verify_rows = verify_window_rows(req, drafts);
-    z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
-    // Admission and the pool still count the whole context. A single card's automatic copies can use
-    // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
-    if (context > kDefaultContext && z.slots == 1 && automatic_copies(req))
-        z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
+    const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    const uint64_t full_row = cell_bytes(g, kv, mtp);
+    const uint64_t idx_row = (uint64_t) (g.sdsa_layers() + (mtp ? 1 : 0)) * ((kIdxRowBytes + 15ull) & ~15ull);
+    const uint64_t vram_row = kv_host_vmm ? idx_row : full_row;
+    z.kv_per_token = vram_row;
+    z.kv_host_bytes = kv_host_vmm && full_row > idx_row ? (full_row - idx_row) * (uint64_t) context : 0;
+    z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
+    // Admission and the pool still count the whole context. Automatic copies can use the unbacked
+    // tail past the default context; Session::ensure returns segments as the cells map. A peer
+    // primary with roomy RAM homes is copies-only (0 main-card homes; plan_homes homes places on
+    // the main card only when RAM falls short, and those placements keep the tier's lend guards),
+    // so the same lendable tail applies there; the temporary decode copies gated by
+    // automatic_copies stay single-card only. The VMM probe runs last, inside the slot/context
+    // guards, so ineligible starts never touch the device.
+    const bool peer_auto = req.gpus.mode == program::GpuMode::Peer && automatic_placement(req);
+    if (context > kDefaultContext && z.slots == 1 && (automatic_copies(req) || (peer_auto && vmm_lazy_ok(req))))
+        z.lendable = vram_row * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
-    z.pool = z.cells + (uint64_t) z.slots * state;
-    z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
+    const uint64_t state_slack = kv_host_vmm ? (uint64_t) z.slots * (4ull << 20) : 0;
+    const uint64_t all_states = (uint64_t) z.slots * state + state_slack;
+    z.pool = z.cells + all_states;
+    const uint64_t need_states = kv_host_vmm ? all_states : core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen);
+    z.need = z.cells + need_states + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
     uint64_t one_each = 0;
     for (const ExpertLayer& el : layers) {
         const uint64_t aligned = (el.blob_bytes + 255) / 256 * 256;
@@ -294,13 +331,21 @@ void* Mistral5Model::device_buf(uint64_t bytes, int rank) {
     return p;
 }
 
+void* Mistral5Model::dense_buf(uint64_t bytes) {
+    const uint64_t aligned = (bytes + 255) & ~uint64_t(255);
+    if (aligned > dense_arena_bytes_ - dense_at_) return nullptr;
+    void* p = dense_arena_ + dense_at_;
+    dense_at_ += aligned;
+    return p;
+}
+
 float* Mistral5Model::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
         err = name + (t ? " is not F32 of " + std::to_string(floats) + " values" : " is missing");
         return nullptr;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return nullptr;
@@ -322,7 +367,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
         err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -346,7 +391,7 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -413,6 +458,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
     cudaGetDevice(&device_);
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    if (req.kv_host_vmm && !kv_host_vmm_)
+        basalt::log::warn("basalt mistral5", "--kv-resident host requested, but host NUMA VMM is unavailable; using VRAM KV cells");
     const Geometry& g = pack_.geo;
     local_geo_ = g;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
@@ -453,6 +501,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         embd_host_ = static_cast<uint16_t*>(embd.host);
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
+    }
+    // Pack all dense weights into one 256-byte-aligned arena to avoid per-tensor 2 MiB CUDA allocation rounding.
+    {
+        const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
+        std::string missing;
+        dense_arena_bytes_ = dense_weight_bytes(pack_, want_mtp, missing);
+        if (!missing.empty()) return fail(missing + " is missing");
+        dense_arena_ = static_cast<uint8_t*>(device_buf(dense_arena_bytes_));
+        if (!dense_arena_) return fail("out of device memory for dense weights");
+        dense_at_ = 0;
     }
     if (!mx8("output", V, E, reads, file, head_[0], err) ||
         !(output_norm_[0] = small("output_norm", (uint64_t) E, reads, file, err)) ||
@@ -523,7 +581,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (!g.vision) return fail("--vision: the pack has no image encoder");
         if (!vis_.stage(pack_, fd_, err, platform::ram_reserve())) return fail("vision: " + err);
         basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
-                          "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
+                          "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) ImageEncoder::region_bytes(g) / (double) kGiB);
     }
 
     if (adapters() != nullptr && (!bank_.upload(err) || !bank_.holds(0, (int64_t) g.blocks.size(), true, err))) return fail(err);
@@ -550,13 +608,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     kv_pool_[0].pool.set_budget(sz.pool);
     const uint64_t need = sz.need, cells = sz.cells;
     reserve_mib_ = reserve.mib;
-    basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
+    basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f%s, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
-                      (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0, (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
-    if (need + (uint64_t) reserve.mib * kMiB > free_b)
-        return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
-                                                            " MiB, " + std::to_string(free_b >> 20) +
-                                                            " MiB available; lower --max-context or use --kv int8")};
+                      kv_host_vmm_ ? " host-VMM" : "", (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0,
+                      (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
+    const uint64_t reserved = (uint64_t) reserve.mib * kMiB;
+    if (need + reserved > free_b)
+        return {model::Status::Error, core::refuse_settings(models::context_room_refusal(want, need + reserved, reserved, free_b))};
     ctx_ = want;
     // the verify head's 2-bit copy (mx_vhead), before the tier takes the card
     if (vhead_bytes(g, pack_.experts, sz, req.expert_cache, free_b, (uint64_t) reserve.mib * kMiB) > 0) {
@@ -575,7 +633,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
-                      kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
+                      kv_name(kv_), mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
 }
 
@@ -612,6 +670,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.diag_tier_vram = req.diag_tier_vram;
     s.diag_tier_frozen = req.diag_tier_frozen;
     s.keep_homes = req.mmap_experts;
+    s.visit_reads = true;   // the doorbell's thread computes a window's misses, the lookups follow a window later (TierExperts)
     if (req.mmap_experts) {
         s.diag_tier_ram = 0;   // keep VRAM homes pinned, back all off-card experts directly from MappedFile (0 pinned RAM)
         basalt::log::info("basalt mistral5", "mmap-experts: VRAM homes pinned, off-card experts backed by mmap (0 pinned RAM)");
@@ -648,6 +707,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.profile_layer_lo = 0;
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
+    if (sizing.kv_host_bytes > 0) {
+        const uint64_t kv_host = sizing.kv_host_bytes;
+        s.host.bytes = [kv_host] { return kv_host; };
+        reads.planned_ram_bytes += kv_host;
+    }
     s.sparse_down = true;
     // The final layer is the drafter. Its weights keep the pack layout.
     if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
@@ -664,6 +728,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     prompt_reserve_bytes_ = sizing.prompt_room;
     const core::ExpertTier::Reserve res = tier_reserve(sizing);
+    const uint64_t keep = platform::ram_reserve();
+    if (platform::HostMemory hm; platform::host_available_memory(hm)) tier_ram_room_ = core::ram_tier_room(hm, keep, true, core::plan_reserve(keep) - keep);
+    kv_host_bytes_ = sizing.kv_host_bytes;
+    tier_ram_room_ -= std::min(tier_ram_room_, kv_host_bytes_);   // host KV cells are backed only as a conversation grows
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
@@ -720,6 +788,9 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, decode_copies, err)))
         return {model::Status::Error, "mistral5: " + err};
     if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
+    prompt_peer_windows_ = !tier_->peers().empty() && !req.reproducible && !req.diag_tier_frozen &&
+                           prompt_peer_resident(tier_->gpu_slots(), (int64_t) pack_.geo.n_expert * pack_.geo.n_moe,
+                                                tier_->peer_homes(), pack_.geo.n_expert);
     // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
     // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
     // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of
@@ -760,6 +831,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     }
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
+    if (!prompt_->start_routed(err)) return {model::Status::Error, "mistral5: " + err};
     return {};
 }
 
@@ -767,6 +839,68 @@ uint64_t Mistral5Model::prompt_room() const {
     if (!prompt_) return 0;   // tensor mode: the pair's prompt path keeps no reserve of its own
     const uint64_t held = prompt_->held_bytes();
     return prompt_reserve_bytes_ > held ? prompt_reserve_bytes_ - held : 0;
+}
+
+void Mistral5Model::register_session(Session* s) {
+    const std::lock_guard<std::mutex> lk(sessions_mu_);
+    sessions_.push_back(s);
+}
+
+void Mistral5Model::unregister_session(Session* s) {
+    const std::lock_guard<std::mutex> lk(sessions_mu_);
+    s->clear_idle_kept();
+    sessions_.erase(std::remove(sessions_.begin(), sessions_.end(), s), sessions_.end());
+}
+
+bool Mistral5Model::claim_idle_kv(Session* s) {
+    const std::lock_guard<std::mutex> lk(sessions_mu_);
+    if (!s->idle_kept()) return false;
+    s->clear_idle_kept();
+    return true;
+}
+
+uint64_t Mistral5Model::idle_kept_bytes(const Session* except, const Session* except2) const {
+    const std::lock_guard<std::mutex> lk(sessions_mu_);
+    uint64_t total = 0;
+    for (const Session* s : sessions_) {
+        if (s == except || s == except2) continue;
+        total += s->idle_kept_pool_bytes();
+    }
+    return total;
+}
+
+bool Mistral5Model::reclaim_idle_kv(Session* except, uint64_t need_pool, uint64_t need_vram, uint64_t keep_free,
+                                    bool count_reservoir) {
+    const std::lock_guard<std::mutex> lk(sessions_mu_);
+    bool freed_any = false;
+    const auto satisfied = [&] {
+        if (need_pool == UINT64_MAX) return false;
+        if (need_pool > 0) {
+            const std::lock_guard<std::mutex> plk(kv_pool_[0].mu);
+            if (kv_pool_[0].pool.free() < need_pool) return false;
+        }
+        if (need_vram > 0 || keep_free > 0) {
+            size_t free_b = 0, total_b = 0;
+            if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            if (!idle_kv_vram_satisfied(need_vram, keep_free, (uint64_t) free_b, kv_pool_[0].reservoir.free_bytes(),
+                                        count_reservoir))
+                return false;
+        }
+        return true;
+    };
+    for (Session* s : sessions_) {
+        if (s == except || !s->idle_kept()) continue;
+        if (idle_kv_stop_for_reservoir_floor(count_reservoir, need_pool, need_vram, keep_free,
+                                              kv_pool_[0].reservoir.active(), kv_pool_[0].reservoir.owned_pages(),
+                                              kv_pool_[0].reservoir.floor_pages()))
+            break;
+        if (satisfied()) break;
+        if (s->release_idle_kv_locked() > 0) freed_any = true;
+    }
+    return freed_any;
 }
 
 }  // namespace basalt::models::mistral5

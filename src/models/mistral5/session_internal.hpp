@@ -18,6 +18,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/adapter/apply.hpp"
+#include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/places.hpp"
 
@@ -36,6 +37,7 @@
 namespace basalt::models::mistral5 {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+constexpr int kHistoryRows = 40;   // the MTP rows of the slots of one draft_batch, at most, in one call (the matvec parity test's widest window)
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
@@ -100,6 +102,8 @@ struct Drafts {
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
 /// the drafter's chain scratch, the log probabilities' scratch; and the batch window's: the forward's rows, the head's logits
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
+class Session;
+
 struct BatchScratch {
     Work solo;
     Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
@@ -114,6 +118,18 @@ struct BatchScratch {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
     } dr;
+    /// The MTP caches' rows of the slots a draft_batch settles, gathered into one call: each slot's rows (their states
+    /// copied into dr.cat in order, their tokens and positions here) wait for history_flush.
+    struct History {
+        struct Item {
+            Session* s;
+            int row0, rows;
+        };
+        bool on = false;
+        int rows = 0, cap = 0;
+        std::vector<int32_t> tok, pos;
+        std::vector<Item> items;
+    } hist;
     cudaEvent_t stage_ev[kStage] = {};
     const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
     const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
@@ -183,13 +199,14 @@ public:
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
     std::string info_words() const override;
+    bool disk_identity_extra(std::string& out) const override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return w_.R; }
     int max_lookup_window() const override {
-        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
+        return m_.slots() == 1 && (m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2())) ? w_.R : max_window();
     }
     int window_limit(int64_t pos) const override {
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
@@ -204,6 +221,7 @@ public:
     bool prompt_fold_with_company() const override { return true; }
     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
+    void between_requests() override;
     void end_prompt() override;
     bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
     bool copy_drafts() const override { return true; }
@@ -222,7 +240,13 @@ public:
     model::Result kv_back(int64_t positions) override;
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
+    uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                   const ModelSession* const* idle = nullptr, int n_idle = 0) override;
     void kv_trim(int64_t positions) override;
+    bool idle_kept() const { return idle_kept_; }
+    void clear_idle_kept() { idle_kept_ = false; }
+    uint64_t idle_kept_pool_bytes() const { return idle_kept_ ? pk_.pool_held() : 0; }
+    uint64_t release_idle_kv_locked();
     void kv_room_take() override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
@@ -231,10 +255,17 @@ public:
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
-    bool copies_cells() const override { return !m_.tp2(); }
+    bool copies_cells() const override { return !m_.tp2() && kv_layers_.empty(); }
     bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
     model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
-    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
+    size_t cells_bytes(int64_t positions) const override {
+        if (!kv_layers_.empty()) {
+            size_t row = (size_t) idx_cs_;
+            for (int64_t c : kv_layer_cs_) row += (size_t) c;
+            return (size_t) positions * row;
+        }
+        return (size_t) positions * (size_t) (cs_ + idx_cs_);
+    }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
     model::Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
@@ -254,11 +285,19 @@ public:
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    /// With no slot decoding: up to a pass of grid chunks at once, so the experts off the card are copied in once for all of them.
+    /// Every chunk still ends on the grid (prefill_chunk).
+    int prefill_alone_rows() const override;
+    /// A last piece that can ride in a pass comes in the call of the pass before it.
+    int prefill_alone_min_rows() const override;
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
+    bool prefill_image_groups() const override;
+    model::Result prefill_image_group(const model::PrefillImageSpan* images, int n_images,
+                                      const model::PrefillCallbacks&) override;
 
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
@@ -331,14 +370,16 @@ private:
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
+    void experts_beside(Work& w, int rows);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
-                      const model::PrefillCallbacks& callbacks, int base);
+                      const model::PrefillCallbacks& callbacks, int base,
+                      const model::PrefillImageSpan* images = nullptr, int n_images = 0);
     bool prompt_end(std::string& err);
     bool can_resize() const;
     bool sync_experts(std::string& err);
@@ -348,6 +389,9 @@ private:
                         bool* compact = nullptr);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    /// While a draft_batch settles its slots, a slot's history rows join the batch's one call (false: no room, run them now).
+    bool history_queue(int64_t pos0, int rows, const int32_t* next, const float* h);
+    bool history_flush(std::string& err);
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
@@ -390,7 +434,7 @@ private:
     void sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                   const int32_t* pos, int64_t keys, float* out, bool xq = false);
     void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
-    void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st);
+    void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, const int32_t* ids, cudaStream_t st);
     bool ensure_full_logits_tp2(std::string& err);
     model::Result draft_begin_tp2(int32_t anchor, int64_t pos, int n);
     model::Result draft_end_tp2(int32_t* ids, float* conf, int max_n, int& n);
@@ -452,9 +496,14 @@ private:
     Work w_;                                  // a window's (the shared BatchScratch::solo)
     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
     int64_t backed_ = 0;                      // the positions backed
+    bool idle_kept_ = false;                  // kv_trim(0) kept fixed state and first cell granule mapped for reuse
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
-    int64_t cs_ = 0;                          // the cell stride
-    uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
+    int64_t cs_ = 0;                          // the KV cell stride (single-array path)
+    uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
+    int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved in cells_)
+    uint8_t* idx_cells_ = nullptr;            // optional split indexer cells' range in VRAM
+    std::vector<uint8_t*> kv_layers_;         // per-layer contiguous KV ranges in host NUMA VMM
+    std::vector<int64_t> kv_layer_cs_;        // per-layer KV row stride in bytes
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
@@ -488,10 +537,11 @@ private:
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;
-    int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    int scan_fork_ = -1;
+    bool join_pending_ = false;
 };
 
 }  // namespace basalt::models::mistral5

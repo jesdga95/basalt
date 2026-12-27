@@ -213,7 +213,7 @@ void Engine::warm_batch_graphs() {
 }
 
 void Engine::warm_prompt_path(Session& s) {
-    if (solo() || turns || !stages.empty() || o.prefill_chunk <= 0 || kv_floor <= 0) return;
+    if (solo() || turns || !stages.empty() || o.prefill_chunk <= 0 || kv_floor <= 0 || o.kv_resident != 0) return;
     const auto t0 = Clock::now();
     const std::vector<float> usage = drive.d.usage;   // the warm prompts' routing must not seed the first request's adaptation
     // a pass of `n` tokens: only when its cells fit beside the cache as it is (no expert leaves the cache for them)
@@ -348,7 +348,15 @@ int Engine::serve() {
     }
     if (o.diag_batch_check) {   // the diag drives batch windows over a post-window commit: it never wedges, and it
         warm_dflash2_commit();  // keeps its own memory layout - only the commit kernels' warm runs ahead of it
-        return batch_check(started);
+        const int result = batch_check(started);
+#ifdef BASALT_MTP_SLOT_CHECKS
+        if (result == 0 && ver.fold_on()) {
+            std::vector<Session*> fs;
+            for (const auto& s : started.sessions) fs.push_back(static_cast<Session*>(s.get()));
+            return fold_selftest(fs);
+        }
+#endif
+        return result;
     }
     warm_solo_graphs();
     warm_batch_graphs();

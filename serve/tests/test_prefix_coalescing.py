@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine.errors import EngineDied, EngineError
-from serve.engine.process import WakeEvent
+from serve.engine.process import ProcessEngine, WakeEvent
 from serve.engine.process_prefix import PrefixFlight, prefix_key
 from serve.prompt import PromptText
 from serve.tests import test_parallel
@@ -39,10 +39,10 @@ class RequestThread(threading.Thread):
 
 
 class PrefixCoalescing(test_parallel.ParallelCase):
-    def start_prefix(self, slots=6, *, gate=False, continuous=True):
+    def start_prefix(self, slots=6, *, gate=False, continuous=True, left=False):
         self.workers = []
         self.start(slots, ready=200000, reuse=True, prefix=True, prefill_gate=gate,
-                   continuous=continuous, slot_cache=True)
+                   continuous=continuous, slot_cache=True, left=left)
 
     def worker(self, ids, **kwargs):
         worker = RequestThread(self.engine, ids, **kwargs)
@@ -378,6 +378,22 @@ class PrefixCoalescing(test_parallel.ParallelCase):
         self.assertEqual(self.reads(), [(8193, 0), (8193, 8192), (8193, 8192)])
         self.clean()
 
+    def test_the_next_turn_of_a_held_conversation_waits_for_no_shared_start(self):
+        self.start_prefix(gate=True, left=True)
+        self.engine._send("PREFILL ok")
+        tok, head = ByteTokenizer(), "a" * 8192
+        chat = head + "b" * 4000
+        self.joined([self.worker(PromptText(tok, chat))])
+        self.engine._send("PREFILL hold")
+        other = self.worker(PromptText(tok, head + "c" * 9000))
+        self.wait_for(lambda: len(self.reads()) == 2, "another conversation reads the start they share")
+        turn = self.worker(PromptText(tok, chat + "next"))
+        self.wait_for(lambda: self.engine.waiting == 1, "the next turn stands in the line")
+        self.assertEqual(getattr(self.engine, "prefix_waiting", 0), 0, "it waits for a start its own slot holds")
+        self.engine._send("PREFILL ok")
+        self.joined([other, turn])
+        self.clean()
+
     def test_context_failure_before_admission_releases_the_flight(self):
         self.start_prefix()
         failed = self.worker(PromptText(ByteTokenizer(), "a" * 200001))
@@ -567,6 +583,24 @@ class PrefixKeys(unittest.TestCase):
             self.assertFalse(e._prefix_blocked(third))
             e.gen = 2
             self.assertFalse(e._prefix_blocked(second))
+
+    def test_a_shared_start_is_ready_once_the_read_has_passed_it(self):
+        """Three agents with one system prompt: the first is long, the others need only the start they share with it."""
+        e = ProcessEngine.__new__(ProcessEngine)
+        e.gen, e.info, e.slot_cv = 1, {"prefix_min": 2048}, threading.Condition()
+        lead = PrefixFlight(1, 1, 121550, ("k",))
+        second = PrefixFlight(2, 1, 75455, ("k",), {1: 4772})
+        third = PrefixFlight(3, 1, 49408, ("k",), {1: 4772, 2: 4772})
+        twin = PrefixFlight(4, 1, 121600, ("k",), {1: 121000, 2: 4772, 3: 4772})
+        e.prefix_flights = [lead, second, third, twin]
+        self.assertEqual([e._prefix_blocked(f) for f in e.prefix_flights], [False, True, True, True])
+        e._prefix_read({"flight": lead}, 4096)
+        self.assertEqual([e._prefix_blocked(f) for f in e.prefix_flights], [False, True, True, True])
+        e._prefix_read({"flight": lead}, 6144)
+        self.assertEqual([e._prefix_blocked(f) for f in e.prefix_flights], [False, False, False, True],
+                         "the twin still waits for the rest they share")
+        e._prefix_read({"flight": lead}, 121100)
+        self.assertFalse(e._prefix_blocked(twin))
 
     def test_ready_watermark_survives_the_leader_leaving(self):
         from serve.engine.process import ProcessEngine

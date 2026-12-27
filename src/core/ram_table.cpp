@@ -2,6 +2,7 @@
 #include "basalt/core/ram_table.hpp"
 
 #include "basalt/core/loader.hpp"
+#include "basalt/core/pinned.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -9,7 +10,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <filesystem>
 #include <thread>
 #include <vector>
 
@@ -38,24 +38,12 @@ double seconds_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-uint64_t fnv1a_bytes(uint64_t h, const void* data, size_t n) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < n; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ull;
-    }
-    return h;
-}
-
 uint64_t table_fingerprint(const std::string& path, uint64_t fsize, uint64_t offset, uint64_t bytes) {
-    std::error_code ec;
-    const auto canon = std::filesystem::weakly_canonical(path, ec);
-    const std::string p = ec ? path : canon.string();
     uint64_t h = 14695981039346656037ull;
-    h = fnv1a_bytes(h, p.data(), p.size());
-    h = fnv1a_bytes(h, &fsize, sizeof(fsize));
-    h = fnv1a_bytes(h, &offset, sizeof(offset));
-    h = fnv1a_bytes(h, &bytes, sizeof(bytes));
+    h = mix_canonical_path(h, path);
+    h = fnv1a64(reinterpret_cast<const uint8_t*>(&fsize), sizeof(fsize), h);
+    h = fnv1a64(reinterpret_cast<const uint8_t*>(&offset), sizeof(offset), h);
+    h = fnv1a64(reinterpret_cast<const uint8_t*>(&bytes), sizeof(bytes), h);
     return h;
 }
 

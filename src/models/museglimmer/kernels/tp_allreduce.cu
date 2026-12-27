@@ -615,12 +615,15 @@ __global__ void __launch_bounds__(kTpThreads) tp_sum_add_norm_kernel(float* __re
     for (int j = 0; j < kHeld8; ++j) {
         const int i = threadIdx.x + j * kTpThreads;
         if (i >= n8) continue;
-        const uint2 c0 = reinterpret_cast<const uint2*>(y0 + off)[i], c1 = reinterpret_cast<const uint2*>(y1 + off)[i];
-        const float s0 = bk::tp_row_scale(y0 + off, width, i), s1 = bk::tp_row_scale(y1 + off, width, i);
+        const uint32_t* p0 = reinterpret_cast<const uint32_t*>(y0 + off) + 3 * i;
+        const uint32_t* p1 = reinterpret_cast<const uint32_t*>(y1 + off) + 3 * i;
+        float a[8], b[8];
+        bk::tp_row_values8(make_uint3(p0[0], p0[1], p0[2]), bk::tp_row_scale(y0 + off, width, i), a);
+        bk::tp_row_values8(make_uint3(p1[0], p1[1], p1[2]), bk::tp_row_scale(y1 + off, width, i), b);
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const float4 a = bk::tp_row_values(h ? c0.y : c0.x, s0), b = bk::tp_row_values(h ? c1.y : c1.x, s1);
-            const float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+            const float4 v = make_float4(a[4 * h] + b[4 * h], a[4 * h + 1] + b[4 * h + 1],
+                                         a[4 * h + 2] + b[4 * h + 2], a[4 * h + 3] + b[4 * h + 3]);
             yv[2 * j + h] = v;
             ss = __fmaf_rn(v.x, v.x, ss);
             ss = __fmaf_rn(v.y, v.y, ss);

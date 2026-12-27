@@ -15,7 +15,29 @@
 namespace basalt::kernels::cpu {
 namespace {
 ExpertLayout g_layout;
+
+// Only signatures with a hardware PDEP implementation are accepted. Unknown signatures stay on the base rung.
+bool intel_fast_pdep_signature(unsigned family, unsigned model) {
+    if (family == 6) {
+        switch (model) {
+            case 0x3c: case 0x3d: case 0x3f: case 0x45: case 0x46: case 0x47:
+            case 0x4e: case 0x4f: case 0x55: case 0x56: case 0x5e: case 0x66:
+            case 0x6a: case 0x6c: case 0x7d: case 0x7e: case 0x8c: case 0x8d:
+            case 0x8e: case 0x8f: case 0x97: case 0x9a: case 0x9d: case 0x9e: case 0xa5:
+            case 0xa6: case 0xa7: case 0xaa: case 0xac: case 0xad: case 0xae:
+            case 0xb5: case 0xb7: case 0xba: case 0xbf: case 0xc5: case 0xc6:
+            case 0xcc: case 0xcf: case 0xd5: case 0xd7: case 0xe5:
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (family == 18) return model == 0x01 || model == 0x03 || model == 0x06 || model == 0x07 || model == 0x09 ||
+                             model == 0x0a;
+    if (family == 19) return model == 0x01 || model == 0x08;
+    return false;
 }
+}  // namespace
 
 const ExpertLayout& expert_layout() { return g_layout; }
 
@@ -96,6 +118,33 @@ bool cpu_avxvnni_ok() {
         if (!((r[1] >> 8) & 1u)) return false;             // BMI2 (the i-quant rows' grid indices)
         platform::cpuid(7, 1, r);
         return ((r[0] >> 4) & 1u) != 0;                    // AVX-VNNI
+    }();
+    return ok;
+}
+
+bool cpu_bmi2_fast_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx2_ok()) return false;
+        unsigned r[4] = {0, 0, 0, 0};
+        platform::cpuid(0, 0, r);
+        if (r[0] < 7) return false;
+        const bool intel = r[1] == 0x756e6547u && r[3] == 0x49656e69u && r[2] == 0x6c65746eu;
+        const bool amd = r[1] == 0x68747541u && r[3] == 0x69746e65u && r[2] == 0x444d4163u;
+        if (!intel && !amd) return false;
+        platform::cpuid(7, 0, r);
+        if (!((r[1] >> 8) & 1u)) return false;             // BMI2
+        platform::cpuid(1, 0, r);
+        const unsigned eax = r[0];
+        // Display family adds the extended family; display model shifts the extended model by four.
+        const unsigned base_family = (eax >> 8) & 0xfu;
+        const unsigned family = base_family + (base_family == 0xfu ? ((eax >> 20) & 0xffu) : 0u);
+        const unsigned model = ((eax >> 4) & 0xfu) +
+                               ((base_family == 0x6u || base_family == 0xfu ? ((eax >> 16) & 0xfu) << 4 : 0u));
+        if (amd) {
+            if (family == 0x17u || family == 0x18u) return false;  // microcoded PDEP/PEXT
+            return family >= 0x19u;
+        }
+        return intel_fast_pdep_signature(family, model);
     }();
     return ok;
 }
@@ -367,9 +416,9 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     return true;
 }
 
-static bool can_halve_ff() {
-    if (!g_layout.native || g_layout.fmt.empty()) return false;
-    for (const auto& f : g_layout.fmt) {
+static bool can_halve_ff(const ExpertLayout& full) {
+    if (!full.native || full.fmt.empty()) return false;
+    for (const auto& f : full.fmt) {
         if (f.gu_type != 40 || f.up_type != 40 || f.d_type != 40) return false;
         if (f.n_embd != 2048 || f.n_ff != 512) return false;
         if (f.tail != 16) return false;
@@ -377,17 +426,17 @@ static bool can_halve_ff() {
     return true;
 }
 
-bool expert_layout_halve_ff(std::string& err) {
-    if (!can_halve_ff()) {
+bool expert_layout_halved(const ExpertLayout& full, ExpertLayout& half, std::string& err) {
+    if (!can_halve_ff(full)) {
         err = "the experts are not all NVFP4 2048 x 512, the only experts it splits";
         return false;
     }
-    ExpertLayout L = g_layout;
+    ExpertLayout L = full;
     L.max_blob = 0;
     uint64_t at = 0;
     const uint64_t ne = (uint64_t) L.n_expert;
     for (int64_t l = 0; l < L.n_layers; ++l) {
-        const auto& old = g_layout.fmt[(size_t) l];
+        const auto& old = full.fmt[(size_t) l];
         NativeFmt f;
         if (!native_fmt(old.gu_type, old.d_type, old.n_embd, old.n_ff / 2, f, err, old.swiglu_limit, old.up_type))
             return false;
@@ -398,9 +447,14 @@ bool expert_layout_halve_ff(std::string& err) {
         at += f.bytes * ne;
     }
     L.total = at;
-    g_layout = std::move(L);
+    half = std::move(L);
     return true;
 }
+
+bool expert_layout_halve_ff(std::string& err) { return expert_layout_halved(g_layout, g_layout, err); }
+
+ExpertLayoutScope::ExpertLayoutScope(ExpertLayout layout) : before_(std::move(layout)) { std::swap(g_layout, before_); }
+ExpertLayoutScope::~ExpertLayoutScope() { std::swap(g_layout, before_); }
 
 // ---- the column-major MXFP4 W_down (mxfp4_avx512.hpp): plain bytes, so every build has it ----
 bool mxfp4_sparse_down_fits(int n_embd, int n_ff) noexcept {

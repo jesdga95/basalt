@@ -97,10 +97,13 @@ inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pa
     return true;
 }
 
+/// Check both output names at load and again at each save, before opening the temporary file.
+bool check_profile_save_path(const std::string& path, const std::string& model, std::string& err);
+
 /// Writes `ranked` in the profile format: `1, n_layers, n_expert, n_ranked, n_ranked` (uint32), the pairs (uint16
 /// layer, uint16 expert), then the n_layers x n_expert int32 table of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete, so a reader (the
 /// next start) never sees half a file.  False with `err` when it could not be written.
-bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
+bool write_expert_profile(const std::string& path, const std::string& model, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
 
 class ExpertSource;
@@ -173,6 +176,8 @@ public:
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
+    /// `mapped_bytes()` with every segment mapped: past `full_bytes()` by open_sized's kReadPast and the last segment's rounding.
+    int64_t full_mapped_bytes() const { return segs_.empty() ? mapped_bytes() : (int64_t) reserved_; }
     /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary): `slots()` becomes the
     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
     /// call failed.
@@ -187,7 +192,7 @@ public:
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.
     bool grow(int64_t want_bytes, std::string& err);
-    /// The number of leading slots that fit wholly inside the first `bytes` bytes.
+    /// The number of leading slots that fit wholly inside the first `bytes` mapped bytes, a sized slot with kReadPast after it.
     int64_t slots_within(int64_t bytes) const;
     /// The bytes the first `n` slots span.
     int64_t bytes_of(int64_t n) const { return slot_end(n < 0 ? 0 : n > slots_ ? slots_ : n); }
@@ -262,6 +267,12 @@ private:
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
     bool open_segmented(uint64_t want, std::string& err);
     void release_segmented();
+    /// On an integrated GPU a pageable `host_blob` is copied into a page-locked buffer and points there on return.
+    bool bounce(const uint8_t*& host_blob, size_t n, std::string& err);
+    static constexpr int kBounce = 8;   // blobs copied between two waits
+    uint8_t* bounce_ = nullptr;
+    int bounce_used_ = 0;
+    bool bounce_failed_ = false;
     uint8_t* base_ = nullptr;
     int64_t live_slots_ = 0;   // slots() - all of them unless shrunk
     int64_t seg_req_ = 0;   // the segment size asked for (0: one cudaMalloc)

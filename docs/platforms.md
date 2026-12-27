@@ -98,8 +98,8 @@ docker run -d --name basalt --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=0 \
 ```
 
 The key is in `secrets/api_key`, readable by uid 1000. The folder is mounted rather than the file, since a runtime may not
-create a file's mount point in a read-only root. `--pids-limit` counts threads, and the CPU expert pool runs one per physical
-core: raise it on a machine with very many cores.
+create a file's mount point in a read-only root. `--pids-limit` counts threads, and the CPU expert pool scales with core/thread
+count: raise it on a machine with very many cores.
 
 Benchmark and quality numbers describe native runs, not the container.
 
@@ -155,7 +155,8 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   Host VMM mappings and their pin budget stay scoped to the model's cards, not an extra card visible for an offloaded
   encoder or drafter.
   For host VMM mapped to one adapter, Basalt leaves 2% of the DXGI non-local budget (at least 1 GiB) plus 512 MiB
-  for delayed usage updates. The local VRAM limit can still leave some layers pageable.
+  for delayed usage updates. Once the tier is in, the buffers of Mistral 5's routed reads may use those 512 MiB, never the
+  rest of the reserve. The local VRAM limit can still leave some layers pageable.
   Allocation-backed pins stay in RAM across SLEEP/WAKE; the expert caches can still return their VRAM.
 - The driver charges every GPU allocation and all page-locked RAM to the commit charge (RAM plus page file), so a model
   with experts in RAM can need more commit than it uses RAM. A load that cannot pin its memory says how much commit was

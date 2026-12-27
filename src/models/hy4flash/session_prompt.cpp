@@ -29,6 +29,19 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     t_eng_ms_ = 0;
     t_eng_read_ms_ = t_eng_norm_ms_ = 0;
     t_ring_ms_ = 0;
+    // A paging driver (WDDM) grants every allocation and runs what the card cannot hold from system RAM over the bus, so there
+    // each try below is weighed against the free memory first; on the others the allocation itself answers.
+    const bool paging = basalt::platform::gpu_memory_pages();
+    auto fits = [&](int R, bool with_ring = false, bool last = false) {
+        uint64_t need = 0;
+        if (paging && !last) {
+            Bufs probe;
+            std::string pe;
+            make_bufs(probe, R, pe, &need);
+            if (with_ring) need += expert_ring_bytes(ring_target_cap(R));
+        }
+        return vram_fits(need, last);
+    };
     if (tier_ && total < kRingRows) {
         int want = floor_R ? floor_R : std::max(kMaxWindow, std::min(total, kShortChunk));
         if (!floor_R && max_rows > 0) want = std::min(want, max_rows);
@@ -38,7 +51,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         // the RAM experts many times over PCIe.
         for (int pass = 0; pass < 2; ++pass) {
             if (pass == 1) tier_->shrink();
-            if (make_bufs(big_, want, e)) {
+            if (fits(want) && make_bufs(big_, want, e)) {
                 use(big_);
                 lent_ = false;
                 return true;
@@ -46,7 +59,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         }
         if (!tier_->partial_lend()) {
             for (int R = floor_R ? want : want / 2; R >= (floor_R ? want : std::min(want, 2 * kMaxWindow)); R /= 2)
-                if (make_bufs(big_, R, e)) {
+                if (fits(R) && make_bufs(big_, R, e)) {
                     use(big_);
                     lent_ = false;
                     return true;
@@ -66,19 +79,21 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     }
     if (floor_R) want = floor_R;   // with a split: the chunk runs on both cards whole, so this card takes the other's size
     else if (max_rows > 0) want = std::min(want, max_rows);
-    // When every expert is already on the main card and MMQ reads them zero-copy (no read-past padding), keep the expert
-    // tier intact and skip the expert ring: zero D2D copies, zero lending, and zero post-prompt restore.
-    if (tier_ && tier_->all_on_main() && all_layers_zero_copy()) {
+    // When every expert is already on the main card and the prompt reads them zero-copy (MMQ without read-past padding,
+    // or STQ which never uses the uniform-stride ring), keep the expert tier intact and skip the ring: zero D2D copies,
+    // zero lending, and zero post-prompt restore.
+    const bool all_stq = all_card_layers_exl3();
+    if (tier_ && tier_->all_on_main() && (all_layers_zero_copy() || all_stq)) {
         for (int R = want; R >= (floor_R ? want : std::min(want, 8192)); R /= 2) {
             std::string e;
-            if (make_bufs(big_, R, e)) {
+            if (fits(R) && make_bufs(big_, R, e)) {
                 use(big_);
                 lent_ = false;
                 return true;
             }
         }
     }
-    const bool ringed = total >= kRingRows && tier_ && !ring_;
+    const bool ringed = total >= kRingRows && tier_ && !ring_ && !all_stq;
     const int rcap = ringed ? ring_target_cap(want) : 0;
     // a bounded lend: the tier gives up only the slots the chunk's buffers and the ring need, and the rest keep their experts
     // (the ring stages those card to card, and the first turn after the prompt finds them); all of them when that is not enough
@@ -105,7 +120,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     if (ringed && want >= min_ring_chunk) {
         for (int R = want; R >= min_ring_chunk; R /= 2) {
             std::string e;
-            if (!make_bufs(big_, R, e)) continue;
+            if (!fits(R, /*with_ring=*/true) || !make_bufs(big_, R, e)) continue;
             if (ring_open(ring_target_cap(R), false)) {
                 use(big_);
                 return true;
@@ -113,14 +128,23 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
             big_.release();
         }
     }
-    for (int R = want; R >= (floor_R ? floor_R : kMaxWindow); R /= 2)
+    // Nothing is left to lend: the narrowest chunk is tried whatever the card has free. A split's second card refuses the first's
+    // rows instead, and open_prompt_both halves them for both.
+    for (int R = want; R >= (floor_R ? floor_R : kMaxWindow); R /= 2) {
+        if (!fits(R, /*with_ring=*/false, ctxp::last_chunk(R, kMaxWindow, floor_R > 0))) {
+            err = "no free device memory for " + std::to_string(R) + " rows";
+            continue;
+        }
         if (make_bufs(big_, R, err)) {
             use(big_);
+            if (paging && R < want)
+                basalt::log::info("basalt hy4flash", "prompt chunks of %d rows: the card has no room for %d", R, want);
             if (ringed && !ring_open(ring_target_cap(R), true))
                 basalt::log::info("basalt hy4flash", "cannot open the expert ring (%.1f GB): the prompt stages its experts per layer",
                                   (double) expert_ring_bytes(ring_target_cap(R)) / 1e9);
             return true;
         }
+    }
     if (tier_) {
         std::string e;
         tier_->reclaim(e);
@@ -135,7 +159,9 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
 bool Session::open_prompt_both(int total, std::string& err) {
     if (!split_) {
         set_card(0);
-        return open_prompt(total, err);
+        if (!open_prompt(total, err)) return false;
+        open_stq_peers(rows_);   // the second card's STQ prefill workers beside the chunk
+        return true;
     }
     // Open the tighter card first (smallest free VRAM + lendable tier bytes) so it picks a chunk width the other
     // card can match on the first pass; if the second card still cannot fit that width, release and halve down to
@@ -174,6 +200,54 @@ bool Session::open_prompt_both(int total, std::string& err) {
     }
 }
 
+// The second card that computes tier layer `tl`'s peer experts in --gpu-mode peer, or null without one.
+StqPeerPrefill* Session::stq_peer_for(int tl) const {
+    if (split_ || stq_peers_.empty() || !tier_) return nullptr;
+    if (tl < 0 || tl >= tier_n_c_) return nullptr;
+    const int idx = tier_->peer_card_index(tl);
+    if (idx < 0 || (size_t) idx >= stq_peers_.size()) return nullptr;
+    return stq_peers_[(size_t) idx].get();
+}
+
+// The second card's STQ prefill workers (a chunk of 64 rows or more, no split): each holds the peer card's buffers
+// for one layer's routed experts -- the chunk's activations, the dequant and output rings, and the fused plan's
+// staging. A peer that cannot be opened (no VRAM beside its reserve, an older card) is left to the main card.
+void Session::open_stq_peers(int rows) {
+    if (!m_.has_stq_layers() || split_ || rows < 64 || !tier_ || !tier_->peer() || !stq_peers_.empty()) return;
+    uint64_t max_blob = 0;
+    for (const ExpertLayer& e : m_.pack().experts) {
+        if (!e.present || !layer_is_exl3(e)) continue;
+        for (int i = 0; i < g_.n_expert; ++i) max_blob = std::max<uint64_t>(max_blob, e.blob_size(i));
+    }
+    stq_peers_.resize(tier_->peers().size());
+    for (size_t c = 0; c < tier_->peers().size(); ++c) {
+        StqPeerPrefill::Dims dims;
+        dims.main_device = m_.card_device(0);
+        dims.peer_device = tier_->peers()[c]->device();
+        dims.n_embd = g_.n_latent;
+        dims.n_ff = g_.n_ff_exp;
+        dims.max_tokens = rows;
+        dims.max_rows = (int64_t) rows * g_.n_used;
+        dims.max_blob_bytes = max_blob;
+        dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
+        auto sp = std::make_unique<StqPeerPrefill>();
+        std::string pe;
+        if (!sp->open(dims, pe)) {
+            basalt::log::warn("basalt hy4flash",
+                              "peer STQ prefill unavailable on card %d (%s): the main card stages those experts",
+                              dims.peer_device, pe.c_str());
+            continue;
+        }
+        stq_peers_[c] = std::move(sp);
+    }
+}
+
+void Session::close_stq_peers() {
+    for (auto& p : stq_peers_)
+        if (p) p->close();
+    stq_peers_.clear();
+}
+
 void Session::release_prompt() {
     for (int c = 0; c < (split_ ? 2 : 1); ++c) {
         set_card(c);
@@ -186,7 +260,10 @@ void Session::release_prompt_card() {
     if (!big_.rows) return;
     ring_join();
     if (ids_st_) cudaStreamSynchronize(ids_st_);
+    if (copy_) cudaStreamSynchronize(copy_);
+    if (stq_dq_stream_) cudaStreamSynchronize(stq_dq_stream_);
     cudaStreamSynchronize(stream_);
+    close_stq_peers();   // the peer's row copies and its worker thread end before the buffers they write
     basalt::log::info("basalt hy4flash", "prompt time: %.0f ms queued ahead of the MoE (attention, dense), "
                       "%.0f ms in the MoE (%.0f ms sorting the pairs, %.0f ms issuing the launches), "
                       "%.0f ms in the Engram's host step (%.0f ms waiting for rows, %.0f ms normalizing); "
@@ -197,7 +274,7 @@ void Session::release_prompt_card() {
     basalt::log::info("basalt hy4flash", "prompt experts: staged from the card %lld, from RAM over the bus %lld, from the second card %lld, on the CPU %lld (its thread %.0f ms, waited for %.0f ms), second card's share waited for %.0f ms, the stream after the launches %.0f ms",
                       (long long) n_stage_dev_, (long long) n_stage_bus_, (long long) n_stage_peer_, (long long) n_cpu_exp_, t_cpu_run_ms_.load(), t_cpu_wait_ms_, t_peer_wait_ms_, t_gpu_wait_ms_);
     if (n_stage_file_ > 0)
-        basalt::log::info("basalt hy4flash", "prompt experts read from the pack: %lld in %.0f ms", (long long) n_stage_file_.load(), t_file_ms_.load());
+        basalt::log::info("basalt hy4flash", "prompt experts read from the pack: %lld, waited for %.0f ms", (long long) n_stage_file_.load(), t_file_ms_.load());
     use(sc_->dec);
     ring_close();
     big_.release();

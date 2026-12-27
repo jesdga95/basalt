@@ -75,7 +75,7 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // one architecture for every size: the pack's experts and layer count name it
     // --kv: the attention caches; --spec, --suffix-draft, --draft-log: the drafter's windows
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"nvfp4"}}; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt gemma4")) return code;
         // the pack's assistant drafter offers its own draft count plus the anchor unless --spec caps it

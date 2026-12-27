@@ -15,6 +15,11 @@ namespace {
 
 constexpr int kThreads = 256;
 
+// Eight codes in three words: code k at bits 12 k.
+__device__ __forceinline__ uint3 join8(const int c[8]) {
+    const auto u = [&](int k) { return (uint32_t) c[k] & 0xfffu; };
+    return make_uint3(u(0) | u(1) << 12 | u(2) << 24, u(2) >> 8 | u(3) << 4 | u(4) << 16 | u(5) << 28, u(5) >> 4 | u(6) << 8 | u(7) << 20);
+}
 // A block a row. A thread holds eight values, four neighbouring threads a group of 32.
 __global__ void __launch_bounds__(kThreads) tp_pack_rows_kernel(const float* __restrict__ y, uint8_t* __restrict__ out, int width) {
     pdl_launch_dependents();
@@ -22,7 +27,7 @@ __global__ void __launch_bounds__(kThreads) tp_pack_rows_kernel(const float* __r
     const int n8 = width / 8;
     const float4* y4 = reinterpret_cast<const float4*>(y + (size_t) blockIdx.x * width);
     uint8_t* row = out + (size_t) blockIdx.x * tp_row_bytes(width);
-    uint16_t* scales = reinterpret_cast<uint16_t*>(row + width);
+    uint16_t* scales = reinterpret_cast<uint16_t*>(row + width * 3 / 2);
     for (int i = threadIdx.x; i < n8; i += kThreads) {   // n8 is a multiple of 4: a group's threads leave together
         const float4 a = y4[2 * i], b = y4[2 * i + 1];
         float m = fmaxf(fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))),
@@ -30,11 +35,15 @@ __global__ void __launch_bounds__(kThreads) tp_pack_rows_kernel(const float* __r
         const uint32_t group = 0xfu << (threadIdx.x & 28);
         m = fmaxf(m, __shfl_xor_sync(group, m, 1));
         m = fmaxf(m, __shfl_xor_sync(group, m, 2));
-        const __nv_bfloat16 sb = __float2bfloat16_ru(m * (1.0f / 127.0f));   // rounded up: no code passes 127
+        const __nv_bfloat16 sb = __float2bfloat16_ru(m * (1.0f / 2047.0f));   // rounded up: no code passes 2047
         const float s = __bfloat162float(sb), inv = s > 0.f ? 1.0f / s : 0.f;
-        const auto code = [inv](float v) { return (uint32_t) (__float2int_rn(v * inv) & 0xff); };
-        reinterpret_cast<uint2*>(row)[i] = make_uint2(code(a.x) | code(a.y) << 8 | code(a.z) << 16 | code(a.w) << 24,
-                                                      code(b.x) | code(b.y) << 8 | code(b.z) << 16 | code(b.w) << 24);
+        const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        int c[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) c[k] = __float2int_rn(v[k] * inv);
+        const uint3 w = join8(c);
+        uint32_t* o = reinterpret_cast<uint32_t*>(row) + 3 * i;
+        o[0] = w.x, o[1] = w.y, o[2] = w.z;
         if ((i & 3) == 0) scales[i >> 2] = *reinterpret_cast<const uint16_t*>(&sb);
     }
 }
@@ -48,15 +57,16 @@ __global__ void __launch_bounds__(kThreads) tp_sum_rows_bf16_kernel(const uint8_
     const uint8_t* r1 = y1 + (size_t) blockIdx.x * tp_row_bytes(width);
     uint4* o = reinterpret_cast<uint4*>(out + (size_t) blockIdx.x * width);
     for (int i = threadIdx.x; i < n8; i += kThreads) {
-        const uint2 c0 = reinterpret_cast<const uint2*>(r0)[i], c1 = reinterpret_cast<const uint2*>(r1)[i];
-        const float s0 = tp_row_scale(r0, width, i), s1 = tp_row_scale(r1, width, i);
+        const uint32_t* p0 = reinterpret_cast<const uint32_t*>(r0) + 3 * i;
+        const uint32_t* p1 = reinterpret_cast<const uint32_t*>(r1) + 3 * i;
+        float a[8], b[8];
+        tp_row_values8(make_uint3(p0[0], p0[1], p0[2]), tp_row_scale(r0, width, i), a);
+        tp_row_values8(make_uint3(p1[0], p1[1], p1[2]), tp_row_scale(r1, width, i), b);
         uint32_t w[4];
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const float4 a = tp_row_values(h ? c0.y : c0.x, s0), b = tp_row_values(h ? c1.y : c1.x, s1);
-            const __nv_bfloat162 lo = __floats2bfloat162_rn(a.x + b.x, a.y + b.y), hi = __floats2bfloat162_rn(a.z + b.z, a.w + b.w);
-            w[2 * h] = *reinterpret_cast<const uint32_t*>(&lo);
-            w[2 * h + 1] = *reinterpret_cast<const uint32_t*>(&hi);
+        for (int h = 0; h < 4; ++h) {
+            const __nv_bfloat162 pair = __floats2bfloat162_rn(a[2 * h] + b[2 * h], a[2 * h + 1] + b[2 * h + 1]);
+            w[h] = *reinterpret_cast<const uint32_t*>(&pair);
         }
         o[i] = make_uint4(w[0], w[1], w[2], w[3]);
     }
