@@ -263,6 +263,25 @@ class GiveWayCancel(unittest.TestCase):
         e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None: picked
         return e
 
+    def test_media_prompt_yields_only_when_advertised(self):
+        for advertised in (False, True):
+            with self.subTest(prefill_yield_media=advertised):
+                e = self.engine([False, False], 1, None)
+                if advertised:
+                    e.info["prefill_yield_media"] = 1
+                e.wait_lens = [(100, False)]
+
+                def control(cancel, on_tok, idle=None, **kw):
+                    if idle is not None:
+                        idle()
+                    e._ctl_result = ("stop", False)
+                    if False:
+                        yield None
+
+                e._control = control
+                list(e.generate_batched(list(range(2000)), 4, None, threading.Event(), embeddings="img0"))
+                self.assertEqual("BYIELD 1" in self.sent, advertised, self.sent)
+
     def test_first_admission_notices_a_prompt_being_submitted(self):
         for busy, waiting, incoming in [(False, 0, True), (False, 0, False), (True, 0, True), (False, 1, False)]:
             with self.subTest(busy=busy, waiting=waiting, incoming=incoming):

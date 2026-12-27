@@ -391,7 +391,11 @@ Flow SessionRequest::read_to(int64_t to) {
     const int64_t mixed_target = rt_.session().prefill_mixed_chunk_rows() > 0
                                      ? (int64_t) rt_.session().prefill_mixed_chunk_rows()
                                      : 16384;
-    const bool cap_span = can_yield || blocks_.size() > 64;
+    const auto admission_yieldable = [&] {
+        return admission_can_yield(runtime_.admit_slot, rt_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache) &&
+               (rt_.batch_running() ? rt_.session().prefill_window_rows() > 0 : rt_.session().prefill_alone_rows() > 0);
+    };
+    const bool cap_span = can_yield || admission_yieldable() || blocks_.size() > 64;
     const bool one_part = part_end - part_from < rt_.session().prefill_between_min_rows();
     bool on_grid = false, between = false, ran = false;   // the last text chunk's
     Clock::time_point chunk_start{};
@@ -613,7 +617,8 @@ Flow SessionRequest::read_to(int64_t to) {
                 // Once a lagged turn read reaches `ck_to`, finish its remaining <= lag rows so the checkpoint at `ck_to` is saved.
                 const bool past_lagged_ck = (ck_to >= 0 && ck_to < to && at >= ck_to) ||
                                             std::any_of(std::begin(late_media_), std::end(late_media_), [&](int64_t c) { return c >= 0 && at >= c; });
-                if (r.ok() && grid > 0 && at < text_end && !past_lagged_ck &&
+                const bool mid_image = as_text && next_block_ < blocks_.size() && blocks_[next_block_].at < at;
+                if (r.ok() && grid > 0 && at < text_end && !past_lagged_ck && !mid_image &&
                     (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
                     mark_first_phase(FirstTokenTiming::Other);
@@ -655,6 +660,12 @@ Flow SessionRequest::read_to(int64_t to) {
         progress_line("PP", at);
         // The full projected block has landed. Keep the image and its state together.
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
+        const bool image_past_lagged_ck = (ck_to >= 0 && ck_to < to && at >= ck_to) ||
+                                          std::any_of(std::begin(late_media_), std::end(late_media_),
+                                                      [&](int64_t c) { return c >= 0 && at >= c; });
+        if (image && at < to && !image_past_lagged_ck && admission_yieldable() && n - 1 - at > kWindowReadMax &&
+            yield_admission())
+            return Flow::quit;
     }
     mark_first_phase(FirstTokenTiming::Other);
     // A model with a retained prompt window can save the preceding grid boundary without
@@ -695,7 +706,11 @@ Flow SessionRequest::read_to(int64_t to) {
     const bool stride = stride_checkpoint(to);
     if ((after_image || stride) && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     // the part goes on past a stride: what comes between two of its chunks comes here too
-    if (stride && on_grid && (ran || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
+    const bool mid_image = as_text && next_block_ < blocks_.size() && blocks_[next_block_].at < at;
+    if (((stride && on_grid && (ran || rt_.session().prefill_alone_rows() > 0)) ||
+         (after_image && !runtime_.halted() && admission_yieldable() && n - 1 - at > kWindowReadMax)) &&
+        !mid_image && yield_admission())
+        return Flow::quit;
     if (stride && between) {
         mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_decode_windows(chunk_start, [&] { return rt_.read_window_ready(); },
