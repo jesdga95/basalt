@@ -631,6 +631,12 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const 
         p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
 }
 
+void TierExperts::abort_window(const std::string& err, cudaStream_t stream) {
+    Impl& p = *impl_;
+    if (p.off) p.fail(err.empty() ? "incomplete expert window" : err);
+    finish_peer_window(p, stream);
+}
+
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
     if (std::string ignored; !p.off || failed(ignored)) return;
@@ -643,10 +649,8 @@ void TierExperts::issue_copies() {
             return p.copies.submit(err);
         },
         [&](int l, int group) {
-            const int lo = group * p.layers_per_event;
-            if (l != lo) return;
-            const int hi = std::min(lo + p.layers_per_event, p.learn_layers);
-            p.tier->issue_after_layers(lo, hi, p.done_ev[(size_t) group]);
+            const auto range = copy_range(l, group, p.learn_layers, p.layers_per_event, /*first_staged=*/p.learn_layers);
+            if (range.end > l) p.tier->issue_after_layers(l, range.end, p.done_ev[(size_t) range.event]);
         },
         [&](const std::string& err) { p.fail(err); });
     if (p.tier->tier_failed()) p.fail("VRAM expert tier copy submission failed");
