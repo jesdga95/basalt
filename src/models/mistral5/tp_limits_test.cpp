@@ -83,5 +83,60 @@ int main() {
     hs.counts[1][0] = 0;
     (void) tp_homes_ram_bytes(layers, 512, hs, true, pad2m, &ram_used, &ram_cap, &has_spare);
     CHECK(ram_used[0] == 512 && ram_cap[0] == 512 && has_spare[0] == 0);
+
+    // LentStore rounded allocation and cross-rank pin/pageable planning.
+    {
+        CHECK(tp_lent_alloc_bytes(0, true) == 0);
+        CHECK(tp_lent_alloc_bytes(100 * mib + 1, false) == 102 * mib);
+        CHECK(tp_lent_alloc_bytes(100 * mib, true) == 100 * mib);
+        CHECK(tp_lent_alloc_bytes(300 * mib, true) == 512 * mib);
+        CHECK(tp_lent_alloc_bytes(300 * mib, false) == 300 * mib);
+        CHECK(tp_pin_headroom_fits(0, 0));
+        CHECK(tp_pin_headroom_fits(100 * mib, 100 * mib + basalt::core::pin_tracking_bytes(100 * mib)));
+        CHECK(!tp_pin_headroom_fits(100 * mib, 100 * mib));
+        CHECK(!tp_pin_headroom_fits(~uint64_t{0} - 10, ~uint64_t{0}));
+
+        // Combined slack rounding pushes past usable_pin -> drops slack to exact padded pinned instead of pageable.
+        const uint64_t need[2] = {300 * mib, 300 * mib};
+        const uint64_t zero[2] = {0, 0};
+        const uint64_t exact_both = 600 * mib + basalt::core::pin_tracking_bytes(600 * mib);
+        TpLentRankPlan pl[2];
+        tp_plan_lent_pair(need, zero, zero, true, exact_both, 2048 * mib, pl);
+        CHECK(pl[0].want_pin && !pl[0].use_slack && pl[0].allow_alloc && pl[0].need_pin == 300 * mib);
+        CHECK(pl[1].want_pin && !pl[1].use_slack && pl[1].allow_alloc && pl[1].need_pin == 300 * mib);
+
+        // Slack fits when headroom covers rounded bytes + tracking across both ranks.
+        const uint64_t slack_both = 1024 * mib + basalt::core::pin_tracking_bytes(1024 * mib);
+        tp_plan_lent_pair(need, zero, zero, true, slack_both, 2048 * mib, pl);
+        CHECK(pl[0].want_pin && pl[0].use_slack && pl[0].need_pin == 512 * mib);
+        CHECK(pl[1].want_pin && pl[1].use_slack && pl[1].need_pin == 512 * mib);
+
+        // Only one rank fits pinned -> rank 0 pins, rank 1 uses exact pageable (both ranks' RAM + pin tracking fit).
+        const uint64_t one_pin = 300 * mib + basalt::core::pin_tracking_bytes(300 * mib);
+        tp_plan_lent_pair(need, zero, zero, true, one_pin, one_pin + 300 * mib, pl);
+        CHECK(pl[0].want_pin && !pl[0].use_slack && pl[0].allow_alloc);
+        CHECK(!pl[1].want_pin && !pl[1].use_slack && pl[1].allow_alloc && pl[1].need_pageable == 300 * mib);
+
+        // Warm reusable pinned chunk on rank 0 charges 0 new bytes so rank 1 can still pin.
+        const uint64_t r0_pin[2] = {512 * mib, 0};
+        tp_plan_lent_pair(need, r0_pin, zero, true, one_pin, 0, pl);
+        CHECK(pl[0].want_pin && pl[0].need_pin == 0 && pl[0].allow_alloc);
+        CHECK(pl[1].want_pin && pl[1].need_pin == 300 * mib && pl[1].allow_alloc);
+
+        // Re-pinning an idle unpinned chunk charges full chunk capacity (512 MiB), not unrounded need (300 MiB).
+        const uint64_t r0_unpin[2] = {0, 0};
+        const uint64_t r0_ucap[2] = {512 * mib, 0};
+        const uint64_t n0_only[2] = {300 * mib, 0};
+        tp_plan_lent_pair(n0_only, r0_unpin, r0_ucap, true, one_pin, 0, pl);
+        CHECK(!pl[0].want_pin && pl[0].allow_alloc && pl[0].need_pageable == 0);
+        const uint64_t full_cap_pin = 512 * mib + basalt::core::pin_tracking_bytes(512 * mib);
+        tp_plan_lent_pair(n0_only, r0_unpin, r0_ucap, true, full_cap_pin, 0, pl);
+        CHECK(pl[0].want_pin && pl[0].need_pin == 512 * mib && pl[0].allow_alloc);
+
+        // Insufficient pageable headroom refuses fresh allocation (never blindly overruns reserve).
+        tp_plan_lent_pair(need, zero, zero, false, 0, 299 * mib, pl);
+        CHECK(!pl[0].allow_alloc && !pl[1].allow_alloc);
+    }
+
     std::puts("tensor expert limits OK");
 }
