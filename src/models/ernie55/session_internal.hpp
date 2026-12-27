@@ -40,6 +40,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/ernie55/cache_layout.hpp"
 #include "basalt/models/ernie55/kernels.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -54,7 +55,6 @@
 #include <array>
 #include <atomic>
 #include <cassert>
-#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>

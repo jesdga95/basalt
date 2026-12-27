@@ -1,5 +1,4 @@
-// src/models/hy4flash/stq_launches.hpp - how the STQ/EXL3 prompt path orders a layer's staged experts: the ones only the pack
-// holds split off to run last, their read batches, and the launches a list of experts runs in. Pure, no GPU (pack_test.cpp).
+// src/models/hy4flash/stq_launches.hpp - STQ/EXL3 prompt read batches, interleaving and token launches. Pure, no GPU (pack_test.cpp).
 #pragma once
 
 #include <algorithm>
@@ -21,6 +20,19 @@ std::vector<Exp> split_file_experts(std::vector<Exp>& list) {
 
 /// The end of the batch of at most `cap` experts that starts at `b0` of `n`.
 inline size_t stq_batch_end(size_t b0, size_t n, size_t cap) { return std::min(b0 + cap, n); }
+
+/// Cumulative share of the other experts to queue before this read's wait. Keep staged groups whole.
+inline size_t stq_interleave_other_end(size_t u0, size_t other_n, size_t small_n, size_t batch_idx,
+                                       size_t n_batches, size_t group_cap) {
+    if (!n_batches || batch_idx >= n_batches - 1) return other_n;
+    const size_t target = (other_n * (batch_idx + 1) + n_batches - 1) / n_batches;
+    if (target <= u0) return u0;
+    if (target < small_n && group_cap > 1) {
+        const size_t aligned = (target + group_cap - 1) / group_cap * group_cap;
+        return std::min({aligned, small_n, other_n});
+    }
+    return target;
+}
 
 struct StqLaunch {
     size_t end = 0;      ///< one past the launch's last expert
@@ -46,6 +58,18 @@ StqLaunch next_stq_staged_small(const std::vector<Exp>& list, size_t b0, size_t 
         ++batch.end;
     }
     return batch;
+}
+
+/// When scratch can shorten groups, finish the actual group crossing the planned cut.
+template <class Exp>
+size_t stq_finish_staged_group(const std::vector<Exp>& list, size_t u0, size_t cut, size_t small_n,
+                               size_t group_cap, int64_t max_rows, int64_t fused_rows) {
+    if (cut >= small_n || max_rows >= (int64_t) group_cap * fused_rows) return cut;
+    while (u0 < cut) {
+        const auto batch = next_stq_staged_small(list, u0, small_n, group_cap, max_rows, fused_rows);
+        u0 = std::max(u0 + 1, batch.end);
+    }
+    return u0;
 }
 
 /// The launch that starts at `u0`: the experts up to `end` whose rows together stay within `max_rows`, or a larger one alone.

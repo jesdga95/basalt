@@ -1,4 +1,4 @@
-// Included inside gdn_window.cu's private namespace.
+// Included inside gdn_window.cuh's private namespace.
 #pragma once
 
 // a 4-byte cp.async into shared memory (the segment kernels gather their rows with these, all in flight together)

@@ -13,7 +13,6 @@
 // encoder against the CPU one per group) and a microbench line for the K = 1536 patch product.  Exit status 1 when a
 // gate fails.
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +26,7 @@
 #include <cublas_v2.h>
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "basalt/vision/video.hpp"

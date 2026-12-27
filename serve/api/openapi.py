@@ -256,7 +256,7 @@ def _schemas() -> dict:
             {"type": "object", "properties": {"type": {"const": "tool_use"}, "id": {"type": "string"},
                                               "name": {"type": "string"}, "input": {"type": "object"}}},
             {"type": "object", "properties": {"type": {"const": "tool_result"}, "tool_use_id": {"type": "string"},
-                                              "content": {}}}]},
+                                              "is_error": {"type": "boolean"}, "content": {}}}]},
         "MessagesInputBlock": {"anyOf": [
             {"allOf": [_ref("MessagesBlock"), without_uuid_images]}, *uuid_images]},
         "MessagesRequest": {"type": "object", "properties": {

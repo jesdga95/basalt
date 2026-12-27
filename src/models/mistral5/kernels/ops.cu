@@ -6,6 +6,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
+#include "basalt/throw.hpp"
 #include <cuda_pipeline.h>
 #include "bf16_split.cuh"
 #include "q8_1_put.cuh"
@@ -15,8 +16,6 @@
 #include <algorithm>
 #include <cstdint>
 
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -27,7 +26,7 @@ constexpr int kThreads = 256;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -239,10 +238,10 @@ __device__ __forceinline__ void conv_taps(const float* __restrict__ w, int cols,
 }
 
 __device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, int64_t ld, const float (&wt)[kMaxTaps],
-                                              const float* __restrict__ state, int cols, int taps, float* __restrict__ out,
+                                              float* state, int cols, int taps, float* __restrict__ out,
                                               float* __restrict__ in_copy, const float* ab_in, float* ab, int64_t ld_ab,
                                               const float* __restrict__ a_log, const float* __restrict__ dt_bias, int heads,
-                                              int n, int r, int vec, float* v) {
+                                              int n, int r, int vec, float* v, float* keep = nullptr) {
     const int t = threadIdx.x;
     const int nvec = cols / kGdpK;
     if (vec == nvec) {   // the decay and the betas
@@ -277,10 +276,14 @@ __device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, in
         y = y * v[0];
     }
     out[(size_t) r * cols + c] = y;
+    if (keep && taps > 1) {   // a window of one row (r == 0) leaves the history as gdp_conv_commit does: shifted, then the row
+        for (int i = 0; i + 2 < taps; ++i) keep[(size_t) i * cols + c] = keep[(size_t) (i + 1) * cols + c];
+        keep[(size_t) (taps - 2) * cols + c] = proj[(size_t) r * ld + c];
+    }
 }
 
 __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __restrict__ proj, int64_t ld,
-                                                              const float* __restrict__ w, const float* __restrict__ state,
+                                                              const float* __restrict__ w, float* state,
                                                               int cols, int taps, float* __restrict__ out,
                                                               float* __restrict__ in_copy, float* __restrict__ ab,
                                                               int64_t ld_ab, const float* __restrict__ a_log,
@@ -365,9 +368,6 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(float* __rest
     }
 }
 
-// TAPS=4 warp-per-vector specialization: 4 warps/CTA = 4 independent 128-column vectors, each lane owning 4 strided
-// channels (lane + 32*i, i=0..3) with float4 tap loads, zero __syncthreads() and zero SMEM. Sum order matches
-// gdp_conv_prep_rows_kernel<4> bit for bit.
 __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows4_kernel(float* __restrict__ proj, int64_t ld,
                                                                     const float* __restrict__ w,
                                                                     const float* __restrict__ history, int cols,
@@ -435,27 +435,6 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows4_kernel(float* __res
     }
 }
 
-// A batch window's rows, each segment's on its own session's state and records (layer offsets `off`): a block resolves
-// its row's segment, then runs the row as its own window's.
-__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_kernel(const float* __restrict__ proj, int64_t ld,
-                                                                   const float* __restrict__ w, int cols, int taps,
-                                                                   const float* __restrict__ ab_in, int64_t ld_ab,
-                                                                   const float* __restrict__ a_log,
-                                                                   const float* __restrict__ dt_bias, int heads, int n,
-                                                                   const GdpSeg* __restrict__ segs, int nseg, GdpOff off) {
-    float wt[kMaxTaps];
-    conv_taps(w, cols, taps, blockIdx.x, wt);
-    bk::pdl_wait();
-    __shared__ float v[kGdpK];
-    const int rg = blockIdx.y;
-    int k = 0;
-    while (k + 1 < nseg && rg >= segs[k + 1].row0) ++k;
-    const GdpSeg sg = segs[k];
-    conv_prep_row(proj + (size_t) sg.row0 * ld, ld, wt, sg.conv_state + off.conv_state, cols, taps, sg.rec_conv + off.rec,
-                  sg.rec_in + off.rec, ab_in + (size_t) sg.row0 * ld_ab, sg.rec_ab + off.ab, ld_ab, a_log, dt_bias, heads, n,
-                  rg - sg.row0, blockIdx.x, v);
-}
-
 #include "gdp_scan.cuh"
 // A warp per (row, head): kGdpV values, 2 a lane.
 template <bool MX>
@@ -521,7 +500,7 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream) {
     if (rows <= 0) return;
-    if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_combine: more than 16 slots a row");
+    if (k > kMaxSlots) basalt::throw_runtime("mistral5 latent_combine: more than 16 slots a row");
     auto kernel = k == 10 && width == 3 * kThreads ? latent_combine_kernel<true> : latent_combine_kernel<false>;
     bk::launch_pdl(kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm, eps, out);
     check("latent_combine");
@@ -549,7 +528,7 @@ void mtp_concat(const float* e, const float* h, const float* we, const float* wh
 void gdp_conv(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s, float* out,
               float* in_copy, void* stream) {
     if (rows <= 0) return;
-    if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv: 2 to 9 taps");
+    if (s.conv < 2 || s.conv > 9) basalt::throw_runtime("mistral5 gdp_conv: 2 to 9 taps");
     const int cols = s.conv_cols();
     bk::launch_pdl(gdp_conv_kernel, dim3((unsigned) ((cols + 255) / 256), (unsigned) rows), dim3(256), 0,
         (cudaStream_t) stream, proj, ld, w, state, rows, cols, s.conv, out, in_copy);
@@ -569,10 +548,10 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
                    float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
                    void* stream) {
     if (rows <= 0) return;
-    if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_prep: 2 to 9 taps");
+    if (s.conv < 2 || s.conv > 9) basalt::throw_runtime("mistral5 gdp_conv_prep: 2 to 9 taps");
     const int cols = s.conv_cols();
     bk::launch_pdl(gdp_conv_prep_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
-                   (cudaStream_t) stream, proj, ld, w, state, cols, s.conv, out, in_copy, ab, ld_ab, a_log, dt_bias,
+                   (cudaStream_t) stream, proj, ld, w, const_cast<float*>(state), cols, s.conv, out, in_copy, ab, ld_ab, a_log, dt_bias,
                    s.heads, s.n);
     check("gdp_conv_prep");
 }
@@ -580,7 +559,7 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
 void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
                      float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream) {
     const int cols = s.conv_cols(), n = s.conv - 1;
-    if (n < 1 || n > 8 || rows < n || ld < cols) throw std::runtime_error("mistral5 gdp_conv_prompt: taps, rows or stride");
+    if (n < 1 || n > 8 || rows < n || ld < cols) basalt::throw_runtime("mistral5 gdp_conv_prompt: taps, rows or stride");
     const auto st = (cudaStream_t) stream;
     const unsigned tiles = (unsigned) s.tiles(rows);
     bk::launch_pdl(gdp_history_kernel, dim3((unsigned) ((cols * n + 255) / 256), tiles), dim3(256), 0, st,
@@ -610,17 +589,6 @@ void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int 
     check("gdp_conv_prompt");
 }
 
-void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
-                        int64_t ld_ab, const float* a_log, const float* dt_bias, const GdpSeg* segs, int nseg, const GdpOff& off,
-                        void* stream) {
-    if (rows <= 0 || nseg <= 0) return;
-    if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_prep: 2 to 9 taps");
-    const int cols = s.conv_cols();
-    bk::launch_pdl(gdp_conv_prep_segs_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
-                   (cudaStream_t) stream, proj, ld, w, cols, s.conv, ab_in, ld_ab, a_log, dt_bias, s.heads, s.n, segs, nseg, off);
-    check("gdp_conv_prep_segs");
-}
-
 void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream) {
     if (nseg <= 0) return;
     const int warps = s.heads * kGdpV;
@@ -631,7 +599,7 @@ void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* s
     case 2: bk::launch_pdl(gdp_scan_segs_kernel<2>, grid, dim3(kScanWarps * 32), 0, st, ld_ab, s.heads, out, segs, off); break;
     case 3: bk::launch_pdl(gdp_scan_segs_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, ld_ab, s.heads, out, segs, off); break;
     case 4: bk::launch_pdl(gdp_scan_segs_kernel<4>, grid, dim3(kScanWarps * 32), 0, st, ld_ab, s.heads, out, segs, off); break;
-    default: throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
+    default: basalt::throw_runtime("mistral5 gdp_scan: 1 to 4 Householder steps");
     }
     check("gdp_scan_segs");
 }
@@ -675,7 +643,7 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
         bk::launch_pdl(gdp_scan_kernel<4>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
                        s.heads, out);
         break;
-    default: throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
+    default: basalt::throw_runtime("mistral5 gdp_scan: 1 to 4 Householder steps");
     }
     check("gdp_scan");
 }
@@ -691,7 +659,7 @@ void gdp_commit(const float* conv, const float* ab, float* state, int layers, in
     case 2: launch(gdp_commit_kernel<2>); break;
     case 3: launch(gdp_commit_kernel<3>); break;
     case 4: launch(gdp_commit_kernel<4>); break;
-    default: throw std::runtime_error("mistral5 gdp_commit: 1 to 4 Householder steps");
+    default: basalt::throw_runtime("mistral5 gdp_commit: 1 to 4 Householder steps");
     }
     check("gdp_commit");
 }
@@ -705,7 +673,7 @@ void gdp_gram(const float* conv, int64_t ld, float* ab, int64_t ld_ab, int rows,
     case 2: bk::launch_pdl(gdp_gram_kernel<2>, grid, blk, 0, st, conv, ld, ab, ld_ab, s.heads); break;
     case 3: bk::launch_pdl(gdp_gram_kernel<3>, grid, blk, 0, st, conv, ld, ab, ld_ab, s.heads); break;
     case 4: bk::launch_pdl(gdp_gram_kernel<4>, grid, blk, 0, st, conv, ld, ab, ld_ab, s.heads); break;
-    default: throw std::runtime_error("mistral5 gdp_gram: 1 to 4 Householder steps");
+    default: basalt::throw_runtime("mistral5 gdp_gram: 1 to 4 Householder steps");
     }
     check("gdp_gram");
 }
@@ -730,7 +698,7 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
         case 2: launch(gdp_scan_prompt_kernel<2, Warps>); break;
         case 3: launch(gdp_scan_prompt_kernel<3, Warps>); break;
         case 4: launch(gdp_scan_prompt_kernel<4, Warps>); break;
-        default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
+        default: basalt::throw_runtime("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
         }
     };
     if (wide) go.template operator()<8>();
@@ -746,5 +714,7 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
                    (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, codes);
     check("gdp_gate_norm");
 }
+
+#include "gdp_conv_segs.cuh"
 
 }  // namespace basalt::models::mistral5

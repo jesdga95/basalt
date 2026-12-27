@@ -31,54 +31,45 @@ struct Region {
     size_t width, rows, pitch;
     size_t bytes() const { return width * rows; }
 };
-// cells [c0, c0 + n) of attention layers ai0.. of both sessions, as copy regions: one per buffer the cache's format has
+// cells [c0, c0 + n) of attention layers ai0.. of both sessions, as copy regions
 std::vector<Region> cell_regions(const Model& m, const SessionState& main, const SessionState& stage, int ai0, int64_t c0, int64_t n) {
     std::vector<Region> r;
-    const KvCellParts parts = kv_cell_parts(m.g, m.o.kv_format());
-    // `cs`: a pooled session lays a position's caches side by side at one stride, so a buffer's pitch is that stride, not
-    // its own width; a packed cache (cs 0) has the width as its pitch.  Not a per-buffer stride: the pool's is one number.
-    const auto add = [&](const void* a, const void* b, uint64_t width, size_t cs) {
-        if (width == 0) return;
-        const size_t pitch = cs > 0 ? cs : (size_t) width;
-        r.push_back({(uint8_t*) a + (size_t) c0 * pitch, (uint8_t*) b + (size_t) c0 * (size_t) width, (size_t) width, (size_t) n, pitch});
+    const size_t row = (size_t) m.g.n_kv * m.g.head_dim;
+    const auto add = [&](const void* a, const void* b, size_t width, size_t cs) {
+        const size_t pitch = cs > 0 ? cs : width;
+        r.push_back({(uint8_t*) a + (size_t) c0 * pitch, (uint8_t*) b + (size_t) c0 * width, width, (size_t) n, pitch});
     };
     for (int ai = ai0; ai < m.g.attn_layers(); ++ai) {
-        const size_t cs = (size_t) main.kq[(size_t) ai].cs;
-        if (m.o.kv_quantized()) {
+        if (m.o.kv_int8) {
             const kernels::KvInt8 &a = main.kq[(size_t) ai], &b = stage.kq[(size_t) ai];
-            add(a.k, b.k, parts.k, cs);
-            add(a.v, b.v, parts.v, cs);
-            add(a.ks, b.ks, parts.ks, cs);
-            add(a.vs, b.vs, parts.vs, cs);
+            add(a.k, b.k, row, a.cs);
+            add(a.v, b.v, row, a.cs);
+            add(a.ks, b.ks, row / 64 * 2, a.cs);
+            add(a.vs, b.vs, row / 64 * 2, a.cs);
         } else {
-            add(main.kc[(size_t) ai], stage.kc[(size_t) ai], parts.k, cs);
-            add(main.vc[(size_t) ai], stage.vc[(size_t) ai], parts.v, cs);
+            add(main.kc[(size_t) ai], stage.kc[(size_t) ai], row * 2, main.kq[(size_t) ai].cs);
+            add(main.vc[(size_t) ai], stage.vc[(size_t) ai], row * 2, main.kq[(size_t) ai].cs);
         }
     }
     return r;
 }
 
-// the cells of attention layers ai0.. for `cells` positions and of the layers before for `low` (0: none), from `a`,
-// in the cache's format (the stage writes and reads them as the main card does)
-bool take_cells(Arena& a, SessionState& s, const Geometry& g, int kv, int ai0, int64_t cells, int64_t low = 0) {
-    const KvCellParts parts = kv_cell_parts(g, kv);
+// the cells of attention layers ai0.. for `cells` positions and of the layers before for `low` (0: none), from `a`
+bool take_cells(Arena& a, SessionState& s, const Geometry& g, bool int8, int ai0, int64_t cells, int64_t low = 0) {
     for (int ai = 0; ai < g.attn_layers(); ++ai) {
         kernels::KvInt8 q8;
-        q8.fp4 = kv == 2;
-        q8.k8v5 = kv == 3;
         uint16_t *k = nullptr, *v = nullptr;
-        const int64_t n = ai >= ai0 ? cells : low;
+        const size_t n = (size_t) (ai >= ai0 ? cells : low) * g.n_kv * g.head_dim;
         if (n > 0) {
-            if (kv != 0) {
-                q8.k = (int8_t*) a.take_bytes((size_t) (parts.k * (uint64_t) n));
-                q8.v = (int8_t*) a.take_bytes((size_t) (parts.v * (uint64_t) n));
-                if (parts.ks) q8.ks = (uint16_t*) a.take_bytes((size_t) (parts.ks * (uint64_t) n));
-                if (parts.vs) q8.vs = (uint16_t*) a.take_bytes((size_t) (parts.vs * (uint64_t) n));
-                if (!q8.k || !q8.v || (parts.ks && !q8.ks) || (parts.vs && !q8.vs)) return false;
+            if (int8) {
+                q8.k = a.take<int8_t>(n);
+                q8.v = a.take<int8_t>(n);
+                q8.ks = a.take<uint16_t>(n / 64);
+                q8.vs = a.take<uint16_t>(n / 64);
+                if (!q8.vs) return false;
             } else {
-                const size_t values = (size_t) n * (size_t) g.n_kv * g.head_dim;
-                k = a.take<uint16_t>(values);
-                v = a.take<uint16_t>(values);
+                k = a.take<uint16_t>(n);
+                v = a.take<uint16_t>(n);
                 if (!v) return false;
             }
         }
@@ -113,7 +104,7 @@ StagePtr make_prompt_split(Model& main, int dev, int l_min, const Weights& w, st
                             Stage::kSlots * T * H * 2 + (size_t) g.attn_layers() * 4 * 256 + 4096;
         if (!L.arena.reserve(need)) return fail(std::to_string((unsigned long long) (need >> 20)) + " MiB of cells do not fit");
         s.gdn = s.gdn_first = L.arena.take<float>((size_t) g.gdn_layers() * s.gdn_floats);
-        if (!take_cells(L.arena, s, g, main.o.kv_format(), ai0, L.max_context)) return fail("its cells do not fit their arena");
+        if (!take_cells(L.arena, s, g, main.o.kv_int8, ai0, L.max_context)) return fail("its cells do not fit their arena");
         for (uint16_t*& b : L.lin) b = L.arena.take<uint16_t>(T * H);
         if (!L.lin[Stage::kSlots - 1]) return fail("its buffers do not fit their arena");
         bool ok = true;

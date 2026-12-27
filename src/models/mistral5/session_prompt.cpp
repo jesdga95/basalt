@@ -175,7 +175,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 }
 
 // The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
+bool Session::prompt_end(std::string& err, bool defer_peer) {
+    return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err, defer_peer);
+}
 
 int Session::prefill_alone_rows() const {
     return m_.slots() > 1 && !m_.tp2() ? prompt_->pass_rows() : prefill_window_rows();   // (the tensor pair has a path of its own)

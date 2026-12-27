@@ -18,9 +18,9 @@
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
 #include <cstring>
 #include <optional>
@@ -95,8 +95,25 @@ bool Dflash2Drafter::rings_for(int sess, std::string& err) {
     return true;
 }
 
+// rows [row0, row0 + n) of `taps` (null: the lane's) where the fc's product reads them: in place on the device, mapped host rows
+// through one copy into the lane's activations (the product's tiles would each cross the bus for them)
+bool Dflash2Drafter::device_taps(Lane& ln, const uint16_t* taps, int row0, int n, cudaStream_t s, const uint16_t*& rows,
+                                 std::string& err) {
+    const size_t at = (size_t) row0 * (size_t) tap_ld();
+    rows = (taps != nullptr ? taps : ln.taps) + at;
+    if (taps == nullptr && (&ln != &lane_[1] || lane1_taps_host_ == nullptr)) return true;
+    const cudaError_t e = cudaMemcpyAsync(ln.act, rows, (size_t) n * (size_t) tap_ld() * sizeof(uint16_t), cudaMemcpyDefault, s);
+    if (e != cudaSuccess) {
+        err = std::string("dflash2: a commit's taps: ") + cudaGetErrorString(e);
+        (void) cudaGetLastError();
+        return false;
+    }
+    rows = static_cast<const uint16_t*>(ln.act);
+    return true;
+}
+
 bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
-                            const float* taps_override) {
+                            const uint16_t* taps_override) {
     if (n <= 0) return true;
     if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > lane_[lane].rows) {
         err = "dflash2: a commit outside the drafter's rows";
@@ -127,14 +144,14 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         (void) cudaGetLastError();
         return false;
     }
+    const uint16_t* rows = nullptr;
+    if (!device_taps(ln, taps_override, row0, n, s, rows, err)) return false;
     std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
-    const float* src_taps = taps_override != nullptr ? taps_override : ln.taps;
-    wg::pack(src_taps + (size_t) row0 * K, K, K, n, ln.act, s);
     {
         const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
-        gemm(w, r, y, 1, K, ln.act, n, ln.ws, s, kernels::q8mma::Table::Fc);
+        gemm(w, r, y, 1, K, rows, n, ln.ws, s, kernels::q8mma::Table::Fc);
     }
     wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
     kernels::RopeSpec rope;
@@ -169,7 +186,7 @@ bool Dflash2Drafter::commit_after(cudaEvent_t after, int sess, int n, int64_t po
 }
 
 bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count,
-                                   cudaStream_t s, std::string& err, const float* taps_override) {
+                                   cudaStream_t s, std::string& err, const uint16_t* taps_override) {
     int T = 0;
     for (int i = 0; i < count; ++i) {
         if (sess[i] < 0 || (size_t) sess[i] >= rings_.size() || row0[i] < 0 || n[i] < 0 || row0[i] + n[i] > lane_[0].rows) {
@@ -228,14 +245,14 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         (void) cudaGetLastError();
         return false;
     }
+    const uint16_t* rows = nullptr;
+    if (!device_taps(ln, taps_override, 0, T, s, rows, err)) return false;
     const kernels::PdlScope pdl(true, true);
-    const float* src_taps = taps_override != nullptr ? taps_override : ln.taps;
-    wg::pack(src_taps, K, K, T, ln.act, s);
     {
         const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
-        gemm(w, r, y, 1, K, ln.act, T, ln.ws, s, kernels::q8mma::Table::Fc);
+        gemm(w, r, y, 1, K, rows, T, ln.ws, s, kernels::q8mma::Table::Fc);
     }
     wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, T, ln.act, nullptr, s);
     kernels::RopeSpec rope;
