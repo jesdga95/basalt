@@ -11,7 +11,7 @@ from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, 
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, media_of
-from serve.api.openai import checked_n, finish_reason
+from serve.api.openai import checked_n, checked_stream_options, finish_reason
 from serve.api.structured import anthropic_format, check_format
 from serve.prompt import CTX_SLACK, PromptText, primed
 from serve.protocol import InputStream, StreamingInput
@@ -175,6 +175,7 @@ class RawRoutes:
         if not isinstance(prompt, str):
             raise ValueError("prompt: a string or a list of strings")
         checked_n(req)                                # and an n other than 1, as in _openai
+        include_usage = checked_stream_options(req)
         suffix = req.get("suffix")
         if suffix is not None and not isinstance(suffix, str):
             raise ValueError("suffix: a string")
@@ -217,9 +218,12 @@ class RawRoutes:
                     yield None, (x, "".join(text))
 
         def chunk(text_piece, finish=None):
-            return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
-                    "model": self.svc.model,
-                    "choices": [{"index": 0, "text": text_piece or "", "finish_reason": finish}]}
+            out = {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
+                   "model": self.svc.model,
+                   "choices": [{"index": 0, "text": text_piece or "", "finish_reason": finish}]}
+            if include_usage:
+                out["usage"] = None
+            return out
 
         if not stream:
             text, tail = [], None
@@ -251,6 +255,9 @@ class RawRoutes:
                     d, full = done
                     last = chunk(head + tail, finish=finish_reason(d["finish"]))
                     last["choices"][0]["stop_reason"] = d.get("stop_sequence")
+                    if include_usage:
+                        self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")
+                        last["choices"] = []             # counts alone, after the finish and before [DONE]
                     last["usage"] = {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                                      "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}
                     self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")

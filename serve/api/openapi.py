@@ -133,7 +133,7 @@ def _schemas() -> dict:
             "suffix": {"type": "string", "description": "the text the model reads after the prompt"},
             "echo": {"type": "boolean"},
             "stream": {"type": "boolean"},
-            "stream_options": {"type": "object"},
+            "stream_options": {"type": "object", "properties": {"include_usage": {"type": "boolean"}}},
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
             "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
