@@ -7,7 +7,13 @@
 #include "basalt/kernels/native_mmvq.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
 
 namespace basalt::models::museglimmer {
 namespace bk = basalt::kernels;
@@ -95,7 +101,51 @@ void native_embed(const Mat& m, const int32_t* tokens, int rows, float eps, floa
     if (eps > 0.f) bk::rms_norm_weighted(out, nullptr, rows, m.K, eps, st);
 }
 
-void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int rows, cudaStream_t st) {
+// Temporary profiling (BASALT_NATIVE_TIMING=1): time the whole native_product call per (type, rows, quantizes)
+// with event pairs buffered in a ring and flushed every 256 calls, so timing does not break pipelining.
+namespace {
+struct NativeTiming {
+    struct Pair { cudaEvent_t a, b; int type = 0, rows = 0; bool quant = false, pending = false; };
+    std::vector<Pair> ring;
+    size_t next = 0;
+    std::map<std::tuple<int, int, bool>, std::pair<long, double>> acc;  // key -> (calls, ms)
+    long flushed = 0;
+    bool on;
+    NativeTiming() : on(std::getenv("BASALT_NATIVE_TIMING") && std::string(std::getenv("BASALT_NATIVE_TIMING")) != "0") {}
+    void begin(cudaStream_t st, int type, int rows, bool quant) {
+        if (!on) return;
+        if (ring.empty()) { ring.resize(256); for (auto& p : ring) { cudaEventCreate(&p.a); cudaEventCreate(&p.b); } }
+        Pair& p = ring[next]; p.type = type; p.rows = rows; p.quant = quant; p.pending = false;
+        cudaEventRecord(p.a, st);
+        next = (next + 1) % ring.size();
+    }
+    void end(cudaStream_t st) {
+        if (!on) return;
+        Pair& p = ring[(next + ring.size() - 1) % ring.size()];
+        cudaEventRecord(p.b, st);
+        p.pending = true;
+        if (next == 0) flush();  // ring wrapped: all pairs complete
+    }
+    void flush() {
+        for (auto& p : ring) {
+            if (!p.pending) continue;
+            float ms = 0;
+            cudaEventSynchronize(p.b);
+            cudaEventElapsedTime(&ms, p.a, p.b);
+            auto& e = acc[{p.type, p.rows, p.quant}]; e.first++; e.second += ms;
+            p.pending = false;
+        }
+        flushed += ring.size();
+        if (flushed % 4096 == 0) {
+            for (auto& [k, v] : acc)
+                basalt::log::info("basalt museglimmer", "native-timing type=%d rows=%d quant=%d calls=%ld total=%.2fms avg=%.3fms",
+                                  std::get<0>(k), std::get<1>(k), (int) std::get<2>(k), v.first, v.second, v.second / v.first);
+        }
+    }
+};
+}  // namespace
+
+void native_product_impl(const Mat& m, const void* bf16, float* y, int64_t ld, int rows, cudaStream_t st) {
     auto& b = *m.native;
     const int K = (int) m.K, N = (int) m.rows;
     if (rows <= 0 || rows > kRows || K > 19968 || ld < N || (N != ld && N > 19968))
@@ -107,16 +157,21 @@ void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int ro
     }
     if (!native_iq(m.type) && N == ld) return bk::native_mmvq(m.type, m.w, b.q8, y, K, N, rows, st);
     if (bk::iq3_mmvq_aligned(m.type, m.w, b.q8, y, K, N, rows, ld, st)) return;
+    // One call for all rows: mmvq_multi_kernel tiles internally (NC <= 8) and reuses the row from L1,
+    // instead of re-reading the weight matrix from HBM for every 8-row chunk.
     float* dst = N == ld ? y : b.tmp;
-    for (int i = 0; i < rows; i += 8) {
-        const auto* q = static_cast<const uint8_t*>(b.q8) + i * (K / 32) * 36;
-        const int n = std::min(rows - i, 8);
-        if (native_iq(m.type)) bk::iq_mmvq(m.type, m.w, q, dst + i * N, K, N, n, st);
-        else bk::native_mmvq(m.type, m.w, q, dst + i * N, K, N, n, st);
-    }
+    if (native_iq(m.type)) bk::iq_mmvq(m.type, m.w, b.q8, dst, K, N, rows, st);
+    else bk::native_mmvq(m.type, m.w, b.q8, dst, K, N, rows, st);
     if (dst != y && cudaMemcpy2DAsync(y, ld * sizeof(float), dst, N * sizeof(float), N * sizeof(float), rows,
                                      cudaMemcpyDeviceToDevice, st) != cudaSuccess)
         throw std::runtime_error("museglimmer: cannot assemble native projection");
+}
+
+void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int rows, cudaStream_t st) {
+    static NativeTiming timing;
+    timing.begin(st, m.type, rows, bf16 != nullptr);
+    native_product_impl(m, bf16, y, ld, rows, st);
+    timing.end(st);
 }
 
 void native_glu(const Mat& gate, const Mat& up, const void* bf16, void* act, int rows, cudaStream_t st) {
