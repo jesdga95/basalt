@@ -180,15 +180,18 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         return hi;
     };
     int most = most_off();
-    if (m.stage_experts() > 0 && most > 0) {
+    if (m.stage_experts() > 0 && most > 0 && tier->mapped_ext() > 0) {
         bool shrunk_full = false;
         const uint64_t floor = std::max<uint64_t>(m.pool_spare(), tier->free_floor());
-        const uint64_t extra_floor = floor > tier->free_floor() ? floor - tier->free_floor() : 0;
         for (int round = 0; round < 6; ++round) {
             const uint64_t need = 2 * (uint64_t) most * m.stage_slot() + 4096;
             size_t free_b = 0, total_b = 0;
-            if (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= need + floor) break;
-            if (!tier->frozen() && tier->partial_lend() && tier->lend(need + extra_floor)) {
+            const bool measured = core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+            if (measured && free_b >= need + floor) break;
+            // Preserve the base cache for decode. Only an actual staging allocation failure below can borrow it.
+            const uint64_t miss = measured ? need + floor - free_b : 0;
+            if (measured && !tier->frozen() && tier->partial_lend() && miss <= (uint64_t) tier->mapped_ext() &&
+                tier->lend_bytes(miss)) {
                 lent_ = true;
                 tier->settle();
                 most = most_off();
