@@ -288,7 +288,8 @@ target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels exp
 add_library(hy4flash_dfly_kernels STATIC src/models/hy4flash/dfly_kernels.cu)
 target_include_directories(hy4flash_dfly_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hy4flash_dfly_kernels PUBLIC $<LINK_ONLY:platform> ${_gpu_runtime_target})
-target_sources(model_hy4flash PRIVATE src/models/hy4flash/dfly.cpp src/models/hy4flash/dfly_meta.cpp)
+target_sources(model_hy4flash PRIVATE src/models/hy4flash/dfly.cpp src/models/hy4flash/dfly_load.cpp
+  src/models/hy4flash/dfly_meta.cpp src/models/hy4flash/dfly_run.cpp)
 target_link_libraries(model_hy4flash PUBLIC hy4flash_dfly_kernels)
 if(BUILD_TESTING)
   add_executable(hy4flash_dfly_test src/models/hy4flash/dfly_test.cpp src/models/hy4flash/dfly_meta.cpp)

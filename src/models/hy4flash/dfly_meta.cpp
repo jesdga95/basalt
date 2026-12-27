@@ -1,6 +1,6 @@
 // src/models/hy4flash/dfly_meta.cpp - the host side of the DFly2 drafter that needs no device: the pack's record, the
 // tensors it must hold, the draft loop, and the flags.
-#include "models/hy4flash/dfly.hpp"
+#include "models/hy4flash/dfly_internal.hpp"
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
@@ -8,6 +8,7 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/models/hy4flash/dfly_kernels.hpp"
+#include "basalt/program/options.hpp"
 
 #include <algorithm>
 #include <cmath>

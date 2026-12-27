@@ -18,7 +18,6 @@
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/ngram/ple_reader.hpp"
-#include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/pack.hpp"
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
@@ -29,6 +28,8 @@
 #include <vector>
 
 namespace basalt::models::hy4flash {
+
+class DflyWeights;
 
 struct DevTensor {
     void* ptr = nullptr;

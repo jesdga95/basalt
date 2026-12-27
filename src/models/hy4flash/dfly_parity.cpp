@@ -9,7 +9,7 @@
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/models/hy4flash/dfly_kernels.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
-#include "models/hy4flash/dfly.hpp"
+#include "models/hy4flash/dfly_internal.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

@@ -23,6 +23,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/hy4flash/context_policy.hpp"
+#include "models/hy4flash/dfly_internal.hpp"
 
 #include <cuda_runtime.h>
 

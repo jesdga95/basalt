@@ -8,7 +8,7 @@
 #include "basalt/models/hy4flash/dfly_kernels.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
-#include "models/hy4flash/dfly.hpp"
+#include "models/hy4flash/dfly_internal.hpp"
 #include "models/hy4flash/pack.hpp"
 
 #include <cuda_runtime.h>

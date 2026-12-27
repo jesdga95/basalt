@@ -1,7 +1,7 @@
 // src/models/hy4flash/dfly_test.cpp - CPU tests of the DFly2 drafter's host side: the pack record, the tensors it must hold
 // (the real checkpoint's shapes), the source row, the draft loop, the flags, and the exactness of verification: whatever
 // drafts a window holds, the stream equals plain decoding's, greedy or drawn, against a fake target.
-#include "models/hy4flash/dfly.hpp"
+#include "models/hy4flash/dfly_internal.hpp"
 #include "models/hy4flash/engram.hpp"
 
 #include "basalt/model/flags.hpp"
