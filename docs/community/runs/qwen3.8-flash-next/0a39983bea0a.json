@@ -1,0 +1,47 @@
+{
+  "submitter": "Constantin",
+  "date": "2026-12-27",
+  "commit": "413be71dd3",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9,
+      "sm_mhz": 2850,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9,
+      "sm_mhz": 2910,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 92,
+  "cpu": "AMD Ryzen 9 9950X, 16 cores",
+  "ram_gbps": 71.8,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 8067.7,
+  "prefill_64k_tps": 13273.0,
+  "decode_tps": 548.9,
+  "decode_conv_tps": 388.8,
+  "decode_struct_tps": 667.9,
+  "decode_prose_tps": 328.2,
+  "accept_conv_pct": 70.2,
+  "accept_struct_pct": 98.0,
+  "accept_prose_pct": 64.5,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 7.0,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8"
+}
