@@ -79,8 +79,9 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
   for it at that moment, in one batch.
 - With [several models loaded at once](#several-models-loaded-at-once), a request waits only behind a request that needs its
   model gone.
-- A failed load answers its batch with a 503 naming the model, and the queue goes on. A load tries twice. With one model, a failed start
-  load ends the server.
+- A failed load answers its batch with a 503 naming the model, and the queue goes on. If the engine exits before `READY` without
+  a useful log line for that attempt, the server reports its exit status when available. A swap gets at most two load attempts.
+  With one model, a failed start-up load ends the server.
 
 ## Several models loaded at once
 
