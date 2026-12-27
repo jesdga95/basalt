@@ -46,7 +46,8 @@ struct StreamRead {
     float* out = nullptr;
     void* out_q = nullptr;
     void* out_mx = nullptr;   ///< prompt read into MXFP8 planes in place of out and out_q
-    uint16_t* out_bf16 = nullptr;   ///< with out_mx on the last read, also round the same float to BF16 for GDP
+    uint16_t* out_bf16 = nullptr;   ///< round the normed float to BF16 (with out_mx for GDP, or out_bf16_lo for router split)
+    uint16_t* out_bf16_lo = nullptr;   ///< with out_bf16 (no out_mx): also store bf16(y - f32(out_bf16))
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)

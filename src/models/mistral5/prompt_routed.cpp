@@ -370,7 +370,7 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     queue_copy((void*) (dn_ptrs_ + (size_t) l * NE), tab_h_ + NE, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, st, "a layer's expert table");
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids_d_, rows,
-                    (int64_t) rows * g.n_used, out, st, tier->sparse_down(), tier->fmt(l).down_sectors);
+                    (int64_t) rows * g.n_used, out, st, tier->fmt(l).sparse_down, tier->fmt(l).down_sectors);
     ++r_layers_, r_copies_ += (uint64_t) copies, r_cpu_ += (uint64_t) cpu_n_ + late_.size(), r_off_ += (uint64_t) off;
 }
 
