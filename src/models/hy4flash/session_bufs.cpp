@@ -59,20 +59,27 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
             if (cudaHostGetDevicePointer((void**) &sc.stage_d, sc.stage_h, 0) != cudaSuccess) ok = false;
         }
     }
-    // the prompt path's experts: two staged launches (blobs, rows and bounds), the pairs' outputs, and the quantised rows
+    // the prompt path's experts: two staged launches (blobs, rows and bounds), the pairs' outputs, and the quantised rows.
+    // All-STQ cards never enter MMQ prompt paths; skip unused MMQ staging and size xq1/xq2 to the FP16 slices.
+    const bool all_stq = m_.all_stq_layers() || all_card_layers_exl3();
     const size_t stride = m_.expert_stride();
+    const size_t stage_blob_b = scratch_stage_blob_bytes(all_stq, stride, kStageExperts, expert_past());
     for (Scratch::Staged& b : sc.stage) {
-        b.blobs = (uint8_t*) alloc(stride * kStageExperts + expert_past(), ok);
-        if (ok) cudaMemset(b.blobs + stride * kStageExperts, 0, expert_past());
+        if (stage_blob_b > 0) {
+            b.blobs = (uint8_t*) alloc(stage_blob_b, ok);
+            if (ok) cudaMemset(b.blobs + stride * kStageExperts, 0, expert_past());
+        }
         b.tok = (int32_t*) alloc((size_t) kLaunchRows * 4, ok);
-        b.bounds = (int32_t*) alloc((kStageExperts + 1) * 4, ok);
-        b.w_gu = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
-        b.w_dn = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
+        if (!all_stq) {
+            b.bounds = (int32_t*) alloc((kStageExperts + 1) * 4, ok);
+            b.w_gu = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
+            b.w_dn = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
+        }
     }
     const size_t stq_x_b = m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) g_.n_latent * 2 : 0;
     const size_t stq_h_b = m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) g_.n_ff_exp * 2 : 0;
-    sc.xq1 = alloc(std::max(mmq::q8_bytes(kLaunchRows, g_.n_latent), stq_x_b), ok);
-    sc.xq2 = alloc(std::max(mmq::q8_bytes(kLaunchRows, g_.n_ff_exp), stq_h_b), ok);
+    sc.xq1 = alloc(scratch_xq_bytes(all_stq, mmq::q8_bytes(kLaunchRows, g_.n_latent), stq_x_b), ok);
+    sc.xq2 = alloc(scratch_xq_bytes(all_stq, mmq::q8_bytes(kLaunchRows, g_.n_ff_exp), stq_h_b), ok);
     sc.heads_ids = (int32_t*) alloc(((size_t) max_heads_ * kAttRows + kMmqTile) * 4, ok);
     sc.heads_bounds = (int32_t*) alloc((size_t) (max_heads_ + 1) * 4, ok);
     sc.rowptr_d = (const float**) alloc(kLookupK * sizeof(void*), ok);
@@ -223,11 +230,13 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     b.steps = (R + A - 1) / A;
     b.meta_h = (int32_t*) pin((int64_t) g_.n_layers * b.steps * 4 * A);
     // gate/up products of the dense layer (A rows of n_ff), of the shared expert (R rows of the expert width) and of a prompt
-    // launch (up to kLaunchRows, never more than R * n_used pairs in this chunk); the SwiGLU outputs likewise
-    const int64_t launch_rows = std::min<int64_t>(kLaunchRows, (int64_t) R * g_.n_used);
+    // launch (up to kLaunchRows, never more than R * n_used pairs in this chunk); the SwiGLU outputs likewise.
+    // All-STQ cards use stq_gu_/xq2_ for routed experts and never enter MMQ or NVFP4 prompt paths, saving ~214 MiB.
+    const bool all_stq = m_.all_stq_layers() || all_card_layers_exl3();
+    const int64_t launch_rows = all_stq ? 0 : std::min<int64_t>(kLaunchRows, (int64_t) R * g_.n_used);
     int64_t gu_n = std::max<int64_t>({2 * (int64_t) A * g_.n_ff, 2 * (int64_t) R * g_.n_ff_exp, 2 * launch_rows * g_.n_ff_exp});
     const int64_t h_n = std::max<int64_t>({(int64_t) A * g_.n_ff, (int64_t) R * g_.n_ff_exp, launch_rows * g_.n_ff_exp});
-    const bool fp4_geom = R >= kFp4MinRows && g_.n_expert <= 512 &&
+    const bool fp4_geom = !all_stq && R >= kFp4MinRows && g_.n_expert <= 512 &&
                           (g_.n_latent == 1536 || g_.n_latent == 2048 || g_.n_latent == 2304 || g_.n_latent == 2816) &&
                           (g_.n_ff_exp == 512 || g_.n_ff_exp == 1152 || g_.n_ff_exp == 1536) &&
                           (g_.n_latent % 256) == 0 && ((2 * g_.n_ff_exp) % 256) == 0;

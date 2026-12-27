@@ -194,7 +194,8 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
     const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
-    idx_scores_decode_stage<Fragments>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+    idx_scores_decode_stage<Fragments>(qf, qw, pos, rows, top_k, idx, cs, scores, ld, blockIdx.y * kDecScoreRows,
+                                       (int64_t) blockIdx.x * kDecScoreKeys);
 }
 
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
@@ -701,6 +702,8 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
     }
     check("idx_topk");
 }
+
+#include "sdsa_segs.cuh"
 
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
     (void) heads;

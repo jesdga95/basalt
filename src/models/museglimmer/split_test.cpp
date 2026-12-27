@@ -751,6 +751,17 @@ int main() {
         check(automatic.map_embd_host && automatic.host_embedding == te_bytes && !fits(all_weights) && fits(automatic.gpu_weights),
               "auto moves the MXFP8 embedding before spilling global KV");
         check(agrees(full - 1, tight), "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
+
+        // Uncounted runtime slack in shared_bytes: 96 MiB for a lone single-card session, 256 MiB for multi-slot or split.
+        const auto slack = [&](int sessions, bool split) {
+            return shared_bytes(p8.geo, ctx, kv, sessions, false, false, true, kRows, false, -1, false, split) -
+                   attach_bytes(p8, ctx, kv, sessions, false, kRows, false, -1, false, split);
+        };
+        check(slack(1, false) == 96 * kMiB, "a lone single-card session reserves 96 MiB of uncounted runtime slack");
+        check(slack(2, false) == 256 * kMiB && slack(4, false) == 256 * kMiB,
+              "multi-slot sessions keep 256 MiB of uncounted runtime slack");
+        check(slack(1, true) == 256 * kMiB && slack(2, true) == 256 * kMiB,
+              "multi-card splits keep 256 MiB of uncounted runtime slack");
     }
 
     // Wide-K (> kExl3MaxN = 8192) CPU PAIR1 reference parity: K = 19968 (ffn_down width), rows = 128, n = 48.

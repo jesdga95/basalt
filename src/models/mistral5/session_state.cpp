@@ -100,7 +100,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         bool short_pool = false;
         std::string e;
         const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
-        const uint64_t shrinkable_ext = kv_ensure_shrinkable_ext(tier->frozen(), tier->partial_lend(), tier->mapped_ext());
+        const uint64_t shrinkable_ext = kv_ensure_shrinkable_ext(tier->frozen(), !has_homes && tier->partial_lend(), tier->mapped_ext());
         const uint64_t keep_free =
             kv_ensure_keep_free(tier->free_floor(), prompt_room, st, m_.experts()->copy_bytes(), shrinkable_ext);
         if (back_prompt(pk_, pool, stream_, positions, m_.slots() == 1, short_pool, e, keep_free)) break;
@@ -121,6 +121,12 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             if (m_.slots() == 1) {
                 if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
             } else if (!m_.experts()->release_copies(stream_, err)) return false;
+            continue;
+        }
+        // When elastic ext_ holds part of the prompt reserve, try dropping only the leftover soft prompt slack before
+        // shrinking and reloading the whole ext_ arena (still shrinking if free_floor itself is short).
+        if (has_homes && shrinkable_ext > 0 && st.keep_prompt && prompt_room > shrinkable_ext) {
+            st.keep_prompt = false;
             continue;
         }
         const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);

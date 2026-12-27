@@ -21,6 +21,29 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_fail;
 }
 
+void test_staged_copy_ranges() {
+    // Include an incomplete final group and both sentinel values used when no eviction is staged.
+    bool once = true, fenced = true;
+    for (const int layers : {1, 27, 28}) {
+        for (const int per_event : {1, 4}) {
+            for (int first = 0; first <= layers + 1; ++first) {
+                int next = 0;
+                for (int l = 0; l < layers; ++l) {
+                    const auto range = basalt::models::mistral5::copy_range(l, l / per_event, layers, per_event, first);
+                    if (range.end == l) continue;
+                    once &= l == next && range.end > l && range.end <= layers;
+                    for (int i = l; i < range.end; ++i)
+                        fenced &= range.event == (i < first ? i : layers - 1) / per_event;
+                    next = range.end;
+                }
+                once &= next == layers;
+            }
+        }
+    }
+    check(once, "staged and ordinary transfers cover each layer exactly once");
+    check(fenced, "only the staged suffix waits for the final merge outside its group");
+}
+
 struct Trace {
     std::vector<std::string> events;
     std::vector<std::pair<int, int>> issued;
@@ -321,6 +344,7 @@ void test_visit_jobs(const std::vector<std::vector<int>>& lands, const std::vect
 }  // namespace
 
 int main() {
+    test_staged_copy_ranges();
     test_overlapped_happy_path(/*layers_per_event=*/1);
     test_overlapped_happy_path(/*layers_per_event=*/4);
     test_failed_last_layer_read_blocks_drain();

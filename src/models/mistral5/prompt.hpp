@@ -35,6 +35,14 @@ namespace basalt::models::mistral5 {
 
 class Session;
 struct Work;
+
+/// A prompt can borrow the tail of the expert arena. Only the allocations outside it need freeing.
+struct PromptBuffers {
+    std::vector<void*> owned;
+    uint8_t* base = nullptr;
+    size_t left = 0;
+    void* take(size_t bytes, bool& ok);
+};
 struct PromptHost;
 struct PromptLayers;
 
@@ -151,12 +159,12 @@ public:
     /// The recurrent mixer's BF16 coefficients and MXFP8 projection read the planes from stream_route.
     void gdp_planes(const Mx8& projection, const float* planes, int rows, float* out, const uint16_t* weights,
                     int64_t n_out, float* ab, int64_t ld, cudaStream_t st);
-    /// The router and the latent projection of the rows' normed inputs `x` [rows][n_embd]: x rounded to BF16 once for
-    /// both products (lat [rows][n_latent] = x . lat_down^T); the router's scores from x's BF16 split hi + lo (two
-    /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
-    /// With packed input, x already holds high and low BF16 planes in that order.
-    void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
-               const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st, bool packed);
+    /// The router and the latent projection of the rows' normed inputs split into BF16 hi + lo planes (`x_hi`, `x_lo`
+    /// [rows][n_embd], emitted directly by stream_step): lat [rows][n_latent] = x_hi . lat_down^T; the router's scores
+    /// from x_hi + x_lo (two products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
+    void route(const uint16_t* x_hi, const uint16_t* x_lo, int rows, const uint16_t* router, const float* bias,
+               const basalt::kernels::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw,
+               float* lat, cudaStream_t st);
     /// A disjoint destination for routed products during a prompt scan, or null for the serial path.
     float* scan_destination(int rows) const;
     /// A MoE layer's latent rows `lat` [rows][n_latent] rounded to its experts' MXFP8 input planes (lat_planes()).
@@ -235,7 +243,7 @@ private:
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
-    std::vector<void*> bufs_;
+    PromptBuffers bufs_;
     int banks_ = 2;
     int stage_ahead_ = 0;   // full layers queued before the first products
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
@@ -307,6 +315,7 @@ private:
     bool rode_ = false;                 // whether the open pass was asked for the short last piece's stream too
     bool aged_ = false;                 // windows_ran()
     int room_rows_ = kPassChunks * kMaxChunk;   // pass_rows()
+    uint64_t tier_epoch_ = 0;           // ExpertTier::backing_epoch() when up_ptrs_/dn_ptrs_/ram_ were built
     bool hold_ = false;
     // the copies of one layer in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;

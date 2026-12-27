@@ -195,19 +195,31 @@ class Parse(unittest.TestCase):
             self.assertEqual(json.loads(streamed), call.arguments, chunk)
             self.assertEqual(streamed, json.dumps(call.arguments, ensure_ascii=False, separators=(",", ":")), chunk)
 
-    def test_first_parameter_close_wins_inside_a_string_value(self):
-        tools = [{"name": "get_weather", "parameters": {"type": "object", "properties": {
-            "city": {"type": "string"}}}}]
-        reply = (" to=get_weather" + MESSAGE + "<atem:function_calls><atem:invoke name=\"get_weather\">"
-                 "<atem:parameter name=\"city\">before</atem:parameter>after</atem:parameter>"
-                 "</atem:invoke></atem:function_calls>" + EOT)
-        for chunk in (None, *range(1, len(reply) + 1)):
-            events = parse(reply, chunk, tools)
-            calls = [e.call for e in events if e.kind == "tool_call"]
-            self.assertEqual([call.arguments for call in calls], [{"city": "before"}], chunk)
-            streamed = "".join(e.text for e in events if e.kind == "tool_args")
-            self.assertEqual(streamed, json.dumps(calls[0].arguments, ensure_ascii=False, separators=(",", ":")), chunk)
-            self.assertFalse([e for e in events if e.kind == "content"], chunk)
+    def test_text_after_the_first_parameter_close_leaves_the_call_incomplete(self):
+        head = (' to=get_weather' + MESSAGE + CALLS + '<atem:invoke name="get_weather">'
+                '<atem:parameter name="city">before</atem:parameter>')
+        for tail in ('after</atem:parameter>', ' stray text ', '</atem:parameter>',
+                     'after<atem:parameter name="n">3</atem:parameter>'):
+            reply = head + tail + '</atem:invoke>' + CALLS_END + EOT
+            for stream in (True, False):
+                for chunk in (None, *range(1, len(reply) + 1)):
+                    events = parse(reply, chunk, WEATHER, stream_tools=stream)
+                    self.assertFalse([e for e in events if e.kind in ("tool_call", "content")], (tail, stream, chunk))
+                    streamed = "".join(e.text for e in events if e.kind == "tool_args")
+                    self.assertEqual(streamed, '{"city":"before"' if stream else "", (tail, stream, chunk))
+
+    def test_bad_parameter_tail_does_not_consume_the_next_message(self):
+        block = (' to=get_weather' + MESSAGE + CALLS + '<atem:invoke name="get_weather">'
+                 '<atem:parameter name="city">Paris</atem:parameter></atem:invoke>'
+                 '<atem:invoke name="get_weather"><atem:parameter name="city">before</atem:parameter>'
+                 'after</atem:parameter></atem:invoke>' + CALLS_END)
+        for boundary in (EOM + START + "assistant", ""):
+            for stream in (True, False):
+                for chunk in (None, 1, 7):
+                    reply = block + boundary + ' to=user' + MESSAGE + 'Done.' + EOT
+                    events = parse(reply, chunk, WEATHER, stream_tools=stream)
+                    self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"city": "Paris"}])
+                    self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Done.")
 
     def test_multiple_calls_nullable_and_verbatim_strings(self):
         tools = [{"name": "get_weather", "parameters": {"type": "object", "properties": {

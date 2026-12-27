@@ -39,4 +39,14 @@ StqLaunch next_stq_launch(const std::vector<Exp>& list, size_t u0, size_t end, i
     return x;
 }
 
+/// Bytes for one MMQ staging blob buffer: zero on all-STQ cards, which stage into their own single-blob STQ slots.
+inline size_t scratch_stage_blob_bytes(bool all_stq, size_t stride, size_t stage_experts, size_t past) {
+    return all_stq ? 0 : stride * stage_experts + past;
+}
+
+/// Bytes for one prompt activation scratch buffer (`xq1` or `xq2`): FP16 slice only on all-STQ cards.
+inline size_t scratch_xq_bytes(bool all_stq, size_t mmq_bytes, size_t stq_bytes) {
+    return all_stq ? stq_bytes : std::max(mmq_bytes, stq_bytes);
+}
+
 }  // namespace basalt::models::hy4flash

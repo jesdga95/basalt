@@ -29,7 +29,7 @@ bool PromptPath::alloc_gdp_tc_buf(std::string& err) {
         if (!gdp_tc_can_own(free_now > keep ? free_now - keep : 0, core::cuda_malloc_bytes(b))) return true;
         status = cudaMalloc(&gdp_tc_scr_, b);
         if (status == cudaSuccess) {
-            bufs_.push_back(gdp_tc_scr_);
+            bufs_.owned.push_back(gdp_tc_scr_);
             gdp_tc_bytes_ = (size_t) b;
             basalt::log::info("basalt mistral5", "gdp scan tc scratch: %llu MiB (%d chunks, owned)",
                               (unsigned long long) (b >> 20), chunks);

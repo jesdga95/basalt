@@ -207,6 +207,49 @@ int main(int argc, char** argv) {
             plan_stq_peer_split(0.0, link, rows, rows, 4096, 1536, 24, false, 2000.0, 0.0, peer_light, ram_heavy);
         check(s_zero.pull_from_peer == 0 && s_zero.give_from_ram == 0 && !s_zero.peer_f16_ok,
               "split: a zero rate returns a safe empty split");
+
+        // non-P2P host-staged PHB conservatively assigns fewer RAM experts than direct P2P
+        const StqPeerSplit s_f16_p2p =
+            plan_stq_peer_split(link, link, rows, rows, 4096, 1536, 24, true, 2000.0, 0.0, peer_light, ram_heavy,
+                                /*has_p2p=*/true);
+        const StqPeerSplit s_f16_phb =
+            plan_stq_peer_split(link, link, rows, rows, 4096, 1536, 24, true, 2000.0, 0.0, peer_light, ram_heavy,
+                                /*has_p2p=*/false);
+        check(s_f16_phb.give_from_ram > 0 && s_f16_phb.give_from_ram < s_f16_p2p.give_from_ram,
+              "split: non-P2P PHB assigns fewer RAM experts than direct P2P");
+
+        // online StqPeerTuner: converges up when main is slower, down when peer is slower, respects deadband & freeze
+        StqPeerTuner tuner(true);
+        check(tuner.scale() == 1.0, "tuner: starts at 1.0");
+        check(!tuner.observe(50.0, 49.0), "tuner: ignores imbalance inside +-6% deadband");
+        check(!tuner.observe(0.8, 0.4), "tuner: ignores tiny layers (< 1.5 ms)");
+        for (int i = 0; i < 8; ++i) tuner.observe(60.0, 40.0);
+        const double s_up = tuner.scale();
+        check(s_up > 1.25 && s_up <= 2.50, "tuner: scales up when main is slower than peer");
+        const StqPeerSplit sp_lo = plan_stq_peer_split(link, link, rows, rows, 4096, 1536, 24, true, 2000.0, 0.0,
+                                                       peer_light, ram_heavy, false, 0.6);
+        const StqPeerSplit sp_hi = plan_stq_peer_split(link, link, rows, rows, 4096, 1536, 24, true, 2000.0, 0.0,
+                                                       peer_light, ram_heavy, false, 1.5);
+        check(sp_hi.give_from_ram > sp_lo.give_from_ram, "split: higher peer_scale hands more RAM experts to peer");
+        for (int i = 0; i < 20; ++i) tuner.observe(30.0, 60.0);
+        check(tuner.scale() < 0.80 && tuner.scale() >= 0.25, "tuner: scales down when peer is slower than main");
+        StqPeerTuner frozen(false);
+        check(!frozen.observe(80.0, 20.0) && frozen.scale() == 1.0, "tuner: frozen under --reproducible");
+
+        // stq_gemm_slice_rows: never emits a <16-row tail slice when chunk_rows >= 32 and rem > chunk_rows
+        bool all_slices_ok = true;
+        for (const int64_t cr : {256, 512, 1024, 2048}) {
+            for (const int64_t total : {25, 255, 256, 257, 271, 272, 513, 2048, 2049, 2063, 2064, 4111}) {
+                int64_t r0 = 0;
+                while (r0 < total) {
+                    const int nc = stq_gemm_slice_rows(total - r0, cr);
+                    if (nc < 16 || nc > cr) all_slices_ok = false;
+                    r0 += nc;
+                }
+                if (r0 != total) all_slices_ok = false;
+            }
+        }
+        check(all_slices_ok, "slice: every GEMM sub-chunk stays in [16, chunk_rows]");
     }
     // The STQ prompt's staged experts (stq_launches.hpp), walked as moe_prompt_stq walks them: the pack-only ones split
     // off, read in batches of kBatch, each batch launched in runs of at most kRows token rows.
@@ -284,6 +327,22 @@ int main(int argc, char** argv) {
         const Walk wh = walk(file, kBatch);
         check(wh.fits && wh.launches == std::vector<int64_t>{32768, 1, 40000, 10},
               "stq launches: a full launch closes, a hot expert runs alone");
+    }
+    // Persistent scratch sizing: all-STQ cards skip MMQ blob staging and size xq1/xq2 to the FP16 slice alone.
+    {
+        const size_t stride = kBlobRate64;
+        const size_t stq_slice = 2048ull * 1536ull * 2ull;
+        const size_t mmq_xq = 32768ull * 1536ull * 144ull / 128ull + 18432ull;
+        check(scratch_stage_blob_bytes(true, stride, 16, 16) == 0,
+              "stq scratch: all-STQ skips MMQ staging blobs");
+        check(scratch_stage_blob_bytes(false, stride, 16, 16) == stride * 16 + 16,
+              "stq scratch: mixed/MMQ keeps staging blobs");
+        check(scratch_xq_bytes(true, mmq_xq, stq_slice) == stq_slice,
+              "stq scratch: all-STQ sizes xq to FP16 slice");
+        check(scratch_xq_bytes(false, mmq_xq, stq_slice) == mmq_xq,
+              "stq scratch: mixed/MMQ keeps full MMQ xq buffer");
+        check(scratch_xq_bytes(false, 1024, stq_slice) == stq_slice,
+              "stq scratch: mixed/MMQ respects larger STQ slice");
     }
     // Optional real packs exercise the same offsets and per-expert formats used by the RAM tier.
     for (int i = 1; i < argc; ++i) {

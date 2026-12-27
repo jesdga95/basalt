@@ -27,6 +27,11 @@ target_link_libraries(capture_or_direct_test PRIVATE core ${_gpu_runtime_target}
 basalt_embed_manifest(capture_or_direct_test)
 basalt_cpu_test(NAME capture_or_direct_test COMMAND capture_or_direct_test)
 
+# masked and biased redraws use disjoint Philox counters (CPU only).
+add_executable(redraw_counter_test tests/core/redraw_counter_test.cpp)
+target_link_libraries(redraw_counter_test PRIVATE core ${_gpu_runtime_target})
+basalt_cpu_test(NAME redraw_counter_test COMMAND redraw_counter_test)
+
 # A path carried as UTF-8 reaching the OS intact: the seam in both directions, and a path past 260 chars
 # (longPathAware). The program also runs itself as a child with a non-ASCII name as one argument, which is how a
 # pack path typed by a user arrives; on Windows argv is decoded with the process code page, so that case only
@@ -208,6 +213,16 @@ target_link_libraries(expert_tier_test PRIVATE expert_tier ${_gpu_runtime_target
 basalt_embed_manifest(expert_tier_test)
 basalt_gpu_test(NAME expert_tier_test COMMAND expert_tier_test)
 set_tests_properties(expert_tier_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# the shared canonical RAM region (pool replicas): owner populate, same-process attach, immutability under churn, private fallbacks (needs a GPU; Linux: the test drives the share token through the environment)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+add_executable(expert_tier_shared_test tests/core/expert_tier_shared_test.cpp)
+target_include_directories(expert_tier_shared_test PRIVATE include ${_gpu_include_directories})
+target_compile_definitions(expert_tier_shared_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(expert_tier_shared_test PRIVATE expert_tier ${_gpu_runtime_target})
+basalt_embed_manifest(expert_tier_shared_test)
+basalt_gpu_test(NAME expert_tier_shared_test COMMAND expert_tier_shared_test)
+set_tests_properties(expert_tier_shared_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
 # core::memcpy_batch_async lands the bytes of one copy a source, from a card, a second card and page-locked RAM (needs a GPU)
 add_executable(memcpy_batch_test tests/core/memcpy_batch_test.cpp)
 target_include_directories(memcpy_batch_test PRIVATE include ${_gpu_include_directories})
@@ -731,8 +746,8 @@ basalt_embed_manifest(ple_reader_test)
 basalt_gpu_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 
 add_executable(kv_arena_cow_test tests/models/qwen4exp/kv_arena_cow_test.cpp src/models/qwen4exp/decode/kv_arena.cpp)
-target_include_directories(kv_arena_cow_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(kv_arena_cow_test PRIVATE core ${_gpu_runtime_target})
+target_include_directories(kv_arena_cow_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+target_link_libraries(kv_arena_cow_test PRIVATE tiers core ${_gpu_runtime_target})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
    (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
     # --wrap does not reach a call between two LTO objects. elastic_array.cpp makes every call the test fails, so the

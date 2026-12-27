@@ -80,8 +80,10 @@ struct Work {
     float *ad_z = nullptr, *ad_zr = nullptr;                    // with adapters: their steps' scratch, the routed branch's apart
 };
 
+struct PromptBuffers;
+
 /// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes,
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers* bufs, uint64_t* bytes,
                  bool joined = false);
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
@@ -332,7 +334,13 @@ public:
                                      const model::PrefillCallbacks&) override;
     bool prefill_image_groups() const override;
     model::Result prefill_image_group(const model::PrefillImageSpan* images, int n_images,
-                                      const model::PrefillCallbacks&) override;
+                                      const model::PrefillCallbacks& callbacks) override {
+        return read_image_group(images, n_images, callbacks, nullptr);
+    }
+    model::Result prefill_image_text_pair(const model::PrefillImageSpan* images, const model::PrefillTextSpan& text,
+                                          const model::PrefillCallbacks& callbacks) override {
+        return read_image_group(images, 2, callbacks, &text);
+    }
 
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
@@ -405,17 +413,20 @@ private:
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1, bool history = false, bool fragments = false);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool packed = false, bool defer = false);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool defer = false);
     void prompt_products(Work& w, const MoeWeights& mw, int rows, float* dest, cudaStream_t st);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool defer_send = false);
     void decode_send(Work& w, const MoeWeights& mw, int rows, bool ring, const int32_t* ids);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
+    model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
+                                   const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
                       const model::PrefillCallbacks& callbacks, int progress_base, const model::PrefillRequest* request = nullptr,
-                      const model::PrefillImageSpan* images = nullptr, int n_images = 0);
+                      const model::PrefillImageSpan* images = nullptr, int n_images = 0,
+                      const model::PrefillTextSpan* text = nullptr);
     void state_view(core::RunningState& view, float* state, float* conv, float* last) const;
     bool prompt_end(std::string& err);
     bool can_resize() const;

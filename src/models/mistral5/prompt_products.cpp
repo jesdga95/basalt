@@ -113,18 +113,15 @@ void PromptPath::gdp_planes(const Mx8& projection, const float* planes, int rows
     gemm_xb(weights, n_out, projection.K, bf, rows, ab, ld, false, st);
 }
 
-void PromptPath::route(const float* x, int rows, const uint16_t* router, const float* bias, const bk::RouterArgs& ra,
-                       const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st, bool packed) {
+void PromptPath::route(const uint16_t* x_hi, const uint16_t* x_lo, int rows, const uint16_t* router, const float* bias,
+                       const bk::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw,
+                       float* lat, cudaStream_t st) {
     const Geometry& g = m_.geo();
-    const int64_t E = g.n_embd, n = (int64_t) rows * E;
+    const int64_t E = g.n_embd;
     if (first_pending_) issue_initial();
-    // The routed output is free until the experts run. Both BF16 terms fit in its FP32 rows.
-    auto* split = reinterpret_cast<uint16_t*>(w_->routed);
-    if (!packed) bf16_split(x, split, n, st);
-    const auto* hi = packed ? reinterpret_cast<const uint16_t*>(x) : split;
-    gemm_xb(lat_down, g.n_latent, E, hi, rows, lat, g.n_latent, false, st);
-    gemm_xb(router, g.n_expert, E, hi, rows, rlog, g.n_expert, false, st);
-    gemm_xb(router, g.n_expert, E, hi + n, rows, rlog, g.n_expert, true, st);
+    gemm_xb(lat_down, g.n_latent, E, x_hi, rows, lat, g.n_latent, false, st);
+    gemm_xb(router, g.n_expert, E, x_hi, rows, rlog, g.n_expert, false, st);
+    gemm_xb(router, g.n_expert, E, x_lo, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 

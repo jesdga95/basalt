@@ -107,6 +107,7 @@ struct Verifier::WindowRecorder {
     void flush_comb();
     int comb_columns(int64_t l) const;
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
+    bool pf_open = false;   // an async disk prefetch for the next QSA layer is live on qs_[2]
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 
     bool fuse_head_gr = false;
