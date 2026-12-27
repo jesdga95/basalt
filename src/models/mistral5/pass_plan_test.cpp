@@ -11,7 +11,9 @@ using basalt::models::mistral5::chunk_by_chunk;
 using basalt::models::mistral5::grid_lead;
 using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::pass_serves;
+using basalt::models::mistral5::prompt_chunk_from;
 using basalt::models::mistral5::prompt_need;
+using basalt::models::mistral5::prompt_peer_resident;
 using basalt::models::mistral5::prompt_room_shortfall;
 using basalt::models::mistral5::protect_loan;
 using basalt::models::mistral5::room_after;
@@ -59,6 +61,16 @@ std::vector<int64_t> chunk_ends(int64_t from, int64_t to, int call) {
 }  // namespace
 
 int main() {
+    // where a read runs as chunks: 320 rows, two windows on a resident tensor pair, 1,024 rows beside a peer that holds enough
+    expect(prompt_chunk_from(false, false, W), 320, "one card, or a peer that holds little");
+    expect(prompt_chunk_from(true, false, W), 2 * W, "a resident tensor pair");
+    expect(prompt_chunk_from(false, true, W), 1024, "a peer placement with most experts on the cards");
+    // 14,336 experts, 512 a layer
+    expect(prompt_peer_resident(10752, 14336, 128, 512), true, "75% on the cards, 25% of a layer on the peers");
+    expect(prompt_peer_resident(10751, 14336, 128, 512), false, "one expert short on the cards");
+    expect(prompt_peer_resident(10752, 14336, 127, 512), false, "one home short on the peers");
+    expect(prompt_peer_resident(14336, 14336, 0, 512), false, "every expert on the main card");
+    expect(prompt_peer_resident(0, 0, 0, 0), false, "no experts");
     for (const int64_t from : {0, 1, 200, 12768, R - 200, R, R + 200, 20000, 2 * R, 3 * R - 1, 3 * R, 3 * R + 5000, 7 * R + 9})
         for (const int64_t rows : {1, 300, 5000, R, R + 1, 40000, 3 * R, 100000, 9 * R + 77})
             for (const int pass : {2, 3})

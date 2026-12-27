@@ -31,7 +31,6 @@
 #include <cerrno>
 #include <iterator>
 #include <limits>
-#include <sstream>
 #include <thread>
 
 namespace basalt::program::serve {
@@ -81,6 +80,8 @@ public:
     void print_info() override;
     bool prompt_window_ready();
     bool read_window_ready();
+    /// Beside a chunk: a STOP ends the read, not the running slots, so their windows go on until the chunk does.
+    bool beside_window_ready();
     bool next_batch_window() override;
     bool swap_out(int b);
     bool swap_in(int b);
@@ -287,6 +288,7 @@ public:
     template <class After>
     bool draft_next(int T, int a, int e0, bool series, bool grammar_window, bool will_draft, bool seed_slot, After& after_launch) {
         n_draft_ = 0;
+        n_draft_neural_ = 0;
         hybrid_drafts_ = false;
         drafter_before_ = drafter_after_;
         drafter_after_ = false;
@@ -340,12 +342,17 @@ public:
             runtime_.err = r.message;
             return false;
         }
+        n_draft_neural_ = n_draft_;
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
         // extend the window up to max_window() - 1 using the suffix index.
         if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
-            if (joint >= 0.60) {
+            const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);
+            const bool allow_tail = !sampled_req ||
+                                    rt_.policy->window(conf_.data(), n_draft_neural_, /*causal=*/true) >=
+                                        std::min(n_draft_neural_ + 1, rt_.policy->max_t());
+            if (joint >= 0.60 && allow_tail) {
                 int tail_match = 0;
                 const int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, max_window() - 1 - n_draft_,
                                                        drafts_.data() + n_draft_, &tail_match);
@@ -392,6 +399,7 @@ private:
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;
+    void limit_parts() override;
     Flow read_windows(int64_t to, int fw);
     basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
     bool yield_admission();
@@ -429,12 +437,14 @@ private:
     basalt::spec::WideCopy wide_copy_;   // how wide the request's copies go while it samples or a grammar holds it
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
+    int n_draft_neural_ = 0;
     FILE* draft_log_ = nullptr;
     basalt::model::ModelSession::ExpertCounts counts0_;
     basalt::model::Result round_;   // the round TierStep ran before the window
     std::string error_;
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;
+    int64_t late_media_[2] = {-1, -1};   ///< media checkpoints the read goes past and saves behind its end, ascending
     double live_ms_ = -1e9;
     SfxSyncTask sfx_sync_{};
 };

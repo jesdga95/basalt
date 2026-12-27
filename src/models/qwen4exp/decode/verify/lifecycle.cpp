@@ -1,5 +1,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
+#include "gdn_fold.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
@@ -145,6 +146,7 @@ Verifier::~Verifier() {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_gm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
+    fold_free();   // after the graphs that captured its buffers
     if (arena_b_) cudaFree(arena_b_);
     if (row_bias_device_) cudaFree(row_bias_device_);
     if (row_mask_device_) cudaFree(row_mask_device_);
@@ -192,6 +194,7 @@ Verifier::~Verifier() {
         tally_drop(tally_);
         cudaFree(tally_);
     }
+    if (route_done_) cudaFree(route_done_);
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
@@ -621,6 +624,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             if (tally_) cudaFree(tally_);
             tally_ = nullptr;
         }
+    }
+    // without the counter the router and the plan stay two launches
+    if (all_resident_ && route_done_ == nullptr &&
+        (cudaMalloc((void**) &route_done_, sizeof(uint32_t)) != cudaSuccess ||
+         cudaMemset(route_done_, 0, sizeof(uint32_t)) != cudaSuccess)) {
+        cudaGetLastError();
+        if (route_done_) cudaFree(route_done_);
+        route_done_ = nullptr;
     }
     if (tp_sync_ == nullptr && !dm_init(err)) return false;
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,

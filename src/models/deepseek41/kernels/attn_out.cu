@@ -22,10 +22,10 @@
 // SOFTWARE.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
+#include "basalt/throw.hpp"
 #include "attn_out_grouped.hpp"
 
 #include <algorithm>
-#include <stdexcept>
 
 namespace basalt::models::deepseek41 {
 
@@ -40,7 +40,7 @@ size_t attn_out_scratch_floats(int n_tokens) { return (size_t) n_tokens * kAttnO
 
 void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
                  float* out, void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out: n_tokens");
+    if (n_tokens < 1 || n_tokens > kAttnMaxRows) basalt::throw_invalid("attn_out: n_tokens");
     // the grouped kernel takes up to kAttnMaxTokens tokens for GGUF types, or any token count for MXFP8
     bool grouped = true;
     const int step = w.wo_a_type == 46 ? n_tokens : kAttnMaxTokens;
@@ -66,7 +66,7 @@ void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, voi
 
 void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
               float* out, void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out: n_tokens");
+    if (n_tokens < 1 || n_tokens > kAttnMaxRows) basalt::throw_invalid("attn_out: n_tokens");
     // the T x 64 x 512 result is T * 8 contiguous columns of 4096
     kernels::native_quantize_q8_1(attn, xq_scratch, kAttnHeads * kAttnHeadDim, n_tokens, stream);
     attn_out_q8(xq_scratch, w, n_tokens, xq_scratch, oa_scratch, out, stream);

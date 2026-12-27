@@ -11,13 +11,13 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
 
 namespace basalt::models::inkling2 {
 
@@ -651,7 +651,7 @@ void dspark_head_pick_batch(const DsHead& h, const void* hq, const void* latq_st
                             int32_t* ids, float* conf, const uint16_t* w1, uint16_t* w1_row, void* stream,
                             const void* h_eff_q_step, const DsDrawMeta* draw_meta, int32_t* q_ids, float* q_p) {
     if (count <= 0) return;
-    if (count > kStepSlotsMax) throw std::runtime_error("inkling2 dspark head pick batch: more slots than a call takes");
+    if (count > kStepSlotsMax) basalt::throw_runtime("inkling2 dspark head pick batch: more slots than a call takes");
     const cudaStream_t s = (cudaStream_t) stream;
     const int tiles = (int) px::tiles(h.n_vocab);
     const int64_t n_pad = dspark_screen_rows(h.n_vocab);
@@ -660,7 +660,7 @@ void dspark_head_pick_batch(const DsHead& h, const void* hq, const void* latq_st
     cudaGetDevice(&dev);
     if (!smem_set[dev] && cudaFuncSetAttribute(head_step_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                (int) sizeof(StepSmem)) != cudaSuccess)
-        throw std::runtime_error("inkling2 dspark head pick batch: shared memory");
+        basalt::throw_runtime("inkling2 dspark head pick batch: shared memory");
     smem_set[dev] = true;
     const int cols8 = (count + 7) / 8 * 8;
     int* xq = (int*) cols_scratch;

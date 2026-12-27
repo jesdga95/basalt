@@ -14,7 +14,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -23,6 +22,7 @@
 #include <vector>
 
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/routed_split.hpp"
 
@@ -85,9 +85,9 @@ public:
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
-    /// and a pass; after decode windows (windows_ran()) it opens again.
+    /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -95,7 +95,7 @@ public:
     /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
     int pass_cap() const { return (int) pass_streams_.size(); }
     /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
-    int pass_limit() const;
+    int pass_limit() const { return kPassChunks; }
     /// A short last piece of a read, of at most kTailRides rows, rides in the read's last pass as one more chunk with a stream
     /// of its own, sized to it (a chunk of the pass limit would be a whole sweep of the staging for a few rows). `rows` is that
     /// piece (0: none); set before begin() so that it lends the room, and before the read's passes are planned.
@@ -119,10 +119,10 @@ public:
     /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
-    bool end(cudaStream_t st, std::string& err);
+    bool end(cudaStream_t st, std::string& err, bool defer_peer = false);
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
     /// A nested loan restores only the arena mapped when that specific operation began.
-    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
+    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1, bool defer_peer = false);
     bool began() const { return began_; }
     /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection. A routed read
     /// has its choices and activations back on the host before its experts run, so none of them run beside the mixer.
@@ -151,11 +151,12 @@ public:
     void mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
-    /// The router and the latent projection of the rows' normed inputs `x` [rows][n_embd]: x rounded to BF16 once for
-    /// both products (lat [rows][n_latent] = x . lat_down^T); the router's scores from x's BF16 split hi + lo (two
-    /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
-    void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
-               const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
+    /// The router and the latent projection of the rows' normed inputs split into BF16 hi + lo planes (`x_hi`, `x_lo`
+    /// [rows][n_embd], emitted directly by stream_step): lat [rows][n_latent] = x_hi . lat_down^T; the router's scores
+    /// from x_hi + x_lo (two products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
+    void route(const uint16_t* x_hi, const uint16_t* x_lo, int rows, const uint16_t* router, const float* bias,
+               const basalt::kernels::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw,
+               float* lat, cudaStream_t st);
     /// Quantize the routed experts' latent rows `lat` [rows][n_latent] into route_act_ before the mixer reuses w.proj.
     void quantize_latent(const float* lat, int rows, cudaStream_t st);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes (skipped when `lat_ready` is true) and run MoE
@@ -198,8 +199,15 @@ public:
                             cudaStream_t st);
     /// Wait on `st` for any copy launched by the matching `stage_kv_begin()` call before reading staged KV.
     void stage_kv_wait(cudaStream_t st);
+    /// Scratch buffer for the chunk-16 tensor-core GDP prompt scan, or null when unavailable.
+    void* gdp_tc_scratch() const { return gdp_tc_scr_; }
+    size_t gdp_tc_bytes() const { return gdp_tc_bytes_; }
+    void note_gdp_tc(bool used) { ++(used ? gdp_tc_calls_ : gdp_tc_fallbacks_); }
 
 private:
+    static constexpr uint64_t kBlasWorkspace = 32ull << 20;
+    bool alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
+    void log_gdp_tc_summary();
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
@@ -279,6 +287,7 @@ private:
     bool rode_ = false;                 // whether the open pass was asked for the short last piece's stream too
     bool aged_ = false;                 // windows_ran()
     int room_rows_ = kPassChunks * kMaxChunk;   // pass_rows()
+    uint64_t tier_epoch_ = 0;           // ExpertTier::backing_epoch() when up_ptrs_/dn_ptrs_/ram_ were built
     bool hold_ = false, first_pending_ = false;
     bool inp_alias_ = false, own_scan_bufs_ = false;
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
@@ -290,6 +299,9 @@ private:
     std::vector<void*> peer_ping_;                   // 4-byte per-direct-peer device word keeping peer memory clocks awake
     std::chrono::steady_clock::time_point last_peer_ping_{};
     bool ping_direct_peers(std::string& err);
+    void* gdp_tc_scr_ = nullptr;
+    size_t gdp_tc_bytes_ = 0;
+    uint64_t gdp_tc_calls_ = 0, gdp_tc_fallbacks_ = 0;
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
     // ---- a routed read (routed_pays())
     /// Why no read of this start can be a routed one; null when one can.

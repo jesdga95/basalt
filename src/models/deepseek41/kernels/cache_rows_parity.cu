@@ -7,6 +7,7 @@
 #include "test_util.hpp"
 
 #include <cstring>
+#include <random>
 
 using namespace dstest;
 using namespace basalt::models::deepseek41;

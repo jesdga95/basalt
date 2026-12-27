@@ -1,5 +1,6 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
 #include "err_line.hpp"
+#include "basalt/log_text.hpp"
 #include "park_due.hpp"
 #include "state.hpp"
 #include "sleep_order.hpp"
@@ -50,12 +51,13 @@ void drop_gent_ref(Runtime& rt, const char* tail) {
     rt.gent_ids.erase((uint64_t) seq);
 }
 
-bool is_request_line(const std::string& line) {
+}  // namespace
+
+bool Runtime::is_request_line(const std::string& line) {
     return line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0 ||
            line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0 ||
            line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0;
 }
-}  // namespace
 
 uint64_t fnv1a(const void* data, size_t n, uint64_t h) {
     const uint8_t* p = (const uint8_t*) data;
@@ -163,6 +165,15 @@ void Runtime::stats_tick(bool force) {
 }
 
 Flow Runtime::dispatch() {
+    struct EndRequest {
+        Runtime& rt;
+        ~EndRequest() {
+            if (!rt.request_active) return;   // only the command thread changes it
+            std::lock_guard<std::mutex> lk(rt.in_mu);
+            rt.request_active = false;
+            rt.stop_req.store(rt.stdin_lost.load());
+        }
+    } end_request{*this};
     drain_partial_releases();
     if (batch_on()) {
         // another admission is on its way: its lines come before the next round (bounded, should the request go away)

@@ -232,3 +232,59 @@ Decode smoke check with DFly2.1 active on the same two RTX PRO 6000 cards (`basa
 | `Hy4.1-Flash-STQ-4.000bpw-exp.basalt` | 147 (57.0%, 2.32) | 353 (99.2%, 6.95) | 118 (48.2%, 1.37) |
 | `Hy4.1-Flash-STQ-3.500bpw-exp.basalt` | 142 (49.2%, 2.76) | 367 (99.1%, 6.96) | 122 (45.5%, 1.47) |
 | `Hy4.1-Flash-STQ-3.000bpw-exp.basalt` | 113 (57.6%, 2.19) | 286 (99.1%, 6.95) | 94 (50.8%, 1.29) |
+
+### Prompt chunk reduction on paging drivers
+
+On a paging driver, halving the prompt chunk width to fit physical VRAM executes the same multi-chunk loop as `--diag-rows` and non-paging `cudaMalloc` halving. On a 14,336-token WikiText-2 stream (`score=14079`, 256 full-vocabulary `score_top=0` rows, `--diag-tier-frozen --reproducible`), the auto-reduced `4,096`-row (`--expert-cache 5740`) and `8,192`-row (`--expert-cache 4920`) paths on `e5ae586d5d` matched baseline `ad2b9db880` with `--diag-rows 4096` and `--diag-rows 8192` bitwise (`256/256` top-1, `0.000000e+00` mean KL and max abs logprob diff across all 30.9M entries).
+
+Because `hy41flash-bf16-base.kld` uses 512-token chunks (257-token prompts, which always fit in VRAM on their own), the paired BF16 check exercises a 4-way chunk split (`--diag-rows 64`, 257 -> 64-row chunks) against single-chunk prefill on `Hy4.1-Flash-STQ-3.500bpw-exp.basalt` (`e493fa3a`) with identical placement (`5,330` VRAM slots = `130` homes / `240` RAM / `142` file = `5,822` spill, `--kv fp8`, `--vram-reserve-mib 1536`, `--resident-budget-gib 32`, `--gpu 0`, reference `hy41flash-bf16-base.kld` rev `a9683535040db0329dc217f9b307b1bec4125136`, SHA-256 `39cf1147c0f7f54b4ce370c27a9974af1681c9c24d01cabb1598cc8495c0c2bf`, base PPL `31.7396`, 100 chunks / 25,500 predictions, `T=1`):
+
+| Prompt path | Matches | Top-1 | Mean KLD | Median | p99 | PPL / BF16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline `ad2b9db880` (single 257-row chunk) | 21,981 | 86.20% ± 0.42% | 0.23879 ± 0.01483 | 0.02753 | 4.0941 | 1.03613 ± 0.01134 |
+| Candidate `e5ae586d5d` (`--diag-rows 64` chunked) | 21,932 | 86.01% ± 0.42% | 0.24090 ± 0.01502 | 0.02773 | 4.2153 | 1.03488 ± 0.01280 |
+| Chunked minus single-chunk ± paired SE | −49 | −0.19 ± 0.16 pp | +0.00210 ± 0.00444 | +0.00020 | +0.1212 | −0.00125 ± 0.00830 |
+
+Uncertainties are one standard error from 2,000 paired bootstrap draws of whole chunks (seed 0; 95% CIs: top-1 `[-0.50, +0.13]` pp, mean KLD `[-0.00618, +0.01112]`, PPL ratio `[-0.01756, +0.01439]`). Mean KLD (`+0.47 SE`) and PPL ratio (`−0.15 SE`) stay within one paired SE and all 95% CIs include zero.
+
+### Spill-mode RAM-hit staging (`fetch_spill_hits`)
+
+When an STQ pack spills experts to disk (`file > 0`), staging ready RAM hits over the bus into non-evicting fetch scratch moves those routed experts from CPU execution to GPU execution (`0.0% -> 16.1%` bus copy, CPU share `27.4% -> 11.6%`), which changes floating-point accumulation order.
+
+Paired check on `Hy4.1-Flash-STQ-3.500bpw-exp.basalt` (`e493fa3a`) against the same BF16 WikiText-2 reference (`hy41flash-bf16-base.kld`, revision `a9683535040db0329dc217f9b307b1bec4125136`, SHA-256 `39cf1147c0f7f54b4ce370c27a9974af1681c9c24d01cabb1598cc8495c0c2bf`, base PPL `31.7396`, 100 chunks / 25,500 predictions, `T=1`, `--kv fp8`, `--expert-cache 5330`, `--resident-budget-gib 32`, `--vram-reserve-mib 1536`, `--gpu 0`, active SSD spill `2.8%` file lookups on both runs):
+
+| Build | Bus copy | Matches | Top-1 | Mean KLD | Median | p99 | PPL / BF16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline (`ad2b9db880`, CPU only during spill) | 0.0% | 21,981 | 86.20% ± 0.42% | 0.23879 ± 0.01483 | 0.02753 | 4.0941 | 1.03613 ± 0.01134 |
+| Candidate (`b83bb0d9ad`, `fetch_spill_hits`) | 16.1% | 21,968 | 86.15% ± 0.41% | 0.24236 ± 0.01526 | 0.02749 | 4.2303 | 1.03683 ± 0.01168 |
+| Candidate minus baseline ± paired SE | +16.1 pp | −13 | −0.05 ± 0.18 pp | +0.00357 ± 0.00364 | −0.00004 | +0.1362 | +0.00070 ± 0.00401 |
+
+Uncertainties are one standard error from 2,000 paired bootstrap draws of whole chunks (seed 0; 95% CIs: top-1 `[-0.42, +0.29]` pp, mean KLD `[-0.00379, +0.01032]`, PPL ratio `[-0.00673, +0.00884]`). Top-1 agreement, mean KLD, and PPL ratio all stay within one paired standard error of baseline.
+
+### STQ prompt prefill and peer execution
+
+All-STQ prompt chunks use the same 16K/32K chunk ladder above `--max-context 262144` as below it (the 8K cap applies only to
+NVFP4 layers). Under `--gpu-mode peer`, `StqPeerPrefill` batches peer-resident small experts (`<= 24` rows) with
+`exl3_expert_grouped_v8`, runs larger experts through the same FP16-dequant GEMM path as the primary card, and returns FP32
+outputs through the weighted sum (staged via double-buffered pinned host memory when direct P2P is unavailable). Both primary
+and peer/split STQ FP16 expert GEMMs execute through `cublasLtMatmul` (`stq_gemm_lt.{hpp,cpp}`) with explicit zero workspace
+(`split-K = 1`, `REDUCTION_SCHEME = NONE`), matching sub-chunk slicing (`std::min(kStqChunkRows, sp->chunk_rows())`), and
+per-bucket `cublasLtMatmulAlgo_t` selected once on the primary card within a single `algoId` family and checked on both cards
+via `cublasLtMatmulAlgoCheck` (`StqPeerTuner` is disabled under `--reproducible`).
+
+- **Paired WikiText-2 check (`hy41flash-bf16-base.kld`, 100 chunks / 25,500 predictions, `T 1`, `--kv fp16`):** on an asymmetric
+  peer setup (RTX 5090 + RTX 5060 Ti, matched `4,920` primary slots and `1,025` peer experts, zero spill), moving experts
+  between cards before the `cublasLt` pinning fix moved K-reduction order without moving quality: mean KLD `−0.00217 ± 0.00449`,
+  top-1 `+0.071 ± 0.158` percentage points, PPL/BF16 `−0.00179 ± 0.00674` (all within 1 paired bootstrap standard error).
+- **Long-prompt, peer-tuner, and chunk-budget invariance (`Hy4.1-Flash-STQ-4.000bpw-exp.basalt`, `14,151`-token prompt, `256`
+  greedy tokens, two RTX 5070 Ti cards, CUDA 13.1, matched placement):** with pinned zero-workspace `cublasLtMatmul`, `peer`
+  (`--kv int8`, `1,271` primary copies + `4,100` peer experts) produces **0 / 30,932,992** differing logit floats (`sha256`
+  `69a4c460f7b48678`, `256 / 256` identical greedy tokens) across `--max-context 262144` (`--reproducible`), `--max-context 524288`
+  (`--reproducible`), and `--max-context 524288` with `StqPeerTuner` active (`23,742` expert rows / `213` experts shifted between
+  cards), matching `98e36aad2` bit-for-bit. `split` (`--kv fp16`, matched `191 + 118` copies/layer) likewise produces **0 / 30,932,992**
+  differing logit floats (`sha256` `964fbec439224031`) between `--max-context 262144` and `524288`. Standalone multi-GPU
+  `stq_gemm_lt` checks confirm 0 differing bits across `N = 1..2048`, cross-GPU execution, `600` vs. `256+256+88` slicing, and
+  concurrent two-thread dispatch, with flat same-session ABBA throughput vs. `98e36aad2` (`pp65536` `2,055.0 → 2,053.5` t/s,
+  `−0.07%`; `pp16384` `2,037.6 → 2,033.8` t/s, `−0.19%`; `conv` `63.26 → 62.11` ms/window at `300 W`). Unlike-SM-count
+  verification (e.g. RTX 5090 + RTX 5060 Ti on CUDA 13.3) requires testing on heterogeneous hardware.
+
