@@ -568,8 +568,14 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundar
         basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
         err.clear();
     }
-    if (tier->can_grow_async()) {
+    if (tier->eligible_for_async_grow()) {
         if (!m_.experts()->prompt_begin(st, err)) {
+            tier->grow();
+            return false;
+        }
+        // PromptPath::begin() can leave pending_ work and learn() can enqueue queue_ work; a second
+        // prompt_begin() settles those with log_rows == 0 so grow_async() sees an idle copy queue.
+        if (!tier->can_grow_async() && tier->eligible_for_async_grow() && !m_.experts()->prompt_begin(st, err)) {
             tier->grow();
             return false;
         }
@@ -578,8 +584,6 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundar
             err = "cannot restore the expert tables after the prompt";
             return false;
         }
-        // Learning the last prompt window can queue promotions. In that case the
-        // synchronous refill below must precede the final table rebuild.
         if (tier->can_grow_async()) {
             tier->grow_async();
             return true;

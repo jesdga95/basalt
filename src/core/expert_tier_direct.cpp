@@ -411,10 +411,14 @@ bool ExpertTier::lend_ext_only(uint64_t beside) {
     return true;
 }
 
-bool ExpertTier::can_grow_async() const {
+bool ExpertTier::eligible_for_async_grow() const {
     return homes_.main > 0 && !reads_.is_open() && !direct_vram_ssd_ && !keeping_for_prompt() && peers_.empty() &&
-           pending_.empty() && queue_.empty() && peer_moves_.empty() && !tier_failed_ && !base_zero_pending_ &&
-           !ext_grow_async_ && ext_per_layer_ == 0 && ext_n_ >= 1 && per_layer_ < n_expert_ && cache_.valid();
+           !tier_failed_ && !base_zero_pending_ && !ext_grow_async_ && ext_per_layer_ == 0 && ext_n_ >= 1 &&
+           per_layer_ < n_expert_ && cache_.valid();
+}
+
+bool ExpertTier::can_grow_async() const {
+    return eligible_for_async_grow() && pending_.empty() && queue_.empty() && peer_moves_.empty();
 }
 
 void ExpertTier::grow_async() {

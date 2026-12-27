@@ -292,6 +292,7 @@ public:
     bool grow_finish();
     /// Async exclusive-mode refill: opens/enqueues `ext_` on `copy_stream_` without blocking.
     /// poll_bulk() returns true once no bulk work remains in flight (commits on success, rolls back on error).
+    bool eligible_for_async_grow() const;
     bool can_grow_async() const;
     void grow_async();
     bool ext_grow_in_flight() const { return ext_grow_async_; }
