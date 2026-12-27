@@ -95,7 +95,7 @@ void ExpertTier::pool_open() {
     static const bool on = [] { const char* v = std::getenv("LAB_POOL"); return v != nullptr && v[0] == '1'; }();
     if (!on || visit_reads_ || span_ > 0 || homes_.file == 0 || homes_.main > 0 || cover_ <= 0 || !peers_.empty() || any_per_expert()) return;
     for (int l = 0; l < n_layers_; ++l)
-        if (!cuda_pinned(l) || exact_places(l)) return;
+        if (!cuda_pinned(l) || has_place_off(l)) return;
     span_ = cover_ + 1;
     for (int l = 0; l < n_layers_; ++l)
         for (int e = 0; e < n_expert_; ++e)
@@ -115,6 +115,7 @@ void ExpertTier::pool_open() {
 }
 
 int32_t ExpertTier::take_place(int layer, const int32_t* busy, int n_busy, bool keep_twice, int busy_layer) {
+    if (tiered_ram(layer)) return -1;   // places of several sizes: read_misses finds one that fits, nothing is read ahead
     if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
         const int32_t p = vacant_ram_[(size_t) layer].back();
         vacant_ram_[(size_t) layer].pop_back();
@@ -442,7 +443,7 @@ void ExpertTier::heat_age(int layer) {   // the layer's heat, older by the reply
 
 void ExpertTier::heat_plan(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const {
     in.clear(), out.clear();
-    if (heat_.empty() || !cuda_pinned(layer) || !peers_.empty()) return;
+    if (heat_.empty() || !cuda_pinned(layer) || has_place_off(layer) || !peers_.empty()) return;
     const size_t base = (size_t) layer * n_expert_;
     const float* const h = &heat_[base];
     const auto worth = [&](int e) { return res_[base + e] >= 0 ? -1.0f : h[e]; };   // held twice: it costs nothing to leave
@@ -500,7 +501,7 @@ uint8_t* ExpertTier::heat_take_card(int layer, int in, int out) {
 
 ExpertTier::Coldest ExpertTier::heat_coldest(int layer, const std::vector<uint8_t>& free, bool card_only) const {
     Coldest c;
-    if (heat_.empty() || !cuda_pinned(layer)) return c;
+    if (heat_.empty() || !cuda_pinned(layer) || has_place_off(layer)) return c;
     const size_t base = (size_t) layer * n_expert_;
     for (int e = 0; e < n_expert_; ++e) {
         if (!free[(size_t) e]) continue;
@@ -822,7 +823,7 @@ bool ExpertTier::by_row() {
 }
 
 bool ExpertTier::spread(std::string& err) {
-    if (homes_.file == 0 || !reads_.is_open() || direct_vram_ssd_ || !peers_.empty() || homes_.main > 0 || !base_cap_.empty()) return true;
+    if (homes_.file == 0 || !reads_.is_open() || direct_vram_ssd_ || !peers_.empty() || homes_.main > 0 || !base_cap_.empty() || !ram_class_caps_.empty()) return true;
     const auto t0 = std::chrono::steady_clock::now();
     int64_t n_read = 0;
     for (int l = 0; l < n_layers_; ++l) {

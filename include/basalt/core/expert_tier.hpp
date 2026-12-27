@@ -17,6 +17,7 @@
 #include "basalt/core/expert_tier_spec.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/ram_classes.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/shared_ram.hpp"
 #include "basalt/program/expert_spill.hpp"
@@ -150,7 +151,8 @@ public:
     /// copied before it returns. Homes stay.
     void lend_all();
     /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
-    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
+    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr, bool defer_peer = false);
+    bool has_deferred_restore() const { return !deferred_queue_.empty(); }
     static bool lab_refill();   ///< lab: LAB_REFILL=1: a prompt's end fills the slots it gave back at once
     /// Whether lend() can give up part of the base or extension arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty() || ext_partial_lend(); }
@@ -282,7 +284,7 @@ public:
     void promote(int layer, const Lookup& lk);
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
-    void settle();
+    void settle(bool drain_restore = true);
     /// Where a resident copy of (layer, e) lives: a main card slot, a second card slot or the pinned RAM tier; all null
     /// when only the file has it. Read-only: no stamp, no promotion.
     struct Source {
@@ -386,8 +388,7 @@ public:
     void publish_held(cudaStream_t stream);
     /// lab: LAB_PLAN=1: a decode window that waits for no read is computed by what publish_held told the card at its start: the card finds its experts itself (card_addrs: [n_expert] the bytes' addresses, 0 where the card has none), and `lookup` with `published` gives the processor the rest, by the same table.
     static bool lab_plan(); const unsigned long long* card_addrs(int layer) const { return addr_dev_ != nullptr ? addr_dev_ + (size_t) layer * n_expert_ : nullptr; }
-    bool waits_for_reads() const;   ///< may a row of this window wait for the drive more than once in a while?
-    void set_published(bool on) { published_ = on; }
+    void set_published(bool on) { published_ = on; } bool waits_for_reads() const;   ///< may a row of this window wait for the drive more than once in a while?
     bool lab_still(int layer, int e, const uint8_t* bytes) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0 && blob_of(layer, e) == bytes; }   ///< lab: does the expert still own the place it was computed from?
     std::string lab_where(int layer, int e, const uint8_t* bytes, bool on_card) const;   ///< lab: do these bytes equal the file's, and where does the tier think the expert is?
     bool published_in_ram(int layer, int e) const { return !held_pub_.empty() && held_pub_[(size_t) layer * n_expert_ + e] == 1; }   ///< does the card think so?
@@ -520,10 +521,12 @@ private:
     bool recalled() const;
     /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
-    bool restore(bool ranked_too);
+    bool restore(bool ranked_too, bool defer_peer = false);
     void promote_pinned(int layer, const Lookup& lk, int i);
     void restore_enqueue(bool ranked_too);
     void refill_enqueue();   ///< lab: LAB_REFILL: slots left empty take the most recently used RAM experts
+    bool restore_deferred(bool ranked_too);
+    bool finish_deferred_restore(bool cancel_queued);
     bool bulk_place(int layer, int e, uint64_t stamp = 0);   ///< `stamp` 0: the next tick; else the recency the expert starts with
     bool place_with_reloc(int layer, int e, bool allow_base, uint64_t stamp = 0);
     bool rebalance_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
@@ -547,8 +550,27 @@ private:
     /// RAM place `place` of `layer`, and the place of pinned expert `e`.
     uint8_t* place_ptr(int layer, int place) const;
     uint8_t* ram_ptr(int layer, int e) const { return place_ptr(layer, ram_idx_[(size_t) layer * n_expert_ + e], e); }
-    /// Whether `layer`'s RAM places have the exact sizes of their experts, so only an expert of the same size takes one.
-    bool exact_places(int layer) const { return !place_off_.empty() && !place_off_[(size_t) layer].empty(); }
+    /// Whether `layer`'s RAM places differ in size (place_off_): exact_places have the sizes of their experts, so only an
+    /// expert of the same size takes one; tiered_ram, with experts in the file, has size classes (ram_class_caps_), whose
+    /// places take any expert that fits.
+    bool has_place_off(int layer) const { return !place_off_.empty() && !place_off_[(size_t) layer].empty(); }
+    bool exact_places(int layer) const { return homes_.file == 0 && has_place_off(layer); }
+    bool tiered_ram(int layer) const { return homes_.file > 0 && has_place_off(layer); }
+    uint64_t place_cap(int layer, int place) const;
+    void init_ram_classes();
+    /// The RAM tier's bytes under size classes: of placement `h` with `base_counts` copies a layer, or of `ram_slots`
+    /// experts a layer behind `dev_homes` on the cards; and the most such experts, short of all of them, that `room` holds.
+    uint64_t tiered_ram_bytes_for(const core::policy::Homes& h, const std::vector<int64_t>& base_counts) const;
+    uint64_t tiered_ram_bytes(int dev_homes, int ram_slots) const;
+    int tiered_ram_places(uint64_t room, int dev_homes) const;
+    /// Whether a copy on its way to a card reads (layer, e)'s RAM place.
+    bool ram_in_flight(int layer, int e) const;
+    /// Whether pinned expert `v` can leave tiered `layer`'s RAM for a home: the file still has it, and nothing reads it now.
+    bool ram_evictable(int layer, int v) const;
+    /// The largest home that tiered `layer`'s RAM can take now, 0 when none; take_home_place reserves a place for one of
+    /// `need_bytes` that `incoming_e` replaces: a free or vacant one, else the least recently used evictable expert's. -1: none.
+    uint64_t max_home_place_cap(int layer) const;
+    int32_t take_home_place(int layer, int incoming_e, uint64_t need_bytes);
     /// Whether experts move in and out of the RAM tier, a home leaving a card or a read from the file: a layer whose places
     /// take any expert then has a free one.
     bool ram_moves() const { return homes_.ram > 0 && (homes_.file > 0 || homes_.main > 0 || homes_.peer > 0); }
@@ -697,6 +719,7 @@ private:
     void poll_bulk();
     struct D2dPending { int layer = 0, expert = 0; int32_t src_slot = -1, dst_slot = -1; };
     std::vector<D2dPending> d2d_pending_;   ///< D2D slot relocations queued on copy_stream_ for multi-class bin-packing
+    std::vector<BulkPending> deferred_queue_; ///< peer-homed refills deferred past decode to avoid PCIe contention
     bool base_zero_pending_ = false;        ///< base arena zeroed on stream 0, not yet synced against copy_stream_
     bool ext_zero_pending_ = false, ext_loan_zero_pending_ = false;   ///< ext_ / returned tail memset awaiting sync
     bool bulk_submit_failed_ = false;
@@ -771,8 +794,10 @@ private:
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] its pinned RAM places
     /// [layer] where each RAM place starts, and the end: a v8 layer with nothing in the file, and every layer of a
-    /// lead-copies tier, has places of its experts' exact sizes. Empty: places of the layer's blob_bytes, which take any expert.
+    /// lead-copies tier, has places of its experts' exact sizes; a v8 layer with experts in the file, places of its size
+    /// classes. Empty: places of the layer's blob_bytes, which take any expert.
     std::vector<std::vector<uint64_t>> place_off_;
+    std::vector<std::vector<uint64_t>> ram_class_caps_;   ///< [layer] its size classes' capacities, ascending; empty: one size
     bool home_swaps_ = false;               ///< a v8 tier with nothing in the file has the RAM for a free place of each swap size
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
@@ -801,19 +826,15 @@ private:
     using Later = LabLater; using Wish = LabWish; using Guest = LabGuest;   ///< lab: a read behind the decode or ahead of a layer, an expert left out, a guest place
     std::vector<std::unique_ptr<Later>> later_; std::unique_ptr<core::LabQueueReads> later_reads_;   // after later_: it ends first
     /// lab: LAB_POOL=1: the layers share the RAM places, so that a layer with more need holds more experts; the one that was used longest ago in any layer leaves. A place is then `span_` * the layer whose span holds it + its slot there (0: each layer has its own).
-    int32_t span_ = 0;
+    int32_t span_ = 0; void pool_open();
     /// lab: LAB_LAND=1: a RAM place has 4 KB more, and an expert lies in it at the same distance from a 4 KB border as in the file: the drive writes it there itself, without the copy out of a buffer that every read needed (an expert is 1687.5 blocks of 4 KB)
     uint64_t slack_ = 0;
-    uint64_t ram_stride(int layer) const {
-        const uint64_t b = s_.layers[(size_t) layer].blob_bytes;
-        return slack_ > 0 ? (b + slack_ - 1) / slack_ * slack_ + slack_ : b;
-    }
+    uint64_t ram_stride(int layer) const { const uint64_t b = s_.layers[(size_t) layer].blob_bytes; return slack_ > 0 ? (b + slack_ - 1) / slack_ * slack_ + slack_ : b; }
     uint8_t* place_ptr(int layer, int32_t place, int e) const {
-        if (exact_places(layer)) return place_ptr(layer, place);
+        if (has_place_off(layer)) return place_ptr(layer, place);
         const int home = span_ > 0 ? place / span_ : layer;
         return ram_[(size_t) home] + (size_t) (span_ > 0 ? place % span_ : place) * (size_t) ram_stride(home) + (slack_ > 0 ? (size_t) (blob_off_at(layer, e) % slack_) : 0);
     }
-    void pool_open();
     /// A RAM place for an expert of `layer`: a vacant one or its victim's, never one of `busy` or the source of a copy on its way; -1: none.
     /// `busy_layer`: the layer `busy` are experts of (-1: `layer`).
     int32_t take_place(int layer, const int32_t* busy, int n_busy, bool keep_twice = false, int busy_layer = -1);
