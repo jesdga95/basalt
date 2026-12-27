@@ -244,6 +244,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     if (!m_.experts()->begin_window(stream_, err, true)) return fail(err);
     try {
         const bk::PdlScope pdl(true, true);
+        m_.bump_batch_round_gen();
         draft_rows(rows, most, most_keys);
     } catch (const std::exception& e) {
         return fail(e.what());

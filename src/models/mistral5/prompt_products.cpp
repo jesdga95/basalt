@@ -123,10 +123,11 @@ void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt bf16: cuBLAS status " + std::to_string((int) e));
 }
 
-void PromptPath::route(const float* x, int rows, const uint16_t* router, const float* bias, const bk::RouterArgs& ra,
-                       const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st) {
+void PromptPath::route(const uint16_t* x_hi, const uint16_t* x_lo, int rows, const uint16_t* router, const float* bias,
+                       const bk::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw,
+                       float* lat, cudaStream_t st) {
     const Geometry& g = m_.geo();
-    const int64_t E = g.n_embd, n = (int64_t) rows * E;
+    const int64_t E = g.n_embd;
     // A kernel's first load can wait for the copy stream. Submit the dense blocks first, then
     // stage the first layer alongside their execution and the router's products.
     if (first_pending_) {
@@ -134,13 +135,9 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
         if (!issue(0, rows, err)) throw std::runtime_error(err);
         first_pending_ = false;
     }
-    // The routed output is an unused FP32 row per token until the experts
-    // have been combined. Both BF16 terms fit there in either work layout.
-    auto* hi = reinterpret_cast<uint16_t*>(w_->routed);
-    bf16_split(x, hi, n, st);
-    gemm_xb(lat_down, g.n_latent, E, hi, rows, lat, g.n_latent, false, st);
-    gemm_xb(router, g.n_expert, E, hi, rows, rlog, g.n_expert, false, st);
-    gemm_xb(router, g.n_expert, E, hi + n, rows, rlog, g.n_expert, true, st);
+    gemm_xb(lat_down, g.n_latent, E, x_hi, rows, lat, g.n_latent, false, st);
+    gemm_xb(router, g.n_expert, E, x_hi, rows, rlog, g.n_expert, false, st);
+    gemm_xb(router, g.n_expert, E, x_lo, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
@@ -203,7 +200,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     if (!lat_ready) quantize_latent(lat, rows, st);
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
-    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+    const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);

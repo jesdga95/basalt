@@ -13,6 +13,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cstdint>
 
 #include <stdexcept>
 #include <string>
@@ -364,6 +365,76 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(float* __rest
     }
 }
 
+// TAPS=4 warp-per-vector specialization: 4 warps/CTA = 4 independent 128-column vectors, each lane owning 4 strided
+// channels (lane + 32*i, i=0..3) with float4 tap loads, zero __syncthreads() and zero SMEM. Sum order matches
+// gdp_conv_prep_rows_kernel<4> bit for bit.
+__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows4_kernel(float* __restrict__ proj, int64_t ld,
+                                                                    const float* __restrict__ w,
+                                                                    const float* __restrict__ history, int cols,
+                                                                    float* __restrict__ ab, int64_t ld_ab,
+                                                                    const float* __restrict__ a_log,
+                                                                    const float* __restrict__ dt_bias, int heads, int n,
+                                                                    int rows) {
+    bk::pdl_wait();
+    const int tid = threadIdx.x;
+    const int nvec = cols / kGdpK;
+    const int vec_blocks = (nvec + 3) >> 2;
+    const int r0 = blockIdx.y * GdpShape::kConvRows, r1 = min(r0 + GdpShape::kConvRows, rows);
+    if ((int) blockIdx.x == vec_blocks) {   // the decays and the betas
+        for (int r = r0; r < r1; ++r) {
+            float* abr = ab + (size_t) r * ld_ab;
+            for (int i = tid; i < heads * (1 + n); i += kGdpK) {
+                const float x = abr[i];
+                abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+            }
+        }
+        return;
+    }
+    const int wl = tid >> 5, lane = tid & 31;
+    const int vec = (int) blockIdx.x * 4 + wl;
+    if (vec >= nvec) return;
+    const int c0 = vec * kGdpK + lane;
+    float4 wt[4];
+    float xs[4][3];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = c0 + 32 * i;
+        wt[i] = *reinterpret_cast<const float4*>(w + (size_t) c * 4);
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+            xs[i][j] = history[((size_t) blockIdx.y * 3 + j) * cols + c];
+    }
+    const bool norm = vec < heads * (1 + n);
+    for (int r = r0; r < r1; ++r) {
+        float* pr = proj + (size_t) r * ld;
+        float y[4];
+        float ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float cur = pr[c0 + 32 * i];
+            float acc = 0.f;
+            acc += wt[i].x * xs[i][0];
+            acc += wt[i].y * xs[i][1];
+            acc += wt[i].z * xs[i][2];
+            acc += wt[i].w * cur;
+            xs[i][0] = xs[i][1];
+            xs[i][1] = xs[i][2];
+            xs[i][2] = cur;
+            const float yi = acc / (1.0f + expf(-acc));
+            y[i] = yi;
+            if (norm) ss += yi * yi;
+        }
+        if (norm) {
+            ss = warp_sum(ss);
+            const float inv_s = __shfl_sync(0xffffffffu, 1.0f / sqrtf(ss + 1e-6f), 0);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) y[i] *= inv_s;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) pr[c0 + 32 * i] = y[i];
+    }
+}
+
 // A batch window's rows, each segment's on its own session's state and records (layer offsets `off`): a block resolves
 // its row's segment, then runs the row as its own window's.
 __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_kernel(const float* __restrict__ proj, int64_t ld,
@@ -521,7 +592,15 @@ void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int 
     switch (s.conv) {
     case 2: go(gdp_conv_prep_rows_kernel<2>); break;
     case 3: go(gdp_conv_prep_rows_kernel<3>); break;
-    case 4: go(gdp_conv_prep_rows_kernel<4>); break;
+    case 4:
+        if ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u) {
+            const dim3 grid4((unsigned) (((cols / kGdpK) + 3) / 4 + 1), tiles);
+            bk::launch_pdl(gdp_conv_prep_rows4_kernel, grid4, dim3(kGdpK), 0, st, proj, ld, w, history, cols, ab, ld_ab,
+                           a_log, dt_bias, s.heads, s.n, rows);
+        } else {
+            go(gdp_conv_prep_rows_kernel<4>);
+        }
+        break;
     case 5: go(gdp_conv_prep_rows_kernel<5>); break;
     case 6: go(gdp_conv_prep_rows_kernel<6>); break;
     case 7: go(gdp_conv_prep_rows_kernel<7>); break;

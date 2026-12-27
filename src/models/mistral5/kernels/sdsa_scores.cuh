@@ -202,9 +202,8 @@ constexpr int kDecScoreWarps = 4, kDecScoreRows = 4, kDecScoreKeys = 64, kDecWar
 __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                         const int32_t* __restrict__ pos, int rows, int top_k,
                                         const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
-                                        int64_t ld) {
-    const int r0 = blockIdx.y * kDecScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int64_t key0 = (int64_t) blockIdx.x * kDecScoreKeys;
+                                        int64_t ld, int r0, int64_t key0) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int last = lane < kDecScoreRows && r0 + lane < rows ? pos[r0 + lane] : -1;
     const int64_t s_n = (int64_t) __reduce_max_sync(0xffffffffu, last) + 1;
     if (s_n <= top_k || key0 >= s_n) return;
@@ -280,5 +279,6 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
     const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
-    idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+    idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld, blockIdx.y * kDecScoreRows,
+                            (int64_t) blockIdx.x * kDecScoreKeys);
 }

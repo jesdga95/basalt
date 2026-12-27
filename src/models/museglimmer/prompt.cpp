@@ -4,6 +4,8 @@
 #include "basalt/adapter/apply.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -144,7 +146,7 @@ PromptPath::~PromptPath() {
     if (io_h_) cudaFreeHost(io_h_);
     if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
-    if (base_) cudaFree(base_);
+    free_base();
 }
 
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
@@ -205,10 +207,46 @@ std::span<uint8_t> PromptPath::vision_scratch() const {
 void PromptPath::park() {
     if (!base_ && !kv_k_ && !kv_v_) return;
     free_kv_prefetch();
-    if (base_) {
-        cudaFree(base_);
-        base_ = nullptr;
+    free_base();
+}
+
+bool PromptPath::map_pieces(size_t bytes) {
+    const uint64_t g = core::vmm::supported() ? core::vmm::granularity() : 0;
+    if (g == 0) return false;
+    const uint64_t total = (bytes + g - 1) / g * g;
+    const uint64_t step = std::max<uint64_t>(g, kPieceBytes / g * g);
+    pieces_.reserve((total + step - 1) / step);
+    uint8_t* va = core::vmm::reserve(total);
+    if (va == nullptr) return false;
+    for (uint64_t off = 0; off < total; off += step) {
+        const uint64_t n = std::min(step, total - off);
+        const unsigned long long h = core::vmm::map(va + off, n);
+        if (h == 0) {
+            for (const Piece& p : pieces_) (void) core::vmm::unmap(va + p.off, p.bytes, p.handle);
+            pieces_.clear();
+            (void) core::vmm::release_range(va, total);
+            return false;
+        }
+        pieces_.push_back({off, n, h});
     }
+    base_ = va, range_bytes_ = total;
+    basalt::log::info("basalt museglimmer", "prompt path: %.2f GiB mapped as %zu pieces (no single free block that large)",
+                      (double) total / (double) (1ull << 30), pieces_.size());
+    return true;
+}
+
+void PromptPath::free_base() {
+    if (!base_) return;
+    if (pieces_.empty()) {
+        cudaFree(base_);
+    } else {
+        uint8_t* va = static_cast<uint8_t*>(base_);
+        for (const Piece& p : pieces_) (void) core::vmm::unmap(va + p.off, p.bytes, p.handle);
+        pieces_.clear();
+        (void) core::vmm::release_range(va, range_bytes_);
+        range_bytes_ = 0;
+    }
+    base_ = nullptr;
 }
 
 bool PromptPath::unpark(std::string& err) {
@@ -222,11 +260,22 @@ bool PromptPath::unpark(std::string& err) {
             ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
             : 0;
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
-    if (cudaMalloc(&base_, c.at) != cudaSuccess) {
+    const cudaError_t rc = cudaMalloc(&base_, c.at);
+    if (rc != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
-        err = "out of memory for the prompt path's buffers";
-        return false;
+        if (rc != cudaErrorMemoryAllocation) {
+            err = std::string("prompt buffer allocation failed: ") + cudaGetErrorString(rc);
+            return false;
+        }
+        // A card whose free memory is split into smaller holes than the block still holds it as mapped pieces of one range.
+        if (!map_pieces(c.at)) {
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            err = "out of memory for the prompt path's buffers (" + std::to_string(c.at >> 20) + " MiB asked, " +
+                  std::to_string(free_b >> 20) + " MiB free)";
+            return false;
+        }
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
@@ -535,7 +584,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
         }
         if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
-        add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
+        const bool mlp_adapted = has(l, {At::MlpGate, At::MlpUp, At::Down});
+        const bool nvfp4_mlp = !mx8 && !mlp_adapted && !w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob;
+        if (!nvfp4_mlp) add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
         if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
@@ -546,26 +597,34 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mx::Product dn = one(w.down, mxh_);
             dn.dst = mlp_, dn.ld_dst = E;
             mx::run(dn, st);
-        } else if (has(l, {At::MlpGate, At::MlpUp, At::Down})) {
+        } else if (mlp_adapted) {
             adapted_mlp(l, rows, adapter, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
                                 g.rms_eps, mlp_, E, rows, stq_, st);
-        } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
-            fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+        } else if (nvfp4_mlp) {   // the residual's norm and sum and the MLP's FP4 input in one launch
+            fp4d::add_norm_rms_quantize_static(x_, out, w.post_attn, g.post_eps, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up,
+                                               a4_, gs_, st);
             fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
             fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
         } else {
             throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
         }
-        FfnEnd fe;
-        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
-        if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
-        ffn_end(fe, rows, E, st);
-        if (has(l, {At::Stream})) adapt(l, {{At::Stream, x_}}, E, x_);
-        // a residual step moves x_ after ffn_end normed it for an STQ layer: its input is made again
-        if (l + 1 < g.n_layers && (!next_stq || has(l, {At::Stream}))) attn_input(l + 1);
+        const bool moved = has(l, {At::Stream});
+        if (mx8 || next_stq) {
+            FfnEnd fe;
+            fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+            if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
+            ffn_end(fe, rows, E, st);
+        } else {   // with the next layer's FP4 input in the same launch
+            const float* next_w = l + 1 < g.n_layers && !moved ? m.layer(l + 1).attn_norm : nullptr;
+            fp4d::add_norm_rms_quantize(x_, mlp_, w.post_ffw, g.post_eps, next_w, g.rms_eps, rows, E, a4_, gs_, st);
+        }
+        if (moved) {   // a residual step moves x_ after its norm: the next layer's input is made from what it leaves
+            adapt(l, {{At::Stream, x_}}, E, x_);
+            if (l + 1 < g.n_layers) attn_input(l + 1);
+        }
         for (int j = 0; taps && j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);

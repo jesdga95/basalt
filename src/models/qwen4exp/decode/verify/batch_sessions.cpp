@@ -45,8 +45,15 @@ struct SlotsArena {
 
 }  // namespace
 
-uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t) {
-    return slots > 0 ? SlotsArena(g, slots, plan_rows(g, k, max_t)).bytes : 0;
+uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, bool fold) {
+    if (slots <= 0) return 0;
+    const int64_t rows = plan_rows(g, k, max_t);
+#ifdef BASALT_MTP_SLOT_CHECKS
+    const int fold_mode = fold ? 2 : 0;
+#else
+    const int fold_mode = fold ? 1 : 0;
+#endif
+    return SlotsArena(g, slots, rows).bytes + fold_bytes(g, slots, (int) rows, fold_mode);
 }
 
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {

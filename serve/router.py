@@ -218,15 +218,16 @@ class Router(RouterQueue, RouterStatus):
             raise ServerStarting(self.starting_text())
 
     def service_for(self, name) -> object | None:
-        """The service answering to `name`: a listed name or a model file's name. A request that names no model goes to
-        the only one configured; with several names configured it names nothing and the request is the caller's 404."""
+        """A listed id first, then a file name. Only a single name may be omitted."""
         if name is None:
             return self.front if self.one_name else None
+        if self.registry is not None:
+            return self.registry.service_for(name)
         if isinstance(name, str):
-            for svc in [*self.services, *self.adapted]:
-                if name in svc.served_names():
-                    return svc
-        return None
+            match = next((svc for group in (self.services, self.adapted) for svc in group if name == svc.model), None)
+            if match is not None:
+                return match
+            return next((svc for svc in self.services if name in svc.served_names()), None)
 
     def shown(self):
         """The status routes show a swap target, an externally held model, the current model, or the first."""
@@ -235,10 +236,9 @@ class Router(RouterQueue, RouterStatus):
         return target or self.front
 
     def models(self) -> list[dict]:
-        """What /v1/models lists: every configured model, loaded or not; while the server registers them, the ones
-        not registered yet (or refused) come from the config alone."""
+        """The rows listed by id. Pending and refused rows come from the config."""
         if self.registry is not None:
-            return [row for slot in list(self.registry.slots) for row in (
+            return [row for slot in self.registry.listed() for row in (
                 [self._row(svc) for svc in (slot.svc, *slot.views)] if slot.state == READY else
                 [self.registry.placeholder(slot, self.created), *self.registry.adapted_rows(slot, self.created)])]
         return [self._row(svc) for svc in [*self.services, *self.adapted]]

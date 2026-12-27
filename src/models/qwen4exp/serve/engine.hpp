@@ -11,6 +11,7 @@
 #include "loan_moves.hpp"
 #include "pipe_gate.hpp"
 #include "reading_claims.hpp"
+#include "beside_mail.hpp"
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
@@ -459,6 +460,7 @@ private:
         int32_t out[basalt::kernels::kVerifyMaxT] = {};
         int rows{};
         int segs{};
+        uint64_t ticket{};   ///< the GDN fold's ticket of the last window (Verifier::fold_ticket)
         bool commit_open{};
         bool unkept{};   ///< a staged window of this chain is not kept yet (decode_kept): its verifiers and picks are still read
     };
@@ -706,6 +708,7 @@ private:
         return !solo_off_ && !solo() && stages.empty() && (turns || (slots_running_ <= 1 && !read_others_));
     }
     bool solo_enter(int b, int64_t pos);
+    std::string solo_err_{};   ///< why solo_enter refused with an error (a settle failed) rather than a routing decision
     void solo_leave(std::string& e);
     basalt::core::SessionState* solo_bound_ = nullptr;
     basalt::core::SessionState* tp_solo_bound_ = nullptr;
@@ -765,6 +768,11 @@ private:
     bool drop_shared_slot(int b, std::string& e);
     basalt::model::Result zero_slot(int b, int64_t keep_cells = -1);
     basalt::model::Result slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells);
+    /// The slot's GDN state current before another path reads (`writes` false) or writes it (the GDN fold): its pending
+    /// rows replayed; refused while the state is indeterminate or being restored.
+    bool gdn_current(int b, const char* why, bool writes, std::string& e);
+    bool slot_restore_begin(int b, std::string& e);
+    int fold_selftest(const std::vector<Session*>& ss);   ///< slot check build (fold_selftest.cpp)
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     bool trims_due() const;
@@ -814,6 +822,20 @@ private:
     std::string info_words();
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
     ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
+    // ---- a prompt chunk read beside the windows
+    BesideMail mail_{};                  ///< the chunk's work that runs on the serving thread (beside_mail.hpp)
+    std::atomic<bool> beside_busy_{false};   ///< the chunk's worker runs the prompt path's layers, or is about to (set on the serving thread)
+    std::string beside_why_ = "unset";    ///< why the last chunk read between rounds ("" beside them): logged when it changes
+    /// Whether a chunk of a read beside running slots may read beside their windows: one card, every expert of every layer
+    /// in its slot on the card now, the K/V on the card, no expert move in flight, the read's buffers in free memory of its own, no MTP drafter,
+    /// no adapter on the request and no picture in the part of the slot the read keeps. Else `why` names the first condition that failed.
+    /// b: the reading slot (-1: none in hand), reading from `from` (its pictures at or past it are dropped)
+    bool read_beside_ok(std::string& why, int b = -1, int64_t from = INT64_MAX);
+    /// Logs where a chunk read while other slots run goes ("": beside their windows, else why between them), when it changes.
+    void note_beside(const std::string& why);
+    /// A chunk read beside the windows (session.cpp's prefill_chunk with `r.beside`, on the worker): only the prompt
+    /// path's layers run on this thread. 0: read; else an error in `e`.
+    int64_t slot_read_beside(int b, const basalt::model::PrefillRequest& r, bool first_part, std::string& e);
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
     // Retry a single card's incomplete cache regrow periodically while evicted experts wait for slots.

@@ -9,6 +9,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "bench_mma_peak.hpp"
 #include "conv_prompt_parity.hpp"
@@ -389,7 +390,8 @@ void test_sdsa(KvFmt fmt) {
     float* d_q = dev(q);
     int32_t *d_qp = dev(qpos), *d_sel = dev(sel);
     const float scale = 1.0f / 16.0f;
-    void* scr = zeros<uint8_t>(attn_scratch_bytes(R, heads, topk, P));
+    constexpr int64_t score_cap = (int64_t) R * P;
+    void* scr = zeros<uint8_t>(std::max(score_cap * sizeof(float), attn_scratch_bytes(R, heads, topk, P)));
     float* d_o = zeros<float>((size_t) R * heads * D);
     sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, P, scr, d_o, nullptr);
     const auto o = host(d_o, (size_t) R * heads * D);
@@ -526,6 +528,30 @@ void test_sdsa(KvFmt fmt) {
             const bool rows_same = host(d_o6, (size_t) R * heads * D) == o3;
             std::printf("sdsa_attend with a row table: %s\n", rows_same ? "the same bits" : "DIFFER");
             expect(rows_same, "sdsa_attend row table");
+            // Prepared random queries and both cache layouts. Check the selected rows through final attention,
+            // not just as a set: every split must reproduce the corresponding independent attention's bits.
+            const IdxSeg segs[] = {{&c, 0, 1, 64}, {&c2, 1, 2, 128}, {&c, 3, 3, P}};
+            int32_t* picks = zeros<int32_t>((size_t) R * topk);
+            int32_t* alone = zeros<int32_t>((size_t) R * topk);
+            for (const IdxSeg& sg : segs) {
+                const int b = sg.row0;
+                idx_scores(d_qf + b * ih * kIdxDim, d_qw + b * ih, d_qp + b, sg.rows, ih, topk, *sg.cache,
+                           sg.keys, d_sc, P, nullptr);
+                idx_topk(d_sc, P, d_qp + b, sg.rows, topk, sg.keys, alone + b * topk, nullptr, nullptr);
+                sdsa_attend(d_q + b * heads * D, heads * D, d_qp + b, alone + b * topk, sg.rows, heads, topk,
+                            scale, *sg.cache, sg.keys, scr, d_o + b * heads * D, nullptr);
+            }
+            // Selection finishes reading the score tile before row-table attention reuses it for partials.
+            {
+                const basalt::kernels::PdlScope pdl(true, true);
+                idx_select_segs(d_qf, d_qw, d_qp, segs, 3, ih, topk, static_cast<float*>(scr), score_cap,
+                                picks, nullptr, nullptr);
+                sdsa_attend(d_q, heads * D, d_qp, picks, R, heads, topk, scale, none, P, scr, d_o6, nullptr, tab);
+            }
+            expect(host(picks, R * topk) == host(alone, R * topk), "segmented indexer selected positions");
+            const auto split = host(d_o, (size_t) R * heads * D), joined = host(d_o6, (size_t) R * heads * D);
+            expect(std::memcmp(split.data(), joined.data(), split.size() * sizeof(float)) == 0, "segmented attention bits");
+            cudaFree(picks); cudaFree(alone);
             for (void* q : {(void*) tab, (void*) d_o6}) cudaFree(q);
             const bool same = o3 == op && o4 == o5 && sc2 == sc;
             std::printf("sdsa cells %lld bytes apart in one range: %s\n", (long long) cs, same ? "the same bits" : "DIFFER");
