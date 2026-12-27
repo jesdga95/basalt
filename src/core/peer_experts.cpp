@@ -3,6 +3,7 @@
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/loader.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/window_clock.hpp"
 
@@ -618,15 +619,34 @@ bool PeerExperts::give_back(const std::vector<std::pair<int32_t, int32_t>>& lent
     if (lent.empty()) return true;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
+    LoadPlan reads;
     for (const auto& [i, slot] : lent) {
         const int64_t l = i / n_expert_, e = i % n_expert_;
+        int fd = -1;
+        uint64_t off = 0;
+        if (src_->file_extent(l, e, fd, off)) {   // no RAM copy: a copy from the mapping would fault its pages in one by one
+            LoadItem it;
+            it.file = reads.file_fd(fd);
+            it.off = off;
+            it.bytes = lay.blob_size(l, e);
+            it.dev = cache_.device_slot(slot);
+            it.device = device_;
+            it.count = 0;   // not part of a start's progress
+            reads.add(it);
+            continue;
+        }
         const uint8_t* b = src_->blob(l, e);
         if (b == nullptr) { err = "peer experts: a lent expert has no host copy"; return false; }
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_size(l, e), cudaMemcpyHostToDevice, refill_),
                 "give back", err))
             return false;
     }
-    return ck(cudaEventRecord(refill_ev_, refill_), "give back event", err);
+    if (!ck(cudaEventRecord(refill_ev_, refill_), "give back event", err)) return false;
+    if (reads.empty()) return true;
+    Loader loader;
+    if (loader.run(reads, err)) return true;
+    err = "peer experts: give back: " + err;
+    return false;
 }
 
 bool PeerExperts::give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err) {
