@@ -55,7 +55,70 @@ void mark_token(const std::string& b, uint8_t& mark) {
     else if (b.find('`') != std::string::npos) mark |= ScriptVocab::kMarkTick;
 }
 
+// Recognise one complete instruction. A language mentioned as the source, in a quote, or in
+// ordinary prose is not evidence that its script should be allowed throughout the answer.
+uint16_t target_script(std::string_view line) {
+    auto next = [&] {
+        const size_t end = line.find(' ');
+        const auto word = line.substr(0, end);
+        line.remove_prefix(end == std::string_view::npos ? line.size() : end + 1);
+        return word;
+    };
+    auto word = next();
+    if (word == "please") word = next();
+    if (word != "translate") return 0;
+    word = next();
+    if (word == "the" || word == "this") word = next();
+    if (word == "following") word = next();
+    if (word == "english") word = next();
+    if (word == "text" || word == "sentence" || word == "phrase" || word == "word") word = next();
+    if (word != "into" && word != "to") return 0;
+    word = next();
+    if (word == "natural" || word == "polite" || word == "formal" || word == "informal") word = next();
+    if (!line.empty()) return 0;
+    if (word == "japanese") return kScriptKana;  // begin also allows Kanji for Kana
+    if (word == "chinese") return kScriptCJK;
+    if (word == "korean") return kScriptHangul;
+    if (word == "russian") return kScriptCyrillic;
+    if (word == "thai") return kScriptThai;
+    if (word == "arabic") return kScriptArabic;
+    if (word == "hebrew") return kScriptHebrew;
+    if (word == "hindi") return kScriptDevanagari;
+    return 0;
+}
+
 }  // namespace
+
+uint16_t translation_script(const int64_t* turn, size_t n, bool has_role,
+                            const std::function<std::string_view(int32_t)>& token_bytes) {
+    // Tokens need not line up with words. Never cross a control token or infer a target from a cut-off prefix.
+    char line[128];
+    size_t len = 0, seen = 0;
+    char boundary = 0;
+    if (has_role && (n == 0 || token_bytes((int32_t) turn[0]) != "user")) return 0;
+    for (size_t i = has_role ? 1 : 0; i < n; ++i) {
+        const auto part = token_bytes((int32_t) turn[i]);
+        if (part.empty()) break;
+        for (char c : part) {
+            if (++seen > sizeof(line)) return 0;
+            if (c == '\t' || c == '\r') c = ' ';
+            if (boundary == '.') return c == ' ' || c == '\n' ? target_script({line, len}) : 0;
+            if (boundary == '(') return (unsigned char) c >= 0x80 ? target_script({line, len}) : 0;
+            if (c == '\n' && !len) continue;
+            if (c == ':' || c == '!' || c == '\n') return target_script({line, len});
+            if (c == '.' || (c == '(' && len && line[len - 1] == ' ')) {
+                boundary = c;
+                continue;
+            }
+            if (c == ' ' && (!len || line[len - 1] == ' ')) continue;
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (!len && c != 'p' && c != 't') return 0;
+            if (c != ' ' && (c < 'a' || c > 'z')) return 0;
+            line[len++] = c;
+        }
+    }
+    return boundary == '(' ? 0 : target_script({line, len});
+}
 
 uint16_t classify_utf8_scripts(std::string_view text) {
     uint16_t mask = 0;

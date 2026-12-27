@@ -42,6 +42,10 @@ inline constexpr uint16_t kAllGuardedScripts =
 /// Returns the ScriptMask bits present in UTF-8 `text`.
 uint16_t classify_utf8_scripts(std::string_view text);
 
+/// Requested target script of a leading English translation directive. The turn starts after the opener.
+uint16_t translation_script(const int64_t* turn, size_t n, bool has_role,
+                            const std::function<std::string_view(int32_t)>& token_bytes);
+
 /// Per-vocabulary script bitmask + bounded, thread-safe bias vector cache (shared across slots).
 class ScriptVocab {
 public:
