@@ -88,6 +88,37 @@ void leave_background_priority_case() {
                         back.MemoryPriority == MEMORY_PRIORITY_NORMAL;
     check(raised, "leave_background_priority raises a low memory priority to normal");
 
+    // a low I/O priority (what Task Scheduler gives a task) is raised to normal, while an idle class leaves it low
+    using NtQueryInfoFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    using NtSetInfoFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG);
+    constexpr ULONG kProcessIoPriority = 33;
+    constexpr ULONG kIoPriorityLow = 1;
+    constexpr ULONG kIoPriorityNormal = 2;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto query = ntdll ? reinterpret_cast<NtQueryInfoFn>(GetProcAddress(ntdll, "NtQueryInformationProcess")) : nullptr;
+    auto set = ntdll ? reinterpret_cast<NtSetInfoFn>(GetProcAddress(ntdll, "NtSetInformationProcess")) : nullptr;
+    ULONG orig_io = kIoPriorityNormal;
+    const bool io_read = query && set && query(self, kProcessIoPriority, &orig_io, sizeof orig_io, nullptr) == 0;
+    if (io_read) {
+        ULONG io_low = kIoPriorityLow, io_back = 0;
+        const bool io_raised = set(self, kProcessIoPriority, &io_low, sizeof io_low) == 0 &&
+                               SetPriorityClass(self, NORMAL_PRIORITY_CLASS) &&
+                               leave_background_priority() &&
+                               query(self, kProcessIoPriority, &io_back, sizeof io_back, nullptr) == 0 &&
+                               io_back == kIoPriorityNormal;
+        check(io_raised, "leave_background_priority raises a low I/O priority to normal");
+
+        io_low = kIoPriorityLow;
+        io_back = 0;
+        const bool io_kept = set(self, kProcessIoPriority, &io_low, sizeof io_low) == 0 &&
+                             SetPriorityClass(self, IDLE_PRIORITY_CLASS) &&
+                             !leave_background_priority() &&
+                             query(self, kProcessIoPriority, &io_back, sizeof io_back, nullptr) == 0 &&
+                             io_back == kIoPriorityLow;
+        check(io_kept, "leave_background_priority leaves a low I/O priority under an idle class");
+        set(self, kProcessIoPriority, &orig_io, sizeof orig_io);
+    }
+
     // the process is left where it started: the raise is the engine's to make, the test undoes its own
     SetPriorityClass(self, orig_class);
     if (memory_read) SetProcessInformation(self, ProcessMemoryPriority, &orig_memory, sizeof orig_memory);

@@ -206,6 +206,26 @@ bool leave_background_priority() {
         mp.MemoryPriority = MEMORY_PRIORITY_NORMAL;
         if (SetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp)) raised = true;
     }
+    // a scheduled task's reads and writes also start at low priority, which neither raise above clears
+    using NtQueryInfoFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    using NtSetInfoFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG);
+    constexpr ULONG kProcessIoPriority = 33;
+    constexpr ULONG kIoPriorityNormal = 2;
+    if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+        auto query = reinterpret_cast<NtQueryInfoFn>(GetProcAddress(ntdll, "NtQueryInformationProcess"));
+        auto set = reinterpret_cast<NtSetInfoFn>(GetProcAddress(ntdll, "NtSetInformationProcess"));
+        if (query != nullptr && set != nullptr) {
+            ULONG io = 0;
+            if (query(self, kProcessIoPriority, &io, sizeof io, nullptr) == 0 && io < kIoPriorityNormal) {
+                ULONG want = kIoPriorityNormal;
+                if (set(self, kProcessIoPriority, &want, sizeof want) == 0 &&
+                    query(self, kProcessIoPriority, &io, sizeof io, nullptr) == 0 &&
+                    io == kIoPriorityNormal) {
+                    raised = true;
+                }
+            }
+        }
+    }
     return raised;
 }
 
