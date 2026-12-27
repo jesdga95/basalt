@@ -740,13 +740,16 @@ void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in,
     const int ct = ncols <= 8 ? 1 : ncols <= 16 ? 2 : 4;
     const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) n_groups,
                     (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
-    const dim3 threads(256);
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    if (ct == 1) launch_pdl(mx_mmvq_grouped_kernel<TY, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
-    else if (ct == 2) launch_pdl(mx_mmvq_grouped_kernel<TY, 2>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
-    else launch_pdl(mx_mmvq_grouped_kernel<TY, 4>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+    // long rows take 16 warps a block, as in launch()
+    if (ct <= 2 && n_in / 32 >= 128) {
+        if (ct == 1) launch_pdl(mx_mmvq_grouped_kernel<TY, 1, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+        else launch_pdl(mx_mmvq_grouped_kernel<TY, 2, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+    } else if (ct == 1) launch_pdl(mx_mmvq_grouped_kernel<TY, 1>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+    else if (ct == 2) launch_pdl(mx_mmvq_grouped_kernel<TY, 2>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+    else launch_pdl(mx_mmvq_grouped_kernel<TY, 4>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, n_groups, ncols);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) basalt::throw_runtime("native MXFP8 grouped MMVQ launch: %s", cudaGetErrorString(e));
 }
