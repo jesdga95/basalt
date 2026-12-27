@@ -105,8 +105,8 @@ void parity_routed_validation() {
     auto& down = add("ffn_down_exps.weight", {kFF, kIn, all}, GGML_TYPE_IQ2_XXS);
     auto& router = add("ffn_gate_inp.weight", {kIn, all}, 0);
     auto& bias = add("exp_probs_b.bias", {all}, 0);
+    const auto find = [&](const std::string& n) -> const basalt::TensorInfo* { return &tensors.at(n); };
     const auto rejects = [&](const std::vector<int>& ids, const char* why) {
-        const auto find = [&](const std::string& n) -> const basalt::TensorInfo* { return &tensors.at(n); };
         bool touched = false;
         const auto alloc = [&](void**, size_t) { touched = true; return false; };
         const auto queue = [&](uint64_t, size_t, void*) { touched = true; };
@@ -134,6 +134,31 @@ void parity_routed_validation() {
     bias.shape = {all};
     for (const auto& ids : {std::vector<int>{}, {-1}, {all}, {0, 0}, {2, 1}})
         ok = rejects(ids, "kept experts") && ok;
+
+    // Reserve address space for the loader's actual row offsets, without uploading or touching the rows.
+    for (const int count : {32, 64, 96, all}) {
+        std::vector<int> ids;
+        for (int i = 0; i < count; ++i) ids.push_back(i);
+        for (const auto type : {GGML_TYPE_MXFP4, GGML_TYPE_IQ2_XXS}) {
+            tensors.at("ffn_gate_exps.weight").type = up.type = down.type = type;
+            size_t requested = 0;
+            std::vector<std::unique_ptr<uint8_t[]>> storage;
+            const auto alloc = [&](void** dst, size_t bytes) {
+                storage.push_back(std::make_unique_for_overwrite<uint8_t[]>(bytes));
+                *dst = storage.back().get();
+                requested += bytes;
+                return true;
+            };
+            const auto queue = [](uint64_t, size_t, void*) {};
+            dspark_detail::RoutedWeights weights;
+            err.clear();
+            const size_t one = type == GGML_TYPE_MXFP4 ? kFF * mxfp4_row_bytes(kIn) : (size_t) kIn * kFF / 256 * 66;
+            const size_t pad = type == GGML_TYPE_MXFP4 ? kMxfp4Pad : 0;
+            const size_t expected = 3 * (count * one + pad) + count * (kIn + 1) * sizeof(float);
+            ok = dspark_detail::dspark_place_routed(weights, "", ids, find, alloc, queue, err) &&
+                 requested == expected && ok;
+        }
+    }
     std::printf("%-22s %s\n", "DSpark routed validation", ok ? "ok" : "FAIL");
     if (!ok) ++failures;
 }
@@ -238,6 +263,12 @@ void parity_iq2_load(cudaStream_t stream, const std::vector<uint8_t>& experts, c
         ++failures;
         return;
     }
+    size_t allocated = 0;
+    for (const auto& allocation : fixture.allocations) allocated += allocation->n;
+    const size_t routers = 2 * (size_t) kept * (kIn + 1) * sizeof(float);
+    const size_t mx_bytes = 3 * (mx_row * kept + kMxfp4Pad);
+    const size_t iq_bytes = 3 * (size_t) kept * kIn * kFF / 256 * 66;
+    expect_bits("mixed allocation bytes", allocated == routers + mx_bytes + iq_bytes);
     const auto matches = [](const void* dev, const void* src, size_t bytes) {
         std::vector<uint8_t> actual(bytes);
         check(basalt::core::device_copy(actual.data(), dev, bytes, cudaMemcpyDeviceToHost), "routed load download");
