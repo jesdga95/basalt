@@ -125,6 +125,17 @@ int main() {
         CHECK(!stq_file_reader_allowed(2, false, true));
         CHECK(!stq_file_reader_allowed(1, false, false));
         CHECK(!stq_file_reader_allowed(0, false, true));
+        // Single-card and peer-tier main cards (cards == 1) may use moe_iq on uniform non-STQ layers;
+        // split mode (cards > 1), invalid card counts, EXL3/STQ layers, and per-expert layers retain MMQ.
+        CHECK(iq_prefill_allowed(1, false, false));
+        CHECK(!iq_prefill_allowed(2, false, false));
+        CHECK(!iq_prefill_allowed(4, false, false));
+        CHECK(!iq_prefill_allowed(0, false, false));
+        CHECK(!iq_prefill_allowed(-1, false, false));
+        CHECK(!iq_prefill_allowed(1, true, false));
+        CHECK(!iq_prefill_allowed(1, false, true));
+        CHECK(!iq_prefill_allowed(2, true, false));
+        CHECK(!iq_prefill_allowed(2, false, true));
         const uint64_t stq_slot = 11ull * (1ull << 20);
         const int stq_pieces = file_pieces(stq_slot, page);
         CHECK(stq_pieces < kRingPieces);

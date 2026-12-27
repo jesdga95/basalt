@@ -100,11 +100,7 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
         }
         sc.stq_gu = alloc((size_t) kStqChunkRows * 2 * F * 4, ok);
         sc.stq_fused_scr = alloc(bk::exl3_expert_scratch_bytes(kStqFusedRows, L, F), ok);
-        for (int i = 0; i < 2; ++i) {   // one expert's blob per slot, on the card and in pinned memory for the pack reads
-            sc.stq_stage_dev[i] = (uint8_t*) alloc(stride, ok);
-            if (ok && cudaMallocHost((void**) &sc.stq_stage_host[i], stride) == cudaSuccess) sc.pinned.push_back(sc.stq_stage_host[i]);
-            else ok = false;
-        }
+        for (uint8_t*& b : sc.stq_stage_dev) b = (uint8_t*) alloc(stride, ok);   // one expert's blob per slot
         const size_t fpin = sizeof(StqFusedPlan) * (size_t) 2 * g_.n_expert;
         sc.stq_fused_plan = (StqFusedPlan*) alloc(fpin, ok);
         if (ok && cudaHostAlloc((void**) &sc.h_stq_fused_plan, fpin, cudaHostAllocPortable) == cudaSuccess)
@@ -149,10 +145,7 @@ void Session::adopt(Scratch& sc) {
     stq_fused_scr_ = sc.stq_fused_scr;
     stq_fused_plan_ = sc.stq_fused_plan;
     h_stq_fused_plan_ = sc.h_stq_fused_plan;
-    for (int i = 0; i < 2; ++i) {
-        stq_stage_[i].blobs = sc.stq_stage_dev[i];
-        stq_stage_host_[i] = sc.stq_stage_host[i];
-    }
+    for (int i = 0; i < 2; ++i) stq_stage_[i].blobs = sc.stq_stage_dev[i];
 }
 
 // The buffers for `R` rows; false (with nothing left allocated) when the card has no room. With `count` it allocates nothing and
@@ -408,6 +401,18 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     }
     cudaDeviceSynchronize();
     return true;
+}
+
+// Whether the current card holds `need` more bytes (ctxp::chunk_fits): always, short of a paging driver. The prompt may take
+// from --vram-reserve-mib, which covers its scratch, as an allocation does elsewhere, but not from the driver's stall floor.
+bool Session::vram_fits(uint64_t need, bool last_resort) {
+    const bool paging = basalt::platform::gpu_memory_pages();
+    size_t avail = 0;
+    if (paging && basalt::core::gpu_mem_info_after_reserve(basalt::core::kPagedRuntimeFloor, &avail, nullptr) != cudaSuccess) {
+        cudaGetLastError();
+        return true;   // no reading: the allocation decides
+    }
+    return ctxp::chunk_fits(paging, need, avail, last_resort);
 }
 
 // The session's row buffers are `b`'s from here on.

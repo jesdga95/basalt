@@ -746,11 +746,11 @@ class FromExl3Test(unittest.TestCase):
         w.close()
         return path
 
-    def convert(self, base, out="out.basalt", ngram_from_base=False, ngram=True):
+    def convert(self, base, out="out.basalt", ngram_from_base=False, ngram=True, force=True):
         if ngram is not True:   # a checkpoint without the n-gram file
             (self.ck / E.NGRAM_FILE).unlink(missing_ok=True)
         (self.ck / "model-00001-of-00001.safetensors").write_bytes(b"shard")
-        a = types.SimpleNamespace(out=str(self.t / out), sections_from=str(base), exl3=str(self.ck), force=True, dense_q8_0=False,
+        a = types.SimpleNamespace(out=str(self.t / out), sections_from=str(base), exl3=str(self.ck), force=force, dense_q8_0=False,
                                   ngram_from_base=ngram_from_base, chat_template=None, name=None, workers=1)
         with contextlib.ExitStack() as st:
             for obj, attr, val in ((E, "Exl3Checkpoint", FakeCheckpoint), (E, "Exl3Experts", FakeExperts),
@@ -768,6 +768,27 @@ class FromExl3Test(unittest.TestCase):
         meta = json.loads(m.read("meta"))
         g = m.read("gguf")
         return meta, lambda n: g[meta["tensors"][n]["offset"]:meta["tensors"][n]["offset"] + meta["tensors"][n]["bytes"]]
+
+    def test_exl3_preserves_another_writers_stage(self):
+        base = self.base()
+        other = self.t / "out.basalt.partial"
+        other.write_bytes(b"another writer")
+        self.convert(base, ngram=False, force=False)
+        self.assertEqual(other.read_bytes(), b"another writer")
+
+    def test_exl3_refuses_a_destination_claimed_while_writing(self):
+        base = self.base()
+        out = self.t / "out.basalt"
+        close = ModelWriter.close
+
+        def claim(writer):
+            close(writer)
+            out.write_bytes(b"already published")
+
+        with mock.patch.object(ModelWriter, "close", claim), self.assertRaisesRegex(SystemExit, "exists"):
+            self.convert(base, ngram=False, force=False)
+        self.assertEqual(out.read_bytes(), b"already published")
+        self.assertFalse(list(self.t.glob("*.partial")))
 
     def test_the_checkpoints_table_follows_its_bias_after_the_dense_tensors(self):
         rows, bias = make_ngram(self.ck / E.NGRAM_FILE, k=3)
@@ -920,7 +941,7 @@ class ConvertDispatchTest(unittest.TestCase):
                 r = self.run_convert(*other, "--out", str(out), "--exl3", str(t / "ck"))
                 self.assertEqual(r.returncode, 2, other)
                 self.assertIn("--exl3 takes", r.stderr, other)
-                self.assertFalse(out.exists() or Path(str(out) + ".partial").exists())
+                self.assertFalse(out.exists() or list(t.glob("*.partial")))
             self.assertEqual(base.read_bytes(), b"")
 
 

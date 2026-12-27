@@ -883,10 +883,15 @@ const inputs = { "#p-in": { value: "2.5", focus() {}, placeholder: "" }, "#p-out
   "#p-cw": { value: "", placeholder: "" }, "#p-ch": { value: "0.5", placeholder: "" } };
 const form = { onsubmit: null };
 const msgEl = { textContent: "", className: "" };
-const resetBtn = { textContent: "", setAttribute() {}, classList: { contains: () => false, add() {}, remove() {} } };
+let armed = false;
+const resetBtn = { textContent: "", setAttribute() {},
+  classList: { contains: () => armed, add() { armed = true; }, remove() { armed = false; } } };
 const dlg = {
   id: "", className: "", innerHTML: "",
-  addEventListener() {}, showModal() { dlgState.shown++; }, close() { dlgState.closed++; },
+  addEventListener(name, fn) { this["on" + name] = fn; },
+  showModal() { this.open = true; dlgState.shown++; },
+  close() { this.open = false; dlgState.closed++; this.onclose(); },
+  querySelectorAll: sel => sel === "input" ? Object.values(inputs) : [resetBtn],
 };
 ctx.document.body = { append(x) { created.push(x); } };
 ctx.document.createElement = tag => tag === "dialog" ? dlg : el();
@@ -904,7 +909,7 @@ ctx.fetch = async (path, opts) => {
 };
 vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrapApp(process.argv[2]) + `
   globalThis.run = async () => {
-    openPricing();
+    openPricing("A", { requests: 12 });
     let prevented = false;
     inputs["#p-in"].value = "3.25";
     inputs["#p-out"].value = "12.5";
@@ -912,8 +917,38 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     inputs["#p-ch"].value = "0.75";
     form.onsubmit({ preventDefault() { prevented = true; } });
     for (let i = 0; i < 10; i++) await Promise.resolve();
-    return { html: dlg.innerHTML, shown: dlgState.shown, closed: dlgState.closed, prevented, posts };
-  };`, Object.assign(ctx, { inputs, form, dlg, posts, dlgState }));
+    const saved = { html: dlg.innerHTML, shown: dlgState.shown, closed: dlgState.closed, prevented, posts: [...posts] };
+    openPricing("A", { requests: 12 });
+    const send = fetch;
+    let release;
+    fetch = (...args) => new Promise(resolve => { release = () => resolve(send(...args)); });
+    const first = savePricing();
+    dlg.close();
+    openPricing("B", { requests: 45 });
+    inputs["#p-in"].value = "21";
+    const blocked = resetBtn.disabled;
+    fetch = send;
+    await savePricing();
+    release();
+    await first;
+    const reopened = [dlg.open, inputs["#p-in"].value, blocked, resetBtn.disabled];
+    resetTotals();
+    await resetTotals();
+    const later = posts.slice(1).map(p => [p.path, p.body.model]);
+    const stale = [];
+    for (const ok of [true, false]) {
+      fetch = () => new Promise(resolve => { release = () => resolve({ ok, json: async () => ({ error: { message: "old" } }) }); });
+      resetTotals();
+      const pending = resetTotals();
+      dlg.close();
+      openPricing("C", { requests: 18 });
+      dlg.onclose();     // delayed close from the previous opening
+      release();
+      await pending;
+      stale.push([pricing.model, lastTotals.requests, msgEl.textContent, resetBtn.disabled]);
+    }
+    return { ...saved, reopened, later, stale };
+  };`, Object.assign(ctx, { inputs, form, dlg, posts, dlgState, resetBtn, msgEl }));
 ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
 """
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
@@ -926,11 +961,15 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
         self.assertIn('<button type="submit" class="price-save"', o["html"])
         self.assertNotIn('<button type="button" class="price-save"', o["html"])
         self.assertTrue(o["prevented"])
+        self.assertEqual(o["stale"], [["C", 18, "", False]] * 2)
+        self.assertEqual(o["reopened"], [True, "21", True, False])
+        self.assertEqual(o["later"], [["api/pricing", "A"], ["api/totals-reset", "B"]])
         self.assertEqual((o["shown"], o["closed"]), (1, 1))
         self.assertEqual(o["posts"], [{
             "path": "api/pricing",
             "method": "POST",
             "body": {
+                "model": "A",
                 "cost_input_per_million": 3.25,
                 "cost_output_per_million": 12.5,
                 "cost_cache_write_per_million": None,

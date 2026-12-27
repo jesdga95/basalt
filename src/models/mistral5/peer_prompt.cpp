@@ -432,35 +432,6 @@ const float* PeerPrompt::merge_held(int rows, const float* norm, float eps, cuda
     return partial_main_;
 }
 
-void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
-    const int LT = m_.geo().n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
-}
-
-void PromptPath::experts(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out,
-                         cudaStream_t st, bool lat_ready) {
-    const Geometry& g = m_.geo();
-    const int NE = g.n_expert;
-    if (!lat_ready) quantize_latent(lat, rows, st);
-    if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);   // (no second card)
-    const int32_t* local_ids = peer_ ? peer_->launch(l, route_act_, ids, rw, rows, st) : ids;
-    if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
-    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, local_ids, rows,
-                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
-    if (l == 0) pass_rows_ += rows;
-    if (staging_ && !hold_ && l + 1 == g.n_moe && pass_timed_ && cudaEventRecord(pass_ev_[1], st) == cudaSuccess) timed_rows_ = pass_rows_;
-    if (staging_ && !hold_) {
-        cudaEventRecord(done_[l % banks_], st);   // only the last chunk releases the layer's staging
-        // Let the first sort and products launch before another transfer can block their first use.
-        if (l + 1 < g.n_moe) {
-            std::string err;
-            if (!issue(l + 1, rows, err)) throw std::runtime_error(err);
-        }
-    }
-}
-
 bool PromptPath::hold(int l, const float* ex_rows, const float* rw, int rows, cudaStream_t st) {
     return peer_ && peer_->hold_main(l, ex_rows, rw, rows, st);
 }

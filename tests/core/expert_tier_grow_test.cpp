@@ -1,9 +1,11 @@
-// tests/core/expert_tier_grow_test.cpp - async ExpertCache zeroing, whole-expert bulk restore/seed above kMaxPending,
-// reclaim(restore=false)+grow_start ordering, and two-card overlapped grow_start/grow_finish.
+// tests/core/expert_tier_grow_test.cpp - async ExpertCache zeroing, visits beside the lookups of the window before,
+// whole-expert bulk restore/seed above kMaxPending, reclaim(restore=false)+grow_start ordering, and two-card overlapped
+// grow_start/grow_finish.
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -21,6 +23,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace basalt;
@@ -77,6 +80,8 @@ bool verify_all_resident(core::ExpertTier& tier, int dev, const std::vector<uint
 }
 
 }  // namespace
+
+#include "expert_tier_visits.hpp"
 
 int main() {
     int n_dev = 0;
@@ -186,6 +191,30 @@ int main() {
         CHECK(tier.lookup(0, ids, 2, lk, err) && lk.reading[0] && lk.reading[1]);
         CHECK(tier.await_reads(err) && resident() == before);
         CHECK(lk.host[0] && lk.host[0] == lk.host[1] && std::memcmp(lk.host[0], data.data() + offset + good * blob, blob) == 0);
+
+        // A visit reports the failed read itself, and the next one reads into the place it left vacant.
+        spec.visit_reads = true;
+        core::ExpertTier visits(spec);
+        core::LoadPlan plan2;
+        const bool ready = visits.open({}, h_rows, plan2, err) && loader.run(plan2, err) && visits.attach(err);
+        CHECK(ready);
+        if (!ready) return 1;
+        CHECK(visits.visit_reads() == !core::current_device_unified_memory());
+        if (visits.visit_reads()) {
+            const auto places = [&] {
+                int count = 0;
+                for (const int32_t place : visits.ram_table()) count += place >= 0;
+                return count;
+            };
+            const int held = places();
+            bool reading[1], landed[1];
+            CHECK(visits.visit(0, &bad, 1, reading, err) && reading[0]);
+            CHECK(visits.next_landed(reading, landed, 1, err) == -1 && places() == held - 1);
+            CHECK(visits.visit(0, &good, 1, reading, err) && reading[0]);
+            CHECK(visits.next_landed(reading, landed, 1, err) == 1 && landed[0] && places() == held);
+            CHECK(visits.next_landed(reading, landed, 1, err) == 0);
+            CHECK(std::memcmp(visits.host_blob(0, good), data.data() + offset + good * blob, blob) == 0);
+        }
     }
 
     // The tiny tiers below reserve all but their target base from device_memory(). On a shared
@@ -338,6 +367,23 @@ int main() {
         CHECK(!tier.reclaim(err, /*restore=*/true, &no_room));
         CHECK(!fail_bulk_sync && !no_room && !err.empty());
 #endif
+    }
+
+    // 3b. Windows whose computing thread reads their misses (visit) while this one learns the window before, each layer behind
+    // its merge, with the ext slots closed and opened again between some: every expert computed, every card slot and every
+    // RAM place has the file's bytes.
+    {
+        auto spec = make_spec(0, /*keep_homes=*/true, "test-visit-reads");
+        spec.visit_reads = true;
+        spec.diag_tier_ram = 12;
+        spec.diag_tier_vram = 2 * kBaseTarget;
+        auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
+        if (!open_with_ext(tier, 0, /*keep_homes=*/true)) return 1;
+        CHECK(tier.visit_reads() == !core::current_device_unified_memory());
+        if (tier.visit_reads()) {
+            CHECK(tier.slots() == kLayers * 2 * kBaseTarget);
+            check_visits(tier, data, blob);
+        }
     }
 
     // 4. Two-card overlapped grow_start/grow_finish.
