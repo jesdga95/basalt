@@ -505,7 +505,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                 pre_ab = did_sl && can_preab_next;
             };
 
-            SpCtx c{m_, p, tp_->rk[1 - rank], rank, st, sync, bk::TpSpPlan{}, 0, 0, rgs, rgconv, caches};
+            SpCtx c{m_, p, tp_->rk[1 - rank], rank, st, sync, bk::TpSpPlan{}, 0, 0, 0, rgs, rgconv, caches};
             if (sp && !sp_run_blocks(c, blocks, pf_start_bi, sp_plans, sp_kbs, sp_pos_ends, sync_stop, er)) return false;
             for (int bi = 0; !sp && bi < (int) blocks.size(); ++bi) {
                 if (sync_stop()) {
