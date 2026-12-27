@@ -419,7 +419,7 @@ void Engine::room_take() {
     // A single card retries while its slots still need their experts, including failed refills after a successful map.
     const bool was_short = regrow_short_;
     regrow_short_ = stages.empty() && xcache.segmented() && !vram_evicted.empty() &&
-                    (xcache.mapped_bytes() < xcache.full_bytes() || regrow_refill_due(vram_evicted, xcache.slots()));
+                    (xcache.mapped_bytes() < xcache.full_mapped_bytes() || regrow_refill_due(vram_evicted, xcache.slots()));
     if (regrow_short_ && (!was_short || regrow_wait_ <= 0)) regrow_wait_ = kRegrowRetryRounds;
     if (was_short && !regrow_short_)
         basalt::log::info("basalt serve", "elastic KV: the expert cache is whole again after a deferred regrow (%lld slots)",

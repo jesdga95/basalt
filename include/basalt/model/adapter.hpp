@@ -182,6 +182,10 @@ struct PrefillImageSpan {
     const float* rows = nullptr;          ///< n_rows * n_embd host FP32 embedding rows
     int n_rows = 0;
     ImageGrid grid{};
+
+    bool same_shape(const PrefillImageSpan& b) const {
+        return n_rows == b.n_rows && grid.nx == b.grid.nx && grid.ny == b.grid.ny && grid.w == b.grid.w && grid.h == b.grid.h;
+    }
 };
 
 /// Counts are relative to the current text or image span. Callbacks live only for that call.
@@ -258,6 +262,8 @@ public:
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
     virtual bool prefill_mixed_images() const { return false; }
+    /// True when the session may accept complete adjacent pictures through prefill_image_group.
+    virtual bool prefill_image_groups() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
     virtual int prefill_mixed_chunk_rows() const { return 0; }
     /// True when prefill_chunk takes pictures wherever they lie among its tokens, also part of one: the server then cuts,
@@ -674,6 +680,12 @@ public:
                                       const PrefillCallbacks& = {}) {
         (void) rows; (void) n_rows; (void) pos; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
+    }
+    /// Adjacent complete pictures of one shape within a checkpoint interval. NotImplemented means no session state changed and the
+    /// caller may feed the first picture through prefill_embeddings.
+    virtual Result prefill_image_group(const PrefillImageSpan* images, int n_images, const PrefillCallbacks& = {}) {
+        (void) images; (void) n_images;
+        return {Status::NotImplemented, "this model does not group picture prefills"};
     }
 };
 
