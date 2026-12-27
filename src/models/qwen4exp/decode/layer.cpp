@@ -194,7 +194,8 @@ uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t s
         for (uint64_t sz : sizes) b += arr(sz * (uint64_t) (states * per[0]), 0);
         if (pooled_grouped) {
             b += arr(row * (uint64_t) states, 2 * row * (uint64_t) states);
-            if (q8_on) b += arr(q8_row * (uint64_t) states, 2 * q8_row * (uint64_t) states);
+            if (q8_on) b += arr(q8_row * (uint64_t) states,
+                                (uint64_t) basalt::kernels::kQsaDecQ8ChunkBlocks * q8_row * (uint64_t) states);
         }
     } else {
         for (uint64_t pb : kv) b += (uint64_t) states * arr(pb, 0);
@@ -340,7 +341,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         if (q8_on) {
                             const uint64_t q8w = q8_row * (uint64_t) grp->layers;
                             stride.push_back(q8w);
-                            tails.push_back(2 * q8w);
+                            tails.push_back((uint64_t) basalt::kernels::kQsaDecQ8ChunkBlocks * q8w);
                         }
                     }
                     KvArena* ga = new KvArena();
@@ -451,7 +452,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.idx_pooled_arena = a;
         }
         if (q8_grouped) {
-            st.idx_q8 = grp->arena->array((size_t) grp->pooled_q8) + (uint64_t) q8_tenant * q8_row;
+            st.idx_q8 = grp->arena->array((size_t) grp->pooled_q8) +
+                        (uint64_t) q8_tenant * (uint64_t) basalt::kernels::kQsaDecQ8ChunkBlocks * q8_row;
             st.idx_q8_stride = (int64_t) q8_row * grp->layers;
             st.idx_q8_arena = grp->arena;
         } else if (q8_on) {

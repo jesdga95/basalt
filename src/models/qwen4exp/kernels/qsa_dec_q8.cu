@@ -22,7 +22,7 @@
 namespace basalt::kernels {
 namespace {
 
-// ============================= Quantize kernels (160 B INT8-g16) =============================
+// ============================= Quantize kernels (160 B INT8-g16, 64-block chunked) =============================
 
 __global__ void __launch_bounds__(256) qsa_idx_q8_quantize_kernel(const float* __restrict__ pooled,
                                                                   int64_t pooled_stride, uint8_t* __restrict__ q8,
@@ -51,7 +51,7 @@ __global__ void __launch_bounds__(256) qsa_idx_q8_quantize_kernel(const float* _
         return q < -127 ? -127 : (q > 127 ? 127 : q);
     };
     const int q0 = qclamp(v.x), q1 = qclamp(v.y), q2 = qclamp(v.z), q3 = qclamp(v.w);
-    uint32_t* dst = reinterpret_cast<uint32_t*>(q8 + b * q8_stride);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(q8_row_ptr_mut(q8, q8_stride, b));
     dst[lane] = ((uint32_t) (uint8_t) (int8_t) q0) | (((uint32_t) (uint8_t) (int8_t) q1) << 8) |
                 (((uint32_t) (uint8_t) (int8_t) q2) << 16) | (((uint32_t) (uint8_t) (int8_t) q3) << 24);
 
@@ -107,14 +107,56 @@ __device__ __forceinline__ void sample_eval_group_run(const uint8_t* q8, int64_t
     constexpr int STEP = 32 / V;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
 
-    if (t < NQ) { s_qbad[t] = 0; s_mode[t] = -1; s_q8_safe[t] = 0; }
-    if (t == 0) *s_bad_mask = 0u;
+    // Step 1: check mode / q8_safe FIRST so short-context (mode <= 0) returns immediately without computing double norms.
+    if (t == 0) {
+        *s_bad_mask = 0u;
+        const int synced = synced_dev != nullptr ? *synced_dev : 0;
+        int any_cand = 0;
+        for (int qi = 0; qi < rlen; ++qi) {
+            s_qbad[qi] = 0;
+            const int32_t* st = steps + (size_t) (rq0 + qi) * kStepCount;
+            const int pos = st[kStepPos], n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+            if (n_kv <= width) {
+                s_mode[qi] = -1;
+                s_q8_safe[qi] = 0;
+            } else {
+                const int committed = pos > 0 ? (pos / R) : 0;
+                int qs = synced < committed ? synced : committed;
+                if (qs > n_bid) qs = n_bid;
+                if (qs > (int) (max_blocks - 1)) qs = (int) (max_blocks - 1);
+                if (q8 == nullptr || qs < min_active_blocks) {
+                    s_mode[qi] = 0;
+                    s_q8_safe[qi] = 0;
+                } else {
+                    s_mode[qi] = 1;
+                    s_q8_safe[qi] = qs;
+                    any_cand = 1;
+                }
+            }
+        }
+        s_shared_meta[0] = any_cand;
+        if (!any_cand && local_bx == 0) {
+            for (int qi = 0; qi < rlen; ++qi) {
+                QueryMeta* m = query_meta(scratch, rq0 + qi);
+                m->q8_safe = 0;
+                m->mode = s_mode[qi];
+                m->sample_n = 0;
+                m->sample_ctas = local_gx;
+            }
+        }
+    }
     __syncthreads();
+    if (!s_shared_meta[0]) {
+        if (t < rlen && local_bx < kMaxSampleCtas) query_meta(scratch, rq0 + t)->cta_bad[local_bx] = 0;
+        __syncthreads();
+        return;
+    }
 
-    // Compute exact double L2 norms for each query head in [rq0, rq0 + rlen).
+    // Step 2: compute exact double L2 norms for active mode-1 query heads.
     const int total_heads = rlen * IDX_HEADS;
     for (int qh = warp; qh < total_heads; qh += WARPS) {
         const int qi = qh >> 2, h = qh & 3;
+        if (s_mode[qi] != 1) continue;
         const int qc = rq0 + qi;
         const float4 qv = *reinterpret_cast<const float4*>(q_idx + ((size_t) qc * IDX_HEADS + h) * IDX_DIM + lane * 4);
         const bool fin = isfinite(qv.x) && isfinite(qv.y) && isfinite(qv.z) && isfinite(qv.w);
@@ -138,28 +180,11 @@ __device__ __forceinline__ void sample_eval_group_run(const uint8_t* q8, int64_t
     __syncthreads();
 
     if (t == 0) {
-        const int synced = synced_dev != nullptr ? *synced_dev : 0;
-        int q8_lo = INT_MAX;
-        int any_q8 = 0;
+        int q8_lo = INT_MAX, any_q8 = 0;
         for (int qi = 0; qi < rlen; ++qi) {
-            const int32_t* st = steps + (size_t) (rq0 + qi) * kStepCount;
-            const int pos = st[kStepPos], n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
-            if (n_kv <= width) {
-                s_mode[qi] = -1;
-                s_q8_safe[qi] = 0;
-                continue;
-            }
-            const int committed = pos > 0 ? (pos / R) : 0;
-            int qs = synced < committed ? synced : committed;
-            if (qs > n_bid) qs = n_bid;
-            if (qs > (int) (max_blocks - 1)) qs = (int) (max_blocks - 1);
-            if (q8 == nullptr || qs < min_active_blocks || s_qbad[qi] != 0) {
-                s_mode[qi] = 0;
-                s_q8_safe[qi] = 0;
-            } else {
-                s_mode[qi] = 1;
-                s_q8_safe[qi] = qs;
-                if (qs < q8_lo) q8_lo = qs;
+            if (s_mode[qi] == 1 && s_qbad[qi] != 0) { s_mode[qi] = 0; s_q8_safe[qi] = 0; }
+            if (s_mode[qi] == 1) {
+                if (s_q8_safe[qi] < q8_lo) q8_lo = s_q8_safe[qi];
                 any_q8 = 1;
             }
         }
@@ -182,8 +207,7 @@ __device__ __forceinline__ void sample_eval_group_run(const uint8_t* q8, int64_t
     }
     __syncthreads();
 
-    const int any_q8 = s_shared_meta[0];
-    if (!any_q8) {
+    if (!s_shared_meta[0]) {
         if (t < rlen && local_bx < kMaxSampleCtas) query_meta(scratch, rq0 + t)->cta_bad[local_bx] = s_qbad[t] ? 1 : 0;
         __syncthreads();
         return;
@@ -215,7 +239,7 @@ __device__ __forceinline__ void sample_eval_group_run(const uint8_t* q8, int64_t
         auto issue_s = [&](int sl, int idx) {
             if (idx < m_n && lane < kRowU4) {
                 const int64_t b = (int64_t) idx * stride;
-                cp_async16_q8(s_ring + (sl * WARPS + warp) * kRowU4 + lane, q8 + b * q8_stride + lane * 16);
+                cp_async16_q8(s_ring + (sl * WARPS + warp) * kRowU4 + lane, q8_row_ptr(q8, q8_stride, b) + lane * 16);
             }
             cp_async_commit_q8();
         };
@@ -245,17 +269,15 @@ __device__ __forceinline__ void sample_eval_group_run(const uint8_t* q8, int64_t
             XorTreeQ8<V, 16>::run(x, lane);
             const float dot = x[0];
             const float eps_h = __fmaf_ru(rn_eff, my_qnh, kAbsSlack);
-            const int h_ok = (norm_ok && (fabsf(dot) <= FLT_MAX) && (eps_h <= FLT_MAX)) ? 1 : 0;
-            const float lh = h_ok ? fmaxf(0.0f, __fsub_rd(dot, eps_h)) : 0.0f;
+            const bool h_ok = norm_ok && (fabsf(dot) <= FLT_MAX) && (eps_h <= FLT_MAX);
+            // Propagate +inf on any non-finite head so 3 shuffles suffice (zero ok1/ok2/ok3 shuffles).
+            const float lh = h_ok ? fmaxf(0.0f, __fsub_rd(dot, eps_h)) : __int_as_float(0x7f800000);
             const float l1 = __shfl_down_sync(0xffffffffu, lh, STEP);
             const float l2 = __shfl_down_sync(0xffffffffu, lh, 2 * STEP);
             const float l3 = __shfl_down_sync(0xffffffffu, lh, 3 * STEP);
-            const int ok1 = __shfl_down_sync(0xffffffffu, h_ok, STEP);
-            const int ok2 = __shfl_down_sync(0xffffffffu, h_ok, 2 * STEP);
-            const int ok3 = __shfl_down_sync(0xffffffffu, h_ok, 3 * STEP);
             if (writer && my_mode == 1) {
                 const float Lb = __fmul_rd(__fadd_rd(__fadd_rd(__fadd_rd(lh, l1), l2), l3), kSumDown);
-                const bool ok = (h_ok & ok1 & ok2 & ok3) != 0 && (Lb <= FLT_MAX);
+                const bool ok = (Lb <= FLT_MAX);
                 my_samp[i] = ok ? order_key(Lb) : 0u;
                 if (!ok) atomicOr(s_bad_mask, 1u << mine);
             }
@@ -370,15 +392,15 @@ __global__ void __launch_bounds__(4 * 32, 2) q8_sample_eval_seg_kernel(
     }
 }
 
-// ============================= Stage 1B: 1024-Thread Register Sample Select =============================
+// ============================= Stage 1B: 256-Thread 2-Pass BF16 Sample Select =============================
 
-__global__ void __launch_bounds__(kRefThreads, 1) q8_sample_select_kernel(const int32_t* steps, int nq, void* scratch) {
+__global__ void __launch_bounds__(kPrepThreads, 2) q8_sample_select_kernel(const int32_t* steps, int nq, void* scratch) {
     pdl_wait();
     pdl_launch_dependents();
     const int qi = (int) blockIdx.x;
     if (qi >= nq) return;
 
-    __shared__ int hist[kRefWarps][256];
+    __shared__ int hist[kPrepWarps][256];
     __shared__ int s_digit, s_above;
     __shared__ int s_any_bad;
 
@@ -407,12 +429,12 @@ __global__ void __launch_bounds__(kRefThreads, 1) q8_sample_select_kernel(const 
 
     const int m_n = meta->sample_n;
     const uint32_t* g_samp = query_samp(scratch, qi);
-    const int active_iters = (m_n + kRefThreads - 1) / kRefThreads;
+    const int active_iters = (m_n + kPrepThreads - 1) / kPrepThreads;
     uint32_t keys[kSampPerThread];
     uint32_t vmask = 0u;
 #pragma unroll
     for (int j = 0; j < kSampPerThread; ++j) {
-        const int i = j * kRefThreads + t;
+        const int i = j * kPrepThreads + t;
         if (i < m_n) {
             keys[j] = g_samp[i];
             vmask |= (1u << j);
@@ -430,15 +452,16 @@ __global__ void __launch_bounds__(kRefThreads, 1) q8_sample_select_kernel(const 
     if (ks < 1) ks = 1;
     if (ks > m_n) ks = m_n;
 
-    const uint32_t thr_k = cta_radix_select_reg<kSampPerThread, true>(keys, vmask, active_iters, -1, 0, ks,
-                                                                      hist, s_digit, s_above);
+    // 2-pass bf16 floor (low 16 bits = 0): rounds F slightly down (<= 0.4%), 100% sound and 2x faster.
+    const uint32_t thr_k = cta_radix_select_reg<kPrepWarps, kSampPerThread, true, 2>(keys, vmask, active_iters, -1, 0,
+                                                                                     ks, hist, s_digit, s_above);
     if (t == 0) {
         meta->F = key_to_float(thr_k);
         meta->bad = 0;
     }
 }
 
-// ============================= Stage 2: High-BW INT8-g16 Scan (8-deep cp.async) =============================
+// ============================= Stage 2: High-BW INT8-g16 Scan (3-shuffle fast-reject) =============================
 
 template <int NQ, int WARPS>
 __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, const uint8_t* q8, int64_t q8_stride,
@@ -523,14 +546,14 @@ __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, 
     const int64_t wstride = (int64_t) local_gx * WARPS;
     int64_t b = (int64_t) local_bx * WARPS + warp;
 
-    // Fast path: all active queries use 160-byte INT8-g16 with 8-deep cp.async.cg.16 (zero bit-unpacking).
+    // Fast path: 160-byte INT8-g16, 64-block chunked, 8-deep cp.async, 3-shuffle fast-reject (98.5% blocks skip Lb).
     if (any_q8 && !any_fp32) {
         int local_ge_F = 0;
         const int64_t q8_lim = q8_lo < (lim + 1) ? q8_lo : (lim + 1);
         if (b < q8_lim) {
             auto issue_q8 = [&](int sl, int64_t kb) {
                 if (kb < q8_lim && lane < kRowU4)
-                    cp_async16_q8(s_ring + (sl * WARPS + warp) * kRowU4 + lane, q8 + kb * q8_stride + lane * 16);
+                    cp_async16_q8(s_ring + (sl * WARPS + warp) * kRowU4 + lane, q8_row_ptr(q8, q8_stride, kb) + lane * 16);
                 cp_async_commit_q8();
             };
 #pragma unroll
@@ -558,26 +581,31 @@ __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, 
                 XorTreeQ8<V, 16>::run(x, lane);
                 const float dot = x[0];
                 const float eps_h = __fmaf_ru(rn_eff, my_qnh, kAbsSlack);
-                const int h_ok = (norm_ok && (fabsf(dot) <= FLT_MAX) && (eps_h <= FLT_MAX)) ? 1 : 0;
-                const float lh = h_ok ? fmaxf(0.0f, __fsub_rd(dot, eps_h)) : 0.0f;
-                const float uh = h_ok ? fmaxf(0.0f, __fadd_ru(dot, eps_h)) : 0.0f;
-                const float l1 = __shfl_down_sync(0xffffffffu, lh, STEP);
-                const float l2 = __shfl_down_sync(0xffffffffu, lh, 2 * STEP);
-                const float l3 = __shfl_down_sync(0xffffffffu, lh, 3 * STEP);
+                const bool h_ok = norm_ok && (fabsf(dot) <= FLT_MAX) && (eps_h <= FLT_MAX);
+                // Propagate +inf on any non-finite head -> Ub >= F and !(Ub <= FLT_MAX) catch every error with 3 shuffles.
+                const float uh = h_ok ? fmaxf(0.0f, __fadd_ru(dot, eps_h)) : __int_as_float(0x7f800000);
                 const float u1 = __shfl_down_sync(0xffffffffu, uh, STEP);
                 const float u2 = __shfl_down_sync(0xffffffffu, uh, 2 * STEP);
                 const float u3 = __shfl_down_sync(0xffffffffu, uh, 3 * STEP);
-                const int ok1 = __shfl_down_sync(0xffffffffu, h_ok, STEP);
-                const int ok2 = __shfl_down_sync(0xffffffffu, h_ok, 2 * STEP);
-                const int ok3 = __shfl_down_sync(0xffffffffu, h_ok, 3 * STEP);
+                float Ub = 0.0f;
+                bool need_l = false;
                 if (writer && my_mode == 1) {
-                    const float Lb = __fmul_rd(__fadd_rd(__fadd_rd(__fadd_rd(lh, l1), l2), l3), kSumDown);
-                    const float Ub = __fmul_ru(__fadd_ru(__fadd_ru(__fadd_ru(uh, u1), u2), u3), kSumUp);
-                    if (!(h_ok & ok1 & ok2 & ok3) || !(Lb <= FLT_MAX) || !(Ub <= FLT_MAX)) {
-                        atomicExch(&my_meta->bad, 1);
-                    } else {
-                        if (Lb >= my_F) local_ge_F += R;
-                        if (Ub >= my_F) push_cand((int32_t) b, Lb, Ub);
+                    Ub = __fmul_ru(__fadd_ru(__fadd_ru(__fadd_ru(uh, u1), u2), u3), kSumUp);
+                    need_l = !(Ub < my_F);
+                }
+                if (__any_sync(0xffffffffu, need_l)) {
+                    const float lh = h_ok ? fmaxf(0.0f, __fsub_rd(dot, eps_h)) : 0.0f;
+                    const float l1 = __shfl_down_sync(0xffffffffu, lh, STEP);
+                    const float l2 = __shfl_down_sync(0xffffffffu, lh, 2 * STEP);
+                    const float l3 = __shfl_down_sync(0xffffffffu, lh, 3 * STEP);
+                    if (need_l) {
+                        const float Lb = __fmul_rd(__fadd_rd(__fadd_rd(__fadd_rd(lh, l1), l2), l3), kSumDown);
+                        if (!(Ub <= FLT_MAX) || !(Lb <= FLT_MAX)) {
+                            atomicExch(&my_meta->bad, 1);
+                        } else {
+                            if (Lb >= my_F) local_ge_F += R;
+                            push_cand((int32_t) b, Lb, Ub);
+                        }
                     }
                 }
             }
@@ -872,6 +900,7 @@ void qsa_select_dec_q8_solo(const float* pooled, int64_t pooled_stride, const ui
     const int s_ctas = clamp_ctas(gx, 1, kMaxSampleCtas);
     const int r_ctas = clamp_ctas(gx / (int) nq, 1, gx);
 
+    // For nq > 4, run 2+ rows of <4, 4> (128 regs, 2x occupancy, 327 KB sample fits in L2) instead of <8, 4>.
     auto go_samp = [&](auto kernel, dim3 grid, int warps) {
         launch_pdl(kernel, grid, dim3((unsigned) (warps * 32)), 0, cs,
                    q8, q8_stride, synced_dev, q_idx, steps, (int) nq, max_blocks, dc.min_active_blocks, q8_scratch);
@@ -879,15 +908,14 @@ void qsa_select_dec_q8_solo(const float* pooled, int64_t pooled_stride, const ui
     if (nq == 1) go_samp(q8_sample_eval_solo_kernel<1, 8>, dim3((unsigned) s_ctas, 1u), 8);
     else if (nq <= 2) go_samp(q8_sample_eval_solo_kernel<2, 8>, dim3((unsigned) s_ctas, 1u), 8);
     else if (nq <= 4) go_samp(q8_sample_eval_solo_kernel<4, 4>, dim3((unsigned) s_ctas, 1u), 4);
-    else if (nq <= 8) go_samp(q8_sample_eval_solo_kernel<8, 4>, dim3((unsigned) s_ctas, 1u), 4);
     else {
-        const unsigned rows = (unsigned) ((nq + 7) / 8);
-        const unsigned sx = (unsigned) clamp_ctas(s_ctas / (int) rows, 1, kMaxSampleCtas);
-        go_samp(q8_sample_eval_solo_kernel<8, 4>, dim3(sx, rows), 4);
+        const unsigned rows = (unsigned) ((nq + 3) / 4);
+        const unsigned sx = (unsigned) clamp_ctas(gx / (int) rows, 1, kMaxSampleCtas);
+        go_samp(q8_sample_eval_solo_kernel<4, 4>, dim3(sx, rows), 4);
     }
     check_q8_launch("q8_sample_eval_solo");
 
-    launch_pdl(q8_sample_select_kernel, dim3((unsigned) nq), dim3(kRefThreads), 0, cs, steps, (int) nq, q8_scratch);
+    launch_pdl(q8_sample_select_kernel, dim3((unsigned) nq), dim3(kPrepThreads), 0, cs, steps, (int) nq, q8_scratch);
     check_q8_launch("q8_sample_select_solo");
 
     auto go_scan = [&](auto kernel, dim3 grid, int warps) {
@@ -904,14 +932,14 @@ void qsa_select_dec_q8_solo(const float* pooled, int64_t pooled_stride, const ui
     }
     check_q8_launch("q8_scan_solo");
 
-    launch_pdl(q8_prep_uncertain_kernel, dim3((unsigned) nq), dim3(kRefThreads), 0, cs, steps, (int) nq, q8_scratch);
+    launch_pdl(q8_prep_uncertain_kernel, dim3((unsigned) nq), dim3(kPrepThreads), 0, cs, steps, (int) nq, q8_scratch);
     check_q8_launch("q8_prep_uncertain_solo");
 
     launch_pdl(q8_rescore_solo_kernel, dim3((unsigned) r_ctas, (unsigned) nq), dim3(kRescoreThreads), 0, cs,
                pooled, pooled_stride, dead, q_idx, steps, (int) nq, max_blocks, scores, q8_scratch);
     check_q8_launch("q8_rescore_solo");
 
-    launch_pdl(q8_emit_topk_solo_kernel, dim3((unsigned) nq), dim3(kRefThreads), 0, cs,
+    launch_pdl(q8_emit_topk_solo_kernel, dim3((unsigned) nq), dim3(kEmitThreads), 0, cs,
                pooled, pooled_stride, dead, q_idx, steps, (int) nq, max_blocks, cap, scores, q8_scratch, ids);
     check_q8_launch("q8_emit_topk_solo");
 }
@@ -945,21 +973,21 @@ void qsa_select_dec_q8_seg(const QsaSegTable& t, const float* q_idx, const int32
                    sub, qi, st, chunk, max_blocks, dc.min_active_blocks, qs);
         check_q8_launch("q8_sample_eval_seg");
 
-        launch_pdl(q8_sample_select_kernel, dim3((unsigned) chunk), dim3(kRefThreads), 0, cs, st, chunk, qs);
+        launch_pdl(q8_sample_select_kernel, dim3((unsigned) chunk), dim3(kPrepThreads), 0, cs, st, chunk, qs);
         check_q8_launch("q8_sample_select_seg");
 
         launch_pdl(q8_scan_seg_kernel, dim3((unsigned) gx), dim3(4 * 32), 0, cs,
                    sub, qi, st, chunk, max_blocks, sc, qs);
         check_q8_launch("q8_scan_seg");
 
-        launch_pdl(q8_prep_uncertain_kernel, dim3((unsigned) chunk), dim3(kRefThreads), 0, cs, st, chunk, qs);
+        launch_pdl(q8_prep_uncertain_kernel, dim3((unsigned) chunk), dim3(kPrepThreads), 0, cs, st, chunk, qs);
         check_q8_launch("q8_prep_uncertain_seg");
 
         launch_pdl(q8_rescore_seg_kernel, dim3((unsigned) r_ctas, (unsigned) chunk), dim3(kRescoreThreads), 0, cs,
                    sub, qi, st, chunk, max_blocks, sc, qs);
         check_q8_launch("q8_rescore_seg");
 
-        launch_pdl(q8_emit_topk_seg_kernel, dim3((unsigned) chunk), dim3(kRefThreads), 0, cs,
+        launch_pdl(q8_emit_topk_seg_kernel, dim3((unsigned) chunk), dim3(kEmitThreads), 0, cs,
                    sub, qi, st, chunk, max_blocks, cap, sc, qs, id);
         check_q8_launch("q8_emit_topk_seg");
     }

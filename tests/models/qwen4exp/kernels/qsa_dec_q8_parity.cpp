@@ -120,7 +120,8 @@ void run_solo_parity(cudaStream_t st, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
     float* d_pooled = dalloc<float>((size_t) MAXB * ps_int);
-    uint8_t* d_q8 = dalloc<uint8_t>((size_t) MAXB * qs_int);
+    uint8_t* d_q8_base = dalloc<uint8_t>((size_t) (MAXB + k::kQsaDecQ8ChunkBlocks) * qs_int);
+    uint8_t* d_q8 = d_q8_base + 7 * k::kQsaDecQ8ChunkBlocks * k::kQsaDecQ8RowBytes;
     int32_t* d_synced = dalloc<int32_t>(1);
     float* d_dead = dalloc<float>(ID);
     const int max_nq = 16;
@@ -208,7 +209,7 @@ void run_solo_parity(cudaStream_t st, std::mt19937& rng) {
         check_ids(pname, nq, cap, steps, down(d_ids_q8, (size_t) nq * cap), down(d_ids_ref, (size_t) nq * cap));
     }
 
-    for (void* p : {(void*) d_pooled, (void*) d_q8, (void*) d_synced, (void*) d_dead, (void*) d_q, (void*) d_steps,
+    for (void* p : {(void*) d_pooled, (void*) d_q8_base, (void*) d_synced, (void*) d_dead, (void*) d_q, (void*) d_steps,
                     (void*) d_sc_ref, (void*) d_sc_q8, (void*) d_scratch, (void*) d_ids_ref, (void*) d_ids_q8})
         ck(cudaFree(p), "free solo");
 }
@@ -223,6 +224,7 @@ void run_seg_parity(cudaStream_t st, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
     float* d_p[NS];
+    uint8_t* d_q8_base[NS];
     uint8_t* d_q8[NS];
     int32_t* d_sync[NS];
     float* d_dd[NS];
@@ -235,7 +237,8 @@ void run_seg_parity(cudaStream_t st, std::mt19937& rng) {
         fill_realistic_keys(ph, MAXB, ps, rng, 0);
         for (float& x : dd) x = nd(rng);
         d_p[s] = dalloc<float>((size_t) MAXB * ps);
-        d_q8[s] = dalloc<uint8_t>((size_t) MAXB * qs);
+        d_q8_base[s] = dalloc<uint8_t>((size_t) (MAXB + k::kQsaDecQ8ChunkBlocks) * qs);
+        d_q8[s] = (s == 2) ? d_q8_base[s] : (d_q8_base[s] + (int64_t) (s + 2) * k::kQsaDecQ8ChunkBlocks * k::kQsaDecQ8RowBytes);
         d_sync[s] = dalloc<int32_t>(1);
         d_dd[s] = dalloc<float>(ID);
         up(d_p[s], ph);
@@ -297,7 +300,7 @@ void run_seg_parity(cudaStream_t st, std::mt19937& rng) {
                     (void*) d_scratch, (void*) d_ids_ref, (void*) d_ids_q8})
         ck(cudaFree(p), "free seg");
     for (int s = 0; s < NS; ++s) {
-        ck(cudaFree(d_p[s]), "f"); ck(cudaFree(d_q8[s]), "f");
+        ck(cudaFree(d_p[s]), "f"); ck(cudaFree(d_q8_base[s]), "f");
         ck(cudaFree(d_sync[s]), "f"); ck(cudaFree(d_dd[s]), "f");
     }
 }
@@ -312,7 +315,8 @@ void run_bench(cudaStream_t st, std::mt19937& rng, int iters) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
     float* d_p = dalloc<float>((size_t) MAXB * ps);
-    uint8_t* d_q8 = dalloc<uint8_t>((size_t) MAXB * qs);
+    uint8_t* d_q8_base = dalloc<uint8_t>((size_t) (MAXB + k::kQsaDecQ8ChunkBlocks) * qs);
+    uint8_t* d_q8 = d_q8_base + 5 * k::kQsaDecQ8ChunkBlocks * k::kQsaDecQ8RowBytes;
     int32_t* d_sync = dalloc<int32_t>(1);
     float* d_dd = dalloc<float>(ID);
     float* d_q = dalloc<float>((size_t) 8 * IQ * ID);
@@ -354,7 +358,7 @@ void run_bench(cudaStream_t st, std::mt19937& rng, int iters) {
                         meta_words[6], meta_words[8], meta_words[10], meta_words[11]);
         }
     }
-    for (void* p : {(void*) d_p, (void*) d_q8, (void*) d_sync, (void*) d_dd, (void*) d_q, (void*) d_steps,
+    for (void* p : {(void*) d_p, (void*) d_q8_base, (void*) d_sync, (void*) d_dd, (void*) d_q, (void*) d_steps,
                     (void*) d_sc, (void*) d_scratch, (void*) d_ids, (void*) flush})
         ck(cudaFree(p), "free bench");
 }
