@@ -46,3 +46,15 @@
 - `Session::layer_replayed` captures three replay segments around a host join: graph 0 before MoE routing, `moe_head`, `doorbell_publish`, `tier_->join()`/`tier_->place()` for resident experts, then graph 1/2 depending layer type.
 - `ensure_tier` uses mapped host staging and `doorbell`; routing IDs are GPU-resident until publish. The CPU still creates/plans the dispatch and joins expert completion for every replay.
 - This is a real host/device synchronization boundary, not inferred from utilization. A device-side MoE plan equivalent can be justified, but STQ symbols in #4966 cannot be copied directly into the NVFP4 `mxfp4_resident` path.
+
+## Instrumentation patch 2026-12-27
+- Added opt-in host timing `BASALT_PROFILE_NVFP4_PLAN=1` around NVFP4 non-EXL3 decode: router ID wait, CSR/lookup setup, and plan upload/grouped launch enqueue.
+- No added CUDA synchronization and no timing work when disabled. Build passed with `cmake --build --preset release -j16`.
+- `ctest -R 'hy4|expert|nvfp4|moe'` found no registered tests in the current build; this is a test inventory gap, not a pass claim.
+- Patch commit follows after human source review and before runtime profiling.
+
+## Instrumentation patch 2026-12-27
+- Added opt-in host timing `BASALT_PROFILE_NVFP4_PLAN=1` around NVFP4 non-EXL3 decode: router ID wait, CSR/lookup setup, and plan upload/grouped launch enqueue.
+- No added CUDA synchronization and no timing work when disabled. Build passed with `cmake --build --preset release -j16`.
+- `ctest -R 'hy4|expert|nvfp4|moe'` found no registered tests in the current build; this is a test inventory gap, not a pass claim.
+- Patch commit follows after human source review and before runtime profiling.

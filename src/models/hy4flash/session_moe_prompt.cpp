@@ -1,7 +1,25 @@
 // src/models/hy4flash/session_moe_prompt.cpp - Session prompt MoE: the fp4 and mmq paths, publishing and waiting for ids, read-ahead, expert groups and rows, and the joiner.
 #include "models/hy4flash/session_internal.hpp"
 
+#include <chrono>
+#include <cstdlib>
+
 namespace basalt::models::hy4flash {
+namespace {
+struct Nvfp4PlanTiming {
+    uint64_t count = 0;
+    double await_us = 0, plan_us = 0, enqueue_us = 0;
+};
+
+inline bool profile_nvfp4_plan() {
+    static const bool enabled = std::getenv("BASALT_PROFILE_NVFP4_PLAN") != nullptr;
+    return enabled;
+}
+inline double us_since(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count();
+}
+thread_local Nvfp4PlanTiming nvfp4_plan_timing;
+}  // namespace
 
 // GPU-grouped 2-term W4A8 FP4 routed experts (all NE experts in one launch, zero host sync on router ids).
 void Session::moe_prompt_fp4(int l, int tl, int R, const kernels::NativeExpertLayout& lay, const uint8_t* const* ptrs, bool ringed) {
@@ -627,9 +645,13 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     }
     const bool warm = warm_routes_ && graphs_ && bsegs_.empty() && tl > 0;
     if (warm && !warm_experts(tl, G, err)) return false;
+    const bool profile = !exl3 && profile_nvfp4_plan();
+    const auto await_at = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool ready = await_ids(err);
+    const double await_us = profile ? us_since(await_at) : 0;
     if (warm) tier_->pool()->warm_stop();
     if (!ready) return false;
+    const auto plan_at = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // the window's distinct experts in the order they first appear, each with its entries in row order (start: their
     // ranges, CSR); -1 is an entry --route-tail-skip dropped (no rows)
     int32_t uniq[core::ExpertTier::kMaxK];
@@ -693,6 +715,8 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     if (pd.cpu) tier_->start_cpu_rows(tl, h_x_, lk, start, pd.tok, pd.row, h_rows_);
     // an EXL3/STQ layer takes the rows' FP32 values directly (the grouped kernels quantise inside); the
     // quantised arm is the plain experts' only activation
+    const double plan_setup_us = profile ? us_since(plan_at) : 0;
+    const auto enqueue_at = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const void* act_buf = exl3 ? (const void*) (xlat_ + (size_t) g0 * L) : (const void*) ex_xq_;
     // the card's share: the experts its slots hold, then the fetched ones once their copies landed; the plans travel in
     // kernel parameters, in stream order
@@ -843,6 +867,20 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     }
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
+    if (profile) {
+        nvfp4_plan_timing.count++;
+        nvfp4_plan_timing.await_us += await_us;
+        nvfp4_plan_timing.plan_us += plan_setup_us;
+        nvfp4_plan_timing.enqueue_us += us_since(enqueue_at);
+        if ((nvfp4_plan_timing.count % 128) == 0) {
+            const double n = static_cast<double>(nvfp4_plan_timing.count);
+            basalt::log::info("basalt hy4flash profile",
+                              "NVFP4 plan samples=%llu unique=%d entries=%d await_us=%.2f plan_us=%.2f enqueue_us=%.2f layer=%d rows=%d",
+                              (unsigned long long) nvfp4_plan_timing.count, nu, G * K,
+                              nvfp4_plan_timing.await_us / n, nvfp4_plan_timing.plan_us / n,
+                              nvfp4_plan_timing.enqueue_us / n, l, G);
+        }
+    }
     if (pd.word) wait_word_mark(d_words_ + 1, pd.word, ra_mark_, st);
     const float* const* rows =
         exl3 ? (const float* const*) rowptr_d_ : (const float* const*) ((uint8_t*) ex_plan_ + offsetof(Put, rows));
