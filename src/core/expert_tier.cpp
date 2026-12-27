@@ -429,6 +429,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // and an attacher allocates no expert payload (charging it the private tier would misstate planned RAM).
     uint64_t est_ram_bytes =
         shared_held_ ? (shared_owner_ ? core::ram_padded(shared_region_bytes_) : 0)
+        : homes.ram == 0 ? 0
         : use_compact_est ? ((homes.main + homes.peer) > 0 ? cold_ram_bytes(homes.main + homes.peer) : p.compact_ram_total)
                           : ((uint64_t) homes.ram + ram_extra) * p.one_each_ram;
     homes_ = homes;
