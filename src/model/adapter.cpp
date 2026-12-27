@@ -71,6 +71,8 @@ Result ModelSession::running_state(int64_t pos, bool save, core::RunningState& s
 
 Result ModelSession::running_restored(int64_t pos, const uint8_t* head) { (void) pos; (void) head; return {}; }
 
+Result ModelSession::running_restore_begin(int64_t) { return {}; }
+
 size_t ModelSession::cells_capture_bytes(int64_t positions, const core::ConversationKvReuse*) const {
     return cells_bytes(positions);
 }

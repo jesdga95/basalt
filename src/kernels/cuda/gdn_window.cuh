@@ -15,6 +15,7 @@
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "gdn_gates.cuh"
+#include "gdn_window_fold.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -30,10 +31,6 @@ namespace cg = cooperative_groups;
 
 namespace basalt::kernels {
 namespace {
-
-constexpr int S = 128;   // state size
-constexpr int RG = 4;    // row groups
-constexpr int RPG = S / RG;
 
 struct Q81 {
     half2 ds;
