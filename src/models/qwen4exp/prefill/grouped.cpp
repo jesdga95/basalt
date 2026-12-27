@@ -666,8 +666,12 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 if (st.kv_disk != nullptr) {
                     if (!st.kv_disk->wait_async_flush(err)) return false;
                     const int64_t b_win0 = win_pos0 / s.page_size;
-                    if (b_win0 > st.kv_disk->flushed_blocks(st.kv_disk_layer)) {
+                    const int64_t prev_fl = st.kv_disk->flushed_blocks(st.kv_disk_layer);
+                    if (b_win0 > prev_fl) {
                         if (!st.kv_disk->flush_committed(st.kv_disk_layer, b_win0, err)) return false;
+                        basalt::kernels::kv_disk_idx_q8p_quantize_range(
+                            st.idx_pooled, st.idx_pooled_stride, st.kv_disk->prefetch_dev(st.kv_disk_layer),
+                            prev_fl, b_win0, m.cs);
                     }
                     if (win_pos0 > 0) {
                         const int64_t hist_blocks = (win_pos0 + s.page_size - 1) / s.page_size;

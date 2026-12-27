@@ -407,7 +407,14 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
     }
 
-    if (seg_req_ > 0 || tail_req_ > 0) {   // physical segments behind one address range (zeroed below)
+    if (shared_requested_ && !seg_req_ && !tail_req_) {
+        base_ = vmm::alloc_host(want, shared_bytes_, false);
+        if (!base_) {
+            shared_bytes_ = 0;
+            err = "ExpertCache: shared slot allocation failed";
+            return false;
+        }
+    } else if (seg_req_ > 0 || tail_req_ > 0) {   // physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
     } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
         base_ = nullptr;
@@ -491,7 +498,9 @@ void ExpertCache::close() {
     if (!segs_.empty()) {
         release_segmented();
     } else if (base_ != nullptr) {
-        cudaFree(base_);
+        if (shared()) vmm::free_host(base_, shared_bytes_);
+        else cudaFree(base_);
+        shared_bytes_ = 0;
         base_ = nullptr;
     }
     residency_.clear();
