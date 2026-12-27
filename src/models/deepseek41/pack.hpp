@@ -37,6 +37,7 @@ struct TensorRef {
     std::vector<uint64_t> shape;   ///< GGUF order, innermost first
     uint64_t offset = 0;           ///< absolute file offset
     uint64_t bytes = 0;
+    bool embedding_type() const { return type == 13 || type == 14 || type == 8 || type == 30; }
 };
 
 struct ExpertLayer {

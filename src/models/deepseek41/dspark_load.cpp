@@ -41,6 +41,32 @@ std::string gguf_problem(const GgufFile& g) {
 
 namespace dspark_detail {
 
+std::string dspark_target_problem(const Pack& pack) {
+    if (pack.geo.n_embd != kN || pack.geo.n_vocab <= 0) return "invalid DSpark target width or vocabulary";
+    for (const std::string name : {"token_embd.weight", "output.weight"}) {
+        const TensorRef* t = pack.find(name);
+        if (!t || t->shape.size() != 2 || t->shape[0] != kN || t->shape[1] != (uint64_t) pack.geo.n_vocab)
+            return "invalid DSpark target shape for " + name;
+        const bool supported = name == "token_embd.weight" ? t->embedding_type() : kernels::native_mmvq_supported(t->type);
+        if (!supported || !t->bytes || t->bytes != tensor_payload_bytes({name, t->shape, (uint32_t) t->type, 0}))
+            return "invalid DSpark target storage for " + name;
+    }
+    return {};
+}
+
+bool dspark_routed_shape(const TensorInfo& t, bool down) {
+    return t.shape.size() == 3 && t.shape[down ? 1 : 0] == kN && t.shape[down ? 0 : 1] == kFF && t.shape[2] == kExperts;
+}
+
+uint64_t dspark_tensor_weight_bytes(const TensorInfo& t, size_t keep) {
+    uint64_t bytes = tensor_payload_bytes(t);
+    if (!t.shape.empty() && t.shape.back() == kExperts &&
+        (t.name.find("_exps.") != std::string::npos || t.name.ends_with(".ffn_gate_inp.weight") ||
+         t.name.ends_with(".exp_probs_b.bias")))
+        bytes = bytes / kExperts * keep;
+    return bytes + (t.type == kMxfp4 ? kMxfp4Pad : 0);
+}
+
 std::string dspark_tensor_ranges_problem(const std::vector<TensorInfo>& tensors, uint64_t data_bytes) {
     struct Span {
         const TensorInfo* tensor;
@@ -240,7 +266,8 @@ DsparkExperts dspark_resolve_experts(const std::string& ranking, int asked) {
             selection.problem = ranking.empty() ? "no ranking path" : "missing or empty ranking at " + ranking;
         } else if (core::read_expert_profile(core::FileRange{ranking, 0, bytes}, kStages, kExperts, ranked, slots,
                                             selection.problem)) {
-            keep = asked;
+            if (ranked.empty()) selection.problem = "empty ranking at " + ranking;
+            else keep = asked;
         }
         if (!selection.problem.empty()) {
             basalt::log::warn("basalt deepseek41",
@@ -321,11 +348,19 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
     // The selection was resolved before the planner counted its weights.
     const auto& selection = main.draft_expert_selection();
     const auto& keep = selection.stages;
+    if (keep.size() != kStages || keep.front().empty()) {
+        err = "dspark: missing expert selection";
+        return false;
+    }
     kept_note = std::to_string(keep.front().size()) + " of " + std::to_string(kExperts) + " experts per stage";
     if (!selection.problem.empty()) kept_note += " (" + selection.problem + ")";
-    auto experts_of = [&](const std::string& n, W& w, const std::vector<int>& k) {
+    auto experts_of = [&](const std::string& n, W& w, const std::vector<int>& k, bool down = false) {
         const TensorInfo* t = find(n);
         if (!t) return false;
+        if (t->type != kMxfp4 || !dspark_routed_shape(*t, down)) {
+            err = "dspark: expected a routed MXFP4 expert matrix for " + n;
+            return false;
+        }
         w.type = (int) t->type;
         const size_t one = tensor_payload_bytes(*t) / kExperts;
         if (k.empty() || !alloc(&w.p, one * k.size() + kMxfp4Pad)) return false;
@@ -335,6 +370,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
     auto rows_of = [&](const std::string& n, float*& p, size_t row_floats, const std::vector<int>& k) {
         const TensorInfo* t = find(n);
         if (!t) return false;
+        if (row_floats != 1 && !dspark_fp32_matrix(t, row_floats, kExperts, err)) return false;
         if (t->type != 0 || t->elements() != row_floats * kExperts) {
             err = "dspark: " + n + " is not the expected fp32 tensor";
             return false;
@@ -357,7 +393,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
                   wt(b + "ffn_gate_shexp.weight", s.sh_gate, kN, kFF) && wt(b + "ffn_up_shexp.weight", s.sh_up, kN, kFF) &&
                   wt(b + "ffn_down_shexp.weight", s.sh_down, kFF, kN) &&
                   experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) &&
-                  experts_of(b + "ffn_down_exps.weight", s.down_exps, kp);
+                  experts_of(b + "ffn_down_exps.weight", s.down_exps, kp, true);
         ok = ok && ft(b + "attn_q_a_norm.weight", s.q_norm, 1280) && ft(b + "attn_kv_a_norm.weight", s.kv_norm, 512) &&
              ft(b + "attn_sinks.weight", s.sinks, 64) && ft(b + "attn_norm.weight", s.attn_norm, kN) &&
              ft(b + "ffn_norm.weight", s.ffn_norm, kN) && matrix(b + "hc_attn_fn.weight", s.hc_attn_fn, 4 * kN, 24) &&
@@ -367,10 +403,6 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
              rows_of(b + "exp_probs_b.bias", s.router_bias, 1, kp);
         if (!ok) {
             if (err.empty()) err = "dspark: cannot upload stage " + std::to_string(l);
-            return false;
-        }
-        if (s.gate_exps.type != kMxfp4 || s.up_exps.type != kMxfp4 || s.down_exps.type != kMxfp4) {
-            err = "dspark: the routed experts are not MXFP4";
             return false;
         }
         if (!buf(s.ring, (size_t) kWindowSlots * kLatent)) {

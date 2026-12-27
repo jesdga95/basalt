@@ -2,6 +2,7 @@
 // the pack's table, the context check against what they leave, the session's staging and the expert tier's placement
 // (model::plan_tier) from the tier's own spec and reserve.
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/dspark_validation.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -35,8 +36,11 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const Read& read = ask.reads->get<Read>([&](Read& r) {
         r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
         if (req.paths.empty()) r.err = "no model path";
-        if (r.ok && req.draft && !r.pack.dspark.empty())
-            r.draft_experts = dspark_resolve_experts(dspark_ranking_path(req.profile_dir), req.draft_experts);
+        if (r.ok && req.draft && !r.pack.dspark.empty()) {
+            r.err = dspark_detail::dspark_target_problem(r.pack);
+            r.ok = r.err.empty();
+            if (r.ok) r.draft_experts = dspark_resolve_experts(dspark_ranking_path(req.profile_dir), req.draft_experts);
+        }
     });
     if (!read.ok) {
         p.reason = "deepseek41: " + read.err;
@@ -121,7 +125,11 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.workspace = m.session_bytes();
     if (req.draft && !m.pack_.dspark.empty()) {
         uint64_t dsp = 0;
-        if (dspark_weight_bytes(m.pack_, read.draft_experts, dsp, err)) c.weights += dsp;
+        if (!dspark_weight_bytes(m.pack_, read.draft_experts, dsp, err)) {
+            p.reason = "deepseek41: " + err;
+            return;
+        }
+        c.weights += dsp;
     }
     // ExpertTier::open on what is left, with the tier's spec and reserve
     const core::ExpertTierSpec spec = m.tier_spec(0);

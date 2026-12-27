@@ -12,6 +12,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/dspark_validation.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 
 #include "basalt/artifact/dequant.hpp"
@@ -92,17 +93,14 @@ uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exac
 bool dspark_weight_bytes(const Pack& pack, const DsparkExperts& experts, uint64_t& bytes, std::string& err) {
     bytes = 0;
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;   // the pack carries none
+    if (experts.stages.size() != kDsparkStages || experts.stages.front().empty()) {
+        err = "missing DSpark expert selection";
+        return false;
+    }
     const size_t keep = experts.stages.front().size();
     try {
         GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
-        for (const TensorInfo& t : g.tensors()) {
-            uint64_t b = tensor_payload_bytes(t);
-            if (!t.shape.empty() && t.shape.back() == kDsparkExperts &&
-                (t.name.find("_exps.") != std::string::npos || t.name.ends_with(".ffn_gate_inp.weight") ||
-                 t.name.ends_with(".exp_probs_b.bias")))
-                b = b / kDsparkExperts * keep;
-            bytes += b + (t.type == GGML_TYPE_MXFP4 ? (uint64_t) kMxfp4Pad : 0);
-        }
+        for (const TensorInfo& t : g.tensors()) bytes += dspark_detail::dspark_tensor_weight_bytes(t, keep);
     } catch (const std::exception& e) {
         err = std::string("the drafter's section: ") + e.what();
         return false;
@@ -482,7 +480,7 @@ const DevTensor* DsModel::tensor(const std::string& name) const {
 
 bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
     const TensorRef* t = pack_.find("token_embd.weight");
-    if (!t || (t->type != 14 && t->type != 13 && t->type != 8 && t->type != 30) || t->shape.size() != 2) {
+    if (!t || !t->embedding_type() || t->shape.size() != 2) {
         err = "token_embd.weight is missing or not Q5_K, Q6_K, Q8_0 or BF16";
         return false;
     }
@@ -734,6 +732,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         return {model::Status::Error, "deepseek41: --ple-row-cache must fit an unsigned 32-bit row count"};
     std::string err;
     if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
+    if (req.draft && !pack_.dspark.empty()) {
+        err = dspark_detail::dspark_target_problem(pack_);
+        if (!err.empty()) return {model::Status::Error, "deepseek41: " + err};
+    }
     path_ = req.paths.front();
     if (!req.adapters.empty()) {   // read before any weight moves
         if (!bank_.read(places(), req.adapters, err)) return {model::Status::Error, core::refuse_settings("--adapter: " + err)};

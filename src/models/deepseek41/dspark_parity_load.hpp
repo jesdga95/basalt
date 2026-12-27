@@ -5,6 +5,7 @@
 #include "basalt/ggml/ggml.h"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_validation.hpp"
+#include "models/deepseek41/pack.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -159,6 +160,36 @@ inline void parity_dspark_validation() {
         ok = dspark_fixed_metadata_problem(meta).empty() && ok;
     }
 
+    Pack pack;
+    pack.geo.n_embd = 5120;
+    pack.geo.n_vocab = 4;
+    for (const char* name : {"token_embd.weight", "output.weight"})
+        pack.tensors[name] = TensorRef{name, 8, {5120, 4}, 0, 160 * 34 * 4};
+    ok = dspark_target_problem(pack).empty() && ok;
+    for (auto& [name, t] : pack.tensors) {
+        const TensorRef saved = t;
+        const auto rejected = [&] { return dspark_target_problem(pack).find(name) != std::string::npos; };
+        t.shape[0] = 5376;
+        t.type = 30;
+        t.bytes = 5376 * 4 * 2;
+        ok = rejected() && ok;
+        t = saved;
+        t.shape[1] = 3;
+        ok = rejected() && ok;
+        t = saved;
+        --t.bytes;
+        ok = rejected() && ok;
+        t = saved;
+        t.type = 1;
+        ok = rejected() && ok;
+        t = saved;
+    }
+    pack.geo.n_embd = 5376;
+    ok = !dspark_target_problem(pack).empty() && ok;
+    pack.geo.n_embd = 5120;
+    pack.tensors.erase("output.weight");
+    ok = !dspark_target_problem(pack).empty() && ok;
+
     basalt::TensorInfo matrix{"hc_attn_fn.weight", {20480, 24}, 0, 32};
     std::string err;
     ok = dspark_fp32_matrix(&matrix, 20480, 24, err) && ok;
@@ -174,6 +205,14 @@ inline void parity_dspark_validation() {
     ok = dspark_tensor_ranges_problem({matrix}, end).find("runs past") != std::string::npos && ok;
     matrix.type = GGML_TYPE_MXFP4;
     ok = !dspark_fp32_matrix(&matrix, 20480, 24, err) && ok;
+    basalt::TensorInfo routed{"blk.0.ffn_gate_exps.weight", {5120, 2304, 128}, GGML_TYPE_MXFP4, 0};
+    ok = dspark_routed_shape(routed, false) && !dspark_routed_shape(routed, true) && ok;
+    routed.shape[1] = 2048;
+    ok = !dspark_routed_shape(routed, false) && ok;
+    routed.shape = {2304, 5120, 128};
+    ok = dspark_routed_shape(routed, true) && !dspark_routed_shape(routed, false) && ok;
+    routed.shape[2] = 127;
+    ok = !dspark_routed_shape(routed, true) && ok;
     matrix.shape = {20479, 24};
     ok = dspark_tensor_ranges_problem({matrix}, end).find("invalid shape") != std::string::npos && ok;
     matrix.shape = {20480, UINT64_MAX};
@@ -233,14 +272,15 @@ inline void parity_dspark_profiles() {
     bool ok = fallback();
     { std::ofstream out(path, std::ios::binary); }
     ok = fallback() && ok;
-    const auto write = [&](uint32_t stages, uint32_t experts, bool complete, uint16_t last_id = 64) {
-        const uint32_t header[] = {1, stages, experts, 32, 3};
+    const auto write = [&](uint32_t stages, uint32_t experts, bool complete, uint16_t last_id = 64, uint32_t pairs = 3) {
+        const uint32_t header[] = {1, stages, experts, 32, pairs};
         const uint16_t ids[] = {0, 127, 0, 77, 1, last_id};
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char*>(header), sizeof(header));
         if (complete) out.write(reinterpret_cast<const char*>(ids), sizeof(ids));
         return out.good();
     };
+    ok = write(kDsparkStages, kDsparkExperts, false, 0, 0) && fallback() && ok;
     ok = write(kDsparkStages, kDsparkExperts, false) && fallback() && ok;
     ok = write(kDsparkStages + 1, kDsparkExperts, true) && fallback() && ok;
     ok = write(kDsparkStages, kDsparkExperts + 1, true) && fallback() && ok;
@@ -250,6 +290,20 @@ inline void parity_dspark_profiles() {
     const auto expected = dspark_kept_experts({{0, 127}, {0, 77}, {1, 64}}, kDsparkStages, kDsparkExperts, 32);
     ok = profile.stages == expected && profile.problem.empty() && full(resolve(0)) &&
          full(resolve(kDsparkExperts)) && full(resolve(kDsparkExperts + 1)) && ok;
+    for (const int count : {32, 64, 96, 128}) {
+        const auto selection = resolve(count);
+        const auto keep = selection.stages.front().size();
+        const basalt::TensorInfo router{"blk.0.ffn_gate_inp.weight", {5120, 128}, 0, 0};
+        const basalt::TensorInfo bias{"blk.0.exp_probs_b.bias", {128}, 0, 0};
+        const basalt::TensorInfo gate{"blk.0.ffn_gate_exps.weight", {5120, 2304, 128}, GGML_TYPE_MXFP4, 0};
+        const basalt::TensorInfo fixed{"blk.0.attn_sinks.weight", {128}, 0, 0};
+        using dspark_detail::dspark_tensor_weight_bytes;
+        const uint64_t planned = dspark_tensor_weight_bytes(router, keep) + dspark_tensor_weight_bytes(bias, keep) +
+                                 dspark_tensor_weight_bytes(gate, keep) + dspark_tensor_weight_bytes(fixed, keep);
+        const uint64_t allocated = (uint64_t) count * (5121 * sizeof(float) + 2304 * mxfp4_row_bytes(5120)) +
+                                   kMxfp4Pad + 128 * sizeof(float);
+        ok = planned == allocated && ok;
+    }
     std::error_code cleanup;
     fs::remove(path, cleanup);
     std::printf("%-22s %s\n", "DSpark ranking fallback", ok ? "ok" : "FAIL");
