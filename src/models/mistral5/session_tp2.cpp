@@ -123,19 +123,62 @@ bool Session::init_tp2(std::string& err) {
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     lp_ = m_.batch(0).lp;
 
-    auto init_kv_fixed = [&](int rank, core::PooledKv& pk, int64_t& cs, uint8_t*& cells, std::vector<SdsaCache>& caches,
-                             SdsaCache& mtp_cache, Drafts& ds, float*& gs, float*& gs_win, float*& gconv, float*& rec_in,
-                             float*& rec_conv, float*& rec_ab, float*& tap, float*& h_last, int32_t*& pick,
-                             cudaEvent_t (&sev)[kStage], std::string& er) -> bool {
+    auto init_kv_fixed = [&](int rank, core::PooledKv& pk, int64_t& cs, uint8_t*& cells, int64_t& idx_cs,
+                             uint8_t*& idx_cells, std::vector<uint8_t*>& kv_layers, std::vector<int64_t>& kv_layer_cs,
+                             std::vector<SdsaCache>& caches, SdsaCache& mtp_cache, Drafts& ds, float*& gs, float*& gs_win,
+                             float*& gconv, float*& rec_in, float*& rec_conv, float*& rec_ab, float*& tap, float*& h_last,
+                             int32_t*& pick, cudaEvent_t (&sev)[kStage], std::string& er) -> bool {
         for (cudaEvent_t& e : sev)
             if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { er = "cannot create stage event"; return false; }
-        std::vector<void*> at;
-        cs = pk.add_cells(sizes, m_.context(), at, er);
-        if (cs == 0) return false;
-        cells = (uint8_t*) *std::min_element(at.begin(), at.end());
-        caches.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-        for (size_t i = 0; i < caches.size(); ++i) caches[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs};
-        if (mtp) mtp_cache = SdsaCache{(uint8_t*) at[2 * caches.size()], (uint8_t*) at[2 * caches.size() + 1], KvFmt::Bf16, cs};
+        if (m_.kv_host_vmm()) {
+            const int n_kv = g_.sdsa_layers() + (mtp ? 1 : 0);
+            std::vector<uint64_t> idx_per((size_t) n_kv, (uint64_t) kIdxRowBytes);
+            kv_layers.clear();
+            kv_layer_cs.clear();
+            kv_layers.reserve((size_t) n_kv);
+            kv_layer_cs.reserve((size_t) n_kv);
+            if (rank == 0) {
+                // Map the shared host-VMM KV ranges only into the pair's two GPUs (and host).
+                const std::vector<int> host_devs = {m_.device(0), m_.device(1)};
+                for (int i = 0; i < n_kv; ++i) {
+                    const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? KvFmt::Bf16 : m_.kv_fmt();
+                    const uint64_t row_b = (uint64_t) kv_row_bytes(fmt);
+                    uint8_t* p = (uint8_t*) pk.add(row_b, m_.context(), er, /*host_vmm=*/true, /*all_devices=*/true,
+                                                   &host_devs);
+                    if (!p) return false;
+                    kv_layers.push_back(p);
+                    kv_layer_cs.push_back((int64_t) row_b);
+                }
+            } else {
+                // Rank 1 aliases Rank 0's immutable host-VMM pointers; r1_.pk owns only Rank 1's VRAM idx_cells and fixed state.
+                kv_layers = kv_layers_;
+                kv_layer_cs = kv_layer_cs_;
+            }
+            std::vector<void*> idx_at;
+            idx_cs = pk.add_cells(idx_per, m_.context(), idx_at, er, /*host_vmm=*/false);
+            if (idx_cs == 0) return false;
+            cs = kv_layer_cs[0];
+            cells = kv_layers[0];
+            idx_cells = (uint8_t*) *std::min_element(idx_at.begin(), idx_at.end());
+            caches.assign((size_t) g_.sdsa_layers(), SdsaCache{});
+            for (size_t i = 0; i < caches.size(); ++i)
+                caches[i] = SdsaCache{kv_layers[i], (uint8_t*) idx_at[i], m_.kv_fmt(), kv_layer_cs[i], idx_cs};
+            if (mtp)
+                mtp_cache = SdsaCache{kv_layers[caches.size()], (uint8_t*) idx_at[caches.size()],
+                                      KvFmt::Bf16, kv_layer_cs[caches.size()], idx_cs};
+        } else {
+            std::vector<void*> at;
+            cs = pk.add_cells(sizes, m_.context(), at, er);
+            if (cs == 0) return false;
+            cells = (uint8_t*) *std::min_element(at.begin(), at.end());
+            idx_cs = 0;
+            idx_cells = nullptr;
+            kv_layers.clear();
+            kv_layer_cs.clear();
+            caches.assign((size_t) g_.sdsa_layers(), SdsaCache{});
+            for (size_t i = 0; i < caches.size(); ++i) caches[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs};
+            if (mtp) mtp_cache = SdsaCache{(uint8_t*) at[2 * caches.size()], (uint8_t*) at[2 * caches.size() + 1], KvFmt::Bf16, cs};
+        }
         uint8_t* fixed = (uint8_t*) pk.add_fixed(fixed_b, er);
         if (!fixed) return false;
         TpBump b{fixed, 0};
@@ -153,8 +196,8 @@ bool Session::init_tp2(std::string& err) {
     };
 
     // Rank 0 logits_ via cudaMalloc (not VMM PooledKv) so Rank 1 P2P writes into logits_ + r0 succeed.
-    if (!init_kv_fixed(0, pk_, cs_, cells_, caches_, mtp_cache_, ds_, gs_, gs_win_, gconv_, rec_in_, rec_conv_, rec_ab_,
-                       tap_, h_last_, pick_, stage_ev_, err))
+    if (!init_kv_fixed(0, pk_, cs_, cells_, idx_cs_, idx_cells_, kv_layers_, kv_layer_cs_, caches_, mtp_cache_, ds_,
+                       gs_, gs_win_, gconv_, rec_in_, rec_conv_, rec_ab_, tap_, h_last_, pick_, stage_ev_, err))
         return false;
     bool ok0 = true;
     const size_t vhs = (m_.vproxy(0) && m_.vproxy(1)) ? bk::mx_vhead_scratch_bytes() : 0;
@@ -174,8 +217,9 @@ bool Session::init_tp2(std::string& err) {
     std::string e1;
     m_.tp_worker().run([&] {
         int64_t cs1 = 0;
-        ok1 = init_kv_fixed(1, r1_.pk, cs1, r1_.cells, r1_.caches, r1_.mtp_cache, r1_.ds, r1_.gs, r1_.gs_win, r1_.gconv,
-                            r1_.rec_in, r1_.rec_conv, r1_.rec_ab, r1_.tap, r1_.h_last, r1_.pick, r1_.stage_ev, e1);
+        ok1 = init_kv_fixed(1, r1_.pk, cs1, r1_.cells, r1_.idx_cs, r1_.idx_cells, r1_.kv_layers, r1_.kv_layer_cs,
+                            r1_.caches, r1_.mtp_cache, r1_.ds, r1_.gs, r1_.gs_win, r1_.gconv, r1_.rec_in, r1_.rec_conv,
+                            r1_.rec_ab, r1_.tap, r1_.h_last, r1_.pick, r1_.stage_ev, e1);
         if (!ok1) return;
         bool mem_ok = true;
         r1_.logits = (float*) core::device_take(r1_.bufs, (size_t) R * (size_t) m_.head(1).rows * sizeof(float), mem_ok);
@@ -350,9 +394,11 @@ void Session::kv_trim_tp2(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     cells_valid_ = std::min(cells_valid_, positions);
     if (positions >= backed_) return;
-    m_.tp_worker().run_pair(
-        [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); },
-        [&] { cudaStreamSynchronize(r1_.stream); r1_.pk.trim(positions, m_.kv_pool(1)); });
+    // Synchronize both ranks before either trims, so Rank 1 cannot read shared host-VMM KV while Rank 0 unmaps it.
+    m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); },
+                            [&] { cudaStreamSynchronize(r1_.stream); });
+    m_.tp_worker().run_pair([&] { pk_.trim(positions, m_.kv_pool(0)); },
+                            [&] { r1_.pk.trim(positions, m_.kv_pool(1)); });
     backed_ = positions;
     div_win_ = div_ready_ = false, mtp_exact_ = -1;
     if (positions == 0) stale_ = false;
@@ -405,12 +451,12 @@ void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaC
         mx8_tp2(s.idx_q, w, w.xq, rows, w.iq, st);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
-    kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, st);
+    kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, st, !m_.kv_host_vmm() || rank == 0);
     idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c, w.qf, w.qw, st);
 }
 
 void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
-                       const int32_t* pos, int64_t keys, float* out, bool xq) {
+                       const int32_t* pos, int64_t keys, float* out, bool xq, const bk::TpSync* barrier) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     // With keys <= top_k every key participates, so idx_scores/idx_topk return without reading the queries:
     // skip the index-query norm/quantize/projection (the graph key carries the exact key count, so the two
@@ -426,6 +472,7 @@ void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache&
         idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, c, keys,
                    w.scores, keys, st);
         idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, w.top_scr, st);
+        if (r0 == 0 && m_.kv_host_vmm() && barrier) tp_barrier(*barrier, st);
         sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c, keys,
                          w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, st);
     }
@@ -557,7 +604,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         }
 
         if (b.b.kind == Kind::Gdp) gdp_tp2(rank, w, b, rows, window, true);
-        else sdsa_tp2(rank, w, b.sdsa, caches[(size_t) b.state], w.xa, rows, pos, keys, w.upd, true);
+        else sdsa_tp2(rank, w, b.sdsa, caches[(size_t) b.state], w.xa, rows, pos, keys, w.upd, true, &sync);
 
         if (b.moe.layer < 0) {
             StreamRead nrd[2];

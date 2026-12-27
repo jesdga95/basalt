@@ -371,6 +371,12 @@ uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t conte
 /// states and picks, its drafter's own rows) for windows of `rows` rows.
 uint64_t tp_slot_bytes(const Geometry& local, bool mtp, int rows);
 
+/// --gpu-mode tensor: KV sizing split between per-card VRAM indexer rows and shared host-VMM KV rows.
+struct TpKvSizing {
+    uint64_t vram_row = 0, host_bytes = 0, state_slack = 0, cells = 0;
+};
+TpKvSizing tp_kv_sizing(const Geometry& local_geo, KvFmt kv, bool mtp, int64_t want, bool kv_host_vmm);
+
 /// The device bytes batch_init takes (the sessions' shared scratch) for `rows` batch rows.
 uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp);
 

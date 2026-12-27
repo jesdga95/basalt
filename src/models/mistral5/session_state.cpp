@@ -733,28 +733,35 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     cells_valid_ = 0;
     keep_restored(0);
     const size_t workers = copy_workers(pk_.host_vmm(kv_layers_.size()), positions);
-    auto load = [&](size_t idx, uint8_t* ptr, int64_t stride, bool host_rows) {
+    auto load = [&](size_t idx, uint8_t* ptr, uint8_t* ptr1, int64_t stride, bool host_rows) {
         return kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
-            if (host_rows) return std::memcpy(ptr + at, p, n) != nullptr;
+            if (host_rows) {
+                if (std::memcpy(ptr + at, p, n) == nullptr) return false;
+                if (!ptr1 || ptr1 == ptr) return true;
+                return std::memcpy(ptr1 + at, p, n) != nullptr;
+            }
             if (core::device_copy(ptr + at, p, n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
-            if (!m_.tp2() || ptr != cells_) return true;
+            if (!ptr1 || ptr1 == ptr) return true;
             bool ok1 = false;
-            m_.tp_worker().run([&] { ok1 = core::device_copy(r1_.cells + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
+            m_.tp_worker().run([&] { ok1 = core::device_copy(ptr1 + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
             return ok1;
         });
     };
     if (!kv_layers_.empty()) {
-        if (!each_layer(kv_layers_.size(), workers,
-                        [&](size_t i) { return load(i, kv_layers_[i], kv_layer_cs_[i], workers > 1); }))
+        if (!each_layer(kv_layers_.size(), workers, [&](size_t i) {
+                const uint8_t* p1 = (m_.tp2() && r1_.kv_layers[i] != kv_layers_[i]) ? r1_.kv_layers[i] : nullptr;
+                return load(i, kv_layers_[i], const_cast<uint8_t*>(p1), kv_layer_cs_[i], workers > 1);
+            }))
             return {model::Status::Error, "mistral5: writing the cells back failed"};
-        if (idx_cells_ && !load(kv_layers_.size(), idx_cells_, idx_cs_, false))
+        if (idx_cells_ && !load(kv_layers_.size(), idx_cells_, m_.tp2() ? r1_.idx_cells : nullptr, idx_cs_, false))
             return {model::Status::Error, "mistral5: writing the indexer cells back failed"};
         cells_valid_ = positions;
         restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
         restored_tokens_ = positions;
         return {};
     }
-    if (!load(0, cells_, cs_, false)) return {model::Status::Error, "mistral5: writing the cells back failed"};
+    if (!load(0, cells_, m_.tp2() ? r1_.cells : nullptr, cs_, false))
+        return {model::Status::Error, "mistral5: writing the cells back failed"};
     cells_valid_ = positions;
     restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
     restored_tokens_ = positions;

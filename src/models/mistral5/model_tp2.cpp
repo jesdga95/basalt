@@ -11,6 +11,7 @@
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
@@ -433,11 +434,16 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     program::log_vram_reserve("basalt mistral5", reserve);
     reserve_mib_ = reserve.mib;
 
-    // KV pool on each rank: replicated tiny MQA KV+idx cells + halved GDP states (skipping logits from VMM fixed region).
-    const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want + (4ull << 20);
+    // KV pool on each rank: with --kv-resident host, indexer keys stay in VRAM and one shared host-VMM KV copy lives on rank 0.
+    kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0 && core::vmm::host_mappable(dev1_);
+    if (req.kv_host_vmm && !kv_host_vmm_)
+        basalt::log::warn("basalt mistral5",
+                          "--kv-resident host requested, but host NUMA VMM is unavailable on both GPUs; using VRAM KV cells");
+    const TpKvSizing kvs = tp_kv_sizing(local_geo_, kv_, mtp_, want, kv_host_vmm_);
+    kv_host_bytes_ = kvs.host_bytes;
     const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
-    kv_pool_[0].pool.set_budget(cells + slot_fixed + (4ull << 20));
-    kv_pool_[1].pool.set_budget(cells + slot_fixed + (4ull << 20));
+    kv_pool_[0].pool.set_budget(kvs.cells + slot_fixed + kvs.state_slack + (4ull << 20));
+    kv_pool_[1].pool.set_budget(kvs.cells + slot_fixed + kvs.state_slack + (4ull << 20));
     const uint64_t logits_r0 = (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;   // striped: + r0_logits_
     const uint64_t logits_r1 = (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
     const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
@@ -445,8 +451,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
                                             /*need_draft_logits=*/false);
     const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
-    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kTpModuleRoom;
-    const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kTpModuleRoom;
+    const uint64_t need0 = kvs.cells + slot_fixed + kvs.state_slack + logits_r0 + scratch_b0 + vhead_scr_b + kTpModuleRoom;
+    const uint64_t need1 = kvs.cells + slot_fixed + kvs.state_slack + logits_r1 + scratch_b1 + vhead_scr_b + kTpModuleRoom;
 
     if (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1) {
         return {model::Status::Error,
@@ -486,14 +492,15 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     ecfg.expert_cache = req.expert_cache;
     ecfg.diag_tier_vram = req.diag_tier_vram;
     ecfg.resident_budget = req.resident_budget;
-    ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_);
+    ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_) + kvs.host_bytes;
+    reads.planned_ram_bytes += kvs.host_bytes;
     ecfg.diag_tier_frozen = req.diag_tier_frozen;
     // Automatic copies can use the unbacked KV tail past the default context; Session::ensure_tp2 lends segments back
     // as the conversation grows (matching one-card ExpertTier).
     uint64_t lendable = 0;
     if (want > kDefaultContext &&
         automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram))
-        lendable = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) (want - kDefaultContext);
+        lendable = kvs.vram_row * (uint64_t) (want - kDefaultContext);
     ecfg.need_r0 = need0 - lendable;
     ecfg.need_r1 = need1 - lendable;
     ecfg.layer_weights = tp_layer_slot_weights(ecfg.n_layers);
@@ -507,12 +514,13 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
 
     basalt::log::info("basalt mistral5",
                       "gpu-mode tensor (GPU %d + GPU %d, link %s): %.2f GiB dense/card, experts %.2f + %.2f GiB on cards (%lld + %lld slots), "
-                      "%.2f GiB in RAM, embedding %.2f GiB in RAM; context %lld, %s KV%s",
+                      "%.2f GiB in RAM, embedding %.2f GiB in RAM; context %lld, %s KV%s%s",
                       device_, dev1_, bk::tp_link_name(tp_link_), (double) weight_bytes_ / (double) kGiB,
                       (double) tp_experts_->gpu_bytes(0) / (double) kGiB, (double) tp_experts_->gpu_bytes(1) / (double) kGiB,
                       (long long) tp_experts_->gpu_slots(0), (long long) tp_experts_->gpu_slots(1),
                       (double) tp_experts_->ram_bytes() / (double) kGiB, (double) V * E * 2 / (double) kGiB,
                       (long long) ctx_, kv_name(kv_),
+                      kv_host_vmm_ ? " (host-VMM)" : "",
                       mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
 }

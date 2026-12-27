@@ -199,7 +199,9 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     if (vhead) d.add(basalt::kernels::mx_vproxy_bytes((int) E, V / 2), basalt::kernels::mx_vproxy_bytes((int) E, V / 2));
 
     // plan_tp2's sums: each card's KV cells and slot state, its logits and its window scratch
-    const uint64_t cells = cell_bytes(lg, kv, mtp) * (uint64_t) want + (4ull << 20);
+    const bool kv_host_vmm =
+        req.kv_host_vmm && core::vmm::host_granularity() > 0 && core::vmm::host_mappable(ask.cards[1].device);
+    const TpKvSizing kvs = tp_kv_sizing(lg, kv, mtp, want, kv_host_vmm);
     const uint64_t slot_fixed = tp_slot_bytes(lg, mtp, vr);
     const uint64_t logits[2] = {(uint64_t) vr * (uint64_t) (V + V / 2) * 4, (uint64_t) vr * (uint64_t) (V / 2) * 4};
     const uint64_t scratch[2] = {batch_bytes(lg, 0, vr, want, true, true, false), batch_bytes(lg, 0, vr, want, false, true, false)};
@@ -217,7 +219,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const uint64_t lendable =
         (want > kDefaultContext &&
          automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram))
-            ? cell_bytes(lg, kv, mtp) * (uint64_t) (want - kDefaultContext)
+            ? kvs.vram_row * (uint64_t) (want - kDefaultContext)
             : 0;
     const uint64_t side = tp_cache_side_bytes(floor, ram_total, layers, g.n_expert, vr * g.n_used);
     int64_t avail[2] = {0, 0}, avail_full[2] = {0, 0};
@@ -229,9 +231,9 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.total = ask.cards[(size_t) r].total;
         c.reserve = floor;
         c.weights = d.bytes[r];
-        c.kv = cells - lendable + slot_fixed;
-        c.kv_full = cells + slot_fixed;
-        c.kv_per_token = cell_bytes(lg, kv, mtp);
+        c.kv = kvs.cells - lendable + slot_fixed + kvs.state_slack;
+        c.kv_full = kvs.cells + slot_fixed + kvs.state_slack;
+        c.kv_per_token = kvs.vram_row;
         c.workspace = logits[r] + scratch[r] + vhead_scr;
         c.runtime = kContextBytes + kTensorLinkBytes + (side - floor);
         const uint64_t at_open = c.free > c.weights + kContextBytes + kTensorLinkBytes ? c.free - c.weights - kContextBytes - kTensorLinkBytes : 0;
@@ -250,7 +252,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.cards.push_back(c);
     }
     if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
-    p.host.pinned += TpPromptPath::host_bytes(vr);
+    p.host.pinned += TpPromptPath::host_bytes(vr) + kvs.host_bytes;
     const uint64_t phys = platform::total_physical_memory();
     platform::HostMemory hm;
     const bool have_hm = platform::host_available_memory(hm);
@@ -291,6 +293,17 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
 }
 
 }  // namespace
+
+TpKvSizing tp_kv_sizing(const Geometry& local_geo, KvFmt kv, bool mtp, int64_t want, bool kv_host_vmm) {
+    const uint64_t full_row = cell_bytes(local_geo, kv, mtp);
+    const uint64_t idx_row = (uint64_t) (local_geo.sdsa_layers() + (mtp ? 1 : 0)) * ((kIdxRowBytes + 15ull) & ~15ull);
+    TpKvSizing s;
+    s.vram_row = kv_host_vmm ? idx_row : full_row;
+    s.host_bytes = kv_host_vmm && full_row > idx_row ? (full_row - idx_row) * (uint64_t) want : 0;
+    s.state_slack = kv_host_vmm ? (4ull << 20) : 0;
+    s.cells = s.vram_row * (uint64_t) want + (4ull << 20);
+    return s;
+}
 
 uint64_t dense_weight_bytes(const Pack& pack, bool mtp, std::string& missing) {
     const Geometry& g = pack.geo;

@@ -97,10 +97,6 @@ public:
             basalt::log::error("basalt mistral5", "--mmap-experts is not supported with --gpu-mode tensor");
             return 2;
         }
-        if (o.kv_host_vmm && o.gpu_mode == "tensor") {
-            basalt::log::error("basalt mistral5", "--kv-resident host is not supported with --gpu-mode %s", o.gpu_mode.c_str());
-            return 2;
-        }
         if (o.kv_resident > 0) {
             basalt::log::error("basalt mistral5", "--kv-resident %lld: mistral5 supports 0 or host", (long long) o.kv_resident);
             return 2;
