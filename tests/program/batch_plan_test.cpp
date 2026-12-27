@@ -256,6 +256,15 @@ void prompt_yield() {
     check(!admission_can_yield(0, 4, true, 1), "a perplexity run never yields");
     check(!admission_can_yield(0, 4, false, 0), "a run with prompt cache off does not yield a partial read it cannot resume");
 
+    using basalt::program::serve::prefill_yields_media;
+    check(prefill_yields_media(true, 1, 0, 0, 0), "cooperative prefill_yieldable advertises media yield");
+    check(prefill_yields_media(false, 4, 1, 16384, 16384), "multi-slot gridded prompt cache advertises media yield");
+    check(prefill_yields_media(false, 2, 1, 0, 16384), "multi-slot alone-gridded prompt cache advertises media yield");
+    check(prefill_yields_media(false, 2, 1, 8192, 0), "multi-slot window-gridded prompt cache advertises media yield");
+    check(!prefill_yields_media(false, 1, 1, 16384, 16384), "single-slot server without prefill_yieldable does not advertise media yield");
+    check(!prefill_yields_media(false, 4, 0, 16384, 16384), "prompt cache off does not advertise media yield");
+    check(!prefill_yields_media(false, 4, 1, 0, 0), "ungridded model without prefill_yieldable does not advertise media yield");
+
     using basalt::program::serve::prompt_first_windows;
     struct Slot { bool active; int produced; int max_new; bool stop = false; bool swapped = false; };
     std::vector<Slot> slots = {{false, 0, 20}, {true, 0, 64}, {true, 3, 64}};
