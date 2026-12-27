@@ -60,6 +60,17 @@ void ExpertPool::warm_expert(const NativeFmt& f, const uint8_t* blob) {
     }
 }
 
+void ExpertPool::warm_blob(const uint8_t* blob, uint64_t bytes) {
+    if (!blob || bytes == 0 || n_groups_ <= 0) return;
+    constexpr uint64_t kChunk = 64u << 10;
+    for (int g = 0; g < n_groups_; ++g) {
+        const uint64_t lo = (bytes * (uint64_t) g / (uint64_t) n_groups_) & ~63ull;
+        const uint64_t hi = (g + 1 == n_groups_) ? bytes : ((bytes * (uint64_t) (g + 1) / (uint64_t) n_groups_) & ~63ull);
+        for (uint64_t o = lo; o < hi; o += kChunk)
+            warm_[g].push_back({blob + o, (uint32_t) (std::min)(kChunk, hi - o)});
+    }
+}
+
 void ExpertPool::warm_start() {
     if (n_groups_ > 0) idle_start(&ExpertPool::warm_work, this);
 }

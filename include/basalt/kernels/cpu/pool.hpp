@@ -167,6 +167,7 @@ public:
     /// batch: on from where it stopped), warm_stop ends the work. One thread drives them, the one that runs the batches.
     void warm_clear();
     void warm_expert(const NativeFmt& f, const uint8_t* blob);
+    void warm_blob(const uint8_t* blob, uint64_t bytes);
     void warm_start();
     void warm_stop() { idle_stop(); }
     /// Rows [lo, hi) of `rows` that group g of `groups` takes.
