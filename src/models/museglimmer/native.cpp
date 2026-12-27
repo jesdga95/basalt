@@ -148,7 +148,7 @@ struct NativeTiming {
             p.pending = false;
         }
         flushed += ring.size();
-        if (flushed % 4096 == 0) {
+        if (flushed % 1024 == 0) {
             for (auto& [k, v] : acc)
                 basalt::log::info("basalt museglimmer", "native-timing type=%d rows=%d quant=%d calls=%ld total=%.2fms avg=%.3fms",
                                   std::get<0>(k), std::get<1>(k), (int) std::get<2>(k), v.first, v.second, v.second / v.first);
