@@ -1,0 +1,47 @@
+{
+  "submitter": "Marios",
+  "date": "2026-12-27",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 27.9,
+      "sm_mhz": 2872,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 27.9,
+      "sm_mhz": 2842,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "AMD EPYC 7742, 64 cores",
+  "ram_gbps": 154.4,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5874.3,
+  "prefill_64k_tps": 5664.6,
+  "decode_tps": 278.0,
+  "decode_conv_tps": 115.1,
+  "decode_struct_tps": 503.9,
+  "decode_prose_tps": 111.9,
+  "accept_conv_pct": 53.2,
+  "accept_struct_pct": 98.5,
+  "accept_prose_pct": 52.4,
+  "draft_len_conv": 1.6,
+  "draft_len_struct": 10.8,
+  "draft_len_prose": 1.1,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 59375 --kv int8"
+}
