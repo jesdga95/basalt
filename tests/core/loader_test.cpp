@@ -27,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <random>
 #include <thread>
@@ -702,15 +703,24 @@ void shared_ram_region() {
     const std::string fail_key = SharedRamRegion::make_key(group, "tst", 0xfedcba9876543210ull);
     SharedRamRegion abort_owner;
     check(abort_owner.open(fail_key, kCap, "abort region") && abort_owner.is_owner(), "SharedRamRegion abort owner open");
-    std::atomic<bool> abort_att_res{true};
+    // A late thread can create a new region if the owner closes first. Admission runs with the mapping held.
+    std::promise<bool> mapped;
+    auto attached = mapped.get_future();
+    bool abort_att_res = true;
     std::thread abort_att([&] {
         SharedRamRegion att;
-        abort_att_res.store(att.open(fail_key, kCap, "abort region"));
+        bool admitted = false;
+        abort_att_res = att.open(fail_key, kCap, "abort region", /*defer_attach=*/false, [&](bool creating, uint64_t) {
+            admitted = true;
+            mapped.set_value(!creating);
+            return true;
+        });
+        if (!admitted) mapped.set_value(false);   // open failed before admission
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const bool was_attacher = attached.get();
     abort_owner.close();
     abort_att.join();
-    check(!abort_att_res.load(), "SharedRamRegion attacher fails cleanly when owner closes before mark_ready");
+    check(was_attacher && !abort_att_res, "SharedRamRegion attacher fails cleanly when owner closes before mark_ready");
 }
 
 void descriptor(const TestFile& f) {
