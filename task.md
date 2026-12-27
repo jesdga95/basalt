@@ -88,3 +88,11 @@ Run two clocks: elapsed wall time and critical-path GPU availability. Paralleliz
 - Profiling: profile/ as existing project-local evidence; avoid publishing raw logs or model artifacts to upstream.
 - Browser-review calculations, sources and answers: optimization_progress.md.
 - TASK-QUESTION-002: official CLI packages identified; concrete no-root profiling recipe and fallback answered in optimization_progress.md. Actual package trust/hash, guest runtime permissions and trace execution remain local verification tasks; do not block beyond 20 minutes. 001 and 003 reviewed (003 not a benchmark approval).
+
+## Execution update — 2026-12-27 14:xx
+- Architecture-first rules current; no fixed percentage gate. PR #4749 is evaluated individually and as a possible kernel prerequisite, not accepted on a headline win.
+- VM memory now 100 GiB (`104857600 KiB`), 16 GiB inactive swap, no balloon change. Basalt service is temporarily disabled only for exclusive ABBA and will be restored after completion.
+- Nano on HP RTX PRO 4000 is primary local reviewer; Qwen4 on P16 Ada is third reviewer. Both are zero-cost. Queue=1 means serialize agent requests; no helper request during GPU benchmark windows.
+- PR #4749 SM120 decode parity `dec_moe_parity --nvfp4`: bitwise equal and passed on guest. Native expert synthetic parity passed at default and 1536 geometry, but the invalid `--bench` invocation caused a segfault and is not performance evidence.
+- Running controlled native BasaltBench ABBA: A1/B1/B2/A2 for conv, struct, prose. Previous mixed result is invalid as qualification because token counts/thermal conditions differed; preserve only as raw operational evidence.
+- SSH proxy issue is not VM authentication: guest OpenSSH works headlessly over P16; HP→2222 is externally filtered. Canonical automation uses `ssh -J p16` / `p16` direct guest route, not disabling SSH security.
