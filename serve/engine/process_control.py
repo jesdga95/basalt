@@ -474,6 +474,9 @@ class EngineControl:
             raise EngineDied("the engine is not running")
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
         have_ctl = False
+        gives = way is not None and self.batch > 1 and (self.info or {}).get("encode_yields") == 1
+        if not gives:
+            weight = 1                                  # no request passes it: it does not wait for shorter ones
         if self.batch:
             turn = self._take_control(threading.Event(), weight, after_epoch=way.epoch if way else None)
             try:
@@ -485,7 +488,7 @@ class EngineControl:
             self._send(command)
             deadline = time.monotonic() + timeout
             got: list[str] = []
-            may = have_ctl and way is not None and self.batch > 1 and (self.info or {}).get("encode_yields") == 1
+            may = have_ctl and gives
             passing = 0                                 # the waiting request the encode was asked to give way to
             while len(got) < replies:
                 if may and not passing and (passing := self._shorter_waiting(weight, way.room)):

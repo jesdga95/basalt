@@ -75,6 +75,19 @@ class GivesWay(unittest.TestCase):
             _, seen = self.beside(e, weight, lambda e=e: e.encode_images([("/a", "/a.o"), ("/b", "/b.o")]))
             self.assertEqual(seen, ["ENC /a /a.o /b /b.o"])
 
+    def test_a_long_read_gives_way_to_every_encode_of_an_engine_that_cannot(self):
+        for encode in (lambda e: e.encode_images([(f"/{i}", f"/{i}.o") for i in range(10)]), lambda e: e.encode_video("/v", "/v.o")):
+            e = self.engine(lambda command: ["ENC OK 5 1 1 9"] * (1 if command.startswith("ENCV") else 10), None)
+            e.ctl.acquire()                                                 # the read under way
+            th = threading.Thread(target=encode, args=(e,))
+            th.start()
+            while not e.wait_lens:
+                time.sleep(0.005)
+            waits = e._shorter_waiting(e.PASS_MIN)
+            e.ctl.release()
+            th.join(10)
+            self.assertEqual((waits, th.is_alive()), (1, False))
+
 
 class TwoRequests(unittest.TestCase):
     def test_the_same_picture_is_encoded_once_and_another_reaches_the_engine_meanwhile(self):
