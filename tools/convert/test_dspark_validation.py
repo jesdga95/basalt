@@ -247,21 +247,49 @@ class DSparkValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(ConvertError, "drafter vocabulary.*string"):
             check_dspark_tensors(g, {key: TOKENS})
 
+    def target_pack(self):
+        geometry = {"block_count": 4, "embedding_length": 5120}
+        return {"geometry": geometry, "gguf_kv": {"tokenizer.ggml.tokens": TOKENS,
+                **{"deepseek41." + k: v for k, v in geometry.items()}},
+                "tensors": {name: {"type_id": 8, "shape": [5120, 4], "bytes": 160 * 34 * 4}
+                            for name in ("token_embd.weight", "output.weight")}}
+
     def test_pack_preflight_requires_a_target_vocabulary(self):
         key = "tokenizer.ggml.tokens"
         self.write_header()
         for kv in ({}, {key: []}, {key: [0, "b", "c", "d"]}, {key: "abcd"}):
             with self.subTest(kv=kv), self.assertRaisesRegex(ConvertError, "target vocabulary"):
-                check_dspark(self.draft, deepseek41.dspark_target({"gguf_kv": kv}))
+                check_dspark(self.draft, deepseek41.dspark_target({**self.target_pack(), "gguf_kv": kv}))
         with self.assertRaisesRegex(ConvertError, "truncated payload"):
-            check_dspark(self.draft, deepseek41.dspark_target({"gguf_kv": {key: TOKENS}}))
+            check_dspark(self.draft, deepseek41.dspark_target(self.target_pack()))
+
+    def test_target_pack_needs_runtime_geometry_and_complete_shared_matrices(self):
+        for key in ("block_count", "embedding_length"):
+            pack = self.target_pack()
+            del pack["geometry"][key]
+            with self.subTest(key=key), self.assertRaisesRegex(ConvertError, key):
+                deepseek41.dspark_target(pack)
+        for name in ("token_embd.weight", "output.weight"):
+            for key, value in (("shape", [5376, 4]), ("shape", [5120, 3]), ("type_id", 1), ("bytes", 64)):
+                pack = self.target_pack()
+                pack["tensors"][name][key] = value
+                with self.subTest(name=name, key=key, value=value), self.assertRaisesRegex(ConvertError, name):
+                    deepseek41.dspark_target(pack)
 
     def test_pack_geometry_takes_precedence_over_the_gguf_header(self):
-        kv = {"tokenizer.ggml.tokens": TOKENS, "deepseek41.block_count": 4, "deepseek41.embedding_length": 5120}
         for key, value, reason in (("block_count", 3, "block count"), ("embedding_length", 2048, "embedding_length")):
-            target = deepseek41.dspark_target({"gguf_kv": kv, "geometry": {key: value}})
+            pack = self.target_pack()
+            pack["geometry"][key] = value
             with self.subTest(key=key), self.assertRaisesRegex(ConvertError, reason):
-                check_dspark_tensors(self.write_header(), target)
+                check_dspark_tensors(self.write_header(), deepseek41.dspark_target(pack))
+
+    def test_section_rejects_short_reads_and_invalid_rank_before_reading_shape(self):
+        self.draft.write_bytes(struct.pack("<IIQQQI", 0x46554747, 3, 1, 0, 0, 5))
+        with self.assertRaisesRegex(ValueError, "n_dims"):
+            GGUFFile(self.draft, section=(0, self.draft.stat().st_size))
+        self.draft.write_bytes(b"GGUF")
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            GGUFFile(self.draft, section=(0, 64))
 
     def test_rejects_missing_or_malformed_runtime_tensors(self):
         gate, up, down = (f"blk.1.ffn_{role}_exps.weight" for role in ("gate", "up", "down"))

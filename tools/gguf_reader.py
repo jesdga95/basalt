@@ -86,7 +86,10 @@ class _GGUFSection:
     def read(self, size: int) -> bytes:
         if size > self.size - self.tell():
             raise ValueError("truncated GGUF header in section")
-        return self.stream.read(size)
+        data = self.stream.read(size)
+        if len(data) != size:
+            raise ValueError("truncated GGUF header in section")
+        return data
 
 
 class GGUFFile:
@@ -120,6 +123,8 @@ class GGUFFile:
         for _ in range(n_tensors):
             name = self._str(fh)
             (n_dims,) = struct.unpack("<I", fh.read(4))
+            if not 1 <= n_dims <= 4:
+                raise ValueError(f"{self.path.name}: bad n_dims for {name}")
             shape = list(struct.unpack(f"<{n_dims}Q", fh.read(8 * n_dims)))
             type_id, offset = struct.unpack("<IQ", fh.read(12))
             self.tensors.append(TensorInfo(name, shape, type_id,

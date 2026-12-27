@@ -94,8 +94,12 @@ class DeepSeek41(Arch):
     projector_type = "deepseek41v"
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 1.0, "general.sampling.top_k": 0}
 
-    def check_reused_sections(self, base, kv):
-        if "dspark/gguf" in base.sections:
+    def check_drafter(self, base, kv, tensors):
+        if base is not None and "dspark/gguf" not in base.sections:
+            return
+        _check_target(kv, {name: {"type_id": t.type_id, "shape": t.shape, "bytes": t.expected_bytes()}
+                           for name, t in tensors.items() if name in SHARED_WEIGHTS})
+        if base is not None:
             path, offset, size = base.at("dspark/gguf")
             check_dspark(Path(path), kv, section=(offset, size))
 
@@ -192,20 +196,50 @@ class DeepSeek41(Arch):
 
 
 TOKENS = "tokenizer.ggml.tokens"
+SHARED_WEIGHTS = ("token_embd.weight", "output.weight")
+DENSE_TYPES = {"Q4_0", "Q5_0", "Q5_1", "Q8_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL",
+               "IQ4_XS", "Q2_0", "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ3_S", "IQ2_S", "IQ1_M", "BF16", "MXFP8"}
+
+
+def _check_target(kv: dict, tensors: dict) -> None:
+    from gguf_reader import BLOCK_GEOMETRY, GGML_TYPES
+    from model_sections import ConvertError
+    tokens = kv.get(TOKENS)
+    if not isinstance(tokens, list) or not tokens or not all(isinstance(t, str) for t in tokens):
+        raise ConvertError("invalid or missing DSpark target vocabulary")
+    layers = kv.get(P + "block_count")
+    if type(layers) is not int or not 0 < layers <= 0x7fffffff:
+        raise ConvertError("DSpark target block_count must be a positive integer")
+    width = kv.get(P + "embedding_length")
+    if type(width) is not int or width != 5120:
+        raise ConvertError("DSpark target embedding_length must be 5120")
+    for name in SHARED_WEIGHTS:
+        t = tensors.get(name) if isinstance(tensors, dict) else None
+        shape = t.get("shape") if isinstance(t, dict) else None
+        if shape != [width, len(tokens)] or not all(type(d) is int for d in shape):
+            raise ConvertError(f"DSpark target {name} must have shape [{width}, {len(tokens)}]")
+        kind = t.get("type_id")
+        ty = GGML_TYPES.get(kind) if type(kind) is int else None
+        supported = {"Q5_K", "Q6_K", "Q8_0", "BF16"} if name == "token_embd.weight" else DENSE_TYPES
+        if ty not in supported:
+            raise ConvertError(f"unsupported DSpark target type for {name}")
+        values, size = BLOCK_GEOMETRY[ty]
+        if width % values or type(t.get("bytes")) is not int or t["bytes"] != width // values * size * len(tokens):
+            raise ConvertError(f"invalid DSpark target storage length for {name}")
 
 
 def dspark_target(meta: dict) -> dict:
     """The runtime reads layer count and width from geometry, and the token table from gguf_kv."""
     from model_sections import ConvertError
     kv, geometry = meta.get("gguf_kv"), meta.get("geometry", {})
-    if not isinstance(kv, dict) or TOKENS not in kv:
+    if not isinstance(kv, dict):
         raise ConvertError("DSpark target vocabulary is missing")
     if not isinstance(geometry, dict):
         raise ConvertError("invalid DSpark target geometry")
     target = kv.copy()
     for key in ("block_count", "embedding_length"):
-        if key in geometry:
-            target[P + key] = geometry[key]
+        target[P + key] = geometry.get(key)
+    _check_target(target, meta.get("tensors"))
     return target
 
 
@@ -264,8 +298,6 @@ def check_dspark_tensors(g, target_kv: dict | None = None, *, available: int | N
     # The layout read by src/models/deepseek41/dspark_load.cpp.
     N, FF, STAGES, EXPERTS, USED, BLOCK, MARKOV_RANK = 5120, 2304, 3, 128, 3, 5, 256
     INT_TYPES = {"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64"}
-    DENSE_TYPES = {"Q4_0", "Q5_0", "Q5_1", "Q8_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL",
-                   "IQ4_XS", "Q2_0", "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ3_S", "IQ2_S", "IQ1_M", "BF16", "MXFP8"}
     ROUTED = re.compile(r"blk\.\d+\.ffn_.+_exps\.weight")
     PROJECTIONS = {
         "attn_q_a.weight": (N, 1280),

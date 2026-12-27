@@ -55,7 +55,7 @@ class DeepSeek41Test(unittest.TestCase):
         convert.export_tokenizer = self._orig
         self.tmp.cleanup()
 
-    def write_model(self, path, table_type="IQ4_NL", dspark_target=None):
+    def write_model(self, path, table_type="IQ4_NL", dspark_target=None, output_width=5120):
         """A tiny deepseek41 GGUF whose Engram table is `table_type`; every raw tensor lands in self.raw."""
         rng = np.random.default_rng(3)
         g = GGUFWriter()
@@ -65,7 +65,7 @@ class DeepSeek41Test(unittest.TestCase):
         g.add("general.version", "1017")
         g.add("general.quantized_by", "Someone")
         g.add(P + "block_count", N_LAYERS, "u32")
-        g.add(P + "embedding_length", 256, "u32")
+        g.add(P + "embedding_length", 5120, "u32")
         g.add(P + "expert_count", N_EXPERT, "u32")
         g.add(P + "expert_used_count", 2, "u32")
         g.add(P + "embedding_length_per_layer_input", 256, "u32")
@@ -78,7 +78,6 @@ class DeepSeek41Test(unittest.TestCase):
         g.add("tokenizer.chat_template", CHAT_TEMPLATE)
         if dspark_target is not None:
             mask, layers = dspark_target
-            g.add(P + "embedding_length", 5120, "u32")
             g.add(P + "block_count", 4, "u32")
             g.add(P + "dspark.noise_token_id", mask, "u32")
             g.add(P + "dspark.target_layers", layers, "array:i32")
@@ -89,7 +88,8 @@ class DeepSeek41Test(unittest.TestCase):
             self.raw[name] = data
             g.add_raw(name, shape, ty, data)
 
-        raw("token_embd.weight", [256, 3], "Q6_K", 3)
+        for name, width in (("token_embd.weight", 5120), ("output.weight", output_width)):
+            raw(name, [width, len(TOKENS)], "Q6_K", width // 256 * len(TOKENS))
         raw("per_layer_token_embd.weight", [256, ROWS], table_type, ROWS * 256 // ENGRAM_BLOCK_VALUES[table_type])
         for l in range(N_LAYERS):
             g.add_f32(f"blk.{l}.ffn_gate_inp.weight", rng.standard_normal((8, N_EXPERT)))
@@ -438,7 +438,7 @@ class FromBaseTest(DeepSeek41Test):
         g.add("general.architecture", "deepseek41")
         g.add("general.name", "Tiny-DS")
         g.add(P + "block_count", N_LAYERS, "u32")
-        g.add(P + "embedding_length", 256, "u32")
+        g.add(P + "embedding_length", 5120, "u32")
         g.add(P + "expert_count", N_EXPERT, "u32")
         g.add(P + "expert_used_count", 2, "u32")
         g.add(P + "embedding_length_per_layer_input", 256, "u32")
@@ -448,7 +448,8 @@ class FromBaseTest(DeepSeek41Test):
         g.add(P + "engram.vocab_size", 16, "u32")
         g.add(P + "engram.token_map", [0, 1, 2, 3], "array:u32")
         g.add("tokenizer.ggml.tokens", TOKENS)
-        g.add_raw("token_embd.weight", [256, 3], "Q6_K", self.raw["token_embd.weight"])
+        for name in ("token_embd.weight", "output.weight"):
+            g.add_raw(name, [5120, len(TOKENS)], "Q6_K", self.raw[name])
         for l in range(N_LAYERS):
             g.add_f32(f"blk.{l}.ffn_gate_inp.weight", np.ones((8, N_EXPERT)))
             g.add_f32(f"blk.{l}.attn_norm.weight", np.ones(8))
@@ -506,6 +507,36 @@ class FromBaseTest(DeepSeek41Test):
                                 self.assertEqual(copied.read("dspark/gguf"), draft.read_bytes())
                                 self.assertTrue(copied.verify("dspark/gguf"))
                                 out.unlink()
+
+    def test_into_validates_the_existing_target_before_writing(self):
+        draft = self.t / "draft.gguf"
+        with patch.object(deepseek41, "_dspark_geometry", side_effect=lambda t: (t.shape[0], 1)):
+            write_fixture_header(draft, payload=True)
+            for mask, layers, key in ((1, [0, 3], "noise_token_id"), (2, [3, 0], "target_layers"), (2, [0, 3], None)):
+                with self.subTest(key=key):
+                    pack = self.t / f"target-{mask}-{layers[0]}.basalt"
+                    target = self.write_model(self.t / "target.gguf", dspark_target=(mask, layers))
+                    convert.convert(self.args(gguf=[str(target)], out=str(pack)))
+                    before = pack.read_bytes()
+                    args = self.into_args(into=str(pack), dspark=str(draft))
+                    if key:
+                        with self.assertRaisesRegex(SystemExit, key):
+                            convert.add_dspark(args)
+                        self.assertFalse(Path(args.undo_dir).exists())
+                    else:
+                        convert.add_dspark(args)
+                        self.assertTrue(ModelFile(str(pack)).verify("dspark/gguf"))
+                        convert.add_dspark(self.into_args(into=str(pack), roll_back=True))
+                    self.assertEqual(pack.read_bytes(), before)
+
+    def test_invalid_target_fails_before_drafter_hash(self):
+        draft = self.t / "draft.gguf"
+        with patch.object(deepseek41, "_dspark_geometry", side_effect=lambda t: (t.shape[0], 1)):
+            write_fixture_header(draft, payload=True)
+            with patch.object(convert_splice.hashlib, "file_digest", side_effect=AssertionError("premature digest")):
+                target = self.write_model(self.t / "bad.gguf", dspark_target=(2, [0, 3]), output_width=256)
+                with self.assertRaisesRegex(SystemExit, "output.weight"):
+                    convert.convert(self.args(gguf=[str(target)], dspark=str(draft)))
 
     def test_header_only_table_without_a_base_is_refused(self):
         full = self.write_gguf(self.t / "full-00001-of-00001.gguf")

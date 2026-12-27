@@ -76,8 +76,8 @@ class Arch:
     def check_tensors(self, tensors: dict) -> None:
         """Raise ConvertError when any source tensor's type or layout does not fit this architecture."""
 
-    def check_reused_sections(self, base, kv: dict) -> None:
-        """Raise ConvertError when auxiliary sections from BASE do not fit the target."""
+    def check_drafter(self, base, kv: dict, tensors: dict) -> None:
+        """Check the target for a standalone drafter or one reused from the base pack."""
 
 
 REGISTRY: dict[str, Arch] = {}

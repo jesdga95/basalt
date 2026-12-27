@@ -313,12 +313,11 @@ def convert(a) -> None:
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
         kv, tensors = source_tensors(model, arch.own_sections)
-        if dspark is not None and not draft_dir:
-            draft, draft_digest = dspark_source(dspark, kv, dry=dry)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
-        arch.check_tensors({n: t for n, _, _, _, t in tensors})
+        target_tensors = {n: t for n, _, _, _, t in tensors}
+        arch.check_tensors(target_tensors)
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
@@ -343,7 +342,10 @@ def convert(a) -> None:
         if base is not None:
             if not same_tokens(base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.tokens")):
                 die(f"{a.sections_from}'s vocabulary differs from the GGUF's; its drafter and vision sections would not fit")
-            arch.check_reused_sections(base, kv)
+        if base is not None or (dspark is not None and not draft_dir):
+            arch.check_drafter(base, kv, target_tensors)
+        if dspark is not None and not draft_dir:
+            draft, draft_digest = dspark_source(dspark, kv, dry=dry)
     except S.ConvertError as e:
         err = str(e)
     if err is not None:
