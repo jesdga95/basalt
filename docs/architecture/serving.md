@@ -103,7 +103,6 @@ Batch slots retain the checkpoint at the final media block's end alongside the r
 changed text suffix can reuse the projected rows. This anchor shares the ordinary checkpoint pool and may be evicted
 under pressure. Text-only requests use the shared-prefix policy above.
 `INFO prefill_yield_media=1` allows the Python scheduler to request a yield for a prompt with embeddings.
-A model that reads pictures inside the text's chunks parks such a read at a chunk's end, as a text read.
 A resumed image admission can yield again if the first turn went to the image encoder.
 Before the parked read continues, newly admitted slots with zero or one output token get a turn of up to sixteen tokens, so framing tokens
 can pass through the server's stream parser too. A parked partition belongs to the exact
