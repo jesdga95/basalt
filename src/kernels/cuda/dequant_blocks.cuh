@@ -166,6 +166,12 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, dl * (float) kv_iq4nl[qs[j] & 0xf]);
             put(out, j + 16, dl * (float) kv_iq4nl[qs[j] >> 4]);
         }
+    } else if constexpr (TYPE == 30) {                             // BF16: 32 raw 16-bit bfloats per group
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 64;
+        for (int j = 0; j < 32; ++j) {
+            const uint32_t bits = ((uint32_t) b[2 * j] | ((uint32_t) b[2 * j + 1] << 8)) << 16;
+            put(out, j, __uint_as_float(bits));
+        }
     }
 }
 
@@ -203,6 +209,7 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case 13: block_elems = 256; block_bytes = 176; return true;
     case 14: block_elems = 256; block_bytes = 210; return true;
     case 23: block_elems = 256; block_bytes = 136; return true;
+    case 30: block_elems = 32; block_bytes = 64; return true;
     case 42: block_elems = 64; block_bytes = 18; return true;
     default: return false;
     }
@@ -236,6 +243,7 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     case 14: DEQUANT_CASE(14);
     case 20: DEQUANT_CASE(20);
     case 23: DEQUANT_CASE(23);
+    case 30: DEQUANT_CASE(30);
     case 42: DEQUANT_CASE(42);
     }
 #undef DEQUANT_CASE
