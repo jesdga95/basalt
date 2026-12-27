@@ -61,49 +61,22 @@ basalt_batches(serve_shared
   "/serve/session_(request|engine|pool)"
   "/serve/session_"
   "/serve/")
-basalt_batches(dense
-  "/dense/forward"
-  "/dense/session"
-  "/dense/(model|stage)")
 basalt_batches(grammar
   "/grammar/schema_(tool|free)|/grammar/schema\\."
-  "/grammar/(schema_convert|json_schema)"
-  "/grammar/grammar")
+  "/grammar/(schema_convert|json_schema)")
 basalt_batches(model_mistral5
   "/session_(tp2|mtp|batch)"
   "/session"
   "/prompt"
   "/(model|memory_plan|places|pack)"
   "experts|/peer_direct")
-basalt_batches(model_hy4flash
-  "/session_(moe|prompt|ring|engram)"
-  "/session"
-  "/(model|memory_plan|pack|dfly)")
-basalt_batches(model_deepseek41
-  "/session|/layer_ops"
-  "/prefill|/stq_peer_prefill|/prompt_host"
-  "/ops_kernels|/attn_batch"
-  "/(model|memory_plan|pack|places)"
-  "/dspark")
-basalt_batches(model_inkling2
-  "/session|/walk"
-  "/(model|memory_plan|pack|spill|cpu_experts)"
-  "/prompt"
-  "/dspark"
-  "/dflash2")
 basalt_batches(model_museglimmer
   "/session"
   "/split"
   "/(model|placement|places|pack)"
   "/(drafter|batch_draft|prompt)")
-basalt_batches(model_ernie55
-  "/session"
-  "/(model|memory_plan|pack)"
-  "/dspark")
-basalt_batches(model_gemma4
-  "/session"
-  "/(model|pack|experts|prompt)")
-basalt_batches(model_glm5next
-  "/forward"
-  "/(session|cache|prompt_moe)"
-  "/(model|pack)")
+
+# models whose decode loop was not timed as a batch: the files that load them
+foreach(target model_hy4flash model_deepseek41 model_inkling2 model_ernie55 model_gemma4 model_glm5next)
+  basalt_batches(${target} "/(model|memory_plan|pack|places|spill)")
+endforeach()
